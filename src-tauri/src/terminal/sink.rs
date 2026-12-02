@@ -48,6 +48,12 @@ enum Frame<'a> {
 #[derive(Clone)]
 pub struct OutputSink {
     send: Arc<SendFn>,
+    /// Whether what this sink is sent reaches a terminal that answers the
+    /// program's queries (a cursor-position request): a view's channel, or the
+    /// terminal host's link to the app that holds the views. A sink nobody
+    /// renders (an orchestrated child's discard, an in-process listener)
+    /// leaves the reader to answer (see `cursor_query`).
+    answers_queries: bool,
 }
 
 impl OutputSink {
@@ -62,6 +68,7 @@ impl OutputSink {
                 };
                 channel.send(body).map_err(|error| error.to_string())
             }),
+            answers_queries: true,
         }
     }
 
@@ -87,13 +94,16 @@ impl OutputSink {
                     .map_err(|error| error.to_string()),
                 Frame::End => Ok(()),
             }),
+            answers_queries: false,
         }
     }
 
     /// A sink over any transport: `send(session, Some(bytes))` for output and
     /// `send(session, None)` for the end marker. The terminal host's sink,
     /// which frames output to whichever app is connected, and the orchestrator's
-    /// discard sink, which Windows builds too.
+    /// discard sink, which Windows builds too. Nothing behind it answers the
+    /// program's queries unless [`relayed_to_views`](Self::relayed_to_views)
+    /// says so.
     pub(crate) fn from_fn(
         send: impl Fn(&str, Option<&[u8]>) -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
@@ -102,7 +112,21 @@ impl OutputSink {
                 Frame::Bytes(data) => send(id, Some(data)),
                 Frame::End => send(id, None),
             }),
+            answers_queries: false,
         }
+    }
+
+    /// This sink forwards to views that answer the program's queries
+    /// themselves: the terminal host's link to the app.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn relayed_to_views(mut self) -> Self {
+        self.answers_queries = true;
+        self
+    }
+
+    /// Whether a view behind this sink answers the program's queries.
+    pub(super) fn answers_queries(&self) -> bool {
+        self.answers_queries
     }
 
     /// Delivers `data`, one message. `Err` is the transport's: the page is gone

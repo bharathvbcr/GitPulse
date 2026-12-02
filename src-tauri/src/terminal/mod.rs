@@ -13,6 +13,7 @@ use crate::harness::{guard_command, PolicyVerdict};
 use crate::ipc_error::CommandError;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 pub mod console_context;
+mod cursor_query;
 pub mod events;
 mod executor;
 mod flow;
@@ -4208,7 +4209,12 @@ impl Takeover {
             }
             let sink = self.output.current();
             replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
-            for chunk in replay.bytes.chunks(OUTPUT_CHUNK_BYTES) {
+            // Without its cursor-position requests: each was answered when it
+            // was printed, by the view shown it or by the reader, and a view
+            // answering a replayed one would type a second answer at the
+            // program (see `cursor_query`).
+            let replayed = cursor_query::without_requests(&replay.bytes);
+            for chunk in replayed.chunks(OUTPUT_CHUNK_BYTES) {
                 // The ring is one window, and the window is fresh, so this
                 // never waits; anything but Deliver means the view went away.
                 match self.flow.reserve(chunk.len(), stall) {
@@ -4601,6 +4607,40 @@ pub struct SpawnRequest {
     /// Optional runtime isolation specification (`Native` / `Contained` / `Container`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+}
+
+/// Writes `payload` to the program on the session's input lane, as the
+/// terminal's own reply to something the program asked (an OSC 7501 probe, a
+/// cursor-position request), never as typing. A session that is closing gets
+/// nothing; a full lane drops the reply and says so.
+fn reply_to_program(
+    lane: &Executor,
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    dead: &Arc<AtomicBool>,
+    operation: &'static str,
+    payload: Vec<u8>,
+) {
+    let writer = writer.clone();
+    let dead = dead.clone();
+    let queued = lane.spawn(operation, move || {
+        #[cfg(unix)]
+        {
+            input::write(&writer, &dead, &payload)
+        }
+        #[cfg(not(unix))]
+        {
+            if !dead.load(Ordering::Acquire) {
+                if let Ok(mut guard) = writer.lock() {
+                    let _ = guard.write_all(&payload);
+                    let _ = guard.flush();
+                }
+            }
+            Ok(())
+        }
+    });
+    if let Err(error) = queued {
+        log::warn!(target: "terminal", "a terminal reply ({operation}) was not written: {error}");
+    }
 }
 
 /// One session's lanes: its keystrokes and its resizes, each one thread in
@@ -5394,6 +5434,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let probe_lane = input.clone();
     let probe_writer = writer_arc.clone();
     let probe_dead = dead.clone();
+    let answer_lane = input.clone();
+    let answer_writer = writer_arc.clone();
+    let answer_dead = dead.clone();
     let entry = SessionEntry {
         master: master.clone(),
         writer: writer_arc,
@@ -5490,25 +5533,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let watcher = SessionWatcher::new(&session_id, &resolved, &repo, events)
         .with_telemetry(telemetry)
         .with_probe_reply(move |reply_bytes| {
-            let payload = reply_bytes.to_vec();
-            let writer = probe_writer.clone();
-            let dead = probe_dead.clone();
-            let _ = probe_lane.spawn("osc7501_probe", move || {
-                #[cfg(unix)]
-                {
-                    input::write(&writer, &dead, &payload)
-                }
-                #[cfg(not(unix))]
-                {
-                    if !dead.load(Ordering::Acquire) {
-                        if let Ok(mut guard) = writer.lock() {
-                            let _ = guard.write_all(&payload);
-                            let _ = guard.flush();
-                        }
-                    }
-                    Ok(())
-                }
-            });
+            reply_to_program(
+                &probe_lane,
+                &probe_writer,
+                &probe_dead,
+                "osc7501_probe",
+                reply_bytes.to_vec(),
+            );
         });
 
     #[cfg(unix)]
@@ -5548,7 +5579,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // (the flow was stopped) ends the process, as before; everything
             // else (a view that is detached, behind, or whose emit failed) is
             // handled here and never ends it.
-            let mut deliver = |data: &[u8], failure: &mut Option<String>| {
+            let mut route_message = |data: &[u8], failure: &mut Option<String>| -> bool {
                 let n = data.len();
                 thread_message_stats.record(n);
                 let stall = if hidden.load(Ordering::Relaxed) {
@@ -5573,7 +5604,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         // Detached: the page that would paint this is gone.
                         // The process keeps running; the bytes are kept in
                         // the ring and not sent.
-                        Route::Hold => return,
+                        Route::Hold => return false,
                         // The view is alive but behind. Never a reason to
                         // end the process: drop, keep draining, say so once.
                         Route::Shed { began } => {
@@ -5588,21 +5619,22 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                     message: SHED_NOTICE.into(),
                                 });
                             }
-                            return;
+                            return false;
                         }
                         Route::Resume => true,
                         Route::Deliver => false,
                     };
                     // To the view that shows this session now: a channel that
                     // belongs to it alone, not an event every webview hears.
-                    let sent = output_slot.current().bytes(&sid_for_thread, data);
-                    match sent {
+                    let sink = output_slot.current();
+                    match sink.bytes(&sid_for_thread, data) {
                         Ok(()) => {
                             emit_failing = false;
                             if resumed {
                                 log::info!(target: "terminal", "{program_for_log} terminal: view caught up; output resumed");
                                 repaint_current(&thread_master, &program_for_log);
                             }
+                            sink.answers_queries()
                         }
                         // A failed send is the view's trouble (its page is
                         // gone, or its event loop refused), not the
@@ -5618,10 +5650,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                     message: SHED_NOTICE.into(),
                                 });
                             }
+                            false
                         }
                     }
                 });
                 drop(kept);
+                // Shown to a view that answers the program's queries itself.
+                let shown = matches!(delivery, Ok(true));
                 if let Err(error) = delivery {
                     if hidden.load(Ordering::Relaxed) {
                         if output_flow.shed(n) {
@@ -5638,6 +5673,37 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         {
                             log::warn!(target: "terminal", "could not signal failed terminal: {error}");
                         }
+                    }
+                }
+                shown
+            };
+            // Routes what was read as messages that never split a cursor-position
+            // request, and answers each request no answering view was shown
+            // (see `cursor_query`): the view answers the rest, so every request
+            // is answered once. An empty `data` is the end of the output, when
+            // whatever the cut still holds back goes too.
+            let mut requests = cursor_query::RequestCut::default();
+            let mut deliver = |data: &[u8], failure: &mut Option<String>| {
+                let messages = if data.is_empty() {
+                    let rest = requests.finish();
+                    if rest.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![rest]
+                    }
+                } else {
+                    requests.messages(data, OUTPUT_CHUNK_BYTES)
+                };
+                for message in messages {
+                    let shown = route_message(&message, failure);
+                    if let Some(report) = cursor_query::reply(&message, shown) {
+                        reply_to_program(
+                            &answer_lane,
+                            &answer_writer,
+                            &answer_dead,
+                            "cursor_position_report",
+                            report,
+                        );
                     }
                 }
             };
@@ -5903,6 +5969,11 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     }
                 }
             }));
+            // An unfinished request the cut held back at the very end is output
+            // like any other, unless the session is being torn down.
+            if pumped.is_ok() && !dead_flag.load(Ordering::Relaxed) {
+                deliver(&[], &mut failure);
+            }
             if let Err(payload) = pumped {
                 // Not "terminal reader": every reader that ends normally
                 // clears that record, which would erase this one at once.
@@ -9060,6 +9131,100 @@ mod tests {
             "the view is told the session ended"
         );
         assert_eq!(state.test_engine.active_sessions.load(Ordering::SeqCst), 0);
+    }
+
+    /// Runs `script` under `/bin/sh` in the engine with `sink`, and returns
+    /// what it printed once it has ended.
+    #[cfg(unix)]
+    fn engine_output_of(script: &str, sink_answers: bool) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let engine = super::Engine::default();
+        let events: Arc<dyn SessionEvents> = Arc::new(AppEvents::new(
+            app.handle(),
+            Arc::default(),
+            Arc::new(session_ledger::SessionLedger::in_memory()),
+        ));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let seen = Arc::clone(&seen);
+            OutputSink::from_fn(move |_, data| {
+                if let Some(data) = data {
+                    seen.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend_from_slice(data);
+                }
+                Ok(())
+            })
+        };
+        let sink = if sink_answers {
+            sink.relayed_to_views()
+        } else {
+            sink
+        };
+        engine::start_session(
+            &engine,
+            SpawnRequest {
+                session_id: next_session_id(),
+                place: Place::Repo {
+                    repo_path: dir.path().to_str().unwrap().into(),
+                    start_dir: None,
+                },
+                rows: 24,
+                cols: 80,
+                program: Some("/bin/sh".into()),
+                args: Some(vec!["-c".into(), script.into()]),
+                env: None,
+                run_id: None,
+                parent_session_id: None,
+                child_launcher: None,
+                child_title: None,
+                token_hash_hex: None,
+                isolation: None,
+            },
+            sink,
+            events,
+            None,
+        )
+        .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(20), || engine::list_sessions(&engine)
+                .unwrap()
+                .is_empty()),
+            "the session did not end"
+        );
+        let seen = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        String::from_utf8_lossy(&seen).into_owned()
+    }
+
+    /// Asks for the cursor position and prints, in hex, what came back on its
+    /// input within three seconds: `GOT<>` when nothing did.
+    #[cfg(unix)]
+    const ASKS_FOR_THE_CURSOR: &str = "stty -icanon -echo min 0 time 30; printf '\\033[6n'; \
+         r=$(dd bs=1 count=6 2>/dev/null | od -An -tx1 | tr -d ' \\n'); printf 'GOT<%s>\\n' \"$r\"";
+
+    /// A session no view answers for (an orchestrated child's discard sink, a
+    /// test's capture) is answered by the reader: once, with the home position.
+    /// Before, nothing answered and a program waiting for it waited for good;
+    /// on Windows that held the shell (`a_windows_shell_that_exits_ends_its_session`).
+    #[cfg(unix)]
+    #[test]
+    fn the_reader_answers_a_cursor_request_that_no_view_was_shown() {
+        let printed = engine_output_of(ASKS_FOR_THE_CURSOR, false);
+        assert!(printed.contains("GOT<1b5b313b3152>"), "{printed:?}");
+    }
+
+    /// Where a view answers, the reader does not: a second answer would reach
+    /// the program as typed input.
+    #[cfg(unix)]
+    #[test]
+    fn the_reader_leaves_a_cursor_request_a_view_was_shown_to_the_view() {
+        let printed = engine_output_of(ASKS_FOR_THE_CURSOR, true);
+        assert!(printed.contains("GOT<>"), "{printed:?}");
     }
 
     /// The defect: a panic in an engine reader thread ended the thread with the
