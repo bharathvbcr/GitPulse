@@ -73,6 +73,37 @@ fn hook_with_no_subcommand_blocks_with_a_reason() {
     );
 }
 
+/// `--help` and `-h` print the subcommand list on stdout and exit 0, without
+/// reading the stdin they are handed and without the "unknown subcommand" log.
+#[test]
+fn hook_help_flags_list_the_subcommands_on_stdout() {
+    for flag in ["--help", "-h"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_waylode-hook"))
+            .arg(flag)
+            .env(waylode_lib::logging::LOG_DIR_ENV, dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_locked()
+            .unwrap();
+        let held_input = child.stdin.take().unwrap();
+        let out = child.wait_with_output().unwrap();
+        drop(held_input);
+        assert_eq!(out.status.code(), Some(0), "{flag}");
+        let printed = String::from_utf8(out.stdout).unwrap();
+        for name in waylode_lib::hooks::SUBCOMMANDS {
+            assert!(
+                printed.contains(name),
+                "{flag}: stdout omits {name}: {printed:?}"
+            );
+        }
+        assert_eq!(printed, waylode_lib::hooks::usage());
+        let log = fs::read_to_string(dir.path().join("waylode-hook.log")).unwrap_or_default();
+        assert!(!log.contains("unknown hook subcommand"), "{flag}: {log}");
+    }
+}
+
 #[test]
 fn hook_identity_answers_without_waiting_for_stdin() {
     // `npm run mcp:doctor` asks the installed binary who it is. Every other
