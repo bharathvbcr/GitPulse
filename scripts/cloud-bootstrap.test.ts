@@ -211,7 +211,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
     const log = path.join(s.dir, "mcp.log");
     s.installDevmap("true", `source ${PIN}`);
     s.stub(name, `echo "$*" >> "${log}"\nif [ "$1" = --version ]; then echo "waylode-mcp 9.9.9"; exit 0; fi\n${body}`);
-    const path_ = opts.noTimeout ? { PATH: `${s.stubs}:${withoutTimeout()}` } : {};
+    const path_: Record<string, string> = opts.noTimeout ? { PATH: `${s.stubs}:${withoutTimeout()}` } : {};
     const started = Date.now();
     const r = s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", ...env, ...path_ });
     const elapsedMs = Date.now() - started;
