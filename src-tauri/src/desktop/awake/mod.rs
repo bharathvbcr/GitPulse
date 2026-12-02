@@ -2629,10 +2629,30 @@ mod tests {
         save_state(&awake_dir(dir.path()), &sess).unwrap();
 
         mgr.reconcile_on_startup();
-        assert_eq!(load_state(&awake_dir(dir.path())).unwrap(), None);
-        assert_eq!(
-            mgr.lock_inner().last_end_outcome,
-            Some(EndOutcome::Restored)
-        );
+        // The recovery lock is a Unix flock (lock.rs); elsewhere it is
+        // Unsupported, so start() never writes a journal there and startup
+        // recovery leaves any journal it finds untouched and says why.
+        #[cfg(not(unix))]
+        {
+            assert_eq!(load_state(&awake_dir(dir.path())).unwrap(), Some(sess));
+            let inner = mgr.lock_inner();
+            assert_eq!(inner.last_end_outcome, None);
+            assert!(
+                inner
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|err| err.starts_with("Startup recovery lock failed")),
+                "{:?}",
+                inner.last_error
+            );
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(load_state(&awake_dir(dir.path())).unwrap(), None);
+            assert_eq!(
+                mgr.lock_inner().last_end_outcome,
+                Some(EndOutcome::Restored)
+            );
+        }
     }
 }

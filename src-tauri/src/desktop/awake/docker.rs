@@ -222,7 +222,12 @@ mod tests {
 
         let probe = LiveDockerProbe;
         let err = probe.verify_socket(&file).unwrap_err();
-        assert!(err.contains("not a Unix domain socket"));
+        // A Unix domain socket check exists only on Unix; elsewhere the probe
+        // refuses every path as unsupported rather than trusting it.
+        #[cfg(unix)]
+        assert!(err.contains("not a Unix domain socket"), "{err}");
+        #[cfg(not(unix))]
+        assert!(err.contains("unsupported on this platform"), "{err}");
 
         #[cfg(unix)]
         {
