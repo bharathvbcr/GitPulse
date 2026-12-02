@@ -636,20 +636,29 @@ pub(crate) const NATIVE_WINDOWS_CLAUDE_REFUSAL: &str =
      runs in a local container runtime such as Docker) or Native (no containment: only \
      Waylode's command and hook gates apply).";
 
-/// Whether `provider` (as [`normalize_provider_name`] spells it: the program's
-/// file name, lowercased, so case never matters) names Claude Code: `claude`,
-/// and on Windows also the launcher names `claude.exe` / `.cmd` / `.bat` /
-/// `.ps1`. The one predicate that both selects the Claude strategy in
-/// [`resolve_contained_strategy`] and decides the native-Windows refusal, so a
-/// name cannot reach one and miss the other.
+/// Whether `provider` names Claude Code: `claude`, and on Windows also the
+/// launcher names `claude.exe` / `.cmd` / `.bat` / `.ps1`. The one predicate
+/// that both selects the Claude strategy in [`resolve_contained_strategy`] and
+/// decides the native-Windows refusal, so a name cannot reach one and miss the
+/// other.
+///
+/// It does not rely on its callers having normalized: it takes the file name
+/// itself (after the last `/`, and on Windows also `\\`, where both separate
+/// path components) and compares it lowercased, as [`normalize_provider_name`]
+/// does, so a full program path in any case is recognised the same way.
 fn is_claude_provider(provider: &str, windows: bool) -> bool {
-    if provider == "claude" {
+    let file_name = provider
+        .rsplit(|c: char| c == '/' || (windows && c == '\\'))
+        .next()
+        .unwrap_or(provider)
+        .to_ascii_lowercase();
+    if file_name == "claude" {
         return true;
     }
     if !windows {
         return false;
     }
-    provider
+    file_name
         .rsplit_once('.')
         .is_some_and(|(stem, ext)| stem == "claude" && matches!(ext, "exe" | "cmd" | "bat" | "ps1"))
 }
@@ -1105,6 +1114,28 @@ mod tests {
             assert!(is_claude_provider(name, true), "{name}");
             assert_eq!(is_claude_provider(name, false), name == "claude", "{name}");
         }
+        // Un-normalized program paths are recognised too: the predicate takes
+        // the file name itself. Before this, `rsplit_once('.')` ran on the whole
+        // string and missed `C:\...\bin\claude.exe`.
+        for path in [
+            r"C:\Users\alice\.local\bin\claude.exe",
+            r"C:\Users\alice\.local\bin\Claude.EXE",
+            r"C:\Users\alice\.local\bin\claude",
+            "C:/tools/claude.cmd",
+        ] {
+            assert!(is_claude_provider(path, true), "{path}");
+            assert_eq!(
+                claude_sandbox_unavailable(true, path).as_deref(),
+                Some(NATIVE_WINDOWS_CLAUDE_REFUSAL),
+                "{path}"
+            );
+        }
+        assert!(is_claude_provider("/usr/local/bin/Claude", false));
+        // Off Windows a backslash is part of the file name, and no extension
+        // names Claude Code.
+        assert!(!is_claude_provider(r"C:\bin\claude", false));
+        assert!(!is_claude_provider("/usr/local/bin/claude.exe", false));
+        assert!(!is_claude_provider(r"C:\bin\claude-dev.exe", true));
         for said in [
             "Claude Code's sandbox does not run on native Windows",
             "only on macOS, Linux and WSL2",
