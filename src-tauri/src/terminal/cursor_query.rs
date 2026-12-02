@@ -15,8 +15,8 @@
 //! trailing partial request (at most three bytes) until the bytes after it are
 //! read, and cuts a message that would be too long before a request, not
 //! inside one. A replay to a view that takes a session over carries none of
-//! the requests it holds ([`without_requests`]): each was answered when it was
-//! printed.
+//! the queries it holds, this request or any other a view answers
+//! ([`without_queries`]): each was answered when it was printed.
 //!
 //! A closing session refuses its view's input, answers included, and conhost
 //! cannot close while it waits for one: its wait holds the console lock that
@@ -132,26 +132,214 @@ impl ConsoleWait {
     }
 }
 
-/// `bytes` with no request left in it, for a replay to a view taking a
-/// session over: whoever was shown each request when it was printed, or the
-/// reader, has answered it, and a second answer would reach the program as
-/// typed input. Each request becomes `ESC [ 0 n`, which no terminal answers
-/// (xterm.js's `deviceStatus` answers 5 and 6 only), rather than being cut
-/// out: cutting would join what was around it, and `ESC [` + a request +
-/// `6 n` would become a request again. The bytes keep their length and every
-/// escape still ends where it did, so the view parses the rest as before.
-pub(super) fn without_requests(bytes: &[u8]) -> Cow<'_, [u8]> {
-    if count(bytes) == 0 {
+/// How a sequence a view may answer begins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intro {
+    Csi,
+    Dcs,
+    Osc,
+}
+
+/// The introducer at `at`, if one is there, and its length: 7-bit (`ESC [`,
+/// `ESC P`, `ESC ]`) or the UTF-8 form of its C1 control (U+009B, U+0090,
+/// U+009D), which the view decodes before it parses.
+fn intro_at(bytes: &[u8], at: usize) -> Option<Intro> {
+    let kind = match (bytes.get(at), bytes.get(at + 1)) {
+        (Some(0x1b), Some(b'[')) | (Some(0xc2), Some(0x9b)) => Intro::Csi,
+        (Some(0x1b), Some(b'P')) | (Some(0xc2), Some(0x90)) => Intro::Dcs,
+        (Some(0x1b), Some(b']')) | (Some(0xc2), Some(0x9d)) => Intro::Osc,
+        _ => return None,
+    };
+    Some(kind)
+}
+
+/// Whether the byte at `at` ends a sequence in progress: `ESC`, `CAN`, `SUB`
+/// or a C1 control.
+fn interrupts(bytes: &[u8], at: usize) -> bool {
+    match bytes[at] {
+        0x1b | 0x18 | 0x1a => true,
+        0xc2 => matches!(bytes.get(at + 1), Some(0x80..=0x9f)),
+        _ => false,
+    }
+}
+
+/// What parsing one sequence found.
+enum Parsed {
+    /// A query, ending before this index.
+    Query(usize),
+    /// Some other whole sequence, ending before this index.
+    Other(usize),
+    /// Cut short by the byte at this index, which is read again.
+    Interrupted(usize),
+    /// The bytes ran out inside it.
+    Unfinished,
+}
+
+/// Whether a CSI is one xterm.js answers (6.1 `InputHandler`): DSR 5 and 6
+/// and every `CSI ? n` (`?6n` DECXCPR, `?996n` colour scheme), DA1, DA2 and
+/// DA3, XTVERSION, DECRQM in both forms, the window reports, and the kitty
+/// keyboard query.
+fn csi_is_query(prefix: Option<u8>, first: u32, intermediates: &[u8], last: u8) -> bool {
+    match (prefix, intermediates, last) {
+        (None, [], b'n') => matches!(first, 5 | 6),
+        (Some(b'?'), [], b'n') => true,
+        (None | Some(b'>' | b'='), [], b'c') => true,
+        (Some(b'>'), [], b'q') => true,
+        (None | Some(b'?'), [b'$'], b'p') => true,
+        (None, [], b't') => matches!(first, 11 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 21),
+        (Some(b'?'), [], b'u') => true,
+        _ => false,
+    }
+}
+
+/// Parses the CSI whose parameters begin at `body`. The C0 controls inside
+/// it the view executes in place and goes on.
+fn csi(bytes: &[u8], body: usize) -> Parsed {
+    let (mut prefix, mut first, mut separated, mut ignored) = (None, 0u32, false, false);
+    let mut intermediates = Vec::new();
+    let mut leading = true;
+    for at in body..bytes.len() {
+        if interrupts(bytes, at) {
+            return Parsed::Interrupted(at);
+        }
+        let byte = bytes[at];
+        match byte {
+            0x00..=0x1f | 0x7f => continue,
+            b'0'..=b'9' => {
+                if !separated {
+                    first = first
+                        .saturating_mul(10)
+                        .saturating_add(u32::from(byte - b'0'));
+                }
+            }
+            b':' | b';' => separated = true,
+            b'<'..=b'?' => {
+                if leading {
+                    prefix = Some(byte);
+                } else {
+                    ignored = true;
+                }
+            }
+            0x20..=0x2f => intermediates.push(byte),
+            0x40..=0x7e => {
+                let end = at + 1;
+                return if !ignored && csi_is_query(prefix, first, &intermediates, byte) {
+                    Parsed::Query(end)
+                } else {
+                    Parsed::Other(end)
+                };
+            }
+            _ => return Parsed::Interrupted(at),
+        }
+        if !intermediates.is_empty() && (0x30..=0x3f).contains(&byte) {
+            ignored = true;
+        }
+        leading = false;
+    }
+    Parsed::Unfinished
+}
+
+/// Whether a DCS or OSC string is a query xterm.js answers: DECRQSS
+/// (`DCS $ q … ST`), or an OSC 4 or 10 to 19 colour query (a `?` for a
+/// colour).
+fn string_is_query(intro: Intro, data: &[u8]) -> bool {
+    let number_end = data
+        .iter()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(data.len());
+    match intro {
+        Intro::Dcs => data[number_end..].starts_with(b"$q") || data.starts_with(b"$q"),
+        Intro::Osc => {
+            let number = std::str::from_utf8(&data[..number_end])
+                .ok()
+                .and_then(|digits| digits.parse::<u32>().ok());
+            matches!(number, Some(4 | 10..=19)) && data.contains(&b'?')
+        }
+        Intro::Csi => false,
+    }
+}
+
+/// Parses the DCS or OSC string whose data begins at `body`, to its
+/// terminator: ST (`ESC \\`, U+009C), BEL for an OSC, or an `ESC` that
+/// starts something else (the view ends the string there).
+fn string(bytes: &[u8], body: usize, intro: Intro) -> Parsed {
+    for at in body..bytes.len() {
+        let end = match (bytes[at], bytes.get(at + 1)) {
+            (0x07, _) if intro == Intro::Osc => at + 1,
+            (0x1b, Some(b'\\')) | (0xc2, Some(0x9c)) => at + 2,
+            (0x1b, Some(_)) => at,
+            (0x1b, None) => return Parsed::Unfinished,
+            (0x18 | 0x1a, _) => return Parsed::Interrupted(at),
+            (0xc2, Some(0x80..=0x9f)) => return Parsed::Interrupted(at),
+            _ => continue,
+        };
+        return if string_is_query(intro, &bytes[body..at]) {
+            Parsed::Query(end)
+        } else {
+            Parsed::Other(end)
+        };
+    }
+    Parsed::Unfinished
+}
+
+/// Every query in `bytes` a view would answer, as `(start, end, csi)`, parsed
+/// as the view parses from where it starts.
+fn queries(bytes: &[u8]) -> Vec<(usize, usize, bool)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let Some(intro) = intro_at(bytes, at) else {
+            at += 1;
+            continue;
+        };
+        let parsed = match intro {
+            Intro::Csi => csi(bytes, at + 2),
+            Intro::Dcs | Intro::Osc => string(bytes, at + 2, intro),
+        };
+        at = match parsed {
+            Parsed::Query(end) => {
+                found.push((at, end, intro == Intro::Csi));
+                end
+            }
+            Parsed::Other(end) => end,
+            Parsed::Interrupted(next) => next.max(at + 1),
+            Parsed::Unfinished => break,
+        };
+    }
+    found
+}
+
+/// `bytes` with no query a view would answer left in it, for a replay to a
+/// view taking a session over: whoever was shown each query when it was
+/// printed, or the reader, has answered it, and a second answer would reach
+/// the program as typed input. That is every query xterm.js answers, not only
+/// this module's request (`ESC [ 5 n`, `ESC [ ? 6 n`, DA, DECRQM, DECRQSS, the
+/// colour queries…, 7-bit or C1).
+///
+/// Each one is rewritten in place as `ESC [ 0 … 0 n` (DSR 0, which no
+/// terminal answers: xterm.js `deviceStatus` answers 5 and 6 only) of the
+/// same length, keeping the C0 controls the view executes inside a CSI where
+/// they were. Cutting it out would join what was around it (`ESC [` + a
+/// request + `6 n` is a request again); rewritten, every sequence still ends
+/// where it did and the rest parses as before.
+pub(super) fn without_queries(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let found = queries(bytes);
+    if found.is_empty() {
         return Cow::Borrowed(bytes);
     }
     let mut out = bytes.to_vec();
-    let mut at = 0;
-    while let Some(found) = out[at..]
-        .windows(REQUEST.len())
-        .position(|window| window == REQUEST)
-    {
-        out[at + found + 2] = b'0';
-        at += found + REQUEST.len();
+    for (start, end, csi) in found {
+        let span = &mut out[start..end];
+        let slots: Vec<usize> = (0..span.len())
+            .filter(|&at| at < 2 || !(csi && (span[at] < 0x20 || span[at] == 0x7f)))
+            .collect();
+        let (last, middle) = (slots[slots.len() - 1], &slots[2..slots.len() - 1]);
+        span[slots[0]] = 0x1b;
+        span[slots[1]] = b'[';
+        for &at in middle {
+            span[at] = b'0';
+        }
+        span[last] = b'n';
     }
     Cow::Owned(out)
 }
@@ -530,7 +718,7 @@ mod tests {
     #[test]
     fn a_replay_neuters_requests_and_keeps_everything_else() {
         let stream = stream();
-        let replayed = without_requests(&stream);
+        let replayed = without_queries(&stream);
         assert_eq!(count(&replayed), 0);
         assert_eq!(replayed.len(), stream.len());
         let neutered = b"\x1b[0n";
@@ -541,13 +729,18 @@ mod tests {
         expected.extend_from_slice(neutered);
         expected.extend_from_slice(b" \x1b[6 not one \x1b[ \x1b[60n \x1b[?6n tail ");
         expected.extend_from_slice(neutered);
-        assert_eq!(replayed.as_ref(), expected.as_slice());
-        assert!(matches!(without_requests(b"plain"), Cow::Borrowed(_)));
+        // `ESC [ ? 6 n` is a query too (DECXCPR), and goes the same way.
+        let expected = [&expected[..expected.len() - 16], b" \x1b[00n tail \x1b[0n"].concat();
+        assert_eq!(
+            String::from_utf8_lossy(&replayed),
+            String::from_utf8_lossy(&expected)
+        );
+        assert!(matches!(without_queries(b"plain"), Cow::Borrowed(_)));
     }
 
-    /// The reviewer's case: cutting a request out of `ESC [` + request + `6 n`
-    /// joined the two halves into a new request, which a view taking the
-    /// session over would answer.
+    /// Cutting a request out of `ESC [` + request + `6 n` joined the two
+    /// halves into a new request, which a view taking the session over would
+    /// answer.
     #[test]
     fn a_replay_never_joins_what_was_around_a_request_into_a_new_one() {
         for crafted in [
@@ -556,9 +749,86 @@ mod tests {
             [b"\x1b".as_slice(), REQUEST, b"[6n"].concat(),
             [b"\x1b[6".as_slice(), REQUEST, b"n"].concat(),
         ] {
-            let replayed = without_requests(&crafted);
+            let replayed = without_queries(&crafted);
             assert_eq!(count(&replayed), 0, "{crafted:?} became {replayed:?}");
+            assert!(queries(&replayed).is_empty(), "{replayed:?}");
             assert_eq!(replayed.len(), crafted.len());
+        }
+    }
+
+    /// Every query xterm.js answers, 7-bit and C1, is neutered in a replay,
+    /// to exactly the bytes a view parses as DSR 0 (no answer), with the C0
+    /// controls a CSI carries kept where they were; the reviewer named
+    /// `ESC [ ? 6 n`, `ESC [ 5 n` and C1 CSI `6 n`.
+    #[test]
+    fn a_replay_neuters_every_query_a_view_answers() {
+        for (query, neutered) in [
+            (&b"\x1b[5n"[..], &b"\x1b[0n"[..]),
+            (b"\x1b[6n", b"\x1b[0n"),
+            (b"\x1b[?6n", b"\x1b[00n"),
+            (b"\x1b[?996n", b"\x1b[0000n"),
+            (b"\xc2\x9b6n", b"\x1b[0n"),
+            (b"\xc2\x9b?6n", b"\x1b[00n"),
+            (b"\x1b[c", b"\x1b[n"),
+            (b"\x1b[0c", b"\x1b[0n"),
+            (b"\x1b[>c", b"\x1b[0n"),
+            (b"\x1b[=c", b"\x1b[0n"),
+            (b"\x1b[>0q", b"\x1b[00n"),
+            (b"\x1b[2$p", b"\x1b[00n"),
+            (b"\x1b[?25$p", b"\x1b[0000n"),
+            (b"\x1b[14t", b"\x1b[00n"),
+            (b"\x1b[16t", b"\x1b[00n"),
+            (b"\x1b[18t", b"\x1b[00n"),
+            (b"\x1b[?u", b"\x1b[0n"),
+            (b"\x1bP$qm\x1b\\", b"\x1b[0000n"),
+            (b"\xc2\x90$qr\xc2\x9c", b"\x1b[0000n"),
+            (b"\x1b]10;?\x07", b"\x1b[0000n"),
+            (b"\x1b]11;?\x1b\\", b"\x1b[00000n"),
+            (b"\x1b]4;1;?\x07", b"\x1b[00000n"),
+            (b"\xc2\x9d12;?\x07", b"\x1b[0000n"),
+            (b"\x1b[\n6n", b"\x1b[\n0n"),
+            (b"\x1b[?\r6\x00n", b"\x1b[0\r0\x00n"),
+        ] {
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            assert_eq!(
+                queries(query).len(),
+                1,
+                "{:?} is not seen as a query",
+                text(query)
+            );
+            let replayed = without_queries(query);
+            assert_eq!(text(&replayed), text(neutered), "{:?}", text(query));
+            assert!(queries(&replayed).is_empty());
+            // Around text, the rest is untouched.
+            let framed = [b"a\x1b[1m".as_slice(), query, b"z"].concat();
+            let replayed = without_queries(&framed);
+            assert_eq!(&replayed[..5], b"a\x1b[1m");
+            assert_eq!(replayed.last(), Some(&b'z'));
+        }
+    }
+
+    /// What is not a query stays byte for byte, so a replay paints as before.
+    #[test]
+    fn a_replay_leaves_everything_that_is_not_a_query() {
+        for plain in [
+            &b"\x1b[1;31mred\x1b[0m"[..],
+            b"\x1b[?25h\x1b[?1049l",
+            b"\x1b[22;0t\x1b[23;0t",
+            b"\x1b]0;a title?\x07",
+            b"\x1b]10;#ffffff\x07",
+            b"\x1b]8;;https://x.test/?q=1\x1b\\link\x1b]8;;\x1b\\",
+            b"\x1bP1;1|17/ab\x1b\\",
+            b"\x1b[0n\x1b[1n\x1b[3n",
+            b"\x1b[6",
+            b"\x1b[\x186n",
+            "caf\u{e9} \u{2603}".as_bytes(),
+        ] {
+            assert!(
+                queries(plain).is_empty(),
+                "{:?}",
+                String::from_utf8_lossy(plain)
+            );
+            assert!(matches!(without_queries(plain), Cow::Borrowed(_)));
         }
     }
 }

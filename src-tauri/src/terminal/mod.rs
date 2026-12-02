@@ -4214,11 +4214,11 @@ impl Takeover {
             }
             let sink = self.output.current();
             replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
-            // Without its cursor-position requests: each was answered when it
-            // was printed, by the view shown it or by the reader, and a view
-            // answering a replayed one would type a second answer at the
-            // program (see `cursor_query`).
-            let replayed = cursor_query::without_requests(&replay.bytes);
+            // Without the queries in it (every one a view answers): each was
+            // answered when it was printed, by the view shown it or by the
+            // reader, and a view answering a replayed one would type a second
+            // answer at the program (see `cursor_query`).
+            let replayed = cursor_query::without_queries(&replay.bytes);
             for chunk in replayed.chunks(OUTPUT_CHUNK_BYTES) {
                 // The ring is one window, and the window is fresh, so this
                 // never waits; anything but Deliver means the view went away.
