@@ -5511,10 +5511,18 @@ mod tests {
             TrustScope::Repository,
             "an approval made before the rename is still an approval"
         );
-        // Without the legacy store the same repository is only inert.
+        // Without the legacy store the same repository is only inert, where
+        // inert admission exists (`inert::assess` is Unix-only); elsewhere it
+        // is not approved at all.
+        #[cfg(unix)]
         assert_eq!(
             resolve_in(&primary, None, &id_a).unwrap().scope,
             TrustScope::Inert
+        );
+        #[cfg(not(unix))]
+        assert_eq!(
+            resolve_in(&primary, None, &id_a).unwrap().scope,
+            TrustScope::None
         );
     }
 
