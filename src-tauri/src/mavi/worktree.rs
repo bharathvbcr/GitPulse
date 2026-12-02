@@ -219,8 +219,10 @@ fn parse_mtime_ns(text: &str) -> Option<u128> {
 /// Parses what [`super::ssh::remote_fingerprint_script`] printed: the
 /// repository's top level, porcelain status, [`super::ssh::FINGERPRINT_STAT_MARK`],
 /// then `size mtime path` records. Returns the top level and the fingerprint,
-/// paths relative to it. A path with no record (deleted, or unreadable) has
-/// no size or time, as a local one would. `cut` marks the fingerprint partial.
+/// paths relative to it. A deleted path has no record, so no size or time, as
+/// a local one would. A path the status lists as present with no record makes
+/// the fingerprint partial, and when none of them has one, `stat` did not run
+/// and the answer is an error. `cut` marks the fingerprint partial.
 pub(crate) fn parse_remote_fingerprint(
     bytes: &[u8],
     cut: bool,
@@ -238,11 +240,12 @@ pub(crate) fn parse_remote_fingerprint(
     let at = (0..=bytes.len().saturating_sub(mark.len()))
         .find(|&i| bytes[i..].starts_with(mark) && (i == 0 || bytes[i - 1] == 0))
         .ok_or_else(incomplete)?;
+    // Every record ends with a NUL; one without (the answer was cut at the
+    // size cap) may hold half a size or half a path, so it is dropped.
+    let records = &bytes[at + mark.len()..];
+    let records = &records[..records.iter().rposition(|b| *b == 0).map_or(0, |i| i + 1)];
     let mut stats: BTreeMap<String, (Option<u64>, Option<u128>)> = BTreeMap::new();
-    for record in bytes[at + mark.len()..]
-        .split(|b| *b == 0)
-        .filter(|r| !r.is_empty())
-    {
+    for record in records.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         let text = String::from_utf8_lossy(record);
         let mut parts = text.splitn(3, ' ');
         let (Some(len), Some(mtime), Some(path)) = (parts.next(), parts.next(), parts.next())
@@ -251,9 +254,25 @@ pub(crate) fn parse_remote_fingerprint(
         };
         stats.insert(path.to_owned(), (len.parse().ok(), parse_mtime_ns(mtime)));
     }
-    let print = from_porcelain(&bytes[..at], cut, |path| {
+    let (mut expected, mut missing) = (0usize, 0usize);
+    let mut print = from_porcelain(&bytes[..at], cut, |path| {
         stats.get(path).copied().unwrap_or((None, None))
     });
+    // A path the status does not call deleted should have a record. None for
+    // any of them means `stat` could not run there, which is no reading at
+    // all; some missing (a file removed between status and stat) is partial.
+    for state in print.paths.values() {
+        if !state.code.contains('D') {
+            expected += 1;
+            missing += usize::from(state.len.is_none());
+        }
+    }
+    if missing > 0 {
+        if missing == expected && !cut {
+            return Err("Couldn't read file sizes on the host.".to_string());
+        }
+        print.partial = true;
+    }
     Ok((top, print))
 }
 
@@ -533,10 +552,30 @@ mod tests {
         assert!(parse_remote_fingerprint(b"/r\0 M a\0", false).is_err());
         assert!(parse_remote_fingerprint(b"", false).is_err());
         assert!(parse_remote_fingerprint(b"/r", false).is_err());
-        // A record with no path, or junk numbers, gives no size or time.
-        let (_, print) =
-            parse_remote_fingerprint(b"/r\0 M x\0\0MAVI_STAT\0junk\0z q x\0", false).unwrap();
+        // A record with no path, or junk numbers, gives no size or time: with
+        // one other path read, the fingerprint is partial; with none read,
+        // `stat` did not run and there is no fingerprint.
+        let (_, print) = parse_remote_fingerprint(
+            b"/r\0 M x\0 M y\0\0MAVI_STAT\0junk\0z q x\x003 4 y\0",
+            false,
+        )
+        .unwrap();
         assert_eq!(print.paths["x"].len, None);
         assert_eq!(print.paths["x"].mtime_ns, None);
+        assert_eq!(print.paths["y"].len, Some(3));
+        assert!(print.partial);
+        assert!(parse_remote_fingerprint(b"/r\0 M x\0\0MAVI_STAT\0junk\0z q x\0", false).is_err());
+        // A deleted path needs no record.
+        let (_, print) =
+            parse_remote_fingerprint(b"/r\0 D gone\0D  old\0\0MAVI_STAT\0", false).unwrap();
+        assert!(!print.partial && print.paths["gone"].len.is_none());
+        // A last record the size cap cut has no NUL and is dropped, not read
+        // as a short size or path.
+        let (_, print) =
+            parse_remote_fingerprint(b"/r\0 M ab\0 M a\0\0MAVI_STAT\x002 5 a\x0012 5 a", true)
+                .unwrap();
+        assert_eq!(print.paths["a"].len, Some(2));
+        assert_eq!(print.paths["ab"].len, None);
+        assert!(print.partial);
     }
 }

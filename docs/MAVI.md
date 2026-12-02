@@ -266,11 +266,16 @@ ssh when opened, work as they do locally. Paths are named by their absolute path
 on the host, as the agent's own edit tools name them, so a file the agent edited
 is listed once. A patch is read only for a path inside that top level (the
 thread's directory outside Git); the host refuses any other, including one whose
-directory leads outside through a symbolic link. GNU and uutils `stat` give nanosecond times; a host with BSD
+directory leads outside through a symbolic link. GNU and uutils `stat` give nanosecond times; a host with busybox or BSD
 `stat` gives whole seconds, so two edits in one second that keep a file's size
-read as one state there. A remote directory outside Git has no fingerprint (the
-probe says so once, not at every turn); a host that cannot be read at a boundary
-leaves that turn's Other changes unlisted, and the thread says so.
+read as one state there. The read finds `git` the way the probe does (the
+host's profile, then the user-local install directories). A remote directory
+outside Git has no fingerprint (the probe says so once, not at every turn). A
+host that cannot be read at a boundary, a `git` that is missing or refuses the
+repository, or a `stat` that reads no file leaves that turn's Other changes
+unlisted, and the thread says so; none of them is taken for a directory outside
+Git or a worktree with nothing changed. A directory reached through a symbolic
+link is tracked by its resolved path, as Claude Code names its files.
 
 Limits of the SSH path today: the agent stops when the connection drops (resume
 continues the conversation from the host's transcript), and each fingerprint is

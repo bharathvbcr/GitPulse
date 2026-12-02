@@ -149,12 +149,13 @@ pub(crate) fn remote_command(dir: &str, program: &str, args: &[String]) -> Strin
 /// Git), as a fingerprint names it, or absolute inside it, as the agent's own
 /// edit tools name it. A path outside it is refused (exit 95), and so is one
 /// whose directory resolves outside it through a symbolic link; a symbolic
-/// link to a file reads as its target's name, as Git stores it. So a diff
-/// request reads only files under that directory.
+/// link to a file reads as its target's name, as Git stores it. Paths are
+/// literal, never pathspec magic (`:/`, globs). So a diff request reads only
+/// the one file it names under that directory.
 pub(crate) fn remote_diff_command(dir: &str, path: &str) -> String {
     let flags = "--no-ext-diff --no-textconv --no-color --no-renames";
     in_sh(&format!(
-        r#"cd {} || exit 97; if top=$(git rev-parse --show-toplevel 2>/dev/null); then repo=1; else top=$(pwd -P) || exit 97; repo=; fi; p={}; case "$p" in /*) case "$p" in "$top"/*) p=${{p#"$top"/}} ;; *) exit 95 ;; esac ;; esac; cd "$top" || exit 97; if d=$(cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P); then case "$d/" in "$top"/*) ;; *) exit 95 ;; esac; fi; if [ -z "$repo" ]; then [ -f "$p" ] || exit 96; git --no-optional-locks diff --no-index {flags} -- /dev/null "$p"; [ $? -le 1 ]; exit; fi; out=$(git --no-optional-locks diff HEAD {flags} -- "$p"); if [ -z "$out" ] && [ -f "$p" ] && ! git ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then git --no-optional-locks diff --no-index {flags} -- /dev/null "$p"; [ $? -le 1 ]; else printf '%s\n' "$out"; fi"#,
+        r#"cd {} || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; if top=$(git rev-parse --show-toplevel 2>/dev/null); then repo=1; else top=$(pwd -P) || exit 97; repo=; fi; p={}; case "$p" in /*) case "$p" in "$top"/*) p=${{p#"$top"/}} ;; *) exit 95 ;; esac ;; esac; cd "$top" || exit 97; if d=$(cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P); then case "$d/" in "$top"/*) ;; *) exit 95 ;; esac; fi; if [ -z "$repo" ]; then [ -f "$p" ] || exit 96; git --literal-pathspecs --no-optional-locks diff --no-index {flags} -- /dev/null "$p"; [ $? -le 1 ]; exit; fi; out=$(git --literal-pathspecs --no-optional-locks diff HEAD {flags} -- "$p"); if [ -z "$out" ] && [ -f "$p" ] && ! git --literal-pathspecs ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then git --literal-pathspecs --no-optional-locks diff --no-index {flags} -- /dev/null "$p"; [ $? -le 1 ]; else printf '%s\n' "$out"; fi"#,
         quoted_dir(dir),
         quote(path)
     ))
@@ -189,12 +190,13 @@ pub(crate) const FINGERPRINT_STAT_MARK: &[u8] = b"\0MAVI_STAT\0";
 /// path, NUL-terminated, then the same porcelain status the local fingerprint reads
 /// ([`super::worktree::fingerprint`]), [`FINGERPRINT_STAT_MARK`], then one
 /// NUL-terminated `size mtime path` record per changed path that still exists.
-/// GNU and uutils `stat` give nanoseconds, BSD `stat` whole seconds; neither
-/// follows a symlink, as the local `symlink_metadata` does not. Exit 97 when
+/// GNU and uutils `stat` give nanoseconds; busybox (`stat -c`) and BSD
+/// `stat` whole seconds; none follows a symlink, as the local
+/// `symlink_metadata` does not. Exit 97 when
 /// the directory is missing, 96 when `git status` fails there.
 pub(crate) fn remote_fingerprint_script(dir: &str) -> String {
     format!(
-        r#"cd {} || exit 97; top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 96; cd "$top" || exit 97; printf '%s\0' "$top"; t=$(mktemp) || exit 98; trap 'rm -f "$t"' EXIT; git --no-optional-locks status --porcelain=v1 -z --untracked-files=all --ignore-submodules=dirty >"$t" 2>/dev/null || exit 96; cat "$t"; printf '\0MAVI_STAT\0'; xargs -0 sh -c 'for e; do printf "%s\0" "${{e#???}}"; done' sh <"$t" | {{ if stat --version >/dev/null 2>&1; then xargs -0 stat --printf '%s %.9Y %n\0' -- 2>/dev/null; else xargs -0 sh -c 'for p; do s=$(stat -f "%z %m" -- "$p" 2>/dev/null) && printf "%s %s\0" "$s" "$p"; done' sh; fi; }}; exit 0"#,
+        r#"cd {} || exit 97; top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 96; cd "$top" || exit 97; printf '%s\0' "$top"; t=$(mktemp) || exit 98; trap 'rm -f "$t"' EXIT; git --no-optional-locks status --porcelain=v1 -z --untracked-files=all --ignore-submodules=dirty >"$t" 2>/dev/null || exit 96; cat "$t"; printf '\0MAVI_STAT\0'; xargs -0 sh -c 'for e; do printf "%s\0" "${{e#???}}"; done' sh <"$t" | {{ if stat --version >/dev/null 2>&1; then xargs -0 stat --printf '%s %.9Y %n\0' -- 2>/dev/null; elif stat -c %s . >/dev/null 2>&1; then xargs -0 sh -c 'for p; do s=$(stat -c "%s %Y" -- "$p" 2>/dev/null) && printf "%s %s\0" "$s" "$p"; done' sh; else xargs -0 sh -c 'for p; do s=$(stat -f "%z %m" -- "$p" 2>/dev/null) && printf "%s %s\0" "$s" "$p"; done' sh; fi; }}; exit 0"#,
         quoted_dir(dir)
     )
 }
@@ -253,10 +255,15 @@ const REMOTE_STATUS_DEADLINE: Duration = Duration::from_secs(20);
 
 /// The POSIX script [`remote_fingerprint`] runs: [`PROBE_SCRIPT_MARK_REPO`]
 /// alone when `dir` is not in a Git repository, else
-/// [`remote_fingerprint_script`]'s output.
+/// [`remote_fingerprint_script`]'s output. It reads the profile and the
+/// user-local install directories first, as the probe does, so it finds the
+/// same `git` the probe found. Only Git's own "not a git repository" answer
+/// (read in the C locale) means no repository: a missing `git` exits 94 and any
+/// other refusal (an unsafe owner, a broken repository) exits 96, so a check
+/// that could not run is never reported as a directory outside Git.
 pub(crate) fn remote_fingerprint_or_no_repo_script(dir: &str) -> String {
     format!(
-        "cd {} 2>/dev/null || exit 97; git rev-parse --git-dir >/dev/null 2>&1 || {{ printf {PROBE_SCRIPT_MARK_REPO}; exit 0; }}; {}",
+        r#"cd {} 2>/dev/null || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; command -v git >/dev/null 2>&1 || exit 94; if ! e=$(git rev-parse --git-dir 2>&1 >/dev/null); then case "$e" in *"not a git repository"*) printf {PROBE_SCRIPT_MARK_REPO}; exit 0 ;; *) exit 96 ;; esac; fi; {}"#,
         quoted_dir(dir),
         remote_fingerprint_script(dir)
     )
@@ -982,6 +989,9 @@ mod tests {
         assert!(patch.is_empty());
         let (code, _) = diff(&format!("{top}-sibling/a b.txt"));
         assert_eq!(code, Some(95));
+        // A path is literal: `:/` names no file, not the whole repository.
+        let (_, patch) = diff(":/");
+        assert!(!patch.contains("diff --git"), "{patch}");
         // Nor through a symbolic link to a directory outside it, by either path.
         let outside = base.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
@@ -1009,6 +1019,92 @@ mod tests {
             .map(|m| m.path)
             .collect();
         assert_eq!(moved, vec![format!("{top}/renamed")]);
+    }
+
+    /// A fixture repository with one modified file, for the failure tests.
+    #[cfg(unix)]
+    fn modified_fixture(base: &std::path::Path) -> std::path::PathBuf {
+        let root = base.join("repo");
+        std::fs::create_dir(&root).unwrap();
+        fixture_git(&root, &["init", "-q"]);
+        crate::test_support::trust_repo(&root);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        fixture_git(&root, &["add", "-A"]);
+        fixture_git(&root, &["commit", "-qm", "init"]);
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        root
+    }
+
+    /// A HOME whose `~/.local/bin` (which the remote scripts put first on
+    /// PATH, as they do on a host) holds `program` as the given script.
+    #[cfg(unix)]
+    fn home_with(base: &std::path::Path, program: &str, script: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let home = base.join(format!("home-{program}"));
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = bin.join(program);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        home
+    }
+
+    /// A check that could not run is never read as one that ran: a `git` that
+    /// refuses the repository is not "outside Git", and a `stat` that fails on
+    /// every path is not a worktree with no sizes. Both fail the reading, so the
+    /// turn says its changes could not be listed.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_or_stat_that_cannot_run_fails_the_fingerprint() {
+        let base = tempfile::tempdir().unwrap();
+        let root = modified_fixture(base.path());
+        let dir = root.to_str().unwrap();
+
+        let refusing = home_with(
+            base.path(),
+            "git",
+            "echo 'fatal: detected dubious ownership in repository' >&2; exit 128",
+        );
+        let out = run_script(&remote_fingerprint_or_no_repo_script(dir), Some(&refusing));
+        assert_eq!(out.status.code(), Some(96), "{:?}", out);
+        assert!(parse_remote_fingerprint_answer(false, &out.stdout, false).is_err());
+
+        let failing = home_with(base.path(), "stat", "exit 1");
+        let out = run_script(&remote_fingerprint_or_no_repo_script(dir), Some(&failing));
+        assert!(out.status.success(), "{:?}", out);
+        let read = parse_remote_fingerprint_answer(true, &out.stdout, false);
+        assert_eq!(
+            read.unwrap_err(),
+            "Couldn't read file sizes on the host.".to_string()
+        );
+    }
+
+    /// A host whose `stat` takes `-c` but not `--version` (busybox, toybox)
+    /// gets sizes through `-c`; here a stand-in maps it onto the BSD `stat`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_busybox_stat_gives_sizes_through_dash_c() {
+        let base = tempfile::tempdir().unwrap();
+        let root = modified_fixture(base.path());
+        let busybox = home_with(
+            base.path(),
+            "stat",
+            r#"[ "$1" = -c ] || exit 1
+fmt=$(printf '%s' "$2" | sed 's/%s/%z/; s/%Y/%m/'); shift 2; [ "$1" = -- ] && shift
+exec /usr/bin/stat -f "$fmt" -- "$@""#,
+        );
+        let out = run_script(
+            &remote_fingerprint_or_no_repo_script(root.to_str().unwrap()),
+            Some(&busybox),
+        );
+        assert!(out.status.success(), "{:?}", out);
+        let print = parse_remote_fingerprint_answer(true, &out.stdout, false)
+            .unwrap()
+            .unwrap();
+        let top = std::fs::canonicalize(&root).unwrap();
+        let state = &print.paths[&format!("{}/a.txt", top.display())];
+        assert_eq!(state.len, Some(8));
+        assert!(state.mtime_ns.is_some() && !print.partial);
     }
 
     #[test]
