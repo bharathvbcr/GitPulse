@@ -243,7 +243,13 @@ pub fn is_port_listening(port: u16) -> bool {
         IpAddr::V6(Ipv6Addr::LOCALHOST),
     ]
     .into_iter()
-    .any(|ip| TcpStream::connect_timeout(&SocketAddr::new(ip, port), PROBE_TIMEOUT).is_ok())
+    .any(|ip| is_listening_at(ip, port))
+}
+
+/// Checks whether something accepts a TCP connection at `ip`:`port`, within
+/// one [`PROBE_TIMEOUT`].
+pub fn is_listening_at(ip: IpAddr, port: u16) -> bool {
+    TcpStream::connect_timeout(&SocketAddr::new(ip, port), PROBE_TIMEOUT).is_ok()
 }
 
 /// 64-bit FNV-1a, defined here so a port derived from a name does not depend on

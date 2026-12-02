@@ -473,6 +473,24 @@ import { adoptOutput } from "./tauriMocks";
       await wait(() => of("cmd_browser_go").length === 3, "the history commands");
       check("Back, forward and reload are sent in order", () => of("cmd_browser_go").map(c => c.args.to).join() === "back,forward,reload");
 
+      // ---- nothing answering ------------------------------------------------
+      await emit("browser-pane", { id, kind: "unreachable", url: "http://localhost:4000/x" });
+      await wait(() => session().querySelector("[data-testid=browser-session-error]"), "the unreachable notice");
+      check("A page nothing answers at says so, naming where", () => session().querySelector("[data-testid=browser-session-error]").textContent.includes("Nothing is answering at localhost:4000"));
+      const navigatesBefore = of("cmd_browser_navigate").length;
+      const goesBefore = of("cmd_browser_go").length;
+      session().querySelector("[data-testid=browser-session-retry]").click();
+      await wait(() => of("cmd_browser_navigate").length === navigatesBefore + 1, "the address loaded again");
+      check("Retry after nothing answered loads the address again, not a history reload", () => of("cmd_browser_navigate").at(-1).args.url === "http://localhost:4000/x" && of("cmd_browser_go").length === goesBefore);
+      check("Loading again clears the notice", () => !session().querySelector("[data-testid=browser-session-error]"));
+      await emit("browser-pane", { id, kind: "unreachable", url: "http://localhost:4000/x" });
+      await wait(() => session().querySelector("[data-testid=browser-session-error]"), "the notice again");
+      byLabel("Reload").click();
+      await wait(() => of("cmd_browser_navigate").length === navigatesBefore + 2, "the toolbar reload to load again");
+      check("The toolbar's Reload does the same", () => of("cmd_browser_go").length === goesBefore);
+      await emit("browser-pane", { id, kind: "loading", url: "http://localhost:4000/x" });
+      await emit("browser-pane", { id, kind: "loaded", url: "http://localhost:4000/x" });
+
       // ---- placement ---------------------------------------------------------
       host().setWidth(700);
       await wait(() => sameRect(of("cmd_browser_set_bounds").at(-1)?.args.bounds ?? { x: -1, y: -1, width: -1, height: -1 }, placeholder().getBoundingClientRect()), "new bounds after a resize");

@@ -279,6 +279,22 @@ address — `localhost:5173`, a bare port such as `3000`, or a full
   (another link, or a session that cannot open, still goes to your system
   browser). **↗** in the address bar opens the current address in your system
   browser.
+- **The Preview chip names a server this terminal runs.** When the terminal's
+  own processes listen on a local port (a dev server it started), its status
+  strip shows **Preview :port**, which opens that page in a browser session
+  beside it; **×** hides it for that address. An address printed in the output
+  only chooses which port and path to offer: no chip appears until the session
+  is listening there, so an agent quoting `localhost:5173`, a log line or a
+  server that has stopped puts none up. A shown chip is checked again when a command
+  finishes and every 15 seconds (not while dismissed), and comes down after two
+  checks in a row find its port closed. Output replayed when you reopen a
+  session is not read for addresses. A server outside the terminal's processes (a container,
+  a tmux server) gets no chip; type its address instead.
+- **Nothing answering is said.** A page opened or loaded at an address nothing
+  listens on says so instead of staying blank (the web view reports no failed
+  load, so the session checks the port first); **Reload** loads the address
+  again once the server is up. A server that answers with an error page shows
+  that page.
 - **Agents can open one.** An agent calls the `waylode_browser_open` (legacy alias `gitpulse_browser_open`) MCP tool
   with a trusted repository and a local address; Waylode comes to the front,
   opens that repository and its dock, and shows the page — reusing, and

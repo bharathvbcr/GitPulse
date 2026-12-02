@@ -161,6 +161,7 @@ export type PageEvent =
   | { id: string; kind: "loaded"; url: string }
   | { id: string; kind: "title"; title: string }
   | { id: string; kind: "refused"; url: string }
+  | { id: string; kind: "unreachable"; url: string }
   | { id: string; kind: "terminated" };
 
 export type HistoryStep = "back" | "forward" | "reload";
@@ -208,6 +209,21 @@ export const browserIpc = {
     }),
 };
 
+/**
+ * What the pane says when nothing answered at `url` (an `unreachable` page
+ * event): the server is not running, or no longer is. Without it the pane is
+ * blank, since the web view reports no failed load.
+ */
+export function unreachableMessage(url: string): string {
+  let where = url;
+  try {
+    where = new URL(url).host || url;
+  } catch {
+    // Not a URL the parser takes: name it as given.
+  }
+  return `Nothing is answering at ${where.slice(0, 200)}. Start the server, then reload.`;
+}
+
 /** The longest page text taken from an event; the backend caps it too. */
 const MAX_EVENT_TEXT = 2048;
 
@@ -224,7 +240,8 @@ export function parsePageEvent(payload: unknown): PageEvent | null {
   switch (raw.kind) {
     case "loading":
     case "loaded":
-    case "refused": {
+    case "refused":
+    case "unreachable": {
       const url = text(raw.url);
       return url === null ? null : { id, kind: raw.kind, url };
     }
@@ -241,6 +258,15 @@ export function parsePageEvent(payload: unknown): PageEvent | null {
 
 const handlers = new Map<string, (event: PageEvent) => void>();
 let listening: Promise<UnlistenFn> | null = null;
+
+/**
+ * Resolves once the app-wide page-event listener is registered. A load must
+ * wait for it: the backend can say a page is unreachable within microseconds
+ * of being asked, before a listener registered on the same tick is in place.
+ */
+export async function pageEventsReady(): Promise<void> {
+  await listening?.catch(() => undefined);
+}
 
 /**
  * Calls `handler` with session `id`'s page events until the returned function
