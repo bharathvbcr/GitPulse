@@ -28,7 +28,9 @@ use super::sleep_guard::{SleepGuardError, SleepGuarding};
 use super::store::{
     awake_dir, clear_state, load_state, quarantine_unreadable_session, save_state, StoreError,
 };
-use crate::desktop::launch_agent::{self, Registration};
+#[cfg(any(target_os = "macos", test))]
+use crate::desktop::launch_agent;
+use crate::desktop::launch_agent::Registration;
 use crate::ipc_error::CommandError;
 use crate::sysload::{HostSample, Power, Reading, Sensor, Thermal};
 use std::path::{Path, PathBuf};
@@ -729,7 +731,7 @@ pub fn run_backstop_transaction(
         ))
     };
 
-    let mut report = run_backstop_transaction_with(
+    let report = run_backstop_transaction_with(
         config_dir,
         battery_end_floor,
         force,
@@ -742,17 +744,21 @@ pub fn run_backstop_transaction(
         &signal_fn,
     );
     #[cfg(target_os = "macos")]
-    if report.outcome == BackstopOutcome::Recovered
-        && report.restored_sleep
-        && report
-            .trigger
-            .is_some_and(BackstopTrigger::sleeps_closed_lid)
-        && super::lid::mac::read_lid_state() == Some(super::model::LidReading::Closed)
-    {
-        if let Err(err) = super::lid::mac::ClosedLidSleep::sleep_with_retry() {
-            report.errors.push(err);
+    let report = {
+        let mut report = report;
+        if report.outcome == BackstopOutcome::Recovered
+            && report.restored_sleep
+            && report
+                .trigger
+                .is_some_and(BackstopTrigger::sleeps_closed_lid)
+            && super::lid::mac::read_lid_state() == Some(super::model::LidReading::Closed)
+        {
+            if let Err(err) = super::lid::mac::ClosedLidSleep::sleep_with_retry() {
+                report.errors.push(err);
+            }
         }
-    }
+        report
+    };
     report
 }
 

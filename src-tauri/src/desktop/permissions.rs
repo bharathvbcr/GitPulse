@@ -6,6 +6,7 @@
 //! system consent dialogs.
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};

@@ -482,6 +482,7 @@ where
 mod tests {
     use super::*;
     use crate::isolation::policy::{EgressPolicy, IsolationPosture, ResourceLimits};
+    #[cfg(target_os = "macos")]
     use crate::procguard::LockedSpawn as _;
 
     fn sample_spec(repo: &Path, common: &Path, ssh_dir: &Path) -> IsolationSpawnSpec {

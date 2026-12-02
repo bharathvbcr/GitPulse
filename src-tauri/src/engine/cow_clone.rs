@@ -24,7 +24,7 @@
 
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;

@@ -143,7 +143,14 @@ pub fn deliver_desktop_fallback(payload: &DesktopAlertPayload) -> FallbackDelive
     }
     let args = build_linux_notify_send_args(payload);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let cmd = crate::engine::process::build_capture_command("notify-send", &arg_refs, None, &[]);
+    let cmd = crate::engine::process::build_capture_command(
+        "notify-send",
+        &arg_refs,
+        None,
+        &[],
+        None,
+        None,
+    );
     match crate::engine::process::run_bounded_capped(
         cmd,
         "notify-send",
