@@ -1370,8 +1370,8 @@ fn command_text(command: &str, path: &str, quoted: Option<String>) -> String {
         Some(arg) => format!("`{command} {arg}`"),
         None => format!(
             "`{command} <path>` with <path> set to {path}, quoted by hand for their shell \
-             (the path holds a character cmd.exe or PowerShell expands inside quotes, so \
-             Waylode prints no line that would be read the same in both)"
+             (Waylode prints a runnable line only for a path whose every character \
+             cmd.exe and PowerShell are documented to read literally)"
         ),
     }
 }
@@ -1402,28 +1402,63 @@ fn terminal_arg(arg: &str) -> Option<String> {
 }
 
 /// A Windows path quoted the one way both `cmd.exe` and PowerShell read as the
-/// same single argument: bare when it holds only characters neither treats
-/// specially, and otherwise in double quotes. `None` when the path holds a
-/// character one of them expands inside double quotes (`%` in `cmd.exe`, `$`
-/// and a backtick in PowerShell) or a `"`: no quoting is literal in both
-/// (PowerShell's single quotes are characters of the path to `cmd.exe`, and
-/// `cmd.exe` has no quoting that stops `%NAME%`), so no line is safe to print.
+/// same single argument, or `None` when Waylode cannot show that they do.
+///
+/// An allowlist, not a denylist: a runnable line is printed only when every
+/// character is one both shells are documented to take literally.
+/// - Bare when the path is only ASCII letters, digits and `\ / : . - _`.
+/// - Otherwise in double quotes when every character is a letter or digit
+///   (any script: none is special to either shell) or one of
+///   `space ( ) [ ] { } ' & , + = @ # ~`. PowerShell's language specification
+///   (chapter 2, `expandable-string-part`) makes only `$`, a backtick and a
+///   double-quote-character special inside an expandable string, and its
+///   double-quote-characters are `"` and the curly U+201C, U+201D and U+201E, so
+///   a path holding `”` would end the string early. `cmd.exe` lists the
+///   characters above as the ones quotation marks protect, and still expands
+///   `%NAME%` (and `!NAME!` under delayed expansion) inside them.
+/// - `None` for anything else, for a path that ends in `\` (before the closing
+///   quote the C runtime's argument parsing reads `\"` as a literal quote), and
+///   for one that starts with `-` (an option, not a path).
 ///
 /// String logic, so the rules are tested on every host.
 #[cfg(any(windows, test))]
 fn windows_terminal_arg(arg: &str) -> Option<String> {
-    if arg.chars().any(|c| matches!(c, '%' | '$' | '`' | '"')) {
+    if arg.is_empty() || arg.starts_with('-') {
         return None;
     }
-    let bare = !arg.is_empty()
-        && arg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '-' | '_'));
-    Some(if bare {
-        arg.to_owned()
-    } else {
-        format!("\"{arg}\"")
-    })
+    let bare = arg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '-' | '_'));
+    if bare {
+        return Some(arg.to_owned());
+    }
+    let literal_in_quotes = |c: char| {
+        c.is_alphanumeric()
+            || matches!(
+                c,
+                ' ' | '\\'
+                    | '/'
+                    | ':'
+                    | '.'
+                    | '-'
+                    | '_'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '\''
+                    | '&'
+                    | ','
+                    | '+'
+                    | '='
+                    | '@'
+                    | '#'
+                    | '~'
+            )
+    };
+    (arg.chars().all(literal_in_quotes) && !arg.ends_with('\\')).then(|| format!("\"{arg}\""))
 }
 
 /// How a person trusts `checkout` in this build, as the start of a sentence:
@@ -3128,7 +3163,35 @@ mod tests {
         );
         assert_eq!(quoted(r"C:\a&b"), r#""C:\a&b""#);
         assert_eq!(quoted("C:\\it's"), r#""C:\it's""#);
-        assert_eq!(quoted(""), r#""""#);
+        assert_eq!(
+            quoted(r"C:\Users\José\répo (2) [x]"),
+            r#""C:\Users\José\répo (2) [x]""#
+        );
+        assert_eq!(quoted(r"C:\"), r"C:\");
+    }
+
+    /// Only characters both shells are documented to read literally inside
+    /// double quotes get a runnable line. Before this, PowerShell's curly
+    /// double quotes passed the old denylist, so `x” ; Remove-Item ~ ; ”y` was
+    /// printed inside `"..."` and the `”` ended the string; and a quoted path
+    /// ending in `\` printed `\"`, which the C runtime reads as a literal quote.
+    #[test]
+    fn a_windows_path_is_quoted_only_from_an_allowlist() {
+        for path in [
+            r"C:\src\x” ; Remove-Item -Recurse ~ ; ”y",
+            r"C:\src\a“b",
+            r"C:\src\a„b",
+            r"C:\src\my repo\",
+            r"C:\src\a!b c",
+            r"C:\src\a^b c",
+            r"C:\src\a|b",
+            r"C:\src\a<b",
+            "C:\\src\\tab\there",
+            "-rf",
+            "",
+        ] {
+            assert_eq!(windows_terminal_arg(path), None, "{path:?}");
+        }
     }
 
     /// A path a shell would expand inside double quotes gets no runnable line.
