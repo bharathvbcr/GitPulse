@@ -15,12 +15,14 @@ function anchor(top: number, left = 400, width = 28, height = 24): TipRect {
 }
 
 describe("preferredTipSide", () => {
-  it("treats anything other than above as below", () => {
-    for (const value of [null, undefined, "", "  ", "below", "ABOVE", "left", "above "]) {
-      expect(preferredTipSide(value)).toBe(value?.trim() === "above" ? "above" : "below");
+  it("reads above and beside, and treats anything else as below", () => {
+    for (const value of [null, undefined, "", "  ", "below", "ABOVE", "BESIDE", "left", "above ", " beside"]) {
+      const trimmed = value?.trim();
+      expect(preferredTipSide(value)).toBe(trimmed === "above" || trimmed === "beside" ? trimmed : "below");
     }
     expect(preferredTipSide("above")).toBe("above");
     expect(preferredTipSide("  above  ")).toBe("above");
+    expect(preferredTipSide("beside")).toBe("beside");
   });
 });
 
@@ -71,7 +73,7 @@ describe("placeTooltipBubble", () => {
 
   it("stays finite and on-screen for degenerate geometry", () => {
     const bad = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -50, 0];
-    const sides: TipSide[] = ["above", "below"];
+    const sides: TipSide[] = ["above", "below", "beside"];
     for (const n of bad) {
       for (const side of sides) {
         const placed = placeTooltipBubble(
@@ -115,6 +117,64 @@ describe("placeTooltipBubble", () => {
           if (fitsBelow || fitsAbove) {
             expect(tipCoversAnchor(placed, box, { width: 160, height: bubbleHeight })).toBe(false);
           }
+        }
+      }
+    }
+  });
+});
+
+describe("placeTooltipBubble beside a menu", () => {
+  // A header flyout's section rows: the anchor is the flyout's horizontal
+  // extent over the hovered row's height. Below the row, a guide card lands on
+  // the rows under it; beside the flyout it covers none of them.
+  const CARD = { width: 288, height: 190 };
+  const band = (left: number, top: number): TipRect => ({ left, top, width: 248, height: 28 });
+
+  it("opens to the right of the menu, level with the hovered row", () => {
+    const box = band(100, 60);
+    const placed = placeTooltipBubble(box, CARD, VIEW, "beside");
+    expect(placed.side).toBe("beside");
+    expect(placed.left).toBe(box.left + box.width + 8);
+    expect(placed.top).toBe(box.top);
+    expect(tipCoversAnchor(placed, box, CARD)).toBe(false);
+  });
+
+  it("opens to the left when the menu is at the right edge", () => {
+    const box = band(VIEW.width - 260, 60);
+    const placed = placeTooltipBubble(box, CARD, VIEW, "beside");
+    expect(placed.side).toBe("beside");
+    expect(placed.left + CARD.width).toBe(box.left - 8);
+    expect(tipCoversAnchor(placed, box, CARD)).toBe(false);
+  });
+
+  it("stays on screen beside a row near the bottom of the window", () => {
+    const box = band(100, VIEW.height - 40);
+    const placed = placeTooltipBubble(box, CARD, VIEW, "beside");
+    expect(placed.top + CARD.height).toBeLessThanOrEqual(VIEW.height - 8);
+    expect(tipCoversAnchor(placed, box, CARD)).toBe(false);
+  });
+
+  it("takes the roomier side and stays on screen when neither side fits", () => {
+    const narrow = { width: 500, height: 600 };
+    const box = band(60, 60);
+    const placed = placeTooltipBubble(box, CARD, narrow, "beside");
+    expect(placed.left).toBeGreaterThanOrEqual(8);
+    expect(placed.left + CARD.width).toBeLessThanOrEqual(narrow.width - 8);
+    expect(placed.top).toBeGreaterThanOrEqual(8);
+    // The control: more room lies right of this menu (500 - 308 = 192) than
+    // left of it (60), so the card is pushed as far right as the window lets it.
+    expect(placed.left).toBe(narrow.width - CARD.width - 8);
+  });
+
+  it("does not cover the menu whenever either side fits", () => {
+    for (const left of [0, 40, 300, 600, 900, 944]) {
+      for (const top of [8, 200, 600, 770]) {
+        const box = band(left, top);
+        const placed = placeTooltipBubble(box, CARD, VIEW, "beside");
+        const fitsRight = box.left + box.width + 8 + CARD.width <= VIEW.width - 8;
+        const fitsLeft = box.left - 8 - CARD.width >= 8;
+        if (fitsRight || fitsLeft) {
+          expect(tipCoversAnchor(placed, box, CARD), `left ${left} top ${top}`).toBe(false);
         }
       }
     }

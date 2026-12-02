@@ -2,16 +2,22 @@
   import { tick } from "svelte";
   import { get } from "svelte/store";
   import { hostPlatform } from "../stores/platformStore";
+  import { repoStore } from "../stores/repoStore";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { featureStore } from "../features/featureStore";
   import {
+    anchorControlsPopup,
     anchorOwnsOpenPopup,
     remigrateTitle,
+    TIP_WARM_WINDOW_MS,
     tipGuideOf,
+    tipShowDelay,
     tipTextOf,
     TOOLTIP_ANCHOR_SELECTOR,
     tooltipAnchorFromTarget,
   } from "../dom/tipText";
   import { placeTooltipBubble, preferredTipSide } from "../dom/tipPlace";
-  import { destinationGuide, type DestinationGuide } from "../views/viewGuide";
+  import { destinationGuide, type DestinationGuide, type GuideContext } from "../views/viewGuide";
   import { LAYERS } from "../ui/layers";
   import ViewGuideCard from "./ViewGuideCard.svelte";
 
@@ -41,7 +47,6 @@
    * prefers-reduced-motion).
    */
 
-  const SHOW_DELAY_MS = 350;
   const FOCUS_DELAY_MS = 120;
 
   let visible = $state(false);
@@ -54,6 +59,20 @@
 
   let activeEl: HTMLElement | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  /** Until when a hovered anchor's tip follows the pointer (`tipShowDelay`). */
+  let warmUntil = 0;
+
+  /** The app as the header shows it, so a guide card matches the bar it is on. */
+  function guideContext(): GuideContext {
+    const repo = get(repoStore);
+    return {
+      activeView: repo.activeTab,
+      disabled: get(featureStore).disabled,
+      hiddenSections: get(interfaceStore).hiddenSections,
+      viewSections: repo.viewSections,
+      conflictedCount: repo.conflictedCount,
+    };
+  }
 
   /** The tooltip text for an element, migrating a native `title` if present. */
   function anchorOf(target: EventTarget | null): HTMLElement | null {
@@ -79,13 +98,23 @@
 
   function reveal() {
     if (!activeEl || !bubble) return;
+    if (!activeEl.isConnected) {
+      hide();
+      return;
+    }
     const rect = activeEl.getBoundingClientRect();
     const box = bubble.getBoundingClientRect();
+    const band = activeEl.closest("[data-tip-place]");
+    const side = preferredTipSide(band?.getAttribute("data-tip-place"));
+    // Beside a menu, the bubble clears the whole menu, not only the row: a row
+    // is inset in its panel, and clearing the row alone puts the card over
+    // the panel's edge. It stays level with the row the reader is on.
+    const across = side === "beside" && band ? band.getBoundingClientRect() : rect;
     const next = placeTooltipBubble(
-      { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      { left: across.left, top: rect.top, width: across.width, height: rect.height },
       { width: box.width, height: box.height },
       { width: window.innerWidth, height: window.innerHeight },
-      preferredTipSide(activeEl.closest("[data-tip-place]")?.getAttribute("data-tip-place")),
+      side,
     );
     left = next.left;
     top = next.top;
@@ -96,13 +125,15 @@
     hide();
     activeEl = el;
     const key = tipGuideOf(el);
-    guide = key ? destinationGuide(key, get(hostPlatform).os) : null;
+    guide = key ? destinationGuide(key, get(hostPlatform).os, guideContext()) : null;
     text = guide ? "" : tipTextOf(el);
     if (!guide && !text.trim()) return;
     timer = setTimeout(() => {
       // Decided when the delay ends, not when the pointer arrived: a pill that
-      // opens its menu on pointer-enter is expanded by now.
-      if (anchorOwnsOpenPopup(el)) { hide(); return; }
+      // opens its menu on pointer-enter is expanded by now. An anchor removed
+      // meanwhile (a flyout row when its flyout closes) fires no mouseout, and
+      // would place the bubble at (0, 0) beside nothing.
+      if (!el.isConnected || anchorOwnsOpenPopup(el)) { hide(); return; }
       visible = true;
       placed = false;
       void tick().then(reveal);
@@ -118,7 +149,13 @@
   function onMouseOver(event: MouseEvent) {
     const el = anchorOf(event.target);
     if (!el || el === activeEl) return;
-    scheduleShow(el, SHOW_DELAY_MS);
+    scheduleShow(el, tipShowDelay(performance.now(), warmUntil, anchorControlsPopup(el)));
+  }
+
+  /** Hides a tip the pointer left; if one was showing, the next one follows quickly. */
+  function cool() {
+    if (visible) warmUntil = performance.now() + TIP_WARM_WINDOW_MS;
+    hide();
   }
 
   function onMouseOut(event: MouseEvent) {
@@ -127,7 +164,7 @@
     if (related instanceof Element && related.closest(TOOLTIP_ANCHOR_SELECTOR) === activeEl) {
       return;
     }
-    hide();
+    cool();
   }
 
   function onFocusIn(event: FocusEvent) {
@@ -141,10 +178,12 @@
   }
 
   function onDismiss() {
+    warmUntil = 0;
     hide();
   }
 
   function onScrollCapture() {
+    warmUntil = 0;
     // Any scroll anywhere (including nested lists) invalidates the anchor.
     if (visible || timer !== undefined) hide();
   }
@@ -159,6 +198,12 @@
       for (const record of records) {
         const el = record.target;
         if (!(el instanceof HTMLElement)) continue;
+        if (record.attributeName === "aria-expanded") {
+          // The anchor opened its own popup after its tip showed (a quick tip
+          // beats a pill that opens its menu on pointer-enter): the popup wins.
+          if (el === activeEl && anchorOwnsOpenPopup(el)) hide();
+          continue;
+        }
         const next = remigrateTitle(el);
         if (next === null || el !== activeEl || guide) continue;
         if (!next.trim()) {
@@ -169,7 +214,20 @@
         if (visible) void tick().then(reveal);
       }
     });
-    observer.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ["title"] });
+    observer.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ["title", "aria-expanded"] });
+    return () => observer.disconnect();
+  });
+
+  // A showing bubble whose anchor leaves the document goes with it. Removal
+  // fires no mouseout or focusout: a view switch from the keyboard closes the
+  // header flyout under a resting pointer, and its card stayed over the pane
+  // until some other anchor was hovered. Watched only while a bubble shows.
+  $effect(() => {
+    if (!visible) return;
+    const observer = new MutationObserver(() => {
+      if (activeEl && !activeEl.isConnected) hide();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
     return () => observer.disconnect();
   });
 

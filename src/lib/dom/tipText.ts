@@ -20,6 +20,37 @@ export interface TooltipPointerTarget extends TipHost {
   closest(selectors: string): unknown;
 }
 
+/** How long a pointer rests on an anchor before its tip shows. */
+export const TIP_SHOW_DELAY_MS = 350;
+/** The wait for the next tip while the pointer reads along a row of them. */
+export const TIP_WARM_DELAY_MS = 60;
+/** How long after a tip goes the next one still counts as "along the row". */
+export const TIP_WARM_WINDOW_MS = 600;
+
+/**
+ * The wait before a hovered anchor's tip shows. The first tip waits out the
+ * full delay; one hovered soon after a showing tip was left follows the
+ * pointer, the way the platform's own tooltips do, so reading a flyout's rows
+ * or a toolbar does not cost a full delay per control. Anything not a finite
+ * "still warm" answer, and any control that opens a popup, waits the full delay.
+ */
+export function tipShowDelay(now: number, warmUntil: number, controlsPopup = false): number {
+  return !controlsPopup && Number.isFinite(now) && Number.isFinite(warmUntil) && now < warmUntil
+    ? TIP_WARM_DELAY_MS
+    : TIP_SHOW_DELAY_MS;
+}
+
+/**
+ * Whether the control opens a popup of its own (a menu, a flyout, a
+ * disclosure). Such a control always waits the full delay: a quick follow-on
+ * tip could show before a menu that opens on pointer-enter after its own
+ * delay, and then sit over it.
+ */
+export function anchorControlsPopup(el: Pick<TipHost, "getAttribute">): boolean {
+  const popup = el.getAttribute("aria-haspopup");
+  return (popup !== null && popup !== "false") || el.getAttribute("aria-expanded") !== null;
+}
+
 /**
  * Whether the control already has its own popup open (`aria-expanded="true"`).
  * A tooltip on such a control sits on top of the menu or popover it opened,

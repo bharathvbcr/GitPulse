@@ -8,9 +8,13 @@
  * the preferred one does not fit. When neither fits, the side with more free
  * pixels wins and the box is clamped inside the viewport. Every non-finite
  * input fails closed to a finite on-screen coordinate.
+ *
+ * `beside` is for rows stacked in a menu: the bubble opens to the right of
+ * the anchor (the left when the right has no room), level with its top, so it
+ * covers none of the rows under the one being read.
  */
 
-export type TipSide = "above" | "below";
+export type TipSide = "above" | "below" | "beside";
 
 export interface TipRect {
   left: number;
@@ -33,7 +37,23 @@ function finite(value: number, fallback = 0): number {
 }
 
 export function preferredTipSide(value: string | null | undefined): TipSide {
-  return value?.trim() === "above" ? "above" : "below";
+  const side = value?.trim();
+  return side === "above" || side === "beside" ? side : "below";
+}
+
+/**
+ * Left edge of a bubble placed beside the anchor: right of it when that fits,
+ * else left of it when that fits, else on whichever side has more room, then
+ * clamped inside the viewport.
+ */
+function besideLeft(ax: number, aw: number, bw: number, vw: number, maxLeft: number): number {
+  const right = ax + aw + GAP;
+  const left = ax - bw - GAP;
+  const fitsRight = right + bw <= vw - MARGIN;
+  const fitsLeft = left >= MARGIN;
+  const raw = fitsRight ? right : fitsLeft ? left : vw - (ax + aw) >= ax ? right : left;
+  const clamped = Math.min(Math.max(MARGIN, finite(raw, MARGIN)), maxLeft);
+  return Number.isFinite(clamped) ? clamped : MARGIN;
 }
 
 export function placeTooltipBubble(
@@ -62,18 +82,23 @@ export function placeTooltipBubble(
   const fitsBelow = fits(belowTop);
   const fitsAbove = fits(aboveTop);
 
+  if (prefer === "beside") {
+    const top = Math.min(Math.max(MARGIN, ay), maxTop);
+    return {
+      left: besideLeft(ax, aw, bw, vw, maxLeft),
+      top: Number.isFinite(top) ? top : MARGIN,
+      side: "beside",
+    };
+  }
+
   // A toolbar asks for "above" because the document starts immediately under
   // the control. When the viewport has no room above, dropping below covers
   // that document. Sit beside the control, in its own band, instead.
   if (prefer === "above" && !fitsAbove) {
-    const besideLeft = ax + aw + GAP;
-    const fitsRight = besideLeft + bw <= vw - MARGIN;
-    const rawLeft = fitsRight ? besideLeft : ax - bw - GAP;
-    const left = Math.min(Math.max(MARGIN, finite(rawLeft, MARGIN)), maxLeft);
     const bandTop = Math.max(MARGIN, Math.min(ay + (ah - bh) / 2, ay + ah - bh));
     const top = Math.min(Math.max(MARGIN, finite(bandTop, MARGIN)), maxTop);
     return {
-      left: Number.isFinite(left) ? left : MARGIN,
+      left: besideLeft(ax, aw, bw, vw, maxLeft),
       top: Number.isFinite(top) ? top : MARGIN,
       side: "above",
     };

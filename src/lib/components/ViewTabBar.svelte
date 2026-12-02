@@ -44,7 +44,9 @@
    * - Hover has one meaning. A collapsed pill's flyout already says what the
    *   view is, so that pill carries no destination guide of its own; a guide
    *   card opening over the flyout would be two popups for one gesture. The
-   *   section icons keep theirs.
+   *   section icons keep theirs, and so do the flyout's section rows: hovering
+   *   a row is a second gesture, and its card opens beside the flyout
+   *   (`data-tip-place="beside"`) so it covers none of the other rows.
    * - The keyboard does not need the flyout. Left/Right move between views
    *   (selection follows focus, as before) and Down enters the active view's
    *   sections; the flyout is a pointer shortcut to destinations the keyboard
@@ -339,6 +341,7 @@
     use:portal={"body"}
     use:popover={flyoutPlacement} out:popoverExit
     data-view-flyout={view}
+    data-tip-place="beside"
     role="group"
     aria-label="{item?.label ?? view} sections"
     onpointerenter={onFlyoutEnter}
@@ -358,11 +361,19 @@
     {#each enabledSections(view) as section (section.id)}
       {@const SectionIcon = sectionIcon(view, section.id)}
       {@const flag = sectionAttention(view, section.id, attention)}
+      {@const sectionGuideKey = tipGuideKey(view, section.id)}
+      {@const sectionGuide = destinationGuide(sectionGuideKey)}
+      {@const sectionDescId = `${tipGuideDescId(sectionGuideKey)}-flyout`}
+      {#if sectionGuide}
+        <span class="sr-only" id={sectionDescId}>{sectionGuide.summary}</span>
+      {/if}
       <button
         type="button"
         class="gp-view-flyout-item"
         data-section={section.id}
         data-remembered={section.id === remembered ? "true" : "false"}
+        data-tip-guide={sectionGuideKey}
+        aria-describedby={sectionGuide ? sectionDescId : undefined}
         onclick={() => selectTab(view, section.id)}
       >
         <SectionIcon size={13} class="shrink-0 text-textMuted" aria-hidden="true" />

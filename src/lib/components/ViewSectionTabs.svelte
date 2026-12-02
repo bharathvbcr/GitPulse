@@ -27,7 +27,8 @@
    * Only the ACTIVE view's sections render here, and they are real tabs: each
    * points at the `ViewSectionPanel` that exists for it, and the panel points
    * back. A hovered view's sections are in the header's flyout as plain
-   * buttons, because their panels do not exist until that view opens.
+   * buttons, because their panels do not exist until that view opens; they
+   * carry the same destination guides these tabs do.
    *
    * Icons with the active section's label: the label says where the reader
    * is, the icons say what else is here, and each icon's destination guide

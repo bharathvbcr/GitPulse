@@ -1,7 +1,8 @@
 import type { HostOS } from "../platform";
 import { isViewTab, type ViewTab } from "../repos/persist";
-import { VIEW_REGISTRY, sectionsFor } from "./viewRegistry";
-import { sectionAccelerator, viewAccelerator } from "./viewShortcuts";
+import { activeSectionFor, VIEW_REGISTRY, sectionsFor } from "./viewRegistry";
+import { sectionChord, viewAccelerator } from "./viewShortcuts";
+import { visibleSectionsFor } from "./viewVisibility";
 
 /**
  * Glanceable destination cards for the header and section bars.
@@ -52,16 +53,54 @@ export function parseTipGuideKey(
   return { view, section };
 }
 
+/** What the app looks like right now, so a card matches the header it is on. */
+export interface GuideContext {
+  /** The open view. Unknown means no section chord is printed. */
+  readonly activeView?: ViewTab | null;
+  /** Settings → Features ids that are off. */
+  readonly disabled?: readonly string[];
+  /** Settings → Views hidden sections (`"<view>:<section>"`). */
+  readonly hiddenSections?: readonly string[];
+  /** The section each view was last left on. */
+  readonly viewSections?: Readonly<Record<string, string>>;
+  /** Files still carrying conflict markers (pins Work → Overview). */
+  readonly conflictedCount?: number;
+}
+
 /**
  * The card for a `data-tip-guide` key, or null when the key names nothing
  * this build still offers.
+ *
+ * A section's ⌥ digit selects that position in whichever view is open, so it
+ * is on the card only when `context.activeView` is the section's own view. The
+ * header flyout shows the sections of views that are not open, where the digit
+ * would land on the open view's section instead. The digit is counted the way
+ * the key handler counts it (`sectionChord`), and the chips are the sections
+ * the header lists, plus the card's own.
  */
-export function destinationGuide(key: string, os: HostOS = "macos"): DestinationGuide | null {
+export function destinationGuide(
+  key: string,
+  os: HostOS = "macos",
+  context: GuideContext = {},
+): DestinationGuide | null {
   const parsed = parseTipGuideKey(key);
   if (!parsed) return null;
   const { view, section } = parsed;
   const registration = VIEW_REGISTRY[view];
+  const disabled = context.disabled ?? [];
+  const listed = new Set(
+    visibleSectionsFor(
+      view,
+      context.hiddenSections ?? [],
+      {
+        activeSection: activeSectionFor(view, context.viewSections ?? {}),
+        conflictedCount: context.conflictedCount ?? 0,
+      },
+      disabled,
+    ).map((entry) => entry.id),
+  );
   const sections = sectionsFor(view);
+  const mapped = sections.filter((entry) => listed.has(entry.id) || entry.id === section);
   if (!section) {
     return {
       key,
@@ -70,15 +109,14 @@ export function destinationGuide(key: string, os: HostOS = "macos"): Destination
       title: registration.label,
       summary: registration.summary,
       shortcut: viewAccelerator(view, os),
-      chips: sections.map((entry) => ({
+      chips: mapped.map((entry) => ({
         id: entry.id,
         label: entry.label,
         active: false,
       })),
     };
   }
-  const index = sections.findIndex((entry) => entry.id === section);
-  const found = sections[index];
+  const found = sections.find((entry) => entry.id === section);
   if (!found) return null;
   return {
     key,
@@ -86,8 +124,8 @@ export function destinationGuide(key: string, os: HostOS = "macos"): Destination
     section,
     title: found.label,
     summary: found.summary,
-    shortcut: sectionAccelerator(index),
-    chips: sections.map((entry) => ({
+    shortcut: context.activeView === view ? sectionChord(view, section, disabled) : null,
+    chips: mapped.map((entry) => ({
       id: entry.id,
       label: entry.label,
       active: entry.id === section,

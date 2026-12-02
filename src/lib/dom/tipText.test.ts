@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { anchorOwnsOpenPopup, remigrateTitle, tipGuideOf, tipTextOf, tooltipAnchorFromTarget, type TipHost } from "./tipText";
+import {
+  anchorOwnsOpenPopup,
+  remigrateTitle,
+  TIP_SHOW_DELAY_MS,
+  TIP_WARM_DELAY_MS,
+  TIP_WARM_WINDOW_MS,
+  tipGuideOf,
+  tipShowDelay,
+  anchorControlsPopup,
+  tipTextOf,
+  tooltipAnchorFromTarget,
+  type TipHost,
+} from "./tipText";
 
 class FakeTipHost implements TipHost {
   attributes = new Map<string, string>();
@@ -229,5 +241,52 @@ describe("remigrateTitle", () => {
     const el = new FakeTipHost({ "data-tip-text": "Pin" });
     expect(remigrateTitle(el)).toBeNull();
     expect(el.getAttribute("data-tip-text")).toBe("Pin");
+  });
+});
+
+describe("tipShowDelay", () => {
+  // Reading a row of tips one after another: the first waits out the full
+  // delay, the next ones follow the pointer, as the platform's own tips do.
+  it("waits the full delay when no tip was just showing", () => {
+    expect(tipShowDelay(1_000, 0)).toBe(TIP_SHOW_DELAY_MS);
+  });
+
+  it("follows quickly while the last tip has only just gone", () => {
+    const warmUntil = 1_000 + TIP_WARM_WINDOW_MS;
+    expect(tipShowDelay(1_000, warmUntil)).toBe(TIP_WARM_DELAY_MS);
+    expect(tipShowDelay(warmUntil - 1, warmUntil)).toBe(TIP_WARM_DELAY_MS);
+  });
+
+  it("goes cold again once the window has passed", () => {
+    const warmUntil = 1_000 + TIP_WARM_WINDOW_MS;
+    expect(tipShowDelay(warmUntil, warmUntil)).toBe(TIP_SHOW_DELAY_MS);
+  });
+
+  it("stays a real wait for any input, and the warm one is shorter", () => {
+    for (const [now, until] of [[Number.NaN, 5], [5, Number.NaN], [Number.POSITIVE_INFINITY, 0], [0, Number.POSITIVE_INFINITY]]) {
+      const delay = tipShowDelay(now, until);
+      expect(delay === TIP_SHOW_DELAY_MS || delay === TIP_WARM_DELAY_MS).toBe(true);
+    }
+    expect(TIP_WARM_DELAY_MS).toBeLessThan(TIP_SHOW_DELAY_MS);
+    expect(TIP_WARM_DELAY_MS).toBeGreaterThan(0);
+  });
+});
+
+describe("tipShowDelay for a control that opens a popup", () => {
+  // A quick follow-on tip could show before such a control's menu opens and
+  // then sit over it; the full delay outlasts the menu's own open delay.
+  it("waits the full delay even while warm", () => {
+    expect(tipShowDelay(1_000, 1_000 + TIP_WARM_WINDOW_MS, true)).toBe(TIP_SHOW_DELAY_MS);
+    // The control: the same moment without a popup follows quickly.
+    expect(tipShowDelay(1_000, 1_000 + TIP_WARM_WINDOW_MS, false)).toBe(TIP_WARM_DELAY_MS);
+  });
+
+  it("recognises a popup owner by aria-haspopup or aria-expanded", () => {
+    const host = (attrs: Record<string, string>) => ({ getAttribute: (name: string) => attrs[name] ?? null });
+    expect(anchorControlsPopup(host({ "aria-haspopup": "menu" }))).toBe(true);
+    expect(anchorControlsPopup(host({ "aria-haspopup": "true" }))).toBe(true);
+    expect(anchorControlsPopup(host({ "aria-expanded": "false" }))).toBe(true);
+    expect(anchorControlsPopup(host({ "aria-haspopup": "false" }))).toBe(false);
+    expect(anchorControlsPopup(host({}))).toBe(false);
   });
 });

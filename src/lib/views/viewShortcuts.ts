@@ -121,14 +121,31 @@ export function sectionForChord(
   disabled: readonly string[] = [],
 ): ViewSection | null {
   if (!chord.alt || chord.ctrl || chord.meta || chord.shift) return null;
-  if (viewDisabled(view, disabled)) return null;
   const index = SECTION_KEY_CODES.indexOf(chord.code);
   if (index === -1) return null;
-  // Chords count the sections the bar shows: a section that is turned off
-  // takes its digit with it, and the ones after it move up.
+  return chordSections(view, disabled)[index] ?? null;
+}
+
+/**
+ * The sections a chord counts, in digit order. Chords count the sections the
+ * bar shows: a section that is turned off takes its digit with it, and the
+ * ones after it move up. A view that is off has none.
+ */
+function chordSections(view: ViewTab, disabled: readonly string[]): ViewSection[] {
+  if (viewDisabled(view, disabled)) return [];
   const on = new Set(enabledSectionIds(view, disabled));
-  const sections = sectionsFor(view).filter((section) => on.has(section.id));
-  return sections[index] ?? null;
+  return sectionsFor(view).filter((section) => on.has(section.id));
+}
+
+/**
+ * The ⌥ chord that selects `section` while `view` is open, or null when none
+ * does: the section is turned off, or sits past the last digit. Counted from
+ * the same list as `sectionForChord`, so a card cannot name a chord that
+ * lands somewhere else.
+ */
+export function sectionChord(view: ViewTab, section: string, disabled: readonly string[] = []): string | null {
+  const index = chordSections(view, disabled).findIndex((entry) => entry.id === section);
+  return index === -1 || index >= SECTION_KEY_CODES.length ? null : sectionAccelerator(index);
 }
 
 export interface ShortcutRow {
@@ -166,9 +183,7 @@ const MODIFIER_KEYS: Readonly<Record<ChordModifier, string>> = {
 /** Cheat-sheet rows for the sections of every view that has more than one. */
 export function sectionShortcutRows(disabled: readonly string[] = []): ShortcutRow[] {
   return REGISTERED_VIEWS.flatMap((view) => {
-    if (viewDisabled(view.id, disabled)) return [];
-    const on = new Set(enabledSectionIds(view.id, disabled));
-    const sections = sectionsFor(view.id).filter((section) => on.has(section.id));
+    const sections = chordSections(view.id, disabled);
     if (sections.length < 2) return [];
     const range =
       sections.length === 1

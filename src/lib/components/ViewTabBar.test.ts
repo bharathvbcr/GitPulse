@@ -140,6 +140,28 @@ describe("ViewTabBar view visibility", () => {
     expect(body).toContain(`data-tip-guide="${tipGuideKey("work")}"`);
     expect(body).not.toContain(`data-tip-guide="${tipGuideKey("code")}"`);
     expect(source).toContain("data-tip-guide={active ? guideKey : undefined}");
+  });
+
+  it("gives each section in a hover flyout the guide card its tab carries", () => {
+    // A section's card used to be reachable only after switching to its view,
+    // because only the active view's sections were tabs. The flyout rows carry
+    // the same key the tabs do, so the card a reader sees is the same either way.
+    // The flyout is opened by pointer state, so server rendering never draws it;
+    // the browser harness (harness/tab-switch.html) hovers a row for real.
+    const flyout = source.slice(source.indexOf("data-view-flyout={view}"));
+    expect(flyout).toContain("{@const sectionGuideKey = tipGuideKey(view, section.id)}");
+    expect(flyout).toContain("data-tip-guide={sectionGuideKey}");
+    // Its own description ids: the tabs of the view a row opens render the
+    // same keys while the flyout plays its exit, and an id must be unique.
+    expect(flyout).toContain("{@const sectionDescId = `${tipGuideDescId(sectionGuideKey)}-flyout`}");
+    expect(flyout).toContain("aria-describedby={sectionGuide ? sectionDescId : undefined}");
+    // The card opens beside the flyout, not below the row, where it would
+    // cover the rows under the one being read.
+    expect(flyout).toContain('data-tip-place="beside"');
+    // The flyout's first row already shows the view's summary inline; a card
+    // over it would say the same thing twice.
+    const viewRow = flyout.slice(0, flyout.indexOf("{#each enabledSections(view)"));
+    expect(viewRow).not.toContain("data-tip-guide");
     expect(source).not.toContain("title={accelerator");
     expect(source).not.toContain("title={item.label");
   });
