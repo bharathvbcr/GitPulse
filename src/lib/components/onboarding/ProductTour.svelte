@@ -613,7 +613,7 @@
           </div>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="gp-btn" onclick={onTasks}>Open Tasks</button>
-            <button type="button" class="gp-btn" onclick={leaveForTools}>Set up optional tools</button>
+            <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
           </div>
           {#if tasksOpen}
             <p role="status" class="tour-success">
@@ -672,7 +672,7 @@
                 >
                   <Download size={14} /> Install DevCouncil &amp; Manvi
                 </button>
-                <button type="button" class="gp-btn" onclick={leaveForTools}>Set up optional tools</button>
+                <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
               </div>
             {/if}
             {#if $stackState.failed}
@@ -728,7 +728,7 @@
             {/each}
           </div>
           <div class="flex flex-wrap gap-2">
-            <button type="button" class="gp-btn" onclick={leaveForTools}>Advanced setup…</button>
+            <button type="button" class="gp-btn" onclick={onTools}>Advanced setup…</button>
             <button type="button" class="gp-btn" onclick={openAgentSettingsPanel}>
               <Bot size={14} /> Open Agent Settings
             </button>
