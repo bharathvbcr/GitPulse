@@ -3766,4 +3766,40 @@ fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
         "{sent:?}"
     );
     assert_eq!(pending(), 1, "the forger must not consume the message");
+    drop(_env);
+
+    // Positive control: the victim's own process, with no environment claim at
+    // all, consumes its inbox and sends as itself, so the refusals above are
+    // the forged claim being refused, not every caller.
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove("WAYLODE_SESSION_ID")
+        .remove("GITPULSE_SESSION_ID")
+        .remove("WAYLODE_TERMINAL_SESSION")
+        .remove("GITPULSE_TERMINAL_SESSION");
+    let _ancestor = TestAncestor::bind(victim_process.pid());
+    let owned = handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo, "for_peer": "forge-victim", "ack": true }),
+    )
+    .expect("the owner acknowledges its own inbox");
+    assert_eq!(
+        owned["messages"].as_array().map(Vec::len),
+        Some(1),
+        "{owned}"
+    );
+    assert_eq!(
+        pending(),
+        0,
+        "the owner's acknowledgement claims the message"
+    );
+    handle_tool_call(
+        "waylode_agent_send",
+        &json!({
+            "repo_path": repo,
+            "from_peer": "forge-victim",
+            "to_peer": "agy:lead",
+            "body": "from the owner",
+        }),
+    )
+    .expect("the owner sends as itself");
 }
