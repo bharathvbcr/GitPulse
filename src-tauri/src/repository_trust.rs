@@ -1317,16 +1317,34 @@ pub fn require_git_safe(repo: &Path) -> Result<(), CommandError> {
 /// The command that trusts `checkout` on a headless host, quoted for a shell and
 /// in backticks, so every message that sends a person there spells it the same.
 pub(crate) fn trust_command(checkout: &Path) -> String {
-    format!("`waylode-mcp trust {}`", terminal_arg(&shown(checkout)))
+    let path = shown(checkout);
+    command_text("waylode-mcp trust", &path, terminal_arg(&path))
 }
 
 /// The command that trusts a whole folder on a headless host, quoted like
 /// [`trust_command`].
 pub(crate) fn folder_trust_command(folder: &Path) -> String {
-    format!(
-        "`waylode-mcp trust --folder {}`",
-        terminal_arg(&shown(folder))
-    )
+    let path = shown(folder);
+    command_text("waylode-mcp trust --folder", &path, terminal_arg(&path))
+}
+
+/// `command` with `path` as its argument, as a person reads it in a refusal.
+///
+/// A trust command is one the person runs to grant trust, so a quoting that a
+/// shell would expand could grant it to another repository (PowerShell reads
+/// `"C:\src\x$y"` as `C:\src\x`). When no quoting is literal in every shell the
+/// person may use (`quoted` is `None`), no runnable line is printed: the text
+/// names the command with a `<path>` placeholder and the path beside it, to be
+/// quoted by hand.
+fn command_text(command: &str, path: &str, quoted: Option<String>) -> String {
+    match quoted {
+        Some(arg) => format!("`{command} {arg}`"),
+        None => format!(
+            "`{command} <path>` with <path> set to {path}, quoted by hand for their shell \
+             (the path holds a character cmd.exe or PowerShell expands inside quotes, so \
+             Waylode prints no line that would be read the same in both)"
+        ),
+    }
 }
 
 /// A path as a refusal shows it to a person: on Windows without the verbatim
@@ -1338,40 +1356,45 @@ fn shown(path: &Path) -> String {
     crate::engine::process::plain_path_text(&path.display().to_string())
 }
 
-/// `arg` quoted for the terminal a person types it into: a POSIX shell's
-/// quoting off Windows, and on Windows [`windows_terminal_arg`], because a
-/// POSIX single quote is a literal character to `cmd.exe` (Waylode's own
-/// Windows terminal starts `COMSPEC`, which is `cmd.exe`).
-fn terminal_arg(arg: &str) -> String {
+/// `arg` quoted for the terminal a person types it into, or `None` when no
+/// quoting is safe: a POSIX shell's quoting off Windows (always possible), and
+/// on Windows [`windows_terminal_arg`], because a POSIX single quote is a
+/// literal character to `cmd.exe` (Waylode's own Windows terminal starts
+/// `COMSPEC`, which is `cmd.exe`).
+fn terminal_arg(arg: &str) -> Option<String> {
     #[cfg(windows)]
     {
         windows_terminal_arg(arg)
     }
     #[cfg(not(windows))]
     {
-        crate::harness::policy::shell_quote(arg)
+        Some(crate::harness::policy::shell_quote(arg))
     }
 }
 
-/// A Windows path quoted the one way both `cmd.exe` and PowerShell read as a
-/// single argument: bare when it holds only characters neither treats
-/// specially, and otherwise in double quotes (a Windows file name cannot hold
-/// `"`). Inside double quotes `cmd.exe` still expands `%NAME%` and PowerShell
-/// `$name` and a backtick, and no quoting is literal in both, so a path holding
-/// one of those can still be read differently by one of the two shells.
+/// A Windows path quoted the one way both `cmd.exe` and PowerShell read as the
+/// same single argument: bare when it holds only characters neither treats
+/// specially, and otherwise in double quotes. `None` when the path holds a
+/// character one of them expands inside double quotes (`%` in `cmd.exe`, `$`
+/// and a backtick in PowerShell) or a `"`: no quoting is literal in both
+/// (PowerShell's single quotes are characters of the path to `cmd.exe`, and
+/// `cmd.exe` has no quoting that stops `%NAME%`), so no line is safe to print.
 ///
 /// String logic, so the rules are tested on every host.
 #[cfg(any(windows, test))]
-fn windows_terminal_arg(arg: &str) -> String {
+fn windows_terminal_arg(arg: &str) -> Option<String> {
+    if arg.chars().any(|c| matches!(c, '%' | '$' | '`' | '"')) {
+        return None;
+    }
     let bare = !arg.is_empty()
         && arg
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '-' | '_'));
-    if bare {
+    Some(if bare {
         arg.to_owned()
     } else {
         format!("\"{arg}\"")
-    }
+    })
 }
 
 /// How a person trusts `checkout` in this build, as the start of a sentence:
@@ -3064,18 +3087,61 @@ mod tests {
     /// which `cmd.exe` passes through as part of the path.
     #[test]
     fn a_windows_path_is_quoted_for_cmd_and_powershell() {
+        let quoted = |arg: &str| windows_terminal_arg(arg).unwrap();
         assert_eq!(
-            windows_terminal_arg(r"C:\Users\alice\repo-1.x_y"),
+            quoted(r"C:\Users\alice\repo-1.x_y"),
             r"C:\Users\alice\repo-1.x_y"
         );
-        assert_eq!(windows_terminal_arg("/srv/code"), "/srv/code");
+        assert_eq!(quoted("/srv/code"), "/srv/code");
         assert_eq!(
-            windows_terminal_arg(r"C:\Users\alice\my repo"),
+            quoted(r"C:\Users\alice\my repo"),
             r#""C:\Users\alice\my repo""#
         );
-        assert_eq!(windows_terminal_arg(r"C:\a&b"), r#""C:\a&b""#);
-        assert_eq!(windows_terminal_arg("C:\\it's"), r#""C:\it's""#);
-        assert_eq!(windows_terminal_arg(""), r#""""#);
+        assert_eq!(quoted(r"C:\a&b"), r#""C:\a&b""#);
+        assert_eq!(quoted("C:\\it's"), r#""C:\it's""#);
+        assert_eq!(quoted(""), r#""""#);
+    }
+
+    /// A path a shell would expand inside double quotes gets no runnable line.
+    /// Before this, `C:\src\x$y` was printed as `"C:\src\x$y"`, which PowerShell
+    /// runs as `waylode-mcp trust C:\src\x`: a grant for another repository.
+    #[test]
+    fn a_windows_path_a_shell_would_expand_gets_no_runnable_trust_line() {
+        for path in [
+            r"C:\src\x$y",
+            r"C:\src\%USERNAME%",
+            r"C:\src\a`b",
+            r"C:\src\100%",
+        ] {
+            assert_eq!(windows_terminal_arg(path), None, "{path}");
+            let text = command_text("waylode-mcp trust", path, windows_terminal_arg(path));
+            assert!(
+                text.starts_with("`waylode-mcp trust <path>` with <path> set to "),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("set to {path}, quoted by hand")),
+                "{text}"
+            );
+            assert!(!text.contains(&format!("trust \"{path}\"")), "{text}");
+        }
+        assert_eq!(
+            command_text(
+                "waylode-mcp trust --folder",
+                r"C:\src\my repo",
+                windows_terminal_arg(r"C:\src\my repo")
+            ),
+            r#"`waylode-mcp trust --folder "C:\src\my repo"`"#
+        );
+    }
+
+    /// On Windows the refusal itself carries no runnable line for such a path.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_refusal_for_a_dollar_path_prints_no_trust_command() {
+        let text = trust_command(Path::new(r"C:\src\x$y"));
+        assert!(text.starts_with("`waylode-mcp trust <path>`"), "{text}");
+        assert!(!text.contains(r#""C:\src\x$y""#), "{text}");
     }
 
     /// The panel and its sidebar are the desktop's. A headless reader told to
