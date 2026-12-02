@@ -861,12 +861,15 @@ mod tests {
         // could never have seen a bridge.
         let runs = |handler: &Value, words: &str| invocation(handler).ends_with(words);
         // A bridge is any handler that runs the `permission-bridge` word,
-        // wherever it sits and however it is quoted: arguments after it, or
-        // shell quotes around it, must not hide it.
+        // wherever it sits and however it is set off: arguments after it,
+        // shell quotes around it, a `;` or `&&` after it, or an `=` before
+        // it (`--mode=permission-bridge`) must not hide it.
         let is_bridge = |handler: &Value| {
             invocation(handler)
-                .split_whitespace()
-                .any(|word| word.trim_matches(|c| c == '\'' || c == '"') == "permission-bridge")
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, '\'' | '"' | '=' | ';' | '&' | '|' | '(' | ')')
+                })
+                .any(|word| word == "permission-bridge")
         };
         let binary = Path::new("/Applications/Git Pulse.app/gitpulse-hook");
         // The bridge check sees a bridge in either shape before it is trusted
@@ -897,6 +900,19 @@ mod tests {
             "type": "command",
             "command": "\"/x/gitpulse-hook\" \"permission-bridge\" --broker x",
         });
+        let planted_unix_chained = json!({
+            "type": "command",
+            "command": "'/x/gitpulse-hook' permission-bridge; true",
+        });
+        let planted_unix_as_value = json!({
+            "type": "command",
+            "command": "'/x/gitpulse-hook' --mode=permission-bridge",
+        });
+        let planted_windows_as_value = json!({
+            "type": "command",
+            "command": "C:\\x\\gitpulse-hook.exe",
+            "args": ["--mode=permission-bridge"],
+        });
         for planted in [
             &planted_unix,
             &planted_windows,
@@ -904,6 +920,9 @@ mod tests {
             &planted_windows_with_args,
             &planted_unix_quoted,
             &planted_unix_double_quoted,
+            &planted_unix_chained,
+            &planted_unix_as_value,
+            &planted_windows_as_value,
         ] {
             assert!(is_bridge(planted), "the bridge check misses {planted}");
         }
