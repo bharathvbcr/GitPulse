@@ -1392,6 +1392,18 @@ pub(super) fn param_type_bindings(
                 let ty_node = child.child_by_field_name("type");
                 let ty = ty_node.and_then(|ty| rust_type_name(ty, source, 0));
                 let qualifier = ty_node.and_then(|ty| rust_type_qualifier(ty, source, 0));
+                // `w: Weak<T>` also records the `T` its `upgrade()` yields,
+                // under its own key (see `model::RUST_UPGRADE_SLOT`).
+                if let (Some(name), Some(target)) = (
+                    name.as_deref().filter(|name| is_rust_binding_ident(name)),
+                    ty_node.and_then(|ty| rust_weak_target(ty, source)),
+                ) {
+                    out.push((
+                        format!("{name}{}", crate::model::RUST_UPGRADE_SLOT),
+                        target,
+                        None,
+                    ));
+                }
                 name.zip(ty).map(|(name, ty)| (name, ty, qualifier))
             }
             ("go", "parameter_declaration") => {
@@ -1425,6 +1437,103 @@ pub(super) fn param_type_bindings(
         }
     }
     out
+}
+
+/// The nominal `T` a written Rust type upgrades to when it is a `Weak<T>`:
+/// `Weak<T>`, `&Weak<T>`, `sync::Weak<T>`, `std::rc::Weak<T>`, and one
+/// seen through a deref-transparent wrapper (`Arc<Weak<T>>`). `T` is reduced
+/// exactly as a parameter's own type is, so `Weak<Arc<Runtime>>` is `Runtime`.
+///
+/// Anything else answers `None`: `Option<Weak<T>>` must be unwrapped before
+/// it can be upgraded, and nothing here claims that it was.
+/// The deref-transparent wrappers a written Rust type holds its value
+/// through, outermost first and `/`-separated (see
+/// `crate::deref::rust_wrapper_answers`): `Arc<T>`, `&Arc<T>` and
+/// `std::rc::Rc<T>` answer their wrapper, `Box<Arc<T>>` answers `Box/Arc`;
+/// anything else (`T`, `Vec<T>`, `Weak<T>`, `Arc<T, A>`) answers `None`.
+/// The chain stops at the first type that is not such a wrapper, and at a
+/// reference inside one. Known limit: `Box<&Arc<T>>` answers `Box`, so its
+/// `clone` (which copies the reference) is still read as the operand's.
+pub(crate) fn rust_holding_wrapper(node: Node, source: &str) -> Option<String> {
+    let mut ty = node;
+    let mut chain: Vec<&'static str> = Vec::new();
+    for _ in 0..16 {
+        match ty.kind() {
+            "reference_type" | "pointer_type" if chain.is_empty() => {
+                ty = ty.child_by_field_name("type")?;
+            }
+            "generic_type" => {
+                let Some(head) = ty.child_by_field_name("type") else {
+                    break;
+                };
+                let head = get_node_text(head, source);
+                let bare = head.rsplit("::").next().unwrap_or(&head).trim();
+                let Some(wrapper) = crate::deref::RUST_DEREF_TRANSPARENT
+                    .iter()
+                    .copied()
+                    .find(|wrapper| *wrapper == bare)
+                else {
+                    break;
+                };
+                let Some(args) = ty.child_by_field_name("type_arguments") else {
+                    break;
+                };
+                let mut cursor = args.walk();
+                let types: Vec<Node> = args
+                    .named_children(&mut cursor)
+                    .filter(|arg| arg.kind() != "lifetime")
+                    .collect();
+                let [only] = types.as_slice() else {
+                    break;
+                };
+                chain.push(wrapper);
+                ty = *only;
+            }
+            _ => break,
+        }
+    }
+    (!chain.is_empty()).then(|| chain.join("/"))
+}
+
+pub(crate) fn rust_weak_target(node: Node, source: &str) -> Option<String> {
+    let mut ty = node;
+    for _ in 0..16 {
+        match ty.kind() {
+            "reference_type" | "pointer_type" => ty = ty.child_by_field_name("type")?,
+            "generic_type" => {
+                let head = get_node_text(ty.child_by_field_name("type")?, source);
+                let bare = head.rsplit("::").next().unwrap_or(&head).trim().to_string();
+                let args = ty.child_by_field_name("type_arguments")?;
+                let mut cursor = args.walk();
+                let types: Vec<Node> = args
+                    .named_children(&mut cursor)
+                    .filter(|arg| arg.kind() != "lifetime")
+                    .collect();
+                let [only] = types.as_slice() else {
+                    return None;
+                };
+                if bare == "Weak" {
+                    return rust_type_name(*only, source, 0);
+                }
+                if !crate::deref::RUST_DEREF_TRANSPARENT.contains(&bare.as_str()) {
+                    return None;
+                }
+                ty = *only;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A parameter pattern that is one plain binding name — not `mut x`, `&x`,
+/// `(a, b)` or `_`.
+fn is_rust_binding_ident(name: &str) -> bool {
+    name != "_"
+        && !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 /// The `parameter_list` belonging to a callable node.
