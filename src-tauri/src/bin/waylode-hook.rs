@@ -12,9 +12,10 @@
 //!   0 has them recorded in the host's debug log and shown to nobody else. The
 //!   git and harness subprocesses underneath already pipe their own stdout
 //!   (`engine::git_cli::git_command`, `harness::sidecar`), so none of them can
-//!   leak into ours. The one argument that is not a hook invocation —
-//!   `--version`, which no host sends — prints plain text there instead, and
-//!   deliberately prints nothing a host could parse as a decision.
+//!   leak into ours. The arguments that are not a hook invocation —
+//!   `--version` and `--help` / `-h`, which no host sends — print plain text
+//!   there instead (the identity lines, the subcommand list), read no stdin, and
+//!   deliberately print nothing a host could parse as a decision.
 //!   The two worktree hooks (`worktree-create`, `worktree-remove`) speak
 //!   Claude Code's `WorktreeCreate`/`WorktreeRemove` protocol instead: stdout
 //!   carries the created worktree's path and nothing else, and every note goes
@@ -37,7 +38,7 @@
 
 use std::io;
 
-use waylode_lib::hooks::{self, IDENTITY_FLAGS, SUBCOMMANDS};
+use waylode_lib::hooks::{self, HELP_FLAGS, IDENTITY_FLAGS, SUBCOMMANDS};
 
 fn main() {
     // A hook runs git for the user's own agent, so it spends the per-user
@@ -163,6 +164,14 @@ fn decide() -> i32 {
     // it reads no stdin: there is none to read.
     if IDENTITY_FLAGS.contains(&subcommand.as_str()) {
         emit(hooks::identity());
+        return 0;
+    }
+
+    // Likewise `--help` / `-h`: the list of subcommands, built in `hooks::usage`,
+    // on stdout and exit 0, with no stdin read and no "unknown subcommand"
+    // warning. Only a person asks; no host sends it.
+    if HELP_FLAGS.contains(&subcommand.as_str()) {
+        emit(hooks::usage());
         return 0;
     }
 

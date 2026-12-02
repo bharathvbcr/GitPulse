@@ -42,8 +42,9 @@ pub const UNIX_SSH_PATH: &str = "/usr/bin/ssh";
 /// Canonical Windows OpenSSH Client binary path.
 pub const WINDOWS_OPENSSH_PATH: &str = r"C:\Windows\System32\OpenSSH\ssh.exe";
 
-/// Win32 process creation flag suppressing console window flashes on Windows.
-pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// The canonical console-window suppression lives in `engine::process`; the SSH
+/// runner and tunnel reach it through this path.
+pub use crate::engine::process::{apply_no_window, CREATE_NO_WINDOW};
 
 /// Hard security options carried by every OpenSSH transport invocation.
 pub const HARD_SSH_OPTIONS: [&str; 6] = [
@@ -67,17 +68,6 @@ pub const REMOTE_UNGATED_BADGE: &str = "Remote · Ungated";
 
 /// Badge text displayed when verified remote Manvi hooks are active.
 pub const REMOTE_GATED_BADGE: &str = "Remote · Gated";
-
-/// Applies `CREATE_NO_WINDOW` to `cmd` on Windows; no-op on non-Windows targets.
-#[cfg(windows)]
-pub fn apply_no_window(cmd: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt as _;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-/// Applies `CREATE_NO_WINDOW` to `cmd` on Windows; no-op on non-Windows targets.
-#[cfg(not(windows))]
-pub fn apply_no_window(_cmd: &mut std::process::Command) {}
 
 /// Discovers the local OpenSSH client binary across Unix and Windows.
 ///

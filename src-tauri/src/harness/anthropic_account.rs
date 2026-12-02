@@ -121,6 +121,7 @@ pub(crate) fn try_detect_with(
     };
     let program = PathBuf::from(program);
     let mut command = Command::new(&program);
+    crate::engine::process::apply_no_window(&mut command);
     command
         .arg("which")
         .arg("--json")

@@ -163,6 +163,7 @@ pub(super) fn resolve_kingfisher_with(
 
 fn scrubbed_command(binary: &Path) -> Command {
     let mut cmd = Command::new(binary);
+    crate::engine::process::apply_no_window(&mut cmd);
     cmd.env_clear();
     for (key, value) in process_scrubbed_env() {
         cmd.env(key, value);

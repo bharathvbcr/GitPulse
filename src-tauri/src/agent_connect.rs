@@ -137,6 +137,7 @@ pub struct BoundedCliRunner;
 impl CliRunner for BoundedCliRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<CliRun, String> {
         let mut cmd = Command::new(program);
+        crate::engine::process::apply_no_window(&mut cmd);
         cmd.args(args);
         // Run outside any repository, so a project-scoped `.mcp.json` in the
         // app's working directory cannot change what `mcp get` reports.
