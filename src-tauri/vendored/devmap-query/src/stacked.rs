@@ -2356,7 +2356,7 @@ impl StackedStore {
 
     /// Promote this stacked worktree into a standalone writable CoW `devmap.sqlite`
     /// and retire `stack_lease.json`, the lane's private base and `delta.sqlite` (`OQ2`).
-    pub fn materialize_seeded_store(&self) -> Result<PathBuf> {
+    pub fn materialize_seeded_store(&mut self) -> Result<PathBuf> {
         self.materialize_seeded_store_waiting(Store::WRITER_LOCK_WAIT)
     }
 
@@ -2370,9 +2370,21 @@ impl StackedStore {
     /// store left at the target path, as `place_staged` does. A failure leaves
     /// the lease, the base and any store that was there untouched; only those
     /// orphaned sidecars (which describe no store) may already be gone.
-    pub fn materialize_seeded_store_waiting(&self, wait: std::time::Duration) -> Result<PathBuf> {
+    ///
+    /// Once the store is placed this value's handles in `stack/` are closed
+    /// before the retire, as `sync_worktree`'s auto-rebase does: on Windows an
+    /// open one made the retire fail after it had removed the lease, leaving
+    /// the base and the delta behind. This value answers from nothing after a
+    /// successful materialize; reopen the worktree to query its new store.
+    pub fn materialize_seeded_store_waiting(
+        &mut self,
+        wait: std::time::Duration,
+    ) -> Result<PathBuf> {
         let target_db = self.place_seeded_store(wait)?;
-        note_unretired_stack(&target_db, retire_stack(&self.worktree_root));
+        let retired = self
+            .release_stack_handles()
+            .and_then(|()| retire_stack(&self.worktree_root));
+        note_unretired_stack(&target_db, retired);
         Ok(target_db)
     }
 
@@ -2403,9 +2415,6 @@ impl StackedStore {
     /// Everything [`Self::materialize_seeded_store_waiting`] does except
     /// retiring the stack: returns the placed store's path.
     fn place_seeded_store(&self, wait: std::time::Duration) -> Result<PathBuf> {
-        let base_file = self.base_file.as_ref().context(
-            "this lane's base was released by an earlier materialize; reopen the worktree",
-        )?;
         let target_db = store_path(&self.worktree_root);
         if let Some(parent) = target_db.parent() {
             fs::create_dir_all(parent)
@@ -2421,6 +2430,11 @@ impl StackedStore {
                 target_db.display()
             );
         }
+        // Checked after the store, so a second materialize of one value is
+        // refused for the store it placed, the reason that matters.
+        let base_file = self.base_file.as_ref().context(
+            "this lane's base was released by an earlier materialize; reopen the worktree",
+        )?;
         let lease_path = stack_lease_path(&self.worktree_root);
         check_identity(base_file, &self.lease.base, "base snapshot", &lease_path)?;
         if let (Some(file), Some(record)) = (&self.csr_file, &self.lease.csr) {
@@ -5507,7 +5521,7 @@ mod tests {
         seed_indexed_git_repo(&anchor);
         let lane = add_lane(&anchor, &root, "lane");
         provision_stacked_worktree(&anchor, &lane).unwrap();
-        let stacked = StackedStore::open(&lane).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
 
         let target_db = store_path(&stacked.worktree_root);
         fs::create_dir_all(target_db.parent().unwrap()).unwrap();
@@ -5533,6 +5547,40 @@ mod tests {
             .materialize_seeded_store()
             .expect_err("must not overwrite a store");
         assert!(again.to_string().contains("existing store"), "{again}");
+        drop(stacked);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A materialize closes this value's handles in `stack/` before it retires
+    /// the stack. Windows removes no file that SQLite or a sealed descriptor
+    /// holds open, so a retire with them open removed the lease and then failed
+    /// on `stack/`, stranding the base and the delta (the Windows model-checker
+    /// failure). Unix deletes open files, so the handles are what a test sees.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn materialize_releases_its_stack_handles_before_retiring() {
+        let root = temp_repo_dir("materialize-release");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        fs::write(lane.join("src/svc.go"), "package svc\n\nfunc Edited() {}\n").unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        assert!(
+            stacked.delta.is_some(),
+            "fixture: the lane has a delta open"
+        );
+        let placed = stacked.materialize_seeded_store().unwrap();
+        assert!(placed.is_file());
+        assert!(
+            stacked.base_file.is_none() && stacked.csr_file.is_none() && stacked.delta.is_none(),
+            "a materialize left handles open in stack/"
+        );
+        let canon = lane.canonicalize().unwrap();
+        assert!(!stack_lease_path(&canon).exists(), "the lease is retired");
+        assert!(!stack_dir(&canon).exists(), "and the private base");
+        assert!(!stack_delta_path(&canon).exists(), "and the delta");
         drop(stacked);
         let _ = remove_readonly_tree(&root);
     }
@@ -5752,7 +5800,7 @@ mod tests {
         let tampered_len = fs::metadata(&csr).unwrap().len();
         set_file_readonly(&csr).unwrap();
         assert_ne!(honest_len, tampered_len, "fixture: CSRs must differ");
-        let served = StackedStore::open(&lane).and_then(|s| s.materialize_seeded_store());
+        let served = StackedStore::open(&lane).and_then(|mut s| s.materialize_seeded_store());
         eprintln!(
             "attack_15 outcome: {:?}",
             served.as_ref().map_err(|e| format!("{e:#}"))
@@ -5832,7 +5880,8 @@ mod tests {
         )
         .unwrap();
 
-        let stacked = StackedStore::open(&lane).expect("the swapped CSR is admitted by its lease");
+        let mut stacked =
+            StackedStore::open(&lane).expect("the swapped CSR is admitted by its lease");
         let err = format!(
             "{:#}",
             stacked
@@ -6457,7 +6506,7 @@ mod tests {
         seed_indexed_git_repo(&anchor);
         let lane = add_lane(&anchor, &root, "lane");
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
-        let stacked = StackedStore::open(&lane).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
         // Tamper while the store is open: only the content check can catch it now.
         let base_dir = lease.base_dir();
         let csr = csr_path_for_store(base_dir.join("base.sqlite"));
@@ -7114,7 +7163,7 @@ mod tests {
         let lane_new = add_lane(&anchor, &root, "lane-new");
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
         let old_entry = published_dir(&anchor, &lease);
-        let stacked = StackedStore::open(&lane).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
         let admitted_head = stacked.base_store().latest_generation_head_sha().unwrap();
         // a newer generation of the same donor
         fs::write(anchor.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
@@ -7168,7 +7217,7 @@ mod tests {
         }
         let wt = lane.canonicalize().unwrap();
         let lease_bytes = fs::read(stack_lease_path(&wt)).unwrap();
-        let stacked = StackedStore::open(&lane).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
         let store = stacked.materialize_seeded_store().unwrap();
         drop(stacked);
         // The interrupted state: the store is placed, the lease is still there.
@@ -7215,7 +7264,7 @@ mod tests {
         seed_indexed_git_repo(&anchor);
         let lane = add_lane(&anchor, &root, "lane");
         provision_stacked_worktree(&anchor, &lane).unwrap();
-        let stacked = StackedStore::open(&lane).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
         let wt = lane.canonicalize().unwrap();
         // placement fails: the target's parent holds a *directory* named like the
         // staged promote file, so the clone cannot create it.
@@ -7286,15 +7335,16 @@ mod tests {
             "fixture: a donor without a CSR sidecar"
         );
         let entry = published_dir(&anchor, &lease);
-        let stacked = StackedStore::open(&lane).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
         let imp_dir = a2_impostor_dir(&bases_dir_of(&anchor), &entry, &other);
         assert!(a2_swap(&entry, &imp_dir));
+        // Read before the materialize: it releases the base it promoted.
+        let honest_head = stacked.base_store().latest_generation_head_sha().unwrap();
         let path = stacked
             .materialize_seeded_store()
             .expect("materialize clones the admitted file");
         let s = Store::open_read_only(&path).unwrap();
         let head = s.latest_generation_head_sha().unwrap();
-        let honest_head = stacked.base_store().latest_generation_head_sha().unwrap();
         assert_eq!(head, honest_head, "materialized store holds the impostor's graph (head {head:?}) not the opened base's ({honest_head:?})");
         let _ = remove_readonly_tree(&root);
     }
@@ -7333,7 +7383,7 @@ mod tests {
         fs::write(&outside_shm, b"not the lane's either").unwrap();
         let stale_shm = devmap_store::seed::sidecar(&target, "-shm");
         std::os::unix::fs::symlink(&outside_shm, &stale_shm).unwrap();
-        let stacked = StackedStore::open(&lane).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
         let placed = stacked.materialize_seeded_store().unwrap();
         assert_eq!(placed, target);
         for stale in [&stale_wal, &stale_journal, &stale_shm] {
@@ -7550,7 +7600,7 @@ mod tests {
                 admitted_head
             );
         }
-        let a = StackedStore::open(&lanes[0]).unwrap();
+        let mut a = StackedStore::open(&lanes[0]).unwrap();
         let path = a
             .materialize_seeded_store()
             .expect("materialize clones the admitted file");
@@ -7564,7 +7614,8 @@ mod tests {
 
         remove_readonly_tree(&entry).unwrap();
         fs::write(&entry, b"not a directory").unwrap();
-        let b = StackedStore::open(&lanes[1]).expect("a file where the entry was changes nothing");
+        let mut b =
+            StackedStore::open(&lanes[1]).expect("a file where the entry was changes nothing");
         assert_eq!(
             b.base_store().latest_generation_head_sha().unwrap(),
             admitted_head
@@ -7579,7 +7630,7 @@ mod tests {
         );
 
         remove_readonly_tree(&bases_dir_of(&anchor)).unwrap();
-        let c = StackedStore::open(&lanes[2]).expect("no cache at all changes nothing");
+        let mut c = StackedStore::open(&lanes[2]).expect("no cache at all changes nothing");
         assert_eq!(
             c.base_store().latest_generation_head_sha().unwrap(),
             admitted_head
@@ -8255,7 +8306,7 @@ mod tests {
         let base_dir = StackLease::read_from(&stack_lease_path(&wt))
             .unwrap()
             .base_dir();
-        let stacked = StackedStore::open(&lane).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
         let store = stacked.materialize_seeded_store().unwrap();
         drop(stacked);
         fs::create_dir_all(&base_dir).unwrap();

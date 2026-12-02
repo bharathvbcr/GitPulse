@@ -48,6 +48,8 @@
     sameBounds,
     samplePoints,
     toWindowPoints,
+    unreachableMessage,
+    pageEventsReady,
     type BrowserElementPick,
     type BrowserSnapshotPreview,
     type HistoryStep,
@@ -95,6 +97,8 @@
   let pickPreview = $state.raw<BrowserSnapshotPreview | null>(null);
   let pickSnapshotVersion = $state(0);
   let error = $state<string | null>(null);
+  /** Nothing answered at the last address (`unreachable`): Reload loads it again. */
+  let unreachable = $state(false);
   let opened = $state(false);
   let occluded = $state(false);
   // Raw: always replaced whole, and handed to the backend as a plain object.
@@ -119,6 +123,7 @@
       .catch((cause: unknown) => {
         if (!disposed) {
           loading = false;
+          unreachable = false;
           error = describeError(cause, "browser");
         }
       });
@@ -266,6 +271,7 @@
     switch (event.kind) {
       case "loading":
         terminated = false;
+        unreachable = false;
         loading = true;
         error = null;
         if (!editing) address = event.url;
@@ -273,6 +279,7 @@
         break;
       case "loaded":
         terminated = false;
+        unreachable = false;
         loading = false;
         if (!editing) address = event.url;
         if (event.url !== "about:blank") {
@@ -285,10 +292,17 @@
         break;
       case "refused":
         loading = false;
+        unreachable = false;
         error = `Blocked ${event.url.slice(0, 200)}: browser sessions open local development servers only.`;
+        break;
+      case "unreachable":
+        loading = false;
+        unreachable = true;
+        error = unreachableMessage(event.url);
         break;
       case "terminated":
         loading = false;
+        unreachable = false;
         terminated = true;
         error = "The browser page process stopped unexpectedly. Reload to restart it.";
         sentVisible = false;
@@ -318,10 +332,12 @@
     if (!url) return;
     error = null;
     terminated = false;
+    unreachable = false;
     editing = false;
     cancelPickElement();
     addressInput?.blur();
     if (opened) {
+      await pageEventsReady();
       await send(async () => {
         await browserIpc.navigate(tabId, url);
         if (url !== "about:blank") onUrl?.(url);
@@ -330,6 +346,7 @@
     }
     if (opening) return;
     opening = true;
+    await pageEventsReady();
     measure();
     const at = bounds ?? { x: 0, y: 0, width: 0, height: 0 };
     try {
@@ -349,7 +366,8 @@
 
   function step(to: HistoryStep) {
     cancelPickElement();
-    if (to === "reload" && !opened && terminated) {
+    // After nothing answered there is no loaded page to reload: load the address again.
+    if (to === "reload" && (unreachable || (!opened && terminated))) {
       void submit();
       return;
     }
@@ -647,7 +665,10 @@
     <div class="shrink-0 px-3 py-1 bg-danger/10 text-danger text-meta flex items-start gap-1.5" role="alert" data-testid="browser-session-error">
       <AlertCircle size={12} class="shrink-0 mt-0.5" />
       <span class="flex-1" style="overflow-wrap:anywhere">{error}</span>
-      <button type="button" class="text-xs hover:text-white" aria-label="Dismiss" onclick={() => (error = null)}>✕</button>
+      {#if unreachable}
+        <button type="button" class="text-xs underline hover:text-white" data-testid="browser-session-retry" onclick={() => step("reload")}>Try again</button>
+      {/if}
+      <button type="button" class="text-xs hover:text-white" aria-label="Dismiss" onclick={() => { error = null; unreachable = false; }}>✕</button>
     </div>
   {/if}
   <div bind:this={host} class="relative flex-1 min-h-0" data-browser-host>

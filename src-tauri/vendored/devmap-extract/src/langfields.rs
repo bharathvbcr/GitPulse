@@ -135,6 +135,41 @@ pub(crate) fn extract_field_type(
             receiver_expr: None,
         });
     }
+    // A field held through `Arc`/`Rc`/`Box` records the wrapper in its own
+    // slot (see `model::RUST_HELD_BY`): its type is the operand, and the
+    // wrapper is what answers `clone`/`as_ref` on it.
+    if lang == "rust" {
+        if let Some(wrapper) = node
+            .child_by_field_name("type")
+            .and_then(|ty| crate::treesitter::rust_holding_wrapper(ty, source))
+        {
+            references.push(ExtractedReference {
+                name: wrapper,
+                kind: ReferenceKind::Type,
+                span: span.clone(),
+                enclosing_symbol: Some(enclosing.clone()),
+                assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_HELD_BY)),
+                receiver_expr: None,
+            });
+        }
+    }
+    // A `Weak<T>` field also records the `T` its `upgrade()` yields, in its
+    // own slot (see `model::RUST_UPGRADE_SLOT`).
+    if lang == "rust" {
+        if let Some(target) = node
+            .child_by_field_name("type")
+            .and_then(|ty| crate::treesitter::rust_weak_target(ty, source))
+        {
+            references.push(ExtractedReference {
+                name: target,
+                kind: ReferenceKind::Type,
+                span: span.clone(),
+                enclosing_symbol: Some(enclosing.clone()),
+                assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_UPGRADE_SLOT)),
+                receiver_expr: None,
+            });
+        }
+    }
     references.push(ExtractedReference {
         name: type_name,
         kind: ReferenceKind::Type,
@@ -251,7 +286,21 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
     match lang {
         // `name:` and `type:` are both direct fields.
         "java" => java_field(node, source),
-        "rust" | "solidity" => plain(
+        // Rust reads a field's written type exactly as it reads a parameter's
+        // (`rust_type_name`): `Arc<Runtime>`, `Rc<T>` and `Box<T>` are their
+        // operand, because a method call sees through them (`crate::deref`).
+        // Read as "a generic is its head", every `self.rt.run()` on an
+        // `rt: Arc<Runtime>` field was typed `Arc` and bound to nothing —
+        // measured on tessl and ojas, 2026-12-01 — while the same call on a
+        // parameter of the same type resolved.
+        "rust" => Some(FieldType {
+            name: get_child_text(node, "name", source)?,
+            type_name: node
+                .child_by_field_name("type")
+                .and_then(|ty| crate::treesitter::rust_type_name(ty, source, 0)),
+            qualifier: None,
+        }),
+        "solidity" => plain(
             get_child_text(node, "name", source).or_else(|| {
                 // Java puts the name one level down, on the declarator.
                 let declarator = node.child_by_field_name("declarator")?;

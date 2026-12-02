@@ -15,6 +15,11 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// `(label, path, reason)` coverage-gap rows, at most the limit asked for,
+/// and how many the generation holds in all. See
+/// [`Store::coverage_gap_rows_in`].
+pub type CoverageGapRows = (Vec<(String, String, String)>, usize);
+
 thread_local! {
     /// Full [`Store::status_snapshot`] reads on this thread, for the test that
     /// pins how many one `status` takes.
@@ -2963,6 +2968,99 @@ generation {latest}; run `devmap status` to re-verify",
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok((total.max(0) as usize, paths))
+    }
+
+    /// Every coverage-gap row of `generation` filed under one of `labels`, as
+    /// `(label, path, reason)` in label-then-path order: at most `limit` of
+    /// them, and the true count.
+    ///
+    /// For a reader that has to judge each hole by the file it is in — a walk
+    /// asking whether any unread region could hold an edge of *its* answer —
+    /// rather than print a sample of them. `None` when the store no longer
+    /// holds `generation`: a refusal to answer, never an empty set.
+    pub fn coverage_gap_rows_in(
+        &self,
+        generation: u32,
+        labels: &[&str],
+        limit: usize,
+    ) -> Result<Option<CoverageGapRows>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        let mut rows = Vec::new();
+        let mut total = 0usize;
+        for label in labels {
+            let count: i64 = snapshot.query_row(
+                "SELECT COUNT(*) FROM generation_coverage_gaps
+                 WHERE generation_id = ?1 AND gap = ?2",
+                params![generation, label],
+                |row| row.get(0),
+            )?;
+            total += count.max(0) as usize;
+            let room = limit.saturating_sub(rows.len());
+            if room == 0 {
+                continue;
+            }
+            let mut page = snapshot.prepare(
+                "SELECT path, reason FROM generation_coverage_gaps
+                 WHERE generation_id = ?1 AND gap = ?2
+                 ORDER BY path ASC
+                 LIMIT ?3",
+            )?;
+            let found = page
+                .query_map(
+                    params![generation, label, i64::try_from(room).unwrap_or(i64::MAX)],
+                    |row| {
+                        Ok((
+                            label.to_string(),
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                        ))
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.extend(found);
+        }
+        Ok(Some((rows, total)))
+    }
+
+    /// Whether any symbol in `qualified_names` writes, in `generation`, a
+    /// string literal whose whole text is an identifier — the only shape a
+    /// runtime looks a name up by (`devmap_extract::entry_names`).
+    ///
+    /// For a walk from host code toward its callees: a kernel lost in a
+    /// `.metal` file's unread region can only be missing from such a walk if a
+    /// reached symbol names one. `None` when the store no longer holds
+    /// `generation`, which the caller must treat as "could not check".
+    pub fn writes_identifier_literal_in(
+        &self,
+        generation: u32,
+        qualified_names: &[&str],
+    ) -> Result<Option<bool>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(&format!(
+            "SELECT l.value FROM {} WHERE l.qualified_name = ?2",
+            crate::db::LITERAL_SITES
+        ))?;
+        for name in qualified_names {
+            let mut rows = stmt.query(params![i64::from(generation), name])?;
+            while let Some(row) = rows.next()? {
+                let value: String = row.get(0)?;
+                let mut chars = value.chars();
+                let identifier = chars
+                    .next()
+                    .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                    && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+                if identifier {
+                    return Ok(Some(true));
+                }
+            }
+        }
+        Ok(Some(false))
     }
 
     /// Stored edges of the latest generation whose confidence contradicts the

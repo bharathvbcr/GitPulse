@@ -937,7 +937,20 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// That lane also stamped its rows "103", so they land under a number no
 /// branch stamped. A v106 row lacks `method_impls` and reads `cfg_attr`
 /// spans as `cfg` gates.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "107";
+///
+/// v108 is the ojas/tessl audit's extraction fixes (2026-12-01). A Metal
+/// `kernel`/`vertex`/`fragment` function whose qualifier the grammar left
+/// outside the declaration (after a line that ends without `;`, such as a
+/// macro use) is now a runtime entry point. A Rust field typed `Arc<T>`,
+/// `Rc<T>` or `Box<T>` records `T` as its type. A Rust `Weak<T>` field or
+/// parameter also records `T` under `<name>.upgrade`, and a local bound to an
+/// unwrapped `.upgrade()` of one carries the binder hint the resolver types it
+/// by. A field, parameter or local held through `Arc`/`Rc`/`Box` records the
+/// wrapper (`<field>.<held_by>`, `LocalBinding::held_by`), so the resolver
+/// leaves the wrapper's own `clone`/`as_ref` off the operand, and a local
+/// bound by `x.clone()` or `Arc::clone(&x)` carries `x.clone()` as its hint.
+/// A v107 row types such a field as the wrapper and misses those kernels.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "108";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

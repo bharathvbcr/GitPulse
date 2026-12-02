@@ -27,6 +27,7 @@ const {
   sameBounds,
   samplePoints,
   toWindowPoints,
+  unreachableMessage,
 } = await import("./browserSession");
 
 describe("page events from the backend", () => {
@@ -35,6 +36,39 @@ describe("page events from the backend", () => {
     expect(parsePageEvent({ id: "t1", kind: "loaded", url: "http://localhost:3000/a" })).toEqual({ id: "t1", kind: "loaded", url: "http://localhost:3000/a" });
     expect(parsePageEvent({ id: "t1", kind: "title", title: "Home" })).toEqual({ id: "t1", kind: "title", title: "Home" });
     expect(parsePageEvent({ id: "t1", kind: "refused", url: "https://example.com/" })).toEqual({ id: "t1", kind: "refused", url: "https://example.com/" });
+    expect(parsePageEvent({ id: "t1", kind: "unreachable", url: "http://localhost:5173/" })).toEqual({ id: "t1", kind: "unreachable", url: "http://localhost:5173/" });
+  });
+
+  it("lets a load wait until the page-event listener is registered", async () => {
+    vi.resetModules();
+    let release: () => void = () => {};
+    listen.mockImplementationOnce(
+      () => new Promise<() => void>((resolve) => {
+        release = () => resolve(() => {});
+      }),
+    );
+    const fresh = await import("./browserSession");
+    fresh.onPageEvents("late", () => {});
+    let ready = false;
+    const waiting = fresh.pageEventsReady().then(() => {
+      ready = true;
+    });
+    for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+    expect(ready).toBe(false);
+    release();
+    await waiting;
+    expect(ready).toBe(true);
+  });
+
+  it("ignores an unreachable event with no url", () => {
+    expect(parsePageEvent({ id: "t1", kind: "unreachable" })).toBeNull();
+  });
+
+  it("says where nothing answered, by host and port, and what to do", () => {
+    expect(unreachableMessage("http://localhost:5173/app")).toBe("Nothing is answering at localhost:5173. Start the server, then reload.");
+    expect(unreachableMessage("http://[::1]:4000/")).toBe("Nothing is answering at [::1]:4000. Start the server, then reload.");
+    expect(unreachableMessage("not a url")).toBe("Nothing is answering at not a url. Start the server, then reload.");
+    expect(unreachableMessage("x".repeat(5_000)).length).toBeLessThan(300);
   });
 
   it.each([

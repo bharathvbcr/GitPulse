@@ -367,6 +367,14 @@ pub struct CollisionRisk {
     /// Worktrees attempted and failed. Their paths are absent from every item
     /// below, so a party list is only complete while this is zero.
     pub failed_worktrees: u32,
+    /// Registered, unlocked worktrees whose directory no longer exists (git
+    /// lists them as prunable). They hold no files, so they cannot contend for
+    /// any: they are named here and are neither failed nor unscanned, and they
+    /// do not set `truncated`. `git worktree prune` clears them. A locked
+    /// worktree whose directory is gone may be on a volume that is not
+    /// mounted, so it is a failed read instead.
+    #[serde(default)]
+    pub missing_worktrees: Vec<String>,
     pub truncated: bool,
     pub items: Vec<CollisionItem>,
     /// Dirty files in worktrees that two or more live sessions share — the
@@ -643,6 +651,7 @@ fn empty_collisions(error: impl Into<String>) -> CollisionRisk {
         scanned_worktrees: 0,
         unscanned_worktrees: 0,
         failed_worktrees: 0,
+        missing_worktrees: Vec::new(),
         truncated: false,
         items: Vec::new(),
         shared_worktree_files: 0,
@@ -1384,7 +1393,11 @@ fn derive_facets(
             // it keeps the flag.
             if clock.expired()
                 && list.iter().any(|info| {
-                    !info.is_bare && !matches!(info.status_read, StatusRead::Read { .. })
+                    !info.is_bare
+                        && !matches!(
+                            info.status_read,
+                            StatusRead::Read { .. } | StatusRead::Missing
+                        )
                 })
             {
                 deadline_expired = true;
@@ -2133,8 +2146,12 @@ fn collision_from_list_reading(
     let mut fresh_reads_left = MAX_COLLISION_SCANS;
     let mut over_the_cap = 0usize;
     let mut cut_off = 0usize;
+    let mut missing_worktrees: Vec<String> = Vec::new();
     for wt in first.into_iter().chain(rest) {
         match &wt.status_read {
+            // A directory that is gone has no files to read: it is named, not
+            // read, not failed, and not cut off by the cap or the clock.
+            StatusRead::Missing => missing_worktrees.push(wt.path.clone()),
             StatusRead::Read { paths, truncated } => {
                 scans.push((wt, Some(Ok((paths.clone(), *truncated)))));
             }
@@ -2312,6 +2329,7 @@ fn collision_from_list_reading(
         scanned_worktrees: scanned,
         unscanned_worktrees: unscanned as u32,
         failed_worktrees: failed,
+        missing_worktrees,
         truncated,
         items,
         shared_worktree_files,
@@ -2372,6 +2390,11 @@ pub struct DirtyElsewhere {
     pub worktrees: Vec<DirtyElsewhereWorktree>,
     /// Worktrees past the scan cap, never read.
     pub unscanned_worktrees: u32,
+    /// Registered, unlocked worktrees whose directory no longer exists. They
+    /// hold no files, so they are named here and do not make `ok` false. A
+    /// locked one whose directory is gone is a failed read.
+    #[serde(default)]
+    pub missing_worktrees: Vec<String>,
     /// What this answer can establish, and what it cannot.
     pub establishes: String,
 }
@@ -2391,16 +2414,18 @@ pub fn dirty_elsewhere(repo_path: &str) -> DirtyElsewhere {
         error,
         worktrees: Vec::new(),
         unscanned_worktrees: 0,
+        missing_worktrees: Vec::new(),
         establishes: DIRTY_ELSEWHERE_ESTABLISHES.to_string(),
     };
     let list = match worktree::list_worktrees_lite(repo_path) {
         Ok(list) => list,
         Err(error) => return failed(error.into_message()),
     };
-    let others: Vec<&WorktreeInfo> = list
+    let (others, gone): (Vec<&WorktreeInfo>, Vec<&WorktreeInfo>) = list
         .iter()
         .filter(|w| !w.is_bare && !same_path(&w.path, repo_path))
-        .collect();
+        .partition(|w| !matches!(w.status_read, StatusRead::Missing));
+    let missing_worktrees: Vec<String> = gone.into_iter().map(|w| w.path.clone()).collect();
     let unscanned = others.len().saturating_sub(MAX_COLLISION_SCANS);
     let caller = CallerScope::capture();
     let worktrees: Vec<DirtyElsewhereWorktree> = others
@@ -2435,6 +2460,7 @@ pub fn dirty_elsewhere(repo_path: &str) -> DirtyElsewhere {
         error,
         worktrees,
         unscanned_worktrees: unscanned as u32,
+        missing_worktrees,
         establishes: DIRTY_ELSEWHERE_ESTABLISHES.to_string(),
     }
 }
@@ -4204,11 +4230,120 @@ mod tests {
         assert!(risk.error.contains("ran out of time"), "{}", risk.error);
         assert!(risk.items.is_empty(), "nothing was read: {risk:?}");
 
-        // One that cannot be read (its directory is gone) is counted failed.
+        // One whose directory is gone has no files: it is named as missing,
+        // not counted failed (see `a_missing_worktree_directory_is_reported_not_failed`).
         fs::remove_dir_all(&wt).unwrap();
         let gone = collision_for_path(repo, "shared.txt", None);
-        assert!(!gone.ok && gone.failed_worktrees == 1, "{gone:?}");
-        assert!(gone.truncated, "{gone:?}");
+        assert!(gone.ok && gone.failed_worktrees == 0, "{gone:?}");
+        assert_eq!(gone.missing_worktrees.len(), 1, "{gone:?}");
+        assert!(!gone.truncated, "{gone:?}");
+    }
+
+    /// A registered worktree whose directory is gone has no files, so it
+    /// cannot contend for any: it is reported by path, and the facet stays
+    /// `ok` and untruncated when every worktree that exists was read.
+    #[test]
+    fn a_missing_worktree_directory_is_reported_not_failed() {
+        let (main, wt) = repo_with_one_worktree("gone");
+        let repo = main.path().to_str().unwrap();
+        fs::remove_dir_all(&wt).unwrap();
+
+        let list = worktree::list_worktrees(repo).expect("list");
+        let risk = collision_from_list(&list, &live_in(&Vec::new(), &list), None);
+        assert!(risk.ok, "{risk:?}");
+        assert!(risk.error.is_empty(), "{}", risk.error);
+        assert_eq!(risk.failed_worktrees, 0, "{risk:?}");
+        assert_eq!(risk.unscanned_worktrees, 0, "{risk:?}");
+        assert_eq!(risk.scanned_worktrees, 1, "{risk:?}");
+        assert!(!risk.truncated, "{risk:?}");
+        let wire = serde_json::to_value(&risk).unwrap();
+        let missing: Vec<&str> = wire["missing_worktrees"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no missing_worktrees on the wire: {wire}"))
+            .iter()
+            .filter_map(|p| p.as_str())
+            .collect();
+        assert_eq!(missing.len(), 1, "{wire}");
+        assert!(missing[0].ends_with("gone"), "{wire}");
+
+        // The same through the path-scoped read, whose listing has not read
+        // any status yet.
+        let focused = collision_for_path(repo, "shared.txt", None);
+        assert!(focused.ok && !focused.truncated, "{focused:?}");
+        assert_eq!(focused.failed_worktrees, 0, "{focused:?}");
+    }
+
+    /// Only a path that does not exist is missing: one where a file stands in
+    /// for the checkout cannot be read, so it fails the facet rather than being
+    /// set aside as gone.
+    #[test]
+    fn a_worktree_path_that_is_not_a_directory_is_failed_not_missing() {
+        let (main, wt) = repo_with_one_worktree("filed");
+        let repo = main.path().to_str().unwrap();
+        fs::remove_dir_all(&wt).unwrap();
+        fs::write(&wt, "not a checkout\n").unwrap();
+
+        let list = worktree::list_worktrees(repo).expect("list");
+        let risk = collision_from_list(&list, &live_in(&Vec::new(), &list), None);
+        assert!(!risk.ok, "{risk:?}");
+        assert_eq!(risk.failed_worktrees, 1, "{risk:?}");
+        assert!(risk.missing_worktrees.is_empty(), "{risk:?}");
+        assert!(risk.truncated, "{risk:?}");
+        let focused = collision_for_path(repo, "shared.txt", None);
+        assert!(
+            !focused.ok && focused.missing_worktrees.is_empty(),
+            "{focused:?}"
+        );
+    }
+
+    /// A locked worktree with no directory may be on a volume that is not
+    /// mounted (`git worktree lock` is how git keeps one from being pruned), so
+    /// it is a read that could not be made, not a checkout that is gone.
+    #[test]
+    fn a_missing_locked_worktree_is_failed_not_missing() {
+        let (main, wt) = repo_with_one_worktree("offline");
+        let repo = main.path().to_str().unwrap();
+        let out = std::process::Command::new("git")
+            .args(["-C", repo, "worktree", "lock", wt.to_str().unwrap()])
+            .output_locked()
+            .expect("git runs");
+        assert!(out.status.success(), "{out:?}");
+        fs::remove_dir_all(&wt).unwrap();
+
+        let list = worktree::list_worktrees(repo).expect("list");
+        let risk = collision_from_list(&list, &live_in(&Vec::new(), &list), None);
+        assert!(!risk.ok, "{risk:?}");
+        assert_eq!(risk.failed_worktrees, 1, "{risk:?}");
+        assert!(risk.missing_worktrees.is_empty(), "{risk:?}");
+        assert!(risk.error.contains("locked"), "{}", risk.error);
+        let focused = collision_for_path(repo, "shared.txt", None);
+        assert!(
+            !focused.ok && focused.missing_worktrees.is_empty(),
+            "{focused:?}"
+        );
+    }
+
+    /// The other side of the rule above: a worktree that exists and cannot be
+    /// read still fails the facet, with its reason.
+    #[test]
+    fn an_unreadable_existing_worktree_still_fails_the_facet() {
+        let (main, wt) = repo_with_one_worktree("broken");
+        let repo = main.path().to_str().unwrap();
+        fs::write(wt.join(".git"), "gitdir: /nonexistent/worktree\n").unwrap();
+
+        let list = worktree::list_worktrees(repo).expect("list");
+        let risk = collision_from_list(&list, &live_in(&Vec::new(), &list), None);
+        assert!(!risk.ok, "{risk:?}");
+        assert_eq!(risk.failed_worktrees, 1, "{risk:?}");
+        assert!(!risk.error.is_empty(), "{risk:?}");
+        assert!(risk.truncated, "{risk:?}");
+        let wire = serde_json::to_value(&risk).unwrap();
+        assert!(
+            wire.get("missing_worktrees")
+                .and_then(|v| v.as_array())
+                .is_none_or(Vec::is_empty),
+            "an existing worktree is not missing: {wire}"
+        );
     }
 
     /// S3-09. Files past the row cap (`MAX_COLLISION_ITEMS + 8` dirty in both
@@ -4284,9 +4419,17 @@ mod tests {
         assert!(same_path(&view.worktrees[0].path, &wt));
         assert_eq!(view.worktrees[0].files, ["theirs.txt"]);
         assert!(view.establishes.contains("cannot know which file"));
-        fs::remove_dir_all(&wt).unwrap();
+        // A directory that is gone has no files: named, and `ok` stays true.
+        // A worktree that exists and cannot be read is the failure.
+        let link = fs::read(wt.join(".git")).unwrap();
+        fs::write(wt.join(".git"), "gitdir: /nonexistent/worktree\n").unwrap();
         let broken = dirty_elsewhere(repo);
         assert!(!broken.ok && !broken.worktrees[0].scanned, "{broken:?}");
+        fs::write(wt.join(".git"), link).unwrap();
+        fs::remove_dir_all(&wt).unwrap();
+        let gone = dirty_elsewhere(repo);
+        assert!(gone.ok && gone.worktrees.is_empty(), "{gone:?}");
+        assert_eq!(gone.missing_worktrees.len(), 1, "{gone:?}");
     }
 
     /// CARD 1's path query carries the claim sidecar for that path. A declared
@@ -4997,6 +5140,12 @@ mod tests {
         assert_eq!(snap.repos.len(), MAX_FLEET_REPOS);
     }
 
+    /// Makes an existing worktree unreadable (its `.git` link points nowhere),
+    /// as opposed to deleting its directory, which leaves nothing to read.
+    fn break_worktree_link(wt: &std::path::Path) {
+        fs::write(wt.join(".git"), "gitdir: /nonexistent/worktree\n").unwrap();
+    }
+
     /// Three worktrees, one of them unreadable: the fixture behind every
     /// "failed is not empty" assertion below. Returns the main checkout, the
     /// path of the worktree that will be broken, and the repository path.
@@ -5040,7 +5189,7 @@ mod tests {
         assert!(!whole.truncated);
 
         // git still lists the worktree; it just cannot be read any more.
-        fs::remove_dir_all(&doomed).unwrap();
+        break_worktree_link(&doomed);
         let partial = collision_risk(repo);
 
         // The two payloads must not be readable as the same answer.
@@ -5523,7 +5672,7 @@ mod tests {
     fn change_context_keeps_the_collision_scans_coverage_alongside_its_rows() {
         let (main, doomed) = repo_with_a_worktree_to_break();
         let repo = main.path().to_str().unwrap();
-        fs::remove_dir_all(&doomed).unwrap();
+        break_worktree_link(&doomed);
 
         let ctx = change_context(repo, None);
         // The rows are narrowed to this worktree; the coverage fields describe

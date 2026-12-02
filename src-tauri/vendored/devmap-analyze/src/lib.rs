@@ -20,8 +20,8 @@ pub mod traversal;
 pub use scoping::*;
 
 pub use clones::{
-    candidates_from_extractions, clone_coverage, group_clones, CloneCandidate, CloneCoverage,
-    CloneGroup, CloneKind, CloneMember, CloneSummary,
+    candidates_from_extractions, clone_coverage, clone_signatures_under, group_clones,
+    path_is_under, CloneCandidate, CloneCoverage, CloneGroup, CloneKind, CloneMember, CloneSummary,
 };
 pub use clustering::{detect_communities, CommunityDetection};
 pub use dead_clusters::{
@@ -80,6 +80,27 @@ pub fn analyze_with_discovery(
     let dead_symbols = liveness.reports;
     let detection = detect_communities(extractions, resolution);
     let clone_coverage = clone_coverage(extractions);
+    let budget_reason = resolution_budget_reason(resolution);
+    let corpus_wide = detection.degraded.is_some() || budget_reason.is_some();
+    let status = match combine_reasons(
+        combine_reasons(
+            detection.degraded.clone(),
+            liveness.coverage.degraded_reason(),
+        ),
+        budget_reason,
+    ) {
+        None => AnalysisStatus::Ok,
+        Some(reason) => AnalysisStatus::Partial { reason },
+    };
+    let partial_causes = matches!(status, AnalysisStatus::Partial { .. }).then(|| PartialCauses {
+        parse_failed: liveness.coverage.parse_failed_files,
+        pattern_recovered: liveness.coverage.pattern_recovered_files,
+        call_blind: liveness.coverage.call_blind_files,
+        over_limit: liveness.coverage.over_limit_files,
+        partial_charged: liveness.coverage.partial_parse_files,
+        discovery_refused: discovery_refused_files,
+        corpus_wide,
+    });
 
     let total_symbols = extractions.iter().map(|e| e.symbols.len()).sum();
 
@@ -112,13 +133,8 @@ pub fn analyze_with_discovery(
         // `analysis_status: ok`. Derived from the ledger rows (`budget_gaps`), so
         // the daemon, which resolves under the default budgets and has no flags,
         // reports it identically.
-        status: match combine_reasons(
-            combine_reasons(detection.degraded, liveness.coverage.degraded_reason()),
-            resolution_budget_reason(resolution),
-        ) {
-            None => AnalysisStatus::Ok,
-            Some(reason) => AnalysisStatus::Partial { reason },
-        },
+        status,
+        partial_causes,
         unresolved_calls: resolution.unresolved.len(),
         clone_coverage,
         // Recorded verbatim, unmeasured included. A caller that walked a tree

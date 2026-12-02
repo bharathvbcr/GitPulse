@@ -3341,7 +3341,7 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
     };
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
-    match engine.clones(budget, None, 0) {
+    match engine.clones(budget, None, 0, None) {
         Ok(report) => {
             let groups = from_engine(report.groups, |g| CodeintelCloneGroup {
                 size: g.members.len(),

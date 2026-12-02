@@ -337,6 +337,7 @@
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
   import { createPortRadarGate } from "../terminal/portRadarGate";
+  import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
@@ -750,7 +751,7 @@
   let activeCwdSubdir = $state<string | null>(untrack(() => startDir ?? null));
   /** Live absolute working directory from OSC 7, preserved even when the shell `cd`s outside `workPath`. */
   let activeOsc7Path = $state<string | null>(null);
-  /** Latest loopback dev-server URL observed in this session's output. */
+  /** The URL the Preview chip offers: a port this session's own processes listen on (see devServerPreview). */
   let devServerUrl = $state<string | null>(null);
   let dismissedDevServerUrl = $state<string | null>(null);
   /** Live artifact directory reported by Antigravity `SessionStart`, when present. */
@@ -769,6 +770,7 @@
   }, 1500);
   const commandBlocks = createCommandBlockTracker();
   const portGate = createPortRadarGate();
+  const devServer = createDevServerPreview();
   const commandDecorations = createCommandDecorationRing(64);
   const outputTextDecoder = new TextDecoder("utf-8", { fatal: false });
 
@@ -1558,6 +1560,8 @@
         commandBlocks.onMark(mark, () => created.registerMarker(0));
         portGate.mark(mark.kind, Date.now());
         if (mark.kind === "command_finished") {
+          // A server stopped with Ctrl-C ends its command: ask now, not at the next tick.
+          if (devServerUrl) askDevServerRadar({ commandEnded: true });
           lastExitCode = mark.exitCode;
           hasCompletedBlock = commandBlocks.lastCompletedBlock() !== null;
           const detail = commandBlocks.lastFinishedDetail();
@@ -2142,6 +2146,7 @@
             osc7501Origin.onStatus(null);
             osc52Gate.discardHeld();
             devServerUrl = null;
+            devServer.reset();
             portGate.reset();
             startedAt = performance.now();
             dismissedDevServerUrl = null;
@@ -2150,6 +2155,11 @@
             stopAgentMeta = null;
           }
           exited = status === "exited";
+          if (exited) {
+            // A server the session ran ended with it; nothing is left to preview.
+            devServer.reset();
+            devServerUrl = null;
+          }
           if (exited) osc7501Origin.onStatus(null);
           error = status === "error" ? message ?? "Terminal failed" : null;
           onStatus(status);
@@ -2234,12 +2244,21 @@
               onscreen && !devServerUrl && $hostPlatform.browser_sessions &&
               bytes.length > 0 && bytes.length <= SERVER_URL_SCAN_MAX_BYTES && chunkMayHoldUrlScheme(bytes)
             ) portGate.hint(Date.now());
-            const readyUrl = scanChunkForServerUrl(
-              bytes,
-              { browserSessions: $hostPlatform.browser_sessions, onscreen, devServerUrl },
-              outputTextDecoder,
-            );
-            if (readyUrl) devServerUrl = readyUrl;
+            // What a taken-over session printed before this view arrived is history,
+            // not a server announcing itself now.
+            const readyUrl = replay
+              ? null
+              : scanChunkForServerUrl(
+                  bytes,
+                  { browserSessions: $hostPlatform.browser_sessions, onscreen, devServerUrl },
+                  outputTextDecoder,
+                );
+            // Only a hint: the chip waits for the radar to find the port listening,
+            // asked at once rather than at the radar's next backed-off tick.
+            if (readyUrl) {
+              devServer.hint(readyUrl);
+              askDevServerRadar();
+            }
             // What a taken-over session printed before this view arrived is history.
             if (!replay) {
               sessionActivity.output(sessionId);
@@ -3481,9 +3500,7 @@
         void invoke<number[]>("cmd_terminal_listening_ports", { sessionId })
           .then((ports) => {
             if (cancelled || disposed || exited || devServerUrl || nativeSessionId !== sessionId) return;
-            if (Array.isArray(ports) && ports.length > 0 && ports[0] > 0) {
-              devServerUrl = `http://localhost:${ports[0]}`;
-            }
+            if (Array.isArray(ports)) devServerUrl = devServer.answer(ports);
           })
           .catch(() => {})
           .finally(() => {
@@ -3495,6 +3512,34 @@
         stopTimer();
       };
     });
+  });
+
+  let devServerAskInFlight = false;
+  /**
+   * Asks the radar now which ports the session listens on: for a hint just
+   * printed, or whether the chip's server still listens, so a chip for a
+   * server that stopped comes down (`devServerPreview`). A failed ask
+   * changes nothing: only an answer can take the chip down.
+   */
+  function askDevServerRadar(options: { commandEnded?: boolean } = {}) {
+    const sessionId = nativeSessionId;
+    if (!sessionId || devServerAskInFlight || disposed || exited || !$hostPlatform.browser_sessions) return;
+    devServerAskInFlight = true;
+    void invoke<number[]>("cmd_terminal_listening_ports", { sessionId })
+      .then((ports) => {
+        if (disposed || exited || nativeSessionId !== sessionId || !Array.isArray(ports)) return;
+        devServerUrl = devServer.answer(ports, options);
+      })
+      .catch(() => {})
+      .finally(() => {
+        devServerAskInFlight = false;
+      });
+  }
+
+  /** While the chip is up, undismissed and on screen, its server is checked on a slow cadence of its own. */
+  $effect(() => {
+    if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen || !nativeSessionId || !$hostPlatform.browser_sessions) return;
+    return untrack(() => createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS));
   });
 
   /**
