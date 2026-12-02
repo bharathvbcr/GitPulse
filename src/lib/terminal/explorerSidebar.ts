@@ -10,6 +10,7 @@
  */
 
 import { writable, type Readable } from "svelte/store";
+import { claimExplorer } from "../files/explorerHome";
 
 export const TERMINAL_EXPLORER_WIDTH_DEFAULT = 248;
 export const TERMINAL_EXPLORER_WIDTH_MIN = 180;
@@ -97,12 +98,20 @@ export function createTerminalExplorerSidebarStore(
 
   return {
     subscribe,
-    setOpen: (open) =>
+    // Opening the column is the reader moving the Explorer into the terminal.
+    setOpen: (open) => {
+      const nextOpen = Boolean(open);
+      update((current) => (current.open === nextOpen ? current : commit({ ...current, open: nextOpen })));
+      if (nextOpen) claimExplorer("terminal");
+    },
+    toggle: () => {
+      let opened = false;
       update((current) => {
-        const nextOpen = Boolean(open);
-        return current.open === nextOpen ? current : commit({ ...current, open: nextOpen });
-      }),
-    toggle: () => update((current) => commit({ ...current, open: !current.open })),
+        opened = !current.open;
+        return commit({ ...current, open: opened });
+      });
+      if (opened) claimExplorer("terminal");
+    },
     setWidthLive: (width) =>
       update((current) => ({ ...current, width: clampExplorerSidebarWidth(width) })),
     setWidth: (width) =>

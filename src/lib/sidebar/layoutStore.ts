@@ -1,4 +1,5 @@
 import { writable, type Readable } from "svelte/store";
+import { claimExplorer } from "../files/explorerHome";
 import { handleTablistKeydown } from "../dom/tablist";
 import {
   SIDEBAR_DEFAULT_WIDTH,
@@ -341,11 +342,12 @@ export function createSidebarNavStore(): SidebarNavStore {
 
   return {
     subscribe,
-    setView: (view) =>
-      update((current) => {
-        const nextView = normalizeSidebarView(view);
-        return current.view === nextView ? current : commit({ ...current, view: nextView });
-      }),
+    setView: (view) => {
+      const nextView = normalizeSidebarView(view);
+      update((current) => (current.view === nextView ? current : commit({ ...current, view: nextView })));
+      // Choosing the Explorer view is the reader moving the Explorer here.
+      if (nextView === "files") claimExplorer("sidebar");
+    },
     setOpenTarget: (openTarget) =>
       update((current) => {
         const nextTarget = normalizeSidebarOpenTarget(openTarget);

@@ -75,19 +75,17 @@ describe("TerminalPanel docked Explorer: double-click opens the Explorer page", 
     "utf8",
   );
   const asideStart = source.indexOf('data-testid="terminal-explorer-sidebar"');
-  const asideTag = source.slice(source.lastIndexOf("<aside", asideStart), source.indexOf(">\n", asideStart));
+  const aside = source.slice(asideStart, source.indexOf("</aside>", asideStart));
 
-  it("routes a double-click on the aside's empty space or title strip through the shared decision", () => {
-    expect(source).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
-    expect(asideTag).toMatch(/ondblclick=\{\(event\) => \{\s*if \(onOpenExplorerPage && opensExplorerPage\(event\)\) onOpenExplorerPage\(\);\s*\}\}/);
+  it("hands the page owner to the shared docked Explorer, which owns the gesture and its button", () => {
+    // DockedExplorer.test.ts holds the double-click decision and the
+    // labelled "Open the Explorer page" button, shown only with a handler.
+    expect(aside).toContain('<DockedExplorer\n            surface="terminal"');
+    expect(aside).toContain("{onOpenExplorerPage}");
     expect(source).toContain("onOpenExplorerPage?: () => void;");
-  });
-
-  it("offers the same move as a labelled button, only where a host can open the page", () => {
-    const button = source.indexOf('data-testid="terminal-explorer-open-page"');
-    expect(button).toBeGreaterThan(-1);
-    expect(source.slice(source.lastIndexOf("{#if onOpenExplorerPage}", button), button)).not.toContain("{/if}");
-    expect(source.slice(button, source.indexOf("</button>", button))).toContain('aria-label="Open the Explorer page"');
+    // The aside no longer reads double-clicks or modifier keys of its own.
+    expect(aside).not.toContain("ondblclick");
+    expect(aside).not.toContain("onpointerdowncapture");
   });
 
   it("is given the page owner by the dock, the same call every other Explorer entry point makes", () => {
@@ -196,12 +194,12 @@ describe("TerminalPanel dock sections", () => {
   });
 
   it("keeps the explorer's open-target row to the house segmented control, without a second Explorer title", () => {
-    const aside = source.slice(source.indexOf('data-testid="terminal-explorer-sidebar"'), source.indexOf('data-testid="terminal-explorer-send-file"'));
-    expect(aside).toContain('class="gp-segmented min-w-0" data-size="sm" role="group" aria-label="Open files in"');
-    expect(aside.match(/class="gp-seg-btn/g)?.length).toBe(3);
+    // The row is the shared docked Explorer's (DockedExplorer.test.ts), not a
+    // copy here; the Code target shows only where Code view can take a file.
+    const aside = source.slice(source.indexOf('data-testid="terminal-explorer-sidebar"'), source.indexOf("</aside>"));
+    expect(aside).toContain("showCodeTarget={Boolean(onOpenInCodeView)}");
+    expect(aside).not.toContain("gp-seg-btn");
     expect(aside).not.toContain('<span class="truncate">Explorer</span>');
-    // Narrow asides keep icons with an accessible name rather than clipping labels.
-    expect(aside).toContain('<span class="@max-2xs:sr-only">Split</span>');
   });
 
   it("gives the sidebar toggle its own icon, distinct from the Files section", () => {
@@ -604,10 +602,17 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     // 1. Docked File Explorer sidebar (never forces a 3rd split pane on toggle) + user-controlled Tab | Split | Code target
     expect(source).toContain('data-testid="terminal-explorer-sidebar-toggle"');
     expect(source).toContain('data-testid="terminal-explorer-sidebar"');
-    expect(source).toContain('data-testid="terminal-explorer-target-tab"');
-    expect(source).toContain('data-testid="terminal-explorer-target-split"');
-    expect(source).toContain('data-testid="terminal-explorer-target-code"');
-    expect(source).toContain('data-testid="terminal-explorer-target-auto"');
+    // The targets (terminal-explorer-target-{auto,code,tab,split}) come from
+    // the shared docked Explorer; DockedExplorer.test.ts holds their ids.
+    expect(source).toContain('surface="terminal"');
+    // A Files tab opens through the one owner every tab open uses, not a copy
+    // of its "repoint the pane already showing" search.
+    const explorerOpen = source.slice(
+      source.indexOf("function openFromExplorerSidebar("),
+      source.indexOf("function startExplorerResize("),
+    );
+    expect(explorerOpen).toContain("openFileTabFor(filePath, line, column, { focus: true, checkout, keep, activateRepointed: false })");
+    expect(explorerOpen).not.toContain("canRepointFileTab(");
     // The same resolver and the same stored setting as the sidebar's explorer.
     expect(source).toContain("resolveFileOpen(");
     expect(source).toContain("$sidebarNavStore.openTarget");

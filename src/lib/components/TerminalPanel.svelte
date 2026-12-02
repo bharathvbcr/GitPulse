@@ -27,8 +27,14 @@
   import { requestPin } from "../files/pinRequests";
   import { createSplitPublisher, livePeerIdsByTerminal, messageSplitAgent, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
   import { fetchAgentPeers } from "../agents/collaboration";
-  import { opensExplorerPage } from "../files/explorerPageGesture";
-  import { resolveFileOpen, sidebarNavStore, type ResolvedFileOpen, type SidebarFileOpenTarget } from "../sidebar/layoutStore";
+  import { claimExplorer, dockedExplorerVisible, explorerHome } from "../files/explorerHome";
+  import {
+    resolveFileOpen,
+    sidebarExplorerDocked,
+    sidebarNavStore,
+    type ResolvedFileOpen,
+    type SidebarFileOpenTarget,
+  } from "../sidebar/layoutStore";
   import { lastSurface } from "../ui/lastSurface";
   import { taskTerminalRequests, taskTerminalHolds, consumeTaskTerminalRequest, heldElsewhere, holdTaskTerminal, launchFor, releaseTaskTerminal, requestFor, type HostCandidate, type TaskTerminalRequest } from "../terminal/taskLaunches";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../repos/paths";
@@ -56,8 +62,6 @@
     MessagesSquare,
     PanelLeft,
     PanelLeftClose,
-    FileText,
-    ExternalLink,
     Send,
     GitBranch,
     Pencil,
@@ -65,7 +69,6 @@
     ChevronRight,
     Eye,
     RotateCw,
-    Sparkles,
     ListPlus,
     Lock,
     LockOpen,
@@ -78,7 +81,7 @@
   import TerminalSession from "./TerminalSession.svelte";
   import BrowserSession from "./BrowserSession.svelte";
   import TerminalFilePane from "./TerminalFilePane.svelte";
-  import ExplorerRail from "./files/ExplorerRail.svelte";
+  import DockedExplorer, { type DockedExplorerOpen } from "./files/DockedExplorer.svelte";
   import DockHeader from "./DockHeader.svelte";
   import DockAgentsSection, { type DockAgentRow } from "./DockAgentsSection.svelte";
   import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
@@ -515,6 +518,8 @@
   function setSection(next: DockSection) {
     section = next;
     dockSection.set(next);
+    // The Files section is the Explorer: entering it moves the Explorer here.
+    if (next === "files") claimExplorer("terminal");
   }
   /** Bring the panes back on screen without leaving Files for Shell. */
   function showShell() {
@@ -576,7 +581,6 @@
   let panesContainerEl = $state<HTMLDivElement | null>(null);
   /** The session types this host can open; browser sessions are macOS-only. */
   const sessionTypes = $derived(sessionTypesFor($hostPlatform.browser_sessions));
-  const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
   /** All dock tab kinds selectable in Session Typer, including File Explorer. */
   const dockTabTypes = $derived(dockTabTypesFor($hostPlatform.browser_sessions));
   /** What the reader chose last; shown as `nextLauncher` once this host is known to offer it. */
@@ -610,8 +614,30 @@
   let groupContextMenuOpener: HTMLElement | null = null;
   /** The stored preference; the Files section shows the explorer regardless (see `explorerVisible`). */
   const explorerPreferenceOpen = $derived($terminalExplorerSidebar.open);
-  /** On screen: the reader's saved choice, or the Files section peeking at it without writing the choice. */
-  const explorerSidebarOpen = $derived(Boolean(repoPath) && (explorerPreferenceOpen || section === "files"));
+  /**
+   * On screen: the reader's saved choice, or the Files section peeking at it
+   * without writing the choice, unless the app sidebar is already showing the
+   * Explorer and this terminal has not claimed it (`explorerHome`).
+   */
+  const explorerSidebarOpen = $derived(
+    dockedExplorerVisible({
+      wanted: Boolean(repoPath) && (explorerPreferenceOpen || section === "files"),
+      sidebarShowsExplorer: $sidebarExplorerDocked,
+      home: $explorerHome,
+    }),
+  );
+  // Launched into the Files section with no claim yet: the section is the
+  // Explorer, so it takes it rather than show an empty column.
+  if (get(dockSection) === "files" && get(explorerHome) === null) claimExplorer("terminal");
+  // One docked Explorer at a time: when the reader opens it in the app sidebar,
+  // this terminal closes its column and leaves Files for Shell.
+  $effect(() => {
+    if ($explorerHome !== "sidebar") return;
+    untrack(() => {
+      if (section === "files") setSection("shell");
+      if (explorerPreferenceOpen) terminalExplorerSidebar.setOpen(false);
+    });
+  });
   /** The app-wide open target, one setting for this explorer and the sidebar's (`resolveFileOpen`). */
   const explorerOpenTarget = $derived<SidebarFileOpenTarget>($sidebarNavStore.openTarget);
   const explorerSidebarWidth = $derived($terminalExplorerSidebar.width);
@@ -659,7 +685,6 @@
     });
   });
   let selectedExplorerFile = $state<string | null>(null);
-  let lastExplorerMod = { altKey: false, metaOrCtrlKey: false };
   /** Where the docked explorer's last click sent a file, for its double-click. */
   let lastExplorerOpen: {
     path: string;
@@ -2779,10 +2804,13 @@
         }
         // One checkout for the open and the keep: the panel's own (see
         // `ClaimedFileOpen.checkout`), not whichever tab happens to be active.
-        const err =
-          plan.mode === "tab"
-            ? openFileTabFor(plan.filePath, plan.line, plan.column, { focus: plan.focus, checkout: plan.checkout })
-            : openFileSplitFor(plan.filePath, plan.line, plan.column, { focus: plan.focus, checkout: plan.checkout });
+        if (plan.mode === "tab") {
+          claimed.complete(
+            openFileTabFor(plan.filePath, plan.line, plan.column, { focus: plan.focus, checkout: plan.checkout, keep: plan.keep }),
+          );
+          return;
+        }
+        const err = openFileSplitFor(plan.filePath, plan.line, plan.column, { focus: plan.focus, checkout: plan.checkout });
         if (!err && plan.keep) keepFileShown(plan.filePath, plan.checkout);
         claimed.complete(err);
         return;
@@ -3652,10 +3680,22 @@
     filePath?: string,
     line: number | null = null,
     column: number | null = null,
-    options?: { focus?: boolean; checkout?: string },
+    options?: {
+      focus?: boolean;
+      checkout?: string;
+      /** A double-click: keep the file in the pane it lands in. */
+      keep?: boolean;
+      /**
+       * Whether a file pane already on screen, repointed at this file, becomes
+       * the active pane. Defaults to `focus`; the terminal's own explorer passes
+       * false so a click in it leaves the active pane where it was.
+       */
+      activateRepointed?: boolean;
+    },
   ): string | undefined {
     if (!repoPath) return "Open a repository first";
     const shouldFocus = options?.focus ?? true;
+    const activateRepointed = options?.activateRepointed ?? shouldFocus;
     const checkout = options?.checkout;
     // A kept pane keeps its file: the new one opens in a tab of its own.
     const visibleFile =
@@ -3676,7 +3716,8 @@
       );
     if (visibleFile && filePath) {
       const updated = setTabFile(tabState, visibleFile.id, filePath, line, column, { checkout });
-      tabState = shouldFocus ? activateTab(updated, visibleFile.id) : updated;
+      tabState = activateRepointed ? activateTab(updated, visibleFile.id) : updated;
+      if (options?.keep) keepFileShown(filePath, checkout, visibleFile.id);
       return undefined;
     }
     if (!canCreateKind("file") && !fileTabFor(tabState, filePath, checkout)) {
@@ -3694,6 +3735,7 @@
     if (!opened.id) return capacityTitleFor("file");
     if (shouldFocus && zoomedPaneId && zoomedPaneId !== opened.id) zoomedPaneId = null;
     tabState = opened.state;
+    if (options?.keep && filePath) keepFileShown(filePath, checkout, opened.id);
     return undefined;
   }
 
@@ -3709,10 +3751,6 @@
       // The pane stayed on screen and only its box changed: a layout change, as the pane beside it reports.
       void tick().then(() => revealTab(activeId, "observer"));
     }
-  }
-
-  function setExplorerOpenTarget(target: SidebarFileOpenTarget) {
-    sidebarNavStore.setOpenTarget(target);
   }
 
   function dockFileTabToSidebar(id: string) {
@@ -3773,15 +3811,8 @@
     tabState = opened.state;
   }
 
-  function openFromExplorerSidebar(
-    filePath: string,
-    line: number | null = null,
-    column: number | null = null,
-    keep = false,
-  ) {
+  function openFromExplorerSidebar({ path: filePath, line, column, keep, altKey, metaOrCtrlKey }: DockedExplorerOpen) {
     if (!filePath || !repoPath) return;
-    const mods = lastExplorerMod;
-    lastExplorerMod = { altKey: false, metaOrCtrlKey: false };
     selectedExplorerFile = filePath;
     const checkout = activeTab?.checkout;
     // The click is inside the dock, so the terminal is the active surface: under
@@ -3795,8 +3826,8 @@
       now,
       defaultTarget: explorerOpenTarget,
       terminalActive: true,
-      altKey: mods.altKey,
-      metaOrCtrlKey: mods.metaOrCtrlKey,
+      altKey,
+      metaOrCtrlKey,
     });
     lastExplorerOpen = { path: filePath, action, at: now };
 
@@ -3815,52 +3846,11 @@
       else if (keep) keepFileShown(filePath, checkout);
       return;
     }
-    if (action === "tab") {
-      // A tab retargets a file pane already on screen rather than opening
-      // another. A kept pane is never repointed at another file; the file then
-      // opens in a tab of its own below.
-      const visibleFile =
-        tabState.tabs.find(
-          (tab) =>
-            tab.launcher === "file" &&
-            !tab.snippet &&
-            canRepointFileTab(tab, filePath) &&
-            (splitRoot ? visibleIds.includes(tab.id) : tab.id === activeId) &&
-            (tab.checkout || undefined) === (checkout?.trim() || undefined),
-        ) ??
-        tabState.tabs.find(
-          (tab) =>
-            tab.launcher === "file" &&
-            !tab.snippet &&
-            canRepointFileTab(tab, filePath) &&
-            (splitRoot ? visibleIds.includes(tab.id) : tab.id === activeId),
-        );
-      if (visibleFile) {
-        tabState = setTabFile(tabState, visibleFile.id, filePath, line, column, { checkout });
-        if (keep) keepFileShown(filePath, checkout, visibleFile.id);
-        return;
-      }
-    }
-    if (!canCreateKind("file") && !fileTabFor(tabState, filePath, checkout)) {
-      sessionError = capacityTitleFor("file");
-      return;
-    }
-    focusTabStrip = false;
-    const opened = openFileTab(tabState, {
-      filePath,
-      checkout,
-      line,
-      column,
-      reuseExisting: true,
-      focus: true,
-    });
-    if (!opened.id) {
-      sessionError = capacityTitleFor("file");
-      return;
-    }
-    if (zoomedPaneId && zoomedPaneId !== opened.id) zoomedPaneId = null;
-    tabState = opened.state;
-    if (keep) keepFileShown(filePath, checkout, opened.id);
+    // A Files tab, through the one owner every tab open uses: a file pane
+    // already on screen is repointed rather than another opened, and a kept
+    // pane keeps its file. The active pane stays where it was.
+    const err = openFileTabFor(filePath, line, column, { focus: true, checkout, keep, activateRepointed: false });
+    if (err) sessionError = err;
   }
 
   function startExplorerResize(event: PointerEvent) {
@@ -7413,71 +7403,16 @@
           aria-label="Terminal file explorer sidebar"
           style:width={`${explorerSidebarWidth}px`}
           class="gp-float-card shrink-0 flex flex-col min-h-0 max-w-[45%] overflow-hidden"
-          ondblclick={(event) => {
-            if (onOpenExplorerPage && opensExplorerPage(event)) onOpenExplorerPage();
-          }}
-          onpointerdowncapture={(event) => {
-            lastExplorerMod = { altKey: event.altKey, metaOrCtrlKey: event.metaKey || event.ctrlKey };
-          }}
         >
-          <!-- The rail below carries its own "Explorer" heading and the dock
-               section is called Files, so this row is only where clicks go. -->
-          <div class="@container h-8 shrink-0 px-2 bg-surface/80 flex items-center justify-between gap-1 select-none">
-            <div class="flex items-center gap-1.5 min-w-0">
-              <span class="text-micro text-textMuted shrink-0 @max-[13rem]:hidden" aria-hidden="true">Open in</span>
-              <div class="gp-segmented min-w-0" data-size="sm" role="group" aria-label="Open files in">
-                <button
-                  type="button"
-                  data-testid="terminal-explorer-target-auto"
-                  aria-pressed={explorerOpenTarget === "auto"}
-                  aria-label="Auto"
-                  class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-micro transition-colors {explorerOpenTarget === 'auto' ? 'bg-accent/15 text-accent font-medium' : 'text-textMuted hover:text-textPrimary'}"
-                  title="Auto: files clicked here open beside the terminal; from the sidebar they follow the last surface you used. The setting is shared with the sidebar Explorer"
-                  onclick={() => setExplorerOpenTarget("auto")}
-                >
-                  <Sparkles size={10} class="shrink-0" />
-                </button>
-                <button
-                  type="button"
-                  data-testid="terminal-explorer-target-tab"
-                  aria-pressed={explorerOpenTarget === "tab"}
-                  data-active={explorerOpenTarget === "tab" ? "true" : "false"}
-                  class="gp-seg-btn inline-flex items-center gap-1"
-                  title={`Open clicked files in a Files tab (or update an already-visible file pane) without adding a 3rd split pane · Alt+Click splits · ${codeViewClick} opens in Code view`}
-                  onclick={() => setExplorerOpenTarget("tab")}
-                >
-                  <FileText size={11} class="shrink-0" aria-hidden="true" />
-                  <span class="@max-2xs:sr-only">Tab</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="terminal-explorer-target-split"
-                  aria-pressed={explorerOpenTarget === "split"}
-                  data-active={explorerOpenTarget === "split" ? "true" : "false"}
-                  class="gp-seg-btn inline-flex items-center gap-1"
-                  title={`Open clicked files side-by-side in split view · ${codeViewClick} opens in Code view`}
-                  onclick={() => setExplorerOpenTarget("split")}
-                >
-                  <Columns2 size={11} class="shrink-0" aria-hidden="true" />
-                  <span class="@max-2xs:sr-only">Split</span>
-                </button>
-                {#if onOpenInCodeView}
-                  <button
-                    type="button"
-                    data-testid="terminal-explorer-target-code"
-                    aria-pressed={explorerOpenTarget === "code"}
-                    data-active={explorerOpenTarget === "code" ? "true" : "false"}
-                    class="gp-seg-btn inline-flex items-center gap-1"
-                    title={`Open clicked files in the full Code view · ${codeViewClick} opens a Files tab · Alt+Click splits`}
-                    onclick={() => setExplorerOpenTarget("code")}
-                  >
-                    <ExternalLink size={11} class="shrink-0" aria-hidden="true" />
-                    <span class="@max-2xs:sr-only">Code</span>
-                  </button>
-                {/if}
-              </div>
-            </div>
-            <div class="flex items-center gap-0.5 shrink-0">
+          <DockedExplorer
+            surface="terminal"
+            repoPath={activeTab?.checkout ?? repoPath}
+            selectedFile={activeExplorerFile}
+            showCodeTarget={Boolean(onOpenInCodeView)}
+            onOpen={openFromExplorerSidebar}
+            {onOpenExplorerPage}
+          >
+            {#snippet trailing()}
               {#if activeExplorerFile}
                 <button
                   type="button"
@@ -7491,19 +7426,6 @@
                   <Send size={11} />
                 </button>
               {/if}
-              {#if onOpenExplorerPage}
-                <button
-                  type="button"
-                  class="gp-icon-btn"
-                  data-size="sm"
-                  data-testid="terminal-explorer-open-page"
-                  aria-label="Open the Explorer page"
-                  title="Open the Explorer page · or double-click empty space in this sidebar"
-                  onclick={onOpenExplorerPage}
-                >
-                  <Maximize2 size={11} />
-                </button>
-              {/if}
               <button
                 type="button"
                 class="gp-icon-btn"
@@ -7514,17 +7436,8 @@
               >
                 <PanelLeftClose size={12} />
               </button>
-            </div>
-          </div>
-          <div class="flex-1 min-h-0 overflow-hidden">
-            <ExplorerRail
-              repoPath={activeTab?.checkout ?? repoPath}
-              selectedFile={activeExplorerFile}
-              onSelectFile={(p) => openFromExplorerSidebar(p, null, null)}
-              onPinFile={(p) => openFromExplorerSidebar(p, null, null, true)}
-              onSelectMatch={(p, line, col) => openFromExplorerSidebar(p, line, col)}
-            />
-          </div>
+            {/snippet}
+          </DockedExplorer>
         </aside>
         <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing; Svelte's static check classifies role="separator" as non-interactive. -->
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

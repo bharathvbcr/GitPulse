@@ -62,6 +62,7 @@
   import LazyView from "./LazyView.svelte";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
+  import { explorerHome } from "../files/explorerHome";
   import { formatPathParts } from "../files/formatPath";
   import { hasUnstagedChanges, statusForSide, summarizeStatuses, uniqueRowKeys } from "../files/fileStatus";
   import {
@@ -246,6 +247,13 @@
     setSidebarExplorerDocked(
       Boolean($currentRepoPath && !overlay && !collapsed && sidebarView === "files"),
     );
+  });
+
+  // One docked Explorer at a time: when the reader moves it into the terminal,
+  // this sidebar gives it up and shows Git (`explorerHome`).
+  $effect(() => {
+    if ($explorerHome !== "terminal") return;
+    if (untrack(() => sidebarView) === "files") sidebarNavStore.setView("git");
   });
 
   function selectSidebarView(view: SidebarView) {

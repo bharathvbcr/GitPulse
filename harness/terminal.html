@@ -4073,15 +4073,21 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 1 && visible("[data-terminal-file-explorer-card]").length === 0);
               const autoCollapsedDuplicateTree =
                 visible('[data-testid="terminal-explorer-sidebar"]').length === 1 &&
-                visible("[data-terminal-file-explorer-card]").length === 0 &&
-                dockTerminalBtn?.getAttribute("aria-pressed") === "true";
+                visible("[data-terminal-file-explorer-card]").length === 0;
+              // One docked Explorer at a time: the button MOVES it, so the
+              // sidebar gives its copy up and goes back to Git.
+              await waitFor(() => !sidebarHost.querySelector('[data-testid="sidebar-explorer-pane"]'));
+              const movedIntoTerminal =
+                visible('[data-testid="terminal-explorer-sidebar"]').length === 1 &&
+                !visible('[data-testid="sidebar-explorer-pane"]').some((el) => sidebarHost.contains(el)) &&
+                sidebarHost.querySelector('[data-testid="sidebar-view-git"]')?.getAttribute("aria-selected") === "true";
 
-              // Clicking sidebar-explorer-dock-terminal again toggles terminal Explorer sidebar closed
-              dockTerminalBtn?.click();
+              // Choosing Explorer in the sidebar moves it back: the terminal's column closes.
+              sidebarHost.querySelector('[data-testid="sidebar-view-files"]')?.click();
               await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
               const toggledDockClosed =
                 visible('[data-testid="terminal-explorer-sidebar"]').length === 0 &&
-                dockTerminalBtn?.getAttribute("aria-pressed") === "false";
+                Boolean(await waitFor(() => sidebarHost.querySelector('[data-testid="sidebar-explorer-pane"]')));
 
               // Collapse Sidebar to rail and verify rail view buttons expand back to Git
               sidebarHost.querySelector('[aria-label="Collapse sidebar"]')?.click();
@@ -4098,12 +4104,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               if (!noDoubleClickErrorToast) throw new Error("G8: double-clicking a file in SidebarExplorerPane triggered an error toast");
               if (!sawInnerExplorerBeforeDock) throw new Error("G8: inner file explorer card did not open before docking");
               if (!autoCollapsedDuplicateTree) throw new Error("G8: duplicate inner file tree did not auto-collapse on dock");
-              if (!toggledDockClosed) throw new Error("G8: sidebar-explorer-dock-terminal did not toggle terminal Explorer sidebar closed");
+              if (!movedIntoTerminal) throw new Error("G8: moving the Explorer into the terminal left the sidebar's copy on screen");
+              if (!toggledDockClosed) throw new Error("G8: choosing the sidebar's Explorer did not close the terminal's explorer column");
               if (!sawRailButtons) throw new Error("G8: missing collapsed rail Git/Explorer buttons");
               if (!clearedOuterExplorerDockedOnCollapse) throw new Error("G8: sidebarExplorerDocked was not cleared when Sidebar collapsed");
               if (!restoredGitView) throw new Error("G8: rail Git button did not restore Git view");
 
-              check("G8: Sidebar switches Git/Explorer, opens standalone file tab on Tab target, syncs terminal Explorer sidebar while auto-collapsing duplicate inner file tree, and expands from rail", () => true);
+              check("G8: Sidebar switches Git/Explorer, opens standalone file tab on Tab target, moves the Explorer between sidebar and terminal (never both) while auto-collapsing duplicate inner file tree, and expands from rail", () => true);
 
               // Clean up opened main.ts tab and terminal explorer sidebar
               if (visible('[data-testid="terminal-explorer-sidebar"]').length > 0) {
