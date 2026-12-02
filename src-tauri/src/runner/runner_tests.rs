@@ -127,24 +127,47 @@ impl TabSpawner for Recorder {
 /// hook's lock released, so it may itself call into the service.
 type ClockHook = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
 
-/// A Keychain stand-in that holds one token or none, and counts how often it
-/// was asked for the token itself.
+/// A Keychain stand-in that holds the unnamed token or none, and named
+/// accounts' tokens, and counts how often (and for which account) it was asked
+/// for a token itself.
 struct FakeTokens {
     token: Mutex<Option<String>>,
+    named: Mutex<std::collections::BTreeMap<String, String>>,
     loads: std::sync::atomic::AtomicUsize,
+    loaded: Mutex<Vec<Option<String>>>,
+}
+
+impl FakeTokens {
+    fn held(&self, account: Option<&str>) -> Option<String> {
+        match account {
+            None => self.token.lock().unwrap().clone(),
+            Some(name) => self.named.lock().unwrap().get(name).cloned(),
+        }
+    }
 }
 
 impl super::mac_signin::TokenSource for FakeTokens {
-    fn load(&self) -> Result<Option<super::mac_signin::Token>, CommandError> {
+    fn load(
+        &self,
+        account: Option<&str>,
+    ) -> Result<Option<super::mac_signin::Token>, CommandError> {
         self.loads.fetch_add(1, Ordering::SeqCst);
-        match self.token.lock().unwrap().as_deref() {
-            Some(raw) => super::mac_signin::Token::new(raw).map(Some),
+        self.loaded
+            .lock()
+            .unwrap()
+            .push(account.map(str::to_string));
+        match self.held(account) {
+            Some(raw) => super::mac_signin::Token::new(&raw).map(Some),
             None => Ok(None),
         }
     }
 
-    fn present(&self) -> Result<bool, CommandError> {
-        Ok(self.token.lock().unwrap().is_some())
+    fn present(&self, account: Option<&str>) -> Result<bool, CommandError> {
+        Ok(self.held(account).is_some())
+    }
+
+    fn accounts(&self) -> Result<Vec<String>, CommandError> {
+        Ok(self.named.lock().unwrap().keys().cloned().collect())
     }
 }
 
@@ -210,7 +233,9 @@ impl World {
         let clock_now = Arc::clone(&now);
         let tokens = Arc::new(FakeTokens {
             token: Mutex::new(None),
+            named: Mutex::new(std::collections::BTreeMap::new()),
             loads: std::sync::atomic::AtomicUsize::new(0),
+            loaded: Mutex::new(Vec::new()),
         });
         let tokens_in: Arc<dyn super::mac_signin::TokenSource> = tokens.clone();
         let service = RunnerService::new(Deps {
@@ -360,12 +385,25 @@ impl World {
         runner: &RunnerView,
         spawner: &dyn TabSpawner,
     ) -> Result<String, super::RunnerError> {
+        self.start_as(repo, runner, spawner, "claude", None)
+    }
+
+    /// A start with a launcher and a sign-in account picked for it.
+    fn start_as(
+        &self,
+        repo: &Path,
+        runner: &RunnerView,
+        spawner: &dyn TabSpawner,
+        launcher: &str,
+        signin_account: Option<&str>,
+    ) -> Result<String, super::RunnerError> {
         self.service
             .start(
                 StartRequest {
+                    signin_account,
                     repo_path: repo.to_str().unwrap(),
                     runner_id: &runner.id,
-                    launcher: "claude",
+                    launcher,
                     permission_mode: Some("edit"),
                     acknowledged: false,
                     prompt: Some("Please add tests"),
@@ -982,6 +1020,7 @@ fn bypass_preapproved_and_auto_review_are_refused_on_a_runner() {
         for acknowledged in [false, true] {
             let result = w.service.start(
                 StartRequest {
+                    signin_account: None,
                     repo_path: repo_text(&repo),
                     runner_id: &runner.id,
                     launcher: "claude",
@@ -1004,6 +1043,7 @@ fn bypass_preapproved_and_auto_review_are_refused_on_a_runner() {
     for mode in ["inspect", "ask", "edit"] {
         let result = w.service.start(
             StartRequest {
+                signin_account: None,
                 repo_path: repo_text(&repo),
                 runner_id: &runner.id,
                 launcher: "claude",
@@ -1619,6 +1659,7 @@ fn an_unknown_runner_or_session_is_named() {
     assert_eq!(
         code_of(w.service.start(
             StartRequest {
+                signin_account: None,
                 repo_path: repo_text(&repo),
                 runner_id: "r-000000000000",
                 launcher: "claude",
@@ -2185,6 +2226,7 @@ fn a_failed_final_save_removes_the_checkout_it_would_have_orphaned() {
         let started = scope.spawn(move || {
             svc.start(
                 StartRequest {
+                    signin_account: None,
                     repo_path: &repo_path,
                     runner_id: &runner_id,
                     launcher: "claude",
@@ -2579,6 +2621,7 @@ fn attempt_link_claims_before_send_and_abandons_on_failure() {
         .service
         .start(
             StartRequest {
+                signin_account: None,
                 repo_path: repo_text(&repo),
                 runner_id: &runner.id,
                 launcher: "claude",
@@ -2607,6 +2650,7 @@ fn attempt_link_claims_before_send_and_abandons_on_failure() {
         .service
         .start(
             StartRequest {
+                signin_account: None,
                 repo_path: repo_text(&repo),
                 runner_id: &runner.id,
                 launcher: "claude",
@@ -3923,7 +3967,7 @@ fn the_mac_sign_in_reaches_the_agent_and_nothing_else() {
     let (w, runner, approval) = signed_in_world();
     let view = w
         .service
-        .approval_set_mac_signin(&approval, true)
+        .approval_set_mac_signin(&approval, true, None)
         .expect("turned on");
     assert!(view.use_mac_signin);
     assert_eq!(
@@ -4002,9 +4046,14 @@ fn the_mac_sign_in_reaches_the_agent_and_nothing_else() {
 fn turning_the_mac_sign_in_off_or_revoking_the_approval_sends_nothing() {
     let (w, runner, approval) = signed_in_world();
     let repo = laptop();
-    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
     // Off again: asks nothing, and the label goes.
-    let off = w.service.approval_set_mac_signin(&approval, false).unwrap();
+    let off = w
+        .service
+        .approval_set_mac_signin(&approval, false, None)
+        .unwrap();
     assert!(!off.use_mac_signin && off.mac_signin_label.is_none());
     let tabs = RunningTabs::new();
     w.start(repo.path(), &runner, &tabs).unwrap();
@@ -4013,7 +4062,9 @@ fn turning_the_mac_sign_in_off_or_revoking_the_approval_sends_nothing() {
     assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
 
     // On, and then the approval is revoked: the switch went with it.
-    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
     w.service.approval_revoke(&approval).unwrap();
     std::fs::remove_file(w.home("mini").join("claude.token_check")).unwrap();
     let tabs = RunningTabs::new();
@@ -4031,7 +4082,9 @@ fn turning_the_mac_sign_in_off_or_revoking_the_approval_sends_nothing() {
 #[test]
 fn a_host_that_is_no_longer_the_approved_one_gets_no_sign_in() {
     let (w, runner, approval) = signed_in_world();
-    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
     assert!(w.service.list().unwrap()[0]
         .last_probe
         .as_ref()
@@ -4064,7 +4117,7 @@ fn no_token_in_the_keychain_is_a_refusal_not_an_empty_token() {
     // The switch cannot be turned on with nothing to hand over.
     *w.tokens.token.lock().unwrap() = None;
     assert_eq!(
-        code_of(w.service.approval_set_mac_signin(&approval, true)),
+        code_of(w.service.approval_set_mac_signin(&approval, true, None)),
         Code::RunnerNotReady
     );
     assert!(!w.service.approval_list(None).unwrap().approvals[0].use_mac_signin);
@@ -4072,7 +4125,9 @@ fn no_token_in_the_keychain_is_a_refusal_not_an_empty_token() {
     // And a switch that is on when the token goes is refused at the start,
     // before anything is connected to or left on the host.
     *w.tokens.token.lock().unwrap() = Some(FAKE_TOKEN.to_string());
-    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
     *w.tokens.token.lock().unwrap() = None;
     let repo = laptop();
     let before = w.log().len();
@@ -4102,12 +4157,15 @@ fn turning_the_mac_sign_in_on_needs_the_person_to_confirm() {
     let (w, _runner, approval) = signed_in_world();
     w.yes.store(false, Ordering::SeqCst);
     assert_eq!(
-        code_of(w.service.approval_set_mac_signin(&approval, true)),
+        code_of(w.service.approval_set_mac_signin(&approval, true, None)),
         Code::Declined
     );
     assert!(!w.service.approval_list(None).unwrap().approvals[0].use_mac_signin);
     // Off asks nothing, so it works with the dialog saying no.
-    assert!(w.service.approval_set_mac_signin(&approval, false).is_ok());
+    assert!(w
+        .service
+        .approval_set_mac_signin(&approval, false, None)
+        .is_ok());
 }
 
 #[test]
@@ -4175,7 +4233,9 @@ fn the_runners_list_scans_the_approvals_once_and_asks_ssh_only_when_the_switch_i
         "ssh was not asked about a host with the switch off"
     );
 
-    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
     let reads = config_reads(&w);
     super::approval::SCANS.with(|scans| scans.set(0));
     let line = signin_line(&w);
@@ -4197,7 +4257,9 @@ fn the_runners_list_scans_the_approvals_once_and_asks_ssh_only_when_the_switch_i
 #[test]
 fn a_switched_on_host_that_cannot_be_read_is_not_verified_and_never_a_pass() {
     let (w, _runner, approval) = signed_in_world();
-    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
     w.fail(
         "mini",
         "ssh: connect to host mini port 22: Connection refused",
@@ -4214,7 +4276,9 @@ fn a_switched_on_host_that_cannot_be_read_is_not_verified_and_never_a_pass() {
 #[test]
 fn a_switched_on_host_whose_target_changed_is_not_said_to_use_the_mac_sign_in() {
     let (w, _runner, approval) = signed_in_world();
-    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
     assert!(signin_line(&w).detail.contains("uses your Mac's sign-in"));
     std::fs::write(w.root().join("runners/mini/proxy"), "jump.test").unwrap();
     let line = signin_line(&w);
@@ -4250,4 +4314,230 @@ fn the_approvals_list_is_bounded_by_the_listing_timeout_when_ssh_is_slow() {
         "a slow host does not end its approval"
     );
     assert_eq!(listed.approvals[0].status, "unverified");
+}
+
+const WORK_TOKEN: &str = "test-token-work-account-0123456789";
+const ALT_TOKEN: &str = "test-token-alt-account-0123456789";
+
+fn token_proof(token: &str) -> String {
+    format!("len={} sum={}", token.len(), cksum_of(token))
+}
+
+/// A host set to a named account hands that account's token, a start may pick
+/// another saved account, and the list names the accounts without their tokens.
+#[test]
+fn a_named_signin_account_reaches_the_agent_and_a_start_can_pick_another() {
+    let (w, runner, approval) = signed_in_world();
+    w.tokens.named.lock().unwrap().extend([
+        ("work".to_string(), WORK_TOKEN.to_string()),
+        ("alt".to_string(), ALT_TOKEN.to_string()),
+    ]);
+    let view = w
+        .service
+        .approval_set_mac_signin(&approval, true, Some("work"))
+        .expect("turned on");
+    assert_eq!(view.mac_signin_account.as_deref(), Some("work"));
+    assert_eq!(
+        view.mac_signin_label.as_deref(),
+        Some("uses your Mac's sign-in (work)")
+    );
+    assert!(w.asked().last().unwrap().1.contains("the 'work' account"));
+    let asked_before_starts = w.asked().len();
+
+    let listed = w.service.approval_list(None).unwrap();
+    let accounts = listed.signin_accounts.expect("listed");
+    assert_eq!(
+        accounts
+            .iter()
+            .map(|a| (a.name.as_str(), a.saved))
+            .collect::<Vec<_>>(),
+        vec![("alt", Some(true)), ("work", Some(true))]
+    );
+    assert_eq!(listed.mac_signin_token_saved, Some(true));
+
+    let repo = laptop();
+    let tabs = RunningTabs::new();
+    w.start(repo.path(), &runner, &tabs).unwrap();
+    assert!(tabs.finish());
+    assert_eq!(
+        token_check(&w),
+        token_proof(WORK_TOKEN),
+        "the host's account"
+    );
+
+    std::fs::remove_file(w.home("mini").join("claude.token_check")).unwrap();
+    let tabs = RunningTabs::new();
+    w.start_as(repo.path(), &runner, &tabs, "claude", Some("alt"))
+        .unwrap();
+    assert!(tabs.finish());
+    assert_eq!(
+        token_check(&w),
+        token_proof(ALT_TOKEN),
+        "the account picked for this start"
+    );
+    assert_eq!(
+        *w.tokens.loaded.lock().unwrap(),
+        vec![Some("work".to_string()), Some("alt".to_string())]
+    );
+    for token in [WORK_TOKEN, ALT_TOKEN, FAKE_TOKEN] {
+        assert!(files_holding(&w.root(), token).0.is_empty());
+        assert!(w.log().iter().all(|(_, command)| !command.contains(token)));
+    }
+    assert_eq!(
+        w.asked().len(),
+        asked_before_starts,
+        "picking an account for a start asks nothing new"
+    );
+}
+
+/// Picking an account never opts a host in: with the switch off, a start that
+/// names an account is refused before anything is sent or read from the
+/// Keychain, and so is an account picked for an agent that is not Claude.
+#[test]
+fn picking_an_account_on_a_host_that_is_not_opted_in_is_refused() {
+    let (w, runner, _approval) = signed_in_world();
+    w.tokens
+        .named
+        .lock()
+        .unwrap()
+        .insert("work".to_string(), WORK_TOKEN.to_string());
+    let repo = laptop();
+    let before = w.log().len();
+    let error = w
+        .start_as(
+            repo.path(),
+            &runner,
+            &RunningTabs::new(),
+            "claude",
+            Some("work"),
+        )
+        .expect_err("refused");
+    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert!(
+        error.message().contains("the 'work' account"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(
+        w.tokens.loads.load(Ordering::SeqCst),
+        0,
+        "the Keychain was not asked"
+    );
+    assert!(
+        w.log()[before..]
+            .iter()
+            .all(|(_, command)| !command.contains("token.pipe")),
+        "nothing was prepared for a token"
+    );
+
+    let error = w
+        .start_as(
+            repo.path(),
+            &runner,
+            &RunningTabs::new(),
+            "codex",
+            Some("work"),
+        )
+        .expect_err("refused");
+    assert_eq!(error.code(), Some(Code::InvalidConfig));
+
+    let error = w
+        .start_as(
+            repo.path(),
+            &runner,
+            &RunningTabs::new(),
+            "claude",
+            Some("Not A Name"),
+        )
+        .expect_err("refused");
+    assert_eq!(error.code(), Some(Code::InvalidConfig));
+    assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
+}
+
+/// A named account whose token is gone is a refusal that names it, at the
+/// switch and at the start, never a start with another account's token.
+#[test]
+fn a_named_account_without_a_token_is_refused_by_name() {
+    let (w, runner, approval) = signed_in_world();
+    assert_eq!(
+        code_of(
+            w.service
+                .approval_set_mac_signin(&approval, true, Some("work"))
+        ),
+        Code::RunnerNotReady,
+        "nothing saved under 'work'"
+    );
+    w.tokens
+        .named
+        .lock()
+        .unwrap()
+        .insert("work".to_string(), WORK_TOKEN.to_string());
+    w.service
+        .approval_set_mac_signin(&approval, true, Some("work"))
+        .unwrap();
+    w.tokens.named.lock().unwrap().clear();
+    let listed = w.service.approval_list(None).unwrap();
+    assert_eq!(listed.signin_accounts.as_deref(), Some(&[][..]));
+
+    let repo = laptop();
+    let error = w
+        .start(repo.path(), &runner, &RunningTabs::new())
+        .expect_err("refused");
+    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert!(
+        error.message().contains("the 'work' account"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(token_check(&w), "never ran");
+
+    let error = w
+        .start_as(
+            repo.path(),
+            &runner,
+            &RunningTabs::new(),
+            "claude",
+            Some("alt"),
+        )
+        .expect_err("refused");
+    assert!(
+        error.message().contains("the 'alt' account"),
+        "{}",
+        error.message()
+    );
+    assert!(files_holding(&w.root(), FAKE_TOKEN).0.is_empty());
+}
+
+/// Turning the switch off forgets the account: turned on again without one,
+/// the host uses the unnamed token.
+#[test]
+fn turning_the_switch_off_forgets_the_account() {
+    let (w, runner, approval) = signed_in_world();
+    w.tokens
+        .named
+        .lock()
+        .unwrap()
+        .insert("work".to_string(), WORK_TOKEN.to_string());
+    w.service
+        .approval_set_mac_signin(&approval, true, Some("work"))
+        .unwrap();
+    let off = w
+        .service
+        .approval_set_mac_signin(&approval, false, None)
+        .unwrap();
+    assert!(off.mac_signin_account.is_none() && off.mac_signin_label.is_none());
+    let on = w
+        .service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
+    assert!(on.mac_signin_account.is_none());
+    assert_eq!(
+        on.mac_signin_label.as_deref(),
+        Some("uses your Mac's sign-in")
+    );
+    let repo = laptop();
+    let tabs = RunningTabs::new();
+    w.start(repo.path(), &runner, &tabs).unwrap();
+    assert!(tabs.finish());
+    assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
 }

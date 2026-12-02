@@ -199,8 +199,21 @@ pub struct ApprovalView {
     pub status: String,
     /// Whether Claude agents Waylode starts here get the Mac's Claude sign-in.
     pub use_mac_signin: bool,
-    /// "uses your Mac's sign-in" while the switch is on and the approval holds.
+    /// "uses your Mac's sign-in" while the switch is on and the approval holds,
+    /// with the named account after it when it is one.
     pub mac_signin_label: Option<String>,
+    /// The named sign-in account the switch hands over; `None` for the
+    /// unnamed token, or while the switch is off.
+    pub mac_signin_account: Option<String>,
+}
+
+/// A named sign-in account, as the approvals list shows it. Never the token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SigninAccountView {
+    pub name: String,
+    /// Whether its token is in the Keychain; `None` when the Keychain could
+    /// not be asked.
+    pub saved: Option<bool>,
 }
 
 /// An approval that was deleted because the host it named is no longer that host.
@@ -223,7 +236,10 @@ pub struct ApprovalList {
     pub refused: usize,
     /// More approvals than are read at once: this is not all of them.
     pub truncated: bool,
-    /// Whether a Mac sign-in token is saved in the Keychain; `None` when the
-    /// Keychain could not be asked.
+    /// Whether the unnamed Mac sign-in token is saved in the Keychain; `None`
+    /// when the Keychain could not be asked.
     pub mac_signin_token_saved: Option<bool>,
+    /// The named sign-in accounts; `None` when their list could not be read,
+    /// which is not the same as there being none.
+    pub signin_accounts: Option<Vec<SigninAccountView>>,
 }

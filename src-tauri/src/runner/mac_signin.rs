@@ -1,11 +1,18 @@
 //! Using the Mac's Claude sign-in on a remote host the person opted in (spec 004
 //! T-54; "Which account a remote session uses").
 //!
-//! Waylode keeps one `claude setup-token` token in the macOS Keychain
-//! ([`crate::harness::claude_key::Keychain`], under its own service), entered by
-//! the person and never read from Claude's own files. For a host with the
-//! switch on ([`super::approval::RemoteApproval::use_mac_signin`]) the runner
-//! hands it to the Claude agent it starts there, and to nothing else.
+//! Waylode keeps `claude setup-token` tokens in the macOS Keychain
+//! ([`crate::harness::claude_key::Keychain`], under their own service), entered
+//! by the person and never read from Claude's own files: one unnamed token (the
+//! one saved before accounts had names), and any number of **named sign-in
+//! accounts** up to [`MAX_ACCOUNTS`], one Keychain item each. Their names, and
+//! nothing else, are listed in a small file beside Waylode's settings
+//! ([`INDEX_FILE`]) so the page can offer them without asking the Keychain to
+//! enumerate. For a host with the switch on
+//! ([`super::approval::RemoteApproval::use_mac_signin`]) the runner hands the
+//! chosen account's token (the host's
+//! [`super::approval::RemoteApproval::mac_signin_account`], or the one picked
+//! for that start) to the Claude agent it starts there, and to nothing else.
 //!
 //! **How it travels.** It never rides a command line, an environment Waylode
 //! sets up on the host, a regular file, or the tmux server. The one thing made
@@ -56,14 +63,28 @@
 //! signed app, so another process asking for it meets the Keychain's own
 //! prompt, and only a process that declared itself the key owner may read it.
 //! A token an older build saved in the `security`-made item is read once
-//! through `security`, copied, and that item deleted. In memory it is held in
+//! through `security`, copied, and that item deleted. A named account's token
+//! is an app-owned item of its own
+//! (`dev.vbcr.waylode.claude-setup-token.app.<name>`); named accounts came
+//! after that move, so no `security`-made item ever held one. In memory it is held in
 //! wiping buffers on a best-effort basis: the pipe of that one-time `security`
 //! read and the kernel's buffers cannot be wiped.
 
 use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
-use crate::harness::claude_key::{Keychain, SETUP_TOKEN_ENV};
+use crate::harness::claude_key::{
+    named_setup_token_service, validate_signin_account, Keychain, SETUP_TOKEN_ENV,
+};
 use crate::ipc_error::CommandError;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
+
+/// The most named sign-in accounts kept.
+pub const MAX_ACCOUNTS: usize = 32;
+/// The file, in Waylode's settings folder, that lists the named accounts.
+pub const INDEX_FILE: &str = "runner-signin-accounts.json";
+const INDEX_VERSION: u32 = 1;
+const MAX_INDEX_BYTES: u64 = 16 * 1024;
 
 /// The name of the control that saves the token, as the Runners panel shows
 /// it. The refusals that send a person there say this; a test reads the panel
@@ -102,56 +123,243 @@ impl std::fmt::Debug for Token {
     }
 }
 
-/// Where the saved token is read from. The production one is the Keychain.
+/// Where saved tokens are read from. The production one is the Keychain.
+///
+/// `account` names a sign-in account; `None` is the unnamed token.
 pub trait TokenSource: Send + Sync {
-    /// The saved token, `None` when there is none.
-    fn load(&self) -> Result<Option<Token>, CommandError>;
-    /// Whether one is saved, without decrypting it.
-    fn present(&self) -> Result<bool, CommandError>;
+    /// The account's saved token, `None` when there is none.
+    fn load(&self, account: Option<&str>) -> Result<Option<Token>, CommandError>;
+    /// Whether the account's token is saved, without decrypting it.
+    fn present(&self, account: Option<&str>) -> Result<bool, CommandError>;
+    /// The named accounts, sorted. Says nothing of whether their tokens are
+    /// still in the Keychain; [`TokenSource::present`] does.
+    fn accounts(&self) -> Result<Vec<String>, CommandError>;
 }
 
-/// The login Keychain.
-pub struct KeychainTokens;
+/// The login Keychain, with the named accounts listed in `index`.
+pub struct KeychainTokens {
+    index: Option<PathBuf>,
+}
 
 impl TokenSource for KeychainTokens {
-    fn load(&self) -> Result<Option<Token>, CommandError> {
-        match Keychain::system()?.load_setup_token()? {
+    fn load(&self, account: Option<&str>) -> Result<Option<Token>, CommandError> {
+        match Keychain::system()?.load_setup_token(account)? {
             Some(raw) => Token::new(&raw).map(Some),
             None => Ok(None),
         }
     }
 
-    fn present(&self) -> Result<bool, CommandError> {
-        Keychain::system()?.setup_token_present()
+    fn present(&self, account: Option<&str>) -> Result<bool, CommandError> {
+        Keychain::system()?.setup_token_present(account)
     }
+
+    fn accounts(&self) -> Result<Vec<String>, CommandError> {
+        match &self.index {
+            Some(path) => read_index(path),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// The index file in Waylode's settings folder, when that folder resolves.
+fn default_index() -> Option<PathBuf> {
+    crate::tool_config::default_config_dir().map(|dir| dir.join(INDEX_FILE))
 }
 
 /// The production source.
 pub fn system() -> std::sync::Arc<dyn TokenSource> {
-    std::sync::Arc::new(KeychainTokens)
+    std::sync::Arc::new(KeychainTokens {
+        index: default_index(),
+    })
 }
 
-/// Saves the token the person typed (validated first), replacing any saved one.
-pub fn save(raw: &str) -> Result<(), CommandError> {
-    Keychain::system()?.save_setup_token(raw)
+fn index_path() -> Result<PathBuf, CommandError> {
+    default_index().ok_or_else(|| {
+        CommandError::from("Cannot resolve Waylode's settings folder for the sign-in accounts.")
+    })
 }
 
-/// Removes the saved token. Hosts that were opted in stay opted in and are
-/// refused at their next start until a token is saved again.
-pub fn remove() -> Result<(), CommandError> {
-    Keychain::system()?.delete_setup_token()
+/// Saves the token the person typed (validated first) under `account`
+/// (`None`: the unnamed token), replacing any saved one, and lists a named
+/// account. The token is in the Keychain before the name is listed, so a
+/// listed name never stands for nothing that was never saved.
+pub fn save(account: Option<&str>, raw: &str) -> Result<(), CommandError> {
+    let account = account.map(validate_signin_account).transpose()?;
+    match account {
+        Some(name) => save_named(&Keychain::system()?, &index_path()?, name, raw),
+        None => Keychain::system()?.save_setup_token(None, raw),
+    }
+}
+
+/// [`save`] for a named account, against `keychain` and the index at `path`.
+/// The cap is checked before anything is written. A new name that cannot be
+/// listed has its just-saved item deleted again: a token Waylode does not list
+/// is one the person could not see or remove from Waylode. A name already
+/// listed only has its token replaced.
+fn save_named(keychain: &Keychain, path: &Path, name: &str, raw: &str) -> Result<(), CommandError> {
+    let names = read_index(path)?;
+    let listed = names.iter().any(|n| n == name);
+    if !listed && names.len() >= MAX_ACCOUNTS {
+        return Err(format!(
+            "Waylode keeps at most {MAX_ACCOUNTS} sign-in accounts; remove one first."
+        )
+        .into());
+    }
+    keychain.save_setup_token(Some(name), raw)?;
+    if listed {
+        return Ok(());
+    }
+    let Err(listing) = add_to_index(path, name) else {
+        return Ok(());
+    };
+    match keychain.delete_setup_token(Some(name)) {
+        Ok(()) => Err(format!(
+            "The '{name}' account was not saved: its name could not be listed ({}).",
+            listing.message()
+        )
+        .into()),
+        Err(undo) => Err(format!(
+            "The '{name}' token is in the Keychain but its name could not be listed ({}), \
+             and it could not be deleted again ({}). Delete the Keychain item '{}' \
+             in Keychain Access.",
+            listing.message(),
+            undo.message(),
+            named_setup_token_service(name)?
+        )
+        .into()),
+    }
+}
+
+/// Removes an account's token, and a named account from the list. Hosts set to
+/// that account stay set to it and are refused at their next start until a
+/// token is saved under it again.
+pub fn remove(account: Option<&str>) -> Result<(), CommandError> {
+    let account = account.map(validate_signin_account).transpose()?;
+    Keychain::system()?.delete_setup_token(account)?;
+    match account {
+        Some(name) => remove_from_index(&index_path()?, name),
+        None => Ok(()),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    v: u32,
+    names: Vec<String>,
+}
+
+/// The names listed in `path`, sorted and checked; none when there is no file.
+/// A file that is not a plain one, too large, or holding a name that is not
+/// one is refused, never read around.
+fn read_index(path: &Path) -> Result<Vec<String>, CommandError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Cannot read the sign-in accounts: {error}").into()),
+        Ok(meta) => meta,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INDEX_BYTES {
+        return Err("The sign-in accounts file is not a plain, small file.".into());
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("Cannot read the sign-in accounts: {error}"))?;
+    let index: Index = serde_json::from_str(&text)
+        .map_err(|error| format!("The sign-in accounts file is not valid: {error}"))?;
+    if index.v != INDEX_VERSION || index.names.len() > MAX_ACCOUNTS {
+        return Err("The sign-in accounts file is not valid.".into());
+    }
+    let mut names = Vec::with_capacity(index.names.len());
+    for raw in &index.names {
+        let name = validate_signin_account(raw)
+            .ok()
+            .filter(|name| *name == raw)
+            .ok_or_else(|| {
+                CommandError::from("The sign-in accounts file holds a name that is not one.")
+            })?;
+        names.push(name.to_string());
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Replaces the index with `names`, through a private temporary file renamed
+/// over it, so a reader sees the old list or the new one.
+fn write_index(path: &Path, names: &[String]) -> Result<(), CommandError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| CommandError::from("The sign-in accounts file has no folder."))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("Cannot create Waylode's settings folder: {error}"))?;
+    let text = serde_json::to_string_pretty(&Index {
+        v: INDEX_VERSION,
+        names: names.to_vec(),
+    })
+    .map_err(|error| format!("Cannot write the sign-in accounts: {error}"))?;
+    let temp = dir.join(format!(".{INDEX_FILE}.{}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("Cannot write the sign-in accounts: {error}").into());
+    }
+    Ok(())
+}
+
+fn add_to_index(path: &Path, name: &str) -> Result<(), CommandError> {
+    let mut names = read_index(path)?;
+    if names.iter().any(|n| n == name) {
+        return Ok(());
+    }
+    names.push(name.to_string());
+    names.sort();
+    write_index(path, &names)
+}
+
+fn remove_from_index(path: &Path, name: &str) -> Result<(), CommandError> {
+    let mut names = read_index(path)?;
+    let before = names.len();
+    names.retain(|n| n != name);
+    if names.len() == before {
+        return Ok(());
+    }
+    write_index(path, &names)
+}
+
+/// How an account is named in a message: `'work'` or `the unnamed token`.
+pub fn account_text(account: Option<&str>) -> String {
+    match account {
+        Some(name) => format!("the '{name}' account"),
+        None => "the unnamed sign-in token".to_string(),
+    }
 }
 
 /// A source with nothing in it, for a service that is not to reach a Keychain.
 pub struct NoTokens;
 
 impl TokenSource for NoTokens {
-    fn load(&self) -> Result<Option<Token>, CommandError> {
+    fn load(&self, _account: Option<&str>) -> Result<Option<Token>, CommandError> {
         Ok(None)
     }
 
-    fn present(&self) -> Result<bool, CommandError> {
+    fn present(&self, _account: Option<&str>) -> Result<bool, CommandError> {
         Ok(false)
+    }
+
+    fn accounts(&self) -> Result<Vec<String>, CommandError> {
+        Ok(Vec::new())
     }
 }
 
@@ -222,7 +430,102 @@ mod tests {
     fn the_token_and_its_loader_wipe_what_they_hold() {
         wipes_on_drop::<Token>();
         wipes_on_drop::<Zeroizing<String>>();
-        let _: fn(&Keychain) -> Result<Option<Zeroizing<String>>, CommandError> =
-            Keychain::load_setup_token;
+        type Loader =
+            fn(&Keychain, Option<&str>) -> Result<Option<Zeroizing<String>>, CommandError>;
+        let _: Loader = Keychain::load_setup_token;
+    }
+
+    /// A new account whose name cannot be listed leaves no token behind, and
+    /// one already listed has its token replaced without writing the index.
+    #[cfg(unix)]
+    #[test]
+    fn an_account_that_cannot_be_listed_leaves_no_token_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        // Named items live in the item store alone: the `security` program
+        // does not exist, so a call to it would fail the test.
+        let keychain = Keychain::at(
+            dir.path().join("no-security"),
+            std::sync::Arc::new(crate::secitem::MemGenericPasswords::default()),
+        );
+        let settings = dir.path().join("settings");
+        std::fs::create_dir(&settings).unwrap();
+        let path = settings.join(INDEX_FILE);
+        let first = "test-token-not-real-0123456789";
+        let second = "test-token-not-real-9876543210";
+        save_named(&keychain, &path, "work", first).unwrap();
+        assert_eq!(read_index(&path).unwrap(), vec!["work"]);
+
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o500)).unwrap();
+        save_named(&keychain, &path, "work", second).unwrap();
+        let held = keychain.load_setup_token(Some("work")).unwrap().unwrap();
+        assert_eq!(held.as_str(), second);
+
+        let refused = save_named(&keychain, &path, "alt", first).unwrap_err();
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            refused.message().contains("'alt' account was not saved"),
+            "{}",
+            refused.message()
+        );
+        assert!(!refused.message().contains(first), "{}", refused.message());
+        assert!(!keychain.setup_token_present(Some("alt")).unwrap());
+        assert_eq!(read_index(&path).unwrap(), vec!["work"]);
+    }
+
+    /// The index lists names only, sorted and without repeats, survives a
+    /// re-add and a removal of a name it does not hold, and refuses a file it
+    /// cannot trust rather than reading around it.
+    #[test]
+    fn the_account_index_lists_checked_names_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings").join(INDEX_FILE);
+        assert_eq!(read_index(&path).unwrap(), Vec::<String>::new());
+        add_to_index(&path, "work").unwrap();
+        add_to_index(&path, "alt").unwrap();
+        add_to_index(&path, "work").unwrap();
+        assert_eq!(read_index(&path).unwrap(), vec!["alt", "work"]);
+        remove_from_index(&path, "nope").unwrap();
+        remove_from_index(&path, "alt").unwrap();
+        assert_eq!(read_index(&path).unwrap(), vec!["work"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("token"), "{text}");
+
+        for bad in [
+            r#"{"v":1,"names":["Work"]}"#,
+            r#"{"v":1,"names":[" work"]}"#,
+            r#"{"v":1,"names":["default"]}"#,
+            r#"{"v":2,"names":[]}"#,
+            r#"{"v":1,"names":[],"token":"x"}"#,
+            "not json",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(read_index(&path).is_err(), "read {bad}");
+        }
+        let many: Vec<String> = (0..=MAX_ACCOUNTS).map(|i| format!("a{i}")).collect();
+        std::fs::write(
+            &path,
+            serde_json::to_string(&Index { v: 1, names: many }).unwrap(),
+        )
+        .unwrap();
+        assert!(read_index(&path).is_err(), "more than the cap");
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(read_index(&link).is_err(), "a symlink is refused");
+        }
+    }
+
+    #[test]
+    fn an_account_is_named_in_messages() {
+        assert_eq!(account_text(Some("work")), "the 'work' account");
+        assert_eq!(account_text(None), "the unnamed sign-in token");
     }
 }

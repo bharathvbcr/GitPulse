@@ -260,8 +260,17 @@ export interface ApprovalView {
   status: "valid" | "unverified";
   /** Whether Claude agents started here get the Mac's Claude sign-in. */
   use_mac_signin: boolean;
-  /** "uses your Mac's sign-in" while the switch is on and the approval holds. */
+  /** "uses your Mac's sign-in" while the switch is on and the approval holds, with the account's name after it. */
   mac_signin_label: string | null;
+  /** The named sign-in account the switch hands over; null for the unnamed token or while it is off. */
+  mac_signin_account: string | null;
+}
+
+/** A named sign-in account. Only its name and whether its token is saved, never the token. */
+export interface SigninAccountView {
+  name: string;
+  /** Whether its token is in the Keychain; null when the Keychain could not be asked. */
+  saved: boolean | null;
 }
 
 /**
@@ -286,8 +295,46 @@ export interface ApprovalList {
   refused: number;
   /** More approvals than are read at once: this is not all of them. */
   truncated: boolean;
-  /** Whether a Mac sign-in token is saved in the Keychain; null when it could not be asked. */
+  /** Whether the unnamed Mac sign-in token is saved in the Keychain; null when it could not be asked. */
   mac_signin_token_saved: boolean | null;
+  /** The named sign-in accounts; null when their list could not be read (not the same as none). */
+  signin_accounts: SigninAccountView[] | null;
+}
+
+/** The longest sign-in account name, as the backend allows it. */
+export const MAX_SIGNIN_ACCOUNT_LEN = 32;
+
+/**
+ * Why `raw` cannot name a sign-in account, or null when it can. The backend
+ * checks again and is the one that decides; this only answers before a round trip.
+ */
+export function signinAccountNameError(raw: string): string | null {
+  const name = raw.trim();
+  if (name === "default") return "`default` names the token saved without a name; choose another name.";
+  if (!new RegExp(`^[a-z0-9][a-z0-9-]{0,${MAX_SIGNIN_ACCOUNT_LEN - 1}}$`).test(name)) {
+    return `An account name is 1 to ${MAX_SIGNIN_ACCOUNT_LEN} lowercase letters, digits or \`-\`, starting with a letter or digit.`;
+  }
+  return null;
+}
+
+/**
+ * The named accounts a start can pick from: only for a Claude start on a runner
+ * with an approval whose Mac sign-in switch is on, since the backend refuses an
+ * account picked anywhere else. Empty when there is nothing to pick.
+ */
+export function startSigninChoices(
+  list: ApprovalList | null,
+  runnerId: string,
+  launcher: string,
+): string[] {
+  if (launcher !== "claude" || !runnerId || !list?.signin_accounts?.length) return [];
+  if (!list.approvals.some((a) => a.runner_id === runnerId && a.use_mac_signin)) return [];
+  return list.signin_accounts.map((a) => a.name);
+}
+
+/** A blank account name means the unnamed token (null); anything else is sent trimmed. */
+function accountArg(account: string | null | undefined): string | null {
+  return account?.trim() ? account.trim() : null;
 }
 
 /** The approvals of one runner, or of every runner. */
@@ -317,21 +364,34 @@ export function revokeRunnerApproval(approvalId: string): Promise<void> {
 }
 
 /**
- * Turns "use my Mac's Claude sign-in" on or off for an approved host. Turning
- * it on is confirmed by the person in a native dialog and needs a saved token.
+ * Turns "use my Mac's Claude sign-in" on or off for an approved host, with the
+ * named account it hands over (null: the unnamed token). Turning it on, or
+ * moving it to another account, is confirmed by the person in a native dialog
+ * and needs that account's saved token.
  */
-export function setRunnerMacSignin(approvalId: string, enabled: boolean): Promise<ApprovalView> {
-  return invoke<ApprovalView>("cmd_runner_approval_set_mac_signin", { approvalId, enabled });
+export function setRunnerMacSignin(
+  approvalId: string,
+  enabled: boolean,
+  account?: string | null,
+): Promise<ApprovalView> {
+  return invoke<ApprovalView>("cmd_runner_approval_set_mac_signin", {
+    approvalId,
+    enabled,
+    account: enabled ? accountArg(account) : null,
+  });
 }
 
-/** Saves the `claude setup-token` token in the macOS Keychain. It cannot be read back. */
-export function saveRunnerMacSigninToken(token: string): Promise<void> {
-  return invoke<void>("cmd_runner_mac_signin_token_save", { token: token.trim() });
+/**
+ * Saves a `claude setup-token` token in the macOS Keychain under a named
+ * account (null or blank: the unnamed token). It cannot be read back.
+ */
+export function saveRunnerMacSigninToken(token: string, account?: string | null): Promise<void> {
+  return invoke<void>("cmd_runner_mac_signin_token_save", { token: token.trim(), account: accountArg(account) });
 }
 
-/** Removes the saved token from the Keychain. */
-export function removeRunnerMacSigninToken(): Promise<void> {
-  return invoke<void>("cmd_runner_mac_signin_token_remove");
+/** Removes an account's token from the Keychain (null or blank: the unnamed one). */
+export function removeRunnerMacSigninToken(account?: string | null): Promise<void> {
+  return invoke<void>("cmd_runner_mac_signin_token_remove", { account: accountArg(account) });
 }
 
 export async function startRunnerSession(params: {
@@ -341,6 +401,8 @@ export async function startRunnerSession(params: {
   permissionMode?: RunnerPermissionMode | null;
   acknowledged?: boolean | null;
   prompt?: string | null;
+  /** A named sign-in account for this start, on a host that uses the Mac's sign-in; null uses the host's own. */
+  signinAccount?: string | null;
   rows?: number;
   cols?: number;
   bus?: Pick<PtyBus, "openOutput">;
@@ -355,6 +417,7 @@ export async function startRunnerSession(params: {
       permissionMode: params.permissionMode ?? null,
       acknowledged: params.acknowledged ?? null,
       prompt: params.prompt?.trim() ? params.prompt.trim() : null,
+      signinAccount: accountArg(params.signinAccount),
       rows: params.rows ?? 32,
       cols: params.cols ?? 120,
       onOutput: output.channel,

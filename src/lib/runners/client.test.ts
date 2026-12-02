@@ -25,6 +25,8 @@ import {
   probeNotice,
   tokenSavedLabel,
   truncationNotice,
+  type ApprovalList,
+  type ApprovalView,
   type ProbeCheck,
   type RunnerProbe,
   listRunnerSessions,
@@ -37,6 +39,8 @@ import {
   saveCloudVmsConfig,
   saveRunnerMacSigninToken,
   setRunnerMacSignin,
+  signinAccountNameError,
+  startSigninChoices,
   setProvisionBudget,
   startRunnerSession,
   stopRunnerSession,
@@ -120,6 +124,7 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       permissionMode: "ask",
       acknowledged: false,
       prompt: "fix tests",
+      signinAccount: null,
       rows: 40,
       cols: 120,
       onOutput: channel,
@@ -219,13 +224,77 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_set_mac_signin", {
       approvalId: "abc",
       enabled: true,
+      account: null,
+    });
+    await setRunnerMacSignin("abc", true, " work ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_set_mac_signin", {
+      approvalId: "abc",
+      enabled: true,
+      account: "work",
+    });
+    await setRunnerMacSignin("abc", false, "work");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_set_mac_signin", {
+      approvalId: "abc",
+      enabled: false,
+      account: null,
     });
     await saveRunnerMacSigninToken("  test-token-not-real-0123456789  ");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_save", {
       token: "test-token-not-real-0123456789",
+      account: null,
+    });
+    await saveRunnerMacSigninToken("test-token-not-real-0123456789", "work");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_save", {
+      token: "test-token-not-real-0123456789",
+      account: "work",
     });
     await removeRunnerMacSigninToken();
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_remove");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_remove", { account: null });
+    await removeRunnerMacSigninToken("alt");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_remove", { account: "alt" });
+  });
+
+  it("signinAccountNameError matches the backend's rule", () => {
+    for (const ok of ["work", "alt-2", "0team", " work ", "a".repeat(32)]) {
+      expect(signinAccountNameError(ok), ok).toBeNull();
+    }
+    for (const bad of ["", "-work", "Work", "a b", "a.b", "default", "a".repeat(33)]) {
+      expect(signinAccountNameError(bad), bad).not.toBeNull();
+    }
+  });
+
+  it("startSigninChoices offers accounts only where the backend would take one", () => {
+    const approval = (runner_id: string, use_mac_signin: boolean): ApprovalView => ({
+      id: `a-${runner_id}`,
+      runner_id,
+      runner_label: runner_id,
+      tier: "host",
+      remote_path: "/",
+      granted_at: "",
+      last_used_at: "",
+      expires_at: "",
+      status: "valid",
+      use_mac_signin,
+      mac_signin_label: null,
+      mac_signin_account: null,
+    });
+    const list = (accounts: string[] | null, ...approvals: ApprovalView[]): ApprovalList => ({
+      approvals,
+      ended: [],
+      refused: 0,
+      truncated: false,
+      mac_signin_token_saved: true,
+      signin_accounts: accounts?.map((name) => ({ name, saved: true })) ?? null,
+    });
+    const on = list(["alt", "work"], approval("vm", true), approval("mini", false));
+    expect(startSigninChoices(on, "vm", "claude")).toEqual(["alt", "work"]);
+    expect(startSigninChoices(on, "vm", "codex")).toEqual([]);
+    expect(startSigninChoices(on, "mini", "claude")).toEqual([]);
+    expect(startSigninChoices(on, "other", "claude")).toEqual([]);
+    expect(startSigninChoices(on, "", "claude")).toEqual([]);
+    expect(startSigninChoices(list([], approval("vm", true)), "vm", "claude")).toEqual([]);
+    expect(startSigninChoices(list(null, approval("vm", true)), "vm", "claude")).toEqual([]);
+    expect(startSigninChoices(null, "vm", "claude")).toEqual([]);
   });
 });
 

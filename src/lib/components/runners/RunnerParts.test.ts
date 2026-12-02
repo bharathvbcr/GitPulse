@@ -28,12 +28,21 @@ function approval(extra: Partial<ApprovalView> = {}): ApprovalView {
     status: "valid",
     use_mac_signin: false,
     mac_signin_label: null,
+    mac_signin_account: null,
     ...extra,
   };
 }
 
 function list(extra: Partial<ApprovalList> = {}): ApprovalList {
-  return { approvals: [], ended: [], refused: 0, truncated: false, mac_signin_token_saved: false, ...extra };
+  return {
+    approvals: [],
+    ended: [],
+    refused: 0,
+    truncated: false,
+    mac_signin_token_saved: false,
+    signin_accounts: [],
+    ...extra,
+  };
 }
 
 describe("RunnerProbeFindings", () => {
@@ -166,6 +175,47 @@ describe("RunnerApprovals", () => {
       props: { list: list({ mac_signin_token_saved: null }), runners, ...handlers },
     }).body;
     expect(unknown).toContain("Saved in Keychain: unknown");
+  });
+
+  it("lists named sign-in accounts with their saved state, never a token, and offers them per host", () => {
+    const { body } = render(RunnerApprovals, {
+      props: {
+        list: list({
+          approvals: [
+            approval({
+              use_mac_signin: true,
+              mac_signin_account: "work",
+              mac_signin_label: "uses your Mac's sign-in (work)",
+            }),
+          ],
+          signin_accounts: [
+            { name: "alt", saved: false },
+            { name: "work", saved: true },
+          ],
+        }),
+        runners,
+        ...handlers,
+      },
+    });
+    expect(body).toContain("uses your Mac's sign-in (work)");
+    expect(body).toContain('data-testid="approval-signin-account"');
+    expect(body).toMatch(/<option value="work"[^>]*selected/);
+    expect(body.match(/data-testid="signin-account-row"/g)).toHaveLength(2);
+    expect(body).toContain("Saved in Keychain: no");
+    expect(body).toContain('data-testid="signin-token-account"');
+    expect(body).not.toContain("test-token");
+  });
+
+  it("offers no per-host picker without named accounts, and says when they could not be listed", () => {
+    const none = render(RunnerApprovals, {
+      props: { list: list({ approvals: [approval()] }), runners, ...handlers },
+    }).body;
+    expect(none).not.toContain('data-testid="approval-signin-account"');
+    expect(none).not.toContain('data-testid="signin-accounts-unavailable"');
+    const unreadable = render(RunnerApprovals, {
+      props: { list: list({ signin_accounts: null }), runners, ...handlers },
+    }).body;
+    expect(unreadable).toContain('data-testid="signin-accounts-unavailable"');
   });
 
   it("puts the token disclosure beside the controls without claiming the token is hidden", () => {

@@ -233,11 +233,11 @@ fn the_mac_sign_in_is_a_confirmed_grant_that_only_a_valid_approval_can_hold() {
 
     // Turning it on needs the confirm.
     let declined =
-        store.set_mac_signin_confirmed(&id, true, NOW, &host_now(), "mini", &|_, _| false);
+        store.set_mac_signin_confirmed(&id, true, None, NOW, &host_now(), "mini", &|_, _| false);
     assert!(declined.is_err());
     assert!(!store.read(&id).unwrap().unwrap().use_mac_signin);
     let on = store
-        .set_mac_signin_confirmed(&id, true, NOW, &host_now(), "mini", &|title, body| {
+        .set_mac_signin_confirmed(&id, true, None, NOW, &host_now(), "mini", &|title, body| {
             assert!(title.contains("Mac's Claude sign-in"));
             assert!(
                 body.contains("read it from the agent's environment")
@@ -293,16 +293,18 @@ fn the_mac_sign_in_is_a_confirmed_grant_that_only_a_valid_approval_can_hold() {
     // It cannot be turned on for an approval that is not valid, and turning it
     // off asks nothing.
     assert!(store
-        .set_mac_signin_confirmed(&id, true, NOW, &key, "mini", &|_, _| true)
+        .set_mac_signin_confirmed(&id, true, None, NOW, &key, "mini", &|_, _| true)
         .is_err());
     let off = store
-        .set_mac_signin_confirmed(&id, false, NOW, &key, "mini", &|_, _| panic!("no dialog"))
+        .set_mac_signin_confirmed(&id, false, None, NOW, &key, "mini", &|_, _| {
+            panic!("no dialog")
+        })
         .unwrap();
     assert!(!off.use_mac_signin);
 
     // Revoking the approval ends it too.
     store
-        .set_mac_signin_confirmed(&id, true, NOW, &host_now(), "mini", &yes)
+        .set_mac_signin_confirmed(&id, true, None, NOW, &host_now(), "mini", &yes)
         .unwrap();
     store.revoke(&id).unwrap();
     assert!(store
@@ -313,6 +315,99 @@ fn the_mac_sign_in_is_a_confirmed_grant_that_only_a_valid_approval_can_hold() {
     // A fresh grant of the same folder starts with it off.
     let again = granted(&store);
     assert!(!again.use_mac_signin);
+}
+
+/// A named sign-in account is kept with the switch, named in the confirm,
+/// forgotten when the switch goes off, and a record naming something that is
+/// not an account name is refused. A record that uses no named account is
+/// written without the field, so it reads the same as before accounts existed.
+#[test]
+fn the_mac_signin_account_is_kept_confirmed_and_checked() {
+    let (_dir, store) = store();
+    let record = granted(&store);
+    let id = record.id();
+    let on = store
+        .set_mac_signin_confirmed(
+            &id,
+            true,
+            Some("work"),
+            NOW,
+            &host_now(),
+            "mini",
+            &|_, body| {
+                assert!(body.contains("the 'work' account"), "{body}");
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(on.mac_signin_account.as_deref(), Some("work"));
+    assert_eq!(
+        store
+            .read(&id)
+            .unwrap()
+            .unwrap()
+            .mac_signin_account
+            .as_deref(),
+        Some("work")
+    );
+    assert_eq!(
+        store
+            .mac_signin_active(RUNNER, NOW, &host_now())
+            .unwrap()
+            .and_then(|r| r.mac_signin_account),
+        Some("work".to_string())
+    );
+
+    // Moving to another account is confirmed again.
+    let declined = store.set_mac_signin_confirmed(
+        &id,
+        true,
+        Some("alt"),
+        NOW,
+        &host_now(),
+        "mini",
+        &|_, _| false,
+    );
+    assert!(declined.is_err());
+    assert_eq!(
+        store
+            .read(&id)
+            .unwrap()
+            .unwrap()
+            .mac_signin_account
+            .as_deref(),
+        Some("work"),
+        "a declined move keeps the account"
+    );
+
+    let off = store
+        .set_mac_signin_confirmed(
+            &id,
+            false,
+            Some("work"),
+            NOW,
+            &host_now(),
+            "mini",
+            &|_, _| panic!("no dialog"),
+        )
+        .unwrap();
+    assert!(!off.use_mac_signin && off.mac_signin_account.is_none());
+    let text = std::fs::read_to_string(store.record_path(&id)).unwrap();
+    assert!(!text.contains("mac_signin_account"), "{text}");
+
+    // A record naming something that is not an account name is refused.
+    let clean = store.read(&id).unwrap().unwrap();
+    for bad in ["Work", " work", "default", "a b"] {
+        let mut tampered = clean.clone();
+        tampered.use_mac_signin = true;
+        tampered.mac_signin_account = Some(bad.to_string());
+        std::fs::write(
+            store.record_path(&id),
+            serde_json::to_string(&tampered).unwrap(),
+        )
+        .unwrap();
+        assert!(store.read(&id).is_err(), "read {bad:?}");
+    }
 }
 
 #[cfg(unix)]

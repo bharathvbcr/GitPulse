@@ -1034,6 +1034,15 @@ Turning it on is a grant and asks in a native dialog.
   host, can take it. Claude Code can strip it from the commands the agent runs (its subprocess scrub, one layer and
   not a guarantee), so a start is refused when the host's Claude Code is older than the version that has the scrub or
   its version is unknown. The token lasts a year and the provider documents no way to revoke it.
+- **Several accounts:** besides the unnamed token, tokens can be saved under names (lowercase letters, digits and
+  `-`, at most 32 accounts), each its own app-owned Keychain item (`dev.vbcr.waylode.claude-setup-token.app.<name>`), created and read
+  in-process like the unnamed one and never through `security` (no older `security`-made item ever held a named one).
+  Only the names are listed outside the Keychain, in `runner-signin-accounts.json` (mode 0600) in Waylode's settings
+  folder. Each approved host hands over the account picked beside its switch; turning the switch on or moving it
+  to another account asks in the native dialog, which says the agent may also get another saved account picked
+  when a session starts. Picking an account for one start never turns the switch on: on a host that is off, or
+  whose approval no longer holds, that start is refused. A host set to an account whose token is gone is refused,
+  never given another account's token.
 
 ### Remote Control & Mobile Transport Hardening (`main`)
 

@@ -62,6 +62,7 @@
     type RunnerLauncher,
     type RunnerPermissionMode,
     type RunnerSession,
+    startSigninChoices,
     type RunnerStatus,
     type RunnerView,
     type SnapshotReview,
@@ -94,6 +95,10 @@
   let startLauncher = $state<RunnerLauncher>("claude");
   let startMode = $state<RunnerPermissionMode>("ask");
   let startPrompt = $state("");
+  /** A named sign-in account for this start; blank uses the host's own setting. */
+  let startAccount = $state("");
+  /** The accounts this start can pick from; empty hides the picker. */
+  const startChoices = $derived(startSigninChoices(approvals, startRunnerId, startLauncher));
   let lastBringBack = $state<SnapshotReview | null>(null);
 
   // Cloud VMs config & budget form
@@ -240,6 +245,9 @@
         permissionMode: startMode,
         acknowledged: false,
         prompt: startPrompt || null,
+        // Only a name the picker still offers: one picked before the runner,
+        // launcher or switch changed, or since removed, is not sent.
+        signinAccount: startChoices.includes(startAccount) ? startAccount : null,
       });
       sessions = [started.session, ...sessions];
       startPrompt = "";
@@ -336,17 +344,28 @@
     );
   const handleRevoke = (approvalId: string) =>
     approvalAction(`revoke:${approvalId}`, () => revokeRunnerApproval(approvalId), "Approval revoked.");
-  const handleToggleSignin = (approvalId: string, enabled: boolean) =>
+  const accountLabel = (account: string | null) => (account ? `the '${account}' account` : "the unnamed token");
+  const handleToggleSignin = (approvalId: string, enabled: boolean, account: string | null) =>
     approvalAction(
       `signin:${approvalId}`,
-      () => setRunnerMacSignin(approvalId, enabled),
-      enabled ? "This host now uses your Mac's Claude sign-in." : "This host no longer uses your Mac's Claude sign-in.",
+      () => setRunnerMacSignin(approvalId, enabled, account),
+      enabled
+        ? `This host now uses your Mac's Claude sign-in (${accountLabel(account)}).`
+        : "This host no longer uses your Mac's Claude sign-in.",
     );
   // The notice never carries the token, and a failed save's message comes from the backend, which redacts it.
-  const handleSaveToken = (token: string) =>
-    approvalAction("token-save", () => saveRunnerMacSigninToken(token), "Sign-in token saved in the Keychain.");
-  const handleRemoveToken = () =>
-    approvalAction("token-remove", () => removeRunnerMacSigninToken(), "Sign-in token removed from the Keychain.");
+  const handleSaveToken = (token: string, account: string | null) =>
+    approvalAction(
+      "token-save",
+      () => saveRunnerMacSigninToken(token, account),
+      `Sign-in token for ${accountLabel(account)} saved in the Keychain.`,
+    );
+  const handleRemoveToken = (account: string | null) =>
+    approvalAction(
+      `token-remove:${account ?? ""}`,
+      () => removeRunnerMacSigninToken(account),
+      `Sign-in token for ${accountLabel(account)} removed from the Keychain.`,
+    );
 
   async function handleSaveCloudConfig(event: SubmitEvent) {
     event.preventDefault();
@@ -631,6 +650,19 @@
             {/each}
           </select>
         </div>
+        {#if startChoices.length > 0}
+          <select
+            class="gp-select"
+            bind:value={startAccount}
+            aria-label="Claude sign-in account for this session"
+            data-testid="runner-start-account"
+          >
+            <option value="">Sign-in account: the host's setting</option>
+            {#each startChoices as name (name)}
+              <option value={name}>Sign-in account: {name}</option>
+            {/each}
+          </select>
+        {/if}
         <div class="flex items-center gap-2">
           <input
             type="text"

@@ -22,7 +22,8 @@ use super::registry::{
 use super::ssh::{self, sh_quote, Run, SshEnv};
 use super::types::{
     ApprovalList, ApprovalView, CloudVmView, EndedApproval, ProvisionBudgetView, RunnerProbe,
-    RunnerSession, RunnerStarted, RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
+    RunnerSession, RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome,
+    TeardownOutcome,
 };
 use super::wire::{self, is_session_id};
 #[cfg(feature = "gui")]
@@ -145,6 +146,9 @@ pub struct StartRequest<'a> {
     pub prompt: Option<&'a str>,
     /// The attempt this session runs, when it was started from a task.
     pub attempt: Option<&'a dyn AttemptLink>,
+    /// A sign-in account picked for this start, on a host that uses the Mac's
+    /// sign-in; `None` uses the host's own choice.
+    pub signin_account: Option<&'a str>,
 }
 
 struct Shared {
@@ -2227,8 +2231,16 @@ impl RunnerService {
                 .saturating_add(approval::APPROVAL_TTL_MS)),
             status: status.to_string(),
             use_mac_signin: record.use_mac_signin,
-            mac_signin_label: (record.use_mac_signin && holds)
-                .then(|| mac_signin::LABEL.to_string()),
+            mac_signin_label: (record.use_mac_signin && holds).then(|| {
+                match record.mac_signin_account.as_deref() {
+                    Some(name) => format!("{} ({name})", mac_signin::LABEL),
+                    None => mac_signin::LABEL.to_string(),
+                }
+            }),
+            mac_signin_account: record
+                .use_mac_signin
+                .then(|| record.mac_signin_account.clone())
+                .flatten(),
         }
     }
 
@@ -2247,7 +2259,8 @@ impl RunnerService {
             ended: Vec::new(),
             refused: 0,
             truncated: false,
-            mac_signin_token_saved: self.deps().tokens.present().ok(),
+            mac_signin_token_saved: self.deps().tokens.present(None).ok(),
+            signin_accounts: self.signin_accounts(),
         };
         let all = store.list().map_err(Self::approval_refusal)?;
         list.refused = all.refused;
@@ -2358,15 +2371,47 @@ impl RunnerService {
             .map_err(Self::approval_refusal)
     }
 
-    /// Turns "use my Mac's Claude sign-in" on or off for an approved host.
-    /// Turning it on needs a native confirmation, a valid approval and a token
-    /// saved in the Keychain.
+    /// The named sign-in accounts and whether each one's token is saved;
+    /// `None` when their list could not be read.
+    fn signin_accounts(&self) -> Option<Vec<SigninAccountView>> {
+        let tokens = &self.deps().tokens;
+        match tokens.accounts() {
+            Ok(names) => Some(
+                names
+                    .into_iter()
+                    .map(|name| SigninAccountView {
+                        saved: tokens.present(Some(&name)).ok(),
+                        name,
+                    })
+                    .collect(),
+            ),
+            Err(error) => {
+                log::warn!(target: "runner", "the sign-in accounts could not be listed: {}", error.message());
+                None
+            }
+        }
+    }
+
+    /// Checks a sign-in account name from the page.
+    fn signin_account_name(account: Option<&str>) -> Result<Option<&str>, RunnerError> {
+        account
+            .map(crate::harness::claude_key::validate_signin_account)
+            .transpose()
+            .map_err(|message| refuse(Code::InvalidConfig, message).into())
+    }
+
+    /// Turns "use my Mac's Claude sign-in" on or off for an approved host, with
+    /// the sign-in account it hands over (`None`: the unnamed token). Turning it
+    /// on needs a native confirmation, a valid approval and that account's
+    /// token saved in the Keychain.
     pub fn approval_set_mac_signin(
         &self,
         approval_id: &str,
         enabled: bool,
+        account: Option<&str>,
     ) -> Result<ApprovalView, RunnerError> {
         self.gate(false)?;
+        let account = Self::signin_account_name(account)?;
         let store = self.approvals()?;
         let file = self.load()?;
         let Some(record) = store
@@ -2384,14 +2429,16 @@ impl RunnerService {
             && !self
                 .deps()
                 .tokens
-                .present()
+                .present(account)
                 .map_err(|e| refuse(Code::RunnerNotReady, e.message()))?
         {
             return Err(refuse(
                 Code::RunnerNotReady,
                 format!(
-                    "No Claude sign-in token is saved on this Mac. Run `claude setup-token`, save \
-                     the token under '{}' in the Runners panel, then turn this on.",
+                    "No Claude sign-in token is saved on this Mac for {}. Run `claude \
+                     setup-token`, save the token under '{}' in the Runners panel, then turn \
+                     this on.",
+                    mac_signin::account_text(account),
                     mac_signin::TOKEN_CONTROL
                 ),
             )
@@ -2406,6 +2453,7 @@ impl RunnerService {
             .set_mac_signin_confirmed(
                 approval_id,
                 enabled,
+                account,
                 self.now_ms(),
                 &current,
                 &display,
@@ -2419,17 +2467,36 @@ impl RunnerService {
     /// in and the approval holds right now; `None` when they did not, and
     /// nothing is asked of the host or the Keychain then.
     ///
+    /// `requested` is a sign-in account picked for this start; without one the
+    /// host's own account (the approval's) is used. Picking one never opts a
+    /// host in: on a host whose switch is off, or whose approval does not hold
+    /// now, it is a refusal, never a start on the host's own login.
+    ///
     /// Checked in this order and refused at the first miss, before any
     /// connection: the agent is Claude; some approval of the host has the
     /// switch on; the host is still the host that was approved (its keys and
-    /// address, read now); a token is saved. A missing token is a refusal, not
-    /// an agent started without it.
+    /// address, read now); the account's token is saved. A missing token is a
+    /// refusal, not an agent started without it.
     fn mac_signin_for_start(
         &self,
         runner: &Runner,
         launcher: &str,
+        requested: Option<&str>,
         current: &approval::Current,
     ) -> Result<Option<(mac_signin::Token, String)>, RunnerError> {
+        let requested = Self::signin_account_name(requested)?;
+        let not_opted_in = || -> RunnerError {
+            refuse(
+                Code::RunnerNotReady,
+                format!(
+                    "{} was picked for this start, but this host does not use your Mac's \
+                     sign-in right now. Turn 'Use my Mac's Claude sign-in' on for it first.",
+                    mac_signin::account_text(requested)
+                ),
+            )
+            .into()
+        };
+        // `start_session` refused an account picked for another launcher.
         if launcher != "claude" {
             return Ok(None);
         }
@@ -2438,6 +2505,9 @@ impl RunnerService {
             Err(refusal) => {
                 // Nothing can say the switch is on, so nothing is sent.
                 log::warn!(target: "runner", "the approvals could not be read, so no Mac sign-in is used: {}", refusal.message);
+                if requested.is_some() {
+                    return Err(not_opted_in());
+                }
                 return Ok(None);
             }
         };
@@ -2446,6 +2516,9 @@ impl RunnerService {
             .map(|listing| listing.items.iter().any(|record| record.use_mac_signin))
             .unwrap_or(false);
         if !wanted {
+            if requested.is_some() {
+                return Err(not_opted_in());
+            }
             return Ok(None);
         }
         let now = self.now_ms();
@@ -2456,16 +2529,21 @@ impl RunnerService {
             .mac_signin_active(&runner.id, now, current)
             .map_err(Self::approval_refusal)?
         else {
+            if requested.is_some() {
+                return Err(not_opted_in());
+            }
             return Ok(None);
         };
-        match self.deps().tokens.load() {
+        let account = requested.or(active.mac_signin_account.as_deref());
+        match self.deps().tokens.load(account) {
             Ok(Some(token)) => Ok(Some((token, active.id()))),
             Ok(None) => Err(refuse(
                 Code::RunnerNotReady,
                 format!(
                     "This host is set to use your Mac's sign-in, but no Claude sign-in token is \
-                     saved on this Mac. Save one under '{}' in the Runners panel, or turn \
-                     'Use my Mac's Claude sign-in' off for this host.",
+                     saved on this Mac for {}. Save one under '{}' in the Runners panel, pick \
+                     another account, or turn 'Use my Mac's Claude sign-in' off for this host.",
+                    mac_signin::account_text(account),
                     mac_signin::TOKEN_CONTROL
                 ),
             )
@@ -2676,6 +2754,16 @@ impl RunnerService {
         request: StartRequest<'_>,
         spawner: &dyn TabSpawner,
     ) -> Result<RunnerStarted, RunnerError> {
+        // A sign-in account picked for this start is checked before anything is
+        // read or built: its name must be one, and it is for Claude only.
+        Self::signin_account_name(request.signin_account)?;
+        if request.signin_account.is_some() && request.launcher != "claude" {
+            return Err(refuse(
+                Code::InvalidConfig,
+                "A sign-in account is for Claude agents only.",
+            )
+            .into());
+        }
         self.gate(false)?;
         launch::validate_launcher(request.launcher)?;
         let defaults = crate::tool_config::agent_defaults();
@@ -2792,8 +2880,13 @@ impl RunnerService {
             .current_identity(&runner)
             .map_err(RunnerError::from)
             .and_then(|current| {
-                self.mac_signin_for_start(&runner, request.launcher, &current)
-                    .map(|mac| (current, mac))
+                self.mac_signin_for_start(
+                    &runner,
+                    request.launcher,
+                    request.signin_account,
+                    &current,
+                )
+                .map(|mac| (current, mac))
             });
         let (current, mac) = match settled {
             Ok(settled) => settled,

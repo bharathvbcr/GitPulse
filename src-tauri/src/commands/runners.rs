@@ -139,32 +139,39 @@ pub async fn cmd_runner_approval_revoke(approval_id: String) -> Result<(), IpcEr
     .await
 }
 
-/// Turns "use my Mac's Claude sign-in" on or off for an approved host. Turning
-/// it on needs a native confirmation and a saved token.
+/// Turns "use my Mac's Claude sign-in" on or off for an approved host, with the
+/// named sign-in account it hands over (`None`: the unnamed token). Turning it
+/// on, or moving it to another account, needs a native confirmation and that
+/// account's saved token.
 #[tauri::command(async)]
 pub async fn cmd_runner_approval_set_mac_signin(
     approval_id: String,
     enabled: bool,
+    account: Option<String>,
 ) -> Result<ApprovalView, IpcError> {
     off_thread(move || {
         RunnerService::global()
-            .approval_set_mac_signin(&approval_id, enabled)
+            .approval_set_mac_signin(&approval_id, enabled, account.as_deref())
             .map_err(CommandError::from)
     })
     .await
 }
 
-/// Saves the `claude setup-token` token the person typed in the macOS Keychain.
-/// The page can save it and remove it, and never read it back.
+/// Saves the `claude setup-token` token the person typed in the macOS Keychain,
+/// under a named sign-in account or (`None`) as the unnamed token. The page
+/// can save it and remove it, and never read it back.
 #[tauri::command(async)]
-pub async fn cmd_runner_mac_signin_token_save(token: String) -> Result<(), IpcError> {
-    off_thread(move || crate::runner::mac_signin::save(&token)).await
+pub async fn cmd_runner_mac_signin_token_save(
+    token: String,
+    account: Option<String>,
+) -> Result<(), IpcError> {
+    off_thread(move || crate::runner::mac_signin::save(account.as_deref(), &token)).await
 }
 
-/// Removes the saved token from the Keychain.
+/// Removes a sign-in account's token from the Keychain (`None`: the unnamed one).
 #[tauri::command(async)]
-pub async fn cmd_runner_mac_signin_token_remove() -> Result<(), IpcError> {
-    off_thread(crate::runner::mac_signin::remove).await
+pub async fn cmd_runner_mac_signin_token_remove(account: Option<String>) -> Result<(), IpcError> {
+    off_thread(move || crate::runner::mac_signin::remove(account.as_deref())).await
 }
 
 /// Forgets a runner after a native confirmation. Refused while a session is running.
@@ -190,6 +197,7 @@ pub async fn cmd_runner_start<R: tauri::Runtime>(
     permission_mode: Option<String>,
     acknowledged: Option<bool>,
     prompt: Option<String>,
+    signin_account: Option<String>,
     rows: u16,
     cols: u16,
     on_output: OutputChannel,
@@ -212,6 +220,7 @@ pub async fn cmd_runner_start<R: tauri::Runtime>(
                     acknowledged: acknowledged.unwrap_or(false),
                     prompt: prompt.as_deref(),
                     attempt: None,
+                    signin_account: signin_account.as_deref(),
                 },
                 &spawner,
             )

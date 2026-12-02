@@ -110,6 +110,11 @@ pub struct RemoteApproval {
     /// get the Mac's `claude setup-token` token (spec 004 T-54).
     #[serde(default)]
     pub use_mac_signin: bool,
+    /// The named sign-in account those agents get while the switch is on;
+    /// absent for the unnamed token. Left out of the file when absent, so a
+    /// record that uses no named account reads the same as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_signin_account: Option<String>,
 }
 
 /// What the host is, read just now.
@@ -510,6 +515,7 @@ impl Store {
             granted_at: now_ms,
             last_used_at: now_ms,
             use_mac_signin: false,
+            mac_signin_account: None,
         };
         self.write(&record)?;
         Ok(record)
@@ -544,15 +550,19 @@ impl Store {
         Ok(())
     }
 
-    /// Turns "use my Mac's Claude sign-in" on or off for an approved host.
+    /// Turns "use my Mac's Claude sign-in" on or off for an approved host, and
+    /// says which sign-in account (`None`: the unnamed token) it hands over.
     ///
-    /// Turning it **on** is a grant (it lets a credential leave this Mac for
-    /// that host), so it needs the person's native confirmation and an approval
-    /// that is valid right now. Turning it off asks nothing.
+    /// Turning it **on**, or moving it to another account, is a grant (it lets
+    /// a credential leave this Mac for that host), so it needs the person's
+    /// native confirmation and an approval that is valid right now. Turning it
+    /// off asks nothing and forgets the account.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_mac_signin_confirmed(
         &self,
         id: &str,
         enabled: bool,
+        account: Option<&str>,
         now_ms: i64,
         current: &Current,
         display: &str,
@@ -571,9 +581,11 @@ impl Store {
                     "That approval is no longer valid ({verdict:?}); approve the host again first"
                 )));
             }
+            let which = super::mac_signin::account_text(account);
             let message = format!(
-                "{display}\n\nWaylode will hand your Mac's Claude sign-in token to every Claude \
-                 agent it starts on this host.\n\nThe agent holds it. Claude Code is told to \
+                "{display}\n\nWaylode will hand {which}'s Claude sign-in token, saved on this Mac, \
+                 to every Claude agent it starts on this host, or the token of another saved \
+                 account you pick when you start one.\n\nThe agent holds it. Claude Code is told to \
                  keep it out of the commands the agent runs (one layer, not a guarantee), but \
                  any other process running as that user on the host can still read it from the \
                  agent's environment, and a compromised host could take a token that lasts a \
@@ -588,6 +600,11 @@ impl Store {
             }
         }
         record.use_mac_signin = enabled;
+        record.mac_signin_account = if enabled {
+            account.map(str::to_string)
+        } else {
+            None
+        };
         self.write(&record)?;
         Ok(record)
     }
@@ -632,6 +649,9 @@ fn read_record(path: &Path) -> Result<Option<RemoteApproval>, ApprovalError> {
     if record.v != RECORD_VERSION
         || !is_runner_id(&record.runner_id)
         || record.host_key_set.len() > MAX_HOST_KEYS
+        || record.mac_signin_account.as_deref().is_some_and(|name| {
+            crate::harness::claude_key::validate_signin_account(name) != Ok(name)
+        })
     {
         return Err(fail("Invalid approval record"));
     }
