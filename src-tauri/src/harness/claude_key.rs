@@ -59,6 +59,11 @@ const LEGACY_SETUP_TOKEN_SERVICES: [&str; 1] = ["dev.vbcr.waylode.claude-setup-t
 const SETUP_TOKEN_ACCOUNT: &str = "remote-hosts";
 /// The variable Claude Code reads that token from.
 pub(crate) const SETUP_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+/// The longest name a named sign-in account may have.
+pub(crate) const MAX_SIGNIN_ACCOUNT_LEN: usize = 32;
+/// The name the unnamed token (the one saved before accounts had names) goes
+/// by on the page. Refused as a name so it can never mean two items.
+pub(crate) const DEFAULT_SIGNIN_ACCOUNT: &str = "default";
 pub(crate) const MIN_TOKEN_LEN: usize = 20;
 const MAX_TOKEN_LEN: usize = 512;
 
@@ -66,9 +71,9 @@ const MAX_TOKEN_LEN: usize = 512;
 /// `security` made for it before, which account it is under, what it is called
 /// in a message, and what it must look like.
 #[derive(Clone, Copy)]
-struct Item {
+struct Item<'a> {
     /// Created, read and deleted in-process; never passed to `security`.
-    service: &'static str,
+    service: &'a str,
     /// Items made by `/usr/bin/security`, newest-first; see [`Keychain::load_item`].
     legacy: &'static [&'static str],
     account: &'static str,
@@ -76,7 +81,7 @@ struct Item {
     validate: fn(&str) -> Result<&str, String>,
 }
 
-const API_KEY: Item = Item {
+const API_KEY: Item<'static> = Item {
     service: SERVICE,
     legacy: &LEGACY_SERVICES,
     account: ACCOUNT,
@@ -84,7 +89,7 @@ const API_KEY: Item = Item {
     validate,
 };
 
-const SETUP_TOKEN: Item = Item {
+const SETUP_TOKEN: Item<'static> = Item {
     service: SETUP_TOKEN_SERVICE,
     legacy: &LEGACY_SETUP_TOKEN_SERVICES,
     account: SETUP_TOKEN_ACCOUNT,
@@ -152,6 +157,45 @@ pub(crate) fn validate(raw: &str) -> Result<&str, String> {
         return Err("An Anthropic API key contains only letters, digits, `-` and `_`.".into());
     }
     Ok(key)
+}
+
+/// Checks that `raw` can name a sign-in account and returns it trimmed.
+///
+/// The name becomes part of its item's Keychain service name and is shown in
+/// messages and dialogs, so it is held to lowercase letters, digits and `-`,
+/// starting with a letter or digit, at most [`MAX_SIGNIN_ACCOUNT_LEN`]
+/// characters, and is never [`DEFAULT_SIGNIN_ACCOUNT`].
+pub(crate) fn validate_signin_account(raw: &str) -> Result<&str, String> {
+    let name = raw.trim();
+    let first_ok = name
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !first_ok
+        || name.len() > MAX_SIGNIN_ACCOUNT_LEN
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(format!(
+            "An account name is 1 to {MAX_SIGNIN_ACCOUNT_LEN} lowercase letters, digits or `-`, \
+             starting with a letter or digit."
+        ));
+    }
+    if name == DEFAULT_SIGNIN_ACCOUNT {
+        return Err(format!(
+            "`{DEFAULT_SIGNIN_ACCOUNT}` names the token saved without a name; choose another name."
+        ));
+    }
+    Ok(name)
+}
+
+/// The Keychain service of a named sign-in account's app-owned item: the
+/// unnamed token's service with `.<name>` after it, so no name (`app`
+/// included) can mean the unnamed item or one `security` made.
+pub(crate) fn named_setup_token_service(name: &str) -> Result<String, String> {
+    let name = validate_signin_account(name)?;
+    Ok(format!("{SETUP_TOKEN_SERVICE}.{name}"))
 }
 
 /// Checks that `raw` can be a `claude setup-token` token and returns it trimmed.
@@ -258,13 +302,13 @@ impl Keychain {
     /// so leftover old items are stale, not wrong; they are removed so that
     /// Remove cannot be undone by them. Failing to remove one does not fail
     /// the save.
-    fn save_item(&self, item: Item, secret: &str) -> Result<(), CommandError> {
+    fn save_item(&self, item: Item<'_>, secret: &str) -> Result<(), CommandError> {
         self.store(item, secret)?;
         self.remove_legacy_items(item);
         Ok(())
     }
 
-    fn remove_legacy_items(&self, item: Item) {
+    fn remove_legacy_items(&self, item: Item<'_>) {
         for legacy in item.legacy {
             if let Err(error) = self.remove(item, legacy) {
                 log::warn!(target: "harness", "the earlier {what} item ({legacy}) was not removed: {error}", what = item.what, error = error.message());
@@ -276,7 +320,7 @@ impl Keychain {
     /// it back. An existing item is deleted and re-added, never updated: an
     /// update keeps the item's access list, and only an item this app created
     /// trusts this app alone.
-    fn store(&self, item: Item, secret: &str) -> Result<(), CommandError> {
+    fn store(&self, item: Item<'_>, secret: &str) -> Result<(), CommandError> {
         self.items
             .delete(item.service, item.account)
             .map_err(|e| format!("The Keychain refused the {}: {e}", item.what))?;
@@ -306,7 +350,7 @@ impl Keychain {
     /// newest-first). The first tier that holds one is read once, copied to the
     /// app-owned item, and legacy items are deleted only once the copy reads
     /// back. Any step of that move can fail without losing the secret.
-    fn load_item(&self, item: Item) -> Result<Option<Zeroizing<String>>, CommandError> {
+    fn load_item(&self, item: Item<'_>) -> Result<Option<Zeroizing<String>>, CommandError> {
         if let Some(secret) = self.load_service(item, item.service)? {
             return Ok(Some(secret));
         }
@@ -330,7 +374,7 @@ impl Keychain {
     /// does what it was read from.
     fn load_service(
         &self,
-        item: Item,
+        item: Item<'_>,
         service: &str,
     ) -> Result<Option<Zeroizing<String>>, CommandError> {
         let stdout =
@@ -392,7 +436,7 @@ impl Keychain {
         self.item_exists_for(API_KEY)
     }
 
-    fn item_exists_for(&self, item: Item) -> Result<bool, CommandError> {
+    fn item_exists_for(&self, item: Item<'_>) -> Result<bool, CommandError> {
         // Secrets not yet moved to the app-owned item still count: the check
         // must not report one missing just because nothing has read it yet.
         if self.item_exists_in(item, item.service)? {
@@ -406,7 +450,7 @@ impl Keychain {
         Ok(false)
     }
 
-    fn item_exists_in(&self, item: Item, service: &str) -> Result<bool, CommandError> {
+    fn item_exists_in(&self, item: Item<'_>, service: &str) -> Result<bool, CommandError> {
         if service == item.service {
             return self.items.exists(service, item.account).map_err(|e| {
                 format!("Could not check the {} in the Keychain: {e}", item.what).into()
@@ -437,7 +481,7 @@ impl Keychain {
         self.delete_item(API_KEY)
     }
 
-    fn delete_item(&self, item: Item) -> Result<(), CommandError> {
+    fn delete_item(&self, item: Item<'_>) -> Result<(), CommandError> {
         let mut first_err = self.remove(item, item.service).err();
         for legacy in item.legacy {
             if let Err(err) = self.remove(item, legacy) {
@@ -452,7 +496,7 @@ impl Keychain {
         }
     }
 
-    fn remove(&self, item: Item, service: &str) -> Result<(), CommandError> {
+    fn remove(&self, item: Item<'_>, service: &str) -> Result<(), CommandError> {
         if service == item.service {
             return self.items.delete(service, item.account).map_err(|e| {
                 format!("Could not remove the {} from the Keychain: {e}", item.what).into()
@@ -474,28 +518,59 @@ impl Keychain {
         }
     }
 
-    /// Stores the `claude setup-token` token (validated first), replacing any
-    /// saved one.
-    pub(crate) fn save_setup_token(&self, raw: &str) -> Result<(), CommandError> {
+    /// Runs `f` on the item of a sign-in account's token: [`SETUP_TOKEN`] for
+    /// the unnamed one (`None`), and for a named one an app-owned item of its
+    /// own. Named accounts came after the move to app-owned items, so they have
+    /// no `security`-made items to read, move or remove. A name that is not
+    /// one is refused before either backend is asked.
+    fn with_setup_token<T>(
+        &self,
+        account: Option<&str>,
+        f: impl FnOnce(Item<'_>) -> Result<T, CommandError>,
+    ) -> Result<T, CommandError> {
+        match account {
+            None => f(SETUP_TOKEN),
+            Some(name) => {
+                let service = named_setup_token_service(name)?;
+                f(Item {
+                    service: &service,
+                    legacy: &[],
+                    ..SETUP_TOKEN
+                })
+            }
+        }
+    }
+
+    /// Stores a sign-in account's `claude setup-token` token (validated
+    /// first), replacing any saved one.
+    pub(crate) fn save_setup_token(
+        &self,
+        account: Option<&str>,
+        raw: &str,
+    ) -> Result<(), CommandError> {
         let token = validate_setup_token(raw)?;
-        self.save_item(SETUP_TOKEN, token)
+        self.with_setup_token(account, |item| self.save_item(item, token))
     }
 
-    /// The saved token, or `None` when there is none.
-    pub(crate) fn load_setup_token(&self) -> Result<Option<Zeroizing<String>>, CommandError> {
-        self.load_item(SETUP_TOKEN)
+    /// A sign-in account's saved token, or `None` when there is none.
+    pub(crate) fn load_setup_token(
+        &self,
+        account: Option<&str>,
+    ) -> Result<Option<Zeroizing<String>>, CommandError> {
+        self.with_setup_token(account, |item| self.load_item(item))
     }
 
-    /// Whether a token is saved, read from the item's attributes: the secret
-    /// is not decrypted, so asking costs no Keychain prompt.
-    pub(crate) fn setup_token_present(&self) -> Result<bool, CommandError> {
-        self.item_exists_for(SETUP_TOKEN)
+    /// Whether a sign-in account's token is saved, read from the item's
+    /// attributes: the secret is not decrypted, so asking costs no Keychain
+    /// prompt.
+    pub(crate) fn setup_token_present(&self, account: Option<&str>) -> Result<bool, CommandError> {
+        self.with_setup_token(account, |item| self.item_exists_for(item))
     }
 
-    /// Removes the saved token, under every name it was kept. Removing one
-    /// that is not there succeeds.
-    pub(crate) fn delete_setup_token(&self) -> Result<(), CommandError> {
-        self.delete_item(SETUP_TOKEN)
+    /// Removes a sign-in account's token, under every name it was kept.
+    /// Removing one that is not there succeeds.
+    pub(crate) fn delete_setup_token(&self, account: Option<&str>) -> Result<(), CommandError> {
+        self.with_setup_token(account, |item| self.delete_item(item))
     }
 
     /// Runs `security` with a minimal environment and returns its success,
@@ -991,7 +1066,7 @@ exit 2
     /// The saved setup token as plain text, for an assertion. `load_setup_token`
     /// returns a wiping wrapper, which the signature itself pins here.
     fn saved_token(keychain: &Keychain) -> Option<String> {
-        let loaded: Option<Zeroizing<String>> = keychain.load_setup_token().unwrap();
+        let loaded: Option<Zeroizing<String>> = keychain.load_setup_token(None).unwrap();
         loaded.map(|token| token.to_string())
     }
 
@@ -1004,13 +1079,13 @@ exit 2
         let (keychain, mem) = fake_security(dir.path());
         keychain.save(KEY).unwrap();
         assert_eq!(saved_token(&keychain), None, "the key is not the token");
-        assert_eq!(keychain.setup_token_present(), Ok(false));
+        assert_eq!(keychain.setup_token_present(None), Ok(false));
 
         keychain
-            .save_setup_token(&format!(" {SETUP_TOKEN_VALUE} "))
+            .save_setup_token(None, &format!(" {SETUP_TOKEN_VALUE} "))
             .unwrap();
         assert_eq!(saved_token(&keychain), Some(SETUP_TOKEN_VALUE.to_string()));
-        assert_eq!(keychain.setup_token_present(), Ok(true));
+        assert_eq!(keychain.setup_token_present(None), Ok(true));
         assert_eq!(
             mem.get(SETUP_TOKEN_SERVICE, SETUP_TOKEN_ACCOUNT).as_deref(),
             Some(SETUP_TOKEN_VALUE)
@@ -1021,7 +1096,7 @@ exit 2
             "the key is untouched"
         );
 
-        keychain.delete_setup_token().unwrap();
+        keychain.delete_setup_token(None).unwrap();
         assert_eq!(saved_token(&keychain), None);
         assert_eq!(mem.get(SETUP_TOKEN_SERVICE, SETUP_TOKEN_ACCOUNT), None);
         assert_eq!(
@@ -1029,7 +1104,7 @@ exit 2
             Ok(Some(KEY.to_string())),
             "deleting the token kept the key"
         );
-        keychain.delete_setup_token().unwrap();
+        keychain.delete_setup_token(None).unwrap();
         keychain.delete().unwrap();
         assert_eq!(keychain.load(), Ok(None));
 
@@ -1049,13 +1124,112 @@ exit 2
         let dir = tempfile::TempDir::new().unwrap();
         let (keychain, mem) = fake_security(dir.path());
         mem.drop_add.store(true, Ordering::SeqCst);
-        let error = keychain.save_setup_token(SETUP_TOKEN_VALUE).unwrap_err();
+        let error = keychain
+            .save_setup_token(None, SETUP_TOKEN_VALUE)
+            .unwrap_err();
         assert!(
             error.message().contains("did not keep"),
             "{}",
             error.message()
         );
         assert_eq!(saved_token(&keychain), None);
+    }
+
+    #[test]
+    fn a_signin_account_name_is_held_to_what_a_service_name_can_carry() {
+        for ok in [
+            "work",
+            "alt-2",
+            "0team",
+            "app",
+            &"a".repeat(MAX_SIGNIN_ACCOUNT_LEN),
+        ] {
+            assert_eq!(validate_signin_account(ok), Ok(ok), "{ok}");
+        }
+        assert_eq!(validate_signin_account(" work\n"), Ok("work"));
+        for bad in [
+            "",
+            " ",
+            "-work",
+            "Work",
+            "work space",
+            "work;rm",
+            "work\n-w x",
+            "wörk",
+            "a.b",
+            "a/b",
+            DEFAULT_SIGNIN_ACCOUNT,
+            &"a".repeat(MAX_SIGNIN_ACCOUNT_LEN + 1),
+        ] {
+            assert!(validate_signin_account(bad).is_err(), "accepted {bad:?}");
+        }
+        assert_ne!(
+            named_setup_token_service("app").unwrap(),
+            SETUP_TOKEN_SERVICE,
+            "no name means the unnamed item"
+        );
+        for legacy in LEGACY_SETUP_TOKEN_SERVICES {
+            assert_ne!(named_setup_token_service("app").unwrap(), legacy);
+        }
+    }
+
+    /// Each named account has its own app-owned item beside the unnamed one:
+    /// saving, reading and deleting one never touches another, nothing named
+    /// reaches `security`, and a name that is not one is refused before
+    /// either backend is asked.
+    #[test]
+    fn named_signin_accounts_have_their_own_app_owned_items() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        let work = "test-token-work-0123456789";
+        let alt = "test-token-alt-0123456789";
+        keychain.save_setup_token(None, SETUP_TOKEN_VALUE).unwrap();
+        keychain.save_setup_token(Some("work"), work).unwrap();
+        keychain.save_setup_token(Some("alt"), alt).unwrap();
+        let read = |account| {
+            keychain
+                .load_setup_token(account)
+                .unwrap()
+                .map(|token| token.to_string())
+        };
+        assert_eq!(read(None).as_deref(), Some(SETUP_TOKEN_VALUE));
+        assert_eq!(read(Some("work")).as_deref(), Some(work));
+        assert_eq!(read(Some("alt")).as_deref(), Some(alt));
+        assert_eq!(read(Some("other")), None);
+        assert_eq!(
+            mem.get(&format!("{SETUP_TOKEN_SERVICE}.work"), SETUP_TOKEN_ACCOUNT)
+                .as_deref(),
+            Some(work)
+        );
+
+        keychain.delete_setup_token(Some("work")).unwrap();
+        assert_eq!(keychain.setup_token_present(Some("work")), Ok(false));
+        assert_eq!(keychain.setup_token_present(Some("alt")), Ok(true));
+        assert_eq!(keychain.setup_token_present(None), Ok(true));
+
+        let asked = mem.ops().len();
+        let ran = argv(dir.path());
+        for bad in ["Work", "a b", "x\n-w y", DEFAULT_SIGNIN_ACCOUNT] {
+            assert!(
+                keychain.save_setup_token(Some(bad), work).is_err(),
+                "{bad:?}"
+            );
+            assert!(keychain.load_setup_token(Some(bad)).is_err(), "{bad:?}");
+            assert!(keychain.setup_token_present(Some(bad)).is_err(), "{bad:?}");
+            assert!(keychain.delete_setup_token(Some(bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            mem.ops().len(),
+            asked,
+            "a refused name asked the item store"
+        );
+        let argv = argv(dir.path());
+        assert_eq!(ran, argv, "a refused name ran security");
+        assert!(
+            !argv.contains(".work") && !argv.contains(".alt"),
+            "a named item reached security:\n{argv}"
+        );
+        assert!(!argv.contains(work) && !argv.contains(alt));
     }
 
     /// A token in the item `security` made for it before is moved to the
@@ -1067,7 +1241,7 @@ exit 2
         let (keychain, mem) = fake_security(dir.path());
         let old = dir.path().join("item-setup");
         std::fs::write(&old, SETUP_TOKEN_VALUE).unwrap();
-        assert_eq!(keychain.setup_token_present(), Ok(true));
+        assert_eq!(keychain.setup_token_present(None), Ok(true));
         assert_eq!(saved_token(&keychain), Some(SETUP_TOKEN_VALUE.to_string()));
         assert_eq!(
             mem.get(SETUP_TOKEN_SERVICE, SETUP_TOKEN_ACCOUNT).as_deref(),
@@ -1080,7 +1254,7 @@ exit 2
 
         // Delete removes it under every name, so it cannot come back.
         std::fs::write(&old, SETUP_TOKEN_VALUE).unwrap();
-        keychain.delete_setup_token().unwrap();
+        keychain.delete_setup_token(None).unwrap();
         assert!(!old.exists());
         assert_eq!(saved_token(&keychain), None);
     }

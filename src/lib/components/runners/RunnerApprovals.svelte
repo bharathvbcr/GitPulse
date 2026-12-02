@@ -2,9 +2,11 @@
   import { KeyRound } from "@lucide/svelte";
   import Toggle from "../Toggle.svelte";
   import {
+    signinAccountNameError,
     tokenSavedLabel,
     type ApprovalList,
     type ApprovalTier,
+    type ApprovalView,
     type RunnerView,
   } from "../../runners/client";
 
@@ -26,14 +28,36 @@
     pending?: boolean;
     onGrant: (runnerId: string, tier: ApprovalTier, remotePath: string | null) => void | Promise<void>;
     onRevoke: (approvalId: string) => void | Promise<void>;
-    onToggleSignin: (approvalId: string, enabled: boolean) => void | Promise<void>;
-    onSaveToken: (token: string) => void | Promise<void>;
-    onRemoveToken: () => void | Promise<void>;
+    /** `account`: the named sign-in account to hand over, null for the unnamed token. */
+    onToggleSignin: (approvalId: string, enabled: boolean, account: string | null) => void | Promise<void>;
+    /** `account`: the name to save the token under, null for the unnamed token. */
+    onSaveToken: (token: string, account: string | null) => void | Promise<void>;
+    onRemoveToken: (account: string | null) => void | Promise<void>;
   } = $props();
 
   let grantRunnerId = $state("");
   let grantFolder = $state("");
   let token = $state("");
+  let tokenAccount = $state("");
+  /** The account picked on a row whose switch is still off, by approval id. */
+  let pickedAccount = $state<Record<string, string>>({});
+
+  const namedAccounts = $derived(list?.signin_accounts ?? []);
+  const tokenAccountError = $derived(tokenAccount.trim() ? signinAccountNameError(tokenAccount) : null);
+
+  /** The account a row shows: the one in use while the switch is on, else the one picked for turning it on. */
+  function rowAccount(approval: ApprovalView): string {
+    return approval.use_mac_signin ? (approval.mac_signin_account ?? "") : (pickedAccount[approval.id] ?? "");
+  }
+
+  function pickAccount(approval: ApprovalView, value: string) {
+    if (approval.use_mac_signin) {
+      // Moving a host that is on to another account is a new grant, confirmed on the Mac.
+      void onToggleSignin(approval.id, true, value || null);
+    } else {
+      pickedAccount = { ...pickedAccount, [approval.id]: value };
+    }
+  }
 
   const ENDED_REASON: Record<string, string> = {
     expired: "not used for 90 days",
@@ -49,8 +73,8 @@
     // Cleared before anything else happens: the secret is not kept in the page
     // while the save runs, and a failed save asks for it again.
     token = "";
-    if (!typed.trim()) return;
-    await onSaveToken(typed);
+    if (!typed.trim() || tokenAccountError) return;
+    await onSaveToken(typed, tokenAccount.trim() || null);
   }
 </script>
 
@@ -112,13 +136,28 @@
                 Revoke
               </button>
             </div>
-            <div data-testid="approval-signin-switch">
+            <div class="flex items-center gap-2 flex-wrap" data-testid="approval-signin-switch">
               <Toggle
                 label="Use my Mac's Claude sign-in on this host"
                 checked={approval.use_mac_signin}
                 disabled={busy === `signin:${approval.id}`}
-                onchange={(next) => void onToggleSignin(approval.id, next)}
+                onchange={(next) => void onToggleSignin(approval.id, next, next ? rowAccount(approval) || null : null)}
               />
+              {#if namedAccounts.length > 0}
+                <select
+                  class="gp-select text-micro"
+                  aria-label="Sign-in account for this host"
+                  value={rowAccount(approval)}
+                  disabled={busy === `signin:${approval.id}`}
+                  onchange={(event) => pickAccount(approval, event.currentTarget.value)}
+                  data-testid="approval-signin-account"
+                >
+                  <option value="">Unnamed token</option>
+                  {#each namedAccounts as account (account.name)}
+                    <option value={account.name}>{account.name}</option>
+                  {/each}
+                </select>
+              {/if}
             </div>
           </li>
         {/each}
@@ -189,6 +228,18 @@
     </p>
     <div class="flex items-center gap-2">
       <input
+        type="text"
+        class="gp-field w-36 font-mono text-micro"
+        placeholder="Account name"
+        autocomplete="off"
+        spellcheck="false"
+        maxlength="32"
+        bind:value={tokenAccount}
+        aria-label="Sign-in account name (blank saves the unnamed token)"
+        aria-invalid={tokenAccountError ? "true" : undefined}
+        data-testid="signin-token-account"
+      />
+      <input
         type="password"
         class="gp-field flex-1 font-mono text-micro"
         placeholder="Paste the setup token"
@@ -198,20 +249,62 @@
         aria-label="Claude sign-in token"
         data-testid="signin-token-input"
       />
-      <button type="submit" class="gp-btn" data-size="sm" disabled={!token.trim() || busy === "token-save"} data-testid="signin-token-save">
-        Save
-      </button>
       <button
-        type="button"
+        type="submit"
         class="gp-btn"
         data-size="sm"
-        disabled={list?.mac_signin_token_saved !== true || busy === "token-remove"}
-        onclick={() => void onRemoveToken()}
-        data-testid="signin-token-remove"
+        disabled={!token.trim() || !!tokenAccountError || busy === "token-save"}
+        data-testid="signin-token-save"
       >
-        Remove
+        Save
       </button>
     </div>
-    <div class="text-micro text-textMuted" data-testid="signin-token-saved">{tokenSavedLabel(list?.mac_signin_token_saved ?? null)}</div>
+    {#if tokenAccountError}
+      <p class="text-micro text-danger" role="alert" data-testid="signin-token-account-error">{tokenAccountError}</p>
+    {/if}
+    <p class="text-micro text-textMuted">
+      Give each Claude account its own name (for example <code class="font-mono">work</code>) to keep several; leave the
+      name blank for the unnamed token. Each host above uses the account picked beside its switch, and a session can
+      pick another saved account when it starts.
+    </p>
+    <ul class="flex flex-col gap-1" data-testid="signin-accounts">
+      <li class="flex items-center justify-between gap-2">
+        <span class="text-micro text-textMuted" data-testid="signin-token-saved">
+          Unnamed token · {tokenSavedLabel(list?.mac_signin_token_saved ?? null)}
+        </span>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={list?.mac_signin_token_saved !== true || busy === "token-remove:"}
+          onclick={() => void onRemoveToken(null)}
+          data-testid="signin-token-remove"
+        >
+          Remove
+        </button>
+      </li>
+      {#each namedAccounts as account (account.name)}
+        <li class="flex items-center justify-between gap-2" data-testid="signin-account-row">
+          <span class="text-micro text-textMuted">
+            <span class="font-mono text-textPrimary">{account.name}</span> · {tokenSavedLabel(account.saved)}
+          </span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={busy === `token-remove:${account.name}`}
+            onclick={() => void onRemoveToken(account.name)}
+            data-testid="signin-account-remove"
+          >
+            Remove
+          </button>
+        </li>
+      {/each}
+    </ul>
+    {#if list && list.signin_accounts === null}
+      <p class="text-micro text-textMuted" data-testid="signin-accounts-unavailable">
+        The named accounts couldn't be listed just now.
+      </p>
+    {/if}
   </form>
 </div>
