@@ -869,7 +869,8 @@ struct Resolution {
 /// Both of the last two require the checkout to be a member of the repository,
 /// as [`covers`] does, so a directory whose `.git` file merely names a folder-
 /// trusted or inert common directory is not admitted on its say-so — its own
-/// `config.worktree` lives outside anything examined here.
+/// `config.worktree` lives outside anything examined here. Membership is read
+/// where each of them admits, not once ahead of both (see [`resolve_in_with`]).
 fn resolve(current: &Identity) -> Result<Resolution, CommandError> {
     let session = sessions()
         .lock()
@@ -898,6 +899,26 @@ fn resolve_in(
     root: &Path,
     legacy: Option<&Path>,
     current: &Identity,
+) -> Result<Resolution, CommandError> {
+    resolve_in_with(root, legacy, current, &member_of_repository)
+}
+
+/// [`resolve_in`] with the membership read passed in, so a test can move the
+/// filesystem between two of its reads.
+///
+/// Membership is read at each rung that admits on it: by [`folder::covering`]
+/// (on entry, and again when a folder admits) and once more after the inert
+/// test, whose own reads take time a rename can use. The last read is the
+/// answer. A checkout that stops being a member after that last read is outside
+/// what this can see; changing it needs write access to the checkout's own
+/// `.git`, which a trusted folder requires to be this user's alone
+/// (`folder::admits`), and the spawn re-checks against its pinned directory
+/// where the path could be substituted by anyone else (`pin_and_admit`).
+fn resolve_in_with(
+    root: &Path,
+    legacy: Option<&Path>,
+    current: &Identity,
+    member: &dyn Fn(&Identity) -> bool,
 ) -> Result<Resolution, CommandError> {
     let done = |scope| Resolution {
         scope,
@@ -936,18 +957,20 @@ fn resolve_in(
             not_inert: None,
         });
     }
-    if !member_of_repository(current) {
-        return Ok(done(TrustScope::None));
-    }
-    if folder::covering(root, current)?.is_some() {
-        return Ok(done(TrustScope::Folder));
+    match folder::covering(root, current, member)? {
+        folder::Cover::Folder => return Ok(done(TrustScope::Folder)),
+        folder::Cover::NotMember => return Ok(done(TrustScope::None)),
+        folder::Cover::Uncovered => {}
     }
     match inert::assess_repository(
         &current.common_dir.path,
         &current.git_dir.path,
         &current.checkout.path,
     ) {
-        Ok(()) => Ok(done(TrustScope::Inert)),
+        Ok(()) if member(current) => Ok(done(TrustScope::Inert)),
+        // Inert when it was read, and no longer a member of the repository it
+        // names now that the reads are done: refused, as it is before them.
+        Ok(()) => Ok(done(TrustScope::None)),
         Err(reason) => Ok(Resolution {
             scope: TrustScope::None,
             always_ask: false,
@@ -1317,10 +1340,7 @@ pub fn require_git_safe(repo: &Path) -> Result<(), CommandError> {
 /// The command that trusts `checkout` on a headless host, quoted for a shell and
 /// in backticks, so every message that sends a person there spells it the same.
 pub(crate) fn trust_command(checkout: &Path) -> String {
-    format!(
-        "`waylode-mcp trust {}`",
-        crate::harness::policy::shell_quote(&checkout.display().to_string())
-    )
+    format!("`waylode-mcp trust {}`", terminal_arg(&shown(checkout)))
 }
 
 /// The command that trusts a whole folder on a headless host, quoted like
@@ -1328,8 +1348,53 @@ pub(crate) fn trust_command(checkout: &Path) -> String {
 pub(crate) fn folder_trust_command(folder: &Path) -> String {
     format!(
         "`waylode-mcp trust --folder {}`",
-        crate::harness::policy::shell_quote(&folder.display().to_string())
+        terminal_arg(&shown(folder))
     )
+}
+
+/// A path as a refusal shows it to a person: on Windows without the verbatim
+/// `\\?\` prefix [`identity`] resolves to (`plain_path_text`, which keeps it
+/// only where no ordinary spelling exists). Display only: what a grant is keyed
+/// by is untouched, and `waylode-mcp trust` resolves either spelling of a
+/// checkout to the same identity, because [`directory`] canonicalizes first.
+fn shown(path: &Path) -> String {
+    crate::engine::process::plain_path_text(&path.display().to_string())
+}
+
+/// `arg` quoted for the terminal a person types it into: a POSIX shell's
+/// quoting off Windows, and on Windows [`windows_terminal_arg`], because a
+/// POSIX single quote is a literal character to `cmd.exe` (Waylode's own
+/// Windows terminal starts `COMSPEC`, which is `cmd.exe`).
+fn terminal_arg(arg: &str) -> String {
+    #[cfg(windows)]
+    {
+        windows_terminal_arg(arg)
+    }
+    #[cfg(not(windows))]
+    {
+        crate::harness::policy::shell_quote(arg)
+    }
+}
+
+/// A Windows path quoted the one way both `cmd.exe` and PowerShell read as a
+/// single argument: bare when it holds only characters neither treats
+/// specially, and otherwise in double quotes (a Windows file name cannot hold
+/// `"`). Inside double quotes `cmd.exe` still expands `%NAME%` and PowerShell
+/// `$name` and a backtick, and no quoting is literal in both, so a path holding
+/// one of those can still be read differently by one of the two shells.
+///
+/// String logic, so the rules are tested on every host.
+#[cfg(any(windows, test))]
+fn windows_terminal_arg(arg: &str) -> String {
+    let bare = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '-' | '_'));
+    if bare {
+        arg.to_owned()
+    } else {
+        format!("\"{arg}\"")
+    }
 }
 
 /// How a person trusts `checkout` in this build, as the start of a sentence:
@@ -1344,7 +1409,7 @@ pub(crate) fn how_to_trust(headless: bool, checkout: &Path) -> String {
             trust_command(checkout)
         )
     } else {
-        format!("Open {} in Waylode and trust it", checkout.display())
+        format!("Open {} in Waylode and trust it", shown(checkout))
     }
 }
 
@@ -1384,20 +1449,20 @@ fn refusal_text(
     } else {
         format!(
             "{REQUIRED}: Open {} in Waylode and trust it before running repository commands.",
-            current.checkout.path.display()
+            shown(&current.checkout.path)
         )
     };
     if let Some(parent) = parent.filter(|_| headless) {
         refusal.push_str(&format!(
             " To cover every repository in {} at once, they can run {} instead.",
-            parent.display(),
+            shown(parent),
             folder_trust_command(parent)
         ));
     }
     if current.git_dir != current.common_dir {
         refusal.push_str(&format!(
             " This is a linked worktree: approving any working tree of the repository at {} covers all of them.",
-            current.common_dir.path.display()
+            shown(&current.common_dir.path)
         ));
         // The one case where a reader can have done everything right and still
         // be here. Telling someone who already approved this repository to go
@@ -2926,6 +2991,14 @@ mod tests {
         fs::write(&config, text).unwrap();
         let current = identity(repo.path().to_str().unwrap()).unwrap();
         let path = current.checkout.path.display().to_string();
+        // A person reads and types the checkout without the verbatim prefix
+        // identity() resolves to on Windows; a temp path is then all characters
+        // both platforms' shells leave alone, so the command names it bare.
+        #[cfg(windows)]
+        let path = path
+            .strip_prefix(r"\\?\")
+            .expect("identity resolves a Windows checkout to its verbatim spelling")
+            .to_owned();
 
         let headless = refusal_text(true, &current, false, None);
         assert!(headless.starts_with(REQUIRED), "{headless}");
@@ -2933,6 +3006,7 @@ mod tests {
             headless.contains(&format!("`waylode-mcp trust {path}`")),
             "{headless}"
         );
+        assert!(!headless.contains(r"\\?\"), "{headless}");
         assert!(headless.contains("terminal"), "{headless}");
         assert!(!headless.contains("in Waylode"), "{headless}");
         // Addressed to whoever reads the error, which is an agent: it says this
@@ -2988,13 +3062,43 @@ mod tests {
         assert!(status.success());
         let current = identity(repo.to_str().unwrap()).unwrap();
         let text = refusal_text(true, &current, false, None);
-        assert!(
-            text.contains(&format!(
-                "`waylode-mcp trust '{}'`",
-                current.checkout.path.display()
-            )),
-            "{text}"
+        // POSIX single quotes off Windows. On Windows those are literal
+        // characters to cmd.exe, so the plain spelling goes in double quotes,
+        // which cmd.exe and PowerShell both read as one argument.
+        #[cfg(not(windows))]
+        let expected = format!("`waylode-mcp trust '{}'`", current.checkout.path.display());
+        #[cfg(windows)]
+        let expected = format!(
+            "`waylode-mcp trust \"{}\"`",
+            current
+                .checkout
+                .path
+                .display()
+                .to_string()
+                .strip_prefix(r"\\?\")
+                .expect("identity resolves a Windows checkout to its verbatim spelling")
         );
+        assert!(text.contains(&expected), "{text}");
+    }
+
+    /// The quoting a Windows refusal puts around a path: none when `cmd.exe`
+    /// and PowerShell both leave every character alone, double quotes
+    /// otherwise. Before this, the Windows text used POSIX single quotes,
+    /// which `cmd.exe` passes through as part of the path.
+    #[test]
+    fn a_windows_path_is_quoted_for_cmd_and_powershell() {
+        assert_eq!(
+            windows_terminal_arg(r"C:\Users\alice\repo-1.x_y"),
+            r"C:\Users\alice\repo-1.x_y"
+        );
+        assert_eq!(windows_terminal_arg("/srv/code"), "/srv/code");
+        assert_eq!(
+            windows_terminal_arg(r"C:\Users\alice\my repo"),
+            r#""C:\Users\alice\my repo""#
+        );
+        assert_eq!(windows_terminal_arg(r"C:\a&b"), r#""C:\a&b""#);
+        assert_eq!(windows_terminal_arg("C:\\it's"), r#""C:\it's""#);
+        assert_eq!(windows_terminal_arg(""), r#""""#);
     }
 
     /// The panel and its sidebar are the desktop's. A headless reader told to
@@ -5511,10 +5615,18 @@ mod tests {
             TrustScope::Repository,
             "an approval made before the rename is still an approval"
         );
-        // Without the legacy store the same repository is only inert.
+        // Without the legacy store the same repository is only inert, where
+        // inert admission exists (`inert::assess` is Unix-only); elsewhere it
+        // is not approved at all.
+        #[cfg(unix)]
         assert_eq!(
             resolve_in(&primary, None, &id_a).unwrap().scope,
             TrustScope::Inert
+        );
+        #[cfg(not(unix))]
+        assert_eq!(
+            resolve_in(&primary, None, &id_a).unwrap().scope,
+            TrustScope::None
         );
     }
 

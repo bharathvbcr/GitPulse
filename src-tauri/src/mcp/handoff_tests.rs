@@ -1,6 +1,5 @@
 //! End-to-end tests of `waylode_agent_handoff` and `waylode_agent_result` through the tool dispatcher.
 
-#[cfg(unix)]
 use super::a2a::{StandInProcess, TestAncestor};
 use super::handle_tool_call;
 use crate::engine::agent_bus::{post_thread_message, MessageOrigin};
@@ -807,7 +806,6 @@ fn the_handoff_tool_requires_only_a_repo_and_names_its_actions() {
     assert!(no_id.contains("handoff_id"), "{no_id}");
 }
 
-#[cfg(unix)]
 #[test]
 fn a_caller_bound_to_one_session_cannot_offer_or_move_a_handoff_as_another_peer() {
     let fx = fixture();

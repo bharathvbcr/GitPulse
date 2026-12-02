@@ -89,9 +89,11 @@ fn counters() -> Counters {
         involuntary_switches: usage.ru_nivcsw,
         ..Counters::default()
     };
+    // Only the macOS task counters below are added to it.
     #[cfg(target_os = "macos")]
-    let out = {
-        let mut out = out;
+    let mut out = out;
+    #[cfg(target_os = "macos")]
+    {
         // `task_events_info`: eight `integer_t`s, flavor 2.
         extern "C" {
             static mach_task_self_: u32;
@@ -105,8 +107,7 @@ fn counters() -> Counters {
             out.mach_syscalls = i64::from(info[5]);
             out.unix_syscalls = i64::from(info[6]);
         }
-        out
-    };
+    }
     out
 }
 

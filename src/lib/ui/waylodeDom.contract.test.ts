@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import { describe, expect, it } from "vitest";
+import { svelteFiles } from "../stores/sourceScan";
 
 const ROOT = resolve(import.meta.dirname, "../../..");
 
@@ -105,13 +106,13 @@ describe("recovery doors are outside what a mod can style", () => {
       "src/lib/components/TerminalDock.svelte",
       "src/lib/components/Sidebar.svelte",
     ]);
-    const { execSync } = require("node:child_process") as typeof import("node:child_process");
-    const files = execSync("rg -l data-waylode-moddable=\\\"true\\\" src --glob '*.svelte'", {
-      cwd: ROOT,
-      encoding: "utf8",
-    })
-      .split("\n")
-      .filter(Boolean);
+    // Read in-process: CI runners have no ripgrep, and the list must not
+    // depend on what tools a machine happens to have.
+    const files = svelteFiles(resolve(ROOT, "src"))
+      .filter((path) => readFileSync(path, "utf8").includes('data-waylode-moddable="true"'))
+      .map((path) => relative(ROOT, path).split(sep).join("/"));
+    // The scan reached the regions it must find, so an empty walk cannot pass.
+    expect(files).toEqual(expect.arrayContaining([...allowed]));
     for (const file of files) expect(allowed.has(file), file + " is a new moddable region").toBe(true);
   });
 

@@ -516,6 +516,8 @@ impl OutputMessageCounters {
 pub(crate) enum InputOrigin {
     Human,
     Orchestrator,
+    // A peer wake is delivered through the Unix terminal host.
+    #[cfg_attr(not(unix), allow(dead_code))]
     PeerWake,
 }
 
@@ -1465,16 +1467,11 @@ impl TerminalSessions {
             .then(|| self.reconcile_session_ledger())
     }
 
+    /// The hosted session's input lane. Windows runs sessions in process and
+    /// takes its lane from the engine (the `cfg(not(unix))` impl below).
+    #[cfg(unix)]
     pub(crate) fn input_lane(&self, session_id: &str) -> Result<Executor, String> {
-        #[cfg(unix)]
-        {
-            self.host.input_lane(session_id)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = session_id;
-            Err("input lane unavailable".into())
-        }
+        self.host.input_lane(session_id)
     }
 }
 
@@ -6408,6 +6405,7 @@ fn note_erase_input(data: &[u8]) {
     }
 }
 
+#[cfg(unix)]
 pub(in crate::terminal) fn engine_write_pty_bytes(
     engine: &Engine,
     session_id: &str,
@@ -7001,13 +6999,13 @@ pub(in crate::terminal) mod engine {
         engine_resize_session as resize_session, engine_session_context as session_context,
         engine_session_listening_ports as session_listening_ports,
         engine_set_background_sessions as set_background_sessions,
-        engine_shutdown_sessions as shutdown_sessions, engine_write_pty_bytes as write_pty_bytes,
-        MasterHold,
+        engine_shutdown_sessions as shutdown_sessions, MasterHold,
     };
     #[cfg(unix)]
     pub(in crate::terminal) use super::{
         engine_hosted_session_snapshot as hosted_session_snapshot,
         engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
+        engine_write_pty_bytes as write_pty_bytes,
     };
 }
 
@@ -8838,6 +8836,7 @@ mod tests {
         assert_eq!(detach_all(&state), 0);
     }
 
+    #[cfg(unix)]
     fn allowlist_spawn_spec(
         owner: crate::isolation::policy::SandboxOwner,
         repo: &std::path::Path,
@@ -10030,6 +10029,17 @@ mod tests {
     /// Spawns `cmd.exe /c <line>` in a trusted scratch repo.
     #[cfg(windows)]
     fn spawn_cmd(state: &TerminalSessions, dir: &std::path::Path, line: &str) -> TerminalSpawned {
+        spawn_cmd_into(state, dir, line, discard())
+    }
+
+    /// [`spawn_cmd`] sending the session's output to `output`.
+    #[cfg(windows)]
+    fn spawn_cmd_into(
+        state: &TerminalSessions,
+        dir: &std::path::Path,
+        line: &str,
+        output: OutputSink,
+    ) -> TerminalSpawned {
         init_test_repo(dir);
         let app = tauri::test::mock_builder().build(crate::context()).unwrap();
         let spawned = spawn_session_inner(
@@ -10042,12 +10052,46 @@ mod tests {
             Some("cmd.exe".into()),
             Some(vec!["/c".into(), line.into()]),
             None,
-            discard(),
+            output,
             None,
         )
         .unwrap();
         drop(app);
         spawned
+    }
+
+    /// Why a Windows session is still listed: whether its shell has exited,
+    /// whether its console is still open, and what it printed. A console that
+    /// asked for the cursor position (`ESC [6n`, which ConPTY sends when the
+    /// console inherits the cursor) and was never answered is named, since an
+    /// inbox conhost that waits for that answer holds its shell.
+    #[cfg(windows)]
+    fn still_listed(state: &TerminalSessions, id: &str, seen: &Mutex<Vec<u8>>) -> String {
+        let seen = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let asked_cursor = seen.windows(4).any(|w| w == b"\x1b[6n");
+        // The handles are cloned out and the registry lock let go before either
+        // is taken, and each is taken within a budget: a reader or console
+        // watcher that holds one must make this answer "busy", never hang the
+        // test it is explaining.
+        let handles = state
+            .engine
+            .lock_sessions()
+            .get(id)
+            .map(|session| (session.child.clone(), session.master.clone()));
+        let state_of = handles.map(|(child, master)| {
+            let budget = Duration::from_secs(1);
+            let shell = lock_within(&*child, budget).map(|mut child| child.try_wait());
+            let console_open = lock_within(&*master, budget).map(|master| master.is_some());
+            format!("shell exit status {shell:?}, console open {console_open:?}")
+        });
+        format!(
+            "session still listed: {}; cursor position requested {asked_cursor}; output {:?}",
+            state_of.unwrap_or_else(|| "gone by the time it was inspected".into()),
+            String::from_utf8_lossy(&seen)
+        )
     }
 
     #[cfg(windows)]
@@ -10076,8 +10120,24 @@ mod tests {
     fn a_windows_shell_that_exits_ends_its_session() {
         let dir = tempfile::tempdir().unwrap();
         let state = TerminalSessions::default();
-        spawn_cmd(&state, dir.path(), "exit 0");
-        assert!(session_gone_within(&state, Duration::from_secs(10)));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let output = {
+            let seen = Arc::clone(&seen);
+            OutputSink::from_fn(move |_, data| {
+                if let Some(data) = data {
+                    seen.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend_from_slice(data);
+                }
+                Ok(())
+            })
+        };
+        let spawned = spawn_cmd_into(&state, dir.path(), "exit 0", output);
+        assert!(
+            session_gone_within(&state, Duration::from_secs(10)),
+            "{}",
+            still_listed(&state, &spawned.id, &seen)
+        );
     }
 
     /// The jobs a close would kill are visible to the unmount check: a prompt

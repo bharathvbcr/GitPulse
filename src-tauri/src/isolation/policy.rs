@@ -774,9 +774,14 @@ pub fn protected_git_admin_rel_paths() -> &'static [&'static str] {
 }
 
 /// Walks up from `start_dir` to find the actual git repository/worktree root (containing `.git`).
+///
+/// Resolved with [`canonicalize_plain`](crate::engine::process::canonicalize_plain):
+/// every path built on this root leaves the process (Claude Code's deny rules,
+/// a sandbox profile, a lane's spawn spec), and on Windows `canonicalize` alone
+/// answers `\\?\C:\...`, which is a different `PathBuf` from the `C:\...` the
+/// same checkout has everywhere else and a spelling those consumers do not read.
 pub fn resolve_git_toplevel(start_dir: &Path) -> Option<PathBuf> {
-    let mut cur = start_dir
-        .canonicalize()
+    let mut cur = crate::engine::process::canonicalize_plain(start_dir)
         .unwrap_or_else(|_| start_dir.to_path_buf());
     loop {
         if cur.join(".git").exists() {

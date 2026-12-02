@@ -864,13 +864,28 @@ fn an_inert_repository_is_kept_not_offered_for_deletion() {
     let repo = root.join("repo");
     fs::create_dir_all(&repo).unwrap();
     crate::engine::git_cli::git_global(&["init", "-q", repo.to_str().unwrap()]).unwrap();
+    let preview = crate::repository_trust::inspect(repo.to_str().unwrap()).unwrap();
+    // Inert admission exists only on Unix (repository_trust::inert::assess):
+    // elsewhere the same plain `git init` is simply unapproved, and the
+    // cleaner must keep it just the same.
+    #[cfg(unix)]
     assert_eq!(
-        crate::repository_trust::inspect(repo.to_str().unwrap())
-            .unwrap()
-            .scope,
+        preview.scope,
         crate::repository_trust::TrustScope::Inert,
         "the fixture must be inert, or this test measures nothing"
     );
+    #[cfg(not(unix))]
+    {
+        assert_eq!(preview.scope, crate::repository_trust::TrustScope::None);
+        assert!(
+            preview
+                .not_inert
+                .as_deref()
+                .is_some_and(|reason| reason.contains("not available on this platform")),
+            "{:?}",
+            preview.not_inert
+        );
+    }
     fs::write(
         repo.join(".git/info/exclude"),
         ".gitpulse/scratch/target-a/\n",
@@ -2649,6 +2664,8 @@ fn a_build_from_another_worktree_takes_over_the_marker_and_the_target_is_no_long
     assert!(!evidence.contains("owner_worktree_gone"), "{evidence}");
 }
 
+// Plants a Unix symlink.
+#[cfg(unix)]
 #[test]
 fn the_owner_marker_never_writes_through_a_symlink_planted_at_its_temporary_name() {
     let (_temp, root) = temp_root();

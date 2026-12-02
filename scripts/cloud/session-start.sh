@@ -25,6 +25,9 @@ emit() {
 
 # bound SECONDS CMD...: prefers timeout(1); otherwise its own process group
 # (job control), killed whole on overrun. Sets UNBOUNDED=1 if neither works.
+# The fallback looks every tenth of a second, so a quick command returns as
+# soon as it ends, and an overrun gets up to a second after SIGTERM before
+# the group is killed.
 UNBOUNDED=0
 bound() {
   local secs="$1"; shift
@@ -32,17 +35,19 @@ bound() {
   if command -v gtimeout >/dev/null 2>&1; then gtimeout "$secs" "$@"; return; fi
   if ! set -m 2>/dev/null; then UNBOUNDED=1; "$@"; return; fi
   "$@" &
-  local pid=$! waited=0 rc=0
+  local pid=$! ticks=0 limit=$((secs * 10)) grace=0 rc=0
   set +m
   while kill -0 "$pid" 2>/dev/null; do
-    if [ "$waited" -ge "$secs" ]; then
+    if [ "$ticks" -ge "$limit" ]; then
       kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
-      sleep 1
+      while kill -0 "$pid" 2>/dev/null && [ "$grace" -lt 10 ]; do
+        sleep 0.1; grace=$((grace + 1))
+      done
       kill -KILL -- "-$pid" 2>/dev/null
       wait "$pid" 2>/dev/null
       return 124
     fi
-    sleep 1; waited=$((waited + 1))
+    sleep 0.1; ticks=$((ticks + 1))
   done
   wait "$pid" || rc=$?
   return "$rc"

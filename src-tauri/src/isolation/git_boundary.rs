@@ -201,6 +201,60 @@ fn path_arg(path: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("path is not valid UTF-8: {}", absolute.display()))
 }
 
+/// The `file://` URL `git clone --depth` reads the host repository through
+/// (a plain path would be a local clone, which ignores `--depth`).
+///
+/// `host_canon` comes from [`canonicalize_plain`](crate::engine::process::canonicalize_plain),
+/// so on Windows it is `C:\...` rather than the verbatim `\\?\C:\...` that
+/// `canonicalize` returns: git reads `file://\\?\C:\repo` as the path
+/// `//\\?\C:\repo` and answers "does not appear to be a git repository".
+///
+/// Git percent-decodes the whole URL before it splits out the path (connect.c
+/// `parse_connect_url` calls `url_decode`, which turns `%` and two hex digits
+/// into that byte), so a `%` in the path is written `%25`: a repository at
+/// `/src/host%41` would otherwise be cloned from `/src/hostA`.
+fn host_file_url(host_canon: &Path) -> Result<String, String> {
+    let text = host_canon
+        .to_str()
+        .ok_or_else(|| format!("path is not valid UTF-8: {}", host_canon.display()))?;
+    #[cfg(windows)]
+    let url = windows_file_url(text)?;
+    #[cfg(not(windows))]
+    let url = format!("file://{}", url_path_text(text));
+    Ok(url)
+}
+
+/// `path` as it survives git's URL decoding: only `%` is escaped, because
+/// `url_decode` changes nothing else (it does not decode `+` in a path).
+fn url_path_text(path: &str) -> String {
+    path.replace('%', "%25")
+}
+
+/// A Windows path as the `file://` URL git takes for it: `file://C:/dir`, the
+/// shape git's own URL parser keeps for a drive (`"file://$(pwd)" may be
+/// "file://C:/projects/repo"`, connect.c). Any other spelling (a verbatim path
+/// that kept its prefix because it is past the legacy length limit, a UNC
+/// share) has no form git is known to read, so it is refused by name rather
+/// than handed to git to fail on.
+///
+/// String logic, so the rules are tested on every host.
+#[cfg(any(windows, test))]
+fn windows_file_url(path: &str) -> Result<String, String> {
+    let bytes = path.as_bytes();
+    let is_drive_path = bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && bytes.get(2) == Some(&b'\\');
+    if !is_drive_path {
+        return Err(format!(
+            "cannot clone from {path}: git reads a file:// URL only for a drive-letter path"
+        ));
+    }
+    Ok(format!(
+        "file://{}",
+        url_path_text(&path.replace('\\', "/"))
+    ))
+}
+
 /// Git inside an isolated clone, through the repository-less seam with
 /// `-C <clone>`. The clone is container-written and never joins the trust
 /// store, so it is not run as a trusted repository: hooks are pointed at
@@ -237,8 +291,7 @@ pub fn prepare_isolated_shallow_clone(
         ));
     }
 
-    let host_canon = host_repo_root
-        .canonicalize()
+    let host_canon = crate::engine::process::canonicalize_plain(host_repo_root)
         .map_err(|e| format!("failed to canonicalize host repo: {e}"))?;
 
     let base_commit = finished(
@@ -254,7 +307,7 @@ pub fn prepare_isolated_shallow_clone(
     .trim()
     .to_owned();
 
-    let file_url = format!("file://{}", host_canon.display());
+    let file_url = host_file_url(&host_canon)?;
     let clone_arg = path_arg(clone_dir)?;
     finished(
         git_cli::git_global_observed_with_env(
@@ -390,9 +443,13 @@ impl HostStatusGitDir {
                 std::process::id(),
                 STATUS_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ));
-            let mut builder = std::fs::DirBuilder::new();
+            let builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            let builder = {
+                let mut builder = builder;
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder
+            };
             match builder.create(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e.to_string(),
@@ -701,6 +758,63 @@ mod tests {
         assert!(s.ends_with("term-123"));
     }
 
+    /// The clone source as git reads it on Windows. On Windows CI (run 46832361744) the URL was built
+    /// from `canonicalize`'s `\\?\C:\...`, which git took as the path
+    /// `//\\?\C:\...` and refused; a drive path becomes `file://C:/...`, and a
+    /// spelling git has no URL for is refused here, before git runs.
+    #[test]
+    fn a_windows_host_path_becomes_the_file_url_git_reads() {
+        assert_eq!(
+            windows_file_url(r"C:\Users\runneradmin\AppData\Local\Temp\host-repo").unwrap(),
+            "file://C:/Users/runneradmin/AppData/Local/Temp/host-repo"
+        );
+        assert_eq!(windows_file_url(r"d:\r").unwrap(), "file://d:/r");
+        assert_eq!(
+            windows_file_url(r"C:\src\host%41").unwrap(),
+            "file://C:/src/host%2541"
+        );
+        for unreadable in [
+            r"\\?\C:\Users\runneradmin\host-repo",
+            r"\\server\share\host-repo",
+            r"\\?\UNC\server\share\host-repo",
+            "C:host-repo",
+            "/tmp/host-repo",
+            "",
+        ] {
+            let refused = windows_file_url(unreadable).unwrap_err();
+            assert!(
+                refused.contains("drive-letter"),
+                "{unreadable:?}: {refused}"
+            );
+        }
+    }
+
+    /// Git percent-decodes a `file://` URL, so a host repository whose path
+    /// holds `%41` was cloned from the path with `A` there instead. Here that
+    /// other directory is a real repository with other content, so a clone of
+    /// the wrong one cannot pass for the right one.
+    #[test]
+    fn a_host_path_with_a_percent_sign_clones_that_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let commit = |dir: &Path, text: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            git_in(dir, &["init"]);
+            std::fs::write(dir.join("README.md"), text).unwrap();
+            git_in(dir, &["add", "README.md"]);
+            git_in(dir, &["commit", "-m", "initial"]);
+        };
+        let host = tmp.path().join("host%41repo");
+        commit(&host, "the percent repository\n");
+        commit(&tmp.path().join("hostArepo"), "the decoded namesake\n");
+
+        let clone_dir = tmp.path().join("lane-clone");
+        prepare_isolated_shallow_clone(&host, &clone_dir, "lane/percent-1").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(clone_dir.join("README.md")).unwrap(),
+            "the percent repository\n"
+        );
+    }
+
     #[test]
     fn option_a_shallow_clone_and_host_fetch_roundtrip_preserves_clone_on_failure() {
         let tmp = tempfile::tempdir().unwrap();
@@ -776,6 +890,20 @@ mod tests {
         assert!(!rep_branch.extra_branches.is_empty());
     }
 
+    /// `path` as text a git config value carries: git reads a `\\` in a value
+    /// as an escape, so a Windows path written as it displays (`C:\Users\...`)
+    /// is a "bad config line" and git refuses the whole file. Windows takes `/`
+    /// as a separator, so the planted value still names the same directory;
+    /// elsewhere a `\\` is a filename character and the path is left alone.
+    fn config_path(path: &Path) -> String {
+        let text = path.display().to_string();
+        if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text
+        }
+    }
+
     fn append(path: &Path, text: &str) {
         use std::io::Write;
         std::fs::OpenOptions::new()
@@ -827,9 +955,9 @@ mod tests {
         // Double-quoted, as `git config` writes them: unquoted, the `;` would
         // start a config comment, git would run a truncated command that fails
         // before touching its marker, and the test would pass on the bug.
-        let filter = |name: &str| format!("\"sh -c 'touch {}/{name}; cat'\"", markers.display());
-        let program =
-            |name: &str| format!("\"sh -c 'touch {}/{name}; exit 1'\"", markers.display());
+        let markers_text = config_path(&markers);
+        let filter = |name: &str| format!("\"sh -c 'touch {markers_text}/{name}; cat'\"");
+        let program = |name: &str| format!("\"sh -c 'touch {markers_text}/{name}; exit 1'\"");
         append(
             &clone_dir.join(".git/config"),
             &format!(
@@ -885,7 +1013,7 @@ mod tests {
         std::fs::create_dir_all(&decoy).unwrap();
         append(
             &clone_dir.join(".git/config"),
-            &format!("[core]\n\tworktree = {}\n", decoy.display()),
+            &format!("[core]\n\tworktree = {}\n", config_path(&decoy)),
         );
         std::fs::write(clone_dir.join("README.md"), "bAse\n").unwrap();
 

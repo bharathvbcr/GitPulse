@@ -587,6 +587,158 @@ fn a_checkout_that_only_names_a_folder_trusted_repository_is_not_a_member() {
     assert_eq!(scope_of(&claimant), TrustScope::None);
 }
 
+/// A checkout that was a member of its repository when it was read, and stops
+/// being one before a folder admits it, is refused and not covered. This is the
+/// window a rename storm opens (`tests/process_admission_stress.rs`): the
+/// identity is read, the filesystem moves, and the decision runs on what is
+/// there now. It used to be a `debug_assert!` that panicked in a debug build
+/// and, in a release one, let the folder admit a checkout whose `.git` now only
+/// names the repository from outside.
+///
+/// The race is made to happen, not waited for: the identity is taken, `.git`
+/// is swapped for a gitfile naming the same directory, and the decision is
+/// asked with the identity taken before the swap.
+#[test]
+fn a_checkout_that_stops_being_a_member_after_it_was_read_is_refused_not_covered() {
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    let repo = code.join("r");
+    fs::create_dir_all(&repo).unwrap();
+    init(&repo);
+    name_a_program(&repo);
+    trust_folder(&code);
+    let root = persistent_root().unwrap();
+    let read = identity(&text(&repo)).unwrap();
+    assert_eq!(
+        folder::covering(&root, &read, &member_of_repository).unwrap(),
+        folder::Cover::Folder
+    );
+
+    let held = repo.join("held-git");
+    fs::rename(repo.join(".git"), &held).unwrap();
+    fs::write(repo.join(".git"), format!("gitdir: {}\n", held.display())).unwrap();
+    assert!(
+        !member_of_repository(&read),
+        "the fixture must break membership for the identity read before it"
+    );
+
+    assert_eq!(
+        folder::covering(&root, &read, &member_of_repository).unwrap(),
+        folder::Cover::NotMember
+    );
+    let resolved = resolve_in(&root, None, &read).unwrap();
+    assert_eq!(resolved.scope, TrustScope::None);
+    assert!(
+        !resolved.always_ask && resolved.not_inert.is_none(),
+        "refused as a non-member, not judged by the inert test"
+    );
+}
+
+/// `.git` swapped for a gitfile that names it from outside: the checkout is no
+/// longer a member of its repository, and every other file is where it was.
+fn break_membership(repo: &Path) {
+    let held = repo.join("held-git");
+    fs::rename(repo.join(".git"), &held).unwrap();
+    fs::write(repo.join(".git"), format!("gitdir: {}\n", held.display())).unwrap();
+}
+
+/// A membership read that answers truly and, just after its first answer,
+/// moves the filesystem with `race`: whatever the decision reads after that
+/// first read sees the moved tree. Where the race lands does not depend on
+/// whether a second membership read exists, so a decision without one is
+/// caught rather than spared the race.
+struct RaceAfterFirstRead<'a> {
+    race: &'a dyn Fn(),
+    reads: std::cell::Cell<usize>,
+}
+
+impl<'a> RaceAfterFirstRead<'a> {
+    fn new(race: &'a dyn Fn()) -> Self {
+        Self {
+            race,
+            reads: std::cell::Cell::new(0),
+        }
+    }
+
+    fn read(&self, current: &Identity) -> bool {
+        let answer = member_of_repository(current);
+        self.reads.set(self.reads.get() + 1);
+        if self.reads.get() == 1 {
+            (self.race)();
+        }
+        answer
+    }
+}
+
+/// The rename lands after `covering` read membership on entry and before the
+/// folder admits the repository's directories (which still pass: the gitfile
+/// is this user's and private). The answer is the read made last, so the
+/// checkout is refused rather than admitted on the entry read.
+#[test]
+fn a_checkout_that_stops_being_a_member_while_a_folder_admits_it_is_refused() {
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    let repo = code.join("r");
+    fs::create_dir_all(&repo).unwrap();
+    init(&repo);
+    name_a_program(&repo);
+    trust_folder(&code);
+    let root = persistent_root().unwrap();
+    let read = identity(&text(&repo)).unwrap();
+    let swap = || break_membership(&repo);
+    let race = RaceAfterFirstRead::new(&swap);
+    assert_eq!(
+        folder::covering(&root, &read, &|current| race.read(current)).unwrap(),
+        folder::Cover::NotMember
+    );
+    assert_eq!(
+        race.reads.get(),
+        2,
+        "read on entry and again where it admits"
+    );
+}
+
+/// The same race one rung down. A linked worktree is a member because its
+/// registry entry names it back; that entry is pointed elsewhere after
+/// `covering`'s read, which leaves everything the inert test reads untouched,
+/// so the inert test passes and only a membership read after it can refuse.
+#[test]
+fn a_checkout_that_stops_being_a_member_after_the_inert_test_is_refused() {
+    let repo = repo();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .status_locked()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["commit", "-q", "--allow-empty", "-m", "seed"]);
+    let holder = tempfile::tempdir().unwrap();
+    let linked = holder.path().join("wt");
+    git(&["worktree", "add", "-q", "-b", "wt", &text(&linked)]);
+    let root = persistent_root().unwrap();
+    let read = identity(&text(&linked)).unwrap();
+    assert_eq!(
+        resolve_in(&root, None, &read).unwrap().scope,
+        TrustScope::Inert,
+        "the fixture is an inert member before the race"
+    );
+    let entry = read.git_dir.path.join("gitdir");
+    let elsewhere = holder.path().join("elsewhere/.git");
+    let swap = || fs::write(&entry, format!("{}\n", elsewhere.display())).unwrap();
+    let race = RaceAfterFirstRead::new(&swap);
+    let resolved = resolve_in_with(&root, None, &read, &|current| race.read(current)).unwrap();
+    assert_eq!(resolved.scope, TrustScope::None);
+    assert!(!resolved.always_ask && resolved.not_inert.is_none());
+    assert_eq!(
+        race.reads.get(),
+        2,
+        "read by covering, then after the inert test"
+    );
+}
+
 #[test]
 fn an_always_ask_overrides_a_trusted_folder_and_a_new_approval_ends_it() {
     let parent = tempfile::tempdir().unwrap();

@@ -12,6 +12,7 @@
 pub(crate) mod anthropic_account;
 pub(crate) mod claude_key;
 pub mod hosted;
+// Only the macOS Keychain drivers ask it; its tests run on any Unix.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) mod login_keychain;
 pub mod manvi_use;

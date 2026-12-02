@@ -20,6 +20,7 @@ use crate::engine::git_writer::{is_full_oid, GitWriter};
 use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, QuarantineError,
 };
+use crate::engine::process::plain_path_text;
 use crate::ipc_error::CommandError;
 use crate::sysload::{free_bytes, FreeSpace, Reading, LOW_DISK_FLOOR};
 use serde::{Deserialize, Serialize};
@@ -588,7 +589,16 @@ pub(crate) fn verify_in_scratch_with_free_space(
         );
     };
 
-    let checkout_dir = pool_root.join("worktree");
+    // The common dir comes from the repository's trust identity, spelled
+    // `\\?\C:\...` on Windows, and `git worktree add` refuses that spelling
+    // ("could not create leading directories ... Invalid argument"): the pool
+    // was never set up there and every verify fell back cold. Off Windows the
+    // path is unchanged.
+    let pooled = pool_root.join("worktree");
+    let checkout_dir = match pooled.to_str() {
+        Some(text) => PathBuf::from(plain_path_text(text)),
+        None => pooled,
+    };
     match prepare_pooled_worktree(repo, &common, &checkout_dir, candidate, gate, free_space) {
         Ok(true) => {}
         Ok(false) => {

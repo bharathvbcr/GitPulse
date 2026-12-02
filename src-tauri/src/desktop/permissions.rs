@@ -6,8 +6,6 @@
 //! system consent dialogs.
 
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -182,7 +180,7 @@ fn probe_codesign(target: &Path) -> (SigningKind, String) {
         "/usr/bin/codesign",
         &["-dv", "--verbose=2", target_str],
         None,
-        Duration::from_secs(5),
+        std::time::Duration::from_secs(5),
         &[],
     ) {
         Ok(output) => {
@@ -683,7 +681,7 @@ pub fn cmd_open_system_settings_pane(pane: String) -> Result<(), String> {
             "/usr/bin/open",
             &[uri],
             None,
-            Duration::from_secs(5),
+            std::time::Duration::from_secs(5),
             &[],
         )
         .map_err(|e| e.message().to_string())?;

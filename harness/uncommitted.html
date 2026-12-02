@@ -66,7 +66,7 @@ const fixtures={
  // Repository scope, to match cmd_collision_risk below: a fixture that reads
  // both worktrees is one whose approval reaches both. "checkout" here would
  // raise the extend-trust banner over every panel in this harness.
- // The preview names the repository it was asked about, as the backend does.
+ // The preview names the checkout it was asked about: the revoke prompt (732318016) prints preview.path.
  cmd_repository_trust:a=>({path:a.repoPath,git_dir:`${a.repoPath}/.git`,common_dir:`${a.repoPath}/.git`,identity:"fixture-identity",scope:"repository",worktrees:2}),
  cmd_worktree_task:()=>null,cmd_ledger_tail:()=>[],cmd_grants_view:()=>({available:false,path:"",grants:[],error:""}),
  cmd_github_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],issues:[],releases:[],warnings:[],error:null}),
