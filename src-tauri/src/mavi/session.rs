@@ -475,6 +475,7 @@ impl Session {
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
+                no_repo: false,
                 last_activity_ms: now,
                 exit: None,
                 stderr_tail: VecDeque::new(),
