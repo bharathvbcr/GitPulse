@@ -1226,6 +1226,10 @@ fn explicit_manvi_bin_env() -> Option<(&'static str, String)> {
 /// saved config → shared PATH + GUI-fallback search.
 pub fn resolve_binary() -> Option<String> {
     #[cfg(test)]
+    if test_binary_absent() {
+        return None;
+    }
+    #[cfg(test)]
     if let Some(explicit) = test_binary_override() {
         return Some(explicit);
     }
@@ -1242,6 +1246,10 @@ pub fn resolve_binary() -> Option<String> {
 
 /// Uncached resolve used by the capability cache and by tool_install status.
 pub fn resolve_binary_uncached() -> Option<String> {
+    #[cfg(test)]
+    if test_binary_absent() {
+        return None;
+    }
     #[cfg(test)]
     if let Some(explicit) = test_binary_override() {
         return Some(explicit);
@@ -1460,6 +1468,7 @@ pub(crate) struct TestBinaryBinding;
 impl Drop for TestBinaryBinding {
     fn drop(&mut self) {
         set_test_binary(None);
+        TEST_BINARY_ABSENT.store(false, std::sync::atomic::Ordering::SeqCst);
         // The slot as well as the path: a sidecar already spawned from the fake
         // would otherwise stay cached and answer the next test from a binary
         // that no longer exists.
@@ -1475,6 +1484,28 @@ pub(crate) fn bind_test_binary(
     set_test_binary(Some(path.into()));
     // Any sidecar cached from an earlier binary answers for that binary, so the
     // slot is dropped on the way in as well as on the way out.
+    reset();
+    TestBinaryBinding
+}
+
+/// Makes [`resolve_binary`] find no `manvi` for the whole process, as on a
+/// machine with none installed, until the binding is dropped: what a test of
+/// the no-harness answer needs on a host whose `PATH` has a `manvi` on it.
+#[cfg(test)]
+static TEST_BINARY_ABSENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn test_binary_absent() -> bool {
+    TEST_BINARY_ABSENT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// [`bind_test_binary`] for "no harness installed". Unix-only, as its one
+/// caller (`hooks::tests::adv_held`) is.
+#[cfg(all(test, unix))]
+pub(crate) fn bind_no_binary(_serial: &SidecarTestGuard) -> TestBinaryBinding {
+    set_test_binary(None);
+    TEST_BINARY_ABSENT.store(true, std::sync::atomic::Ordering::SeqCst);
     reset();
     TestBinaryBinding
 }

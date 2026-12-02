@@ -13450,6 +13450,34 @@ done
             }
         }
 
+        /// With no harness on the machine a task-bound session's write is not
+        /// judged: no decision is taken, so the host's own permission rules run,
+        /// and the session is told the write ran UNGATED. Never a silent pass.
+        /// This is the documented standing condition
+        /// ([`PolicyVerdict::gate_failed`] excludes `not_installed`), pinned so
+        /// that changing it is a decision and not a side effect; the test above
+        /// installs a harness and so no longer covers it.
+        #[test]
+        fn a_bound_session_with_no_harness_writes_ungated_and_is_told_so() {
+            let serial = crate::harness::sidecar::test_serial();
+            let _absent = crate::harness::sidecar::bind_no_binary(&serial);
+            let farm = farm_bound(false, true, 0);
+            let nested = unreadable_nested(&farm.repo, "gitdir: /nowhere\n");
+            for target in [
+                format!("{}/seed.txt", farm.repo),
+                format!("{nested}/foo.rs"),
+            ] {
+                let output = guard_here(&edit_call(&farm.repo, &target));
+                let text = output.render().unwrap_or_default();
+                assert_eq!(decision_of(&output), None, "{target}: {text}");
+                assert!(
+                    text.contains("No MANVI harness is installed")
+                        && text.contains("It ran UNGATED."),
+                    "{target}: {text}"
+                );
+            }
+        }
+
         /// The same layout for a session with no task: the collision scan runs
         /// on the session's own checkout, not the "did NOT run" notice, and the
         /// unreadable owner stays visible.
