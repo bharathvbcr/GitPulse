@@ -13464,10 +13464,14 @@ done
             let _absent = crate::harness::sidecar::bind_no_binary(&serial);
             let farm = farm_bound(false, true, 0);
             let nested = unreadable_nested(&farm.repo, "gitdir: /nowhere\n");
-            for target in [
+            let targets = [
                 format!("{}/seed.txt", farm.repo),
                 format!("{nested}/foo.rs"),
-            ] {
+            ];
+            // The unreadable-owner assertion below runs for the nested target
+            // only, so it must be one of them.
+            assert!(targets.iter().any(|target| target.starts_with(&nested)));
+            for target in targets {
                 let output = guard_here(&edit_call(&farm.repo, &target));
                 let text = output.render().unwrap_or_default();
                 assert_eq!(decision_of(&output), None, "{target}: {text}");
