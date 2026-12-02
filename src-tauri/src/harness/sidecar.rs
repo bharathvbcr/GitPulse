@@ -4749,6 +4749,42 @@ done
         }
     }
 
+    /// The launch itself fails closed off Unix: `serve_command`, which both the
+    /// stdio and the hosted launch build their `manvi serve` with, returns the
+    /// refusal for a saved key instead of a command that runs without it or
+    /// with it in the environment. On Unix the same call carries it on a
+    /// descriptor.
+    #[test]
+    fn a_saved_key_launch_fails_closed_where_no_descriptor_can_carry_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let selection = ModelSelection::Claude {
+            model: "claude-sonnet-5-5".into(),
+        };
+        let key = ClaudeCredential::Key("sk-ant-api03-fixture".into());
+        let built = serve_command("manvi", dir.path(), Some(&selection), Some(&key));
+        #[cfg(unix)]
+        {
+            let command = built.expect("Unix carries the key on a descriptor");
+            let fd = command
+                .get_envs()
+                .find(|(name, _)| *name == std::ffi::OsStr::new(CREDENTIAL_FD_ENV))
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
+            assert_eq!(fd.as_deref(), Some("3"));
+        }
+        #[cfg(not(unix))]
+        {
+            match built {
+                Err(HarnessError::Unavailable(why)) => {
+                    assert!(why.contains("environment"), "{why}");
+                }
+                Err(other) => panic!("refused for the wrong reason: {other:?}"),
+                Ok(_) => panic!("a saved key must not launch off Unix"),
+            }
+        }
+        // Without a saved key there is nothing to refuse on any platform.
+        assert!(serve_command("manvi", dir.path(), Some(&selection), None).is_ok());
+    }
+
     /// A registry account launches `manvi` through `anthropic-account exec`
     /// with one organisation, and GitPulse itself adds no credential: the key
     /// and its workspace are set by the launcher, from the same account.
