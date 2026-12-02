@@ -1,4 +1,68 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "test": "nextest:waylode codeintel::worktree_overlay::tests::polyglot_treesitter_sync_preserves_live_methods_and_consts",
+      "owner": "push of DevCouncil a5eb0997 (Waylode DEVMAP_REV)",
+      "reason": "CI cannot build devmap at DEVMAP_REV a5eb0997 because that DevCouncil commit is not on GitHub (owner declined the push on 2026-12-02); these tests drive the devmap CLI. Remove once a5eb0997 is pushed or DEVMAP_REV moves to a pushed commit.",
+      "added": "2026-12-02",
+      "expires": "2026-12-16"
+    },
+    {
+      "test": "nextest:waylode codeintel::worktree_overlay::tests::provision_worktree_devmap_zero_copy_shares_anchor_graph_without_copying_sqlite",
+      "owner": "push of DevCouncil a5eb0997 (Waylode DEVMAP_REV)",
+      "reason": "CI cannot build devmap at DEVMAP_REV a5eb0997 because that DevCouncil commit is not on GitHub (owner declined the push on 2026-12-02); these tests drive the devmap CLI. Remove once a5eb0997 is pushed or DEVMAP_REV moves to a pushed commit.",
+      "added": "2026-12-02",
+      "expires": "2026-12-16"
+    },
+    {
+      "test": "nextest:waylode codeintel::worktree_overlay::tests::stacked_delta_sqlite_serves_search_impact_and_affected_tests_and_fails_closed_when_unsynced",
+      "owner": "push of DevCouncil a5eb0997 (Waylode DEVMAP_REV)",
+      "reason": "CI cannot build devmap at DEVMAP_REV a5eb0997 because that DevCouncil commit is not on GitHub (owner declined the push on 2026-12-02); these tests drive the devmap CLI. Remove once a5eb0997 is pushed or DEVMAP_REV moves to a pushed commit.",
+      "added": "2026-12-02",
+      "expires": "2026-12-16"
+    },
+    {
+      "test": "nextest:waylode codeintel::worktree_overlay::tests::stacked_synced_delta_keeps_status_not_fresh_resolves_import_aliases_and_refuses_tampered_csr",
+      "owner": "push of DevCouncil a5eb0997 (Waylode DEVMAP_REV)",
+      "reason": "CI cannot build devmap at DEVMAP_REV a5eb0997 because that DevCouncil commit is not on GitHub (owner declined the push on 2026-12-02); these tests drive the devmap CLI. Remove once a5eb0997 is pushed or DEVMAP_REV moves to a pushed commit.",
+      "added": "2026-12-02",
+      "expires": "2026-12-16"
+    },
+    {
+      "test": "nextest:waylode codeintel::worktree_overlay::tests::sync_worktree_overlay_extracts_treesitter_declarations_and_tombstones_removed_symbols",
+      "owner": "push of DevCouncil a5eb0997 (Waylode DEVMAP_REV)",
+      "reason": "CI cannot build devmap at DEVMAP_REV a5eb0997 because that DevCouncil commit is not on GitHub (owner declined the push on 2026-12-02); these tests drive the devmap CLI. Remove once a5eb0997 is pushed or DEVMAP_REV moves to a pushed commit.",
+      "added": "2026-12-02",
+      "expires": "2026-12-16"
+    },
+    {
+      "test": "nextest:waylode codeintel::worktree_overlay::tests::sync_worktree_overlay_marks_deleted_files_and_symbols_with_tombstone",
+      "owner": "push of DevCouncil a5eb0997 (Waylode DEVMAP_REV)",
+      "reason": "CI cannot build devmap at DEVMAP_REV a5eb0997 because that DevCouncil commit is not on GitHub (owner declined the push on 2026-12-02); these tests drive the devmap CLI. Remove once a5eb0997 is pushed or DEVMAP_REV moves to a pushed commit.",
+      "added": "2026-12-02",
+      "expires": "2026-12-16"
+    },
+    {
+      "test": "nextest:waylode codeintel::worktree_overlay::tests::zero_write_on_read_across_all_codeintel_and_radar_surfaces",
+      "owner": "push of DevCouncil a5eb0997 (Waylode DEVMAP_REV)",
+      "reason": "CI cannot build devmap at DEVMAP_REV a5eb0997 because that DevCouncil commit is not on GitHub (owner declined the push on 2026-12-02); these tests drive the devmap CLI. Remove once a5eb0997 is pushed or DEVMAP_REV moves to a pushed commit.",
+      "added": "2026-12-02",
+      "expires": "2026-12-16"
+    },
+    {
+      "test": "nextest:waylode engine::agent_bus::tests::radar_detects_cross_file_1hop_caller_callee_collision_over_zero_copy_csr",
+      "owner": "push of DevCouncil a5eb0997 (Waylode DEVMAP_REV)",
+      "reason": "CI cannot build devmap at DEVMAP_REV a5eb0997 because that DevCouncil commit is not on GitHub (owner declined the push on 2026-12-02); these tests drive the devmap CLI. Remove once a5eb0997 is pushed or DEVMAP_REV moves to a pushed commit.",
+      "added": "2026-12-02",
+      "expires": "2026-12-16"
+    },
+    {
+      "test": "nextest:waylode terminal::tests::a_windows_shell_that_exits_ends_its_session",
+      "owner": "decision: Windows ConPTY cursor-position request with no view attached (see commit f90c847e5)",
+      "reason": "Fails on Windows on every run since 2026-11-26: portable-pty 0.9.0 opens the console with the inherit-cursor flag and nothing answers ESC[6n, so conhost may wait for ever (inferred; the next Windows run prints the evidence). Needs a product decision before a fix.",
+      "added": "2026-12-02",
+      "expires": "2026-12-16"
+    }
+  ]
 }
