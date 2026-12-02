@@ -4415,27 +4415,41 @@ mod hook_launch_tests {
             .is_err());
         }
 
-        // Raw bypass flags MUST be refused under Contained and Container (#20).
-        assert!(super::apply_isolation_posture(
-            Some("claude"),
-            Some("edit"),
-            dir.path(),
-            &policy,
-            Some(vec!["--dangerously-skip-permissions".to_owned()]),
-        )
-        .is_err());
+        // Raw bypass flags MUST be refused under Contained and Container (#20),
+        // by the bypass check itself: on native Windows every Contained Claude
+        // lane is refused anyway, so only the exact words show the check ran.
+        // A non-Claude provider is refused the same way on every host.
+        for provider in ["claude", "codex"] {
+            assert_eq!(
+                super::apply_isolation_posture(
+                    Some(provider),
+                    Some("edit"),
+                    dir.path(),
+                    &policy,
+                    Some(vec!["--dangerously-skip-permissions".to_owned()]),
+                )
+                .err()
+                .as_deref(),
+                Some("Refusing bypass flag '--dangerously-skip-permissions' under isolated posture."),
+                "{provider}"
+            );
+        }
         let container_policy = IsolationPolicy {
             posture: IsolationPosture::Container,
             ..Default::default()
         };
-        assert!(super::apply_isolation_posture(
-            Some("codex"),
-            None,
-            dir.path(),
-            &container_policy,
-            Some(vec!["--yolo".to_owned()]),
-        )
-        .is_err());
+        assert_eq!(
+            super::apply_isolation_posture(
+                Some("codex"),
+                None,
+                dir.path(),
+                &container_policy,
+                Some(vec!["--yolo".to_owned()]),
+            )
+            .err()
+            .as_deref(),
+            Some("Refusing bypass flag '--yolo' under isolated posture.")
+        );
 
         let (codex_args, codex_spec) =
             super::apply_isolation_posture(Some("codex"), None, dir.path(), &policy, None).unwrap();
@@ -4445,14 +4459,21 @@ mod hook_launch_tests {
         );
         assert_eq!(codex_spec.unwrap().owner, SandboxOwner::ProviderCodex);
 
-        assert!(super::apply_isolation_posture(
-            Some("claude"),
-            Some("bypass"),
-            dir.path(),
-            &policy,
-            None,
-        )
-        .is_err());
+        for provider in ["claude", "codex"] {
+            assert_eq!(
+                super::apply_isolation_posture(
+                    Some(provider),
+                    Some("bypass"),
+                    dir.path(),
+                    &policy,
+                    None,
+                )
+                .err()
+                .as_deref(),
+                Some("Permission mode 'bypass' cannot be combined with Contained isolation posture."),
+                "{provider}"
+            );
+        }
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
