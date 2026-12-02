@@ -962,15 +962,21 @@ fn resolve_in_with(
         folder::Cover::NotMember => return Ok(done(TrustScope::None)),
         folder::Cover::Uncovered => {}
     }
-    match inert::assess_repository(
+    let inert = inert::assess_repository(
         &current.common_dir.path,
         &current.git_dir.path,
         &current.checkout.path,
-    ) {
-        Ok(()) if member(current) => Ok(done(TrustScope::Inert)),
-        // Inert when it was read, and no longer a member of the repository it
-        // names now that the reads are done: refused, as it is before them.
-        Ok(()) => Ok(done(TrustScope::None)),
+    );
+    // Read again once the inert test's reads are done, whatever it found. A
+    // checkout that is no longer a member is refused as a non-member is before
+    // the reads: inert or not, it is not admitted, and a failing inert test on
+    // the moved tree is not its reason, so none is given as if the repository's
+    // own setup were the cause.
+    if !member(current) {
+        return Ok(done(TrustScope::None));
+    }
+    match inert {
+        Ok(()) => Ok(done(TrustScope::Inert)),
         Err(reason) => Ok(Resolution {
             scope: TrustScope::None,
             always_ask: false,
