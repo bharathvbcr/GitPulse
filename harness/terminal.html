@@ -4786,13 +4786,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             }
           }
           // An agent spawns children back to back: the second is spawned before the view has laid the first out (inside its debounce), so it must start at its own pane's grid, not the first's.
+          // Both are announced in one task, so no timer (the report debounce among them) can run between the two, however slow the host.
           const burst = [4, 5].map(spawnChild);
-          const burstStarted = performance.now();
-          let burstGap = 0;
-          for (const spawned of burst) { await announce(spawned); burstGap = performance.now() - burstStarted; }
+          const reportsBefore = parentCalls().length;
+          await Promise.all(burst.map(announce));
           await until(() => burst.every((spawned) => attachOf(spawned.child).length > 0), 10000);
           await settle();
-          check(`the second child was spawned inside the report debounce (${Math.round(burstGap)} ms after the first)`, () => burstGap < 80, () => String(burstGap));
+          // Inside the debounce means no report ever saw the first child without the second. Read from the reports, not from a clock: a wall-clock bound measured the host's speed (100 ms on a macOS runner against an 80 ms debounce), not whether the view reported between them.
+          const reportedFirstAlone = parentCalls().slice(reportsBefore).filter((c) => c.seenSeq === burst[0].seq);
+          check("the second child was announced inside the report debounce: no report saw the first child alone", () => reportedFirstAlone.length === 0, () => JSON.stringify({ first: burst[0].seq, second: burst[1].seq, reports: parentCalls().slice(reportsBefore) }));
           for (const spawned of burst) checkAdopted(spawned);
           check("the grid reported for the next child follows the layout", () => new Set(seenHints.map((h) => JSON.stringify(h))).size > 1, () => JSON.stringify(seenHints));
           // The report says how far the view has laid out, so the backend can tell which of the entries it has taken the report does not cover yet.
