@@ -1,0 +1,82 @@
+name: Fuzz
+
+# cargo-fuzz targets for the untrusted-input parsers of waylode-protocol (the
+# wire types, the Noise IK handshake and tunnel, canonical JSON, the signed
+# approval / steering verifiers, sealed previews and relay request signatures).
+# They live in src-tauri/crates/waylode-protocol/fuzz, a crate with its own
+# workspace and lockfile, so libfuzzer-sys never enters the shipped build or the
+# cargo-deny graph.
+#
+#   - weekly and by hand: each target runs for five minutes;
+#   - on a pull request that touches the crate: the targets are built and run
+#     for ten seconds each, so an API change cannot leave them broken until the
+#     next scheduled run.
+#
+# A crash fails the job and uploads the offending input as an artifact; add it as
+# a regression test in the crate's normal tests (see docs/SECURITY.md, Fuzzing).
+on:
+  schedule:
+    # Weekly, Wednesday, off the hour and away from deep-checks.yml.
+    - cron: "17 3 * * 3"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src-tauri/crates/waylode-protocol/**"
+      - ".github/workflows/fuzz.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Fail closed: this workflow only checks out, builds and runs.
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }} (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - wire_decode
+          - noise_responder
+          - tunnel_decrypt
+          - canonical
+          - verify_signed
+          - preview_relay
+    env:
+      FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '10' || '300' }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # libFuzzer's sanitizer instrumentation needs nightly.
+      - name: Setup Rust Toolchain (nightly)
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: nightly
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri/crates/waylode-protocol/fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version 0.13.2
+
+      - name: Fuzz ${{ matrix.target }}
+        working-directory: src-tauri/crates/waylode-protocol
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048
+
+      - name: Upload crashing input
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: src-tauri/crates/waylode-protocol/fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

@@ -19,7 +19,9 @@ getrandom = "0.4"
 hkdf = "0.13"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip`: the default parser can round a literal one ulp off, so a float the
+# canonicalizer validated would be signed as a different number (found by fuzzing).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 snow = { version = "0.10", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-curve25519", "use-sha2", "use-getrandom", "std"] }
 thiserror = "2"

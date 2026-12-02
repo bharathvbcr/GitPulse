@@ -1,0 +1,72 @@
+[package]
+name = "waylode-protocol-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz targets for the untrusted-input parsers of waylode-protocol"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace, Cargo.lock and target dir: never a member of src-tauri's
+# workspace, so cargo-deny, the release build and `--locked` there never see
+# libfuzzer-sys.
+[workspace]
+
+[lib]
+name = "waylode_protocol_fuzz"
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+waylode-protocol = { path = ".." }
+# Already in waylode-protocol's own lockfile; named here only so the fixtures can
+# build JSON documents and derive a P-256 approval key.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+serde = "1"
+serde_json = "1"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "wire_decode"
+path = "fuzz_targets/wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "noise_responder"
+path = "fuzz_targets/noise_responder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tunnel_decrypt"
+path = "fuzz_targets/tunnel_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "canonical"
+path = "fuzz_targets/canonical.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify_signed"
+path = "fuzz_targets/verify_signed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "preview_relay"
+path = "fuzz_targets/preview_relay.rs"
+test = false
+doc = false
+bench = false
