@@ -13462,6 +13462,15 @@ done
         fn a_bound_session_with_no_harness_writes_ungated_and_is_told_so() {
             let serial = crate::harness::sidecar::test_serial();
             let _absent = crate::harness::sidecar::bind_no_binary(&serial);
+            // A harness is present underneath: the refusing stand-in the scope
+            // tests use, bound for the whole process. So the binding is what
+            // makes it absent, on every host. On a runner with no `manvi` on
+            // `PATH` this test would otherwise pass whether or not the binding
+            // reached the thread that resolves the harness, and here a binding
+            // that did not would be answered by the stand-in with a refusal.
+            let harness = tempfile::tempdir().unwrap();
+            let requests = harness.path().join("requests.ndjson");
+            let _present = install_scoped_manvi(harness.path(), &requests, &serial);
             let farm = farm_bound(false, true, 0);
             let nested = unreadable_nested(&farm.repo, "gitdir: /nowhere\n");
             let targets = [
@@ -13490,6 +13499,11 @@ done
                     );
                 }
             }
+            assert_eq!(
+                std::fs::read_to_string(&requests).unwrap_or_default(),
+                "",
+                "the harness the binding hides was asked"
+            );
         }
 
         /// The same layout for a session with no task: the collision scan runs
