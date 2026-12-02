@@ -13,6 +13,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Mavi over SSH lists Other changes and resumes with its history.** A
+  thread running on an SSH host now takes the same turn fingerprint a local
+  one does, read over ssh, so files a command, formatter or generator changed
+  on the host show as Other changes with their patches. Resuming a remote
+  thread reads the conversation's transcript from the host (the same locator
+  rule and 16 MiB bound as a local resume) instead of starting empty, and a
+  conversation saved for another directory there is refused, as it is locally.
+  The fingerprint, transcript and patch reads share one ssh spawn path with
+  the probe's options and confined environment. A patch is read only for a
+  file under the thread's repository (or its directory outside Git), now also
+  by the absolute path the agent's edit tools use; a path that leaves it,
+  directly or through a symbolic link to a directory, is refused
+  ([Mavi](docs/MAVI.md)).
+
 - **A prompt box under agent terminals, for dictation and proofreading.** Turn
   on **Settings → Appearance → Prompt box under agent terminals**, or **Prompt
   box** in an agent tab's options. A terminal's input line is not a text field,

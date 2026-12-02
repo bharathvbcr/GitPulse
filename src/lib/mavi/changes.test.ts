@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { changedTurns, describeCode, hasAnyChange, parsePatch } from "./changes";
+import { allTurnTotals, changedTurns, collectChanges, describeCode, hasAnyChange, parsePatch } from "./changes";
 import { applyLine, emptyThread } from "./reduce";
 
 describe("parsePatch", () => {
@@ -54,5 +54,31 @@ describe("changedTurns and hasAnyChange", () => {
     applyLine(state, JSON.stringify({ type: "mavi_turn_files", turn: 3, available: true, moved: [{ path: "x", code: " M" }] }));
     expect(changedTurns(state)).toEqual([3, 1]);
     expect(hasAnyChange(state)).toBe(true);
+  });
+});
+
+describe("collectChanges on an SSH thread", () => {
+  it("files an edited path the host's fingerprint also names once, attributed, with its code", () => {
+    // An SSH thread has no local root: the agent's edit tools and the host's
+    // fingerprint both name files by their absolute path on the host.
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "a", turn: 1 }));
+    applyLine(state, JSON.stringify({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "t", name: "Edit", input: { file_path: "/home/me/app/src/a.ts", old_string: "a", new_string: "b" } }] } }));
+    applyLine(state, JSON.stringify({ type: "mavi_turn_files", turn: 1, available: true, moved: [{ path: "/home/me/app/src/a.ts", code: " M" }, { path: "/home/me/app/out.log", code: "??" }] }));
+    const changes = collectChanges(state, null, { kind: "thread" });
+    expect(changes.map((c) => [c.path, c.attributed, c.code])).toEqual([
+      ["/home/me/app/src/a.ts", true, " M"],
+      ["/home/me/app/out.log", false, "??"],
+    ]);
+    // The turn's footer counts the edited file once, beside the other one.
+    expect(allTurnTotals(state, null).get(1)?.files).toBe(2);
+  });
+
+  it("warns about a turn whose baseline could not be read, and not about one outside Git", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "a", turn: 1, baseline: "no_repo" }));
+    expect(state.items.filter((i) => i.kind === "notice")).toEqual([]);
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "b", turn: 2, baseline: "unavailable" }));
+    expect(state.items.filter((i) => i.kind === "notice")).toHaveLength(1);
   });
 });

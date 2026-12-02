@@ -523,9 +523,13 @@ fn earlier_turns(
                 )),
             }
         }
-        MaviTarget::Ssh { .. } => Ok(history::unavailable(
-            "The earlier messages of a conversation on an SSH host stay on that host; this view starts here.",
-        )),
+        MaviTarget::Ssh { host, dir } => match history::load_remote(host, dir, &id) {
+            Ok(history::RemoteLoad::Loaded(history)) => Ok(history),
+            Ok(history::RemoteLoad::Elsewhere) => Err(CommandError::plain(
+                "Claude Code saved this conversation for another directory on the host; it can only continue there.",
+            )),
+            Err(reason) => Ok(history::unavailable(&reason)),
+        },
     }
 }
 
@@ -733,27 +737,19 @@ pub async fn cmd_mavi_file_diff(
                 Ok(MaviFileDiff { patch, truncated })
             }
             MaviTarget::Ssh { host, dir } => {
-                // Relative to the thread's directory only: an absolute path
-                // would let a diff request read any file on the host.
-                if !worktree::safe_relative(&path) {
+                // Inside the thread's repository only: relative to its top
+                // level, or absolute and checked on the host to lie inside it,
+                // so a diff request cannot read another file there.
+                if !ssh::valid_remote_path(&path) {
                     return Err(CommandError::plain(
-                        "That path is not inside the remote directory.",
+                        "That path is not inside the remote repository.",
                     ));
                 }
-                if path.contains('\0') || path.contains('\n') {
-                    return Err(CommandError::plain("That path cannot be shown."));
-                }
-                let (program, env_path) = resolve("ssh")?;
-                let args = ssh::ssh_args(host, &ssh::remote_diff_command(dir, &path));
-                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let _ = env_path;
-                let (ok, bytes, truncated) = worktree::run_capped_with(
-                    &program,
-                    &refs,
-                    None,
+                let (ok, bytes, truncated) = ssh::run_remote(
+                    host,
+                    &ssh::remote_diff_command(dir, &path),
                     Duration::from_secs(30),
                     worktree::MAX_DIFF_BYTES,
-                    ssh::confine_env,
                 )?;
                 if !ok && bytes.is_empty() {
                     return Err(CommandError::plain(

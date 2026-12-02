@@ -25,7 +25,8 @@
 
 use super::wire;
 use crate::workbench::conversation::{
-    claude_config_dirs, locate_claude_transcript_in, ClaudeTranscriptLocation,
+    claude_config_dirs, claude_project_dir_name, locate_claude_transcript_in,
+    ClaudeTranscriptLocation,
 };
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
@@ -127,15 +128,142 @@ fn read_tail(path: &Path, max: u64) -> std::io::Result<(String, bool)> {
     }
     let mut bytes = Vec::new();
     file.take(max).read_to_end(&mut bytes)?;
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok((tail_text(&bytes, cut), cut))
+}
+
+/// A transcript tail as text. When the read was cut, its first line is a
+/// fragment of a longer one and is dropped.
+fn tail_text(bytes: &[u8], cut: bool) -> String {
+    let text = String::from_utf8_lossy(bytes);
     if cut {
-        // The first line is a fragment of a longer one.
-        text = text
-            .split_once('\n')
+        text.split_once('\n')
             .map(|(_, rest)| rest.to_owned())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    } else {
+        text.into_owned()
     }
-    Ok((text, cut))
+}
+
+/// Where a conversation's transcript is on an SSH host.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RemoteTranscript {
+    /// Saved for this directory, at this path on the host.
+    Found(String),
+    /// Saved for another directory on the host.
+    Elsewhere,
+    Absent,
+}
+
+/// Picks `conversation`'s transcript from what
+/// [`super::ssh::remote_transcript_find_script`] printed: the directory's
+/// physical and logical paths, then candidate transcript paths. The project
+/// directory is matched with the same encoding a local resume uses
+/// ([`claude_project_dir_name`]), for either spelling of the directory, as
+/// [`locate_claude_transcript_in`] does for the canonical and given ones.
+pub(crate) fn pick_remote_transcript(
+    listing: &str,
+    conversation: &str,
+) -> Result<RemoteTranscript, String> {
+    let mut lines = listing.lines();
+    let physical = lines
+        .next()
+        .filter(|l| l.starts_with('/'))
+        .ok_or_else(|| "The host did not say where the directory is.".to_string())?;
+    let logical = lines
+        .next()
+        .filter(|l| l.starts_with('/'))
+        .unwrap_or(physical);
+    let want = [
+        claude_project_dir_name(Path::new(physical)),
+        claude_project_dir_name(Path::new(logical)),
+    ];
+    let suffix = format!("/{conversation}.jsonl");
+    let mut elsewhere = false;
+    for line in lines {
+        let Some(project_path) = line.strip_suffix(&suffix) else {
+            continue;
+        };
+        let Some((projects, project)) = project_path.rsplit_once('/') else {
+            continue;
+        };
+        if !line.starts_with('/') || !projects.ends_with("/projects") || project.is_empty() {
+            continue;
+        }
+        if want.iter().any(|w| w == project) {
+            return Ok(RemoteTranscript::Found(line.to_owned()));
+        }
+        elsewhere = true;
+    }
+    Ok(if elsewhere {
+        RemoteTranscript::Elsewhere
+    } else {
+        RemoteTranscript::Absent
+    })
+}
+
+/// Parses what [`super::ssh::remote_tail_script`] printed (the file's size on
+/// one line, then its tail) as transcript text and whether it was cut.
+pub(crate) fn parse_remote_tail(bytes: &[u8], max: u64) -> Result<(String, bool), String> {
+    let newline = bytes
+        .iter()
+        .position(|b| *b == b'\n')
+        .ok_or_else(|| "The host's answer was incomplete.".to_string())?;
+    let size: u64 = String::from_utf8_lossy(&bytes[..newline])
+        .trim()
+        .parse()
+        .map_err(|_| "The host's answer was incomplete.".to_string())?;
+    let cut = size > max;
+    Ok((tail_text(&bytes[newline + 1..], cut), cut))
+}
+
+/// How a remote resume's earlier turns were found.
+#[derive(Debug)]
+pub(crate) enum RemoteLoad {
+    Loaded(History),
+    /// Claude Code saved the conversation for another directory on the host,
+    /// where alone it resumes.
+    Elsewhere,
+}
+
+/// How long each ssh read of a remote resume may take.
+const REMOTE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Reads and converts the transcript of `conversation` saved for `dir` on
+/// `host`: one ssh read to find it, one to read its tail (at most
+/// [`MAX_READ_BYTES`], as a local read). An error is a reason to show; the
+/// resume itself goes on.
+pub(crate) fn load_remote(host: &str, dir: &str, conversation: &str) -> Result<RemoteLoad, String> {
+    use super::ssh;
+    if !ssh::is_uuid(conversation) {
+        return Err("A conversation id is a UUID.".into());
+    }
+    let (ok, bytes, _) = ssh::run_remote(
+        host,
+        &ssh::in_sh(&ssh::remote_transcript_find_script(dir, conversation)),
+        REMOTE_READ_DEADLINE,
+        64 * 1024,
+    )?;
+    if !ok {
+        return Err("Couldn't look for the transcript on the host.".into());
+    }
+    let path = match pick_remote_transcript(&String::from_utf8_lossy(&bytes), conversation)? {
+        RemoteTranscript::Found(path) => path,
+        RemoteTranscript::Elsewhere => return Ok(RemoteLoad::Elsewhere),
+        RemoteTranscript::Absent => {
+            return Err("Claude Code saved no conversation with this id on the host.".into())
+        }
+    };
+    let (ok, bytes, over) = ssh::run_remote(
+        host,
+        &ssh::in_sh(&ssh::remote_tail_script(&path, MAX_READ_BYTES)),
+        REMOTE_READ_DEADLINE,
+        MAX_READ_BYTES as usize + 64,
+    )?;
+    if !ok || over {
+        return Err("Couldn't read the transcript from the host.".into());
+    }
+    let (text, cut) = parse_remote_tail(&bytes, MAX_READ_BYTES)?;
+    Ok(RemoteLoad::Loaded(convert(&text, cut)))
 }
 
 struct ExtractedPrompt {
@@ -552,6 +680,59 @@ mod tests {
             !history.lines.iter().any(|l| l.contains("iVBORw0KGgo")),
             "raw base64 is never placed in history timeline lines"
         );
+    }
+    #[test]
+    fn a_remote_listing_picks_the_directory_s_own_project() {
+        let id = "0d235a3d-03cf-44a9-ad04-effb59321456";
+        let listing = format!(
+            "/home/me/work/app\n/home/me/app-link\n/home/me/.claude/projects/-home-me-other/{id}.jsonl\n/home/me/.claude-b/projects/-home-me-work-app/{id}.jsonl\n"
+        );
+        assert_eq!(
+            pick_remote_transcript(&listing, id).unwrap(),
+            RemoteTranscript::Found(format!(
+                "/home/me/.claude-b/projects/-home-me-work-app/{id}.jsonl"
+            ))
+        );
+        // The logical spelling counts too, as a local resume's given path does.
+        let listing = format!("/real/app\n/home/me/app\n/c/projects/-home-me-app/{id}.jsonl\n");
+        assert!(matches!(
+            pick_remote_transcript(&listing, id).unwrap(),
+            RemoteTranscript::Found(_)
+        ));
+        let listing = format!("/home/me/app\n/home/me/app\n/c/projects/-elsewhere/{id}.jsonl\n");
+        assert_eq!(
+            pick_remote_transcript(&listing, id).unwrap(),
+            RemoteTranscript::Elsewhere
+        );
+        assert_eq!(
+            pick_remote_transcript("/home/me/app\n/home/me/app\n", id).unwrap(),
+            RemoteTranscript::Absent
+        );
+        // Lines that are not a transcript in a projects directory are ignored.
+        let listing = format!(
+            "/home/me/app\n/home/me/app\nrelative/projects/-home-me-app/{id}.jsonl\n/c/notprojects/-home-me-app/{id}.jsonl\n/c/projects/-home-me-app/other.jsonl\n"
+        );
+        assert_eq!(
+            pick_remote_transcript(&listing, id).unwrap(),
+            RemoteTranscript::Absent
+        );
+        // No directory line: the host did not answer as the script does.
+        assert!(pick_remote_transcript("", id).is_err());
+        assert!(pick_remote_transcript("not a path\n", id).is_err());
+    }
+
+    #[test]
+    fn a_remote_tail_answer_needs_its_size_line() {
+        assert_eq!(
+            parse_remote_tail(b"5\nabcde", 10).unwrap(),
+            ("abcde".into(), false)
+        );
+        assert_eq!(
+            parse_remote_tail(b"  20\nfrag\nwhole\n", 10).unwrap(),
+            ("whole\n".into(), true)
+        );
+        assert!(parse_remote_tail(b"", 10).is_err());
+        assert!(parse_remote_tail(b"no size\nx", 10).is_err());
     }
 }
 
