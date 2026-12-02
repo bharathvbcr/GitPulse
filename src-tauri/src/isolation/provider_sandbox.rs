@@ -171,7 +171,67 @@ fn claude_permission_path_pattern(path: &str) -> String {
     }
 }
 
-fn looks_like_file_path(norm: &str) -> bool {
+/// `path` in the form Claude Code matches a permission rule against.
+///
+/// Claude Code's permissions documentation (code.claude.com/docs/en/permissions,
+/// "How path patterns match"): "On Windows, paths are normalized to POSIX form
+/// before matching. `C:\Users\alice` becomes `/c/Users/alice`". A rule written in
+/// the native spelling does not start with `/`, so Claude Code reads it as
+/// relative to the current directory: `Edit(C:\repo\.git\hooks/**)` denied
+/// nothing at `C:\repo\.git\hooks`. Elsewhere the path is only trimmed, because
+/// a `\\` is a filename character there.
+fn claude_rule_path(path: &str) -> String {
+    let trimmed = path.trim();
+    #[cfg(windows)]
+    {
+        windows_rule_path(trimmed)
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
+    }
+}
+
+/// A Windows path in Claude Code's POSIX form: separators as `/`, and a drive
+/// `C:` as `/c`. Anything without a drive (`~/.ssh`, a relative rule a policy
+/// names) keeps its shape with `/` separators.
+///
+/// A verbatim `\\?\C:\...` (what `canonicalize` answers on Windows) is the same
+/// drive path, so it loses the prefix whatever its length: a rule is text
+/// Claude Code matches, not a path anything opens, so the legacy length limit
+/// that keeps [`plain_path_text`](crate::engine::process::plain_path_text) from
+/// dropping it does not apply. Every other verbatim or UNC form is left as
+/// written.
+///
+/// String logic, so the rules are tested on every host.
+#[cfg(any(windows, test))]
+fn windows_rule_path(path: &str) -> String {
+    let slashed = path.replace('\\', "/");
+    let slashed = match slashed.strip_prefix("//?/") {
+        Some(rest)
+            if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && rest.as_bytes().get(1) == Some(&b':')
+                && matches!(rest.as_bytes().get(2), None | Some(b'/')) =>
+        {
+            rest.to_owned()
+        }
+        _ => slashed,
+    };
+    match slashed.as_bytes() {
+        [drive, b':'] if drive.is_ascii_alphabetic() => {
+            format!("/{}", drive.to_ascii_lowercase() as char)
+        }
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => {
+            format!("/{}{}", drive.to_ascii_lowercase() as char, &slashed[2..])
+        }
+        _ => slashed,
+    }
+}
+
+/// Whether a deny rule also names `norm` itself (a file), not only what is
+/// under it. `norm` is the rule's spelling; `native` is the path as the host
+/// spells it, the one a filesystem check can open.
+fn looks_like_file_path(norm: &str, native: &str) -> bool {
     norm.ends_with("/config")
         || norm.ends_with("/.git")
         || norm.ends_with("/commondir")
@@ -183,7 +243,7 @@ fn looks_like_file_path(norm: &str) -> bool {
         || norm.ends_with("/config.json")
         || norm.ends_with("/credentials.toml")
         || norm.ends_with("/auth.json")
-        || Path::new(norm).is_file()
+        || Path::new(native.trim().trim_end_matches('/')).is_file()
 }
 
 /// Builds the `"permissions"` sub-object for Claude Code's `--settings` so built-in
@@ -203,7 +263,8 @@ pub fn build_claude_permissions_value(
     let mut deny_rules = Vec::new();
 
     for path in &deny_read {
-        let norm = path.trim().trim_end_matches('/');
+        let rule_path = claude_rule_path(path);
+        let norm = rule_path.trim_end_matches('/');
         if norm.is_empty() {
             continue;
         }
@@ -211,7 +272,7 @@ pub fn build_claude_permissions_value(
         deny_rules.push(format!("Read({pat}/**)"));
         deny_rules.push(format!("Edit({pat}/**)"));
         deny_rules.push(format!("Write({pat}/**)"));
-        if looks_like_file_path(norm) {
+        if looks_like_file_path(norm, path) {
             deny_rules.push(format!("Read({pat})"));
             deny_rules.push(format!("Edit({pat})"));
             deny_rules.push(format!("Write({pat})"));
@@ -219,14 +280,15 @@ pub fn build_claude_permissions_value(
     }
 
     for path in &deny_write {
-        let norm = path.trim().trim_end_matches('/');
+        let rule_path = claude_rule_path(path);
+        let norm = rule_path.trim_end_matches('/');
         if norm.is_empty() {
             continue;
         }
         let pat = claude_permission_path_pattern(norm);
         deny_rules.push(format!("Edit({pat}/**)"));
         deny_rules.push(format!("Write({pat}/**)"));
-        if looks_like_file_path(norm) {
+        if looks_like_file_path(norm, path) {
             deny_rules.push(format!("Edit({pat})"));
             deny_rules.push(format!("Write({pat})"));
         }
@@ -709,16 +771,37 @@ mod tests {
             "single-slash absolute paths must never be emitted in permissions.deny: {perm_deny:?}"
         );
 
+        // The sandbox block keeps the host's own spelling. Claude Code's
+        // sandboxing page: "The sandbox runs on macOS, Linux, and WSL2. On native
+        // Windows, Claude Code runs commands unsandboxed." So there is no
+        // Windows form to write; these Unix-shaped fixture paths gain a `\\`
+        // wherever Windows joins a component onto them.
+        #[cfg(not(windows))]
+        let (wt_hooks, wt_config, main_hooks, main_config, ssh) = (
+            "/tmp/wt-lane/.git/hooks",
+            "/tmp/wt-lane/.git/config",
+            "/tmp/main-repo/.git/hooks",
+            "/tmp/main-repo/.git/config",
+            "/Users/alice/.ssh",
+        );
+        #[cfg(windows)]
+        let (wt_hooks, wt_config, main_hooks, main_config, ssh) = (
+            r"/tmp/wt-lane\.git\hooks",
+            r"/tmp/wt-lane\.git\config",
+            r"/tmp/main-repo/.git\hooks",
+            r"/tmp/main-repo/.git\config",
+            r"/Users/alice\.ssh",
+        );
         let deny_write: Vec<&str> = parsed["sandbox"]["filesystem"]["denyWrite"]
             .as_array()
             .unwrap()
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert!(deny_write.contains(&"/tmp/wt-lane/.git/hooks"));
-        assert!(deny_write.contains(&"/tmp/wt-lane/.git/config"));
-        assert!(deny_write.contains(&"/tmp/main-repo/.git/hooks"));
-        assert!(deny_write.contains(&"/tmp/main-repo/.git/config"));
+        assert!(deny_write.contains(&wt_hooks), "{deny_write:?}");
+        assert!(deny_write.contains(&wt_config), "{deny_write:?}");
+        assert!(deny_write.contains(&main_hooks), "{deny_write:?}");
+        assert!(deny_write.contains(&main_config), "{deny_write:?}");
 
         let deny_read: Vec<&str> = parsed["sandbox"]["filesystem"]["denyRead"]
             .as_array()
@@ -726,7 +809,7 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert!(deny_read.contains(&"/Users/alice/.ssh"));
+        assert!(deny_read.contains(&ssh), "{deny_read:?}");
         assert!(!deny_read.iter().any(|p| p.contains("Keychain")));
 
         let domains: Vec<&str> = parsed["sandbox"]["network"]["allowedDomains"]
@@ -736,6 +819,52 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(domains, vec!["api.anthropic.com", "crates.io"]);
+    }
+
+    /// Claude Code matches a permission rule against a POSIX form of the path
+    /// on Windows (`C:\Users\alice` becomes `/c/Users/alice`). Before this, the
+    /// deny rules carried `C:\Users\alice\.ssh/**`, which Claude Code reads as
+    /// relative to the current directory, so they denied nothing.
+    #[test]
+    fn a_windows_path_is_written_in_the_form_claude_code_matches() {
+        assert_eq!(
+            windows_rule_path(r"C:\Users\alice\.ssh"),
+            "/c/Users/alice/.ssh"
+        );
+        assert_eq!(
+            claude_permission_path_pattern(&windows_rule_path(r"D:\repo\.git\hooks")),
+            "//d/repo/.git/hooks"
+        );
+        assert_eq!(windows_rule_path("C:"), "/c");
+        assert_eq!(windows_rule_path(r"c:\"), "/c/");
+        // Paths without a drive keep their shape, with `/` separators.
+        assert_eq!(windows_rule_path(r"/Users/alice\.ssh"), "/Users/alice/.ssh");
+        assert_eq!(windows_rule_path("~/.aws"), "~/.aws");
+        // A drive-relative path is not a drive root.
+        assert_eq!(windows_rule_path("C:repo"), "C:repo");
+        // The spelling `canonicalize` answers is the same drive path, at any
+        // length; other verbatim forms are not given a drive they do not have.
+        assert_eq!(
+            windows_rule_path(r"\\?\C:\Users\alice\.ssh"),
+            "/c/Users/alice/.ssh"
+        );
+        let long = format!(r"\\?\C:\{}", "d".repeat(300));
+        assert_eq!(windows_rule_path(&long), format!("/c/{}", "d".repeat(300)));
+        assert_eq!(
+            windows_rule_path(r"\\?\Volume{0123}\repo"),
+            "//?/Volume{0123}/repo"
+        );
+    }
+
+    /// Off Windows a rule path is the policy's path, trimmed: a `\\` there is a
+    /// filename character and `C:` a directory name.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_rule_path_is_the_host_path_off_windows() {
+        for path in ["/Users/alice/.ssh", r"/tmp/odd\name", "C:/x", "~/.aws"] {
+            assert_eq!(claude_rule_path(path), path);
+        }
+        assert_eq!(claude_rule_path("  /tmp/x  "), "/tmp/x");
     }
 
     #[test]
