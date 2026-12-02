@@ -10354,6 +10354,12 @@ mod tests {
         assert_eq!(env_lookup(&vars, "HOME", true), None);
     }
 
+    /// A command line that runs for a minute: Windows' own PING.EXE by its
+    /// path, never whichever `ping` comes first on PATH (Git for Windows ships
+    /// a Unix one, where `-n` means numeric output and the run ends at once).
+    #[cfg(windows)]
+    const LONG_PING: &str = r"%SystemRoot%\System32\PING.EXE -n 60 127.0.0.1 >NUL";
+
     /// Spawns `cmd.exe /c <line>` in a trusted scratch repo.
     #[cfg(windows)]
     fn spawn_cmd(state: &TerminalSessions, dir: &std::path::Path, line: &str) -> TerminalSpawned {
@@ -10435,7 +10441,7 @@ mod tests {
     fn a_closed_windows_terminal_finishes_its_session() {
         let dir = tempfile::tempdir().unwrap();
         let state = TerminalSessions::default();
-        let spawned = spawn_cmd(&state, dir.path(), "ping -n 60 127.0.0.1 >NUL");
+        let spawned = spawn_cmd(&state, dir.path(), LONG_PING);
         assert_eq!(list_sessions(&state).unwrap().len(), 1);
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).expect("close finishes");
         assert!(session_gone_within(&state, Duration::from_secs(2)));
@@ -10466,7 +10472,7 @@ mod tests {
             })
             .relayed_to_views()
         };
-        let spawned = spawn_cmd_into(&state, dir.path(), "ping -n 60 127.0.0.1 >NUL", output);
+        let spawned = spawn_cmd_into(&state, dir.path(), LONG_PING, output);
         let asked = crate::test_support::wait_until(Duration::from_secs(10), || {
             super::cursor_query::count(
                 &seen
@@ -10474,11 +10480,18 @@ mod tests {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             ) > 0
         });
+        // The premise, failing closed: a console that never asked would let
+        // this pass without testing the close it is about.
+        assert!(
+            asked,
+            "the console never asked for the cursor position; {}",
+            still_listed(&state, &spawned.id, &seen)
+        );
         let closed = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
         let gone = session_gone_within(&state, Duration::from_secs(10));
         assert!(
             closed.is_ok() && gone,
-            "close {closed:?}, asked for the cursor {asked}; {}",
+            "close {closed:?}; {}",
             still_listed(&state, &spawned.id, &seen)
         );
     }
