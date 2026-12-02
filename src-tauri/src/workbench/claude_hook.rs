@@ -861,11 +861,12 @@ mod tests {
         // could never have seen a bridge.
         let runs = |handler: &Value, words: &str| invocation(handler).ends_with(words);
         // A bridge is any handler that runs the `permission-bridge` word,
-        // wherever it sits: arguments after it must not hide it.
+        // wherever it sits and however it is quoted: arguments after it, or
+        // shell quotes around it, must not hide it.
         let is_bridge = |handler: &Value| {
             invocation(handler)
                 .split_whitespace()
-                .any(|word| word == "permission-bridge")
+                .any(|word| word.trim_matches(|c| c == '\'' || c == '"') == "permission-bridge")
         };
         let binary = Path::new("/Applications/Git Pulse.app/gitpulse-hook");
         // The bridge check sees a bridge in either shape before it is trusted
@@ -888,11 +889,21 @@ mod tests {
             "command": "C:\\x\\gitpulse-hook.exe",
             "args": ["permission-bridge", "--broker", "approval-broker.sock"],
         });
+        let planted_unix_quoted = json!({
+            "type": "command",
+            "command": "'/x/gitpulse-hook' 'permission-bridge'",
+        });
+        let planted_unix_double_quoted = json!({
+            "type": "command",
+            "command": "\"/x/gitpulse-hook\" \"permission-bridge\" --broker x",
+        });
         for planted in [
             &planted_unix,
             &planted_windows,
             &planted_unix_with_args,
             &planted_windows_with_args,
+            &planted_unix_quoted,
+            &planted_unix_double_quoted,
         ] {
             assert!(is_bridge(planted), "the bridge check misses {planted}");
         }
