@@ -5130,12 +5130,55 @@ done
     /// it holds. A number alone cannot tell a leak from a descriptor the test
     /// process itself inherited (a CI runner left one open at 3, and every
     /// child then "leaked" it), and it misses a leak at any other number: the
-    /// parent's copy of the read end sits at 10 or above.
+    /// parent's copy of the read end sits at 10 or above. Beside the key, every
+    /// descriptor a child holds must be one a calibration child already held
+    /// before the run, so any other descriptor this process leaves inheritable
+    /// while it runs fails the test too.
+    ///
+    /// Runs in a libtest process of its own, as the other descriptor-hygiene
+    /// test (`procguard::tests::concurrent_spawns_never_inherit_a_siblings_descriptors`)
+    /// does: it leaves a sentinel inheritable on purpose, which must not reach
+    /// other tests' children under a threaded `cargo test`, and other tests'
+    /// spawns must not add descriptors to its baseline. Under nextest that is
+    /// one extra process.
     #[cfg(unix)]
     #[test]
     fn saved_key_reaches_manvi_on_a_descriptor_and_not_in_its_environment() {
-        use crate::procguard::LockedSpawn;
         use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "GITPULSE_KEY_DESCRIPTOR_CHILD";
+        // Said for the record: a descriptor 3 the runner leaves open in the
+        // test process is what made every child "leak" one on Linux CI.
+        #[cfg(target_os = "linux")]
+        println!(
+            "descriptor 3 in this test process: {:?}",
+            std::fs::read_link("/proc/self/fd/3")
+        );
+        if std::env::var_os(CHILD).is_none() {
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command(
+                "harness::sidecar::tests::saved_key_reaches_manvi_on_a_descriptor_and_not_in_its_environment",
+            );
+            command.arg("--test-threads=1");
+            command.env(CHILD, "1");
+            let run = crate::engine::process::run_bounded_capped(
+                command,
+                "key descriptor fixture",
+                Duration::from_secs(600),
+                None,
+                256 * 1024,
+            )
+            .expect("run fixture");
+            let (stdout, stderr) = (
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr),
+            );
+            println!("{stdout}\n{stderr}");
+            assert!(run.success, "{stdout}\n{stderr}");
+            assert!(
+                stdout.contains("1 passed"),
+                "fixture was not collected: {stdout}"
+            );
+            return;
+        }
         const KEY: &str = "sk-ant-api03-fd-fixture-0123456789";
         // GNU stat on Linux, BSD stat elsewhere; both print a descriptor's
         // device and inode the same way through `-L` and a `/dev/fd` path.
@@ -5183,9 +5226,33 @@ done
             unsafe { OwnedFd::from_raw_fd(raw) }
         };
         let sentinel_fd = std::os::fd::AsRawFd::as_raw_fd(&sentinel);
+        // "<number> <dev>:<ino>" for every descriptor from 3 up a fresh child
+        // holds; a number whose identity could not be read (the shell's own
+        // directory handle, closed by then) has none and is left out.
+        fn held_by_a_child(probe: &str) -> Vec<String> {
+            use crate::procguard::LockedSpawn;
+            let mut plain = Command::new("/bin/sh");
+            plain.args(["-c", probe]);
+            let output = plain.output_locked().unwrap();
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| line.split_once(' ').is_some_and(|(_, id)| !id.is_empty()))
+                .map(str::to_owned)
+                .collect()
+        }
         let probe = format!(
             "for f in /dev/fd/*; do n=${{f##*/}}; [ \"$n\" -ge 3 ] 2>/dev/null || continue; \
              printf '%s ' \"$n\"; {STAT} \"$f\" 2>/dev/null || echo; done"
+        );
+        // What a child holds before anything below runs: whatever this process
+        // inherited and the sentinel. Calibrated, not written down.
+        let baseline: std::collections::BTreeSet<String> =
+            (0..3).flat_map(|_| held_by_a_child(&probe)).collect();
+        assert!(
+            baseline
+                .iter()
+                .any(|line| line.starts_with(&format!("{sentinel_fd} "))),
+            "the calibration children did not report the sentinel: {baseline:?}"
         );
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5195,13 +5262,7 @@ done
             std::thread::spawn(move || {
                 let mut seen: Vec<(usize, Vec<String>)> = Vec::new();
                 while !stop.load(Ordering::Acquire) && seen.len() < 4000 {
-                    let mut plain = Command::new("/bin/sh");
-                    plain.args(["-c", &probe]);
-                    let output = plain.output_locked().unwrap();
-                    let held = String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .map(str::to_owned)
-                        .collect();
+                    let held = held_by_a_child(&probe);
                     seen.push((seen.len() + 1, held));
                     finished.fetch_add(1, Ordering::Release);
                 }
@@ -5326,6 +5387,28 @@ done
             "the key's pipe leaked into {} of {} unrelated children: {leaks:?} (key {key_ids:?})",
             leaks.len(),
             seen.len()
+        );
+        // Nor any other descriptor this process left inheritable after the
+        // baseline: a leak of something other than the key is a leak too.
+        let unexpected: Vec<(usize, Vec<&String>)> = seen
+            .iter()
+            .map(|(n, held)| {
+                (
+                    *n,
+                    held.iter()
+                        .filter(|line| !baseline.contains(*line))
+                        .collect(),
+                )
+            })
+            .filter(|(_, extra): &(usize, Vec<&String>)| !extra.is_empty())
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "{} of {} unrelated children held descriptors no calibration child held \
+             (baseline {baseline:?}): {:?}",
+            unexpected.len(),
+            seen.len(),
+            unexpected.first()
         );
     }
 
