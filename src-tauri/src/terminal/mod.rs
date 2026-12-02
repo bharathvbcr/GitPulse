@@ -9418,6 +9418,57 @@ mod tests {
         );
     }
 
+    /// A hosted session's host leaves its requests to the app (an app is
+    /// connected), and an app with no view that answers for the session (here
+    /// a capture, as an orchestrated child's discard is) answers them itself.
+    /// Before, the host counted on the app's views and the app on the host's
+    /// reader, and nothing answered.
+    #[cfg(unix)]
+    #[test]
+    fn a_hosted_request_no_view_in_the_app_was_shown_is_answered_by_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let state = TerminalSessions::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let output = {
+            let seen = Arc::clone(&seen);
+            OutputSink::from_fn(move |_, data| {
+                if let Some(data) = data {
+                    seen.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend_from_slice(data);
+                }
+                Ok(())
+            })
+        };
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        spawn_session_inner(
+            app.handle(),
+            &state,
+            dir.path().to_str().unwrap(),
+            None,
+            24,
+            80,
+            Some("/bin/sh".into()),
+            Some(vec!["-c".into(), ASKS_FOR_THE_CURSOR.into()]),
+            None,
+            output,
+            None,
+        )
+        .unwrap();
+        assert!(
+            has_printed(&seen, b"GOT<"),
+            "the program never reported what it read"
+        );
+        let printed = String::from_utf8_lossy(
+            &seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned();
+        assert!(printed.contains("GOT<1b5b313b3152>"), "{printed:?}");
+    }
+
     /// The defect: a panic in an engine reader thread ended the thread with the
     /// child still alive and nothing reading its tty. The session stayed "running"
     /// forever and its output backed up until the program blocked. The engine

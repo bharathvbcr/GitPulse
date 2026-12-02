@@ -291,8 +291,10 @@ impl Link {
 }
 
 /// Every session's output goes to whichever app is connected. With none, the
-/// engine has detached every session and holds instead of sending. The app's
-/// views answer the program's queries, as they did before the host existed.
+/// engine has detached every session and holds instead of sending, and its
+/// reader answers the program's queries. The app answers them otherwise: its
+/// views, as they did before the host existed, or the app itself for a
+/// request no view there was shown (`HostClient`'s `output`).
 fn link_sink(link: Arc<Link>) -> OutputSink {
     OutputSink::from_fn(move |session, data| match data {
         Some(bytes) => link.send(

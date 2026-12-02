@@ -2040,13 +2040,17 @@ impl Inner {
         let target = lock(&self.proxies)
             .get(session)
             .map(|p| (p.output.clone(), p.failing.clone()));
+        // Whether a view here that answers the program's queries was shown it.
+        let mut answering = false;
         let delivered = match &target {
             Some((slot, failing)) => {
+                let sink = slot.current();
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    slot.current().bytes(session, bytes)
+                    sink.bytes(session, bytes)
                 })) {
                     Ok(Ok(())) => {
                         failing.store(false, Ordering::Release);
+                        answering = sink.answers_queries();
                         true
                     }
                     Ok(Err(error)) => {
@@ -2084,6 +2088,22 @@ impl Inner {
             }
             None => false,
         };
+        // The host's reader leaves a hosted session's cursor-position requests
+        // to this app (its link is `relayed_to_views`), and each arrives whole
+        // in one frame (`cursor_query::RequestCut`). A request no view here
+        // that answers was shown (none attached, a sink nobody renders, a send
+        // that failed) is answered here, once, as the reader answers its own.
+        let requests = crate::terminal::cursor_query::count(bytes);
+        if let Some(report) = crate::terminal::cursor_query::report_for(requests) {
+            if !answering {
+                let request = Request::Write {
+                    session: session.to_owned(),
+                };
+                if let Err(error) = conn.send(request, &report, None) {
+                    log::warn!(target: "terminal", "a hosted terminal's cursor report was not sent: {error}");
+                }
+            }
+        }
         // Output no view here will acknowledge is repaid at once, so the
         // host's reader does not wait out a stall for a view that is not
         // there.
