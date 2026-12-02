@@ -197,6 +197,7 @@ pub fn save(account: Option<&str>, raw: &str) -> Result<(), CommandError> {
 /// is one the person could not see or remove from Waylode. A name already
 /// listed only has its token replaced.
 fn save_named(keychain: &Keychain, path: &Path, name: &str, raw: &str) -> Result<(), CommandError> {
+    let _lock = lock_index(path)?;
     let names = read_index(path)?;
     let listed = names.iter().any(|n| n == name);
     if !listed && names.len() >= MAX_ACCOUNTS {
@@ -235,11 +236,38 @@ fn save_named(keychain: &Keychain, path: &Path, name: &str, raw: &str) -> Result
 /// token is saved under it again.
 pub fn remove(account: Option<&str>) -> Result<(), CommandError> {
     let account = account.map(validate_signin_account).transpose()?;
-    Keychain::system()?.delete_setup_token(account)?;
-    match account {
-        Some(name) => remove_from_index(&index_path()?, name),
-        None => Ok(()),
+    let Some(name) = account else {
+        return Keychain::system()?.delete_setup_token(None);
+    };
+    let path = index_path()?;
+    let _lock = lock_index(&path)?;
+    Keychain::system()?.delete_setup_token(Some(name))?;
+    remove_from_index(&path, name)
+}
+
+/// Holds the index's lock file (beside it, created 0600, never through a
+/// symlink) until dropped, so two saves or removes cannot each read the list,
+/// change it and write it back over the other's change. Waylode's processes
+/// all go through here; the lock is advisory.
+fn lock_index(path: &Path) -> Result<std::fs::File, CommandError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| CommandError::from("The sign-in accounts file has no folder."))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("Cannot create Waylode's settings folder: {error}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    let file = options
+        .open(dir.join(format!(".{INDEX_FILE}.lock")))
+        .map_err(|error| format!("Cannot lock the sign-in accounts: {error}"))?;
+    file.lock()
+        .map_err(|error| format!("Cannot lock the sign-in accounts: {error}"))?;
+    Ok(file)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -296,11 +324,20 @@ fn write_index(path: &Path, names: &[String]) -> Result<(), CommandError> {
         names: names.to_vec(),
     })
     .map_err(|error| format!("Cannot write the sign-in accounts: {error}"))?;
-    let temp = dir.join(format!(".{INDEX_FILE}.{}.tmp", std::process::id()));
+    // A name no other writer uses, created new: an existing file or a
+    // symlink planted at it is refused, never followed or reused with its mode.
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|_| CommandError::from("Cannot write the sign-in accounts: no randomness."))?;
+    let temp = dir.join(format!(
+        ".{INDEX_FILE}.{}.{:016x}.tmp",
+        std::process::id(),
+        u64::from_le_bytes(random)
+    ));
     let written = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -318,16 +355,24 @@ fn write_index(path: &Path, names: &[String]) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Lists `name`. The caller holds [`lock_index`].
 fn add_to_index(path: &Path, name: &str) -> Result<(), CommandError> {
     let mut names = read_index(path)?;
     if names.iter().any(|n| n == name) {
         return Ok(());
+    }
+    if names.len() >= MAX_ACCOUNTS {
+        return Err(format!(
+            "Waylode keeps at most {MAX_ACCOUNTS} sign-in accounts; remove one first."
+        )
+        .into());
     }
     names.push(name.to_string());
     names.sort();
     write_index(path, &names)
 }
 
+/// Unlists `name`. The caller holds [`lock_index`].
 fn remove_from_index(path: &Path, name: &str) -> Result<(), CommandError> {
     let mut names = read_index(path)?;
     let before = names.len();
@@ -343,6 +388,14 @@ pub fn account_text(account: Option<&str>) -> String {
     match account {
         Some(name) => format!("the '{name}' account"),
         None => "the unnamed sign-in token".to_string(),
+    }
+}
+
+/// The token an account stands for, as a confirmation names it.
+pub fn token_text(account: Option<&str>) -> String {
+    match account {
+        Some(name) => format!("the '{name}' account's Claude sign-in token, saved on this Mac,"),
+        None => "the Claude sign-in token saved on this Mac".to_string(),
     }
 }
 
@@ -521,11 +574,126 @@ mod tests {
             std::os::unix::fs::symlink(&path, &link).unwrap();
             assert!(read_index(&link).is_err(), "a symlink is refused");
         }
+        let padded = format!(
+            r#"{{"v":1,"names":["work"]}}{}"#,
+            " ".repeat(MAX_INDEX_BYTES as usize)
+        );
+        std::fs::write(&path, padded).unwrap();
+        assert!(read_index(&path).is_err(), "a file over MAX_INDEX_BYTES");
+    }
+
+    /// The 32-name cap holds on both ways in: a save refuses a new name before
+    /// the Keychain is written, and listing refuses one too, while a name
+    /// already listed can still have its token replaced.
+    #[cfg(unix)]
+    #[test]
+    fn no_more_than_max_accounts_are_saved_or_listed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let items = std::sync::Arc::new(crate::secitem::MemGenericPasswords::default());
+        let keychain = Keychain::at(dir.path().join("no-security"), items.clone());
+        let path = dir.path().join("settings").join(INDEX_FILE);
+        let token = "test-token-not-real-0123456789";
+        for i in 0..MAX_ACCOUNTS {
+            save_named(&keychain, &path, &format!("a{i}"), token).unwrap();
+        }
+        assert_eq!(read_index(&path).unwrap().len(), MAX_ACCOUNTS);
+        let writes = items.ops().len();
+        let refused = save_named(&keychain, &path, "one-more", token).unwrap_err();
+        assert!(
+            refused
+                .message()
+                .contains(&format!("at most {MAX_ACCOUNTS}")),
+            "{}",
+            refused.message()
+        );
+        assert_eq!(items.ops().len(), writes, "the Keychain was not touched");
+        assert!(
+            add_to_index(&path, "one-more").is_err(),
+            "listing refuses it too"
+        );
+        assert_eq!(read_index(&path).unwrap().len(), MAX_ACCOUNTS);
+        save_named(&keychain, &path, "a0", "test-token-not-real-9876543210").unwrap();
+    }
+
+    /// The index's temporary file is created new under a name no one can
+    /// predict: a symlink planted where a pid-named file would go is neither
+    /// followed nor written through.
+    #[cfg(unix)]
+    #[test]
+    fn the_index_is_never_written_through_a_planted_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = dir.path().join("settings");
+        std::fs::create_dir(&settings).unwrap();
+        let path = settings.join(INDEX_FILE);
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let planted = settings.join(format!(".{INDEX_FILE}.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let lock = settings.join(format!(".{INDEX_FILE}.lock"));
+        std::os::unix::fs::symlink(&victim, &lock).unwrap();
+        assert!(
+            lock_index(&path).is_err(),
+            "a symlinked lock file is refused"
+        );
+        std::fs::remove_file(&lock).unwrap();
+
+        let _held = lock_index(&path).unwrap();
+        add_to_index(&path, "work").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(read_index(&path).unwrap(), vec!["work"]);
+        let strays: Vec<_> = std::fs::read_dir(&settings)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .filter(|name| *name != planted.file_name().unwrap().to_string_lossy())
+            .collect();
+        assert!(strays.is_empty(), "no temporary file is left: {strays:?}");
+    }
+
+    /// Saves from several threads under the lock all end up listed: none reads
+    /// the list, adds its name and writes it back over another's.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_saves_all_end_up_listed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let keychain = std::sync::Arc::new(Keychain::at(
+            dir.path().join("no-security"),
+            std::sync::Arc::new(crate::secitem::MemGenericPasswords::default()),
+        ));
+        let path = dir.path().join("settings").join(INDEX_FILE);
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let (keychain, path) = (keychain.clone(), path.clone());
+                std::thread::spawn(move || {
+                    for i in 0..6 {
+                        save_named(
+                            &keychain,
+                            &path,
+                            &format!("t{t}-{i}"),
+                            "test-token-not-real-0123456789",
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(read_index(&path).unwrap().len(), 24);
     }
 
     #[test]
     fn an_account_is_named_in_messages() {
         assert_eq!(account_text(Some("work")), "the 'work' account");
         assert_eq!(account_text(None), "the unnamed sign-in token");
+        assert_eq!(
+            token_text(Some("work")),
+            "the 'work' account's Claude sign-in token, saved on this Mac,"
+        );
+        assert_eq!(
+            token_text(None),
+            "the Claude sign-in token saved on this Mac"
+        );
     }
 }

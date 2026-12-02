@@ -261,10 +261,40 @@ pub fn mac_signin_holder<'a>(
     now_ms: i64,
     current: &Current,
 ) -> Option<&'a RemoteApproval> {
-    records.into_iter().find(|record| {
-        record.use_mac_signin && record.host_verdict(now_ms, current) == Verdict::Valid
-    })
+    mac_signin_holders(records, now_ms, current)
+        .into_iter()
+        .next()
 }
+
+/// Every record among `records` (one runner's) that gives Claude agents the
+/// Mac's sign-in right now, ordered by id so that the same store always gives
+/// the same answer. A host approved at host level and for a folder can have
+/// both switched on, each set to its own account; the sign-in accounts these
+/// name are the ones the person confirmed for this host.
+pub fn mac_signin_holders<'a>(
+    records: impl IntoIterator<Item = &'a RemoteApproval>,
+    now_ms: i64,
+    current: &Current,
+) -> Vec<&'a RemoteApproval> {
+    let mut holders: Vec<&RemoteApproval> = records
+        .into_iter()
+        .filter(|record| {
+            record.use_mac_signin && record.host_verdict(now_ms, current) == Verdict::Valid
+        })
+        .collect();
+    holders.sort_by_key(|record| record.id());
+    holders
+}
+
+/// What the native dialog says a Mac sign-in token risks on a host, after the
+/// sentence that says which token goes where. One text for turning the switch
+/// on and for a start that picks an account the host was not confirmed for.
+pub(crate) const MAC_SIGNIN_RISK: &str = "The agent holds it. Claude Code is told to keep it \
+     out of the commands the agent runs (one layer, not a guarantee), but any other process \
+     running as that user on the host can still read it from the agent's environment, and a \
+     compromised host could take a token that lasts a year. On this Mac the token is an \
+     app-owned login-Keychain item that only Waylode reads without the Keychain asking you \
+     first. Only continue if you trust this host.";
 
 #[cfg(test)]
 thread_local! {
@@ -581,17 +611,11 @@ impl Store {
                     "That approval is no longer valid ({verdict:?}); approve the host again first"
                 )));
             }
-            let which = super::mac_signin::account_text(account);
+            let token = super::mac_signin::token_text(account);
             let message = format!(
-                "{display}\n\nWaylode will hand {which}'s Claude sign-in token, saved on this Mac, \
-                 to every Claude agent it starts on this host, or the token of another saved \
-                 account you pick when you start one.\n\nThe agent holds it. Claude Code is told to \
-                 keep it out of the commands the agent runs (one layer, not a guarantee), but \
-                 any other process running as that user on the host can still read it from the \
-                 agent's environment, and a compromised host could take a token that lasts a \
-                 year. On this Mac the token is an app-owned login-Keychain item that only \
-                 Waylode reads without the Keychain asking you first. Only continue if you trust \
-                 this host."
+                "{display}\n\nWaylode will hand {token} to every Claude agent it starts on this \
+                 host. Picking another saved account when you start an agent asks you again.\n\n\
+                 {MAC_SIGNIN_RISK}"
             );
             if !confirm("Use your Mac's Claude sign-in on this host?", &message) {
                 return Err(ApprovalError::Declined(

@@ -2444,11 +2444,7 @@ impl RunnerService {
             )
             .into());
         }
-        let display = format!(
-            "{} ({})",
-            plain(&runner.label, 80),
-            plain(&runner.alias, 80)
-        );
+        let display = Self::approval_display(runner);
         let updated = store
             .set_mac_signin_confirmed(
                 approval_id,
@@ -2463,6 +2459,26 @@ impl RunnerService {
         Ok(Self::approval_view(runner, &updated, "valid"))
     }
 
+    /// How a sign-in confirmation names the host.
+    fn approval_display(runner: &Runner) -> String {
+        format!(
+            "{} ({})",
+            plain(&runner.label, 80),
+            plain(&runner.alias, 80)
+        )
+    }
+
+    /// The sign-in accounts `holders` hand over, each once, for a message.
+    fn confirmed_accounts_text(holders: &[&approval::RemoteApproval]) -> String {
+        let mut accounts: Vec<String> = holders
+            .iter()
+            .map(|record| mac_signin::account_text(record.mac_signin_account.as_deref()))
+            .collect();
+        accounts.sort();
+        accounts.dedup();
+        accounts.join(" and ")
+    }
+
     /// The Mac's token for a start on `runner`, when the person opted that host
     /// in and the approval holds right now; `None` when they did not, and
     /// nothing is asked of the host or the Keychain then.
@@ -2470,13 +2486,19 @@ impl RunnerService {
     /// `requested` is a sign-in account picked for this start; without one the
     /// host's own account (the approval's) is used. Picking one never opts a
     /// host in: on a host whose switch is off, or whose approval does not hold
-    /// now, it is a refusal, never a start on the host's own login.
+    /// now, it is a refusal, never a start on the host's own login. An account
+    /// the host was confirmed for (one its holding approvals name) asks
+    /// nothing; any other is a new grant and asks in the native dialog every
+    /// time, so a page (a popout included) cannot send another account's
+    /// token to a host on its own.
     ///
     /// Checked in this order and refused at the first miss, before any
     /// connection: the agent is Claude; some approval of the host has the
     /// switch on; the host is still the host that was approved (its keys and
-    /// address, read now); the account's token is saved. A missing token is a
-    /// refusal, not an agent started without it.
+    /// address, read now); the account is confirmed for the host, or the person
+    /// confirms it now; with none picked, the host's approvals agree on one;
+    /// the account's token is saved. A missing token is a refusal, not an agent
+    /// started without it.
     fn mac_signin_for_start(
         &self,
         runner: &Runner,
@@ -2525,18 +2547,70 @@ impl RunnerService {
         store
             .sweep(&runner.id, now, current)
             .map_err(Self::approval_refusal)?;
-        let Some(active) = store
-            .mac_signin_active(&runner.id, now, current)
-            .map_err(Self::approval_refusal)?
-        else {
+        let listing = store
+            .for_runner(&runner.id)
+            .map_err(Self::approval_refusal)?;
+        let holders = approval::mac_signin_holders(&listing.items, now, current);
+        let Some(first) = holders.first() else {
             if requested.is_some() {
                 return Err(not_opted_in());
             }
             return Ok(None);
         };
-        let account = requested.or(active.mac_signin_account.as_deref());
+        // The accounts the person confirmed for this host are the ones its
+        // holding approvals name. Any other account is a new grant, asked
+        // about every time; with none picked, the host's own account is used,
+        // and approvals that disagree on it are not guessed between.
+        let (account, holder) = match requested {
+            Some(name) => match holders
+                .iter()
+                .find(|record| record.mac_signin_account.as_deref() == Some(name))
+            {
+                Some(record) => (Some(name), *record),
+                None => {
+                    let message = format!(
+                        "{}\n\nThis host is confirmed for {} only. Waylode will hand {} to \
+                         the Claude agent you are starting now, and asks again the next time.\n\n{}",
+                        Self::approval_display(runner),
+                        Self::confirmed_accounts_text(&holders),
+                        mac_signin::token_text(Some(name)),
+                        approval::MAC_SIGNIN_RISK
+                    );
+                    if !(self.deps().confirm)("Use another Claude account on this host?", &message)
+                    {
+                        return Err(refuse(
+                            Code::Declined,
+                            format!(
+                                "You declined, so the agent was not started with {}.",
+                                mac_signin::account_text(Some(name))
+                            ),
+                        )
+                        .into());
+                    }
+                    (Some(name), *first)
+                }
+            },
+            None => {
+                let account = first.mac_signin_account.as_deref();
+                if holders
+                    .iter()
+                    .any(|record| record.mac_signin_account.as_deref() != account)
+                {
+                    return Err(refuse(
+                        Code::RunnerNotReady,
+                        format!(
+                            "This host's approvals hand over different sign-in accounts ({}). \
+                             Pick one for this start, or set them to the same account.",
+                            Self::confirmed_accounts_text(&holders)
+                        ),
+                    )
+                    .into());
+                }
+                (account, *first)
+            }
+        };
         match self.deps().tokens.load(account) {
-            Ok(Some(token)) => Ok(Some((token, active.id()))),
+            Ok(Some(token)) => Ok(Some((token, holder.id()))),
             Ok(None) => Err(refuse(
                 Code::RunnerNotReady,
                 format!(

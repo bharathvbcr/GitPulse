@@ -4365,6 +4365,23 @@ fn a_named_signin_account_reaches_the_agent_and_a_start_can_pick_another() {
         "the host's account"
     );
 
+    assert_eq!(
+        w.asked().len(),
+        asked_before_starts,
+        "the host's own account asks nothing at a start"
+    );
+
+    std::fs::remove_file(w.home("mini").join("claude.token_check")).unwrap();
+    let tabs = RunningTabs::new();
+    w.start_as(repo.path(), &runner, &tabs, "claude", Some("work"))
+        .unwrap();
+    assert!(tabs.finish());
+    assert_eq!(
+        w.asked().len(),
+        asked_before_starts,
+        "picking the account the host was confirmed for asks nothing"
+    );
+
     std::fs::remove_file(w.home("mini").join("claude.token_check")).unwrap();
     let tabs = RunningTabs::new();
     w.start_as(repo.path(), &runner, &tabs, "claude", Some("alt"))
@@ -4375,19 +4392,193 @@ fn a_named_signin_account_reaches_the_agent_and_a_start_can_pick_another() {
         token_proof(ALT_TOKEN),
         "the account picked for this start"
     );
+    let asked = w.asked();
+    assert_eq!(
+        asked.len(),
+        asked_before_starts + 1,
+        "another account is a new grant, confirmed natively"
+    );
+    let (title, message) = asked.last().unwrap();
+    assert_eq!(title, "Use another Claude account on this host?");
+    assert!(message.contains("the 'alt' account's"), "{message}");
+    assert!(
+        message.contains("confirmed for the 'work' account"),
+        "{message}"
+    );
+    assert!(!message.contains(ALT_TOKEN), "{message}");
+
+    // Confirmed once is not confirmed for good: the next start asks again.
+    std::fs::remove_file(w.home("mini").join("claude.token_check")).unwrap();
+    let tabs = RunningTabs::new();
+    w.start_as(repo.path(), &runner, &tabs, "claude", Some("alt"))
+        .unwrap();
+    assert!(tabs.finish());
+    assert_eq!(w.asked().len(), asked_before_starts + 2);
     assert_eq!(
         *w.tokens.loaded.lock().unwrap(),
-        vec![Some("work".to_string()), Some("alt".to_string())]
+        vec![
+            Some("work".to_string()),
+            Some("work".to_string()),
+            Some("alt".to_string()),
+            Some("alt".to_string())
+        ]
     );
     for token in [WORK_TOKEN, ALT_TOKEN, FAKE_TOKEN] {
         assert!(files_holding(&w.root(), token).0.is_empty());
         assert!(w.log().iter().all(|(_, command)| !command.contains(token)));
     }
-    assert_eq!(
-        w.asked().len(),
-        asked_before_starts,
-        "picking an account for a start asks nothing new"
+}
+
+/// A start that picks an account the host was not confirmed for, declined in
+/// the native dialog, is refused before the Keychain is asked or anything is
+/// prepared on the host. A page cannot answer that dialog, so a webview (a
+/// popout included) cannot send another account's token on its own.
+#[test]
+fn a_declined_account_for_a_start_sends_nothing() {
+    let (w, runner, approval) = signed_in_world();
+    w.tokens.named.lock().unwrap().extend([
+        ("work".to_string(), WORK_TOKEN.to_string()),
+        ("alt".to_string(), ALT_TOKEN.to_string()),
+    ]);
+    w.service
+        .approval_set_mac_signin(&approval, true, Some("work"))
+        .expect("turned on");
+    w.yes.store(false, Ordering::SeqCst);
+    let repo = laptop();
+    let before = w.log().len();
+    let error = w
+        .start_as(
+            repo.path(),
+            &runner,
+            &RunningTabs::new(),
+            "claude",
+            Some("alt"),
+        )
+        .expect_err("declined");
+    assert_eq!(error.code(), Some(Code::Declined));
+    assert!(
+        error.message().contains("the 'alt' account"),
+        "{}",
+        error.message()
     );
+    assert_eq!(
+        w.tokens.loads.load(Ordering::SeqCst),
+        0,
+        "the Keychain was not asked"
+    );
+    assert!(
+        w.log()[before..]
+            .iter()
+            .all(|(_, command)| !command.contains("token.pipe")),
+        "nothing was prepared for a token"
+    );
+}
+
+/// A host approved at host level and for a folder, each switched on with its
+/// own account, does not guess between them: a start with no account picked
+/// is refused naming both, and either confirmed account can be picked without
+/// a new question.
+#[test]
+fn approvals_that_disagree_on_the_account_are_not_guessed_between() {
+    use super::approval::Tier;
+    let (w, runner, host) = signed_in_world();
+    w.tokens.named.lock().unwrap().extend([
+        ("work".to_string(), WORK_TOKEN.to_string()),
+        ("alt".to_string(), ALT_TOKEN.to_string()),
+    ]);
+    let home = w.home("mini");
+    let folder = w
+        .service
+        .approval_grant(&runner.id, Tier::Folder, home.to_str())
+        .expect("folder approved")
+        .id;
+    w.service
+        .approval_set_mac_signin(&host, true, Some("work"))
+        .expect("host on");
+    w.service
+        .approval_set_mac_signin(&folder, true, Some("alt"))
+        .expect("folder on");
+    let asked = w.asked().len();
+    let repo = laptop();
+    let error = w
+        .start(repo.path(), &runner, &RunningTabs::new())
+        .expect_err("ambiguous");
+    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert!(
+        error
+            .message()
+            .contains("the 'alt' account and the 'work' account"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
+    for (pick, token) in [("alt", ALT_TOKEN), ("work", WORK_TOKEN)] {
+        let tabs = RunningTabs::new();
+        w.start_as(repo.path(), &runner, &tabs, "claude", Some(pick))
+            .unwrap();
+        assert!(tabs.finish());
+        assert_eq!(token_check(&w), token_proof(token), "{pick}");
+        std::fs::remove_file(w.home("mini").join("claude.token_check")).unwrap();
+    }
+    assert_eq!(w.asked().len(), asked, "both were confirmed for this host");
+}
+
+/// An account picked for a start on a host whose approval no longer holds
+/// (expired here), or whose approvals cannot be read, is refused before the
+/// Keychain is asked, never started on the host's own login.
+#[test]
+fn an_account_picked_where_the_approval_does_not_hold_is_refused() {
+    use super::approval::APPROVAL_TTL_MS;
+    let (w, runner, approval) = signed_in_world();
+    w.tokens
+        .named
+        .lock()
+        .unwrap()
+        .insert("work".to_string(), WORK_TOKEN.to_string());
+    w.service
+        .approval_set_mac_signin(&approval, true, Some("work"))
+        .expect("turned on");
+    let repo = laptop();
+    w.advance(APPROVAL_TTL_MS + 1);
+    let error = w
+        .start_as(
+            repo.path(),
+            &runner,
+            &RunningTabs::new(),
+            "claude",
+            Some("work"),
+        )
+        .expect_err("expired");
+    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert!(
+        error.message().contains("the 'work' account"),
+        "{}",
+        error.message()
+    );
+
+    let (w, runner, approval) = signed_in_world();
+    w.tokens
+        .named
+        .lock()
+        .unwrap()
+        .insert("work".to_string(), WORK_TOKEN.to_string());
+    w.service
+        .approval_set_mac_signin(&approval, true, Some("work"))
+        .expect("turned on");
+    let store = w.root().join(super::approval::STORE_DIR);
+    std::fs::rename(&store, w.root().join("approvals-moved")).unwrap();
+    std::fs::write(&store, "not a folder").unwrap();
+    let error = w
+        .start_as(
+            repo.path(),
+            &runner,
+            &RunningTabs::new(),
+            "claude",
+            Some("work"),
+        )
+        .expect_err("unreadable");
+    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
 }
 
 /// Picking an account never opts a host in: with the switch off, a start that
