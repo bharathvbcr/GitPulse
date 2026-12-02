@@ -1600,7 +1600,10 @@
                 seen.push({ name, focused: document.activeElement === input, windowFocus: document.hasFocus(), edge: style?.borderTopColor, shadow: style?.boxShadow });
                 input?.blur();
               }
-              if (seen.every((s) => s.windowFocus)) {
+              // CI asks the runner for a key window (focusRequested); there, no key
+              // window is a failure, never a reason to read the stylesheet instead.
+              const focusRequested = new URLSearchParams(location.search).has("focusRequested");
+              if (focusRequested || seen.every((s) => s.windowFocus)) {
                 check("focus: a focused text field leans its edge toward the accent (--field-focus-edge) and draws no halo", () => {
                   if (focusEdge && !/rgba?\(0, 0, 0, 0\)/.test(focusEdge) &&
                     seen.every((s) => s.focused && s.edge === focusEdge && noShadow(s.shadow ?? ""))) return true;
@@ -1609,10 +1612,10 @@
               } else {
                 // WebKit matches `:focus` only in a key window, and the native
                 // runner never takes focus on a person's Mac (CI asks for it with
-                // GITPULSE_WEBKIT_TAKE_FOCUS=1). With no key window the drawn edge
-                // cannot be observed, so the rules that draw it are read instead,
-                // and the check says so: it never reports the live result it did
-                // not see. Chrome and CI still check the drawn edge.
+                // GITPULSE_WEBKIT_TAKE_FOCUS=1, see focusRequested above). With no
+                // key window the drawn edge cannot be observed, so the rules that
+                // draw it are read instead, and the check says so: it never reports
+                // the live result it did not see. Chrome and CI check the drawn edge.
                 const focusRules = [];
                 const walk = (rules, parent) => {
                   for (const rule of rules) {
