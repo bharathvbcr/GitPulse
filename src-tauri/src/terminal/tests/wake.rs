@@ -64,10 +64,18 @@ fn show_timing() -> ShowTiming {
     };
     set_background_sessions(&state, std::slice::from_ref(&spawned.id));
     assert!(wait_until(Duration::from_secs(2), || hidden(&spawned.id)));
+    let laps = reader_wakeups(&state, &spawned.id).unwrap();
     std::fs::write(&go, b"").unwrap();
-    // Long enough for the child to print and the reader to be holding the
-    // output, inside the 250 ms hold with 150 ms to spare.
-    std::thread::sleep(Duration::from_millis(100));
+    // The reader counts a lap only while it holds output for a hidden tab, so
+    // a new lap means `ping` is printed and held. Waiting for that, not for a
+    // fixed time, keeps a child that is slow to print (a loaded runner) from
+    // being read as latency in showing the tab.
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            reader_wakeups(&state, &spawned.id).unwrap() > laps
+        }),
+        "the hidden reader never held the output"
+    );
     assert!(
         log.lock().unwrap().is_empty(),
         "a hidden session sent its output at once"
