@@ -442,6 +442,9 @@ pub fn resolve_contained_strategy(
             "Permission mode 'bypass' cannot be combined with Contained isolation posture.".into(),
         );
     }
+    if let Some(refusal) = claude_sandbox_unavailable(cfg!(windows), &norm) {
+        return Err(refusal);
+    }
 
     let effective_root = resolve_git_toplevel(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
     let repo_root = effective_root.as_path();
@@ -609,6 +612,47 @@ pub fn resolve_contained_strategy(
     }
 }
 
+/// Why Waylode refuses a Contained Claude lane on native Windows, said before
+/// Claude Code starts.
+///
+/// The Claude strategy hands Claude Code `sandbox.failIfUnavailable: true`
+/// ([`build_claude_sandbox_value`]), and Claude Code's sandboxing page says
+/// "The sandbox runs on macOS, Linux, and WSL2. On native Windows, Claude Code
+/// runs commands unsandboxed." and "with `failIfUnavailable` set, Claude Code
+/// exits at startup on those machines". Launching it there only moved the
+/// refusal into Claude Code's own exit. Waylode keeps the setting and does not
+/// fall back to an unsandboxed Claude: it refuses here, so the lane is never
+/// started and the person reads why.
+pub(crate) const NATIVE_WINDOWS_CLAUDE_REFUSAL: &str =
+    "Claude Code's sandbox does not run on native Windows (it runs only on macOS, Linux \
+     and WSL2), and this lane's Contained isolation posture requires it, so Waylode did \
+     not start the lane. To run it, start Waylode inside WSL2, where Claude Code's \
+     sandbox is available, or change Waylode's isolation posture to Container (the lane \
+     runs in a local container runtime such as Docker) or Native (no containment: only \
+     Waylode's command and hook gates apply).";
+
+/// The refusal for a Contained `provider` (as [`normalize_provider_name`]
+/// spells it) when Claude Code's sandbox cannot run: on native Windows, for
+/// Claude Code under any of the names Windows launches it by (`claude`, or
+/// `claude.exe` / `.cmd` / `.bat` / `.ps1` from a full program path).
+///
+/// `native_windows` is a parameter so the decision is tested on every host;
+/// production passes `cfg!(windows)` (a Linux build under WSL2 is not native
+/// Windows, and its Claude Code sandbox runs).
+fn claude_sandbox_unavailable(native_windows: bool, provider: &str) -> Option<String> {
+    if !native_windows {
+        return None;
+    }
+    let path = Path::new(provider);
+    let is_claude = provider == "claude"
+        || (path.file_stem().and_then(|s| s.to_str()) == Some("claude")
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "exe" | "cmd" | "bat" | "ps1")));
+    is_claude.then(|| NATIVE_WINDOWS_CLAUDE_REFUSAL.to_owned())
+}
+
 fn platform_os_sandbox_owner() -> Result<SandboxOwner, String> {
     if cfg!(target_os = "macos") {
         Ok(SandboxOwner::WaylodeSeatbelt)
@@ -671,15 +715,24 @@ mod tests {
         };
 
         for provider in ["codex", "claude", "agy", "/usr/local/bin/codex"] {
-            let strategy = resolve_contained_strategy(
+            let resolved = resolve_contained_strategy(
                 Some(provider),
                 Some("edit"),
                 repo,
                 Some(common),
                 &policy,
                 Some(Path::new("/Users/test")),
-            )
-            .expect("provider strategy");
+            );
+            // Native Windows refuses Claude before any strategy exists: its
+            // sandbox does not run there.
+            if cfg!(windows) && provider == "claude" {
+                assert_eq!(
+                    resolved.err().as_deref(),
+                    Some(NATIVE_WINDOWS_CLAUDE_REFUSAL)
+                );
+                continue;
+            }
+            let strategy = resolved.expect("provider strategy");
             assert!(
                 strategy.owner.is_provider_owned(),
                 "{provider} should be provider-owned, got {:?}",
@@ -757,22 +810,36 @@ mod tests {
             ..Default::default()
         };
 
-        let strategy = resolve_contained_strategy(
+        let resolved = resolve_contained_strategy(
             Some("claude"),
             Some("edit"),
             repo,
             Some(common),
             &policy,
             Some(home),
-        )
-        .expect("claude strategy");
-
-        assert_eq!(strategy.owner, SandboxOwner::ProviderClaude);
-        let raw = strategy
-            .claude_settings_json
-            .as_deref()
-            .expect("settings json");
-        let parsed: Value = serde_json::from_str(raw).expect("valid json");
+        );
+        #[cfg(not(windows))]
+        let parsed: Value = {
+            let strategy = resolved.expect("claude strategy");
+            assert_eq!(strategy.owner, SandboxOwner::ProviderClaude);
+            let raw = strategy
+                .claude_settings_json
+                .as_deref()
+                .expect("settings json");
+            serde_json::from_str(raw).expect("valid json")
+        };
+        // Native Windows refuses the lane before Claude Code starts. The
+        // settings it would carry are still built by the same function, so the
+        // rule spelling below is checked there too.
+        #[cfg(windows)]
+        let parsed: Value = {
+            assert_eq!(
+                resolved.err().as_deref(),
+                Some(NATIVE_WINDOWS_CLAUDE_REFUSAL)
+            );
+            build_claude_sandbox_settings(repo, Some(common), &policy, Some(home))
+                .expect("settings")
+        };
         assert_eq!(parsed["sandbox"]["enabled"], true);
         assert_eq!(parsed["sandbox"]["failIfUnavailable"], true);
         assert_eq!(parsed["sandbox"]["allowUnsandboxedCommands"], false);
@@ -898,20 +965,18 @@ mod tests {
         }
     }
 
-    /// On Windows a lane whose protected paths have no rule spelling is
-    /// refused whole: its deny rules could protect nothing. A volume-GUID path
+    /// On Windows, settings whose protected paths have no rule spelling are
+    /// refused whole: their deny rules could protect nothing. A volume-GUID path
     /// stands in for a share, so the test never waits on a network lookup.
     #[cfg(windows)]
     #[test]
-    fn a_contained_claude_lane_on_a_path_no_rule_can_name_is_refused() {
+    fn claude_settings_with_a_path_no_rule_can_name_are_refused() {
         let repo = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\repo";
         let policy = IsolationPolicy {
             posture: IsolationPosture::Contained,
             ..Default::default()
         };
-        let refused = resolve_contained_strategy(
-            Some("claude"),
-            Some("edit"),
+        let refused = build_claude_permissions_value(
             Path::new(repo),
             None,
             &policy,
@@ -923,6 +988,78 @@ mod tests {
             "{refused}"
         );
         assert!(refused.contains(repo), "{refused}");
+    }
+
+    /// Claude Code's sandbox does not run on native Windows and the Claude
+    /// strategy requires it (`failIfUnavailable`), so Waylode refuses there,
+    /// under every name Windows launches Claude Code by, and nowhere else.
+    #[test]
+    fn a_contained_claude_lane_is_refused_by_waylode_on_native_windows_only() {
+        for name in [
+            "claude",
+            "claude.exe",
+            "claude.cmd",
+            "claude.bat",
+            "claude.ps1",
+        ] {
+            assert_eq!(
+                claude_sandbox_unavailable(true, name).as_deref(),
+                Some(NATIVE_WINDOWS_CLAUDE_REFUSAL),
+                "{name}"
+            );
+            assert_eq!(claude_sandbox_unavailable(false, name), None, "{name}");
+        }
+        for other in [
+            "codex",
+            "codex.exe",
+            "agy",
+            "grok",
+            "shell",
+            "claude-dev",
+            "claude.sh",
+        ] {
+            assert_eq!(claude_sandbox_unavailable(true, other), None, "{other}");
+        }
+        for said in [
+            "Claude Code's sandbox does not run on native Windows",
+            "only on macOS, Linux and WSL2",
+            "Contained isolation posture requires it",
+            "Waylode did not start the lane",
+            "start Waylode inside WSL2",
+            "Container",
+            "Native (no containment",
+        ] {
+            assert!(NATIVE_WINDOWS_CLAUDE_REFUSAL.contains(said), "{said}");
+        }
+    }
+
+    /// On native Windows the refusal comes from Waylode, before Claude Code is
+    /// launched, whether the provider is named or given as a program path.
+    /// Before this the strategy was built with `failIfUnavailable` and Claude
+    /// Code exited at startup.
+    #[cfg(windows)]
+    #[test]
+    fn a_contained_claude_lane_is_not_started_on_native_windows() {
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        for provider in ["claude", r"C:\Users\alice\.local\bin\claude.exe"] {
+            let refused = resolve_contained_strategy(
+                Some(provider),
+                Some("edit"),
+                Path::new(r"C:\repo"),
+                None,
+                &policy,
+                Some(Path::new(r"C:\Users\alice")),
+            )
+            .err();
+            assert_eq!(
+                refused.as_deref(),
+                Some(NATIVE_WINDOWS_CLAUDE_REFUSAL),
+                "{provider}"
+            );
+        }
     }
 
     /// Off Windows a rule path is the policy's path, trimmed: a `\\` there is a
