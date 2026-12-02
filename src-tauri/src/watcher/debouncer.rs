@@ -749,6 +749,7 @@ impl Registration {
     }
 
     /// The scope last asked for.
+    #[cfg(target_os = "macos")]
     #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn scope(&self) -> WatchScope {
         lock_or_recover(&self.state).requested
@@ -761,6 +762,7 @@ impl Registration {
     }
 
     /// The directories left out, worktree-relative.
+    #[cfg(target_os = "macos")]
     #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn excluded(&self) -> Vec<String> {
         lock_or_recover(&self.state).plan.excluded().to_vec()

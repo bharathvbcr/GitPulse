@@ -371,7 +371,7 @@ impl SleepGuarding for PmsetSleepGuard {
 
 /// Bounded child waiter implementing the strict 20s timeout -> SIGTERM + 3s grace
 /// (NEVER SIGKILL!) contract. Separated for pure subprocess unit testing without `sudo`.
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 pub(crate) fn wait_privileged_child(
     mut child: std::process::Child,
     command_timeout: Duration,

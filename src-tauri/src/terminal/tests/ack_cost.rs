@@ -83,14 +83,15 @@ fn counters() -> Counters {
     // SAFETY: `usage` is a valid, writable rusage.
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
     let tv = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
-    let mut out = Counters {
+    let out = Counters {
         cpu: tv(usage.ru_utime) + tv(usage.ru_stime),
         voluntary_switches: usage.ru_nvcsw,
         involuntary_switches: usage.ru_nivcsw,
         ..Counters::default()
     };
     #[cfg(target_os = "macos")]
-    {
+    let out = {
+        let mut out = out;
         // `task_events_info`: eight `integer_t`s, flavor 2.
         extern "C" {
             static mach_task_self_: u32;
@@ -104,7 +105,8 @@ fn counters() -> Counters {
             out.mach_syscalls = i64::from(info[5]);
             out.unix_syscalls = i64::from(info[6]);
         }
-    }
+        out
+    };
     out
 }
 

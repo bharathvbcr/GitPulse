@@ -28,7 +28,9 @@ use super::sleep_guard::{SleepGuardError, SleepGuarding};
 use super::store::{
     awake_dir, clear_state, load_state, quarantine_unreadable_session, save_state, StoreError,
 };
-use crate::desktop::launch_agent::{self, Registration};
+#[cfg(target_os = "macos")]
+use crate::desktop::launch_agent;
+use crate::desktop::launch_agent::Registration;
 use crate::ipc_error::CommandError;
 use crate::sysload::{HostSample, Power, Reading, Sensor, Thermal};
 use std::path::{Path, PathBuf};
@@ -52,6 +54,7 @@ pub const EXIT_FAILED: i32 = 1;
 /// BSD `EX_TEMPFAIL`: recovery lock is held by a live session or in-flight command.
 pub const EXIT_LOCK_BUSY: i32 = 75;
 
+#[cfg(any(target_os = "macos", test))]
 const MAX_PLIST_BYTES: u64 = 16 * 1024;
 
 /// Status of the LaunchAgent backstop registration.
@@ -61,7 +64,7 @@ pub struct BackstopAgentStatus {
     pub current: bool,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn app_executable(path: &Path) -> Result<&str, CommandError> {
     let text = path.to_str().ok_or("Application path is not UTF-8")?;
     if !path.is_absolute()
@@ -729,7 +732,7 @@ pub fn run_backstop_transaction(
         ))
     };
 
-    let mut report = run_backstop_transaction_with(
+    let report = run_backstop_transaction_with(
         config_dir,
         battery_end_floor,
         force,
@@ -742,17 +745,21 @@ pub fn run_backstop_transaction(
         &signal_fn,
     );
     #[cfg(target_os = "macos")]
-    if report.outcome == BackstopOutcome::Recovered
-        && report.restored_sleep
-        && report
-            .trigger
-            .is_some_and(BackstopTrigger::sleeps_closed_lid)
-        && super::lid::mac::read_lid_state() == Some(super::model::LidReading::Closed)
-    {
-        if let Err(err) = super::lid::mac::ClosedLidSleep::sleep_with_retry() {
-            report.errors.push(err);
+    let report = {
+        let mut report = report;
+        if report.outcome == BackstopOutcome::Recovered
+            && report.restored_sleep
+            && report
+                .trigger
+                .is_some_and(BackstopTrigger::sleeps_closed_lid)
+            && super::lid::mac::read_lid_state() == Some(super::model::LidReading::Closed)
+        {
+            if let Err(err) = super::lid::mac::ClosedLidSleep::sleep_with_retry() {
+                report.errors.push(err);
+            }
         }
-    }
+        report
+    };
     report
 }
 

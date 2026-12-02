@@ -61,8 +61,7 @@ pub(crate) fn load_non_interactive(
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let Some(tool) = crate::engine::process::find_external_tool_with("secret-tool", &[], &[])
-        else {
+        let Some(tool) = crate::engine::process::find_external_tool("secret-tool") else {
             return Ok(None);
         };
         let _ = Path::new(&tool);

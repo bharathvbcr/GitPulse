@@ -2332,12 +2332,12 @@ pub fn run_session_cli(args: &[std::ffi::OsString]) -> i32 {
         Err(code) => return code,
     };
     let action = parsed.action.as_str();
-    let duration_secs = parsed.duration_secs;
-    let auto_agents = parsed.auto_agents;
-    let screen_awake = parsed.screen_awake;
 
     #[cfg(target_os = "macos")]
     {
+        let duration_secs = parsed.duration_secs;
+        let auto_agents = parsed.auto_agents;
+        let screen_awake = parsed.screen_awake;
         if let Some(dir) = crate::tool_config::default_config_dir() {
             if let Some(owner) = crate::desktop::instance::reach_owner(&dir, Duration::from_secs(2))
             {

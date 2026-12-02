@@ -634,9 +634,9 @@ mod tests {
         assert!(!win.available);
         assert_eq!(win.backend, SandboxBackend::Unsupported);
 
-        let current = probe_sandbox_support();
         #[cfg(target_os = "macos")]
         {
+            let current = probe_sandbox_support();
             assert_eq!(current.backend, SandboxBackend::Seatbelt);
             assert!(current.available, "{}", current.detail);
         }
