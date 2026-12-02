@@ -455,7 +455,7 @@ types.
 
 ## License & Acknowledgements
 
-Dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`), at your option — see [LICENSE](LICENSE). See [NOTICE](NOTICE) for third-party and vendored crate attributions, [PRIVACY.md](PRIVACY.md) and [TELEMETRY.md](TELEMETRY.md) for privacy and telemetry notices, and [docs/LEGAL_CHECKLIST.md](docs/LEGAL_CHECKLIST.md) for legal posture. The Waylode and GitPulse names and logos are not covered by the MIT or Apache-2.0 licenses; see [TRADEMARKS.md](TRADEMARKS.md).
+Dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`), at your option — see [LICENSE](LICENSE). See [NOTICE](NOTICE) for third-party and vendored crate attributions, [PRIVACY.md](PRIVACY.md) and [TELEMETRY.md](TELEMETRY.md) for privacy and telemetry notices, and [docs/LEGAL_CHECKLIST.md](docs/LEGAL_CHECKLIST.md) for legal posture. The Waylode name, its former name `GitPulse`, and their logos are not covered by the MIT or Apache-2.0 licenses; see [TRADEMARKS.md](TRADEMARKS.md).
 
 - **[The Tauri Programme (`tauri-apps`)](https://github.com/tauri-apps/tauri)** (`tauri`, `wry`, `tao`, `muda` — Apache-2.0 OR MIT) — Desktop shell runtime and patched crates under `src-tauri/framework/`.
 - **[webkit2gtk-rs](https://github.com/tauri-apps/webkit2gtk-rs)** (`The Gtk-rs Project Developers` & `Antoni Boucher`, MIT), **[libappindicator-rs](https://github.com/qDot/libappindicator-rs)** (`Kyle Machulis / qDot`), and **[notify](https://github.com/notify-rs/notify)** (`Félix Saparelli & contributors`).

@@ -102,29 +102,36 @@
     }
   }
 
+  /** The keymap's `mavi.approve` / `mavi.deny` actions, answered as the buttons would. */
+  function onKeymapAction(rawEvent: Event) {
+    if (busy || rawEvent.defaultPrevented) return;
+    const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+    if (action === "mavi.approve") {
+      rawEvent.preventDefault();
+      void answer(denying ? "deny" : "allow");
+    } else if (action === "mavi.deny") {
+      rawEvent.preventDefault();
+      if (!denying) {
+        denying = true;
+        void tick().then(() => denyNoteEl?.focus());
+      } else {
+        void answer("deny");
+      }
+    }
+  }
+
+  // Only registers the listener: the handler runs on events, outside this
+  // effect, so the state it reads and writes is never tracked here.
   $effect(() => {
     if (typeof window === "undefined") return;
-    const onKeymapAction = (rawEvent: Event) => {
-      if (busy || rawEvent.defaultPrevented) return;
-      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
-      if (action === "mavi.approve") {
-        rawEvent.preventDefault();
-        void answer(denying ? "deny" : "allow");
-      } else if (action === "mavi.deny") {
-        rawEvent.preventDefault();
-        if (!denying) {
-          denying = true;
-          void tick().then(() => denyNoteEl?.focus());
-        } else {
-          void answer("deny");
-        }
-      }
-    };
     window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
     return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
   });
 </script>
 
+<!-- Justified: Cmd/Ctrl+Enter, Cmd/Ctrl+Backspace and Escape on the card are
+     shortcuts for its Allow / Deny buttons, which stay the keyboard route; the
+     card takes focus only programmatically (tabindex -1, the composer's Review). -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
   class="mavi-approval gp-card overflow-hidden"

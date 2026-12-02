@@ -186,6 +186,9 @@
       <div class="p-4 space-y-2 max-h-80 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
         {#each items as commit}
           {@const idx = items.indexOf(commit)}
+          <!-- Justified: Alt+ArrowUp/ArrowDown on the row (focused programmatically
+               after a move, tabindex -1) is a shortcut for the row's own Move up /
+               Move down buttons, which stay the keyboard route. -->
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
             class="flex items-center gap-2 p-2.5 bg-background rounded-xl text-xs"

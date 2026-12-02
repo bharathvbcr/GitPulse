@@ -701,7 +701,9 @@ fn probing_recovers_and_controls_protocol_5_gitpulse_ptyd_in_legacy_dir() {
         transcript,
         crate::terminal::TranscriptRead::Found(tail) if tail.data_b64 == "aGk="
     ));
-    client.legacy_kill(GITPULSE_PTYD_PROTOCOL, "term-live").unwrap();
+    client
+        .legacy_kill(GITPULSE_PTYD_PROTOCOL, "term-live")
+        .unwrap();
 }
 
 #[test]
@@ -785,7 +787,9 @@ fn legacy_kill_and_transcript_fall_through_when_two_dirs_share_a_protocol() {
         .iter()
         .all(|h| h.protocol == 4 && matches!(h.status, LegacyStatus::Listed { .. })));
 
-    let transcript = client.legacy_transcript(4, "term-live", 1024, true).unwrap();
+    let transcript = client
+        .legacy_transcript(4, "term-live", 1024, true)
+        .unwrap();
     assert!(matches!(
         transcript,
         crate::terminal::TranscriptRead::Found(_)
@@ -802,7 +806,9 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
         .prefix("lg")
         .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
         .unwrap();
-    let sock_path = legacy_dir.path().join(crate::terminal::host::socket_name(4));
+    let sock_path = legacy_dir
+        .path()
+        .join(crate::terminal::host::socket_name(4));
     let listener = UnixListener::bind(&sock_path).unwrap();
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -925,7 +931,9 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
         .prefix("ph")
         .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
         .unwrap();
-    let socket = dir.path().join(crate::terminal::host::socket_name(PROTOCOL));
+    let socket = dir
+        .path()
+        .join(crate::terminal::host::socket_name(PROTOCOL));
 
     // The dying host: it takes one connection, refuses its hello as a retiring
     // host does, then lets go of its socket.
@@ -958,9 +966,12 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
         let starts = starts.clone();
         move |config: &HostConfig| {
             starts.fetch_add(1, Ordering::AcqRel);
-            let listener =
-                UnixListener::bind(config.dir.join(crate::terminal::host::socket_name(PROTOCOL)))
-                    .map_err(|e| e.to_string())?;
+            let listener = UnixListener::bind(
+                config
+                    .dir
+                    .join(crate::terminal::host::socket_name(PROTOCOL)),
+            )
+            .map_err(|e| e.to_string())?;
             std::thread::spawn(move || {
                 let Ok((stream, _)) = listener.accept() else {
                     return;

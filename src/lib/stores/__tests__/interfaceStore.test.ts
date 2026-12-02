@@ -882,14 +882,16 @@ it("persists bounded terminal preferences through the existing store", () => {
 
 it("keeps terminal scrollback within bounds, with a smaller default for agents", () => {
   interfaceStore.reset();
-  expect(get(interfaceStore).terminalScrollback).toBe(5000);
-  expect(get(interfaceStore).terminalAgentScrollback).toBe(1000);
+  // The Primary-edition defaults (c2a76e1ce): 10,000 rows for shells, 4,000 for
+  // agents, as Settings → Appearance says ("agents default to 4,000").
+  expect(get(interfaceStore).terminalScrollback).toBe(10_000);
+  expect(get(interfaceStore).terminalAgentScrollback).toBe(4000);
   interfaceStore.setTerminalScrollback(1e9);
   interfaceStore.setTerminalAgentScrollback(-3);
   expect(get(interfaceStore).terminalScrollback).toBe(50_000);
   expect(get(interfaceStore).terminalAgentScrollback).toBe(100);
   interfaceStore.setTerminalScrollback(Number.NaN);
-  expect(get(interfaceStore).terminalScrollback).toBe(5000);
+  expect(get(interfaceStore).terminalScrollback).toBe(10_000);
   interfaceStore.reset();
 });
 
@@ -1026,8 +1028,8 @@ it("reads stored terminal scrollback clamped, and ignores a corrupt one", async 
     storage.setItem("gitpulse_interface_prefs", JSON.stringify({ terminalScrollback: "lots", terminalAgentScrollback: null }));
     vi.resetModules();
     expect(get((await import("../interfaceStore")).interfaceStore)).toMatchObject({
-      terminalScrollback: 5000,
-      terminalAgentScrollback: 1000,
+      terminalScrollback: 10_000,
+      terminalAgentScrollback: 4000,
     });
   } finally {
     if (restore) Object.defineProperty(globalThis, "window", restore);

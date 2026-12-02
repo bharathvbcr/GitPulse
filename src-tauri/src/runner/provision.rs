@@ -355,9 +355,12 @@ fn is_valid_aws_region(raw: &str) -> bool {
     if parts.len() < 3 || parts.len() > 4 {
         return false;
     }
-    let country = parts[0];
-    let number = parts[parts.len() - 1];
-    let middle = &parts[1..parts.len() - 1];
+    let Some((country, rest)) = parts.split_first() else {
+        return false;
+    };
+    let Some((number, middle)) = rest.split_last() else {
+        return false;
+    };
     country.len() == 2
         && country.bytes().all(|b| b.is_ascii_lowercase())
         && !number.is_empty()

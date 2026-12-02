@@ -6932,7 +6932,7 @@ mod tests {
         );
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
             "slow main_status should stop near deadline, took {elapsed:?}"
         );
         assert!(slow_snap.deadline_expired, "{slow_snap:?}");

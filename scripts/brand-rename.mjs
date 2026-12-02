@@ -73,6 +73,12 @@ const KEPT_SHAPES = [
   /<!-- GitPulse /,
   /Managed by GitPulse/,
   /GitPulse peer inbox/,
+  // The profile-migration dialog and its startup error (src-tauri/src/lib.rs)
+  // name the legacy GitPulse app the person must close before Waylode can carry
+  // its profile over; renamed, they would tell the person to close Waylode itself.
+  /legacy GitPulse process/,
+  /Finish Closing GitPulse/,
+  /live GitPulse process/,
 ];
 
 /**

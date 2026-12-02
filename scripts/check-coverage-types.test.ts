@@ -11,6 +11,7 @@ import {
   applyRenameAll,
   parseRustStructs,
   parseTsInterfaces,
+  compareTypes,
   DEFAULT_RUST_SOURCE,
   DEFAULT_TS_SOURCE,
   TERMINAL_RUST_SOURCE,
@@ -323,6 +324,45 @@ describe("wire-shape normalization", () => {
     expect(violations.join("\n")).toMatch(/PascalCase/);
     // Refused, not guessed at: no struct is reported as checked.
     expect(parseRustStructs(`#[serde(rename_all = "PascalCase")] pub struct P { pub a: u8 }`, ["P"]).structs.size).toBe(0);
+  });
+
+  /**
+   * A named union of string literals is as much a `string` on the wire as the
+   * same union written inline. Without this, mirroring a Rust enum that a view
+   * carries as a String (a status label) forced the TS field back to bare
+   * `string`, and the enum contract then had no union to compare.
+   */
+  it("reads a same-file alias of string literals as string where Rust sends a String", () => {
+    const rust = parseRustStructs(
+      `pub struct V {
+         pub status: String,
+         pub maybe: Option<String>,
+         pub kind: Kind
+       }`,
+      ["V"],
+    );
+    const ts = parseTsInterfaces(
+      `export type RaceStatus =
+         | "running"
+         | "promoted";
+       export type Kind = "a" | "b";
+       export type Mixed = "x" | number;
+       export interface V {
+         status: RaceStatus;
+         maybe: RaceStatus | null;
+         kind: Kind;
+       }`,
+      ["V"],
+    );
+    expect(compareTypes(rust, ts, ["V"]).typeDrifts).toEqual([]);
+    // Only where Rust sends a string: a Rust enum field still compares by name.
+    const enumSide = parseRustStructs(`pub struct W { pub kind: Other }`, ["W"]);
+    const tsW = parseTsInterfaces(`export type Kind = "a" | "b";\nexport interface W { kind: Kind; }`, ["W"]);
+    expect(compareTypes(enumSide, tsW, ["W"]).typeDrifts.map((d) => d.field)).toEqual(["kind"]);
+    // An alias that is not wholly string literals is not widened.
+    const rustM = parseRustStructs(`pub struct M { pub m: String }`, ["M"]);
+    const tsM = parseTsInterfaces(`export type Mixed = "x" | number;\nexport interface M { m: Mixed; }`, ["M"]);
+    expect(compareTypes(rustM, tsM, ["M"]).typeDrifts.map((d) => d.field)).toEqual(["m"]);
   });
 
   it("lets a per-field rename override rename_all, literally", () => {

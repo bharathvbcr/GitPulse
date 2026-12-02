@@ -155,10 +155,6 @@ fn board_profile() -> tempfile::TempDir {
 /// lands here is one nobody can mistake for a read that forgot its trust check.
 const REPOSITORY_INDEPENDENT_READS: &[(&str, &str)] = &[
     (
-        "devmap_preview",
-        "a stub in this build: it never opens the repository and says the parse frontend is absent",
-    ),
-    (
         "waylode_awake_status",
         "reports the host's Keep Awake session; its repo_path is documented as ignored",
     ),

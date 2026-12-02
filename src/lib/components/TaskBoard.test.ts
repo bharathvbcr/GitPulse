@@ -53,9 +53,14 @@ describe("TaskBoard source contracts", () => {
     expect(source).not.toContain("<VirtualList");
   });
 
-  it("caps initial rendered cards per column at 200 with Show more and surfaces DAG blocked badges", () => {
-    expect(source).toContain("const COLUMN_RENDER_CAP = 200;");
-    expect(source).toContain('data-testid="task-column-show-more"');
+  it("draws every loaded card (a column past 200 cards is not capped) and surfaces DAG blocked badges", () => {
+    // The harness (harness/tasks.html) proves the 200+ column draws all of its cards;
+    // these pin the source shape that would cap it: any render limit, slice of the drawn cards, or Show more.
+    expect(source).not.toMatch(/RENDER_CAP|RenderLimit|renderCap|showMoreRendered|showMoreListRendered/);
+    expect(source).not.toContain("task-column-show-more");
+    expect(source).not.toMatch(/(?:drawn|drawnList|allVisible|allDrawn|listCards)\w*\.slice\(0,/);
+    expect(source).toContain("{@const drawn = visibleIn(status)}");
+    expect(source).toContain("{#each listCards as card (card.id)}");
     expect(source).toContain("checkTasksReadiness");
     expect(source).toContain('data-testid="card-blocked"');
   });

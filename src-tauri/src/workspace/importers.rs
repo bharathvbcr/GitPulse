@@ -723,8 +723,11 @@ pub fn parse_codex_toml(text: &str) -> (Vec<String>, Vec<ImportedMcpEntry>) {
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let header = line[1..line.len() - 1].trim();
+        if let Some(header) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            let header = header.trim();
             current_mcp = None;
             if let Some(rest) = header.strip_prefix("mcp_servers.") {
                 let server = unquote_toml_key(rest.split('.').next().unwrap_or(rest));
@@ -821,19 +824,18 @@ fn parse_toml_string(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
         serde_json::from_str::<String>(s).ok()
-    } else if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
-        Some(s[1..s.len() - 1].to_owned())
     } else {
-        None
+        s.strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+            .map(str::to_owned)
     }
 }
 
 fn parse_toml_string_array(raw: &str) -> Vec<String> {
     let s = raw.trim();
-    if !(s.starts_with('[') && s.ends_with(']')) {
+    let Some(inner) = s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) else {
         return Vec::new();
-    }
-    let inner = &s[1..s.len() - 1];
+    };
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quote: Option<char> = None;

@@ -18,9 +18,10 @@ export type EditorPreset =
   | "sublime"
   | "windsurf";
 
-export interface CustomEditorChoice {
+/** A type alias rather than an interface, so scripts/enum-variant-contract.test.ts can resolve it as the `Custom` payload variant. */
+export type CustomEditorChoice = {
   custom: string;
-}
+};
 
 export type EditorChoice = EditorPreset | CustomEditorChoice;
 

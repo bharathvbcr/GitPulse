@@ -260,6 +260,7 @@
       class="gp-chip shrink-0 cursor-pointer"
       data-tone={$focusModeStore.active ? "accent" : "neutral"}
       data-testid="agent-focus-toggle"
+      aria-label={$focusModeStore.active ? "Exit Agent Focus" : "Agent Focus"}
       aria-pressed={$focusModeStore.active}
       title={$focusModeStore.active
         ? `Exit Agent Focus mode and restore hidden views (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
@@ -267,7 +268,11 @@
       onclick={() => focusModeStore.toggle()}
     >
       <Focus size={12} aria-hidden="true" />
-      <span class="hidden @min-[1200px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
+      <!-- Worded only from 1600px, with the view's own toolbar: below that the
+           search field needs the width (its copy degrades to "Search" at
+           1400px once a worded chip takes it), and the icon, aria-label and
+           tooltip still name the toggle. -->
+      <span class="hidden @min-[1600px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
     </button>
 
     <TerminalPill />

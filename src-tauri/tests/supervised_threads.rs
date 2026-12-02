@@ -32,6 +32,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("workbench.rs", 6, "per-IPC-call off-thread work, and admit's wait for a storage slot, whose JoinError reaches the caller"),
     ("terminal/executor.rs", 1, "an on-demand lane worker that runs every job under catch_unwind; a job that panics drops its reply, which its caller reports as an error, and the next submission starts a replacement if the pool is short"),
     ("terminal/mod.rs", 1, "hold_master, a #[doc(hidden)] hook for tests that holds a master lock until its MasterHold is released and joins the thread"),
+    ("mavi/codex.rs", 4, "tokio tasks on a Mavi session's own current_thread runtime, which runs inside that session's supervised driver thread (supervisor::spawn_one_of_many, mavi-codex / mavi-acp): the Codex notification and approval pumps and the ACP event pump, aborted when the driver's control loop ends, and one ACP prompt task per turn, bounded by the agent's prompt timeout. The runtime is dropped when the driver returns, which cancels any task still running, so none outlives its session"),
 ];
 
 /// Modules compiled only under `#[cfg(test)]`; each must say so where declared.

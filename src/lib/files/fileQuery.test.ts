@@ -211,7 +211,7 @@ describe("normalizeFilterRelativePath", () => {
 });
 
 describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () => {
-  const ROOT = "/Users/bharath/Code/devtools/GitPulse";
+  const ROOT = "/Users/someone/Code/devtools/GitPulse";
 
   it("keeps single-segment /body/flags as regex and ~query as fuzzy", () => {
     for (const regexInput of ["/test/i", "/^src\\/lib\\/.+\\.ts$/i", "/foo/ms", "/[a/b]/i"]) {
@@ -234,12 +234,12 @@ describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () =>
   });
 
   it("classifies external POSIX paths (including /etc/hosts and /tmp/notes.md) as filesystem paths, not regex", () => {
-    const shorts = "/Users/bharath/Code/content/shorts/111-how-i-build/SHORTS.md";
+    const shorts = "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md";
     expect(classifyExplorerPathInput(shorts, ROOT)).toEqual({
       kind: "external",
       rawPath: shorts,
       relativePath: null,
-      displayFolder: "/Users/bharath/Code/content/shorts/111-how-i-build",
+      displayFolder: "/Users/someone/Code/content/shorts/111-how-i-build",
       displayName: "SHORTS.md",
       line: null,
       column: null,
@@ -248,11 +248,11 @@ describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () =>
     expect(parsedShorts.kind).toBe("substring");
     expect(parsedShorts.error).toBeNull();
 
-    expect(classifyExplorerPathInput("/Users/bharath/Code/", ROOT)).toEqual({
+    expect(classifyExplorerPathInput("/Users/someone/Code/", ROOT)).toEqual({
       kind: "external",
-      rawPath: "/Users/bharath/Code",
+      rawPath: "/Users/someone/Code",
       relativePath: null,
-      displayFolder: "/Users/bharath",
+      displayFolder: "/Users/someone",
       displayName: "Code",
       line: null,
       column: null,
@@ -307,12 +307,12 @@ describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () =>
 
   it("handles outer quotes, spaces in paths, file:// URIs, Windows drives, and UNC paths", () => {
     expect(
-      classifyExplorerPathInput('"/Users/bharath/Code/My Shorts/SHORTS.md":42:8', ROOT),
+      classifyExplorerPathInput('"/Users/someone/Code/My Shorts/SHORTS.md":42:8', ROOT),
     ).toEqual({
       kind: "external",
-      rawPath: "/Users/bharath/Code/My Shorts/SHORTS.md",
+      rawPath: "/Users/someone/Code/My Shorts/SHORTS.md",
       relativePath: null,
-      displayFolder: "/Users/bharath/Code/My Shorts",
+      displayFolder: "/Users/someone/Code/My Shorts",
       displayName: "SHORTS.md",
       line: 42,
       column: 8,
@@ -320,14 +320,14 @@ describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () =>
 
     expect(
       classifyExplorerPathInput(
-        "file:///Users/bharath/Code/My%20Shorts/SHORTS.md:15",
+        "file:///Users/someone/Code/My%20Shorts/SHORTS.md:15",
         ROOT,
       ),
     ).toEqual({
       kind: "external",
-      rawPath: "/Users/bharath/Code/My Shorts/SHORTS.md",
+      rawPath: "/Users/someone/Code/My Shorts/SHORTS.md",
       relativePath: null,
-      displayFolder: "/Users/bharath/Code/My Shorts",
+      displayFolder: "/Users/someone/Code/My Shorts",
       displayName: "SHORTS.md",
       line: 15,
       column: null,
@@ -409,7 +409,7 @@ describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () =>
   });
 
   it("allows long filesystem paths (>200 chars) and regex metacharacters in paths without erroring", () => {
-    const deepExternal = `/Users/bharath/${"nested-directory-segment/".repeat(12)}Meeting (1)/[draft] SHORTS.md`;
+    const deepExternal = `/Users/someone/${"nested-directory-segment/".repeat(12)}Meeting (1)/[draft] SHORTS.md`;
     expect(deepExternal.length).toBeGreaterThan(200);
     expect(classifyExplorerPathInput(deepExternal, ROOT)?.kind).toBe("external");
     const parsed = parseFileQuery(deepExternal, ROOT);
@@ -422,7 +422,7 @@ describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () =>
     expect(inRootParsed.error).toBeNull();
     expect(inRootParsed.needle).toBe(`${"deep/".repeat(50)}file.ts`);
 
-    const absurd = `/Users/bharath/${"a/".repeat(2100)}file.ts`;
+    const absurd = `/Users/someone/${"a/".repeat(2100)}file.ts`;
     expect(classifyExplorerPathInput(absurd, ROOT)).toBeNull();
     expect(parseFileQuery(absurd, ROOT).error).toMatch(/longer than 4096/);
   });

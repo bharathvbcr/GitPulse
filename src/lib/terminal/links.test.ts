@@ -619,17 +619,17 @@ describe("logicalLineAt / linksForRow", () => {
 
 describe("Claude TUI / box-drawing delimiters and rich file targets", () => {
   it("treats Unicode box-drawing borders and Claude TUI bullets/prompts as token boundaries", () => {
-    expect(files("│/Users/bharath/Code/devtools/GitPulse│")).toEqual([
-      "/Users/bharath/Code/devtools/GitPulse",
+    expect(files("│/Users/someone/Code/devtools/GitPulse│")).toEqual([
+      "/Users/someone/Code/devtools/GitPulse",
     ]);
-    expect(files("╭─/Users/bharath/Code/devtools/GitPulse/src/App.svelte:42─╮")).toEqual([
-      "/Users/bharath/Code/devtools/GitPulse/src/App.svelte:42",
+    expect(files("╭─/Users/someone/Code/devtools/GitPulse/src/App.svelte:42─╮")).toEqual([
+      "/Users/someone/Code/devtools/GitPulse/src/App.svelte:42",
     ]);
     expect(files("├src/lib/terminal/links.ts#L12-L20┤")).toEqual([
       "src/lib/terminal/links.ts#L12-L20",
     ]);
-    expect(files("⎿/Users/bharath/Code/devtools/GitPulse ⏺~/notes/todo.md:5")).toEqual([
-      "/Users/bharath/Code/devtools/GitPulse",
+    expect(files("⎿/Users/someone/Code/devtools/GitPulse ⏺~/notes/todo.md:5")).toEqual([
+      "/Users/someone/Code/devtools/GitPulse",
       "~/notes/todo.md:5",
     ]);
     expect(files("❯src/a.ts:1 •src/b.ts:2 ›src/c.ts:3 …src/d.ts:4")).toEqual([
@@ -703,7 +703,7 @@ describe("Claude TUI / box-drawing delimiters and rich file targets", () => {
   });
 
   it("refuses home paths in resolveRepoFile so ~/... is never treated as repo-relative", () => {
-    const root = "/Users/bharath/Code/devtools/GitPulse";
+    const root = "/Users/someone/Code/devtools/GitPulse";
     expect(resolveRepoFile(root, { path: "~/notes.md", line: null, column: null })).toBeNull();
     expect(resolveRepoFile(root, { path: "~\\notes.md", line: 4, column: null })).toBeNull();
     expect(resolveRepoFile(root, { path: "~/.claude/plans/foo.md", line: null, column: null })).toBeNull();
@@ -711,7 +711,7 @@ describe("Claude TUI / box-drawing delimiters and rich file targets", () => {
   });
 
   it("attaches git diff a/ and b/ fallbackPath when no fallbackPath is already set", () => {
-    const root = "/Users/bharath/Code/devtools/GitPulse";
+    const root = "/Users/someone/Code/devtools/GitPulse";
     expect(resolveLinkAction("a/src/lib/app.ts:12", root)).toEqual({
       kind: "file",
       path: "a/src/lib/app.ts",
@@ -752,7 +752,7 @@ describe("isBlockedSystemPath", () => {
       "/sys/kernel/notes",
       "/dev",
       "/dev/null",
-      "/Users/bharath/../../etc/passwd",
+      "/Users/someone/../../etc/passwd",
       "C:/",
       "C:\\",
       "C:\\Windows\\System32",
@@ -763,7 +763,7 @@ describe("isBlockedSystemPath", () => {
     }
 
     for (const allowed of [
-      "/Users/bharath/Code/devtools/GitPulse",
+      "/Users/someone/Code/devtools/GitPulse",
       "/Users/dev/repo/src/main.rs",
       "/etcetera/config.toml",
       "/private/tmp/output.log",
@@ -778,9 +778,9 @@ describe("isBlockedSystemPath", () => {
 });
 
 describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home, external)", () => {
-  const gitpulse = "/Users/bharath/Code/devtools/GitPulse";
-  const manvi = "/Users/bharath/Code/devtools/Manvi";
-  const nestedWorktree = "/Users/bharath/Code/devtools/GitPulse/.gitpulse/worktrees/lane-a";
+  const gitpulse = "/Users/someone/Code/devtools/GitPulse";
+  const manvi = "/Users/someone/Code/devtools/Manvi";
+  const nestedWorktree = "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/lane-a";
 
   it("registers the exact repoPath root (with or without trailing slash and case-insensitively)", () => {
     expect(
@@ -804,13 +804,13 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
       repoRelativePath: "",
     });
     expect(
-      resolveLinkAction("/users/bharath/code/devtools/gitpulse", gitpulse, null, {
+      resolveLinkAction("/users/someone/code/devtools/gitpulse", gitpulse, null, {
         allowExternalPaths: true,
         caseInsensitive: true,
       }),
     ).toEqual({
       kind: "external",
-      rawPath: "/users/bharath/code/devtools/gitpulse",
+      rawPath: "/users/someone/code/devtools/gitpulse",
       line: null,
       column: null,
       repoPath: gitpulse,
@@ -875,14 +875,14 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
 
     expect(
       resolveLinkAction(
-        "/Users/bharath/Code/content/shorts/111-how-i-build/SHORTS.md#L12-L20",
+        "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md#L12-L20",
         gitpulse,
         null,
         { allowExternalPaths: true },
       ),
     ).toEqual({
       kind: "external",
-      rawPath: "/Users/bharath/Code/content/shorts/111-how-i-build/SHORTS.md",
+      rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
       line: 12,
       column: null,
     });
@@ -911,7 +911,7 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
       ),
     ).toEqual({
       kind: "external",
-      rawPath: "/Users/bharath/Code/content/shorts/111-how-i-build/SHORTS.md",
+      rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
       line: null,
       column: null,
     });
@@ -937,11 +937,11 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
     expect(
       resolveLinkAction("./SHORTS.md:3", gitpulse, null, {
         allowExternalPaths: true,
-        cwdPath: "/Users/bharath/Code/content/shorts/111-how-i-build",
+        cwdPath: "/Users/someone/Code/content/shorts/111-how-i-build",
       }),
     ).toEqual({
       kind: "external",
-      rawPath: "/Users/bharath/Code/content/shorts/111-how-i-build/SHORTS.md",
+      rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
       line: 3,
       column: null,
     });
@@ -965,6 +965,6 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
     // Refused URI schemes remain strictly refused.
     expect(resolveLinkAction("file:///etc/passwd", gitpulse, null, opts).kind).toBe("refused");
     expect(resolveLinkAction("javascript:alert(1)", gitpulse, null, opts).kind).toBe("refused");
-    expect(resolveLinkAction("vscode://file/Users/bharath/Code/devtools/GitPulse", gitpulse, null, opts).kind).toBe("refused");
+    expect(resolveLinkAction("vscode://file/Users/someone/Code/devtools/GitPulse", gitpulse, null, opts).kind).toBe("refused");
   });
 });

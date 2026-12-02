@@ -3180,7 +3180,11 @@ exit 2
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             assert!(waited, "no user read ever waited on the flooded budget");
-            let probe = with_background_processes(|| budget.admit(Duration::from_secs(2)));
+            let probe = with_background_processes(|| {
+                budget.admit(crate::test_support::coverage_relaxed(Duration::from_secs(
+                    2,
+                )))
+            });
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             probe.map(drop)
         });

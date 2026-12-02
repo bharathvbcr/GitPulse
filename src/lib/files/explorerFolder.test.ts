@@ -30,28 +30,28 @@ afterEach(() => {
 describe("explorerBrowseFolder store", () => {
   it("starts null and updates via set/clear helpers", () => {
     expect(get(explorerBrowseFolder)).toBeNull();
-    expect(isExplorerBrowseFolder("/Users/bharath/Code/content/shorts/111-how-i-build")).toBe(false);
+    expect(isExplorerBrowseFolder("/Users/someone/Code/content/shorts/111-how-i-build")).toBe(false);
 
     setExplorerBrowseFolder({
-      folderPath: "/Users/bharath/Code/content/shorts/111-how-i-build",
-      sourceRepoPath: "/Users/bharath/Code/devtools/GitPulse",
+      folderPath: "/Users/someone/Code/content/shorts/111-how-i-build",
+      sourceRepoPath: "/Users/someone/Code/devtools/GitPulse",
       truncated: false,
     });
 
     expect(get(explorerBrowseFolder)).toEqual({
-      folderPath: "/Users/bharath/Code/content/shorts/111-how-i-build",
-      sourceRepoPath: "/Users/bharath/Code/devtools/GitPulse",
+      folderPath: "/Users/someone/Code/content/shorts/111-how-i-build",
+      sourceRepoPath: "/Users/someone/Code/devtools/GitPulse",
       truncated: false,
     });
-    expect(isExplorerBrowseFolder("/Users/bharath/Code/content/shorts/111-how-i-build")).toBe(true);
-    expect(isExplorerBrowseFolder("/Users/bharath/Code/content/shorts/111-how-i-build/")).toBe(true);
-    expect(isExplorerBrowseFolder("/Users/bharath/Code/devtools/GitPulse")).toBe(false);
+    expect(isExplorerBrowseFolder("/Users/someone/Code/content/shorts/111-how-i-build")).toBe(true);
+    expect(isExplorerBrowseFolder("/Users/someone/Code/content/shorts/111-how-i-build/")).toBe(true);
+    expect(isExplorerBrowseFolder("/Users/someone/Code/devtools/GitPulse")).toBe(false);
     expect(isExplorerBrowseFolder(null)).toBe(false);
     expect(isExplorerBrowseFolder(undefined)).toBe(false);
 
     clearExplorerBrowseFolder();
     expect(get(explorerBrowseFolder)).toBeNull();
-    expect(isExplorerBrowseFolder("/Users/bharath/Code/content/shorts/111-how-i-build")).toBe(false);
+    expect(isExplorerBrowseFolder("/Users/someone/Code/content/shorts/111-how-i-build")).toBe(false);
   });
 
   it("clears browse folder only when the active repository changes", () => {
@@ -85,8 +85,8 @@ describe("explorerFolder IPC wrappers", () => {
     const target: ResolvedPathTarget = {
       exists: true,
       targetKind: "file",
-      canonicalPath: "/Users/bharath/Code/content/shorts/111-how-i-build/SHORTS.md",
-      folderPath: "/Users/bharath/Code/content/shorts/111-how-i-build",
+      canonicalPath: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
+      folderPath: "/Users/someone/Code/content/shorts/111-how-i-build",
       fileName: "SHORTS.md",
       gitRoot: null,
       relativeToGitRoot: null,
@@ -94,19 +94,19 @@ describe("explorerFolder IPC wrappers", () => {
     invokeMock.mockResolvedValueOnce(target);
 
     const first = await resolvePathTarget(
-      "/Users/bharath/Code/content/shorts/111-how-i-build/SHORTS.md",
+      "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
     );
     expect(first).toEqual(target);
     expect(invokeMock).toHaveBeenCalledWith("cmd_resolve_path_target", {
-      path: "/Users/bharath/Code/content/shorts/111-how-i-build/SHORTS.md",
+      path: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
       baseDir: null,
     });
 
     invokeMock.mockResolvedValueOnce(target);
-    await resolvePathTarget("../shorts/SHORTS.md", "/Users/bharath/Code/devtools/GitPulse");
+    await resolvePathTarget("../shorts/SHORTS.md", "/Users/someone/Code/devtools/GitPulse");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_resolve_path_target", {
       path: "../shorts/SHORTS.md",
-      baseDir: "/Users/bharath/Code/devtools/GitPulse",
+      baseDir: "/Users/someone/Code/devtools/GitPulse",
     });
   });
 

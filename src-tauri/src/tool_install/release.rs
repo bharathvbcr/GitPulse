@@ -393,7 +393,10 @@ pub(crate) fn http_head_ok(url: &str) -> Result<bool, CommandError> {
     http_head_ok_with_timeout(url, DEFAULT_HEAD_TIMEOUT)
 }
 
-pub(crate) fn http_head_ok_with_timeout(url: &str, timeout: Duration) -> Result<bool, CommandError> {
+pub(crate) fn http_head_ok_with_timeout(
+    url: &str,
+    timeout: Duration,
+) -> Result<bool, CommandError> {
     if timeout.is_zero() {
         return Err("HTTP HEAD deadline exhausted before probe could start".into());
     }

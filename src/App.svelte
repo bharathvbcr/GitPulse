@@ -78,6 +78,19 @@
   // The mods store (and the palette-action table it brings) is not needed for
   // first paint: it loads after mount, and again on demand for the Help menu.
   const loadModsBoot = () => import("./lib/mods/boot");
+  // The action table imports the palette's stores and icons; loading it on first
+  // use keeps it out of the entry chunk (lazyChunks.test.ts).
+  const loadActionRegistry = () => import("./lib/palette/actionRegistry");
+
+  /** Runs a registered action through its spec 005 gate, loading the action table on first use. */
+  function runGatedAction(id: RegisteredActionId) {
+    void loadActionRegistry()
+      .then(({ runRegisteredAction }) => runRegisteredAction(id, get(featureStore).disabled))
+      .catch((error) => {
+        diagnostics.error("keymap:action-registry", error);
+        toastStore.error("That shortcut could not run: part of the app failed to load.");
+      });
+  }
   import { modsFailureMessage } from "./lib/mods/failure";
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
@@ -213,7 +226,7 @@
     stepMaviThreadKey,
   } from "./lib/stores/keymapStore";
   import { focusModeStore } from "./lib/stores/focusModeStore";
-  import { runRegisteredAction } from "./lib/palette/actionRegistry";
+  import type { RegisteredActionId } from "./lib/palette/actionRegistry";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
   import type { QuitTerminals } from "./lib/terminal/quitChoice";
   import { listAllLiveRuns } from "./lib/workbench/client";
@@ -876,7 +889,8 @@
       const repo = $repoStore.currentPath;
       if (!repo) return;
       try {
-        const list = await invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: repo });
+        // Dirty counts are all the review queue reads.
+        const list = await invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: repo, depth: "dirty" });
         const queue = dirtyReviewQueue(list);
         const next = stepReviewQueue(queue, repo, delta);
         if (!next) {
@@ -946,10 +960,10 @@
         // spec 005 gates: a leader stroke must not open a surface or the dock
         // that Settings turned off or hid.
         case "agents.open":
-          runRegisteredAction("surface.agents", get(featureStore).disabled);
+          runGatedAction("surface.agents");
           return true;
         case "fleet.open":
-          runRegisteredAction("surface.fleet", get(featureStore).disabled);
+          runGatedAction("surface.fleet");
           return true;
         case "palette.open":
           openCommandPalette();
@@ -961,7 +975,7 @@
           isSettingsModalOpen = true;
           return true;
         case "terminal.dock":
-          if ($repoStore.currentPath) runRegisteredAction("dock.toggle", get(featureStore).disabled);
+          if ($repoStore.currentPath) runGatedAction("dock.toggle");
           return true;
         case "zoom.in":
           interfaceStore.zoomIn();

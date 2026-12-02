@@ -10,11 +10,11 @@ mod registration_timing;
 pub(crate) mod scan_watch;
 pub(crate) mod scope;
 pub(crate) mod skip;
-pub(crate) mod vouch;
 #[cfg(all(test, unix))]
 mod storm;
 #[cfg(test)]
 mod turn_ref_tests;
+pub(crate) mod vouch;
 
 pub use debouncer::{RepoFileWatcher, WatchDegradation, WatchDegradationKind};
 pub use scope::WatchScope;
@@ -1759,71 +1759,74 @@ where
     let thread_stop = stop.clone();
     let session_stop = stop.clone();
     let loop_sessions = state.sessions.clone();
-    if let Err(e) =
-        crate::supervisor::spawn_one_of_many("gitpulse-fs-watch", "file watcher", move || {
-        // The loop runs under catch_unwind so a panic inside it can
-        // neither kill its thread silently nor leak the session slot:
-        // the supervisor logs the outcome and, on panic, performs the
-        // same ptr_eq-guarded reap the DeadRepo path uses.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_watch_loop(
-                &watcher,
-                WatchLoopContext {
-                    git_dir,
-                    internal_roots,
-                    emit_path: emit_path.clone(),
-                    timer_wakes: Default::default(),
-                },
-                thread_stop,
-                Some(loop_sessions.clone()),
-                session_stop.clone(),
-                on_change,
-            )
-        }));
-        match result {
-            Ok(WatchLoopExit::Stopped) => {
-                log::debug!(target: "watcher", "watch on {emit_path} stopped by request");
-            }
-            Ok(WatchLoopExit::DeadRepo) => {
-                log::info!(target: "watcher", "watch on {emit_path} ended: repository disappeared");
-                // One announcement, not a change: nothing may refresh a
-                // path that no longer exists.
-                on_gone(RepoGonePayload {
-                    path: emit_path.clone(),
-                });
-            }
-            Ok(WatchLoopExit::EventStreamClosed) => {
-                log::warn!(
-                    target: "watcher",
-                    "watch event stream closed unexpectedly for {emit_path}; \
-                     UI refresh for this repo is dead until it is re-watched"
-                );
-            }
-            Err(panic) => {
-                crate::supervisor::note_stopped("file watcher", &*panic);
-                log::error!(
-                    target: "watcher",
-                    "fs-watch thread PANICKED for {emit_path}: {}; reaping session slot",
-                    panic_payload_text(&*panic)
-                );
-                if let Ok(mut guard) = loop_sessions.lock() {
-                    if guard
-                        .get(&emit_path)
-                        .is_some_and(|session| Arc::ptr_eq(&session.stop, &session_stop))
-                    {
-                        guard.remove(&emit_path);
+    if let Err(e) = crate::supervisor::spawn_one_of_many(
+        "gitpulse-fs-watch",
+        "file watcher",
+        move || {
+            // The loop runs under catch_unwind so a panic inside it can
+            // neither kill its thread silently nor leak the session slot:
+            // the supervisor logs the outcome and, on panic, performs the
+            // same ptr_eq-guarded reap the DeadRepo path uses.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_watch_loop(
+                    &watcher,
+                    WatchLoopContext {
+                        git_dir,
+                        internal_roots,
+                        emit_path: emit_path.clone(),
+                        timer_wakes: Default::default(),
+                    },
+                    thread_stop,
+                    Some(loop_sessions.clone()),
+                    session_stop.clone(),
+                    on_change,
+                )
+            }));
+            match result {
+                Ok(WatchLoopExit::Stopped) => {
+                    log::debug!(target: "watcher", "watch on {emit_path} stopped by request");
+                }
+                Ok(WatchLoopExit::DeadRepo) => {
+                    log::info!(target: "watcher", "watch on {emit_path} ended: repository disappeared");
+                    // One announcement, not a change: nothing may refresh a
+                    // path that no longer exists.
+                    on_gone(RepoGonePayload {
+                        path: emit_path.clone(),
+                    });
+                }
+                Ok(WatchLoopExit::EventStreamClosed) => {
+                    log::warn!(
+                        target: "watcher",
+                        "watch event stream closed unexpectedly for {emit_path}; \
+                         UI refresh for this repo is dead until it is re-watched"
+                    );
+                }
+                Err(panic) => {
+                    crate::supervisor::note_stopped("file watcher", &*panic);
+                    log::error!(
+                        target: "watcher",
+                        "fs-watch thread PANICKED for {emit_path}: {}; reaping session slot",
+                        panic_payload_text(&*panic)
+                    );
+                    if let Ok(mut guard) = loop_sessions.lock() {
+                        if guard
+                            .get(&emit_path)
+                            .is_some_and(|session| Arc::ptr_eq(&session.stop, &session_stop))
+                        {
+                            guard.remove(&emit_path);
+                        }
                     }
                 }
             }
-        }
-        // Release the callback and native handles before acknowledging
-        // retirement. No sessions mutex is held while waiting here.
-        let retired = watcher.shutdown();
-        if let Err(error) = &retired {
-            log::warn!(target: "watcher", "{emit_path}: {error}");
-        }
-        let _ = retired_tx.send(retired);
-    }) {
+            // Release the callback and native handles before acknowledging
+            // retirement. No sessions mutex is held while waiting here.
+            let retired = watcher.shutdown();
+            if let Err(error) = &retired {
+                log::warn!(target: "watcher", "{emit_path}: {error}");
+            }
+            let _ = retired_tx.send(retired);
+        },
+    ) {
         let _ = state.abandon_watch_slot(&key, &stop);
         return Err(format!("Failed to start watcher: {}", e).into());
     }
@@ -7058,7 +7061,8 @@ mod tests {
                 &self,
                 _watcher: &RepoFileWatcher,
                 wait: Duration,
-            ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError> {
+            ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError>
+            {
                 if !self.sent.replace(true) {
                     return Ok(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
                 }

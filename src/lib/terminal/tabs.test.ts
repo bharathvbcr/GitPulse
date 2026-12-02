@@ -936,7 +936,7 @@ describe("kept file tabs (a double-click keeps the file)", () => {
 });
 
 describe("folderMode file tabs", () => {
-  const folder = "/Users/bharath/Code/content/shorts/111-how-i-build";
+  const folder = "/Users/someone/Code/content/shorts/111-how-i-build";
 
   it("opens, matches, and reuses folderMode file tabs separately from git checkout tabs", () => {
     const start = initialState("claude");
@@ -1003,10 +1003,10 @@ describe("folderMode file tabs", () => {
 
     // Retargeting to a different checkout without passing folderMode resets folderMode.
     const retargeted = setTabFile(sameFolder, id, "src/App.svelte", 3, null, {
-      checkout: "/Users/bharath/Code/devtools/GitPulse",
+      checkout: "/Users/someone/Code/devtools/GitPulse",
     });
     const retargetedTab = retargeted.tabs.find((t) => t.id === id)!;
-    expect(retargetedTab.checkout).toBe("/Users/bharath/Code/devtools/GitPulse");
+    expect(retargetedTab.checkout).toBe("/Users/someone/Code/devtools/GitPulse");
     expect(retargetedTab.folderMode).toBeUndefined();
   });
 });

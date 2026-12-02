@@ -55,6 +55,8 @@ describe("worktree listing depth", () => {
       byFile.set(file, [...(byFile.get(file) ?? []), depthOf(call.args) ?? "unnamed"]);
     }
     expect(Object.fromEntries(byFile)).toEqual({
+      // The keyboard step through the dirty-worktree review queue: dirty counts only.
+      "App.svelte": ["dirty"],
       // Renders diff stats, divergence and dev-server routes per row.
       "lib/components/WorktreesPanel.svelte": ["full"],
       // Dirty counts only.

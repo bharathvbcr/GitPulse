@@ -104,6 +104,8 @@
         cmd_repository_trust: () => ({ path: REPO, git_dir: `${REPO}/.git`, common_dir: `${REPO}/.git`, identity: "fixture", scope: "repository", worktrees: 2 }),
         cmd_task_view: () => ({ available: false, store_path: "", leases: [], error: "" }),
         cmd_worktree_task: () => null,
+        // The Remote panel asks which forge the origin remote names: github.com here.
+        cmd_forge_discover: () => ({ kind: "git_hub", host: githubContext.host, owner: githubContext.owner, name: githubContext.repo, full_path: `${githubContext.owner}/${githubContext.repo}` }),
         cmd_github_context: () => new Promise((resolve) => { releaseContext = () => resolve(githubContext); }),
         // Remote's issue actions register the repository with the workbench and
         // read its task list once per repository, to mark issues already on the board.

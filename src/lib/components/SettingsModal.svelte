@@ -297,7 +297,10 @@
     if (isCustomEditorChoice(pref)) {
       customEditorSelected = true;
       customEditorTemplate = pref.custom;
-    } else if (!customEditorSelected) {
+    } else if (!untrack(() => customEditorSelected)) {
+      // Untracked: this effect writes the flag above, so reading it tracked
+      // would make it invalidate itself. Leaving the custom segment clears the
+      // template in `selectEditorSegment`, where the flag changes.
       customEditorTemplate = "";
     }
   });
@@ -317,6 +320,7 @@
       return;
     }
     customEditorSelected = false;
+    customEditorTemplate = "";
     if (isEditorPreset(next)) {
       interfaceStore.setPreferredEditor(next);
     }

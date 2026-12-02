@@ -581,7 +581,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_preview",
             "DevMap preview",
-            "Speculative edit preview: proxies to `devmap preview --json` when `devmap` is available on PATH, and falls back to `available: false` when the binary is missing.",
+            "Speculative edit preview: proxies to `devmap preview --json` in a repository a person approved when `devmap` is available on PATH, and otherwise answers `available: false` with the reason (the binary is missing, or the repository is readable without an approval but running devmap in it needs one).",
             PreviewArgs::properties(),
             &PreviewArgs::required(),
             preview_output_schema(),
@@ -772,6 +772,27 @@ fn preview_unavailable(file: &str, reason: impl Into<String>) -> Value {
 }
 
 fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Option<u32>) -> Value {
+    // Trust is decided before anything else, so the answer for a repository
+    // does not depend on whether `devmap` happens to be on this host's PATH.
+    // A repository that names a program is refused, as every other devmap_*
+    // read refuses it.
+    let repo = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
+        Ok(repo) => repo,
+        Err(e) => return preview_unavailable(file, e.into_message()),
+    };
+    // An inert repository is readable without an approval, but the preview runs
+    // the `devmap` program in it, which only an approval allows.
+    if crate::repository_trust::require(&repo).is_err() {
+        return preview_unavailable(
+            file,
+            format!(
+                "devmap_preview runs the devmap program, which Waylode starts only in a repository a person approved; \
+                 this one is readable without an approval, so the other devmap_* reads answer here. Approve it in Waylode \
+                 or with {}, or run `devmap preview` yourself",
+                crate::repository_trust::trust_command(&repo)
+            ),
+        );
+    }
     let binary = match crate::devmap::cli::resolve_binary() {
         Ok(b) => b,
         Err(_) => {

@@ -662,7 +662,10 @@ fn merge_settings_value_into_args(
     key: &str,
     value: serde_json::Value,
 ) -> Result<(), String> {
-    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
     let head = &args[..end];
     if head.iter().any(|arg| arg.starts_with("--settings=")) {
         return Err(
@@ -728,8 +731,8 @@ pub(crate) fn build_container_spawn_spec(
         detect_git_common_dir_best_effort, normalize_provider_name,
     };
 
-    let git_common_dir = detect_git_common_dir_best_effort(repo_root)
-        .map(|p| p.to_string_lossy().into_owned());
+    let git_common_dir =
+        detect_git_common_dir_best_effort(repo_root).map(|p| p.to_string_lossy().into_owned());
     let owner = if cfg!(target_os = "macos")
         && matches!(policy.runtime, ContainerRuntimeKind::AppleContainer)
     {
@@ -771,7 +774,13 @@ pub(crate) fn apply_isolation_posture(
     repo_root: &Path,
     policy: &crate::isolation::policy::IsolationPolicy,
     args: Option<Vec<String>>,
-) -> Result<(Option<Vec<String>>, Option<crate::isolation::policy::IsolationSpawnSpec>), String> {
+) -> Result<
+    (
+        Option<Vec<String>>,
+        Option<crate::isolation::policy::IsolationSpawnSpec>,
+    ),
+    String,
+> {
     use crate::isolation::policy::IsolationPosture;
     use crate::isolation::provider_sandbox::{
         detect_git_common_dir_best_effort, reject_bypass_args, resolve_contained_strategy,
@@ -783,7 +792,10 @@ pub(crate) fn apply_isolation_posture(
             if let Some(ref raw_args) = args {
                 reject_bypass_args(raw_args)?;
             }
-            Ok((args, Some(build_container_spawn_spec(provider, repo_root, policy))))
+            Ok((
+                args,
+                Some(build_container_spawn_spec(provider, repo_root, policy)),
+            ))
         }
         IsolationPosture::Contained => {
             if let Some(ref raw_args) = args {
@@ -1797,11 +1809,8 @@ pub(super) fn arguments(
         COMPLETION
     };
     let skill = |name: &str| super::agy_plugin::skill_reference(provider, name);
-    let (a2a, parallel_tasks, worktrees) = (
-        skill("a2a"),
-        skill("parallel-tasks"),
-        skill("worktrees"),
-    );
+    let (a2a, parallel_tasks, worktrees) =
+        (skill("a2a"), skill("parallel-tasks"), skill("worktrees"));
     let (terminal, load, merge_train) = (skill("terminal"), skill("load"), skill("merge-train"));
     let (commit_and_merge, merge_prs, wrap_up) = (
         skill("commit-and-merge"),
@@ -4316,7 +4325,8 @@ mod hook_launch_tests {
     }
 
     #[test]
-    fn contained_posture_merges_claude_sandbox_without_duplicate_settings_and_avoids_double_sandbox() {
+    fn contained_posture_merges_claude_sandbox_without_duplicate_settings_and_avoids_double_sandbox(
+    ) {
         use crate::isolation::policy::{IsolationPolicy, IsolationPosture, SandboxOwner};
 
         let dir = tempfile::tempdir().unwrap();
@@ -4408,14 +4418,8 @@ mod hook_launch_tests {
         )
         .is_err());
 
-        let (codex_args, codex_spec) = super::apply_isolation_posture(
-            Some("codex"),
-            None,
-            dir.path(),
-            &policy,
-            None,
-        )
-        .unwrap();
+        let (codex_args, codex_spec) =
+            super::apply_isolation_posture(Some("codex"), None, dir.path(), &policy, None).unwrap();
         assert_eq!(
             codex_args.unwrap(),
             vec!["--sandbox".to_owned(), "workspace-write".to_owned()]

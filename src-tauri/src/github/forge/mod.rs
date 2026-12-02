@@ -311,8 +311,9 @@ pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Op
         return None;
     }
 
-    let name = segments[segments.len() - 1].to_string();
-    let owner = segments[..segments.len() - 1].join("/");
+    let (name, owner_segments) = segments.split_last()?;
+    let name = (*name).to_string();
+    let owner = owner_segments.join("/");
     let full_path = segments.join("/");
 
     Some(ForgeRepoRef {
@@ -596,7 +597,8 @@ pub(crate) fn lookup_forge_token(
 }
 
 /// Bounded HTTP request helper reusing `reqwest` with no redirects, no proxy, strict timeouts,
-/// and a hard response-body cap.
+/// and a hard response-body cap. TLS is the relay's rustls config (ring provider, OS roots,
+/// verification never disabled), so the forge client and the relay share one TLS stack.
 pub(crate) struct ForgeHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
@@ -608,14 +610,7 @@ pub(crate) fn forge_http_request(
     headers: &[(&str, &str, bool)],
     json_body: Option<&serde_json::Value>,
 ) -> Result<ForgeHttpResponse, CommandError> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(FORGE_REQUEST_TIMEOUT)
-        .connect_timeout(FORGE_CONNECT_TIMEOUT)
-        .user_agent(concat!("Waylode/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| CommandError::from("Failed to build forge HTTP client"))?;
+    let client = forge_http_client()?;
 
     let mut req = client
         .request(method, url)
@@ -669,9 +664,33 @@ pub(crate) fn forge_http_request(
     }
 }
 
+/// The forge HTTP client: no redirects, no proxy, bounded timeouts, and the relay's rustls
+/// config. A TLS config reqwest cannot use is an error here, not a silent fallback.
+fn forge_http_client() -> Result<reqwest::Client, CommandError> {
+    let tls = crate::remote::tunnel::relay_tls_client_config()
+        .map_err(|e| CommandError::from(format!("Cannot set up TLS for forge requests: {e}")))?;
+    reqwest::Client::builder()
+        .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(FORGE_REQUEST_TIMEOUT)
+        .connect_timeout(FORGE_CONNECT_TIMEOUT)
+        .user_agent(concat!("Waylode/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| CommandError::from("Failed to build forge HTTP client"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// reqwest is built without a TLS provider of its own, so the client only works if it
+    /// accepts the relay's rustls config; a rustls version reqwest does not share would be
+    /// refused at build time, which this catches.
+    #[test]
+    fn the_forge_client_builds_on_the_relays_rustls_config() {
+        forge_http_client().unwrap_or_else(|e| panic!("forge client must build: {e:?}"));
+    }
 
     #[test]
     fn classifies_github_gitlab_self_hosted_and_bitbucket_urls() {

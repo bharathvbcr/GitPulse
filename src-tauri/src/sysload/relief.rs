@@ -3960,11 +3960,7 @@ impl Relief {
     }
 
     fn session_at_freeze_cap(&self, session: (i32, u64)) -> bool {
-        self.frozen
-            .iter()
-            .filter(|f| f.session == session)
-            .count()
-            >= MAX_FROZEN_PER_SESSION
+        self.frozen.iter().filter(|f| f.session == session).count() >= MAX_FROZEN_PER_SESSION
     }
 
     fn busy_sessions(&self) -> BTreeSet<(i32, u64)> {

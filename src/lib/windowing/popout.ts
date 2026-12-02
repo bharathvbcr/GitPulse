@@ -105,12 +105,11 @@ export async function openPopoutWindow(
     }
   }
 
-  const openBrowser =
-    deps.openBrowserWindow ??
-    (typeof window !== "undefined" && typeof window.open === "function"
-      ? (targetUrl: string, targetName: string) =>
-          window.open(targetUrl, targetName, "noopener,noreferrer,width=1080,height=760")
-      : null);
+  // Outside Tauri a popout opens only through an injected opener. There is no
+  // `window.open` fallback: in a webview it can navigate the app shell itself
+  // (see src/lib/desktop/openExternal.test.ts), so without one the popout
+  // reports itself unavailable below.
+  const openBrowser = deps.openBrowserWindow ?? null;
 
   if (openBrowser) {
     try {
