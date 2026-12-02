@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -186,16 +186,59 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
  * could not run read as available.
  */
 describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh and waylode-mcp", () => {
+  /**
+   * The system directories with every entry but timeout(1) and gtimeout, so the
+   * hook takes its own bound, as it does on a host without coreutils (GitHub's
+   * macOS runners). Made once, on first use.
+   */
+  let farm = "";
+  function withoutTimeout(): string {
+    if (farm) return farm;
+    farm = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-path-"));
+    tmps.push(farm);
+    for (const dir of ["/usr/bin", "/bin"]) {
+      for (const name of readdirSync(dir)) {
+        if (name === "timeout" || name === "gtimeout" || existsSync(path.join(farm, name))) continue;
+        symlinkSync(path.join(dir, name), path.join(farm, name));
+      }
+    }
+    return farm;
+  }
+
   /** A sandbox with a devmap that builds, and a `waylode-mcp` stub that logs every call. */
-  function withMcp(name: string, body: string, env: Record<string, string> = {}) {
+  function withMcp(name: string, body: string, env: Record<string, string> = {}, opts: { noTimeout?: boolean } = {}) {
     const s = sandbox();
     const log = path.join(s.dir, "mcp.log");
     s.installDevmap("true", `source ${PIN}`);
     s.stub(name, `echo "$*" >> "${log}"\nif [ "$1" = --version ]; then echo "waylode-mcp 9.9.9"; exit 0; fi\n${body}`);
-    const r = s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", ...env });
+    const path_ = opts.noTimeout ? { PATH: `${s.stubs}:${withoutTimeout()}` } : {};
+    const started = Date.now();
+    const r = s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", ...env, ...path_ });
+    const elapsedMs = Date.now() - started;
     const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
-    return { r, text: context(r.stdout), calls };
+    return { r, text: context(r.stdout), calls, elapsedMs };
   }
+
+  // Without timeout(1) the hook bounds each command itself. It used to look in
+  // whole seconds, so every bounded command, however quick, held the hook for
+  // a second, and an overrun for a second more: on a macOS runner the probe
+  // tests outlived vitest's 5 s limit (CI run 46726506536).
+  it("without timeout(1), a probe that answers at once does not hold the hook for a second", () => {
+    expect(spawnSync("/bin/bash", ["-c", "command -v timeout gtimeout"], { env: { PATH: withoutTimeout() } }).status).not.toBe(0);
+    const { text, elapsedMs } = withMcp("waylode-mcp", `echo '{"ok":true}'`, {}, { noTimeout: true });
+    expect(text).toMatch(/answered a read-only probe/);
+    // The probe and the devmap build are each bounded: the old whole-second
+    // poll took at least 2 s for the pair.
+    expect(elapsedMs).toBeLessThan(1900);
+  });
+
+  it("without timeout(1), a probe that overruns is cut off close to its bound", () => {
+    const { text, elapsedMs } = withMcp("waylode-mcp", "sleep 20", { WAYLODE_MCP_PROBE_TIMEOUT: "1" }, { noTimeout: true });
+    expect(text).toMatch(/did not answer a read-only probe within 1s/);
+    // The 1 s bound, a short grace after SIGTERM, and the quick build: the old
+    // poll took at least 3 s.
+    expect(elapsedMs).toBeLessThan(2900);
+  });
 
   it("says it is not installed when neither name is on PATH, without a stale reason", () => {
     const s = sandbox();
