@@ -165,6 +165,9 @@ struct Core {
     background: HashSet<String>,
     /// The worktree's fingerprint when the running turn was sent.
     baseline: Option<Fingerprint>,
+    /// The thread's remote directory is outside Git, so its turns have no
+    /// fingerprint by design: no "not tracked" note each turn.
+    no_repo: bool,
     last_activity_ms: u64,
     exit: Option<String>,
     stderr_tail: VecDeque<String>,
@@ -331,6 +334,7 @@ impl Session {
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
+                no_repo: false,
                 last_activity_ms: now,
                 exit: None,
                 stderr_tail: VecDeque::new(),
@@ -871,16 +875,7 @@ impl Session {
             drop(core);
             std::thread::sleep(Duration::from_millis(50));
         }
-        let (baseline, baseline_note) = match &self.target {
-            MaviTarget::Local { root } => match worktree::fingerprint(&PathBuf::from(root)) {
-                Ok(print) => {
-                    let partial = print.partial;
-                    (Some(print), partial.then_some("partial"))
-                }
-                Err(_) => (None, Some("unavailable")),
-            },
-            MaviTarget::Ssh { .. } => (None, Some("remote")),
-        };
+        let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
@@ -892,6 +887,7 @@ impl Session {
             core.turns += 1;
             core.phase = MaviPhase::Working;
             core.baseline = baseline;
+            core.no_repo = baseline_note == Some("no_repo");
             core.interrupting = false;
             core.last_activity_ms = now_ms();
             core.turns
@@ -1636,17 +1632,19 @@ impl Session {
     /// Fingerprints the worktree again and records what moved during the turn,
     /// off the processor thread (git status can take seconds).
     fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
-        let MaviTarget::Local { root } = &self.target else {
-            return;
-        };
         let Some(baseline) = baseline else {
-            self.note("mavi_turn_files", json!({"turn": turn, "available": false}));
+            let no_repo = self.core.lock().unwrap_or_else(|p| p.into_inner()).no_repo;
+            if let Some(files) = unbaselined_turn_files(no_repo, turn) {
+                self.note("mavi_turn_files", files);
+            }
             return;
         };
-        let root = PathBuf::from(root);
+        let target = self.target.clone();
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
-            match worktree::fingerprint(&root) {
+            match take_fingerprint(&target).and_then(|print| {
+                print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
+            }) {
                 Ok(after) => {
                     let moved = worktree::moved(&baseline, &after);
                     me.note(
@@ -1663,6 +1661,44 @@ impl Session {
             }
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
+    }
+}
+
+/// What a turn starts from, given the fingerprint read before it: the
+/// fingerprint and a note for the page (`"partial"` when it was cut short), or
+/// none. A remote directory outside Git (`Ok(None)`) is `"no_repo"`: nothing to
+/// compare, and the page shows no warning for it, since the probe said so when
+/// the thread started. A read that failed is `"unavailable"`, which the page
+/// warns about.
+fn turn_baseline(
+    read: Result<Option<Fingerprint>, String>,
+) -> (Option<Fingerprint>, Option<&'static str>) {
+    match read {
+        Ok(Some(print)) => {
+            let partial = print.partial;
+            (Some(print), partial.then_some("partial"))
+        }
+        Ok(None) => (None, Some("no_repo")),
+        Err(_) => (None, Some("unavailable")),
+    }
+}
+
+/// The `mavi_turn_files` line a turn with no baseline closes with: none outside
+/// Git (there was never anything to list), otherwise "not available".
+fn unbaselined_turn_files(no_repo: bool, turn: u32) -> Option<Value> {
+    (!no_repo).then(|| json!({"turn": turn, "available": false}))
+}
+
+/// The fingerprint of a thread's worktree, wherever the agent runs: read here
+/// for a local thread (paths relative to the root, as the page shortens the
+/// agent's paths against it), over ssh for a remote one (absolute paths on the
+/// host, the form the agent's own edit paths have there, since the page holds
+/// no remote root). `None` for a remote directory that is not in a Git
+/// repository.
+fn take_fingerprint(target: &MaviTarget) -> Result<Option<Fingerprint>, String> {
+    match target {
+        MaviTarget::Local { root } => worktree::fingerprint(&PathBuf::from(root)).map(Some),
+        MaviTarget::Ssh { host, dir } => super::ssh::remote_fingerprint(host, dir),
     }
 }
 
@@ -1762,6 +1798,33 @@ fn reap(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_turn_outside_git_has_no_baseline_and_no_warning() {
+        let print = Fingerprint {
+            partial: true,
+            ..Fingerprint::default()
+        };
+        assert_eq!(
+            turn_baseline(Ok(Some(print.clone()))),
+            (Some(print), Some("partial"))
+        );
+        assert_eq!(
+            turn_baseline(Ok(Some(Fingerprint::default()))),
+            (Some(Fingerprint::default()), None)
+        );
+        assert_eq!(turn_baseline(Ok(None)), (None, Some("no_repo")));
+        assert_eq!(
+            turn_baseline(Err("ssh: unreachable".into())),
+            (None, Some("unavailable"))
+        );
+        // Outside Git a turn closes with nothing; after a failed read, with
+        // "not available".
+        assert_eq!(unbaselined_turn_files(true, 3), None);
+        assert_eq!(
+            unbaselined_turn_files(false, 3),
+            Some(json!({"turn": 3, "available": false}))
+        );
+    }
     // The process-level tests below drive a shell-script fake agent, so they
     // and their helpers are Unix-only; on Windows the helpers would be dead
     // code, which `-D warnings` rejects.
