@@ -1600,11 +1600,63 @@
                 seen.push({ name, focused: document.activeElement === input, windowFocus: document.hasFocus(), edge: style?.borderTopColor, shadow: style?.boxShadow });
                 input?.blur();
               }
-              check("focus: a focused text field leans its edge toward the accent (--field-focus-edge) and draws no halo", () => {
-                if (focusEdge && !/rgba?\(0, 0, 0, 0\)/.test(focusEdge) &&
-                  seen.every((s) => s.focused && s.edge === focusEdge && noShadow(s.shadow ?? ""))) return true;
-                throw new Error(`focus edge ${focusEdge}; ${JSON.stringify(seen)}`);
-              });
+              if (seen.every((s) => s.windowFocus)) {
+                check("focus: a focused text field leans its edge toward the accent (--field-focus-edge) and draws no halo", () => {
+                  if (focusEdge && !/rgba?\(0, 0, 0, 0\)/.test(focusEdge) &&
+                    seen.every((s) => s.focused && s.edge === focusEdge && noShadow(s.shadow ?? ""))) return true;
+                  throw new Error(`focus edge ${focusEdge}; ${JSON.stringify(seen)}`);
+                });
+              } else {
+                // WebKit matches `:focus` only in a key window, and the native
+                // runner never takes focus on a person's Mac (CI asks for it with
+                // GITPULSE_WEBKIT_TAKE_FOCUS=1). With no key window the drawn edge
+                // cannot be observed, so the rules that draw it are read instead,
+                // and the check says so: it never reports the live result it did
+                // not see. Chrome and CI still check the drawn edge.
+                const focusRules = [];
+                const walk = (rules, parent) => {
+                  for (const rule of rules) {
+                    if (rule instanceof CSSMediaRule && !matchMedia(rule.media.mediaText).matches) continue;
+                    if (rule instanceof CSSStyleRule) {
+                      const own = rule.selectorText;
+                      const sel = !parent ? own
+                        : own.includes("&") ? own.replaceAll("&", `:is(${parent})`)
+                        : `:is(${parent}) ${own}`;
+                      if (/:focus/.test(sel)) focusRules.push({ sel, style: rule.style });
+                      if (rule.cssRules?.length) walk(rule.cssRules, sel);
+                    } else if (rule.style && parent) {
+                      // Declarations written after a nested rule (a CSSNestedDeclarations
+                      // rule): they belong to the enclosing selector.
+                      if (/:focus/.test(parent)) focusRules.push({ sel: parent, style: rule.style });
+                    } else if (rule.cssRules) {
+                      walk(rule.cssRules, parent);
+                    }
+                  }
+                };
+                for (const sheet of document.styleSheets) {
+                  try { walk(sheet.cssRules, ""); } catch { /* a cross-origin sheet has no rules to read */ }
+                }
+                const ruled = [];
+                for (const [name, input, box] of [
+                  ["file filter", fileFilter(), fileFilter()],
+                  ["branch filter", branchFilter(), branchFilter()?.closest(".gp-field")],
+                ]) {
+                  const applies = focusRules.filter(({ sel }) => {
+                    const resting = sel.replace(/:focus(-within|-visible)?/g, "");
+                    try { return !!box && (box.matches(resting) || (input !== box && !!input?.matches(resting))); } catch { return false; }
+                  });
+                  ruled.push({
+                    name,
+                    edge: applies.some(({ style }) => /--field-focus-edge/.test(style.getPropertyValue("border-color") + style.getPropertyValue("border-top-color"))),
+                    halo: applies.some(({ style }) => !noShadow(style.getPropertyValue("box-shadow").trim() || "none")),
+                    rules: applies.map(({ sel }) => sel).slice(0, 4),
+                  });
+                }
+                check("focus (no key window: read from the stylesheet): a focused text field's rule leans its edge toward the accent (--field-focus-edge) and adds no halo", () => {
+                  if (ruled.every((r) => r.edge && !r.halo)) return true;
+                  throw new Error(JSON.stringify({ seen, ruled }));
+                });
+              }
             }
             repoStore.setActiveTab(viewBefore);
             await settle();
