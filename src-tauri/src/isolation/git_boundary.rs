@@ -208,6 +208,11 @@ fn path_arg(path: &Path) -> Result<String, String> {
 /// so on Windows it is `C:\...` rather than the verbatim `\\?\C:\...` that
 /// `canonicalize` returns: git reads `file://\\?\C:\repo` as the path
 /// `//\\?\C:\repo` and answers "does not appear to be a git repository".
+///
+/// Git percent-decodes the whole URL before it splits out the path (connect.c
+/// `parse_connect_url` calls `url_decode`, which turns `%` and two hex digits
+/// into that byte), so a `%` in the path is written `%25`: a repository at
+/// `/src/host%41` would otherwise be cloned from `/src/hostA`.
 fn host_file_url(host_canon: &Path) -> Result<String, String> {
     let text = host_canon
         .to_str()
@@ -215,8 +220,14 @@ fn host_file_url(host_canon: &Path) -> Result<String, String> {
     #[cfg(windows)]
     let url = windows_file_url(text)?;
     #[cfg(not(windows))]
-    let url = format!("file://{text}");
+    let url = format!("file://{}", url_path_text(text));
     Ok(url)
+}
+
+/// `path` as it survives git's URL decoding: only `%` is escaped, because
+/// `url_decode` changes nothing else (it does not decode `+` in a path).
+fn url_path_text(path: &str) -> String {
+    path.replace('%', "%25")
 }
 
 /// A Windows path as the `file://` URL git takes for it: `file://C:/dir`, the
@@ -238,7 +249,10 @@ fn windows_file_url(path: &str) -> Result<String, String> {
             "cannot clone from {path}: git reads a file:// URL only for a drive-letter path"
         ));
     }
-    Ok(format!("file://{}", path.replace('\\', "/")))
+    Ok(format!(
+        "file://{}",
+        url_path_text(&path.replace('\\', "/"))
+    ))
 }
 
 /// Git inside an isolated clone, through the repository-less seam with
@@ -755,6 +769,10 @@ mod tests {
             "file://C:/Users/runneradmin/AppData/Local/Temp/host-repo"
         );
         assert_eq!(windows_file_url(r"d:\r").unwrap(), "file://d:/r");
+        assert_eq!(
+            windows_file_url(r"C:\src\host%41").unwrap(),
+            "file://C:/src/host%2541"
+        );
         for unreadable in [
             r"\\?\C:\Users\runneradmin\host-repo",
             r"\\server\share\host-repo",
@@ -769,6 +787,32 @@ mod tests {
                 "{unreadable:?}: {refused}"
             );
         }
+    }
+
+    /// Git percent-decodes a `file://` URL, so a host repository whose path
+    /// holds `%41` was cloned from the path with `A` there instead. Here that
+    /// other directory is a real repository with other content, so a clone of
+    /// the wrong one cannot pass for the right one.
+    #[test]
+    fn a_host_path_with_a_percent_sign_clones_that_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let commit = |dir: &Path, text: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            git_in(dir, &["init"]);
+            std::fs::write(dir.join("README.md"), text).unwrap();
+            git_in(dir, &["add", "README.md"]);
+            git_in(dir, &["commit", "-m", "initial"]);
+        };
+        let host = tmp.path().join("host%41repo");
+        commit(&host, "the percent repository\n");
+        commit(&tmp.path().join("hostArepo"), "the decoded namesake\n");
+
+        let clone_dir = tmp.path().join("lane-clone");
+        prepare_isolated_shallow_clone(&host, &clone_dir, "lane/percent-1").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(clone_dir.join("README.md")).unwrap(),
+            "the percent repository\n"
+        );
     }
 
     #[test]
