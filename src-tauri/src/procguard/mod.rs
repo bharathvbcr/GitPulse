@@ -65,6 +65,10 @@
 //! timeout path already used, and [`install_signal_handlers`] reports plainly
 //! that it armed nothing rather than returning the same value as a successful
 //! install.
+//!
+//! Both seams, [`spawn`] and [`LockedSpawn`], also start a console child of a
+//! process that has no console (the release app) with `CREATE_NO_WINDOW`, so
+//! that each `git` does not open a console window of its own.
 
 #[cfg(unix)]
 pub mod signal;
@@ -745,6 +749,7 @@ pub trait LockedSpawn {
 impl LockedSpawn for Command {
     #[allow(clippy::disallowed_methods)]
     fn spawn_locked(&mut self) -> io::Result<Child> {
+        sys::hide_console(self);
         with_inheritance_lock(|| self.spawn())
     }
 
@@ -1546,6 +1551,10 @@ mod sys {
         cmd.process_group(0);
     }
 
+    /// A child here shares our terminal or has none; there is no console
+    /// window to keep from appearing. See the Windows arm.
+    pub(super) fn hide_console(_cmd: &mut Command) {}
+
     /// `Ok(true)` when the signal reached a live member of the group,
     /// `Ok(false)` when there was nothing left in it to signal.
     ///
@@ -1830,7 +1839,51 @@ mod sys {
     pub(super) const CAN_CONFIRM_IDENTITY: bool = false;
 
     /// No `setpgid` here; the tree is walked at kill time by pid instead.
-    pub(super) fn prepare(_cmd: &mut Command) {}
+    pub(super) fn prepare(cmd: &mut Command) {
+        hide_console(cmd);
+    }
+
+    /// `CREATE_NO_WINDOW` from `<winbase.h>`.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Keeps a console child of a process without a console from opening a
+    /// console window.
+    ///
+    /// The release app is a GUI-subsystem process (`windows_subsystem =
+    /// "windows"` in `main.rs`), so it has no console. Windows then gives each
+    /// console-subsystem child it starts (every `git`, `gh`, `devmap`) a new
+    /// console, and shows it: a window opened and closed for every call, which
+    /// on a repository's first load and on every status poll was a stream of
+    /// them (issue #17). `CREATE_NO_WINDOW` gives the child its console
+    /// without a window. Its standard handles are whatever the caller set, so
+    /// piped output is captured and inherited output still reaches the
+    /// caller's handles, as before.
+    ///
+    /// A process that has a console (a debug build, `waylode-mcp`,
+    /// `wayloded`) is left alone. Its children share that console, which shows
+    /// no new window, and they still get its Ctrl+C. Giving them a console of
+    /// their own would keep Ctrl+C from reaching them, and a `git` interrupted
+    /// with its CLI caller would be left running.
+    ///
+    /// Sets the whole creation-flags word, which `std` cannot read back, so
+    /// it would replace flags a caller had set. No caller sets any; one that
+    /// needs its own flags must add `CREATE_NO_WINDOW` itself.
+    pub(super) fn hide_console(cmd: &mut Command) {
+        use std::os::windows::process::CommandExt;
+        if !has_console() {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+
+    fn has_console() -> bool {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        // SAFETY: takes no arguments and only reads this process's console
+        // attachment.
+        !unsafe { GetConsoleWindow() }.is_null()
+    }
 
     pub(super) fn request_stop(_pid: u32, _who: &str) -> io::Result<bool> {
         Ok(false)
