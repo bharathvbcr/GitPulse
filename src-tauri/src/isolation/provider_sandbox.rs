@@ -534,7 +534,7 @@ pub fn resolve_contained_strategy(
                 },
             })
         }
-        "claude" => {
+        name if is_claude_provider(name, cfg!(windows)) => {
             let deny_read = collect_deny_read(policy, home_dir);
             let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
             let allow_write = collect_allow_write(repo_root, policy);
@@ -631,26 +631,34 @@ pub(crate) const NATIVE_WINDOWS_CLAUDE_REFUSAL: &str =
      runs in a local container runtime such as Docker) or Native (no containment: only \
      Waylode's command and hook gates apply).";
 
+/// Whether `provider` (as [`normalize_provider_name`] spells it: the program's
+/// file name, lowercased, so case never matters) names Claude Code: `claude`,
+/// and on Windows also the launcher names `claude.exe` / `.cmd` / `.bat` /
+/// `.ps1`. The one predicate that both selects the Claude strategy in
+/// [`resolve_contained_strategy`] and decides the native-Windows refusal, so a
+/// name cannot reach one and miss the other.
+fn is_claude_provider(provider: &str, windows: bool) -> bool {
+    if provider == "claude" {
+        return true;
+    }
+    if !windows {
+        return false;
+    }
+    provider
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| stem == "claude" && matches!(ext, "exe" | "cmd" | "bat" | "ps1"))
+}
+
 /// The refusal for a Contained `provider` (as [`normalize_provider_name`]
 /// spells it) when Claude Code's sandbox cannot run: on native Windows, for
-/// Claude Code under any of the names Windows launches it by (`claude`, or
-/// `claude.exe` / `.cmd` / `.bat` / `.ps1` from a full program path).
+/// every name [`is_claude_provider`] takes for Claude Code there.
 ///
 /// `native_windows` is a parameter so the decision is tested on every host;
 /// production passes `cfg!(windows)` (a Linux build under WSL2 is not native
 /// Windows, and its Claude Code sandbox runs).
 fn claude_sandbox_unavailable(native_windows: bool, provider: &str) -> Option<String> {
-    if !native_windows {
-        return None;
-    }
-    let path = Path::new(provider);
-    let is_claude = provider == "claude"
-        || (path.file_stem().and_then(|s| s.to_str()) == Some("claude")
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e, "exe" | "cmd" | "bat" | "ps1")));
-    is_claude.then(|| NATIVE_WINDOWS_CLAUDE_REFUSAL.to_owned())
+    (native_windows && is_claude_provider(provider, true))
+        .then(|| NATIVE_WINDOWS_CLAUDE_REFUSAL.to_owned())
 }
 
 fn platform_os_sandbox_owner() -> Result<SandboxOwner, String> {
@@ -1020,6 +1028,33 @@ mod tests {
         ] {
             assert_eq!(claude_sandbox_unavailable(true, other), None, "{other}");
         }
+        // The provider is normalized first: any case, any directory, with or
+        // without a launcher extension.
+        for program in [
+            "CLAUDE.EXE",
+            "Claude",
+            "/opt/bin/Claude.Cmd",
+            "/usr/local/bin/claude",
+        ] {
+            let provider = normalize_provider_name(Some(program));
+            assert_eq!(
+                claude_sandbox_unavailable(true, &provider).as_deref(),
+                Some(NATIVE_WINDOWS_CLAUDE_REFUSAL),
+                "{program}"
+            );
+        }
+        // One predicate: every name the refusal takes is a name that selects
+        // the Claude strategy on Windows, and off Windows only `claude` does.
+        for name in [
+            "claude",
+            "claude.exe",
+            "claude.cmd",
+            "claude.bat",
+            "claude.ps1",
+        ] {
+            assert!(is_claude_provider(name, true), "{name}");
+            assert_eq!(is_claude_provider(name, false), name == "claude", "{name}");
+        }
         for said in [
             "Claude Code's sandbox does not run on native Windows",
             "only on macOS, Linux and WSL2",
@@ -1044,7 +1079,14 @@ mod tests {
             posture: IsolationPosture::Contained,
             ..Default::default()
         };
-        for provider in ["claude", r"C:\Users\alice\.local\bin\claude.exe"] {
+        for provider in [
+            "claude",
+            "Claude",
+            r"C:\Users\alice\.local\bin\claude.exe",
+            r"C:\Users\alice\.local\bin\CLAUDE.EXE",
+            r"C:\Users\alice\.local\bin\claude",
+            r"C:\Users\alice\AppData\Roaming\npm\claude.cmd",
+        ] {
             let refused = resolve_contained_strategy(
                 Some(provider),
                 Some("edit"),
