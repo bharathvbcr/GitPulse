@@ -2627,6 +2627,11 @@ mod tests {
             ..AwakeSession::default()
         };
         save_state(&awake_dir(dir.path()), &sess).unwrap();
+        assert_eq!(
+            load_state(&awake_dir(dir.path())).unwrap().as_ref(),
+            Some(&sess),
+            "the journal round-trips"
+        );
 
         mgr.reconcile_on_startup();
         // The recovery lock is a Unix flock (lock.rs); elsewhere it is
