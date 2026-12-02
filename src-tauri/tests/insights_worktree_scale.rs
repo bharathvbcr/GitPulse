@@ -196,6 +196,19 @@ fn session_fixture(dir: &Path, unverified_manvi: bool) -> PathBuf {
     path
 }
 
+/// A worktree's path as the collision scan names it: the spelling `git
+/// worktree list` prints, which separates with `/` on Windows
+/// (`C:/Users/...`) where `Path` gives `\`. Every worktree path in the
+/// answer is git's, so a missing one is too.
+fn as_git_lists(path: &Path) -> String {
+    let native = path.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        native.replace('\\', "/")
+    } else {
+        native
+    }
+}
+
 fn call_mcp_cli(tool: &str, repo: &Path) -> (i32, Value, String) {
     let log_dir = tempfile::tempdir().expect("log dir");
     let output = Command::new(mcp_bin())
@@ -318,7 +331,7 @@ fn forty_two_worktrees_scan_completely_without_truncation_and_fail_closed_when_b
     //    Every facet stays whole and the collision answer names it.
     let gone = farm.worktrees.last().expect("last worktree");
     fs::remove_dir_all(gone).expect("remove wt");
-    let gone_path = gone.to_string_lossy().into_owned();
+    let gone_path = as_git_lists(gone);
 
     let gone_snap = insights::snapshot(&repo_str);
     assert_eq!(gone_snap.worktrees.dirty_unknown, 1);

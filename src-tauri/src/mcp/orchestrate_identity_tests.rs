@@ -87,8 +87,19 @@ fn without_the_variable_the_standalone_caller_is_still_mcp_pid() {
 /// read in the same locked read as the terminal credentials. Binders that
 /// spin on an invalid key (as the "refused" test above does) must never be
 /// observed by a resolution that runs while the variable is unbound.
+///
+/// A resolution can only race a binder that is queued on the environment lock
+/// when it lets go, so the binders keep it busy; each yields after its turn so
+/// the resolving thread gets the lock too. Without the yield and the time
+/// bound, Windows CI ran this loop into its 600 s test timeout (run
+/// 46832361744). The loop is bounded by time as well as count, and too few
+/// resolutions is a failure that prints its numbers, never a pass that raced
+/// nothing.
 #[test]
 fn the_standalone_caller_is_never_read_from_another_tests_binding() {
+    const RESOLUTIONS: usize = 20_000;
+    const AT_LEAST: usize = 2_000;
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
     let (_dir, repo) = trusted_repo();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let binders: Vec<_> = (0..3)
@@ -100,24 +111,34 @@ fn the_standalone_caller_is_never_read_from_another_tests_binding() {
                     let _env = bind_env(&serial).set(ORCHESTRATE_CALLER_ENV, "ext-1234");
                     drop(_env);
                     drop(serial);
+                    std::thread::yield_now();
                 }
             })
         })
         .collect();
+    let started = std::time::Instant::now();
+    let mut resolved = 0usize;
     let mut refused = Vec::new();
-    for _ in 0..20_000 {
+    while resolved < RESOLUTIONS && started.elapsed() < BUDGET {
         if let Err(e) = super::resolve_orchestrate_context(&repo, None, None) {
             refused.push(e);
         }
+        resolved += 1;
     }
+    let elapsed = started.elapsed();
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     for b in binders {
         b.join().expect("binder thread");
     }
+    eprintln!("{resolved} resolutions against 3 binders in {elapsed:?}");
     assert!(
         refused.is_empty(),
-        "{} of 20000 resolutions read another test's caller binding, first: {:?}",
+        "{} of {resolved} resolutions read another test's caller binding, first: {:?}",
         refused.len(),
         refused.first()
+    );
+    assert!(
+        resolved >= AT_LEAST,
+        "only {resolved} resolutions in {elapsed:?} (at least {AT_LEAST} are needed to have raced the binders)"
     );
 }
