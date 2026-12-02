@@ -324,4 +324,37 @@ describe("DockAgentsSection", () => {
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
+
+  it("shows No gate on a local Antigravity row and its tray entry, and nothing new on Claude (spec 004 T-05)", () => {
+    const agyRow: DockAgentRow = { id: "tab-agy", launcher: "agy", title: "Refactor", detail: "main", attention: "Waiting" };
+    const withAgy = html({ here: [agyRow], elsewhere: [] });
+    expect(withAgy.match(/No gate/g)?.length).toBe(2);
+    expect(withAgy).toContain('data-testid="dock-agent-no-gate"');
+    const claudeOnly = html({ here: [hereRow], elsewhere: [] });
+    expect(claudeOnly).not.toContain("No gate");
+    expect(claudeOnly).not.toContain('data-testid="dock-agent-no-gate"');
+  });
+
+  it("badges a row whose session runs with less isolation than asked, here and elsewhere, with the backend's reason", () => {
+    const reason = "Network allowlist not enforced: the provider sandbox has no egress proxy port.";
+    const isolation = {
+      owner: "provider_codex",
+      posture: "contained",
+      runtime: "auto",
+      egress_mode: "open",
+      limits: { memory_mib: 4096, cpus: 2, pids_limit: 512 },
+      degraded_reason: reason,
+    } as const;
+    const body = html({
+      here: [{ ...hereRow, isolation }],
+      elsewhere: [{ ...elseRow, isolation }],
+      initialGroupMode: "flat",
+    });
+    expect(body.match(/data-testid="dock-agent-isolation-reduced"/g)?.length).toBe(2);
+    expect(body).toContain("Isolation reduced");
+    expect(body).toContain(reason);
+    const asked = html({ here: [{ ...hereRow, isolation: { ...isolation, degraded_reason: undefined } }], elsewhere: [elseRow] });
+    expect(asked).not.toContain('data-testid="dock-agent-isolation-reduced"');
+    expect(html()).not.toContain('data-testid="dock-agent-isolation-reduced"');
+  });
 });

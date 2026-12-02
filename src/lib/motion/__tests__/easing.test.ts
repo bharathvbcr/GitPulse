@@ -6,7 +6,6 @@ import {
   damp,
   prefersReducedMotion,
   motionDuration,
-  fadeParams,
   scaleParams,
   type MediaMatch,
 } from "../easing";
@@ -49,7 +48,6 @@ describe("easing", () => {
 
     expect(motionDuration(140, media(true))).toBe(0);
     expect(motionDuration(140, media(false))).toBe(140);
-    expect(fadeParams(media(true)).duration).toBe(0);
     expect(scaleParams(media(false))).toEqual({ duration: 180, start: 0.97 });
   });
 });

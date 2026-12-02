@@ -139,7 +139,7 @@ impl Executor {
     {
         // A one-slot channel used once: the worker sends without blocking, the
         // future awaits. `None` from `recv` means the job was dropped unrun.
-        let (reply, mut answer) = tauri::async_runtime::channel::<Result<T, String>>(1);
+        let (reply, mut answer) = crate::rt::channel::<Result<T, String>>(1);
         let mut timing = CommandTiming::queue(operation);
         self.submit(Box::new(move || {
             if reply.is_closed() {
@@ -160,6 +160,31 @@ impl Executor {
             .recv()
             .await
             .unwrap_or_else(|| Err(dropped_unrun(operation)))
+    }
+
+    /// Runs `body` synchronously on this executor's worker queue, preserving FIFO
+    /// call ordering without requiring a Tokio runtime on the caller thread.
+    pub(crate) fn run_blocking<T, F>(&self, operation: &'static str, body: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        let (reply, answer) = std::sync::mpsc::sync_channel::<Result<T, String>>(1);
+        let mut timing = CommandTiming::queue(operation);
+        self.submit(Box::new(move || {
+            timing.start();
+            let result = catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|payload| {
+                Err(format!(
+                    "{operation} panicked: {}",
+                    crate::supervisor::payload_text(payload.as_ref())
+                ))
+            });
+            timing.finish(&result);
+            let _ = reply.send(result);
+        }))?;
+        answer
+            .recv()
+            .unwrap_or_else(|_| Err(dropped_unrun(operation)))
     }
 
     /// Queues `body` with nobody awaiting it: it reports its own result. For
@@ -298,7 +323,7 @@ mod tests {
     use std::time::Instant;
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
-        tauri::async_runtime::block_on(future)
+        crate::rt::block_on(future)
     }
 
     fn wait_until(within: Duration, mut done: impl FnMut() -> bool) -> bool {

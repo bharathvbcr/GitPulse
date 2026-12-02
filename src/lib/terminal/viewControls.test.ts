@@ -76,7 +76,9 @@ describe("terminal view controls", () => {
     expect(spawnGridSize(null)).toEqual({ rows: 24, cols: 80 });
     expect(spawnGridSize({ rows: NaN, cols: NaN })).toEqual({ rows: 24, cols: 80 });
     expect(spawnGridSize({ rows: Infinity, cols: -Infinity })).toEqual({ rows: 24, cols: 80 });
-    expect(spawnGridSize({ rows: 0, cols: 1 })).toEqual({ rows: 2, cols: 2 });
+    // The floors are xterm FitAddon's (MINIMUM_ROWS 1, MINIMUM_COLS 2): a 1-row box is a 1-row emulator, so the PTY starts at 1 row too.
+    expect(spawnGridSize({ rows: 1, cols: 80 })).toEqual({ rows: 1, cols: 80 });
+    expect(spawnGridSize({ rows: 0, cols: 1 })).toEqual({ rows: 1, cols: 2 });
     expect(spawnGridSize({ rows: 40.7, cols: 120.2 })).toEqual({ rows: 40, cols: 120 });
     expect(spawnGridSize({ rows: 1e9, cols: 5000 })).toEqual({ rows: 1000, cols: 1000 });
     expect(JSON.stringify(spawnGridSize({ rows: NaN, cols: 80 }))).toBe('{"rows":24,"cols":80}');

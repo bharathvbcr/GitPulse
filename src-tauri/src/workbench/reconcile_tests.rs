@@ -152,6 +152,60 @@ fn states_that_do_not_hold_a_checkout_are_left_as_they_are() {
     }
 }
 
+/// Spec 004 T-30. A run a remote runner owns (`runner-{runner_id}-{session}`)
+/// records no local process, and nothing in this host can see its tmux. Today
+/// the owner parses as neither a native nor a Manvi owner, so it must be kept
+/// at any age; an older build that released it would free a live remote task.
+/// The control proves the harness can see a release: the same run with a
+/// recorded process that is gone does release.
+#[test]
+fn reconcile_keeps_a_runner_owned_run_without_evidence() {
+    use super::judge_at;
+    let claimed: u64 = 1_800_000_000;
+    let owner = "runner-r-1234567890ab-0123456789abcdef";
+    let far_past_any_grace = claimed + 30 * 24 * 3600;
+    let held = |state: &str| {
+        json!({"id":"run","kind":"external_terminal","state":state,
+               "owner_id":owner,"claimed_at":claimed})
+    };
+    for state in ["starting", "running"] {
+        for tracked in [Some(false), None] {
+            // `no_child` and `no_owner` panic if consulted: there is no
+            // process to ask about and no local owner to probe.
+            let verdict = judge_at(
+                &held(state),
+                tracked,
+                no_child,
+                no_owner,
+                far_past_any_grace,
+            );
+            assert!(
+                matches!(verdict, Verdict::Keep(_)),
+                "{state} {tracked:?}: {verdict:?}"
+            );
+        }
+    }
+
+    // Negative control: the same run with a recorded process that is gone is
+    // released, so the Keep above is a decision and not a harness blind spot.
+    for tracked in [Some(false), None] {
+        let mut recorded = held("running");
+        recorded["process_id"] = json!(4242);
+        recorded["process_start"] = json!("birth");
+        let verdict = judge_at(
+            &recorded,
+            tracked,
+            |_, _| Liveness::Gone,
+            no_owner,
+            far_past_any_grace,
+        );
+        assert!(
+            matches!(&verdict, Verdict::Release(r) if r.contains("4242")),
+            "{tracked:?}: {verdict:?}"
+        );
+    }
+}
+
 // --- Against the real store and real processes -------------------------------
 
 fn host(path: &Path) -> WorkbenchState {

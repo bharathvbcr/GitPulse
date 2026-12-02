@@ -3,12 +3,12 @@
  *
  * The dock houses more than a shell — agents, files and the policy console
  * sit beside it — but the tabs themselves are never partitioned by kind: a
- * split pair deliberately mixes a shell and an agent, and handoff runs
- * between them. So Shell is the workspace (every tab, every split), Agents and
- * Console are lenses that take its place and hand back to it, and Explorer is
- * not a place at all: it is the file tree beside Shell's panes, a toggle that
- * keeps the third chord slot (and its stored id, "files") so muscle memory and
- * saved state carry over.
+ * split pair deliberately mixes a shell and an agent side by side. So Shell
+ * is the workspace (every tab, every split), Agents and Console are lenses
+ * that take its place and hand back to it, and Explorer is not a place at
+ * all: it is the file tree beside Shell's panes, a toggle that keeps the
+ * third chord slot (and its stored id, "files") so muscle memory and saved
+ * state carry over.
  *
  * Pure data and one small persisted store; `TerminalPanel.svelte` owns the
  * per-panel state and `DockHeader.svelte` draws the switcher.

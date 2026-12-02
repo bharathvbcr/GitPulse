@@ -53,14 +53,15 @@
 //! macOS only for now: elsewhere the commands answer [`UNSUPPORTED`] and the
 //! session type is not offered.
 
+#[cfg(feature = "gui")]
 pub mod commands;
 pub mod local_servers;
 pub mod policy;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 mod pane;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
     close, close_all, inspect_point, is_open, open, open_count, set_bounds, set_visible,
     snapshot_png, with_webview, EventSink,
@@ -211,7 +212,7 @@ pub struct BrowserSnapshotPreview {
 }
 
 /// Bounding box of an inspected DOM element in the child webview's CSS viewport coordinates.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct BrowserElementRect {
     pub x: f64,
     pub y: f64,
@@ -219,18 +220,132 @@ pub struct BrowserElementRect {
     pub height: f64,
 }
 
-/// Metadata for a DOM element picked at `(x, y)` inside a browser session.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct BrowserElementPick {
+/// Top, right, bottom, and left box-model distances in CSS pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct BrowserBoxSides {
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub left: f64,
+}
+
+/// Computed CSS box model (`margin`, `border`, `padding`) for an inspected element.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct BrowserBoxModel {
+    pub margin: BrowserBoxSides,
+    pub border: BrowserBoxSides,
+    pub padding: BrowserBoxSides,
+}
+
+/// Sanitized allowlisted HTML attribute on an inspected element.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct BrowserElementAttr {
+    pub name: String,
+    pub value: String,
+}
+
+/// Curated computed CSS properties for an inspected DOM element.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct BrowserComputedStyles {
+    pub display: String,
+    pub position: String,
+    pub color: String,
+    pub background_color: String,
+    pub font_family: String,
+    pub font_size: String,
+    pub font_weight: String,
+    pub line_height: String,
+    pub border_radius: String,
+    pub border: String,
+    pub gap: String,
+    pub flex_direction: String,
+    pub justify_content: String,
+    pub align_items: String,
+    pub grid_template_columns: String,
+    pub overflow: String,
+    pub z_index: String,
+    pub opacity: String,
+}
+
+/// Summary node used for ancestor breadcrumbs, overlapping hit-test layers,
+/// children, siblings, interactive ancestor, and query search matches.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct BrowserElementNode {
     pub selector: String,
+    pub short_selector: String,
     pub tag: String,
     pub id: String,
     pub classes: Vec<String>,
+    pub test_id: String,
+    pub role: String,
+    pub text: String,
+    pub rect: BrowserElementRect,
+    pub in_shadow_dom: bool,
+    pub shadow_host: String,
+    pub in_iframe: bool,
+    pub frame_url: String,
+    pub pointer_events_none: bool,
+}
+
+/// Metadata for a DOM element picked at `(x, y)` or queried inside a browser session.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct BrowserElementPick {
+    pub selector: String,
+    pub short_selector: String,
+    pub tag: String,
+    pub id: String,
+    pub classes: Vec<String>,
+    pub test_id: String,
+    pub role: String,
+    pub accessible_name: String,
     pub text: String,
     pub url: String,
     pub rect: BrowserElementRect,
     pub viewport_width: f64,
     pub viewport_height: f64,
+    pub attributes: Vec<BrowserElementAttr>,
+    pub box_model: BrowserBoxModel,
+    pub styles: BrowserComputedStyles,
+    pub html_snippet: String,
+    pub ancestors: Vec<BrowserElementNode>,
+    pub stack: Vec<BrowserElementNode>,
+    pub stack_index: u32,
+    pub ancestor_depth: u32,
+    pub in_shadow_dom: bool,
+    pub shadow_host: String,
+    pub in_iframe: bool,
+    pub frame_url: String,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    pub device_pixel_ratio: f64,
+    pub pointer_events_none: bool,
+    pub children: Vec<BrowserElementNode>,
+    pub prev_sibling: Option<BrowserElementNode>,
+    pub next_sibling: Option<BrowserElementNode>,
+    pub interactive_ancestor: Option<BrowserElementNode>,
+    pub matches: Vec<BrowserElementNode>,
+}
+
+/// Bounded options passed to [`inspect_point`] and [`inspect_point_script`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InspectPointOptions {
+    pub stack_index: u32,
+    pub ancestor_depth: u32,
+    pub selector: Option<String>,
+    pub query: Option<String>,
+    pub frame_url: Option<String>,
+    pub shadow_host: Option<String>,
+}
+
+/// Trims an optional inspection string parameter and caps it to `max_chars`,
+/// returning `None` if empty.
+pub fn sanitize_inspect_option(raw: Option<String>, max_chars: usize) -> Option<String> {
+    let trimmed = raw?.trim().to_owned();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(cap(&trimmed, max_chars))
+    }
 }
 
 /// Validates click coordinates `(x, y)` inside `viewport_width` x `viewport_height` and
@@ -259,83 +374,1275 @@ pub fn validate_inspect_point(
 }
 
 /// Builds a self-contained one-shot JavaScript IIFE that inspects the element at
-/// `(norm_x * innerWidth, norm_y * innerHeight)` without installing any globals.
-pub fn inspect_point_script(norm_x: f64, norm_y: f64) -> String {
-    let nx = norm_x.clamp(0.0, 1.0);
-    let ny = norm_y.clamp(0.0, 1.0);
+/// `(norm_x * innerWidth, norm_y * innerHeight)` (or resolves `options.query` /
+/// `options.selector`) without installing any globals.
+pub fn inspect_point_script(
+    norm_x: f64,
+    norm_y: f64,
+    options: &InspectPointOptions,
+) -> String {
+    let nx = if norm_x.is_finite() {
+        norm_x.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let ny = if norm_y.is_finite() {
+        norm_y.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let s_idx = options.stack_index.min(32);
+    let a_depth = options.ancestor_depth.min(32);
+    let sel_opt = sanitize_inspect_option(options.selector.clone(), 512);
+    let query_opt = sanitize_inspect_option(options.query.clone(), 256);
+    let frame_url_opt = sanitize_inspect_option(options.frame_url.clone(), MAX_URL_CHARS);
+    let shadow_host_opt = sanitize_inspect_option(options.shadow_host.clone(), 256);
+    let sel_json = serde_json::to_string(&sel_opt).unwrap_or_else(|_| "null".into());
+    let query_json = serde_json::to_string(&query_opt).unwrap_or_else(|_| "null".into());
+    let frame_url_json = serde_json::to_string(&frame_url_opt).unwrap_or_else(|_| "null".into());
+    let shadow_host_json = serde_json::to_string(&shadow_host_opt).unwrap_or_else(|_| "null".into());
     format!(
         r##"(() => {{
   const vw = Math.max(1, Number(window.innerWidth || document.documentElement?.clientWidth || 1));
   const vh = Math.max(1, Number(window.innerHeight || document.documentElement?.clientHeight || 1));
   const px = Math.min(vw - 0.5, Math.max(0, {nx:.6} * vw));
   const py = Math.min(vh - 0.5, Math.max(0, {ny:.6} * vh));
-  const el = document.elementFromPoint(px, py);
-  if (!el) return JSON.stringify(null);
-  const tag = String(el.tagName || "element").toLowerCase().slice(0, 48);
-  const rawId = typeof el.id === "string" ? el.id.trim().slice(0, 64) : "";
-  const classes = Array.from(el.classList || []).map((c) => String(c).trim()).filter(Boolean).slice(0, 6).map((c) => c.slice(0, 64));
-  const safeTok = (s) => s.replace(/[^A-Za-z0-9_-]/g, "");
-  let selector = safeTok(tag) || "element";
-  if (rawId && safeTok(rawId)) selector += "#" + safeTok(rawId);
-  for (const cls of classes.slice(0, 3)) {{
-    const tok = safeTok(cls);
-    if (tok) selector += "." + tok;
+  const reqStackIdx = {s_idx};
+  const reqAncestorDepth = {a_depth};
+  const reqSelector = {sel_json};
+  const reqQuery = {query_json};
+  const reqFrameUrl = {frame_url_json};
+  const reqShadowHost = {shadow_host_json};
+  const topUrl = String(location.href || "").slice(0, 2048);
+  const scrollX = Number(window.scrollX ?? window.pageXOffset ?? 0) || 0;
+  const scrollY = Number(window.scrollY ?? window.pageYOffset ?? 0) || 0;
+  const dpr = Number(window.devicePixelRatio || 1) || 1;
+
+  const cleanStr = (s, max) => String(s || "").replace(/\s+/g, " ").trim().slice(0, max);
+  const safeTag = (node) => cleanStr(node && node.tagName ? String(node.tagName).toLowerCase() : "element", 48) || "element";
+  const safeAttr = (node, name) => (node && typeof node.getAttribute === "function") ? (node.getAttribute(name) ?? "") : "";
+  const cssEsc = (s) => {{
+    const v = String(s || "");
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {{
+      try {{ return CSS.escape(v); }} catch (_) {{}}
+    }}
+    return v.replace(/[^A-Za-z0-9_-]/g, "\\$&");
+  }};
+  const attrEsc = (s) => String(s || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const sanitizeUrl = (raw) => {{
+    const val = cleanStr(raw, 2048);
+    if (!val) return "";
+    if (/^(data|blob):/i.test(val)) return "[redacted]";
+    if (/^eyJ[A-Za-z0-9_-]{{10,}}\.[A-Za-z0-9_-]{{10,}}/.test(val)) return "[redacted]";
+    if (/[?&](?:token|secret|key|auth|password|sig|signature|access_token|api_key)=/i.test(val)) {{
+      return val.replace(/([?&](?:token|secret|key|auth|password|sig|signature|access_token|api_key)=)[^&#]*/gi, "$1[redacted]").slice(0, 2048);
+    }}
+    return val;
+  }};
+  const sanitizeFreeText = (val) => {{
+    if (!val) return "";
+    if (/^(data|blob):/i.test(val)) return "[redacted]";
+    if (/^eyJ[A-Za-z0-9_-]{{10,}}\.[A-Za-z0-9_-]{{10,}}/.test(val)) return "[redacted]";
+    return val;
+  }};
+  const isSensitiveInput = (node) => {{
+    if (!node || node.nodeType !== 1) return false;
+    const t = safeTag(node);
+    if (t !== "input" && t !== "textarea") return false;
+    const itype = cleanStr(safeAttr(node, "type"), 24).toLowerCase();
+    if (itype === "password") return true;
+    const nm = cleanStr(safeAttr(node, "name"), 64);
+    const ac = cleanStr(safeAttr(node, "autocomplete"), 64);
+    return /password|secret|token|cc-/i.test(nm) || /password|secret|token|cc-/i.test(ac);
+  }};
+  const isAutoId = (id) => {{
+    if (!id) return false;
+    return /^:r[0-9a-z]+:?$/i.test(id)
+      || /^r[0-9a-z]*\d[0-9a-z]*$/i.test(id)
+      || /^radix-/i.test(id)
+      || /^headlessui-/i.test(id)
+      || /^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$/i.test(id)
+      || /^\d+$/.test(id);
+  }};
+  const isSemanticClass = (c) => {{
+    if (!c) return false;
+    if (c.includes(":") || c.includes("[") || c.includes("]")) return false;
+    if (/^(?:css|sc|emotion|svelte|astro|jsx|tw)-[A-Za-z0-9_-]{{4,}}$/.test(c)) return false;
+    if (/^_[a-z0-9]{{5,}}$/i.test(c) || /--[a-z0-9]{{5,}}$/.test(c)) return false;
+    return true;
+  }};
+  const getClasses = (node) => {{
+    const out = [];
+    const list = node && node.classList;
+    if (!list) return out;
+    for (let i = 0; i < list.length && out.length < 8; i++) {{
+      const c = cleanStr(list[i], 64);
+      if (c) out.push(c);
+    }}
+    return out;
+  }};
+  const orderedClasses = (node) => {{
+    const all = getClasses(node);
+    const sem = all.filter(isSemanticClass);
+    const nonSem = all.filter((c) => !isSemanticClass(c));
+    return sem.concat(nonSem);
+  }};
+  const getTestId = (node) => {{
+    for (const k of ["data-testid", "data-test-id", "data-cy", "data-test"]) {{
+      const v = cleanStr(safeAttr(node, k), 128);
+      if (v) return v;
+    }}
+    return "";
+  }};
+  const getTestIdPair = (node) => {{
+    for (const k of ["data-testid", "data-test-id", "data-cy", "data-test"]) {{
+      const v = cleanStr(safeAttr(node, k), 128);
+      if (v) return [k, v];
+    }}
+    return null;
+  }};
+  const shortSel = (node) => {{
+    const tag = safeTag(node);
+    const id = cleanStr(safeAttr(node, "id"), 64);
+    const classes = orderedClasses(node);
+    let s = tag;
+    if (id && !isAutoId(id)) s += "#" + id.replace(/\s+/g, "");
+    for (const c of classes.slice(0, 2)) {{
+      const tok = c.replace(/\s+/g, "");
+      if (tok) s += "." + tok;
+    }}
+    if (s === tag && id) s += "#" + id.replace(/\s+/g, "");
+    return s.slice(0, 128);
+  }};
+  const isUnique = (sel, scope) => {{
+    try {{
+      return !!scope && typeof scope.querySelectorAll === "function" && scope.querySelectorAll(sel).length === 1;
+    }} catch (_) {{
+      return false;
+    }}
+  }};
+  const uniqueSel = (node, fallbackDoc) => {{
+    if (!node || node.nodeType !== 1) return "element";
+    const scope = (node.getRootNode && node.getRootNode()) || fallbackDoc;
+    const tag = safeTag(node);
+    const escTag = cssEsc(tag);
+
+    // 1. Prefer explicit test IDs BEFORE IDs (especially auto-generated IDs).
+    const tidPair = getTestIdPair(node);
+    if (tidPair) {{
+      const tidSel = "[" + tidPair[0] + '="' + attrEsc(tidPair[1]) + '"]';
+      if (isUnique(tidSel, scope)) return tidSel.slice(0, 512);
+    }}
+
+    // 2. Non-auto ID.
+    const id = cleanStr(safeAttr(node, "id"), 64);
+    if (id && !isAutoId(id)) {{
+      const idSel = "#" + cssEsc(id);
+      if (isUnique(idSel, scope)) return idSel.slice(0, 512);
+    }}
+
+    // 3. Unique tag[aria-label="..."].
+    const ariaLabel = cleanStr(safeAttr(node, "aria-label"), 80);
+    if (ariaLabel) {{
+      const alSel = escTag + '[aria-label="' + attrEsc(ariaLabel) + '"]';
+      if (isUnique(alSel, scope)) return alSel.slice(0, 512);
+    }}
+
+    // 4. Short safe a[href="..."].
+    if (tag === "a") {{
+      const rawHref = cleanStr(safeAttr(node, "href"), 128);
+      if (
+        rawHref && rawHref.length <= 120
+        && !/^(data|blob|javascript):/i.test(rawHref)
+        && !/[?&](?:token|secret|key|auth|password|sig|signature|access_token|api_key)=/i.test(rawHref)
+      ) {{
+        const hrefSel = 'a[href="' + attrEsc(rawHref) + '"]';
+        if (isUnique(hrefSel, scope)) return hrefSel.slice(0, 512);
+      }}
+    }}
+
+    // 5. Semantic classes first, falling back to remaining classes.
+    const allCls = getClasses(node);
+    const semCls = allCls.filter(isSemanticClass);
+    const clsPool = semCls.length > 0 ? semCls : allCls;
+    if (clsPool.length > 0) {{
+      const clsSel = escTag + clsPool.slice(0, 3).map((c) => "." + cssEsc(c)).join("");
+      if (isUnique(clsSel, scope)) return clsSel.slice(0, 512);
+    }}
+
+    // 6. tag[name="..."].
+    const attrName = cleanStr(safeAttr(node, "name"), 64);
+    if (attrName) {{
+      const nameSel = escTag + '[name="' + attrEsc(attrName) + '"]';
+      if (isUnique(nameSel, scope)) return nameSel.slice(0, 512);
+    }}
+
+    // 7. Auto ID if it happens to be unique and nothing better matched.
+    if (id) {{
+      const autoIdSel = "#" + cssEsc(id);
+      if (isUnique(autoIdSel, scope)) return autoIdSel.slice(0, 512);
+    }}
+
+    // 8. Path walk up to depth 16 with :nth-of-type and :nth-child fallback.
+    const parts = [];
+    const nthChildParts = [];
+    let cur = node;
+    for (let depth = 0; cur && cur.nodeType === 1 && depth < 16; depth++) {{
+      if (cur !== node) {{
+        const cTid = getTestIdPair(cur);
+        if (cTid) {{
+          const cTidSel = "[" + cTid[0] + '="' + attrEsc(cTid[1]) + '"]';
+          if (isUnique(cTidSel, scope)) {{
+            const joined = [cTidSel].concat(parts).join(" > ");
+            if (isUnique(joined, scope)) return joined.slice(0, 512);
+          }}
+        }}
+        const cid = cleanStr(safeAttr(cur, "id"), 64);
+        if (cid && !isAutoId(cid)) {{
+          const cIdSel = "#" + cssEsc(cid);
+          if (isUnique(cIdSel, scope)) {{
+            const joined = [cIdSel].concat(parts).join(" > ");
+            if (isUnique(joined, scope)) return joined.slice(0, 512);
+          }}
+        }}
+      }}
+      const cTag = cssEsc(safeTag(cur));
+      let seg = cTag;
+      const curTid = getTestIdPair(cur);
+      const curId = cleanStr(safeAttr(cur, "id"), 64);
+      const curClasses = orderedClasses(cur);
+      if (curTid) seg += "[" + curTid[0] + '="' + attrEsc(curTid[1]) + '"]';
+      else if (curId && !isAutoId(curId)) seg += "#" + cssEsc(curId);
+      else if (curClasses.length > 0) seg += curClasses.slice(0, 2).map((c) => "." + cssEsc(c)).join("");
+
+      const parent = cur.parentElement;
+      const sibContainer = parent || (cur.parentNode && cur.parentNode.nodeType === 11 ? cur.parentNode : null);
+      let childSeg = cTag;
+      if (sibContainer && sibContainer.children) {{
+        let sameTag = 0;
+        let typeIdx = 0;
+        let childIdx = 0;
+        for (let i = 0; i < sibContainer.children.length; i++) {{
+          const sib = sibContainer.children[i];
+          if (sib === cur) childIdx = i + 1;
+          if (sib.tagName === cur.tagName) {{
+            sameTag++;
+            if (sib === cur) typeIdx = sameTag;
+          }}
+        }}
+        if (sameTag > 1 && typeIdx > 0) seg += ":nth-of-type(" + typeIdx + ")";
+        if (sibContainer.children.length > 1 && childIdx > 0) childSeg += ":nth-child(" + childIdx + ")";
+      }}
+      parts.unshift(seg);
+      nthChildParts.unshift(childSeg);
+      const candidate = parts.join(" > ");
+      if (isUnique(candidate, scope)) return candidate.slice(0, 512);
+      const childCandidate = nthChildParts.join(" > ");
+      if (isUnique(childCandidate, scope)) return childCandidate.slice(0, 512);
+      if (!parent || cur.parentNode === scope) break;
+      cur = parent;
+    }}
+    const finalCand = parts.join(" > ");
+    if (isUnique(finalCand, scope)) return finalCand.slice(0, 512);
+    const finalChildCand = nthChildParts.join(" > ");
+    if (isUnique(finalChildCand, scope)) return finalChildCand.slice(0, 512);
+    return (finalCand || shortSel(node)).slice(0, 512);
+  }};
+
+  const getRole = (node) => {{
+    const explicit = cleanStr(safeAttr(node, "role"), 48).toLowerCase();
+    if (explicit) return explicit;
+    const tag = safeTag(node);
+    if (tag === "a" && node.hasAttribute && node.hasAttribute("href")) return "link";
+    if (tag === "button") return "button";
+    if (tag === "textarea") return "textbox";
+    if (tag === "select") return (node.hasAttribute("multiple") || Number(safeAttr(node, "size")) > 1) ? "listbox" : "combobox";
+    if (tag === "input") {{
+      const t = cleanStr(safeAttr(node, "type"), 24).toLowerCase() || "text";
+      if (t === "checkbox") return "checkbox";
+      if (t === "radio") return "radio";
+      if (t === "range") return "slider";
+      if (t === "number") return "spinbutton";
+      if (t === "search") return "searchbox";
+      if (t === "button" || t === "submit" || t === "reset" || t === "image") return "button";
+      if (t === "hidden") return "";
+      return "textbox";
+    }}
+    if (tag === "img") return "img";
+    if (/^h[1-6]$/.test(tag)) return "heading";
+    if (tag === "nav") return "navigation";
+    if (tag === "main") return "main";
+    if (tag === "header") return "banner";
+    if (tag === "footer") return "contentinfo";
+    if (tag === "aside") return "complementary";
+    if (tag === "form") return "form";
+    if (tag === "ul" || tag === "ol") return "list";
+    if (tag === "li") return "listitem";
+    if (tag === "table") return "table";
+    if (tag === "tr") return "row";
+    if (tag === "td") return "cell";
+    if (tag === "th") return "columnheader";
+    if (tag === "dialog") return "dialog";
+    if (tag === "progress") return "progressbar";
+    if (tag === "section" && (safeAttr(node, "aria-label") || safeAttr(node, "aria-labelledby"))) return "region";
+    return "";
+  }};
+
+  const getText = (node) => {{
+    if (!node) return "";
+    if (isSensitiveInput(node)) return "";
+    const tag = safeTag(node);
+    if (tag === "input") {{
+      const v = cleanStr(node.value || safeAttr(node, "value") || safeAttr(node, "placeholder") || safeAttr(node, "aria-label") || "", 160);
+      return sanitizeFreeText(v);
+    }}
+    if (tag === "textarea") {{
+      const v = cleanStr(node.value || safeAttr(node, "placeholder") || safeAttr(node, "aria-label") || "", 160);
+      return sanitizeFreeText(v);
+    }}
+    if (tag === "select") {{
+      const opt = (node.selectedOptions && node.selectedOptions[0])
+        || (typeof node.selectedIndex === "number" && node.options ? node.options[node.selectedIndex] : null);
+      return sanitizeFreeText(cleanStr((opt && (opt.text || opt.textContent)) || safeAttr(node, "aria-label") || "", 160));
+    }}
+    if (tag === "img") {{
+      return cleanStr(safeAttr(node, "alt") || safeAttr(node, "title") || safeAttr(node, "aria-label") || "", 160);
+    }}
+    if (tag === "svg") {{
+      let titleText = "";
+      try {{
+        const titleEl = typeof node.querySelector === "function" ? node.querySelector("title") : null;
+        if (titleEl) titleText = titleEl.textContent || "";
+      }} catch (_) {{}}
+      return cleanStr(titleText || safeAttr(node, "aria-label") || "", 160);
+    }}
+    const inner = typeof node.innerText === "string" ? node.innerText : (node.textContent || "");
+    const aria = safeAttr(node, "aria-label");
+    return sanitizeFreeText(cleanStr(inner || aria || "", 160));
+  }};
+
+  const getAccessibleName = (node, doc) => {{
+    const ariaLabel = cleanStr(safeAttr(node, "aria-label"), 160);
+    if (ariaLabel) return ariaLabel;
+    const labelledBy = cleanStr(safeAttr(node, "aria-labelledby"), 160);
+    if (labelledBy) {{
+      const root = (node.getRootNode && node.getRootNode()) || doc;
+      const parts = [];
+      for (const lid of labelledBy.split(/\s+/)) {{
+        if (!lid) continue;
+        let ref = null;
+        try {{
+          ref = typeof root.getElementById === "function" ? root.getElementById(lid) : doc.getElementById(lid);
+        }} catch (_) {{}}
+        if (ref) {{
+          const t = cleanStr(ref.innerText ?? ref.textContent ?? "", 80);
+          if (t) parts.push(t);
+        }}
+      }}
+      if (parts.length > 0) return cleanStr(parts.join(" "), 160);
+    }}
+    const tag = safeTag(node);
+    const id = cleanStr(safeAttr(node, "id"), 64);
+    if (id && (tag === "input" || tag === "select" || tag === "textarea" || tag === "button")) {{
+      const root = (node.getRootNode && node.getRootNode()) || doc;
+      try {{
+        const lbl = root.querySelector('label[for="' + attrEsc(id) + '"]');
+        if (lbl) {{
+          const lt = cleanStr(lbl.innerText ?? lbl.textContent ?? "", 160);
+          if (lt) return lt;
+        }}
+      }} catch (_) {{}}
+    }}
+    if ((tag === "input" || tag === "select" || tag === "textarea") && typeof node.closest === "function") {{
+      const parentLbl = node.closest("label");
+      if (parentLbl) {{
+        const lt = cleanStr(parentLbl.innerText ?? parentLbl.textContent ?? "", 160);
+        if (lt) return lt;
+      }}
+    }}
+    const alt = cleanStr(safeAttr(node, "alt"), 160);
+    if (alt) return alt;
+    const title = cleanStr(safeAttr(node, "title"), 160);
+    if (title) return title;
+    return getText(node);
+  }};
+
+  const sanitizeAttrVal = (name, raw) => {{
+    const val = cleanStr(raw, 256);
+    if (!val) return "";
+    if (/^(data|blob):/i.test(val)) return "[redacted]";
+    if (/^eyJ[A-Za-z0-9_-]{{10,}}\.[A-Za-z0-9_-]{{10,}}/.test(val)) return "[redacted]";
+    if ((name === "href" || name === "src" || /^https?:\/\//i.test(val) || val.includes("?"))
+      && /[?&](?:token|secret|key|auth|password|sig|signature|access_token|api_key)=/i.test(val)) {{
+      return val.replace(/([?&](?:token|secret|key|auth|password|sig|signature|access_token|api_key)=)[^&#]*/gi, "$1[redacted]").slice(0, 160);
+    }}
+    if (val.length > 96 && !/\s/.test(val) && !/^https?:\/\//i.test(val) && !val.startsWith("/")) {{
+      return val.slice(0, 32) + "...[truncated]";
+    }}
+    return val.slice(0, 160);
+  }};
+
+  const ALLOWED_ATTRS = [
+    "type", "name", "href", "src", "alt", "title", "placeholder",
+    "aria-label", "aria-labelledby", "aria-expanded", "aria-selected",
+    "aria-checked", "aria-disabled", "aria-current", "aria-controls",
+    "role", "data-testid", "data-test-id", "data-cy", "data-test",
+    "data-slot", "data-state", "data-component",
+    "data-astro-source-file", "data-astro-source-loc", "data-source",
+    "for", "disabled", "checked", "selected", "readonly", "value"
+  ];
+  const BOOL_ATTRS = new Set(["disabled", "checked", "selected", "readonly"]);
+
+  const getAttributes = (node) => {{
+    if (!node || typeof node.hasAttribute !== "function") return [];
+    const sensitive = isSensitiveInput(node);
+    const out = [];
+    for (const name of ALLOWED_ATTRS) {{
+      if (out.length >= 16) break;
+      if (name === "value" && sensitive) continue;
+      if (!node.hasAttribute(name)) continue;
+      const raw = safeAttr(node, name);
+      if (BOOL_ATTRS.has(name)) {{
+        out.push({{ name, value: cleanStr(raw, 32) || "true" }});
+      }} else {{
+        const val = sanitizeAttrVal(name, raw);
+        if (val) out.push({{ name, value: val }});
+      }}
+    }}
+    return out;
+  }};
+
+  // Frame chain & coordinate transforms across scaled/nested same-origin iframes.
+  const topFrame = {{
+    doc: document,
+    win: window,
+    iframeEl: null,
+    parentFrame: null,
+    offX: 0,
+    offY: 0,
+    scaleX: 1,
+    scaleY: 1,
+    frameUrl: ""
+  }};
+  const frameChain = [topFrame];
+  const docToFrame = new Map();
+  docToFrame.set(document, topFrame);
+
+  const childFrameFromIframe = (iframeEl, parentFrame) => {{
+    let childDoc = null;
+    let childWin = null;
+    try {{
+      childDoc = iframeEl.contentDocument;
+      childWin = iframeEl.contentWindow;
+      if (!childDoc || !childWin || typeof childWin.location?.href !== "string") return null;
+    }} catch (_) {{
+      return null;
+    }}
+    const existing = docToFrame.get(childDoc);
+    if (existing) return existing;
+    const fRect = iframeEl.getBoundingClientRect();
+    const fcs = parentFrame.win.getComputedStyle ? parentFrame.win.getComputedStyle(iframeEl) : null;
+    const layoutW = Number(iframeEl.offsetWidth) || fRect.width || 1;
+    const layoutH = Number(iframeEl.offsetHeight) || fRect.height || 1;
+    const effX = layoutW > 0 ? (fRect.width / layoutW) : 1;
+    const effY = layoutH > 0 ? (fRect.height / layoutH) : 1;
+    const bL = fcs ? (parseFloat(fcs.borderLeftWidth) || 0) : 0;
+    const bR = fcs ? (parseFloat(fcs.borderRightWidth) || 0) : 0;
+    const pL = fcs ? (parseFloat(fcs.paddingLeft) || 0) : 0;
+    const pR = fcs ? (parseFloat(fcs.paddingRight) || 0) : 0;
+    const bT = fcs ? (parseFloat(fcs.borderTopWidth) || 0) : 0;
+    const bB = fcs ? (parseFloat(fcs.borderBottomWidth) || 0) : 0;
+    const pT = fcs ? (parseFloat(fcs.paddingTop) || 0) : 0;
+    const pB = fcs ? (parseFloat(fcs.paddingBottom) || 0) : 0;
+    const contentLeft = fRect.left + (bL + pL) * effX;
+    const contentTop = fRect.top + (bT + pT) * effY;
+    const contentW = Math.max(0, fRect.width - (bL + bR + pL + pR) * effX);
+    const contentH = Math.max(0, fRect.height - (bT + bB + pT + pB) * effY);
+    const cw = Number(childWin.innerWidth || contentW || 0);
+    const ch = Number(childWin.innerHeight || contentH || 0);
+    const localScaleX = (cw > 0 && contentW > 0) ? (contentW / cw) : (effX > 0 ? effX : 1);
+    const localScaleY = (ch > 0 && contentH > 0) ? (contentH / ch) : (effY > 0 ? effY : 1);
+    const safeScaleX = (Number.isFinite(localScaleX) && localScaleX > 0) ? localScaleX : 1;
+    const safeScaleY = (Number.isFinite(localScaleY) && localScaleY > 0) ? localScaleY : 1;
+    let fUrl = "";
+    try {{ fUrl = sanitizeUrl(String(childWin.location.href || "")); }} catch (_) {{}}
+    const childFrame = {{
+      doc: childDoc,
+      win: childWin,
+      iframeEl,
+      parentFrame,
+      offX: parentFrame.offX + contentLeft * parentFrame.scaleX,
+      offY: parentFrame.offY + contentTop * parentFrame.scaleY,
+      scaleX: parentFrame.scaleX * safeScaleX,
+      scaleY: parentFrame.scaleY * safeScaleY,
+      contentLeft,
+      contentTop,
+      contentW,
+      contentH,
+      localScaleX: safeScaleX,
+      localScaleY: safeScaleY,
+      frameUrl: fUrl
+    }};
+    docToFrame.set(childDoc, childFrame);
+    return childFrame;
+  }};
+
+  let curFrame = topFrame;
+  const frameForNode = (node) => {{
+    const od = node && (node.nodeType === 9 ? node : node.ownerDocument);
+    if (od && docToFrame.has(od)) return docToFrame.get(od);
+    return curFrame;
+  }};
+
+  const makeRect = (node, frame) => {{
+    const f = frame || frameForNode(node);
+    const box = node.getBoundingClientRect();
+    return {{
+      x: (Number(box.left) || 0) * f.scaleX + f.offX,
+      y: (Number(box.top) || 0) * f.scaleY + f.offY,
+      width: Math.max(0, (Number(box.width) || 0) * f.scaleX),
+      height: Math.max(0, (Number(box.height) || 0) * f.scaleY)
+    }};
+  }};
+
+  const getShadowInfo = (node) => {{
+    const hosts = [];
+    let cur = node;
+    while (cur) {{
+      const root = cur.getRootNode ? cur.getRootNode() : null;
+      if (root && root.nodeType === 11 && root.host) {{
+        hosts.unshift(shortSel(root.host));
+        cur = root.host;
+      }} else {{
+        break;
+      }}
+    }}
+    return {{
+      inShadowDom: hosts.length > 0,
+      shadowHost: cleanStr(hosts.join(" >> "), 256)
+    }};
+  }};
+
+  const isCrossOriginIframeEl = (node) => {{
+    if (!node || safeTag(node) !== "iframe") return false;
+    try {{
+      const cd = node.contentDocument;
+      const cw = node.contentWindow;
+      return !(cd && cw && typeof cw.location?.href === "string");
+    }} catch (_) {{
+      return true;
+    }}
+  }};
+
+  const makeNodeSummary = (node, frame) => {{
+    const f = frame || frameForNode(node);
+    const sh = getShadowInfo(node);
+    const ncs = f.win.getComputedStyle ? f.win.getComputedStyle(node) : null;
+    const t = safeTag(node);
+    let isInIframe = f !== topFrame;
+    let nFrameUrl = isInIframe ? f.frameUrl : "";
+    if (!isInIframe && t === "iframe" && isCrossOriginIframeEl(node)) {{
+      isInIframe = true;
+      nFrameUrl = sanitizeUrl(safeAttr(node, "src"));
+    }}
+    return {{
+      selector: uniqueSel(node, f.doc),
+      short_selector: shortSel(node),
+      tag: t,
+      id: cleanStr(safeAttr(node, "id"), 64),
+      classes: getClasses(node),
+      test_id: getTestId(node),
+      role: getRole(node),
+      text: getText(node).slice(0, 120),
+      rect: makeRect(node, f),
+      in_shadow_dom: sh.inShadowDom,
+      shadow_host: sh.shadowHost,
+      in_iframe: isInIframe,
+      frame_url: nFrameUrl,
+      pointer_events_none: !!(ncs && ncs.pointerEvents === "none")
+    }};
+  }};
+
+  const getParentEl = (node) => {{
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const root = node.getRootNode ? node.getRootNode() : null;
+    if (root && root.nodeType === 11 && root.host) return root.host;
+    const od = node.ownerDocument;
+    if (od && node === od.documentElement && docToFrame.has(od)) {{
+      const f = docToFrame.get(od);
+      if (f && f.iframeEl) return f.iframeEl;
+    }}
+    return null;
+  }};
+
+  const deepContains = (container, target) => {{
+    if (!container || !target) return false;
+    if (container === target) return true;
+    let cur = target;
+    while (cur) {{
+      if (cur === container) return true;
+      cur = getParentEl(cur);
+    }}
+    return false;
+  }};
+
+  const collectFromRoot = (root, x, y, depth, seen, out) => {{
+    if (!root || depth > 8) return;
+    let items = [];
+    try {{
+      if (typeof root.elementsFromPoint === "function") items = Array.from(root.elementsFromPoint(x, y) || []);
+      else if (typeof root.elementFromPoint === "function") {{
+        const one = root.elementFromPoint(x, y);
+        if (one) items = [one];
+      }}
+    }} catch (_) {{}}
+    for (const item of items) {{
+      if (!item || item.nodeType !== 1 || seen.has(item)) continue;
+      if (item.shadowRoot && depth < 8) collectFromRoot(item.shadowRoot, x, y, depth + 1, seen, out);
+      if (!seen.has(item)) {{
+        seen.add(item);
+        out.push(item);
+      }}
+    }}
+  }};
+
+  // Collect all reachable same-origin frames + shadow roots for query / selector modes.
+  const collectAllFrames = () => {{
+    const frames = [topFrame];
+    const queue = [{{ frame: topFrame, depth: 0 }}];
+    const visitedRoots = new Set();
+    while (queue.length > 0 && frames.length < 32) {{
+      const item = queue.shift();
+      if (item.depth >= 4) continue;
+      const walkForIframes = (rootNode) => {{
+        if (!rootNode || visitedRoots.has(rootNode)) return;
+        visitedRoots.add(rootNode);
+        let iframes = [];
+        try {{ iframes = Array.from(rootNode.querySelectorAll ? rootNode.querySelectorAll("iframe") : []); }} catch (_) {{}}
+        for (const ifr of iframes) {{
+          if (frames.length >= 32) break;
+          const cf = childFrameFromIframe(ifr, item.frame);
+          if (cf) {{
+            frames.push(cf);
+            queue.push({{ frame: cf, depth: item.depth + 1 }});
+          }}
+        }}
+        let walker = null;
+        try {{
+          const start = rootNode.body || rootNode.documentElement || rootNode;
+          walker = item.frame.doc.createTreeWalker(start, 1);
+          let cur = start.nodeType === 1 ? start : walker.nextNode();
+          let count = 0;
+          while (cur && count < 1000) {{
+            count++;
+            if (cur.shadowRoot) walkForIframes(cur.shadowRoot);
+            cur = walker.nextNode();
+          }}
+        }} catch (_) {{}}
+      }};
+      walkForIframes(item.frame.doc);
+    }}
+    return frames;
+  }};
+
+  const collectRootContextsInFrame = (frame, maxContexts) => {{
+    const ctxs = [];
+    const seenRoots = new Set();
+    const visitRoot = (rootNode, shadowHostStr) => {{
+      if (!rootNode || seenRoots.has(rootNode) || ctxs.length >= maxContexts) return;
+      seenRoots.add(rootNode);
+      ctxs.push({{ root: rootNode, doc: frame.doc, frame, shadowHost: shadowHostStr }});
+      try {{
+        const start = (rootNode.nodeType === 9 ? (rootNode.body || rootNode.documentElement) : rootNode);
+        if (!start) return;
+        const walker = frame.doc.createTreeWalker(start, 1);
+        let cur = start.nodeType === 1 ? start : walker.nextNode();
+        let visited = 0;
+        while (cur && visited < 1500 && ctxs.length < maxContexts) {{
+          visited++;
+          if (cur.shadowRoot) {{
+            const nextHost = shadowHostStr ? (shadowHostStr + " >> " + shortSel(cur)) : shortSel(cur);
+            visitRoot(cur.shadowRoot, cleanStr(nextHost, 256));
+          }}
+          cur = walker.nextNode();
+        }}
+      }} catch (_) {{}}
+    }};
+    visitRoot(frame.doc, "");
+    return ctxs;
+  }};
+
+  const frameMatchesFilter = (frame) => {{
+    if (!reqFrameUrl) return true;
+    if (frame === topFrame) return reqFrameUrl === topUrl || reqFrameUrl === "";
+    return frame.frameUrl === reqFrameUrl;
+  }};
+
+  let el = null;
+  let stackEls = [];
+  let clampedStackIdx = 0;
+  let matchNodes = [];
+  let actualAncestorDepth = 0;
+
+  if (reqQuery) {{
+    // Query mode: search top document, open shadow roots, and same-origin iframes (<= 3000 elements).
+    const frames = collectAllFrames();
+    const isRoleQuery = reqQuery.startsWith("@");
+    const roleTarget = isRoleQuery ? reqQuery.slice(1).trim().toLowerCase() : "";
+    const qLower = reqQuery.toLowerCase();
+    const matchedMap = new Map();
+    let visitedTotal = 0;
+    let orderIdx = 0;
+
+    for (const frame of frames) {{
+      if (visitedTotal >= 3000) break;
+      if (!frameMatchesFilter(frame)) continue;
+      const ctxs = collectRootContextsInFrame(frame, 128);
+      for (const ctx of ctxs) {{
+        if (visitedTotal >= 3000) break;
+        if (reqShadowHost && ctx.shadowHost !== reqShadowHost) continue;
+        const cssHits = new Set();
+        if (!isRoleQuery) {{
+          try {{
+            for (const m of ctx.root.querySelectorAll(reqQuery)) {{
+              if (m && m.nodeType === 1) cssHits.add(m);
+            }}
+          }} catch (_) {{}}
+        }}
+        try {{
+          const start = (ctx.root.nodeType === 9 ? (ctx.root.body || ctx.root.documentElement) : ctx.root);
+          if (!start) continue;
+          const walker = frame.doc.createTreeWalker(start, 1);
+          let node = start.nodeType === 1 ? start : walker.nextNode();
+          while (node && visitedTotal < 3000) {{
+            visitedTotal++;
+            const t = safeTag(node);
+            if (t !== "html" && t !== "head" && t !== "script" && t !== "style" && t !== "meta" && t !== "link" && t !== "noscript") {{
+              let isCss = cssHits.has(node);
+              let isHit = isCss;
+              let isExactRole = false;
+              if (!isHit && isRoleQuery) {{
+                if (roleTarget && getRole(node) === roleTarget) {{
+                  isHit = true;
+                  isExactRole = true;
+                }}
+              }} else if (!isHit) {{
+                const idVal = cleanStr(safeAttr(node, "id"), 64).toLowerCase();
+                const tidVal = getTestId(node).toLowerCase();
+                const roleVal = getRole(node).toLowerCase();
+                const clsHit = getClasses(node).some((c) => c.toLowerCase().includes(qLower));
+                const txtVal = getText(node).toLowerCase();
+                const accVal = getAccessibleName(node, frame.doc).toLowerCase();
+                if (
+                  t.includes(qLower)
+                  || idVal.includes(qLower)
+                  || tidVal.includes(qLower)
+                  || roleVal.includes(qLower)
+                  || clsHit
+                  || txtVal.includes(qLower)
+                  || accVal.includes(qLower)
+                ) {{
+                  isHit = true;
+                }}
+              }}
+              if (isHit && !matchedMap.has(node)) {{
+                const ncs = frame.win.getComputedStyle ? frame.win.getComputedStyle(node) : null;
+                const r = makeRect(node, frame);
+                const vis = (!ncs || (ncs.display !== "none" && ncs.visibility !== "hidden" && ncs.opacity !== "0"))
+                  && r.width > 0 && r.height > 0;
+                const inVp = vis && r.x + r.width > 0 && r.y + r.height > 0 && r.x < vw && r.y < vh;
+                matchedMap.set(node, {{
+                  node,
+                  frame,
+                  inVp,
+                  vis,
+                  exact: isCss || isExactRole,
+                  order: orderIdx++
+                }});
+              }}
+            }}
+            node = walker.nextNode();
+          }}
+        }} catch (_) {{}}
+      }}
+    }}
+
+    const sortedMatches = Array.from(matchedMap.values()).sort((a, b) => {{
+      if (a.inVp !== b.inVp) return a.inVp ? -1 : 1;
+      if (a.vis !== b.vis) return a.vis ? -1 : 1;
+      if (a.exact !== b.exact) return a.exact ? -1 : 1;
+      return a.order - b.order;
+    }}).slice(0, 20);
+
+    if (sortedMatches.length === 0) return JSON.stringify(null);
+    matchNodes = sortedMatches;
+    clampedStackIdx = Math.min(Math.max(0, reqStackIdx), sortedMatches.length - 1);
+    const chosen = sortedMatches[clampedStackIdx];
+    el = chosen.node;
+    curFrame = chosen.frame;
+    for (let d = 0; d < reqAncestorDepth; d++) {{
+      const p = getParentEl(el);
+      if (!p || p.nodeType !== 1) break;
+      el = p;
+      actualAncestorDepth++;
+    }}
+    curFrame = frameForNode(el);
+    stackEls = [el];
+  }} else if (reqSelector) {{
+    // Direct selector mode: locate element (scoped to frame_url / shadow_host when provided).
+    const frames = collectAllFrames();
+    let foundNode = null;
+    let foundFrame = null;
+    for (const frame of frames) {{
+      if (!frameMatchesFilter(frame)) continue;
+      const ctxs = collectRootContextsInFrame(frame, 128);
+      for (const ctx of ctxs) {{
+        if (reqShadowHost && ctx.shadowHost !== reqShadowHost) continue;
+        try {{
+          const hit = ctx.root.querySelector(reqSelector);
+          if (hit && hit.nodeType === 1) {{
+            foundNode = hit;
+            foundFrame = frame;
+            break;
+          }}
+        }} catch (_) {{}}
+      }}
+      if (foundNode) break;
+    }}
+    if (!foundNode) return JSON.stringify(null);
+    el = foundNode;
+    curFrame = foundFrame;
+    for (let d = 0; d < reqAncestorDepth; d++) {{
+      const p = getParentEl(el);
+      if (!p || p.nodeType !== 1) break;
+      el = p;
+      actualAncestorDepth++;
+    }}
+    curFrame = frameForNode(el);
+    clampedStackIdx = 0;
+    stackEls = [el];
+  }} else {{
+    // Point hit-test mode:
+    // 1. Pierce up to 4 nested same-origin iframes using elementsFromPoint so pointer-events:none overlays don't block piercing.
+    let lx = px;
+    let ly = py;
+    for (let f = 0; f < 4; f++) {{
+      const pSeen = new Set();
+      const pList = [];
+      collectFromRoot(curFrame.doc, lx, ly, 0, pSeen, pList);
+      const hit = pList.find((n) => safeTag(n) !== "html") || pList[0] || null;
+      if (!hit || safeTag(hit) !== "iframe") break;
+      const childFrame = childFrameFromIframe(hit, curFrame);
+      if (!childFrame) break;
+      const nlx = (lx - childFrame.contentLeft) / childFrame.localScaleX;
+      const nly = (ly - childFrame.contentTop) / childFrame.localScaleY;
+      const fw = Number(childFrame.win.innerWidth || childFrame.contentW || 0);
+      const fh = Number(childFrame.win.innerHeight || childFrame.contentH || 0);
+      if (nlx < 0 || nly < 0 || nlx >= fw || nly >= fh) break;
+      lx = nlx;
+      ly = nly;
+      frameChain.push(childFrame);
+      curFrame = childFrame;
+    }}
+
+    // 2. Collect elementsFromPoint stack in curFrame (piercing shadowRoots <= 8).
+    const seen = new Set();
+    const rawList = [];
+    collectFromRoot(curFrame.doc, lx, ly, 0, seen, rawList);
+
+    const meaningful = rawList.filter((node) => {{
+      const t = safeTag(node);
+      if (t === "html") return false;
+      const r = makeRect(node, curFrame);
+      if (r.width <= 0 || r.height <= 0) return false;
+      if (r.x + r.width < 0 || r.y + r.height < 0 || r.x > vw || r.y > vh) return false;
+      return true;
+    }});
+    const baseHits = meaningful.length > 0 ? meaningful : rawList;
+
+    // 3. Bounded geometric hit-test pass for pointer-events:none & disabled elements (max 2500 visited).
+    const geomHits = [];
+    let geomVisited = 0;
+    const walkGeom = (rootNode) => {{
+      if (!rootNode || geomVisited >= 2500) return;
+      try {{
+        const walker = curFrame.doc.createTreeWalker(rootNode, 1);
+        let cur = rootNode.nodeType === 1 ? rootNode : walker.nextNode();
+        while (cur && geomVisited < 2500) {{
+          geomVisited++;
+          if (cur.nodeType === 1) {{
+            const t = safeTag(cur);
+            if (t !== "html" && t !== "head" && t !== "script" && t !== "style" && t !== "meta" && t !== "link" && t !== "noscript") {{
+              const c = curFrame.win.getComputedStyle ? curFrame.win.getComputedStyle(cur) : null;
+              const hidden = c && (c.display === "none" || c.visibility === "hidden");
+              if (!hidden) {{
+                const isPeNone = !!(c && c.pointerEvents === "none");
+                const isDisabled = cur.hasAttribute && cur.hasAttribute("disabled");
+                if (isPeNone || isDisabled) {{
+                  const br = cur.getBoundingClientRect();
+                  if (br.width > 0 && br.height > 0 && lx >= br.left && lx <= br.right && ly >= br.top && ly <= br.bottom) {{
+                    geomHits.push({{ node: cur, area: br.width * br.height }});
+                  }}
+                }}
+              }}
+            }}
+            if (cur.shadowRoot && geomVisited < 2500) walkGeom(cur.shadowRoot);
+          }}
+          cur = walker.nextNode();
+        }}
+      }} catch (_) {{}}
+    }};
+    walkGeom(curFrame.doc.body || curFrame.doc.documentElement);
+    geomHits.sort((a, b) => a.area - b.area);
+
+    const el0 = baseHits[0] || (geomHits[0] ? geomHits[0].node : null);
+    if (!el0) return JSON.stringify(null);
+
+    // 4. Prioritize stack (cap 12): (a) el0, (b) geom pointer-events:none/disabled hits,
+    //    (c) cross-branch overlapping elements, (d) remaining container layers.
+    const stackSeen = new Set();
+    const pushStack = (node) => {{
+      if (!node || stackSeen.has(node) || stackEls.length >= 12) return;
+      stackSeen.add(node);
+      stackEls.push(node);
+    }};
+    pushStack(el0);
+    for (const g of geomHits) {{
+      if (stackEls.length >= 12) break;
+      pushStack(g.node);
+    }}
+    for (const node of baseHits) {{
+      if (stackEls.length >= 12) break;
+      if (stackSeen.has(node)) continue;
+      if (!deepContains(node, el0) && !deepContains(el0, node)) pushStack(node);
+    }}
+    for (const node of baseHits) {{
+      if (stackEls.length >= 12) break;
+      pushStack(node);
+    }}
+
+    clampedStackIdx = Math.min(Math.max(0, reqStackIdx), Math.max(0, stackEls.length - 1));
+    el = stackEls[clampedStackIdx];
+    if (!el) return JSON.stringify(null);
+
+    // 5. Walk up ancestor_depth parents (crossing shadow hosts and iframe boundaries).
+    for (let d = 0; d < reqAncestorDepth; d++) {{
+      const parent = getParentEl(el);
+      if (!parent || parent.nodeType !== 1) break;
+      el = parent;
+      actualAncestorDepth++;
+    }}
+    curFrame = frameForNode(el);
   }}
-  const aria = typeof el.getAttribute === "function" ? (el.getAttribute("aria-label") || "") : "";
-  const inner = typeof el.innerText === "string" ? el.innerText : (el.textContent || "");
-  const text = String(inner || aria || "").replace(/\s+/g, " ").trim().slice(0, 200);
-  const box = el.getBoundingClientRect();
-  return JSON.stringify({{
-    selector,
-    tag,
-    id: rawId,
-    classes,
-    text,
-    url: String(location.href || "").slice(0, 2048),
-    rect: {{
-      x: Number(box.left) || 0,
-      y: Number(box.top) || 0,
-      width: Math.max(0, Number(box.width) || 0),
-      height: Math.max(0, Number(box.height) || 0)
+
+  // Shadow DOM & iframe status of final target `el`.
+  const shInfo = getShadowInfo(el);
+  const inShadowDom = shInfo.inShadowDom;
+  const shadowHost = shInfo.shadowHost;
+  let inIframe = curFrame !== topFrame;
+  let frameUrl = inIframe ? curFrame.frameUrl : "";
+  if (!inIframe && safeTag(el) === "iframe" && isCrossOriginIframeEl(el)) {{
+    inIframe = true;
+    frameUrl = sanitizeUrl(safeAttr(el, "src"));
+  }}
+
+  // Collect up to 10 closest-first ancestors (crossing shadow & iframe boundaries).
+  const ancestors = [];
+  let anc = getParentEl(el);
+  while (anc && anc.nodeType === 1 && ancestors.length < 10) {{
+    ancestors.push(makeNodeSummary(anc, frameForNode(anc)));
+    anc = getParentEl(anc);
+  }}
+
+  // Direct visible children (<= 12, including open shadowRoot children).
+  const isVisibleNode = (node) => {{
+    if (!node || node.nodeType !== 1) return false;
+    const t = safeTag(node);
+    if (t === "script" || t === "style" || t === "meta" || t === "link" || t === "noscript") return false;
+    const nf = frameForNode(node);
+    const ncs = nf.win.getComputedStyle ? nf.win.getComputedStyle(node) : null;
+    if (ncs && (ncs.display === "none" || ncs.visibility === "hidden")) return false;
+    const nr = node.getBoundingClientRect();
+    return nr.width > 0 && nr.height > 0;
+  }};
+  const children = [];
+  const seenKids = new Set();
+  const pushKids = (col) => {{
+    if (!col) return;
+    for (let i = 0; i < col.length && children.length < 12; i++) {{
+      const kid = col[i];
+      if (!seenKids.has(kid) && isVisibleNode(kid)) {{
+        seenKids.add(kid);
+        children.push(makeNodeSummary(kid, frameForNode(kid)));
+      }}
+    }}
+  }};
+  if (el.shadowRoot) pushKids(el.shadowRoot.children);
+  pushKids(el.children);
+
+  // Nearest visible previous/next siblings.
+  let prevSibling = null;
+  let ps = el.previousElementSibling;
+  while (ps) {{
+    if (isVisibleNode(ps)) {{ prevSibling = makeNodeSummary(ps, frameForNode(ps)); break; }}
+    ps = ps.previousElementSibling;
+  }}
+  let nextSibling = null;
+  let ns = el.nextElementSibling;
+  while (ns) {{
+    if (isVisibleNode(ns)) {{ nextSibling = makeNodeSummary(ns, frameForNode(ns)); break; }}
+    ns = ns.nextElementSibling;
+  }}
+
+  // Nearest interactive ancestor within 5 levels when target itself is non-interactive.
+  const INTERACTIVE_ROLES = new Set(["button", "link", "tab", "menuitem", "option", "switch", "checkbox", "radio"]);
+  const isInteractive = (node) => {{
+    if (!node || node.nodeType !== 1) return false;
+    const t = safeTag(node);
+    if (t === "button" || t === "label" || t === "summary" || t === "input" || t === "select" || t === "textarea") return true;
+    if (t === "a" && node.hasAttribute && node.hasAttribute("href")) return true;
+    const r = cleanStr(safeAttr(node, "role"), 48).toLowerCase();
+    return INTERACTIVE_ROLES.has(r);
+  }};
+  let interactiveAncestor = null;
+  if (!isInteractive(el)) {{
+    let ia = getParentEl(el);
+    for (let lvl = 0; ia && ia.nodeType === 1 && lvl < 5; lvl++) {{
+      if (isInteractive(ia)) {{
+        interactiveAncestor = makeNodeSummary(ia, frameForNode(ia));
+        break;
+      }}
+      ia = getParentEl(ia);
+    }}
+  }}
+
+  // Box model & computed styles.
+  const cs = curFrame.win.getComputedStyle ? curFrame.win.getComputedStyle(el) : null;
+  const pointerEventsNone = !!(cs && cs.pointerEvents === "none");
+  const num = (v) => {{
+    const n = parseFloat(v);
+    return Number.isFinite(n) ? n : 0;
+  }};
+  const boxModel = {{
+    margin: {{
+      top: cs ? num(cs.marginTop) : 0,
+      right: cs ? num(cs.marginRight) : 0,
+      bottom: cs ? num(cs.marginBottom) : 0,
+      left: cs ? num(cs.marginLeft) : 0
     }},
+    border: {{
+      top: cs ? Math.max(0, num(cs.borderTopWidth)) : 0,
+      right: cs ? Math.max(0, num(cs.borderRightWidth)) : 0,
+      bottom: cs ? Math.max(0, num(cs.borderBottomWidth)) : 0,
+      left: cs ? Math.max(0, num(cs.borderLeftWidth)) : 0
+    }},
+    padding: {{
+      top: cs ? Math.max(0, num(cs.paddingTop)) : 0,
+      right: cs ? Math.max(0, num(cs.paddingRight)) : 0,
+      bottom: cs ? Math.max(0, num(cs.paddingBottom)) : 0,
+      left: cs ? Math.max(0, num(cs.paddingLeft)) : 0
+    }}
+  }};
+  let borderStr = cs ? cleanStr(cs.border, 96) : "";
+  if (!borderStr && cs && cs.borderTopStyle && cs.borderTopStyle !== "none") {{
+    borderStr = cleanStr(cs.borderTopWidth + " " + cs.borderTopStyle + " " + cs.borderTopColor, 96);
+  }}
+  const styles = {{
+    display: cs ? cleanStr(cs.display, 64) : "",
+    position: cs ? cleanStr(cs.position, 64) : "",
+    color: cs ? cleanStr(cs.color, 96) : "",
+    background_color: cs ? cleanStr(cs.backgroundColor, 96) : "",
+    font_family: cs ? cleanStr(cs.fontFamily, 128) : "",
+    font_size: cs ? cleanStr(cs.fontSize, 64) : "",
+    font_weight: cs ? cleanStr(cs.fontWeight, 64) : "",
+    line_height: cs ? cleanStr(cs.lineHeight, 64) : "",
+    border_radius: cs ? cleanStr(cs.borderRadius, 64) : "",
+    border: borderStr,
+    gap: cs ? cleanStr(cs.gap, 64) : "",
+    flex_direction: cs ? cleanStr(cs.flexDirection, 64) : "",
+    justify_content: cs ? cleanStr(cs.justifyContent, 64) : "",
+    align_items: cs ? cleanStr(cs.alignItems, 64) : "",
+    grid_template_columns: cs ? cleanStr(cs.gridTemplateColumns, 96) : "",
+    overflow: cs ? cleanStr(cs.overflow, 64) : "",
+    z_index: cs ? cleanStr(cs.zIndex, 64) : "",
+    opacity: cs ? cleanStr(cs.opacity, 64) : ""
+  }};
+
+  // Sanitized HTML snippet (<= 240 chars).
+  const tag = safeTag(el);
+  const id = cleanStr(safeAttr(el, "id"), 64);
+  const classes = getClasses(el);
+  const attrs = getAttributes(el);
+  const text = getText(el);
+  const openParts = ["<" + tag];
+  if (id) openParts.push('id="' + id.replace(/"/g, "&quot;") + '"');
+  if (classes.length > 0) openParts.push('class="' + classes.join(" ").replace(/"/g, "&quot;") + '"');
+  for (const a of attrs) {{
+    if (a.name === "id" || a.name === "class") continue;
+    openParts.push(a.name + '="' + a.value.replace(/"/g, "&quot;") + '"');
+  }}
+  const VOID_TAGS = new Set(["area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"]);
+  let htmlSnippet = openParts.join(" ") + ">";
+  if (!VOID_TAGS.has(tag)) {{
+    const hasKids = el.children && el.children.length > 0;
+    const innerSnippet = hasKids ? (text ? text.slice(0, 60) + " ..." : "...") : text.slice(0, 80);
+    htmlSnippet += innerSnippet + "</" + tag + ">";
+  }}
+  if (htmlSnippet.length > 240) htmlSnippet = htmlSnippet.slice(0, 237) + "...";
+
+  return JSON.stringify({{
+    selector: uniqueSel(el, curFrame.doc),
+    short_selector: shortSel(el),
+    tag,
+    id,
+    classes,
+    test_id: getTestId(el),
+    role: getRole(el),
+    accessible_name: getAccessibleName(el, curFrame.doc),
+    text,
+    url: topUrl,
+    rect: makeRect(el, curFrame),
     viewport_width: vw,
-    viewport_height: vh
+    viewport_height: vh,
+    attributes: attrs,
+    box_model: boxModel,
+    styles,
+    html_snippet: htmlSnippet,
+    ancestors,
+    stack: stackEls.map((node) => makeNodeSummary(node, frameForNode(node))),
+    stack_index: clampedStackIdx,
+    ancestor_depth: actualAncestorDepth,
+    in_shadow_dom: inShadowDom,
+    shadow_host: shadowHost,
+    in_iframe: inIframe,
+    frame_url: frameUrl,
+    scroll_x: scrollX,
+    scroll_y: scrollY,
+    device_pixel_ratio: dpr,
+    pointer_events_none: pointerEventsNone,
+    children,
+    prev_sibling: prevSibling,
+    next_sibling: nextSibling,
+    interactive_ancestor: interactiveAncestor,
+    matches: matchNodes.map((m) => makeNodeSummary(m.node, m.frame))
   }});
 }})()"##
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RawElementRect {
-    #[serde(default)]
     x: f64,
-    #[serde(default)]
     y: f64,
-    #[serde(default)]
     width: f64,
-    #[serde(default)]
     height: f64,
 }
 
-#[derive(Deserialize)]
-struct RawElementPick {
-    #[serde(default)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawBoxSides {
+    top: f64,
+    right: f64,
+    bottom: f64,
+    left: f64,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawBoxModel {
+    margin: RawBoxSides,
+    border: RawBoxSides,
+    padding: RawBoxSides,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawElementAttr {
+    name: String,
+    value: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawComputedStyles {
+    display: String,
+    position: String,
+    color: String,
+    background_color: String,
+    font_family: String,
+    font_size: String,
+    font_weight: String,
+    line_height: String,
+    border_radius: String,
+    border: String,
+    gap: String,
+    flex_direction: String,
+    justify_content: String,
+    align_items: String,
+    grid_template_columns: String,
+    overflow: String,
+    z_index: String,
+    opacity: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawElementNode {
     selector: String,
-    #[serde(default)]
+    short_selector: String,
     tag: String,
-    #[serde(default)]
     id: String,
-    #[serde(default)]
     classes: Vec<String>,
-    #[serde(default)]
+    test_id: String,
+    role: String,
     text: String,
-    #[serde(default)]
+    rect: RawElementRect,
+    in_shadow_dom: bool,
+    shadow_host: String,
+    in_iframe: bool,
+    frame_url: String,
+    pointer_events_none: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawElementPick {
+    selector: String,
+    short_selector: String,
+    tag: String,
+    id: String,
+    classes: Vec<String>,
+    test_id: String,
+    role: String,
+    accessible_name: String,
+    text: String,
     url: String,
     rect: RawElementRect,
-    #[serde(default)]
     viewport_width: f64,
-    #[serde(default)]
     viewport_height: f64,
+    attributes: Vec<RawElementAttr>,
+    box_model: RawBoxModel,
+    styles: RawComputedStyles,
+    html_snippet: String,
+    ancestors: Vec<RawElementNode>,
+    stack: Vec<RawElementNode>,
+    stack_index: u32,
+    ancestor_depth: u32,
+    in_shadow_dom: bool,
+    shadow_host: String,
+    in_iframe: bool,
+    frame_url: String,
+    scroll_x: f64,
+    scroll_y: f64,
+    device_pixel_ratio: f64,
+    pointer_events_none: bool,
+    children: Vec<RawElementNode>,
+    prev_sibling: Option<RawElementNode>,
+    next_sibling: Option<RawElementNode>,
+    interactive_ancestor: Option<RawElementNode>,
+    matches: Vec<RawElementNode>,
 }
 
 fn finite_or_zero(val: f64) -> f64 {
@@ -343,6 +1650,241 @@ fn finite_or_zero(val: f64) -> f64 {
         val.clamp(-MAX_EXTENT, MAX_EXTENT)
     } else {
         0.0
+    }
+}
+
+fn sanitize_rect(raw: RawElementRect) -> BrowserElementRect {
+    BrowserElementRect {
+        x: finite_or_zero(raw.x),
+        y: finite_or_zero(raw.y),
+        width: finite_or_zero(raw.width).max(0.0),
+        height: finite_or_zero(raw.height).max(0.0),
+    }
+}
+
+fn sanitize_box_sides(raw: RawBoxSides, non_negative: bool) -> BrowserBoxSides {
+    let clamp = |v: f64| {
+        let f = finite_or_zero(v);
+        if non_negative {
+            f.max(0.0)
+        } else {
+            f
+        }
+    };
+    BrowserBoxSides {
+        top: clamp(raw.top),
+        right: clamp(raw.right),
+        bottom: clamp(raw.bottom),
+        left: clamp(raw.left),
+    }
+}
+
+fn sanitize_classes(raw: Vec<String>) -> Vec<String> {
+    raw.into_iter()
+        .take(8)
+        .map(|c| cap(c.trim(), 64))
+        .filter(|c| !c.is_empty())
+        .collect()
+}
+
+fn sanitize_element_node(raw: RawElementNode) -> BrowserElementNode {
+    let tag = cap(&raw.tag.trim().to_ascii_lowercase(), 48);
+    let tag = if tag.is_empty() {
+        "element".into()
+    } else {
+        tag
+    };
+    let selector = cap(raw.selector.trim(), 512);
+    BrowserElementNode {
+        selector: if selector.is_empty() {
+            tag.clone()
+        } else {
+            selector
+        },
+        short_selector: cap(raw.short_selector.trim(), 128),
+        tag,
+        id: cap(raw.id.trim(), 64),
+        classes: sanitize_classes(raw.classes),
+        test_id: cap(raw.test_id.trim(), 128),
+        role: cap(raw.role.trim(), 48),
+        text: cap(raw.text.trim(), 120),
+        rect: sanitize_rect(raw.rect),
+        in_shadow_dom: raw.in_shadow_dom,
+        shadow_host: cap(raw.shadow_host.trim(), 256),
+        in_iframe: raw.in_iframe,
+        frame_url: sanitize_url_string(raw.frame_url.trim(), MAX_URL_CHARS),
+        pointer_events_none: raw.pointer_events_none,
+    }
+}
+
+const ALLOWED_PICK_ATTRS: &[&str] = &[
+    "type",
+    "name",
+    "href",
+    "src",
+    "alt",
+    "title",
+    "placeholder",
+    "aria-label",
+    "aria-labelledby",
+    "aria-expanded",
+    "aria-selected",
+    "aria-checked",
+    "aria-disabled",
+    "aria-current",
+    "aria-controls",
+    "role",
+    "data-testid",
+    "data-test-id",
+    "data-cy",
+    "data-test",
+    "data-slot",
+    "data-state",
+    "data-component",
+    "data-astro-source-file",
+    "data-astro-source-loc",
+    "data-source",
+    "for",
+    "disabled",
+    "checked",
+    "selected",
+    "readonly",
+    "value",
+];
+
+fn contains_sensitive_token(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("cc-")
+}
+
+fn looks_like_jwt(val: &str) -> bool {
+    if !val.starts_with("eyJ") {
+        return false;
+    }
+    let Some(dot) = val.find('.') else {
+        return false;
+    };
+    dot >= 13 && val.len() > dot + 10
+}
+
+fn redact_sensitive_query_params(val: &str) -> String {
+    const SENSITIVE_KEYS: &[&str] = &[
+        "token=",
+        "secret=",
+        "key=",
+        "auth=",
+        "password=",
+        "sig=",
+        "signature=",
+        "access_token=",
+        "api_key=",
+    ];
+    let lower = val.to_ascii_lowercase();
+    if !SENSITIVE_KEYS.iter().any(|k| {
+        lower.contains(&format!("?{k}")) || lower.contains(&format!("&{k}"))
+    }) {
+        return val.to_owned();
+    }
+    let mut out = String::with_capacity(val.len());
+    let mut rest = val;
+    while let Some(sep_idx) = rest.find(['?', '&']) {
+        out.push_str(&rest[..=sep_idx]);
+        rest = &rest[sep_idx + 1..];
+        let next_amp = rest.find(['&', '#']).unwrap_or(rest.len());
+        let param = &rest[..next_amp];
+        let param_lower = param.to_ascii_lowercase();
+        if let Some(eq_idx) = param.find('=') {
+            let key_eq = &param_lower[..=eq_idx];
+            if SENSITIVE_KEYS.contains(&key_eq) {
+                out.push_str(&param[..=eq_idx]);
+                out.push_str("[redacted]");
+            } else {
+                out.push_str(param);
+            }
+        } else {
+            out.push_str(param);
+        }
+        rest = &rest[next_amp..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn sanitize_url_string(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:") || lower.starts_with("blob:") || looks_like_jwt(trimmed) {
+        return "[redacted]".into();
+    }
+    let redacted = redact_sensitive_query_params(trimmed);
+    cap(&redacted, max_chars)
+}
+
+fn sanitize_attributes(tag: &str, raw: Vec<RawElementAttr>) -> (Vec<BrowserElementAttr>, bool) {
+    let is_sensitive_input = (tag == "input" || tag == "textarea")
+        && raw.iter().take(64).any(|attr| {
+            let name = attr.name.trim();
+            let val = attr.value.trim();
+            (name.eq_ignore_ascii_case("type") && val.eq_ignore_ascii_case("password"))
+                || ((name.eq_ignore_ascii_case("name") || name.eq_ignore_ascii_case("autocomplete"))
+                    && contains_sensitive_token(val))
+        });
+    let mut normalized: Vec<BrowserElementAttr> = Vec::with_capacity(raw.len().min(16));
+    for attr in raw {
+        let name = cap(&attr.name.trim().to_ascii_lowercase(), 48);
+        if name.is_empty() || !ALLOWED_PICK_ATTRS.contains(&name.as_str()) {
+            continue;
+        }
+        if is_sensitive_input && name == "value" {
+            continue;
+        }
+        let mut value = cap(attr.value.trim(), 160);
+        let lower_val = value.to_ascii_lowercase();
+        if lower_val.starts_with("data:")
+            || lower_val.starts_with("blob:")
+            || looks_like_jwt(&value)
+        {
+            value = "[redacted]".into();
+        } else if name == "href" || name == "src" || value.contains('?') {
+            value = cap(&redact_sensitive_query_params(&value), 160);
+        }
+        if value.is_empty() {
+            continue;
+        }
+        normalized.push(BrowserElementAttr { name, value });
+        if normalized.len() >= 16 {
+            break;
+        }
+    }
+    (normalized, is_sensitive_input)
+}
+
+fn sanitize_styles(raw: RawComputedStyles) -> BrowserComputedStyles {
+    BrowserComputedStyles {
+        display: cap(raw.display.trim(), 64),
+        position: cap(raw.position.trim(), 64),
+        color: cap(raw.color.trim(), 96),
+        background_color: cap(raw.background_color.trim(), 96),
+        font_family: cap(raw.font_family.trim(), 128),
+        font_size: cap(raw.font_size.trim(), 64),
+        font_weight: cap(raw.font_weight.trim(), 64),
+        line_height: cap(raw.line_height.trim(), 64),
+        border_radius: cap(raw.border_radius.trim(), 64),
+        border: cap(raw.border.trim(), 96),
+        gap: cap(raw.gap.trim(), 64),
+        flex_direction: cap(raw.flex_direction.trim(), 64),
+        justify_content: cap(raw.justify_content.trim(), 64),
+        align_items: cap(raw.align_items.trim(), 64),
+        grid_template_columns: cap(raw.grid_template_columns.trim(), 96),
+        overflow: cap(raw.overflow.trim(), 64),
+        z_index: cap(raw.z_index.trim(), 64),
+        opacity: cap(raw.opacity.trim(), 64),
     }
 }
 
@@ -375,41 +1917,85 @@ pub fn parse_evaluated_element_pick(raw: &str) -> Result<BrowserElementPick, Str
     let parsed: RawElementPick = serde_json::from_value(obj_val)
         .map_err(|e| format!("malformed element inspection payload: {e}"))?;
     let tag = cap(&parsed.tag.trim().to_ascii_lowercase(), 48);
-    let selector = cap(parsed.selector.trim(), 128);
-    let classes: Vec<String> = parsed
-        .classes
-        .into_iter()
-        .take(8)
-        .map(|c| cap(c.trim(), 64))
-        .filter(|c| !c.is_empty())
-        .collect();
+    let tag = if tag.is_empty() {
+        "element".into()
+    } else {
+        tag
+    };
+    let selector = cap(parsed.selector.trim(), 512);
+    let classes = sanitize_classes(parsed.classes);
+    let (attributes, is_sensitive_input) = sanitize_attributes(&tag, parsed.attributes);
     Ok(BrowserElementPick {
         selector: if selector.is_empty() {
-            if tag.is_empty() {
-                "element".into()
-            } else {
-                tag.clone()
-            }
+            tag.clone()
         } else {
             selector
         },
-        tag: if tag.is_empty() {
-            "element".into()
-        } else {
-            tag
-        },
+        short_selector: cap(parsed.short_selector.trim(), 128),
+        tag,
         id: cap(parsed.id.trim(), 64),
         classes,
-        text: cap(parsed.text.trim(), 160),
-        url: cap(parsed.url.trim(), MAX_URL_CHARS),
-        rect: BrowserElementRect {
-            x: finite_or_zero(parsed.rect.x),
-            y: finite_or_zero(parsed.rect.y),
-            width: finite_or_zero(parsed.rect.width).max(0.0),
-            height: finite_or_zero(parsed.rect.height).max(0.0),
+        test_id: cap(parsed.test_id.trim(), 128),
+        role: cap(parsed.role.trim(), 48),
+        accessible_name: if is_sensitive_input {
+            String::new()
+        } else {
+            cap(parsed.accessible_name.trim(), 160)
         },
+        text: if is_sensitive_input {
+            String::new()
+        } else {
+            cap(parsed.text.trim(), 160)
+        },
+        url: sanitize_url_string(parsed.url.trim(), MAX_URL_CHARS),
+        rect: sanitize_rect(parsed.rect),
         viewport_width: finite_or_zero(parsed.viewport_width).max(1.0),
         viewport_height: finite_or_zero(parsed.viewport_height).max(1.0),
+        attributes,
+        box_model: BrowserBoxModel {
+            margin: sanitize_box_sides(parsed.box_model.margin, false),
+            border: sanitize_box_sides(parsed.box_model.border, true),
+            padding: sanitize_box_sides(parsed.box_model.padding, true),
+        },
+        styles: sanitize_styles(parsed.styles),
+        html_snippet: cap(parsed.html_snippet.trim(), 240),
+        ancestors: parsed
+            .ancestors
+            .into_iter()
+            .take(10)
+            .map(sanitize_element_node)
+            .collect(),
+        stack: parsed
+            .stack
+            .into_iter()
+            .take(12)
+            .map(sanitize_element_node)
+            .collect(),
+        stack_index: parsed.stack_index.min(32),
+        ancestor_depth: parsed.ancestor_depth.min(32),
+        in_shadow_dom: parsed.in_shadow_dom,
+        shadow_host: cap(parsed.shadow_host.trim(), 256),
+        in_iframe: parsed.in_iframe,
+        frame_url: sanitize_url_string(parsed.frame_url.trim(), MAX_URL_CHARS),
+        scroll_x: finite_or_zero(parsed.scroll_x),
+        scroll_y: finite_or_zero(parsed.scroll_y),
+        device_pixel_ratio: finite_or_zero(parsed.device_pixel_ratio).clamp(0.0, 16.0),
+        pointer_events_none: parsed.pointer_events_none,
+        children: parsed
+            .children
+            .into_iter()
+            .take(12)
+            .map(sanitize_element_node)
+            .collect(),
+        prev_sibling: parsed.prev_sibling.map(sanitize_element_node),
+        next_sibling: parsed.next_sibling.map(sanitize_element_node),
+        interactive_ancestor: parsed.interactive_ancestor.map(sanitize_element_node),
+        matches: parsed
+            .matches
+            .into_iter()
+            .take(20)
+            .map(sanitize_element_node)
+            .collect(),
     })
 }
 
@@ -568,5 +2154,272 @@ mod tests {
 
         assert!(parse_evaluated_element_pick("null").is_err());
         assert!(parse_evaluated_element_pick("\"null\"").is_err());
+    }
+
+    #[test]
+    fn parse_evaluated_element_pick_supports_minimal_and_rich_payloads_with_clamping() {
+        // 1. Minimal backward-compatible payload (omitting all new fields and even rect).
+        let minimal = serde_json::json!({
+            "selector": "button#save",
+            "tag": "button",
+            "id": "save",
+            "classes": ["primary"],
+            "text": "Save",
+            "url": "http://localhost:5173/",
+            "viewport_width": 1280.0,
+            "viewport_height": 720.0
+        })
+        .to_string();
+        let min_pick = parse_evaluated_element_pick(&minimal).unwrap();
+        assert_eq!(min_pick.selector, "button#save");
+        assert_eq!(min_pick.short_selector, "");
+        assert_eq!(min_pick.test_id, "");
+        assert_eq!(min_pick.role, "");
+        assert_eq!(min_pick.accessible_name, "");
+        assert!(min_pick.attributes.is_empty());
+        assert!(min_pick.ancestors.is_empty());
+        assert!(min_pick.stack.is_empty());
+        assert_eq!(min_pick.stack_index, 0);
+        assert_eq!(min_pick.ancestor_depth, 0);
+        assert!(!min_pick.in_shadow_dom);
+        assert!(!min_pick.in_iframe);
+        assert_eq!(min_pick.rect.width, 0.0);
+
+        // 2. Full rich payload with oversized arrays/strings, out-of-range indices, and unsafe attrs.
+        let many_classes: Vec<String> = (0..15).map(|i| format!("cls-{i}-{}", "a".repeat(100))).collect();
+        let many_attrs: Vec<serde_json::Value> = vec![
+            serde_json::json!({ "name": "onclick", "value": "evil()" }),
+            serde_json::json!({ "name": "data-testid", "value": "deploy-btn" }),
+            serde_json::json!({ "name": "src", "value": "data:image/png;base64,AAA" }),
+            serde_json::json!({ "name": "href", "value": "blob:http://localhost:5173/123" }),
+            serde_json::json!({ "name": "aria-label", "value": "d".repeat(300) }),
+            serde_json::json!({ "name": "data-slot", "value": "trigger" }),
+            serde_json::json!({ "name": "data-state", "value": "open" }),
+            serde_json::json!({ "name": "data-component", "value": "Button" }),
+            serde_json::json!({ "name": "data-astro-source-file", "value": "src/Btn.astro" }),
+            serde_json::json!({ "name": "data-astro-source-loc", "value": "12:4" }),
+            serde_json::json!({ "name": "data-source", "value": "Button.svelte:42" }),
+            serde_json::json!({ "name": "aria-expanded", "value": "true" }),
+            serde_json::json!({ "name": "aria-selected", "value": "false" }),
+            serde_json::json!({ "name": "aria-checked", "value": "mixed" }),
+            serde_json::json!({ "name": "aria-disabled", "value": "false" }),
+            serde_json::json!({ "name": "aria-current", "value": "page" }),
+            serde_json::json!({ "name": "aria-controls", "value": "menu-1" }),
+            serde_json::json!({ "name": "readonly", "value": "true" }),
+            serde_json::json!({ "name": "title", "value": "extra-dropped" }),
+        ];
+        let many_nodes: Vec<serde_json::Value> = (0..25)
+            .map(|i| {
+                serde_json::json!({
+                    "selector": format!("div.level-{i}"),
+                    "short_selector": format!("div.level-{i}"),
+                    "tag": "DIV",
+                    "id": "",
+                    "classes": ["level", "x".repeat(80)],
+                    "test_id": "",
+                    "role": "region",
+                    "text": "t".repeat(200),
+                    "rect": { "x": 10.0, "y": 20.0, "width": -5.0, "height": 1e9 },
+                    "in_shadow_dom": i % 2 == 1,
+                    "shadow_host": "host-a >> host-b",
+                    "in_iframe": i == 0,
+                    "frame_url": "http://localhost:5173/iframe?token=secret123",
+                    "pointer_events_none": i == 1
+                })
+            })
+            .collect();
+
+        let rich = serde_json::json!({
+            "selector": "[data-testid=\"deploy-btn\"]",
+            "short_selector": "button#deploy.cta",
+            "tag": "BUTTON",
+            "id": "deploy",
+            "classes": many_classes,
+            "test_id": "deploy-btn",
+            "role": "button",
+            "accessible_name": "Deploy now",
+            "text": "Deploy now",
+            "url": "http://localhost:5173/app",
+            "rect": { "x": 100.0, "y": 200.0, "width": 120.0, "height": 40.0 },
+            "viewport_width": 1280.0,
+            "viewport_height": 800.0,
+            "attributes": many_attrs,
+            "box_model": {
+                "margin": { "top": -8.0, "right": 1e9, "bottom": 0.0, "left": 4.0 },
+                "border": { "top": -2.0, "right": 1.0, "bottom": 1.0, "left": 1.0 },
+                "padding": { "top": 8.0, "right": 16.0, "bottom": -4.0, "left": 16.0 }
+            },
+            "styles": {
+                "display": "inline-flex",
+                "position": "relative",
+                "color": "rgb(255, 255, 255)",
+                "background_color": "rgb(37, 99, 235)",
+                "font_family": "Inter, sans-serif",
+                "font_size": "14px",
+                "font_weight": "600",
+                "line_height": "20px",
+                "border_radius": "6px",
+                "border": "1px solid rgb(37, 99, 235)",
+                "gap": "8px",
+                "flex_direction": "row",
+                "justify_content": "center",
+                "align_items": "center",
+                "grid_template_columns": "none",
+                "overflow": "hidden",
+                "z_index": "1",
+                "opacity": "1"
+            },
+            "html_snippet": format!("<button>{}</button>", "q".repeat(300)),
+            "ancestors": many_nodes,
+            "stack": many_nodes,
+            "stack_index": 99,
+            "ancestor_depth": 99,
+            "in_shadow_dom": true,
+            "shadow_host": "app-shell >> my-card#root",
+            "in_iframe": true,
+            "frame_url": "http://localhost:5173/frame",
+            "scroll_x": 0.0,
+            "scroll_y": 120.5,
+            "device_pixel_ratio": 42.0,
+            "pointer_events_none": true,
+            "children": many_nodes,
+            "prev_sibling": {
+                "selector": "span.prev",
+                "short_selector": "span.prev",
+                "tag": "SPAN",
+                "pointer_events_none": false
+            },
+            "next_sibling": {
+                "selector": "span.next",
+                "short_selector": "span.next",
+                "tag": "SPAN",
+                "pointer_events_none": true
+            },
+            "interactive_ancestor": {
+                "selector": "a.card-link",
+                "short_selector": "a.card-link",
+                "tag": "A",
+                "role": "link"
+            },
+            "matches": many_nodes
+        })
+        .to_string();
+
+        let pick = parse_evaluated_element_pick(&rich).unwrap();
+        assert_eq!(pick.classes.len(), 8);
+        assert!(pick.classes.iter().all(|c| c.chars().count() <= 64));
+        assert_eq!(pick.ancestors.len(), 10);
+        assert_eq!(pick.stack.len(), 12);
+        assert_eq!(pick.children.len(), 12);
+        assert_eq!(pick.matches.len(), 20);
+        assert_eq!(pick.attributes.len(), 16);
+        assert_eq!(pick.stack[0].tag, "div");
+        assert_eq!(pick.stack[0].rect.width, 0.0);
+        assert_eq!(pick.stack[0].rect.height, MAX_EXTENT);
+        assert!(pick.stack[0].in_iframe);
+        assert_eq!(pick.stack[0].frame_url, "http://localhost:5173/iframe?token=[redacted]");
+        assert!(pick.stack[1].in_shadow_dom);
+        assert_eq!(pick.stack[1].shadow_host, "host-a >> host-b");
+        assert!(pick.stack[1].pointer_events_none);
+        assert!(pick.pointer_events_none);
+        assert_eq!(pick.prev_sibling.as_ref().map(|n| n.tag.as_str()), Some("span"));
+        assert_eq!(pick.next_sibling.as_ref().map(|n| n.pointer_events_none), Some(true));
+        assert_eq!(pick.interactive_ancestor.as_ref().map(|n| n.role.as_str()), Some("link"));
+        assert_eq!(pick.stack_index, 32);
+        assert_eq!(pick.ancestor_depth, 32);
+        assert_eq!(pick.box_model.margin.top, -8.0);
+        assert_eq!(pick.box_model.margin.right, MAX_EXTENT);
+        assert_eq!(pick.box_model.border.top, 0.0);
+        assert_eq!(pick.box_model.padding.bottom, 0.0);
+        assert_eq!(pick.styles.display, "inline-flex");
+        assert!(pick.html_snippet.chars().count() <= 240);
+        assert!(pick.in_shadow_dom);
+        assert_eq!(pick.shadow_host, "app-shell >> my-card#root");
+        assert!(pick.in_iframe);
+        assert_eq!(pick.frame_url, "http://localhost:5173/frame");
+        assert_eq!(pick.device_pixel_ratio, 16.0);
+        // Security checks on attributes: onclick dropped, data:/blob: redacted, aria-label capped.
+        assert!(!pick.attributes.iter().any(|a| a.name == "onclick"));
+        assert_eq!(
+            pick.attributes.iter().find(|a| a.name == "src").map(|a| a.value.as_str()),
+            Some("[redacted]")
+        );
+        assert_eq!(
+            pick.attributes.iter().find(|a| a.name == "href").map(|a| a.value.as_str()),
+            Some("[redacted]")
+        );
+        assert!(pick
+            .attributes
+            .iter()
+            .find(|a| a.name == "aria-label")
+            .unwrap()
+            .value
+            .chars()
+            .count()
+            <= 160);
+
+        // 3. Password & secret/token/cc- input values must never survive parsing even if sent.
+        for (attr_name, attr_val) in [
+            ("type", "password"),
+            ("name", "api_token"),
+            ("autocomplete", "cc-number"),
+            ("name", "client_secret"),
+        ] {
+            let pwd = serde_json::json!({
+                "tag": "input",
+                "text": "super-secret",
+                "accessible_name": "super-secret",
+                "attributes": [
+                    { "name": "value", "value": "hunter2" },
+                    { "name": attr_name, "value": attr_val }
+                ],
+                "viewport_width": 800.0,
+                "viewport_height": 600.0
+            })
+            .to_string();
+            let pwd_pick = parse_evaluated_element_pick(&pwd).unwrap();
+            assert!(!pwd_pick.attributes.iter().any(|a| a.name == "value"));
+            assert_eq!(pwd_pick.text, "");
+            assert_eq!(pwd_pick.accessible_name, "");
+        }
+    }
+
+    #[test]
+    fn inspect_point_script_embeds_clamped_and_json_escaped_params() {
+        let opts = InspectPointOptions {
+            stack_index: 3,
+            ancestor_depth: 5,
+            selector: Some("div[data-x=\"a\\b\"]</script>".into()),
+            query: Some("  @button  ".into()),
+            frame_url: Some("http://localhost:5173/frame".into()),
+            shadow_host: Some("app-shell >> card".into()),
+        };
+        let script = inspect_point_script(0.25, 0.75, &opts);
+        assert!(script.contains("const reqStackIdx = 3;"));
+        assert!(script.contains("const reqAncestorDepth = 5;"));
+        assert!(script.contains("0.250000 * vw"));
+        assert!(script.contains("0.750000 * vh"));
+        assert!(script.contains(r#"const reqSelector = "div[data-x=\"a\\b\"]</script>";"#));
+        assert!(script.contains(r#"const reqQuery = "@button";"#));
+        assert!(script.contains(r#"const reqFrameUrl = "http://localhost:5173/frame";"#));
+        assert!(script.contains(r#"const reqShadowHost = "app-shell >> card";"#));
+
+        let clamped_opts = InspectPointOptions {
+            stack_index: 99,
+            ancestor_depth: 99,
+            selector: Some("   ".into()),
+            query: Some("q".repeat(400)),
+            frame_url: None,
+            shadow_host: Some("h".repeat(400)),
+        };
+        let clamped = inspect_point_script(f64::NAN, 2.0, &clamped_opts);
+        assert!(clamped.contains("const reqStackIdx = 32;"));
+        assert!(clamped.contains("const reqAncestorDepth = 32;"));
+        assert!(clamped.contains("0.500000 * vw"));
+        assert!(clamped.contains("1.000000 * vh"));
+        assert!(clamped.contains("const reqSelector = null;"));
+        assert!(clamped.contains(&format!("const reqQuery = \"{}\";", "q".repeat(256))));
+        assert!(clamped.contains("const reqFrameUrl = null;"));
+        assert!(clamped.contains(&format!("const reqShadowHost = \"{}\";", "h".repeat(256))));
     }
 }

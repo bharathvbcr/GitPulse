@@ -29,7 +29,7 @@ export type Role = "writer" | "reader" | "not_sampling" | "unsupported";
 export type Platform = "governed" | "advise" | "unavailable";
 export type Thermal = "nominal" | "fair" | "serious" | "critical";
 export type Power = "ac" | "battery";
-export type AgentKind = "claude" | "codex" | "antigravity" | "dev_council" | "manvi";
+export type AgentKind = "claude" | "codex" | "antigravity" | "cursor" | "dev_council" | "manvi" | "grok";
 
 export interface SensorReport {
   state: SensorState;
@@ -133,6 +133,10 @@ export interface HostSample {
   memory?: Reading<MemorySample>;
   total_disk?: Reading<number>;
   thermal_temp_c?: Reading<number>;
+  battery_pct?: Reading<number>;
+  battery_charging?: Reading<boolean>;
+  battery_present?: Reading<boolean>;
+  instant_watts?: Reading<number>;
 }
 
 export interface SessionCount {
@@ -302,6 +306,7 @@ export type Reason =
   | "elevated"
   | "pressure"
   | "launch_gate_off"
+  | "session_cap"
   | "sensor_unavailable"
   | "switched_off"
   | "not_governed";
@@ -708,7 +713,7 @@ export const DEFAULT_LEASES: HostLoadLeases = {
   slots: 4,
   wait_max_s: 1800,
   wait_hard_s: 14400,
-  incremental_off: false,
+  incremental_off: true,
 };
 
 /** Mirrors `HostLoadIdle::default` in Rust. */
@@ -1043,6 +1048,8 @@ export interface LeaseStatus {
   configured: number;
   capacity: LeaseCapacity;
   holders: LeaseHolder[];
+  /** The build on the single overflow slot, running beyond the capacity. */
+  overflow?: LeaseHolder | null;
   queue: LeaseWaiter[];
   unreadable: string[];
   error: string | null;

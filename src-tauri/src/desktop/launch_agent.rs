@@ -13,7 +13,11 @@ use std::path::PathBuf;
 
 /// The most a plist or desktop entry is read for: the entries are a few hundred bytes.
 const MAX_PLIST: u64 = 16 * 1024;
-const LEGACY_AUTOSTART_NAME: &str = "GitPulse";
+/// Legacy autostart entry names. `tauri-plugin-autostart` defaults to
+/// `package_info().name` (lowercase `"gitpulse"`), while manual or older setups
+/// used product-name casing (`"GitPulse"`). On case-sensitive filesystems both
+/// must be checked.
+const LEGACY_AUTOSTART_NAMES: [&str; 2] = ["GitPulse", "gitpulse"];
 #[cfg(any(target_os = "windows", test))]
 const WIN_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(any(target_os = "windows", test))]
@@ -54,6 +58,36 @@ pub fn registered_executable(document: &str) -> Option<String> {
 pub fn is_translocated(path: &Path) -> bool {
     path.components()
         .any(|part| part.as_os_str() == "AppTranslocation")
+}
+
+/// Whether `path` lies inside a Linux AppImage ephemeral FUSE mount
+/// (`/tmp/.mount_*`), which disappears when the AppImage exits.
+pub fn is_appimage_mount(path: &Path) -> bool {
+    path.components().any(|part| {
+        part.as_os_str()
+            .to_str()
+            .is_some_and(|segment| segment.starts_with(".mount_"))
+    })
+}
+
+/// Whether `path` lies inside an ephemeral OS mount (macOS App Translocation or
+/// Linux AppImage `/tmp/.mount_*`) that disappears on quit.
+pub fn is_ephemeral_mount(path: &Path) -> bool {
+    is_translocated(path) || is_appimage_mount(path)
+}
+
+/// Resolves the stable Linux executable path for autostart comparison: prefers
+/// `$APPIMAGE` when non-empty (so AppImage launches compare against the stable
+/// `.AppImage` file rather than ephemeral `/tmp/.mount_.../usr/bin/waylode`).
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub fn effective_linux_executable(
+    current_exe: &Path,
+    appimage_env: Option<&std::ffi::OsStr>,
+) -> std::path::PathBuf {
+    match appimage_env.filter(|v| !v.is_empty()) {
+        Some(path) => std::path::PathBuf::from(path),
+        None => current_exe.to_path_buf(),
+    }
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -131,11 +165,11 @@ pub enum AutostartMigration {
     Absent,
     /// Migrated enabled state (when target was absent) and removed legacy entry.
     MigratedAndRemoved,
-    /// Target already existed; removed leftover legacy entry.
+    /// Target already existed, or the user had disabled the legacy entry in the
+    /// OS startup settings (launchd `Disabled`, XDG `Hidden`/`X-GNOME-Autostart-enabled`,
+    /// Windows `StartupApproved`); removed the legacy entry without enabling
+    /// Waylode autostart.
     RemovedLeftover,
-    /// Legacy entry was disabled by the user in OS startup settings; removed
-    /// legacy entry without enabling Waylode autostart.
-    RemovedDisabled,
     /// Legacy entry belonged to something unrelated; left untouched.
     IgnoredForeign,
 }
@@ -145,12 +179,139 @@ fn looks_like_legacy_plist(doc: &str) -> bool {
     doc.contains("<string>GitPulse</string>") || doc.to_ascii_lowercase().contains("gitpulse")
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_plist_disabled(doc: &str) -> bool {
+    let Some(idx) = doc.find("<key>Disabled</key>") else {
+        return false;
+    };
+    let rest = doc[idx + "<key>Disabled</key>".len()..].trim_start();
+    rest.starts_with("<true/>") || rest.starts_with("<true />")
+}
+
 #[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 fn looks_like_legacy_desktop(doc: &str) -> bool {
     doc.contains("Name=GitPulse") || doc.to_ascii_lowercase().contains("gitpulse")
 }
 
-/// Migrates macOS `~/Library/LaunchAgents/GitPulse.plist` -> `{name}.plist`.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+fn is_desktop_disabled(doc: &str) -> bool {
+    for line in doc.lines().map(str::trim) {
+        if let Some(val) = line.strip_prefix("Hidden=") {
+            if val.trim().eq_ignore_ascii_case("true") {
+                return true;
+            }
+        }
+        if let Some(val) = line.strip_prefix("X-GNOME-Autostart-enabled=") {
+            if val.trim().eq_ignore_ascii_case("false") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parses `reg.exe query HKCU\...\StartupApproved\Run /v <name>` output.
+/// Windows marks a startup entry disabled in Task Manager / Settings with an
+/// odd leading byte (`03`, `01`, ...), whereas even (`02`, `00`) is enabled.
+#[cfg(any(target_os = "windows", test))]
+pub fn is_windows_startup_approved_disabled(stdout: &str) -> bool {
+    let Some(hex) = stdout.lines().find_map(|line| {
+        let (_, rhs) = line.split_once("REG_BINARY")?;
+        let trimmed = rhs.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }) else {
+        return false;
+    };
+    let first_two: String = hex
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(2)
+        .collect();
+    if first_two.len() < 2 {
+        return false;
+    }
+    u8::from_str_radix(&first_two, 16).is_ok_and(|byte| (byte & 1) == 1)
+}
+
+fn target_exists_any_case(dir: &Path, new_name: &str, ext: &str) -> bool {
+    let exact = dir.join(format!("{new_name}.{ext}"));
+    if exact.exists() {
+        return true;
+    }
+    let lower = new_name.to_ascii_lowercase();
+    lower != new_name && dir.join(format!("{lower}.{ext}")).exists()
+}
+
+/// Extracts the executable path from an XDG `.desktop` file's `Exec=` line.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub fn registered_desktop_executable(document: &str) -> Option<String> {
+    let raw = document
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("Exec="))?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if c == '"' {
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let end = rest.find('\'').unwrap_or(rest.len());
+        let out = &rest[..end];
+        return (!out.is_empty()).then_some(out.to_string());
+    }
+    let mut out = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else if c.is_whitespace() {
+            break;
+        } else {
+            out.push(c);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Parses the executable path from `reg.exe query HKCU\...\Run /v <name>` output.
+#[cfg(any(target_os = "windows", test))]
+pub fn parse_windows_run_executable(stdout: &str) -> Option<String> {
+    let value = stdout.lines().find_map(|line| {
+        let (_, rhs) = line.split_once("REG_SZ")?;
+        let trimmed = rhs.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    })?;
+    if let Some(rest) = value.strip_prefix('"') {
+        let end = rest.find('"').unwrap_or(rest.len());
+        let out = rest[..end].trim();
+        return (!out.is_empty()).then_some(out.to_string());
+    }
+    // Unquoted value: split at the first whitespace before flags (e.g. ` --background`).
+    let exe = value
+        .split_once(" --")
+        .map(|(head, _)| head.trim())
+        .unwrap_or_else(|| value.split_whitespace().next().unwrap_or(""));
+    (!exe.is_empty()).then_some(exe.to_string())
+}
+
+/// Migrates macOS `~/Library/LaunchAgents/{GitPulse,gitpulse}.plist` -> `{name}.plist`.
 #[cfg(any(target_os = "macos", test))]
 pub fn migrate_macos_autostart_in(
     launch_agents_dir: &Path,
@@ -159,131 +320,211 @@ pub fn migrate_macos_autostart_in(
     mut enable: impl FnMut() -> Result<(), String>,
     mut bootout: impl FnMut(&Path) -> Result<(), String>,
 ) -> Result<AutostartMigration, String> {
-    let legacy_plist = launch_agents_dir.join(format!("{LEGACY_AUTOSTART_NAME}.plist"));
-    let Some(doc) = read_bounded_regular_file(&legacy_plist)? else {
-        return Ok(AutostartMigration::Absent);
-    };
-    if doc.is_empty() || !looks_like_legacy_plist(&doc) {
-        return Ok(AutostartMigration::IgnoredForeign);
-    }
-    let target_plist = launch_agents_dir.join(format!("{new_name}.plist"));
-    let outcome = if !target_plist.exists() {
-        if is_translocated(current_exe) {
-            return Err("the legacy launch-at-login agent exists, but this copy runs from a translocated path".into());
+    let mut outcome = AutostartMigration::Absent;
+    let mut seen_canonical: Vec<std::path::PathBuf> = Vec::new();
+    for legacy_name in LEGACY_AUTOSTART_NAMES {
+        let legacy_plist = launch_agents_dir.join(format!("{legacy_name}.plist"));
+        let Some(doc) = read_bounded_regular_file(&legacy_plist)? else {
+            continue;
+        };
+        if let Ok(canon) = legacy_plist.canonicalize() {
+            if seen_canonical.contains(&canon) {
+                continue;
+            }
+            seen_canonical.push(canon);
         }
-        enable()?;
-        AutostartMigration::MigratedAndRemoved
-    } else {
-        AutostartMigration::RemovedLeftover
-    };
-    let _ = bootout(&legacy_plist);
-    std::fs::remove_file(&legacy_plist)
-        .map_err(|e| format!("failed to remove {}: {e}", legacy_plist.display()))?;
+        if doc.is_empty() || !looks_like_legacy_plist(&doc) {
+            if outcome == AutostartMigration::Absent {
+                outcome = AutostartMigration::IgnoredForeign;
+            }
+            continue;
+        }
+        let disabled = is_plist_disabled(&doc);
+        let step_outcome = if !disabled
+            && !target_exists_any_case(launch_agents_dir, new_name, "plist")
+        {
+            if is_translocated(current_exe) {
+                return Err("the legacy launch-at-login agent exists, but this copy runs from a translocated path".into());
+            }
+            enable()?;
+            AutostartMigration::MigratedAndRemoved
+        } else {
+            AutostartMigration::RemovedLeftover
+        };
+        // Propagate bootout errors BEFORE removing the plist so launchd is not
+        // left running an unowned job with no file on disk to unload later.
+        bootout(&legacy_plist)?;
+        std::fs::remove_file(&legacy_plist)
+            .map_err(|e| format!("failed to remove {}: {e}", legacy_plist.display()))?;
+        if outcome != AutostartMigration::MigratedAndRemoved {
+            outcome = step_outcome;
+        }
+    }
     Ok(outcome)
 }
 
-/// Migrates Linux `~/.config/autostart/GitPulse.desktop` -> `{name}.desktop`.
+/// Migrates Linux `~/.config/autostart/{GitPulse,gitpulse}.desktop` -> `{name}.desktop`.
 #[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 pub fn migrate_linux_autostart_in(
     autostart_dir: &Path,
     new_name: &str,
     mut enable: impl FnMut() -> Result<(), String>,
 ) -> Result<AutostartMigration, String> {
-    let legacy_desktop = autostart_dir.join(format!("{LEGACY_AUTOSTART_NAME}.desktop"));
-    let Some(doc) = read_bounded_regular_file(&legacy_desktop)? else {
-        return Ok(AutostartMigration::Absent);
-    };
-    if doc.is_empty() || !looks_like_legacy_desktop(&doc) {
-        return Ok(AutostartMigration::IgnoredForeign);
+    let mut outcome = AutostartMigration::Absent;
+    let mut seen_canonical: Vec<std::path::PathBuf> = Vec::new();
+    for legacy_name in LEGACY_AUTOSTART_NAMES {
+        let legacy_desktop = autostart_dir.join(format!("{legacy_name}.desktop"));
+        let Some(doc) = read_bounded_regular_file(&legacy_desktop)? else {
+            continue;
+        };
+        if let Ok(canon) = legacy_desktop.canonicalize() {
+            if seen_canonical.contains(&canon) {
+                continue;
+            }
+            seen_canonical.push(canon);
+        }
+        if doc.is_empty() || !looks_like_legacy_desktop(&doc) {
+            if outcome == AutostartMigration::Absent {
+                outcome = AutostartMigration::IgnoredForeign;
+            }
+            continue;
+        }
+        let disabled = is_desktop_disabled(&doc);
+        let step_outcome =
+            if !disabled && !target_exists_any_case(autostart_dir, new_name, "desktop") {
+                enable()?;
+                AutostartMigration::MigratedAndRemoved
+            } else {
+                AutostartMigration::RemovedLeftover
+            };
+        std::fs::remove_file(&legacy_desktop)
+            .map_err(|e| format!("failed to remove {}: {e}", legacy_desktop.display()))?;
+        if outcome != AutostartMigration::MigratedAndRemoved {
+            outcome = step_outcome;
+        }
     }
-    let target_desktop = autostart_dir.join(format!("{new_name}.desktop"));
-    let outcome = if !target_desktop.exists() {
-        enable()?;
-        AutostartMigration::MigratedAndRemoved
-    } else {
-        AutostartMigration::RemovedLeftover
-    };
-    std::fs::remove_file(&legacy_desktop)
-        .map_err(|e| format!("failed to remove {}: {e}", legacy_desktop.display()))?;
     Ok(outcome)
 }
 
-/// Parses `reg.exe query HKCU\...\StartupApproved\Run /v <name>` stdout and
-/// returns `Some(true)` when Task Manager / Windows Startup Apps disabled the
-/// entry (first byte has the disabled bit set, e.g. `0x03`, `0x01`, `0x05`,
-/// `0x07`), `Some(false)` when enabled (`0x02`, `0x06`), or `None` when absent
-/// or unparseable.
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn parse_reg_startup_approved_disabled(stdout: &str, value_name: &str) -> Option<bool> {
-    for line in stdout.lines() {
-        let mut tokens = line.split_whitespace();
-        let Some(name) = tokens.next() else {
-            continue;
-        };
-        if !name.eq_ignore_ascii_case(value_name) {
-            continue;
+/// Refreshes a stale Linux XDG `.desktop` autostart entry when its `Exec=` path
+/// no longer points to `current_exe`. Never creates an entry that does not exist,
+/// never re-enables a disabled entry, and never registers an ephemeral AppImage
+/// `/tmp/.mount_*` path.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub fn refresh_linux_autostart_in(
+    autostart_dir: &Path,
+    name: &str,
+    current_exe: &Path,
+    mut enable: impl FnMut() -> Result<(), String>,
+) -> Result<Registration, String> {
+    let lower = name.to_ascii_lowercase();
+    let candidates: Vec<std::path::PathBuf> = if lower != name {
+        vec![
+            autostart_dir.join(format!("{name}.desktop")),
+            autostart_dir.join(format!("{lower}.desktop")),
+        ]
+    } else {
+        vec![autostart_dir.join(format!("{name}.desktop"))]
+    };
+    let mut found = None;
+    for candidate in candidates {
+        if let Some(doc) = read_bounded_regular_file(&candidate)? {
+            found = Some(doc);
+            break;
         }
-        let Some(kind) = tokens.next() else {
-            continue;
-        };
-        if !kind.eq_ignore_ascii_case("REG_BINARY") {
-            continue;
-        }
-        let Some(hex) = tokens.next() else {
-            continue;
-        };
-        let first_two = hex.get(..2)?;
-        let first_byte = u8::from_str_radix(first_two, 16).ok()?;
-        return Some((first_byte & 0x01) != 0);
     }
-    None
+    let Some(doc) = found else {
+        return Ok(Registration::Absent);
+    };
+    if is_desktop_disabled(&doc) {
+        return Ok(Registration::Absent);
+    }
+    let refresh = |registered: String, enable: &mut dyn FnMut() -> Result<(), String>| {
+        if is_appimage_mount(current_exe) {
+            return Err(format!(
+                "the XDG autostart entry starts {registered:?}, but this copy runs from an ephemeral AppImage mount without APPIMAGE set"
+            ));
+        }
+        enable()?;
+        Ok(Registration::Stale { registered })
+    };
+    match registered_desktop_executable(&doc) {
+        Some(registered) if same_file(Path::new(&registered), current_exe) => {
+            Ok(Registration::Current)
+        }
+        Some(registered) => refresh(registered, &mut enable),
+        None => refresh(String::new(), &mut enable),
+    }
 }
 
-/// Migrates Windows `HKCU\...\Run\GitPulse` -> `{new_name}` via `reg.exe` runner.
-///
-/// Inspects `HKCU\...\StartupApproved\Run\GitPulse` before enabling `{new_name}`
-/// so an autostart entry the user disabled in Task Manager stays disabled on
-/// upgrade instead of being silently re-enabled.
+/// Migrates Windows `HKCU\...\Run\{GitPulse,gitpulse}` -> `{new_name}` via `reg.exe` runner.
+/// Respects disabled entries recorded in `StartupApproved\Run` (odd leading byte)
+/// by cleaning up the legacy keys without re-enabling autostart.
 #[cfg(any(target_os = "windows", test))]
 pub fn migrate_windows_autostart_with(
     new_name: &str,
     mut enable: impl FnMut() -> Result<(), String>,
-    mut reg: impl FnMut(&[&str]) -> Result<(bool, String), String>,
+    mut reg_stdout: impl FnMut(&[&str]) -> Result<Option<String>, String>,
 ) -> Result<AutostartMigration, String> {
-    let (legacy_present, _) = reg(&["query", WIN_RUN_KEY, "/v", LEGACY_AUTOSTART_NAME])?;
-    if !legacy_present {
-        return Ok(AutostartMigration::Absent);
-    }
-    let (target_present, _) = reg(&["query", WIN_RUN_KEY, "/v", new_name])?;
-    let outcome = if target_present {
-        AutostartMigration::RemovedLeftover
-    } else {
-        let (approved_present, approved_stdout) =
-            reg(&["query", WIN_STARTUP_APPROVED_KEY, "/v", LEGACY_AUTOSTART_NAME])?;
-        let disabled_by_user = approved_present
-            && parse_reg_startup_approved_disabled(&approved_stdout, LEGACY_AUTOSTART_NAME)
-                == Some(true);
-        if disabled_by_user {
-            AutostartMigration::RemovedDisabled
-        } else {
+    let mut outcome = AutostartMigration::Absent;
+    for legacy_name in LEGACY_AUTOSTART_NAMES {
+        let legacy_present = reg_stdout(&["query", WIN_RUN_KEY, "/v", legacy_name])?.is_some();
+        if !legacy_present {
+            continue;
+        }
+        let target_present = reg_stdout(&["query", WIN_RUN_KEY, "/v", new_name])?.is_some();
+        let legacy_disabled = reg_stdout(&["query", WIN_STARTUP_APPROVED_KEY, "/v", legacy_name])?
+            .as_deref()
+            .is_some_and(is_windows_startup_approved_disabled);
+        let step_outcome = if !target_present && !legacy_disabled {
             enable()?;
             AutostartMigration::MigratedAndRemoved
+        } else {
+            AutostartMigration::RemovedLeftover
+        };
+        if reg_stdout(&["delete", WIN_RUN_KEY, "/v", legacy_name, "/f"])?.is_none() {
+            return Err(format!(
+                "could not delete legacy {WIN_RUN_KEY}\\{legacy_name}"
+            ));
         }
-    };
-    let (deleted, _) = reg(&["delete", WIN_RUN_KEY, "/v", LEGACY_AUTOSTART_NAME, "/f"])?;
-    if !deleted {
-        return Err(format!(
-            "could not delete legacy {WIN_RUN_KEY}\\{LEGACY_AUTOSTART_NAME}"
-        ));
+        let _ = reg_stdout(&["delete", WIN_STARTUP_APPROVED_KEY, "/v", legacy_name, "/f"]);
+        if outcome != AutostartMigration::MigratedAndRemoved {
+            outcome = step_outcome;
+        }
     }
-    let _ = reg(&[
-        "delete",
-        WIN_STARTUP_APPROVED_KEY,
-        "/v",
-        LEGACY_AUTOSTART_NAME,
-        "/f",
-    ]);
     Ok(outcome)
+}
+
+/// Refreshes a stale Windows `HKCU\...\Run\{name}` entry when its registered
+/// executable no longer matches `current_exe`.
+#[cfg(any(target_os = "windows", test))]
+pub fn refresh_windows_autostart_with(
+    name: &str,
+    current_exe: &Path,
+    mut enable: impl FnMut() -> Result<(), String>,
+    mut query_stdout: impl FnMut(&[&str]) -> Result<Option<String>, String>,
+) -> Result<Registration, String> {
+    let Some(stdout) = query_stdout(&["query", WIN_RUN_KEY, "/v", name])? else {
+        return Ok(Registration::Absent);
+    };
+    match parse_windows_run_executable(&stdout) {
+        Some(registered)
+            if same_file(Path::new(&registered), current_exe)
+                || registered.eq_ignore_ascii_case(&current_exe.to_string_lossy()) =>
+        {
+            Ok(Registration::Current)
+        }
+        Some(registered) => {
+            enable()?;
+            Ok(Registration::Stale { registered })
+        }
+        None => {
+            enable()?;
+            Ok(Registration::Stale {
+                registered: String::new(),
+            })
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -291,20 +532,49 @@ fn bootout_legacy_plist(plist: &Path) -> Result<(), String> {
     // SAFETY: geteuid has no pointers or side effects.
     let domain = format!("gui/{}", unsafe { libc::geteuid() });
     let Some(path_str) = plist.to_str() else {
-        return Ok(());
+        return Err(format!(
+            "legacy plist path is not valid UTF-8: {}",
+            plist.display()
+        ));
     };
-    let _ = crate::engine::process::capture_command(
+    let output = crate::engine::process::capture_command(
         "/bin/launchctl",
         &["bootout", &domain, path_str],
         None,
         std::time::Duration::from_secs(5),
         &[],
-    );
-    Ok(())
+    )
+    .map_err(|e| {
+        format!(
+            "launchctl bootout failed for {}: {}",
+            plist.display(),
+            e.message()
+        )
+    })?;
+    if output.success {
+        return Ok(());
+    }
+    let stderr = output.stderr_text();
+    let stdout = output.stdout_text();
+    let combined = format!("{stderr} {stdout}");
+    let lower = combined.to_ascii_lowercase();
+    // launchctl returns exit 3 (ESRCH) or 5 (EIO) / "Could not find service"
+    // when the plist exists on disk but is not currently loaded in launchd.
+    if matches!(output.status_code, 3 | 5)
+        || lower.contains("could not find service")
+        || lower.contains("no such process")
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "launchctl bootout failed for {}: {}",
+        plist.display(),
+        combined.trim()
+    ))
 }
 
 #[cfg(target_os = "windows")]
-fn run_reg(args: &[&str]) -> Result<(bool, String), String> {
+fn run_reg_stdout(args: &[&str]) -> Result<Option<String>, String> {
     let output = crate::engine::process::capture_command(
         "reg.exe",
         args,
@@ -313,24 +583,25 @@ fn run_reg(args: &[&str]) -> Result<(bool, String), String> {
         &[],
     )
     .map_err(|e| e.message().to_string())?;
-    Ok((output.success, output.stdout))
+    if output.success {
+        Ok(Some(output.stdout_text()))
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn xdg_autostart_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".config"))
-        })
-        .map(|base| base.join("autostart"))
+    crate::env_compat::xdg_base(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+        ".config",
+    )
+    .map(|base| base.join("autostart"))
 }
 
-/// Migrates any legacy `"GitPulse"` login autostart registration on the current
-/// OS and (on macOS) refreshes a stale LaunchAgent path.
+/// Migrates any legacy `"GitPulse"` / `"gitpulse"` login autostart registration
+/// on the current OS and refreshes a stale login autostart executable path.
 pub fn migrate_and_refresh_autostart(name: &str, mut enable: impl FnMut() -> Result<(), String>) {
     #[cfg(target_os = "macos")]
     {
@@ -362,19 +633,27 @@ pub fn migrate_and_refresh_autostart(name: &str, mut enable: impl FnMut() -> Res
     }
     #[cfg(target_os = "windows")]
     {
-        match migrate_windows_autostart_with(name, &mut enable, run_reg) {
+        match migrate_windows_autostart_with(name, &mut enable, run_reg_stdout) {
             Ok(AutostartMigration::MigratedAndRemoved) => {
                 log::info!(target: "setup", "migrated legacy GitPulse Windows Run autostart to {name}");
             }
             Ok(AutostartMigration::RemovedLeftover) => {
-                log::info!(target: "setup", "removed leftover GitPulse Windows Run autostart entry");
-            }
-            Ok(AutostartMigration::RemovedDisabled) => {
-                log::info!(target: "setup", "removed Task-Manager-disabled GitPulse Windows Run autostart without re-enabling {name}");
+                log::info!(target: "setup", "removed leftover or disabled GitPulse Windows Run autostart entry without re-enabling {name}");
             }
             Ok(_) => {}
             Err(error) => {
                 log::warn!(target: "setup", "legacy Windows autostart migration: {error}");
+            }
+        }
+        if let Ok(current) = std::env::current_exe() {
+            match refresh_windows_autostart_with(name, &current, &mut enable, run_reg_stdout) {
+                Ok(Registration::Stale { registered }) => {
+                    log::warn!(target: "setup", "the Windows Run autostart entry started {registered:?}; it now starts this app");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!(target: "setup", "Windows autostart refresh: {error}");
+                }
             }
         }
     }
@@ -393,23 +672,99 @@ pub fn migrate_and_refresh_autostart(name: &str, mut enable: impl FnMut() -> Res
                     log::warn!(target: "setup", "legacy XDG autostart migration: {error}");
                 }
             }
+            if let Ok(raw_current) = std::env::current_exe() {
+                let current = effective_linux_executable(
+                    &raw_current,
+                    std::env::var_os("APPIMAGE").as_deref(),
+                );
+                match refresh_linux_autostart_in(&dir, name, &current, &mut enable) {
+                    Ok(Registration::Stale { registered }) => {
+                        log::warn!(target: "setup", "the XDG autostart entry started {registered:?}; it now starts this app");
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        log::warn!(target: "setup", "XDG autostart refresh: {error}");
+                    }
+                }
+            }
         }
     }
 }
 
+/// Checks both `{name}.plist` and `{lower}.plist` (deduplicated via canonical
+/// path) in `launch_agents_dir`, refreshing a stale enabled plist to `current`.
+#[cfg(any(target_os = "macos", test))]
+pub fn refresh_macos_autostart_in(
+    launch_agents_dir: &Path,
+    name: &str,
+    current: &Path,
+    mut enable: impl FnMut() -> Result<(), String>,
+) -> Result<Registration, String> {
+    let lower = name.to_ascii_lowercase();
+    let candidates: Vec<std::path::PathBuf> = if lower != name {
+        vec![
+            launch_agents_dir.join(format!("{name}.plist")),
+            launch_agents_dir.join(format!("{lower}.plist")),
+        ]
+    } else {
+        vec![launch_agents_dir.join(format!("{name}.plist"))]
+    };
+    let mut seen_canonical: Vec<std::path::PathBuf> = Vec::new();
+    let mut saw_current = false;
+    for plist in candidates {
+        let Some(doc) = read_bounded_regular_file(&plist)? else {
+            continue;
+        };
+        if let Ok(canon) = plist.canonicalize() {
+            if seen_canonical.contains(&canon) {
+                continue;
+            }
+            seen_canonical.push(canon);
+        }
+        if is_plist_disabled(&doc) {
+            continue;
+        }
+        let reg = if doc.is_empty() {
+            Registration::Stale {
+                registered: String::new(),
+            }
+        } else {
+            classify(Some(&doc), current)
+        };
+        match reg {
+            Registration::Stale { registered } => {
+                if is_translocated(current) {
+                    return Err(format!(
+                        "the launch-at-login agent starts {registered:?}, but this copy runs from a translocated path; move Waylode to Applications and reopen it"
+                    ));
+                }
+                enable()?;
+                return Ok(Registration::Stale { registered });
+            }
+            Registration::Current => {
+                saw_current = true;
+            }
+            Registration::Absent => {}
+        }
+    }
+    Ok(if saw_current {
+        Registration::Current
+    } else {
+        Registration::Absent
+    })
+}
+
 /// Re-registers the launch-at-login agent `~/Library/LaunchAgents/{name}.plist`
-/// when it starts something other than the running app. `enable` is the
-/// plugin's own registration, which rewrites the plist from `current_exe`.
-/// Never registers a translocated path, and never creates an agent the user
-/// did not ask for.
+/// (or lowercase `{lower}.plist`) when it starts something other than the
+/// running app. `enable` is the plugin's own registration, which rewrites the
+/// plist from `current_exe`. Never registers a translocated path, and never
+/// creates an agent the user did not ask for.
 #[cfg(target_os = "macos")]
 pub fn refresh_autostart(name: &str, enable: impl FnOnce() -> Result<(), String>) {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return;
     };
-    let plist = home
-        .join("Library/LaunchAgents")
-        .join(format!("{name}.plist"));
+    let dir = home.join("Library/LaunchAgents");
     let current = match std::env::current_exe() {
         Ok(current) => current,
         Err(error) => {
@@ -417,18 +772,15 @@ pub fn refresh_autostart(name: &str, enable: impl FnOnce() -> Result<(), String>
             return;
         }
     };
-    match inspect(&plist, &current) {
-        Ok(Registration::Stale { registered }) if is_translocated(&current) => {
-            log::warn!(target: "setup", "the launch-at-login agent starts {registered:?}, but this copy runs from a translocated path; move Waylode to Applications and reopen it");
+    let mut enable = Some(enable);
+    match refresh_macos_autostart_in(&dir, name, &current, || {
+        enable
+            .take()
+            .ok_or_else(|| "autostart enable already invoked".to_string())?()
+    }) {
+        Ok(Registration::Stale { registered }) => {
+            log::warn!(target: "setup", "the launch-at-login agent started {registered:?}; it now starts this app");
         }
-        Ok(Registration::Stale { registered }) => match enable() {
-            Ok(()) => {
-                log::warn!(target: "setup", "the launch-at-login agent started {registered:?}; it now starts this app")
-            }
-            Err(error) => {
-                log::warn!(target: "setup", "the launch-at-login agent starts {registered:?} and could not be re-registered: {error}")
-            }
-        },
         Ok(_) => {}
         Err(error) => log::warn!(target: "setup", "launch-at-login check: {error}"),
     }
@@ -601,16 +953,16 @@ mod tests {
             },
             |args| match args {
                 ["query", key, "/v", val] if *key == WIN_RUN_KEY => {
-                    Ok((run_values.contains(*val), String::new()))
+                    Ok(run_values.contains(*val).then(|| "REG_SZ    x".to_string()))
                 }
-                ["query", key, "/v", val] if *key == WIN_STARTUP_APPROVED_KEY => {
-                    Ok((approved.contains(*val), String::new()))
-                }
+                ["query", key, "/v", val] if *key == WIN_STARTUP_APPROVED_KEY => Ok(approved
+                    .contains(*val)
+                    .then(|| "    GitPulse    REG_BINARY    020000000000000000000000".to_string())),
                 ["delete", key, "/v", val, "/f"] if *key == WIN_RUN_KEY => {
-                    Ok((run_values.remove(*val), String::new()))
+                    Ok(run_values.remove(*val).then(String::new))
                 }
                 ["delete", key, "/v", val, "/f"] if *key == WIN_STARTUP_APPROVED_KEY => {
-                    Ok((approved.remove(*val), String::new()))
+                    Ok(approved.remove(*val).then(String::new))
                 }
                 other => panic!("unexpected reg args: {other:?}"),
             },
@@ -623,6 +975,298 @@ mod tests {
         assert!(!approved.contains("GitPulse"));
     }
 
+    #[test]
+    fn macos_and_linux_migrations_handle_lowercase_package_names_and_bootout_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("waylode");
+        std::fs::write(&current, b"exe").unwrap();
+
+        // Lowercase package-name plist (`gitpulse.plist`) is detected on
+        // case-sensitive filesystems, and bootout failure preserves the plist.
+        let legacy_plist = dir.path().join("gitpulse.plist");
+        std::fs::write(
+            &legacy_plist,
+            "<plist><dict><key>Label</key><string>gitpulse</string><key>ProgramArguments</key><array><string>/Applications/GitPulse.app/Contents/MacOS/gitpulse</string></array></dict></plist>",
+        )
+        .unwrap();
+        let err = migrate_macos_autostart_in(
+            dir.path(),
+            "waylode",
+            &current,
+            || {
+                std::fs::write(dir.path().join("waylode.plist"), "<plist/>").unwrap();
+                Ok(())
+            },
+            |_| Err("launchctl permission denied".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("permission denied"));
+        assert!(
+            legacy_plist.exists(),
+            "legacy plist must stay on disk if bootout failed"
+        );
+
+        // Retrying after bootout succeeds removes the leftover legacy plist.
+        let outcome = migrate_macos_autostart_in(
+            dir.path(),
+            "waylode",
+            &current,
+            || panic!("target already exists"),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(outcome, AutostartMigration::RemovedLeftover);
+        assert!(!legacy_plist.exists());
+
+        // Linux lowercase `gitpulse.desktop` migrates and stale Exec= refreshes.
+        let xdg = tempfile::tempdir().unwrap();
+        let legacy_desktop = xdg.path().join("gitpulse.desktop");
+        std::fs::write(
+            &legacy_desktop,
+            "[Desktop Entry]\nType=Application\nName=gitpulse\nExec=/opt/old/gitpulse --background\n",
+        )
+        .unwrap();
+        let mut enabled = false;
+        let outcome = migrate_linux_autostart_in(xdg.path(), "waylode", || {
+            enabled = true;
+            std::fs::write(
+                xdg.path().join("waylode.desktop"),
+                "[Desktop Entry]\nName=waylode\nExec=\"/old/waylode\" --background\n",
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(outcome, AutostartMigration::MigratedAndRemoved);
+        assert!(enabled);
+        assert!(!legacy_desktop.exists());
+
+        let mut refreshed = false;
+        let reg = refresh_linux_autostart_in(xdg.path(), "waylode", &current, || {
+            refreshed = true;
+            std::fs::write(
+                xdg.path().join("waylode.desktop"),
+                format!(
+                    "[Desktop Entry]\nName=waylode\nExec=\"{}\" --background\n",
+                    current.display()
+                ),
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(reg, Registration::Stale { .. }));
+        assert!(refreshed);
+        let reg_after = refresh_linux_autostart_in(xdg.path(), "waylode", &current, || {
+            panic!("already current")
+        })
+        .unwrap();
+        assert_eq!(reg_after, Registration::Current);
+    }
+
+    #[test]
+    fn windows_refresh_and_lowercase_legacy_run_value_work() {
+        use std::collections::BTreeSet;
+
+        let mut run_values = BTreeSet::from(["gitpulse".to_string()]);
+        let mut enabled = false;
+        let outcome = migrate_windows_autostart_with(
+            "waylode",
+            || {
+                enabled = true;
+                Ok(())
+            },
+            |args| match args {
+                ["query", key, "/v", val] if *key == WIN_RUN_KEY => {
+                    Ok(run_values.contains(*val).then(|| "REG_SZ    x".to_string()))
+                }
+                ["query", key, "/v", _] if *key == WIN_STARTUP_APPROVED_KEY => Ok(None),
+                ["delete", key, "/v", val, "/f"] if *key == WIN_RUN_KEY => {
+                    Ok(run_values.remove(*val).then(String::new))
+                }
+                ["delete", key, "/v", _, "/f"] if *key == WIN_STARTUP_APPROVED_KEY => Ok(None),
+                other => panic!("unexpected reg args: {other:?}"),
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, AutostartMigration::MigratedAndRemoved);
+        assert!(enabled);
+        assert!(run_values.is_empty());
+
+        let mut refreshed = false;
+        let current = Path::new(r"C:\Program Files\Waylode\waylode.exe");
+        let stale_stdout = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    waylode    REG_SZ    \"C:\\Users\\a\\AppData\\Local\\Waylode\\waylode.exe\" --background\r\n";
+        let reg = refresh_windows_autostart_with(
+            "waylode",
+            current,
+            || {
+                refreshed = true;
+                Ok(())
+            },
+            |_| Ok(Some(stale_stdout.to_string())),
+        )
+        .unwrap();
+        assert!(matches!(reg, Registration::Stale { .. }));
+        assert!(refreshed);
+
+        let current_stdout = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    waylode    REG_SZ    \"C:\\Program Files\\Waylode\\waylode.exe\" --background\r\n";
+        let reg2 = refresh_windows_autostart_with(
+            "waylode",
+            current,
+            || panic!("already current"),
+            |_| Ok(Some(current_stdout.to_string())),
+        )
+        .unwrap();
+        assert_eq!(reg2, Registration::Current);
+    }
+
+    #[test]
+    fn disabled_legacy_autostart_entries_are_cleaned_without_reenabling() {
+        // macOS: `<key>Disabled</key><true/>` cleans legacy plist without calling enable().
+        let mac_dir = tempfile::tempdir().unwrap();
+        let current = mac_dir.path().join("waylode");
+        std::fs::write(&current, b"exe").unwrap();
+        let legacy_plist = mac_dir.path().join("GitPulse.plist");
+        std::fs::write(
+            &legacy_plist,
+            "<plist><dict><key>Label</key><string>GitPulse</string><key>Disabled</key><true/><key>ProgramArguments</key><array><string>/Applications/GitPulse.app/Contents/MacOS/gitpulse</string></array></dict></plist>",
+        )
+        .unwrap();
+        let mut booted_out = false;
+        let outcome = migrate_macos_autostart_in(
+            mac_dir.path(),
+            "Waylode",
+            &current,
+            || panic!("must not re-enable disabled macOS legacy plist"),
+            |_| {
+                booted_out = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, AutostartMigration::RemovedLeftover);
+        assert!(booted_out);
+        assert!(!legacy_plist.exists());
+
+        // Linux: Hidden=true and X-GNOME-Autostart-enabled=false clean without enable().
+        for marker in ["Hidden=true", "X-GNOME-Autostart-enabled=false"] {
+            let xdg = tempfile::tempdir().unwrap();
+            let legacy = xdg.path().join("GitPulse.desktop");
+            std::fs::write(
+                &legacy,
+                format!(
+                    "[Desktop Entry]\nType=Application\nName=GitPulse\nExec=/usr/bin/gitpulse\n{marker}\n"
+                ),
+            )
+            .unwrap();
+            let outcome = migrate_linux_autostart_in(xdg.path(), "Waylode", || {
+                panic!("must not re-enable disabled Linux legacy desktop ({marker})")
+            })
+            .unwrap();
+            assert_eq!(outcome, AutostartMigration::RemovedLeftover);
+            assert!(!legacy.exists());
+        }
+
+        // Windows: StartupApproved\Run odd leading byte (`03...`) cleans without enable().
+        use std::collections::BTreeSet;
+        let mut run_values = BTreeSet::from(["GitPulse".to_string()]);
+        let mut approved = BTreeSet::from(["GitPulse".to_string()]);
+        let outcome = migrate_windows_autostart_with(
+            "Waylode",
+            || panic!("must not re-enable disabled Windows StartupApproved entry"),
+            |args| match args {
+                ["query", key, "/v", val] if *key == WIN_RUN_KEY => {
+                    Ok(run_values.contains(*val).then(|| "REG_SZ    x".to_string()))
+                }
+                ["query", key, "/v", val] if *key == WIN_STARTUP_APPROVED_KEY => Ok(approved
+                    .contains(*val)
+                    .then(|| "    GitPulse    REG_BINARY    030000001234567800000000".to_string())),
+                ["delete", key, "/v", val, "/f"] if *key == WIN_RUN_KEY => {
+                    Ok(run_values.remove(*val).then(String::new))
+                }
+                ["delete", key, "/v", val, "/f"] if *key == WIN_STARTUP_APPROVED_KEY => {
+                    Ok(approved.remove(*val).then(String::new))
+                }
+                other => panic!("unexpected reg args: {other:?}"),
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, AutostartMigration::RemovedLeftover);
+        assert!(run_values.is_empty());
+        assert!(approved.is_empty());
+        assert!(is_windows_startup_approved_disabled(
+            "    GitPulse    REG_BINARY    030000000000000000000000"
+        ));
+        assert!(!is_windows_startup_approved_disabled(
+            "    GitPulse    REG_BINARY    020000000000000000000000"
+        ));
+    }
+
+    #[test]
+    fn macos_refresh_checks_lowercase_plist_and_linux_handles_appimage_paths() {
+        // macOS refresh inspects lowercase `waylode.plist` when invoked with `"Waylode"`.
+        let mac_dir = tempfile::tempdir().unwrap();
+        let current = mac_dir.path().join("waylode");
+        std::fs::write(&current, b"exe").unwrap();
+        let lower_plist = mac_dir.path().join("waylode.plist");
+        std::fs::write(&lower_plist, plist("/Old.app/Contents/MacOS/waylode")).unwrap();
+        let mut refreshed = false;
+        let reg = refresh_macos_autostart_in(mac_dir.path(), "Waylode", &current, || {
+            refreshed = true;
+            std::fs::write(&lower_plist, plist(current.to_str().unwrap())).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(reg, Registration::Stale { .. }));
+        assert!(refreshed);
+        assert_eq!(
+            refresh_macos_autostart_in(mac_dir.path(), "Waylode", &current, || {
+                panic!("already current")
+            })
+            .unwrap(),
+            Registration::Current
+        );
+
+        // AppImage helpers: ephemeral mount detection & $APPIMAGE override.
+        let mount_exe = Path::new("/tmp/.mount_WaylodAbC123/usr/bin/waylode");
+        assert!(is_appimage_mount(mount_exe));
+        assert!(is_ephemeral_mount(mount_exe));
+        assert!(!is_appimage_mount(Path::new("/usr/bin/waylode")));
+
+        let xdg = tempfile::tempdir().unwrap();
+        let appimage_file = xdg.path().join("Waylode.AppImage");
+        std::fs::write(&appimage_file, b"img").unwrap();
+        let effective = effective_linux_executable(mount_exe, Some(appimage_file.as_os_str()));
+        assert_eq!(effective, appimage_file);
+
+        // When Exec= already matches $APPIMAGE, refresh treats it as Current.
+        std::fs::write(
+            xdg.path().join("Waylode.desktop"),
+            format!(
+                "[Desktop Entry]\nName=Waylode\nExec=\"{}\" --background\n",
+                appimage_file.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            refresh_linux_autostart_in(xdg.path(), "Waylode", &effective, || {
+                panic!("AppImage Exec= already matches $APPIMAGE")
+            })
+            .unwrap(),
+            Registration::Current
+        );
+
+        // Without $APPIMAGE, refreshing a stale desktop entry against `/tmp/.mount_*` fails closed.
+        let err = refresh_linux_autostart_in(xdg.path(), "Waylode", mount_exe, || {
+            panic!("must not write ephemeral AppImage mount into Exec=")
+        })
+        .unwrap_err();
+        assert!(err.contains("AppImage"), "{err}");
+    }
+
+    /// Ported from the Primary train's StartupApproved tests onto the
+    /// `Option<String>` reg runner: a Task-Manager-disabled legacy entry is
+    /// cleaned up and never re-enabled.
     #[test]
     fn windows_task_manager_disabled_autostart_is_preserved_not_re_enabled() {
         use std::collections::BTreeSet;
@@ -640,24 +1284,27 @@ mod tests {
             },
             |args| match args {
                 ["query", key, "/v", val] if *key == WIN_RUN_KEY => {
-                    Ok((run_values.contains(*val), String::new()))
+                    Ok(run_values.contains(*val).then(|| "REG_SZ    x".to_string()))
                 }
                 ["query", key, "/v", val] if *key == WIN_STARTUP_APPROVED_KEY => {
-                    Ok((approved.contains(*val), disabled_stdout.to_string()))
+                    Ok(approved.contains(*val).then(|| disabled_stdout.to_string()))
                 }
                 ["delete", key, "/v", val, "/f"] if *key == WIN_RUN_KEY => {
-                    Ok((run_values.remove(*val), String::new()))
+                    Ok(run_values.remove(*val).then(String::new))
                 }
                 ["delete", key, "/v", val, "/f"] if *key == WIN_STARTUP_APPROVED_KEY => {
-                    Ok((approved.remove(*val), String::new()))
+                    Ok(approved.remove(*val).then(String::new))
                 }
                 other => panic!("unexpected reg args: {other:?}"),
             },
         )
         .unwrap();
 
-        assert_eq!(outcome, AutostartMigration::RemovedDisabled);
-        assert!(!enabled, "Task-Manager-disabled autostart must stay disabled");
+        assert_eq!(outcome, AutostartMigration::RemovedLeftover);
+        assert!(
+            !enabled,
+            "Task-Manager-disabled autostart must stay disabled"
+        );
         assert!(!run_values.contains("GitPulse"));
         assert!(!approved.contains("GitPulse"));
     }
@@ -679,16 +1326,16 @@ mod tests {
             },
             |args| match args {
                 ["query", key, "/v", val] if *key == WIN_RUN_KEY => {
-                    Ok((run_values.contains(*val), String::new()))
+                    Ok(run_values.contains(*val).then(|| "REG_SZ    x".to_string()))
                 }
                 ["query", key, "/v", val] if *key == WIN_STARTUP_APPROVED_KEY => {
-                    Ok((approved.contains(*val), enabled_stdout.to_string()))
+                    Ok(approved.contains(*val).then(|| enabled_stdout.to_string()))
                 }
                 ["delete", key, "/v", val, "/f"] if *key == WIN_RUN_KEY => {
-                    Ok((run_values.remove(*val), String::new()))
+                    Ok(run_values.remove(*val).then(String::new))
                 }
                 ["delete", key, "/v", val, "/f"] if *key == WIN_STARTUP_APPROVED_KEY => {
-                    Ok((approved.remove(*val), String::new()))
+                    Ok(approved.remove(*val).then(String::new))
                 }
                 other => panic!("unexpected reg args: {other:?}"),
             },
@@ -697,38 +1344,36 @@ mod tests {
 
         assert_eq!(outcome, AutostartMigration::MigratedAndRemoved);
         assert!(enabled);
+        assert!(!run_values.contains("GitPulse"));
+        assert!(!approved.contains("GitPulse"));
     }
 
     #[test]
     fn parse_startup_approved_binary_flags() {
-        assert_eq!(
-            parse_reg_startup_approved_disabled(
+        for (stdout, disabled) in [
+            (
                 "    GitPulse    REG_BINARY    03000000AABBCCDDEEFF0011\r\n",
-                "GitPulse"
+                true,
             ),
-            Some(true)
-        );
-        assert_eq!(
-            parse_reg_startup_approved_disabled(
+            (
                 "    GitPulse    REG_BINARY    07000000AABBCCDDEEFF0011\r\n",
-                "GitPulse"
+                true,
             ),
-            Some(true)
-        );
-        assert_eq!(
-            parse_reg_startup_approved_disabled(
+            (
                 "    GitPulse    REG_BINARY    020000000000000000000000\r\n",
-                "GitPulse"
+                false,
             ),
-            Some(false)
-        );
-        assert_eq!(
-            parse_reg_startup_approved_disabled(
+            (
                 "    GitPulse    REG_BINARY    060000000000000000000000\r\n",
-                "GitPulse"
+                false,
             ),
-            Some(false)
-        );
-        assert_eq!(parse_reg_startup_approved_disabled("", "GitPulse"), None);
+            ("", false),
+        ] {
+            assert_eq!(
+                is_windows_startup_approved_disabled(stdout),
+                disabled,
+                "{stdout:?}"
+            );
+        }
     }
 }

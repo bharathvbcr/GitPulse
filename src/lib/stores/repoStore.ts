@@ -2,6 +2,8 @@ import type { RebaseStep } from "../rebase/planner";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
 import { invoke, ipcErrorKind } from "../ipc/invoke";
 import { interfaceStore } from "./interfaceStore";
+import { applyFeatureClamp } from "../features/clamp";
+import { featureStore } from "../features/featureStore";
 import { formatErrorRaw } from "../ui/formatError";
 import { describeError, mirrorUserFacingError } from "../ui/copy/describeFailure";
 import { diagnostics } from "../diagnostics/diagnostics";
@@ -211,7 +213,21 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     workspaceError: null,
   };
 
-  const { subscribe, set } = writable<RepoState>(emptyProjected());
+  const { subscribe, set: setPublished } = writable<RepoState>(emptyProjected());
+  // The projection as the sessions say it, before features are subtracted:
+  // turning a feature back on must restore what was saved, so the clamp is
+  // applied where the view is read and never written into a session.
+  let projected: RepoState = emptyProjected();
+  let disabledNow: readonly string[] = [];
+  function set(state: RepoState) {
+    projected = state;
+    setPublished(applyFeatureClamp(state, disabledNow));
+  }
+  featureStore.subscribe(({ disabled }) => {
+    if (disabled === disabledNow) return;
+    disabledNow = disabled;
+    setPublished(applyFeatureClamp(projected, disabled));
+  });
 
   function field<T>(select: (state: RepoState) => T): Readable<T> {
     return readable(select(get({ subscribe })), (setValue) => {
@@ -668,6 +684,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     selectFileDiff: viewNav.selectFileDiff,
     markEchoSuccess: watchCoordinator.markEchoSuccess,
     replayDroppedEchoes: watchCoordinator.replayDroppedEchoes,
+    requestTrust: (path) => requestRepositoryTrust(path, "Trust Repository", invokeFn),
   });
 
   const { beginMutation, runMutating } = mutationRunner;

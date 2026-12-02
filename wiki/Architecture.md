@@ -19,7 +19,7 @@ flowchart TB
     end
 
     subgraph IPC["Tauri 2 IPC"]
-        Bridge["invoke('cmd_*') — 370 handlers, check:ipc"]
+        Bridge["invoke('cmd_*') — 410 handlers, check:ipc"]
     end
 
     subgraph Backend["Rust Backend (Tauri 2 / Rayon)"]
@@ -55,7 +55,7 @@ flowchart TB
     Backend --> LocalBox
 ```
 
-The 370-handler count is the registered `tauri::generate_handler!` list in `src-tauri/src/lib.rs`, enforced by `bun run check:ipc`.
+The 410-handler count is the registered `tauri::generate_handler!` list in `src-tauri/src/lib.rs`, enforced by `bun run check:ipc`.
 
 ## Layout
 
@@ -71,7 +71,7 @@ GitPulse/
 └── src-tauri/src/        Rust core
     ├── commands/         the only IPC entry points
     ├── engine/           git sandbox, sparse worktrees, agent bus, routes, hooks, CoW sync
-    ├── codeintel/        in-process DevMap reader & zero-copy worktree overlays
+    ├── codeintel/        in-process DevMap reader & StackedStore worktree overlays
     ├── graph/            lanes, mainline pin, filter simplification
     ├── analyzer/         languages, LOC, coverage, deps, supply chain
     ├── secrets/          in-process secrets scan; Kingfisher as optional second opinion
@@ -132,7 +132,7 @@ flowchart LR
 | `wayloded` | NDJSON, interval loop | **Write** attribution catch-up into the ledger when the GUI is closed (legacy alias `gitpulsed`). Serves no requests and never takes a lease. |
 | `waylode-hook` | Host hook JSON on stdin/stdout | Agent hook dispatcher (legacy alias `gitpulse-hook`); failures report no decision and leave host permissions in control, except a bare invocation with no subcommand, which exits 2 (blocks) so a host that drops the hook's arguments cannot read it as allow. |
 | `waylode-ptyd` | Unix socket to the app | Unix terminal host (protocol 5, legacy alias `gitpulse-ptyd`): holds PTY terminal sessions on Unix (`#[cfg(unix)]`) so shells and TUI agents survive app restarts or crashes. See [Terminal host](https://github.com/bharathvbcr/GitPulse/blob/main/docs/TERMINAL_HOST.md). |
-| `waylode-worktree` | CLI (`--json` or text) | Standalone zero-copy worktree & `--cone` sparse-checkout orchestrator, DevMap `overlay.json` compiler, and `<git-common-dir>/gitpulse/lanes/` multi-agent coordination CLI. See [Zero-copy agentic worktrees](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ZERO_COPY_AGENTIC_WORKTREES.md). |
+| `waylode-worktree` | CLI (`--json` or text) | Standalone zero-copy worktree & `--cone` sparse-checkout orchestrator, `StackedStore` (`delta.sqlite`) overlay sync, `land-batch` merge train, ODB `proposals`, and `<git-common-dir>/gitpulse/lanes/` multi-agent coordination CLI. See [Zero-copy agentic worktrees](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ZERO_COPY_AGENTIC_WORKTREES.md). |
 | `waylode-rustc` | `RUSTC_WRAPPER` | Two-stage Blake3 + `.d` dep-info / `# env-dep:` Rust compiler cache materializing artifacts via APFS `clonefile` / Linux `FICLONE` from `<git-common-dir>/gitpulse/build-cache/`. |
 
 ```sh

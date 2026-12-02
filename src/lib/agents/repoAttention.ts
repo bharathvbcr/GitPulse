@@ -85,6 +85,7 @@ export function planeTerminals(
     title?: string;
     status: string;
     sessionId?: string | null;
+    parentSessionId?: string | null;
     taskRunId?: string | null;
     continuesRunId?: string | null;
   }[],
@@ -131,6 +132,7 @@ export function planeTerminals(
       attentionAt: attention?.at ?? null,
       fullyIdle: seen?.fullyIdle ?? false,
       providerSessionId: seen?.providerSessionId ?? null,
+      parentSessionId: record.parentSessionId ?? null,
     };
   });
 }

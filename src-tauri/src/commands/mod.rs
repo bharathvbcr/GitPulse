@@ -1,17 +1,14 @@
 use crate::analyzer::{
-    CommitFilter, ConventionalCommit, ConventionalCommitParser, CoverageReport, CoverageScanner,
-    DepsHealthReport, DepsScanner, FileCoverage, LanguageDetector, LanguageInfo, LineCounts,
-    LocCounter,
+    CommitFilter, CoverageReport, CoverageScanner, DepsHealthReport, DepsScanner, FileCoverage,
+    LanguageDetector, LanguageInfo,
 };
 use crate::diff::conflict_session::{
     self, ConflictSaveOutcome, ConflictSaveRequest, ConflictSnapshot,
 };
-use crate::diff::{
-    compute_word_diff, ConflictDocument, ConflictResolver, FilePatch, IntraLineDiff, PatchBuilder,
-};
+use crate::diff::{ConflictDocument, ConflictResolver, FilePatch, PatchBuilder};
 use crate::engine::git_cli::{
-    git_text, resolve_repo, sandbox_create, sandbox_overwrite_edited_text,
-    sandbox_save_edited_text, validate_repo, FileWriteError, ResolvedRepo, SavedFile,
+    git_text, sandbox_create, sandbox_overwrite_edited_text, sandbox_save_edited_text,
+    validate_repo, FileWriteError, ResolvedRepo, SavedFile,
 };
 use crate::engine::git_reader::{
     BlameLine, CommitBody, CommitDetails, CommitFileChange, CommitNote, CompareFiles, DiffPayload,
@@ -37,8 +34,8 @@ use crate::github::{
     DependabotReport, GitHubContext,
 };
 use crate::graph::{
-    mainline_chain_ids, simplify_history_reporting, BezierGeometryCalculator, CubicBezierCurve,
-    LaneSolver, MainlineHint, RawCommitNode, RefDecoration, RefKind, RefScope, VisualCommitRow,
+    mainline_chain_ids, simplify_history_reporting, LaneSolver, MainlineHint, RawCommitNode,
+    RefDecoration, RefKind, RefScope, VisualCommitRow,
 };
 use crate::ipc_error::CommandError;
 use crate::ipc_error::IpcError;
@@ -59,8 +56,10 @@ mod forge;
 mod history;
 mod inspect;
 mod intel;
+mod isolation;
 mod knowledge;
 mod ledger_adopt;
+mod mods;
 mod payload;
 mod policy;
 mod refs;
@@ -82,8 +81,10 @@ pub use forge::*;
 pub use history::*;
 pub use inspect::*;
 pub use intel::*;
+pub use isolation::*;
 pub use knowledge::*;
 pub use ledger_adopt::*;
+pub use mods::*;
 pub use policy::*;
 pub use refs::*;
 pub use remote::*;

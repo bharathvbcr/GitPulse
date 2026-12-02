@@ -8,6 +8,7 @@
 //! unused heap pages back to the system.
 
 use serde::Serialize;
+#[cfg(feature = "gui")]
 use tauri::Manager as _;
 
 /// Maximum time a `PRAGMA wal_checkpoint(TRUNCATE)` pass waits on active
@@ -55,6 +56,7 @@ pub struct IdleTrimReport {
 
 /// Runs a best-effort, non-blocking idle memory trim pass across caches,
 /// already-open idle SQLite connections, and the OS heap allocator.
+#[cfg(feature = "gui")]
 pub fn run_idle_trim<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> IdleTrimReport {
     let ref_cache_evicted = crate::engine::ref_cache::trim_idle();
     let docs_vault_evicted = crate::docs::trim_idle_cache();
@@ -68,6 +70,7 @@ pub fn run_idle_trim<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> IdleTrimRe
     }
 }
 
+#[cfg(feature = "gui")]
 fn trim_idle_sqlite_stores<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usize {
     let mut trimmed = 0usize;
 

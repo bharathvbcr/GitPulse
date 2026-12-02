@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
-import { claimedFileOpen, createTerminalLaunchRequests, agentPromptArgs, resumeArgs, PROMPT_LAUNCHERS, TERMINAL_SESSION_CANCELED } from "./launchRequests";
+import { claimedFileOpen, createTerminalLaunchRequests, TERMINAL_NOT_TRUSTED, agentPromptArgs, parseAgentKickoffRequest, resumeArgs, PROMPT_LAUNCHERS, TERMINAL_SESSION_CANCELED } from "./launchRequests";
 import { TERMINAL_SESSION_PENDING } from "./sessionMessages";
 import { keepFileTabFor, openFileTab, setTabFile } from "./tabs";
 import { PROVIDER_LABELS } from "../workbench/taskHandoff";
@@ -296,4 +296,168 @@ it("carries a commit purpose to the panel and leaves an ordinary launch without 
   expect("purpose" in (plainClaimed ?? {})).toBe(false);
   plainClaimed?.complete();
   await plain;
+});
+
+describe("parseAgentKickoffRequest", () => {
+  it("preserves branch and worktree_path so terminal kickoffs open in the isolated worktree", () => {
+    const parsed = parseAgentKickoffRequest({
+      repo: "/repo",
+      provider: "claude",
+      branch: "feat/lane-1",
+      worktree_path: "/repo/.gitpulse/worktrees/feat-lane-1",
+      prompt: "Implement feature",
+      auto_wake: true,
+    });
+    expect(parsed).toEqual({
+      repo: "/repo",
+      provider: "claude",
+      branch: "feat/lane-1",
+      worktreePath: "/repo/.gitpulse/worktrees/feat-lane-1",
+      prompt: "Implement feature",
+      autoWake: true,
+    });
+  });
+
+  it("omits absent optional branch/worktree_path and rejects malformed values", () => {
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "agy",
+        prompt: "Run checks",
+      }),
+    ).toEqual({
+      repo: "/repo",
+      provider: "agy",
+      prompt: "Run checks",
+      autoWake: false,
+    });
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "claude",
+        branch: "bad\nbranch",
+        prompt: "Run checks",
+      }),
+    ).toBeNull();
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "claude",
+        worktree_path: "/repo/\0bad",
+        prompt: "Run checks",
+      }),
+    ).toBeNull();
+  });
+
+  it("forwards valid permission_mode values and ignores unknown modes", () => {
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "agy",
+        prompt: "Audit",
+        permission_mode: "auto_review",
+      })?.permissionMode,
+    ).toBe("auto_review");
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "agy",
+        prompt: "Audit",
+        permission_mode: "invalid-mode",
+      })?.permissionMode,
+    ).toBeUndefined();
+  });
+});
+
+// A session start runs the repository's own code, which an inert repository
+// (Git and read tools only) does not allow without an approval. The channel
+// every start passes through asks before it hands a panel anything.
+describe("a session start in a repository that is not trusted", () => {
+  it("asks before any panel is handed the launch, and starts it once approved", async () => {
+    const order: string[] = [];
+    const requests = createTerminalLaunchRequests({
+      ensureTrusted: async (path) => {
+        order.push(`ask ${path}`);
+        return path;
+      },
+    });
+    const launched = requests.request("/inert", "shell");
+    expect(requests.take("/inert")).toBeNull();
+    await vi.waitFor(() => expect(get(requests)?.repoPath).toBe("/inert"));
+    expect(order).toEqual(["ask /inert"]);
+    requests.take("/inert")?.complete();
+    await expect(launched).resolves.toBeUndefined();
+  });
+
+  it("starts nothing when the person declines", async () => {
+    const requests = createTerminalLaunchRequests({ ensureTrusted: async () => null });
+    await expect(requests.request("/inert", "claude", "Hello")).rejects.toThrow(TERMINAL_NOT_TRUSTED);
+    expect(get(requests)).toBeNull();
+    expect(requests.take("/inert")).toBeNull();
+    expect(requests.busy).toBe(false);
+  });
+
+  it("does not ask for a file, a browser or a reference, which run nothing of the repository's", async () => {
+    const ensureTrusted = vi.fn(async (path: string) => path);
+    const requests = createTerminalLaunchRequests({ ensureTrusted });
+    const file = requests.requestFile("/inert", "README.md");
+    requests.take("/inert")?.complete();
+    await file;
+    expect(ensureTrusted).not.toHaveBeenCalled();
+  });
+
+  it("is visible as awaiting the moment request() returns, so a panel mounted right after it opens no tab of its own", async () => {
+    let answer: (path: string | null) => void = () => {};
+    const requests = createTerminalLaunchRequests({
+      ensureTrusted: () => new Promise<string | null>((resolve) => { answer = resolve; }),
+    });
+    expect(requests.awaiting("/inert")).toBe(false);
+    const launched = requests.request("/inert", "shell");
+    // Synchronously, before any microtask turn: what the panel reads at mount.
+    expect(requests.awaiting("/inert")).toBe(true);
+    expect(requests.awaiting("/elsewhere")).toBe(false);
+    answer("/inert");
+    await vi.waitFor(() => expect(get(requests)?.repoPath).toBe("/inert"));
+    expect(requests.awaiting("/inert")).toBe(false);
+    requests.take("/inert")?.complete();
+    await launched;
+  });
+
+  it("clears the awaiting mark on a decline and on an error, leaving nothing queued", async () => {
+    const declined = createTerminalLaunchRequests({ ensureTrusted: async () => null });
+    const first = declined.request("/inert", "shell");
+    expect(declined.awaiting("/inert")).toBe(true);
+    await expect(first).rejects.toThrow(TERMINAL_NOT_TRUSTED);
+    expect(declined.awaiting("/inert")).toBe(false);
+    expect(get(declined)).toBeNull();
+
+    const failing = createTerminalLaunchRequests({ ensureTrusted: async () => { throw new Error("read failed"); } });
+    const second = failing.request("/inert", "shell");
+    expect(failing.awaiting("/inert")).toBe(true);
+    await expect(second).rejects.toThrow("read failed");
+    expect(failing.awaiting("/inert")).toBe(false);
+  });
+
+  it("is consulted by the panel when it decides whether a launch will open its first tab", () => {
+    const panel = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalPanel.svelte"), "utf8");
+    expect(panel).toMatch(/function requestWillOpenFirstTab[\s\S]*terminalLaunchRequests\.awaiting\(repoPath, pathOpts\)/);
+  });
+
+  it("does not ask for a browser pane, which runs nothing of the repository's", async () => {
+    const ensureTrusted = vi.fn(async (path: string) => path);
+    const requests = createTerminalLaunchRequests({ ensureTrusted });
+    const launched = requests.request("/inert", "browser");
+    requests.take("/inert")?.complete();
+    await launched;
+    expect(ensureTrusted).not.toHaveBeenCalled();
+  });
+
+  it("does not ask for a launch that was canceled before it began", async () => {
+    const ensureTrusted = vi.fn(async (path: string) => path);
+    const requests = createTerminalLaunchRequests({ ensureTrusted });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(requests.request("/inert", "shell", undefined, controller.signal)).rejects.toThrow(TERMINAL_SESSION_CANCELED);
+    expect(ensureTrusted).not.toHaveBeenCalled();
+  });
 });

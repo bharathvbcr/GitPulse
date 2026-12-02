@@ -1,0 +1,24 @@
+[package]
+name = "waylode-gate-proxy"
+version = "0.2.0-beta.1"
+edition = "2021"
+rust-version = "1.100"
+description = "Fail-closed verdict relay for remote agent hosts: accepts the Mac's signed gate verdict or denies"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "waylode_gate_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "waylode-gate-proxy"
+path = "src/main.rs"
+
+# Every dependency is pinned to the exact version already locked by
+# src-tauri/Cargo.lock; nothing here is new to the supply chain.
+[dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+getrandom = "=0.4.3"
+hex = "=0.4.3"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"

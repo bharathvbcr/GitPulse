@@ -648,3 +648,39 @@ fn unexported_go_symbols_are_invisible_from_another_package() {
             .collect::<Vec<_>>()
     );
 }
+
+/// A Go route whose handler is a function literal is handled by the function
+/// the literal is written in: the literal's body is that function's code, as
+/// every call inside it already is. A method is named, not its file; a
+/// registration outside every function names nothing; and a handler merely
+/// *named* `funcList` is a named handler, not a literal.
+#[test]
+#[cfg(feature = "parse")]
+fn a_go_route_with_a_function_literal_handler_is_handled_by_the_enclosing_function() {
+    let go = resolve(&[(
+        "api/routes.go",
+        "package api\n\n\
+             import \"net/http\"\n\n\
+             type Server struct{}\n\n\
+             func Routes(mux *http.ServeMux) {\n\
+             \tmux.HandleFunc(\"/inline\", func(w http.ResponseWriter, r *http.Request) { helper() })\n\
+             \tmux.HandleFunc(\"/named\", funcList)\n\
+             \tmux.Handle(\"/wrapped\", auth(funcList))\n\
+             }\n\n\
+             func (s *Server) Wire(mux *http.ServeMux) {\n\
+             \tmux.HandleFunc(\"/method\", func(w http.ResponseWriter, r *http.Request) {})\n\
+             }\n\n\
+             var _ = http.HandleFunc(\"/toplevel\", func(w http.ResponseWriter, r *http.Request) {})\n\n\
+             func funcList(w http.ResponseWriter, r *http.Request) {}\n\n\
+             func helper() {}\n\n\
+             func auth(h http.HandlerFunc) http.HandlerFunc { return h }\n",
+    )]);
+    assert_eq!(
+        edges_of(&go, &[EdgeKind::HandlesRoute]),
+        [
+            "api/routes.go::ANY /inline->api/routes.go::Routes",
+            "api/routes.go::ANY /method->api/routes.go::Server.Wire",
+            "api/routes.go::ANY /named->api/routes.go::funcList",
+        ]
+    );
+}

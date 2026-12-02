@@ -469,6 +469,8 @@ fn main() {
     // fill, and nothing anywhere that said why.
     waylode_lib::logging::init();
     waylode_lib::logging::install_panic_hook();
+    // The daemon is the other process that prunes the log directory.
+    waylode_lib::logging::start_log_pruner();
     // Unattended catch-up walks every repository it was given, so it is the
     // binary most likely to run out of descriptors and the least likely to
     // have anyone watching when it does.

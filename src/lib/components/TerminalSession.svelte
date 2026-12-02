@@ -77,26 +77,65 @@
     return `#${parts.slice(0, 3).map(byte).join("")}${opacity}`;
   }
 
+  function hexWithAlpha(value: string, alpha: number): string {
+    const clean = hexColor(value).trim();
+    const byte = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+    const alphaHex = byte(alpha * 255);
+    if (/^#[0-9a-f]{6}$/i.test(clean)) return `${clean.toLowerCase()}${alphaHex}`;
+    if (/^#[0-9a-f]{3}$/i.test(clean)) {
+      const r = clean[1], g = clean[2], b = clean[3];
+      return `#${r}${r}${g}${g}${b}${b}${alphaHex}`.toLowerCase();
+    }
+    const triplet = clean.match(/^(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})$/);
+    if (triplet) {
+      return `#${byte(Number(triplet[1]))}${byte(Number(triplet[2]))}${byte(Number(triplet[3]))}${alphaHex}`;
+    }
+    return "#809eff52";
+  }
+
   /**
    * The palette xterm is given, from a reader of CSS tokens.
    *
    * Every value that can be translucent is spelled in a form xterm parses on
-   * its own (`hexColor`). The selection colour used to be written as
-   * `rgb(128 158 255 / 0.32)`, which is neither hex nor the comma form xterm's
-   * parser accepts: it went to the canvas probe, which throws for alpha below
-   * 255, the parser swallowed the throw, and every terminal selected in
-   * xterm's default translucent white instead. The other colours are opaque
-   * by construction (`--c-*` channel triplets), which the probe reads.
+   * its own (`hexColor`). Derives selectionBackground from `--accent-color`
+   * and populates all 16 ANSI colors from derived theme tokens (or optional
+   * `--gp-ansi-*` overrides).
    */
   export function buildTermTheme(v: (name: string, fallback: string) => string): Record<string, string> {
+    const accent = v("--accent-color", "#809eff");
+    const fg = v("--text-primary", "#e9edf8");
+    const bg = hexColor(v("--bg-terminal", "#141a29"));
+    const muted = v("--text-muted", "#8b949e");
+    const red = v("--gp-ansi-red", v("--color-danger", "#f87171"));
+    const green = v("--gp-ansi-green", v("--color-ok", "#34d399"));
+    const yellow = v("--gp-ansi-yellow", v("--color-warn", "#fbbf24"));
+    const blue = v("--gp-ansi-blue", v("--color-info", "#60a5fa"));
+    const magenta = v("--gp-ansi-magenta", v("--c-syntax-keyword", "#c084fc"));
+    const cyan = v("--gp-ansi-cyan", v("--c-syntax-type", "#22d3ee"));
     return {
-      background: hexColor(v("--bg-terminal", "#141a29")),
-      foreground: v("--text-primary", "#e9edf8"),
-      cursor: v("--accent-color", "#809eff"),
+      background: bg,
+      foreground: fg,
+      cursor: accent,
       // The glyph drawn INSIDE a block cursor, so it is a foreground and stays
       // opaque even when the surface behind it does not.
       cursorAccent: v("--bg-surface", "#141a29"),
-      selectionBackground: hexColor("rgb(128 158 255 / 0.32)"),
+      selectionBackground: hexWithAlpha(accent, 0.32),
+      black: v("--gp-ansi-black", v("--bg-surface", "#1e293b")),
+      red,
+      green,
+      yellow,
+      blue,
+      magenta,
+      cyan,
+      white: v("--gp-ansi-white", fg),
+      brightBlack: v("--gp-ansi-bright-black", muted),
+      brightRed: v("--gp-ansi-bright-red", red),
+      brightGreen: v("--gp-ansi-bright-green", green),
+      brightYellow: v("--gp-ansi-bright-yellow", yellow),
+      brightBlue: v("--gp-ansi-bright-blue", blue),
+      brightMagenta: v("--gp-ansi-bright-magenta", magenta),
+      brightCyan: v("--gp-ansi-bright-cyan", cyan),
+      brightWhite: v("--gp-ansi-bright-white", fg),
     };
   }
 
@@ -269,13 +308,13 @@
 </script>
 
 <script lang="ts">
+  import { linesToClearOverlay, overlayRowsFor } from "../terminal/findClearance";
   import { onMount, tick, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { invoke } from "../ipc/invoke";
   import { Terminal as XTerm } from "@xterm/xterm";
-  import { FitAddon } from "@xterm/addon-fit";
   import { SearchAddon } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
   import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -290,12 +329,15 @@
   import { createSessionLifecycle } from "../terminal/sessionLifecycle";
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
-  import { isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
+  import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
+  import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
+  import AgentComposer from "./AgentComposer.svelte";
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
-  import { createRafWriteQueue } from "../terminal/rafWriteQueue";
+  import { createPortRadarGate } from "../terminal/portRadarGate";
+  import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
@@ -305,9 +347,12 @@
     createSelectToCopyController,
     formatSelectionForAgent,
     formatTerminalMarkdownBlock,
+    createOsc52Gate,
     normalizeSelectedText,
     parseOsc52,
   } from "../terminal/copyActions";
+  import { createOsc7Tracker, localHostnames } from "../terminal/localHostnames";
+  import { createOsc7501Origin } from "../terminal/osc7501Origin";
   import { saveExport } from "../desktop/saveFile";
   import { ptyBus } from "../terminal/ptyBus.tauri";
   import { createTitleCoalescer, launcherLabel, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
@@ -324,7 +369,16 @@
   } from "../terminal/agentDefaults";
   import { agentDefaults, loadAgentDefaults } from "../stores/agentDefaultsStore";
   import { reportAttentionAnswered, terminalAttendance } from "../stores/sessionAlertsStore";
-  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, clean, sessionActivity } from "../terminal/sessionActivity";
+  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, isBlockingAttention, isTerminalReplyOnly, sessionActivity } from "../terminal/sessionActivity";
+  import {
+    fetchPeerInboxPending,
+    newestWakeFor,
+    parsePeerWake,
+    peerWakeMatchesTab,
+    peerWakeSender,
+    persistPeerAutoWake,
+    type PeerWake,
+  } from "../terminal/peerInbox";
   import { bindTerminalRunThread } from "../workbench/client";
   import { attachWebglAddon, createGpuRenderer, type GpuRenderer, type GpuState } from "../terminal/gpuRenderer";
   import { xtermLogger } from "../terminal/xtermLogger";
@@ -338,16 +392,23 @@
     shouldReleaseEndedBuffer,
   } from "../terminal/endedBuffer";
   import type { AgentArtifactRead, TerminalSpawned } from "../terminal/runResult";
+  import type { EffectiveIsolation } from "../isolation/types";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
-  import { createFitScheduler } from "../terminal/fitSchedule";
+  import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_OBSERVER_DEFER_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
+  import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
+  import { createCellSizeWatch, proposeGrid, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
+  import { fitActionForRendererChange } from "../terminal/rendererFit";
+  import { pinCellAdvance } from "../terminal/cellAdvance";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
+  import { createRevealPin } from "../terminal/revealPin";
   import { openExternal } from "../desktop/openExternal";
   import { isLoopbackUrl } from "../browser/browserSession";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
+  import { requestRepositoryTrust } from "../repos/repositoryTrust";
   import { repoStore } from "../stores/repoStore";
   import {
     linksForRow,
@@ -392,15 +453,16 @@
     createCommandDecorationRing,
     extractBlockCommand,
     extractBlockOutput,
-    extractLoopbackServerUrl,
-    formatCommandDuration,
+    scanChunkForServerUrl,
+    chunkMayHoldUrlScheme,
+    SERVER_URL_SCAN_MAX_BYTES,
     formatFailedCommandForAgent,
     parseOsc133,
     parseOsc7501,
-    parseOsc7Path,
     resolveOsc7Subdir,
     type AgentOscStatus,
   } from "../terminal/commandBlocks";
+  import { renderBlockChip, type BlockChipAction } from "../terminal/blockChip";
   import { formatDroppedPathsForSession } from "../terminal/dropFormatting";
   import {
     agentPromptKeymap, clampTerminalFontSize, commandJumpChord, hasRenderedBox, macLineEditing, macOptionOptions, spawnGridSize, terminalScrollbackFor,
@@ -437,9 +499,11 @@
     attachSessionId,
     active,
     onscreen = false,
+    warming = false,
     onTitle,
     onChord,
     onStatus = () => {},
+    onIsolation = () => {},
     onActivity = () => {},
     onAdmitted,
     onRefused,
@@ -458,6 +522,10 @@
     isActive = false,
     splitSlot = null,
     attentionLabel = null,
+    initialPermissionMode = null,
+    parentSessionId = null,
+    childAlias = null,
+    onGridChange = () => {},
   }: {
     /** The repository tab hosting this session: its slot, its Sessions row, its close. */
     repoPath: string;
@@ -480,6 +548,11 @@
     resume?: ResumeLaunch;
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
+    initialPermissionMode?: PermissionMode | null;
+    parentSessionId?: string | null;
+    childAlias?: string | null;
+    /** The grid or the cell size changed: what a pane next to this one would hold is worth asking again. */
+    onGridChange?: () => void;
     active: boolean;
     /**
      * Whether the user can actually see this session right now — the selected
@@ -490,8 +563,19 @@
      * failure this whole feature exists to prevent.
      */
     onscreen?: boolean;
+    /**
+     * A restored tab taking its session over before anyone has opened it
+     * (`terminal/prewarm.ts`). It is laid out but not shown, and its first
+     * grid must be the one it will be drawn at: WebGL floors the cell width to
+     * device pixels and the DOM renderer does not, so a tab attached at the DOM
+     * grid and then shown on WebGL is resized, and a full-screen program in it
+     * repaints, on the first frame the reader sees.
+     */
+    warming?: boolean;
     onTitle: (title: string) => void;
     onStatus?: (status: string) => void;
+    /** The isolation the session's process runs under, reported on each start (null: none). */
+    onIsolation?: (isolation: EffectiveIsolation | null) => void;
     onActivity?: () => void;
     /** This tab took a session slot (see `SessionHooks.admitted`). */
     onAdmitted?: () => void;
@@ -555,6 +639,47 @@
   let activePtyId = $state("");
   let peerAutoWake = $state(untrack(() => Boolean(initialAutoWake)));
   let peerInboxPending = $state(false);
+  /** An OSC 52 clipboard write from a program that is not a local launcher awaits the person's answer. */
+  let osc52Asking = $state(false);
+  /**
+   * The program in this tab's foreground now, as the classifier reads it: the
+   * context's `agent`, else its process name. Bounded; `null` when unknown.
+   */
+  async function readForegroundName(): Promise<string | null> {
+    const sessionId = activePtyId;
+    if (!sessionId) return null;
+    const context = parseTerminalContext(
+      await terminalDeadline(invoke<unknown>("cmd_terminal_context", { sessionId }), CONTEXT_READ_MS, "Reading terminal context"),
+    );
+    // A restart while the read ran: the answer describes another process.
+    if (activePtyId !== sessionId) return null;
+    return foregroundName(context);
+  }
+  const osc52Gate = createOsc52Gate({
+    readForeground: readForegroundName,
+    copy: (text) => {
+      void copyAndFlash(text, "Copied via OSC 52", "Couldn't copy terminal OSC 52 payload.");
+    },
+    onAskChange: (asking) => {
+      osc52Asking = asking;
+    },
+    isLive: () => !disposed,
+  });
+  /** OSC 7501 statuses name the tab's agent only when a local agent holds the foreground (spec 004 [T-41]). */
+  const osc7501Origin = createOsc7501Origin({
+    readForeground: readForegroundName,
+    emit: (status) => onAgentStatus?.(status),
+    isLive: () => !disposed,
+  });
+  /** OSC 7 cwds are applied only from this machine's own `file://` host. */
+  const osc7Tracker = createOsc7Tracker(
+    localHostnames,
+    (oscPath) => {
+      activeOsc7Path = oscPath;
+      activeCwdSubdir = resolveOsc7Subdir(workPath, oscPath);
+    },
+    () => !disposed,
+  );
   let peerInboxSender = $state<string | null>(null);
   let peerInboxGeneration = $state(0);
   let peerInboxArrivedAt = $state(0);
@@ -592,6 +717,13 @@
   let startedIn = $state("");
   let exited = $state(false);
   let error = $state<string | null>(null);
+  /**
+   * The checkout the backend refused to start this session in because it is not
+   * trusted, or null. Set from the refusal's kind (never its text) and cleared
+   * the next time a start begins, so the error row can offer the trust prompt
+   * instead of a sentence that points at the app the person is already in.
+   */
+  let trustNeeded = $state<string | null>(null);
   let spawning = $state(false);
   let findOpen = $state(false);
   let findInput = $state<HTMLInputElement | null>(null);
@@ -601,6 +733,9 @@
   let resultCount = $state(0);
   let fontSize = $state(get(interfaceStore).terminalFontSize);
   let scrolledBack = $state(false);
+  /** Whether the view was at the tail when the pane left the screen (a pane never shown has not left it). */
+  let followedTailAtHide = true;
+  const revealPin = createRevealPin();
   let scrollFeel: ScrollFeel | null = null;
   /** What the pointer is currently over, shown in the footer so the target is
    * readable before the click rather than only after it. */
@@ -633,6 +768,7 @@
     if (!on) copiedLabel = null;
   }, 1500);
   const commandBlocks = createCommandBlockTracker();
+  const portGate = createPortRadarGate();
   const commandDecorations = createCommandDecorationRing(64);
   const outputTextDecoder = new TextDecoder("utf-8", { fatal: false });
 
@@ -700,7 +836,6 @@
   let stopAgentMeta: (() => void) | null = null;
   /** Frame pacing on request from the program in this terminal (OSC 7700). */
   const frameProbe = createFrameProbe();
-  let fitAddon: FitAddon | null = null;
   let searchAddon: SearchAddon | null = null;
   let serializeAddon: SerializeAddon | null = null;
   let searchKey: string | null = null;
@@ -736,10 +871,33 @@
    * would rebuild the colour set and the glyph atlas of every session, the
    * hidden ones included.
    */
+  const DEFAULT_TERM_FONT_STACK =
+    "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
+
+  function resolvedTermFontFamily(): string {
+    if (typeof document === "undefined" || typeof getComputedStyle !== "function") {
+      return DEFAULT_TERM_FONT_STACK;
+    }
+    const css = getComputedStyle(document.documentElement);
+    return (
+      css.getPropertyValue("--gp-font-mono").trim() ||
+      css.getPropertyValue("--font-mono").trim() ||
+      DEFAULT_TERM_FONT_STACK
+    );
+  }
+
   function applyTheme() {
     if (!term) return;
+    const nextFont = resolvedTermFontFamily();
+    const fontChanged = term.options.fontFamily !== nextFont;
+    if (fontChanged) {
+      term.options.fontFamily = nextFont;
+    }
     const next = termTheme();
-    if (sameTheme(appliedTheme, next)) return;
+    if (sameTheme(appliedTheme, next)) {
+      if (fontChanged) gpu?.clearAtlas();
+      return;
+    }
     appliedTheme = next;
     term.options.theme = next;
     gpu?.clearAtlas();
@@ -1272,8 +1430,7 @@
   function ensureTerm(): XTerm | null {
     if (term) return term;
     const created = new XTerm({
-      fontFamily:
-        "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
+      fontFamily: resolvedTermFontFamily(),
       fontSize,
       lineHeight: 1.15,
       ...macOptionOptions(get(hostPlatform).os, get(interfaceStore).terminalOptionAsMeta),
@@ -1315,8 +1472,6 @@
     // one that is given an ended session's remembered tail.
     created.loadAddon(new Unicode11Addon());
     created.unicode.activeVersion = "11";
-    fitAddon = new FitAddon();
-    created.loadAddon(fitAddon);
     searchAddon = new SearchAddon({ highlightLimit: SEARCH_HIGHLIGHT_LIMIT });
     created.loadAddon(searchAddon);
     serializeAddon = new SerializeAddon();
@@ -1359,6 +1514,9 @@
     });
     created.onScroll(() => {
       scrolledBack = isScrolledBack(created.buffer.active);
+      // The viewport settling after a show, not the reader (terminal/revealPin.ts): back to the tail.
+      // Not from inside this event: the viewport is still handling the scroll that raised it, and ignores a nested one.
+      if (revealPin.shouldRepin(scrolledBack)) repinToTail(created);
     });
     created.onData((data) => {
       const shape = describeTerminalControl(data);
@@ -1371,6 +1529,9 @@
       // replies (focus, cursor reports) are told apart inside. When something
       // stood, the notifier is told too, or it would replay the question and
       // leave its banner up.
+      // Only typing opens the echo window: a TUI with mouse tracking or focus
+      // reporting sends xterm replies continuously, which must not keep it open.
+      if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
       onPtyInput?.(data, false);
@@ -1388,17 +1549,14 @@
       return true;
     });
     created.parser.registerOscHandler(7, (payload) => {
-      const oscPath = parseOsc7Path(payload);
-      if (oscPath) {
-        activeOsc7Path = oscPath;
-        activeCwdSubdir = resolveOsc7Subdir(workPath, oscPath);
-      }
+      osc7Tracker.onPayload(payload);
       return true;
     });
     created.parser.registerOscHandler(133, (payload) => {
       const mark = parseOsc133(payload);
       if (mark) {
         commandBlocks.onMark(mark, () => created.registerMarker(0));
+        portGate.mark(mark.kind, Date.now());
         if (mark.kind === "command_finished") {
           lastExitCode = mark.exitCode;
           hasCompletedBlock = commandBlocks.lastCompletedBlock() !== null;
@@ -1417,33 +1575,7 @@
               } else {
                 commandDecorations.push({ marker: decMarker, decoration });
                 decoration.onRender((el) => {
-                  if (el.dataset.gpOsc133 === "1") return;
-                  el.dataset.gpOsc133 = "1";
-                  el.style.width = "auto";
-                  el.style.right = "6px";
-                  el.style.left = "auto";
-                  el.style.zIndex = "6";
-                  el.style.pointerEvents = "auto";
-                  el.style.display = "inline-flex";
-                  el.style.alignItems = "center";
-                  el.style.gap = "4px";
-                  el.style.padding = "0 5px";
-                  el.style.borderRadius = "4px";
-                  el.style.fontSize = "10px";
-                  el.style.lineHeight = "16px";
-                  el.classList.add("font-mono");
                   const failed = detail.exitCode !== null && detail.exitCode !== 0;
-                  el.style.background = failed ? "rgba(244, 63, 94, 0.16)" : "rgba(16, 185, 129, 0.14)";
-                  el.style.border = failed ? "1px solid rgba(244, 63, 94, 0.35)" : "1px solid rgba(16, 185, 129, 0.3)";
-                  el.style.color = failed ? "#fda4af" : "#6ee7b7";
-
-                  const badge = document.createElement("span");
-                  const dur = detail.durationMs !== null ? ` ${formatCommandDuration(detail.durationMs)}` : "";
-                  badge.textContent = failed
-                    ? `✕ exit ${detail.exitCode}${dur}`
-                    : `✓${dur || " ok"}`;
-                  el.appendChild(badge);
-
                   const readDetailBlock = () => {
                     if (disposed || !term || detail.promptMarker.isDisposed) return null;
                     const cmd = extractBlockCommand(term.buffer.active, {
@@ -1464,67 +1596,37 @@
                         : "";
                     return { cmd, out: normalizeSelectedText(out) };
                   };
-
-                  const makeBlockBtn = (
-                    testId: string,
-                    label: string,
-                    titleText: string,
-                    bg: string,
-                    textColor: string,
-                    onPress: (ev: MouseEvent) => void,
-                  ) => {
-                    const btn = document.createElement("button");
-                    btn.type = "button";
-                    btn.setAttribute("data-testid", testId);
-                    btn.textContent = label;
-                    btn.title = titleText;
-                    btn.style.marginLeft = "2px";
-                    btn.style.padding = "0 4px";
-                    btn.style.borderRadius = "3px";
-                    btn.style.background = bg;
-                    btn.style.color = textColor;
-                    btn.style.cursor = "pointer";
-                    btn.addEventListener("mousedown", (ev) => ev.stopPropagation());
-                    btn.addEventListener("click", (ev) => {
-                      ev.preventDefault();
-                      ev.stopPropagation();
-                      onPress(ev);
-                    });
-                    el.appendChild(btn);
-                  };
-
-                  makeBlockBtn(
-                    "terminal-osc133-copy-block",
-                    "Copy",
-                    "Copy command output (Shift+Click to include $ command)",
-                    "rgba(148, 163, 184, 0.16)",
-                    "inherit",
-                    (ev) => {
-                      const blk = readDetailBlock();
-                      if (!blk) return;
-                      const payload = ev.shiftKey && blk.cmd
-                        ? normalizeSelectedText(`$ ${blk.cmd}\n${blk.out}`)
-                        : (blk.out || blk.cmd);
-                      if (!payload) {
-                        warning = "Command block produced no copyable output.";
-                        return;
-                      }
-                      void copyAndFlash(
-                        payload,
-                        ev.shiftKey && blk.cmd ? "Copied cmd+output" : "Copied block",
-                        "Couldn't copy command block output.",
-                      );
+                  const actions: BlockChipAction[] = [
+                    {
+                      testId: "terminal-osc133-copy-block",
+                      label: "Copy",
+                      title: "Copy command output (Shift+Click to include $ command)",
+                      ariaLabel: "Copy command output; hold Shift to include the command",
+                      onPress: (ev) => {
+                        const blk = readDetailBlock();
+                        if (!blk) return;
+                        const payload = ev.shiftKey && blk.cmd
+                          ? normalizeSelectedText(`$ ${blk.cmd}\n${blk.out}`)
+                          : (blk.out || blk.cmd);
+                        if (!payload) {
+                          warning = "Command block produced no copyable output.";
+                          return;
+                        }
+                        void copyAndFlash(
+                          payload,
+                          ev.shiftKey && blk.cmd ? "Copied cmd+output" : "Copied block",
+                          "Couldn't copy command block output.",
+                        );
+                      },
                     },
-                  );
-
+                  ];
                   if (onRunInNewShell) {
-                    makeBlockBtn(
-                      "terminal-osc133-rerun-shell",
-                      "↻ Shell",
-                      "Run this command in a new split shell",
-                      "rgba(148, 163, 184, 0.16)",
-                      "inherit",
-                      () => {
+                    actions.push({
+                      testId: "terminal-osc133-rerun-shell",
+                      label: "↻ Shell",
+                      title: "Run this command in a new split shell",
+                      ariaLabel: "Re-run this command in a new split shell",
+                      onPress: () => {
                         const blk = readDetailBlock();
                         if (!blk?.cmd) {
                           warning = "No command text recorded for this block.";
@@ -1532,17 +1634,16 @@
                         }
                         onRunInNewShell(blk.cmd, activeCwdSubdir);
                       },
-                    );
+                    });
                   }
-
                   if (failed) {
-                    makeBlockBtn(
-                      "terminal-osc133-ask-agent",
-                      "Ask agent",
-                      "Send failing command and output to active agent terminal",
-                      "rgba(244, 63, 94, 0.22)",
-                      "#ffe4e6",
-                      () => {
+                    actions.push({
+                      testId: "terminal-osc133-ask-agent",
+                      label: "Ask agent",
+                      title: "Send failing command and output to active agent terminal",
+                      ariaLabel: "Ask the agent about this failed command by sending the command and its output",
+                      danger: true,
+                      onPress: () => {
                         const blk = readDetailBlock();
                         if (!blk) return;
                         const formatted = formatFailedCommandForAgent({
@@ -1562,8 +1663,9 @@
                           );
                         }
                       },
-                    );
+                    });
                   }
+                  renderBlockChip(el, detail, actions);
                 });
               }
             }
@@ -1576,11 +1678,13 @@
     });
     created.parser.registerOscHandler(7501, (payload) => {
       const parsed = parseOsc7501(payload);
-      if (parsed) onAgentStatus?.(parsed.state === "clear" ? null : parsed);
+      if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);
       return true;
     });
     created.onResize(({ cols, rows }) => {
-      lifecycle?.resize(rows, cols);
+      container?.setAttribute("data-grid", `${cols}x${rows}`);
+      if (!startingAtGrid) lifecycle?.resize(rows, cols, fitCause);
+      onGridChange();
     });
     // OSC 0/2: what the running program calls itself. A shell configured to
     // report its directory, or an agent CLI reporting its task, then names its
@@ -1600,11 +1704,12 @@
       hasActiveSelection = created.hasSelection();
       selectToCopy.onSelectionChange();
     });
+    // Every OSC 52 write goes through the tab's consent gate: a local agent
+    // launcher's is copied, anything else (a shell that has `ssh`ed away, `cat`
+    // of a hostile file) asks once for this tab (spec 004 [T-04]).
     created.parser.registerOscHandler(52, (payload) => {
       const decoded = parseOsc52(payload);
-      if (decoded !== null) {
-        void copyAndFlash(decoded, "Copied via OSC 52", "Couldn't copy terminal OSC 52 payload.");
-      }
+      if (decoded !== null) void osc52Gate.write(decoded);
       return true;
     });
     term = created;
@@ -1639,7 +1744,14 @@
    * inside one animation frame into a single `term.write` call (with a 16 ms
    * backstop timer so hidden windows still return PTY output credit).
    */
+  /** When the reader last typed (performance.now()); output soon after it is an echo. */
+  let lastKeystrokeAt = -Infinity;
+  /** When the PTY was last started (performance.now()): its first output is never held back. */
+  let startedAt = performance.now();
   const rafWrites = createRafWriteQueue({
+    leadingBytes: LEADING_WRITE_MAX_BYTES,
+    leadingWhen: () => performance.now() - lastKeystrokeAt < ECHO_WINDOW_MS,
+    slow: () => !onscreen && performance.now() - startedAt > SLOW_LANE_GRACE_MS,
     write(bytes, written) {
       if (!term || disposed) throw new Error("the terminal is closed");
       term.write(bytes, written);
@@ -1647,6 +1759,18 @@
     onError(err) {
       lifecycle?.fail(`Terminal output was not painted: ${describeError(err, "terminal")}`, true);
     },
+  });
+
+  /**
+   * The pane came on screen: write what the slow lane was holding now, so it
+   * shows current output rather than up to one slow interval behind.
+   */
+  $effect(() => {
+    if (onscreen) untrack(() => {
+      revealPin.arm(followedTailAtHide);
+      rafWrites.flushSync();
+    });
+    else untrack(() => { followedTailAtHide = !scrolledBack; });
   });
 
   /**
@@ -1688,8 +1812,8 @@
    * only place the emulator is resized and so the only place that decides
    * whether it may be.
    */
-  function refitIfResized() {
-    fits.request();
+  function refitIfResized(cause?: ResizeCause) {
+    fits.request(cause);
   }
 
   /**
@@ -1702,26 +1826,45 @@
    * program inside repaint for a tab nobody is looking at. It is fitted once
    * when it is shown again (`reveal`, and the observer when the box returns).
    */
-  function fitNow() {
-    if (disposed || !fitAddon || !term) return;
+  /** Why the fit that is running asked for a resize; read by the emulator's `onResize`. */
+  let fitCause: ResizeCause = "unknown";
+  /** The emulator is being fitted to the grid its PTY is about to start at: no PTY exists to tell, and the start is told it. */
+  let startingAtGrid = false;
+  function fitNow(cause: ResizeCause = "unknown") {
+    if (disposed || !term) return;
+    fitCause = cause;
     try {
       const rendered = hasRenderedBox(container);
-      const proposal = rendered ? fitAddon.proposeDimensions() : undefined;
-      const proposed = proposal ? { cols: Math.min(1000, proposal.cols), rows: Math.min(1000, proposal.rows) } : proposal;
-      if (!shouldRefit({ cols: term.cols, rows: term.rows }, proposed, rendered)) return;
-      if (proposal && (proposal.cols > 1000 || proposal.rows > 1000) && proposed) {
-        term.resize(proposed.cols, proposed.rows);
-      } else fitAddon.fit();
+      // The grid is cut by the cell `fitCell` names, the same under both renderers and under any grid held.
+      const proposed = rendered ? proposeGrid(term) : undefined;
+      if (!proposed || !shouldRefit({ cols: term.cols, rows: term.rows }, proposed, rendered)) return;
+      term.resize(proposed.cols, proposed.rows);
     } catch {
       /* container collapsed; refit when it has size again */
+    } finally {
+      fitCause = "unknown";
+      // Every cell-size change (font, renderer swap, pixel ratio) ends in a fit, whether or not it changed the grid.
+      cellSizeWatch();
     }
   }
 
-  const fits = createFitScheduler(fitNow);
+  const fits = createFitScheduler(fitNow, {
+    observedDeferMs: FIT_OBSERVER_DEFER_MS,
+    // A window size change is what a window event can follow; an in-window layout change fits at once.
+    viewport: () => (typeof window === "undefined" ? "" : `${window.innerWidth}x${window.innerHeight}`),
+  });
+  /** A cell size that moved under an unchanged grid still changes what a pane beside this one holds: say so (`onGridChange`). */
+  const cellSizeWatch = createCellSizeWatch(() => term?.dimensions?.css.cell ?? null, () => onGridChange());
+
+  function onWindowResize() {
+    if (!disposed) fits.hold("window-resize", FIT_WINDOW_SETTLE_MS);
+  }
 
   /** The grid's cell size changed under an unchanged box: a new font size. */
-  function refitAfterMetricsChange() {
-    fits.settle();
+  function refitAfterMetricsChange(cause: ResizeCause = "font") {
+    // Trailing: a slider sends a step per input event, each a new cell size, and a
+    // PTY told each of them repaints a full-screen program once per step.
+    fits.hold(cause, FIT_FONT_SETTLE_MS);
   }
 
   function launcherConfig(kind: LauncherKind): { program?: string; args?: string[] } {
@@ -1772,6 +1915,7 @@
     // A resumed conversation continues the attempt, so it keeps that
     // attempt's mode rather than taking the host-wide default.
     if (resume) return resume.mode;
+    if (initialPermissionMode) return initialPermissionMode;
     const view = agentDefaults();
     return effectiveMode(view.defaults, launcher, view.launchers);
   }
@@ -1885,18 +2029,35 @@
   function createLifecycle() {
     return createSessionLifecycle({
       key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: launcherLabel(launcher), launcher, bus: ptyBus, registry: terminalSessions,
+      renderer: () => renderer,
       singleAttempt: !!taskRunId,
       adopting: () => !taskRunId && attachPending !== null,
       reveal: revealSelf,
       confirmClose: confirmCloseSelf,
       title,
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(childAlias ? { childAlias } : {}),
       taskRunId,
       continuesRunId: resume?.runId,
       transport: {
         spawn: () => {
           // A tab hidden before its shell starts measures as NaN; NaN becomes
           // `null` on the wire and the backend's u16 refuses the spawn.
-          const { rows, cols } = spawnGridSize(fitAddon?.proposeDimensions(), hasRenderedBox(container));
+          const boxed = hasRenderedBox(container);
+          const { rows, cols } = spawnGridSize(term ? proposeGrid(term) : undefined, boxed);
+          // This grid supersedes a size queued while the lifecycle had no process: sent after the start, it
+          // would leave the PTY at a grid the emulator has already left. Only a pane with a box is fitted to
+          // it; a hidden start measures the 24x80 fallback while the emulator keeps the grid it was last
+          // fitted to, so the queued size IS the emulator's grid and must still be sent.
+          if (boxed) lifecycle?.startedAt(rows, cols);
+          // The emulator holds the grid the PTY is started or taken over at. A pane warmed hidden is laid out
+          // but unattended, so the renderer it took for this measurement (WebGL floors the cell, DOM does not)
+          // never refitted it; the replay was then parsed at the old grid and reflowed on the first visible frame.
+          // The start is told that grid; queueing it as a resize would send the PTY, once it exists, the size it began at.
+          if (term && boxed && (term.cols !== cols || term.rows !== rows)) {
+            startingAtGrid = true;
+            try { fitNow("spawn"); } finally { startingAtGrid = false; }
+          }
           const cfg = launcherConfig(launcher);
           // Once: a later restart of this tab starts a fresh process the
           // ordinary way, because the session it took over has ended.
@@ -1976,22 +2137,27 @@
         state(status, message) {
           spawning = status === "starting";
           if (spawning) {
+            trustNeeded = null;
             withdrawOffer();
-            onAgentStatus?.(null);
+            osc7501Origin.onStatus(null);
+            osc52Gate.discardHeld();
             devServerUrl = null;
+            portGate.reset();
+            startedAt = performance.now();
             dismissedDevServerUrl = null;
             agentArtifactDir = null;
             stopAgentMeta?.();
             stopAgentMeta = null;
           }
           exited = status === "exited";
-          if (exited) onAgentStatus?.(null);
+          if (exited) osc7501Origin.onStatus(null);
           error = status === "error" ? message ?? "Terminal failed" : null;
           onStatus(status);
           if (taskRunId) reportAttemptStart(taskRunId, status, message);
         },
         started(spawned) {
           shellPath = spawned.shell;
+          onIsolation(spawned.isolation ?? null);
           // The backend's own id for this PTY, which is what a notification is
           // keyed by. The tab id is a renderer invention and means nothing to
           // the notifier.
@@ -1999,6 +2165,8 @@
           // left behind it pushes the live one out of the bounded report.
           if (nativeSessionId && nativeSessionId !== spawned.id) { terminalAttendance.forget(nativeSessionId); sessionActivity.forget(nativeSessionId); }
           nativeSessionId = spawned.id;
+          // This session can now be told what a child of it would be shown at.
+          onGridChange();
           activePtyId = spawned.id;
           boundRunThreadId = null;
           const startupCmd = takeInitialCommand();
@@ -2048,7 +2216,7 @@
           // search box. The shell can wait for focus; their word cannot.
           if (active && !isEditingElsewhere(document.activeElement, container)) reveal();
         },
-        output(bytes, sessionId) {
+        output(bytes, sessionId, replay) {
           const decision = planTerminalOutput(credit, bytes, sessionId, {
             terminal: term !== null && !disposed,
             disposed,
@@ -2062,15 +2230,21 @@
             lifecycle?.fail(decision.failure, true);
           }
           if (!disposed) {
-            if ($hostPlatform.browser_sessions && bytes.length > 0 && bytes.length <= 16_384) {
-              const decoded = outputTextDecoder.decode(bytes, { stream: true });
-              const readyUrl = extractLoopbackServerUrl(decoded);
-              if (readyUrl && readyUrl !== devServerUrl) {
-                devServerUrl = readyUrl;
-              }
+            if (
+              onscreen && !devServerUrl && $hostPlatform.browser_sessions &&
+              bytes.length > 0 && bytes.length <= SERVER_URL_SCAN_MAX_BYTES && chunkMayHoldUrlScheme(bytes)
+            ) portGate.hint(Date.now());
+            const readyUrl = scanChunkForServerUrl(
+              bytes,
+              { browserSessions: $hostPlatform.browser_sessions, onscreen, devServerUrl },
+              outputTextDecoder,
+            );
+            if (readyUrl) devServerUrl = readyUrl;
+            // What a taken-over session printed before this view arrived is history.
+            if (!replay) {
+              sessionActivity.output(sessionId);
+              if (!active) onActivity();
             }
-            sessionActivity.output(sessionId);
-            if (!active) onActivity();
           }
         },
         exit(event) {
@@ -2113,6 +2287,7 @@
         },
         admitted() { onAdmitted?.(); },
         refused(message) { return onRefused?.(message) ?? false; },
+        trustRefused(path) { trustNeeded = path ?? repoPath; },
       },
     });
   }
@@ -2182,6 +2357,17 @@
   }
 
   export function restart() { void lifecycle?.restart(); }
+
+  /** Asks the person to trust the refused checkout, then starts again; a decline leaves the row as it was. */
+  async function trustAndRestart() {
+    const wanted = trustNeeded;
+    if (!wanted) return;
+    try {
+      if (await requestRepositoryTrust(wanted, "Trust Repository")) restart();
+    } catch (cause: unknown) {
+      error = describeError(cause, "terminal");
+    }
+  }
 
   /**
    * The user's Close: ends the process. Called before the tab is dropped, so
@@ -2420,12 +2606,12 @@
     catch (err) { if (!disposed) warning = describeError(err, "terminal"); }
   }
 
-  export function serializeVisualOutput(): string {
-    try {
-      return serializeAddon?.serialize() ?? retainedOutput();
-    } catch {
-      return retainedOutput();
-    }
+  /**
+   * The panel is about to move this pane's box along with many others (unzoom): hold
+   * the fits that follow and fit once after the layout is quiet.
+   */
+  export function holdFits(cause: ResizeCause) {
+    fits.hold(cause, FIT_UNZOOM_SETTLE_MS);
   }
 
   /** Suppresses intermediate SIGWINCH storms while a dock or split sash is actively dragged. */
@@ -2462,6 +2648,38 @@
     return "That session is not ready for input yet.";
   }
 
+  /**
+   * The prompt box's Send: the text goes in as the person's own input
+   * (`insertChecked`), then Return after the paste settles
+   * (`terminal/agentComposer.ts`).
+   */
+  export function submitPrompt(text: string): Promise<ComposerOutcome> {
+    // Return belongs to the session that took the text: a restart during the
+    // settle replaces `term` and `lifecycle`, and the new session never saw it.
+    let target: { term: XTerm | null; lifecycle: typeof lifecycle } = { term: null, lifecycle: null };
+    return submitComposedPrompt(text, {
+      hold: () => composerHoldReason,
+      insert: (body) => {
+        target = { term, lifecycle };
+        return insertChecked(body, { focus: false });
+      },
+      submit: () => {
+        if (disposed || exited) return "That session has ended.";
+        if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";
+        if (term) {
+          term.input("\r", true);
+          return null;
+        }
+        if (lifecycle) {
+          lifecycle.write("\r");
+          return null;
+        }
+        return "That session is not ready for input yet.";
+      },
+      wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    });
+  }
+
   export function isLive(): boolean {
     return !disposed && !exited;
   }
@@ -2473,20 +2691,61 @@
     return true;
   }
 
+  /** What this terminal's fit measured, for the grid a pane beside it would hold; null out of sight. */
+  export function fitMetrics(): FitMetrics | null {
+    if (disposed || !term || !hasRenderedBox(container)) return null;
+    return readFitMetrics(term);
+  }
+
   export function backendSessionId(): string | null {
     return nativeSessionId || null;
   }
 
+  let repinning = false;
+  /**
+   * Puts the view back at the tail, once per frame until it takes or the pin's
+   * window ends. The first frames after a show can still hold the viewport's
+   * stale position, which makes a single `scrollToBottom` a no-op; and not from
+   * inside the scroll event that asked, which the viewport is still handling.
+   */
+  function repinToTail(t: XTerm) {
+    if (repinning) return;
+    repinning = true;
+    const step = () => {
+      if (disposed || !revealPin.shouldRepin(isScrolledBack(t.buffer.active))) { repinning = false; return; }
+      const glide = t.options.smoothScrollDuration;
+      if (glide) t.options.smoothScrollDuration = 0;
+      // A real scroll first: xterm sizes its scroll area on scroll events, and the size it holds may stop short of the tail.
+      try { t.scrollLines(-1); t.scrollToBottom(); } finally { if (glide) t.options.smoothScrollDuration = glide; }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
   /** Called by the panel when this tab becomes visible again. */
-  export function reveal() {
+  /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
+  let revealingGpu = false;
+
+  export function reveal(cause: ResizeCause = "reveal") {
+    // Decide the renderer first, then measure: a pane shown after its GPU hold
+    // ran out would otherwise be fitted at DOM metrics and again, a frame later,
+    // at WebGL's, which is two PTY resizes and two repaints of a full-screen
+    // program for one show.
+    if (gpu && opened && hasRenderedBox(container)) {
+      const enabled = get(interfaceStore).terminalGpu;
+      revealingGpu = true;
+      try { gpu.sync(enabled, enabled); } finally { revealingGpu = false; }
+    }
     // Measure immediately if the pane already has a layout box so the first
     // visible frame paints the real grid rather than a 1-frame stale size;
     // `fits.settle()` then confirms on the next animation frame.
-    fitNow();
+    // `cause` names why the pane is being refitted: a pane that was just shown is a
+    // reveal, but a zoom or a panel toggle beside a pane that stayed on screen is not.
+    fitNow(cause);
     // After the layout that shows this pane (next frame, before it paints),
     // once: the box has its real size by then, and the observer's own fit for
     // the same change finds the grid already right.
-    fits.settle();
+    fits.settle(undefined, cause);
     // The grid has no PTY behind it while the bypass prompt waits, so every
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.
@@ -2512,6 +2771,9 @@
     if (active) term?.focus();
   }
 
+  /** The find bar's height plus its gap from the top edge, in CSS px. */
+  const FIND_BAR_COVER_PX = 44;
+
   function runFind(backwards = false, incremental = false) {
     if (!searchAddon) return;
     const nextKey = JSON.stringify([query, caseSensitive]);
@@ -2525,6 +2787,12 @@
       resultIndex = -1;
       return;
     }
+    // A find that moves the view does so on purpose, from the find bar or the re-run when the tab comes back, both
+    // outside the container the reader's gestures are heard on: it is the app's scroll, not the viewport settling.
+    // A find that moves nothing (no match, or a match already on screen) is neither, so the pin stays: it is stood
+    // down for the find, which would otherwise be repinned away from its match, and restored if the view did not move.
+    const resumePin = revealPin.suspend();
+    const viewportBefore = term?.buffer.active.viewportY;
     const options = {
       caseSensitive, incremental,
       decorations: {
@@ -2532,13 +2800,34 @@
         activeMatchBorder: "#809eff", activeMatchColorOverviewRuler: "#809eff",
       },
     };
+    let found = false;
     suppressSelectToCopy = true;
     try {
-      if (backwards) searchAddon.findPrevious(query, options);
-      else searchAddon.findNext(query, options);
+      found = backwards ? searchAddon.findPrevious(query, options) : searchAddon.findNext(query, options);
     } finally {
       suppressSelectToCopy = false;
     }
+    const cleared = clearMatchFromFindBar();
+    // The view's own scroll can be a smooth one still under way, so its position is not read as the answer: a
+    // match outside the rows shown before the find is a scroll that is coming.
+    const matchRow = found ? term?.getSelectionPosition()?.start.y : undefined;
+    const rowsShown = term?.rows ?? 0;
+    const offscreen = matchRow !== undefined && viewportBefore !== undefined
+      && (matchRow < viewportBefore || matchRow >= viewportBefore + rowsShown);
+    if (cleared || offscreen || term?.buffer.active.viewportY !== viewportBefore) revealPin.gesture();
+    else resumePin();
+  }
+
+  /** The find bar floats over the top rows; scroll a match out from under it. */
+  function clearMatchFromFindBar(): boolean {
+    const t = term;
+    if (!t || !findOpen || t.rows <= 0) return false;
+    const start = t.getSelectionPosition()?.start;
+    if (!start) return false;
+    const rows = overlayRowsFor(FIND_BAR_COVER_PX, (container?.clientHeight ?? 0) / t.rows);
+    const lines = linesToClearOverlay(start.y - t.buffer.active.viewportY, rows, t.buffer.active.viewportY);
+    if (lines > 0) t.scrollLines(-lines);
+    return lines > 0;
   }
 
   function handleFindKey(event: KeyboardEvent) {
@@ -2589,6 +2878,7 @@
       if (targetLine !== null) {
         event.preventDefault();
         event.stopPropagation();
+        revealPin.gesture();
         term.scrollToLine(targetLine);
         return true;
       }
@@ -2625,6 +2915,9 @@
     term?.scrollToBottom();
     term?.focus();
   }
+
+  /** What the reader does to move or use the view: after one of these a scroll is theirs (`revealPin.ts`). */
+  const READER_GESTURES = ["wheel", "pointerdown", "touchstart", "keydown"] as const;
 
   const ERASE_CAPTURE_EVENTS = ["keydown", "keyup", "keypress", "beforeinput", "input", "compositionstart", "compositionupdate", "compositionend"] as const;
 
@@ -2702,6 +2995,7 @@
     const onHostPointerDown = (event: PointerEvent) => {
       if (event.button === 0) selectToCopy.onPointerDown(event.button);
     };
+    const onReaderGesture = () => revealPin.gesture();
     const onWindowPointerUp = () => {
       selectToCopy.onPointerUp();
     };
@@ -2887,17 +3181,34 @@
       host.addEventListener("webglcontextlost", onContextLost, true);
       host.addEventListener("copy", onCopyCapture, true);
       host.addEventListener("pointerdown", onHostPointerDown, true);
+      for (const type of READER_GESTURES) host.addEventListener(type, onReaderGesture, { capture: true, passive: true });
       window.addEventListener("pointerup", onWindowPointerUp);
       window.addEventListener("pointercancel", onWindowPointerUp);
+      // The native window's live-resize is a drag of its own: the PTY hears the
+      // final size once, after the gesture settles, not at the fit throttle's rate.
+      window.addEventListener("resize", onWindowResize);
       host.addEventListener("contextmenu", onViewportContextMenu);
       const t = ensureTerm();
       t?.open(host);
+      // One cell width under both renderers: a swap never changes the grid (see cellAdvance.ts).
+      if (t) host.setAttribute("data-cell-pin", pinCellAdvance(t) ? "on" : "off");
+      if (t) host.setAttribute("data-grid", `${t.cols}x${t.rows}`);
       if (t) scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
       if (t) {
         gpu = createGpuRenderer({
           attach: () => attachWebglAddon(t, () => new WebglAddon()),
           refresh: () => t.refresh(0, t.rows - 1),
-          onChange: (state) => (renderer = state),
+          onChange: (state, previous, transient) => {
+            renderer = state;
+            // The metrics of the renderer that just took over are valid in this
+            // same task (E4: proposeDimensions answers at once), so the grid is
+            // fitted to the renderer it will keep, or held through a transient one.
+            // `reveal` fits itself, after this decision, so it sends one resize.
+            if (!revealingGpu && fitActionForRendererChange(state, previous, transient, onscreen) === "refit") fitNow("swap");
+            else cellSizeWatch();
+            terminalResizeLog.renderer({ sessionId: nativeSessionId || tabId, from: previous, to: state, reason: state === "reset" ? "context-loss" : "sync" });
+          },
+          onContextLoss: () => terminalResizeLog.contextLoss({ sessionId: nativeSessionId || tabId, renderer }),
         });
         opened = true;
       }
@@ -2911,9 +3222,9 @@
         helper.addEventListener("blur", onHelperBlur);
       }
       stopResize = observeResize(host, () => {
-        if (!disposed) refitIfResized();
+        if (!disposed) fits.observed();
       });
-      refitIfResized();
+      refitIfResized("spawn");
     }
     // themeStore publishes before a View Transition applies its CSS. Observe
     // the actual class/style commit too, including accent and glass changes.
@@ -2923,29 +3234,21 @@
     let unlistenPeerInbox: (() => void) | null = null;
     if (isTauri()) {
       void listen("gitpulse-peer-inbox", (event) => {
-        if (disposed || launcher !== "agy") return;
-        const raw =
-          event.payload && typeof event.payload === "object"
-            ? (event.payload as Record<string, unknown>)
-            : null;
-        if (!raw) return;
-        const targetSession = typeof raw.session_id === "string" ? raw.session_id : null;
-        const targetProviderSession =
-          typeof raw.provider_session_id === "string" ? raw.provider_session_id.toLowerCase() : null;
+        if (disposed || !launcher) return;
+        const wake = parsePeerWake(event.payload);
+        if (!wake) return;
         const currentProvider =
           (nativeSessionId ? get(sessionActivity).get(nativeSessionId)?.providerSessionId : null) ??
           hostedId;
-        const matchesTerminal = Boolean(nativeSessionId && targetSession === nativeSessionId);
-        const matchesConversation = Boolean(
-          currentProvider &&
-            targetProviderSession &&
-            currentProvider.toLowerCase() === targetProviderSession,
-        );
-        if (!matchesTerminal && !matchesConversation) return;
-        peerInboxGeneration += 1;
-        peerInboxArrivedAt = Date.now();
-        peerInboxPending = true;
-        peerInboxSender = clean(raw.from_peer ?? raw.peer_id, 64);
+        if (
+          !peerWakeMatchesTab(wake, {
+            sessionId: nativeSessionId || null,
+            providerSessionId: currentProvider ?? null,
+          })
+        ) {
+          return;
+        }
+        showPeerWake(wake);
       })
         .then((stop) => {
           if (disposed) stop();
@@ -2982,8 +3285,10 @@
         host.removeEventListener("webglcontextlost", onContextLost, true);
         host.removeEventListener("copy", onCopyCapture, true);
         host.removeEventListener("pointerdown", onHostPointerDown, true);
+        for (const type of READER_GESTURES) host.removeEventListener(type, onReaderGesture, { capture: true });
         window.removeEventListener("pointerup", onWindowPointerUp);
         window.removeEventListener("pointercancel", onWindowPointerUp);
+        window.removeEventListener("resize", onWindowResize);
         host.removeEventListener("contextmenu", onViewportContextMenu);
       }
       observedHelper?.removeEventListener("keydown", onXtermKeydown, true);
@@ -3031,7 +3336,6 @@
       commandBlocks.clear();
       term?.dispose();
       term = null;
-      fitAddon = null;
       searchAddon = null;
       serializeAddon = null;
     };
@@ -3170,7 +3474,10 @@
       let inFlight = false;
       const stopTimer = createAdaptiveTimer(() => {
         if (cancelled || disposed || exited || devServerUrl || inFlight || nativeSessionId !== sessionId) return;
+        // A shell idle at its prompt has no server to find: see portRadarGate.
+        if (!portGate.due(Date.now())) return;
         inFlight = true;
+        portGate.probed(Date.now());
         void invoke<number[]>("cmd_terminal_listening_ports", { sessionId })
           .then((ports) => {
             if (cancelled || disposed || exited || devServerUrl || nativeSessionId !== sessionId) return;
@@ -3263,7 +3570,7 @@
    */
   $effect(() => {
     // A session with no box has nothing to redraw; the atlas call full-refreshes.
-    const stop = watchDevicePixelRatio(() => fits.settle(() => { if (hasRenderedBox(container)) term?.clearTextureAtlas(); }));
+    const stop = watchDevicePixelRatio(() => fits.settle(() => { if (hasRenderedBox(container)) term?.clearTextureAtlas(); cellSizeWatch(); }, "dpr"));
     return () => {
       stop();
       fits.cancel();
@@ -3329,9 +3636,66 @@
   });
 
   const liveActivity = $derived(activePtyId ? $sessionActivity.get(activePtyId) : undefined);
+  /** The prompt box waits while the agent is asking something (`composerHold`). */
+  const composerHoldReason = $derived(
+    launcher === "shell"
+      ? null
+      : composerHold(launcherLabel(launcher), {
+          blocking: isBlockingAttention(liveActivity?.attention),
+          oscBlocked: attentionLabel?.startsWith("Needs input") ?? false,
+        }),
+  );
   const effectiveProviderSessionId = $derived(
     liveActivity?.providerSessionId ?? (hostedId && hostedId !== AGY_CONTINUE_SENTINEL ? hostedId : null),
   );
+
+  /** Raises the pill for `wake` and re-arms the single-shot auto-wake. */
+  function showPeerWake(wake: PeerWake) {
+    peerInboxGeneration += 1;
+    peerInboxArrivedAt = Date.now();
+    peerInboxPending = true;
+    peerInboxSender = peerWakeSender(wake);
+  }
+
+  /**
+   * The wake event is transient: a tab that was unmounted, or a window that was
+   * hibernated, never saw it. The backend keeps each wake until the mailbox
+   * claims it, so ask for what is waiting once this tab knows its terminal id,
+   * and again when its conversation id arrives.
+   */
+  $effect(() => {
+    if (launcher !== "agy") return;
+    const sessionId = activePtyId;
+    const providerSessionId = effectiveProviderSessionId;
+    if (!sessionId || !isTauri()) return;
+    untrack(() => {
+      void fetchPeerInboxPending(sessionId, providerSessionId, workPath)
+        .then((pending) => {
+          if (disposed) return;
+          // Only ever turns the toggle on: a kickoff session starts armed even
+          // when its record has not caught up.
+          if (pending.autoWake === true) peerAutoWake = true;
+          const wake = newestWakeFor(pending, { sessionId, providerSessionId });
+          if (wake && !peerInboxPending && !peerDelivering) showPeerWake(wake);
+        })
+        .catch(() => {});
+    });
+  });
+
+  /** A person's click: flip the toggle and store it on the peer record, or put it back. */
+  async function togglePeerAutoWake(): Promise<void> {
+    const sessionId = activePtyId;
+    const next = !peerAutoWake;
+    peerAutoWake = next;
+    if (!sessionId) return;
+    try {
+      await persistPeerAutoWake(workPath, sessionId, next);
+    } catch (err: unknown) {
+      if (disposed) return;
+      peerAutoWake = !next;
+      warning = describeError(err, "terminal");
+    }
+  }
 
   function dismissPeerInbox() {
     peerInboxPending = false;
@@ -3420,12 +3784,12 @@
 
   /**
    * Verdict 2 5-invariant quiescent auto-wake: armed only when toggled On or
-   * spawned unattended via `gitpulse_kickoff_agent`.
+   * spawned unattended via `waylode_kickoff_agent`.
    */
   $effect(() => {
     if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
     if (
-      launcher !== "agy" ||
+      !launcher ||
       !peerInboxPending ||
       !peerAutoWake ||
       exited ||
@@ -3485,7 +3849,7 @@
    */
   $effect(() => {
     const enabled = $interfaceStore.terminalGpu;
-    const want = opened && onscreen && enabled;
+    const want = opened && (onscreen || warming) && enabled;
     untrack(() => gpu?.sync(want, enabled));
   });
 </script>
@@ -3495,28 +3859,6 @@
        a status inserted together with its words is mostly left unread. The
        visible row below is hidden from assistive technology to match. -->
   <span class="sr-only" role="status" aria-live="polite" data-terminal-announcer>{statusAnnouncement}</span>
-  {#if warning}
-    <div role="status" class="shrink-0 flex gap-2 items-center text-meta text-warn px-3 py-1">
-      <span class="flex-1 min-w-0 truncate" title={warning}>{warning}</span>
-      <button type="button" aria-label="Dismiss terminal message" class="gp-icon-btn" onclick={() => (warning = null)}><X size={12} /></button>
-    </div>
-  {/if}
-  {#if slowInput}
-    <div role="status" class="shrink-0 text-meta text-warn px-3 py-1 truncate" title={slowInput}>{slowInput}</div>
-  {/if}
-  {#if findOpen}
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: Enter/Escape bubble from the input and search buttons, retaining their ordinary focus order. -->
-    <div class="flex items-center gap-1.5 px-3 h-9 shrink-0 bg-surface" role="search" aria-label="Find in terminal" onkeydown={handleFindKey}>
-      <Search size={13} class="text-textMuted shrink-0" />
-      <input bind:this={findInput} bind:value={query} maxlength={SEARCH_QUERY_LIMIT} aria-label="Find in terminal output" placeholder="Find in terminal…" class="min-w-0 w-48 flex-1 bg-transparent text-textPrimary text-xs outline-none" />
-      <span role="status" class="text-micro text-textMuted whitespace-nowrap tabular-nums">{query ? terminalSearchSummary(resultIndex, resultCount) : ""}</span>
-      <button type="button" class="gp-icon-btn text-meta!" class:text-accent={caseSensitive} aria-label="Match case" aria-pressed={caseSensitive} title="Match case" onclick={() => (caseSensitive = !caseSensitive)}>Aa</button>
-      <button type="button" class="gp-icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!query} onclick={() => runFind(true)}><ChevronUp size={13} /></button>
-      <button type="button" class="gp-icon-btn" aria-label="Next match" title="Next match (Enter)" disabled={!query} onclick={() => runFind()}><ChevronDown size={13} /></button>
-      <button type="button" class="gp-icon-btn" aria-label="Close find" title="Close find (Esc)" onclick={closeFind}><X size={13} /></button>
-    </div>
-  {/if}
   <div class="flex-1 min-h-0 relative p-2">
     <!-- `isolate`: xterm stacks its own layers with z-indexes (WebGL's
          full-size link canvas is z-index 2). Contained here, none of them can
@@ -3528,18 +3870,66 @@
       data-terminal-session
       data-renderer={renderer}
     ></div>
+    <!-- Rows that used to sit above the grid (a warning, the stalled-input note, Find) float over its
+         top edge instead. A row in the column changes the grid's height, and every height change is a
+         PTY resize (SIGWINCH), so a program that repaints on one would repaint when a note appeared or
+         retracted. The layer takes no pointer events itself, so the terminal below stays interactive. -->
+    <div
+      data-terminal-overlays
+      style="z-index: {LAYERS.SCROLL_CUE}"
+      class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
+    >
+      {#if warning}
+        <!-- Compact like the find bar: capped at 28rem or the grid's width, whichever is less, and anchored
+             to the corner. An unbreakable word (a URL) breaks anywhere rather than setting the card's
+             minimum width, so a narrow pane never clips it. -->
+        <div role="status" data-terminal-warning class="gp-card flex gap-2 items-start text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]">
+          <span class="flex-1 min-w-0 line-clamp-3 [overflow-wrap:anywhere]" title={warning}>{warning}</span>
+          <button type="button" aria-label="Dismiss terminal message" class="gp-icon-btn" onclick={() => (warning = null)}><X size={12} /></button>
+        </div>
+      {/if}
+      {#if slowInput}
+        <div role="status" data-terminal-slow-input class="gp-card text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)] line-clamp-3 [overflow-wrap:anywhere]" title={slowInput}>{slowInput}</div>
+      {/if}
+      {#if osc52Asking}
+        <!-- A clipboard request floats with the other notes: as a row it would take grid height and resize the PTY. -->
+        <div
+          role="group"
+          aria-label="Clipboard write request"
+          data-testid="terminal-osc52-ask"
+          class="gp-card flex flex-wrap gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]"
+        >
+          <span class="min-w-0 [overflow-wrap:anywhere]">A program in this tab that is not a local agent wants to copy text to your clipboard.</span>
+          <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-allow" onclick={() => osc52Gate.answer("allow")}>Allow for this tab</button>
+          <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-deny" onclick={() => osc52Gate.answer("deny")}>Block for this tab</button>
+        </div>
+      {/if}
+      {#if findOpen}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <!-- Justified: Enter/Escape bubble from the input and search buttons, retaining their ordinary focus order. -->
+        <div class="gp-card flex items-center gap-1.5 px-3 h-9 bg-surface shadow-lg w-full max-w-md" role="search" aria-label="Find in terminal" onkeydown={handleFindKey}>
+          <Search size={13} class="text-textMuted shrink-0" />
+          <input bind:this={findInput} bind:value={query} maxlength={SEARCH_QUERY_LIMIT} aria-label="Find in terminal output" placeholder="Find in terminal…" class="min-w-0 w-48 flex-1 bg-transparent text-textPrimary text-xs outline-none" />
+          <span role="status" class="text-micro text-textMuted whitespace-nowrap tabular-nums">{query ? terminalSearchSummary(resultIndex, resultCount) : ""}</span>
+          <button type="button" class="gp-icon-btn text-meta!" class:text-accent={caseSensitive} aria-label="Match case" aria-pressed={caseSensitive} title="Match case" onclick={() => (caseSensitive = !caseSensitive)}>Aa</button>
+          <button type="button" class="gp-icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!query} onclick={() => runFind(true)}><ChevronUp size={13} /></button>
+          <button type="button" class="gp-icon-btn" aria-label="Next match" title="Next match (Enter)" disabled={!query} onclick={() => runFind()}><ChevronDown size={13} /></button>
+          <button type="button" class="gp-icon-btn" aria-label="Close find" title="Close find (Esc)" onclick={closeFind}><X size={13} /></button>
+        </div>
+      {/if}
+    </div>
     {#if scrolledBack}
       <button type="button" class="gp-btn absolute bottom-3 right-5 text-meta! shadow-lg" data-size="sm" onclick={scrollToLatest}><ArrowDownToLine size={12} /> Latest output</button>
     {/if}
-    {#if peerInboxPending && launcher === "agy" && !exited}
+    {#if peerInboxPending && launcher && !exited}
       <div
         role="status"
         data-testid="terminal-peer-inbox-pill"
         style="z-index: {LAYERS.SCROLL_CUE}"
         class="gp-card absolute top-3 right-5 flex items-center gap-1.5 bg-surface/95 px-2.5 py-1.5 text-xs text-textPrimary shadow-lg"
       >
-        <span class="truncate max-w-48">
-          {peerInboxSender ? `Peer message from ${peerInboxSender}` : "Peer message waiting"}
+        <span class="truncate max-w-56">
+          {peerInboxSender ? `Peer message from ${peerInboxSender}` : "Peer message waiting"}{peerInboxGeneration > 1 ? ` · ${peerInboxGeneration} unread` : ""}
         </span>
         <button
           type="button"
@@ -3553,7 +3943,7 @@
           type="button"
           class="gp-btn py-0.5! px-2! text-xs!"
           aria-pressed={peerAutoWake}
-          onclick={() => (peerAutoWake = !peerAutoWake)}
+          onclick={() => void togglePeerAutoWake()}
         >
           {peerAutoWake ? "Auto-wake: On" : "Auto-wake: Off"}
         </button>
@@ -3614,6 +4004,17 @@
       </div>
     {/if}
   </div>
+  {#if launcher !== "shell" && $interfaceStore.terminalAgentComposer}
+    <!-- Outside `container`: the session's paste and key capture listen there,
+         and this field's own typing and pasting must stay in the field. -->
+    <AgentComposer
+      agentLabel={launcherLabel(launcher)}
+      disabled={exited}
+      hold={composerHoldReason}
+      submit={submitPrompt}
+      onLeave={() => term?.focus()}
+    />
+  {/if}
   {#if error || exited || spawning || shellPath || hoveredLink || renderer === "reset" || renderer === "lost"}
     <!-- One fixed-height status row: spawn/error/exited/info content swaps
          inside it, so the terminal's box never resizes (and the
@@ -3632,10 +4033,18 @@
         <span aria-hidden="true" class="text-textMuted text-meta">{startingLabel}</span>
       {:else if error}
         <AlertCircle size={13} class="text-danger shrink-0" />
-        <span role="alert" class="text-danger flex-1 min-w-0 break-words whitespace-pre-wrap max-h-24 overflow-y-auto text-meta">{error}</span>
-        <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
-          <RotateCw size={12} /> {taskRunId ? "Reconnect run" : "Try again"}
-        </button>
+        <span role="alert" class="text-danger flex-1 min-w-0 break-words whitespace-pre-wrap max-h-24 overflow-y-auto text-meta">{trustNeeded
+          ? "This repository is not trusted for terminals and agents. Git and Waylode's read tools work here; starting a session in it needs your approval."
+          : error}</span>
+        {#if trustNeeded}
+          <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-trust-repository" onclick={() => void trustAndRestart()}>
+            Trust this repository
+          </button>
+        {:else}
+          <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
+            <RotateCw size={12} /> {taskRunId ? "Reconnect run" : "Try again"}
+          </button>
+        {/if}
       {:else if exited}
         <span aria-hidden="true" class="text-textMuted flex-1 text-meta">{endedLabel}</span>
         {#if linkedRunId}

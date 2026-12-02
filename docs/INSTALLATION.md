@@ -1,6 +1,6 @@
 # Install and update Waylode
 
-[Documentation index](README.md) · [Getting started](GETTING_STARTED.md)
+[Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Onboarding & permissions](ONBOARDING.md)
 
 Download the Waylode 0.2.0 beta, [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1).
 It is a GitHub pre-release with macOS installers only; Windows and Linux installers come with a later release.
@@ -11,9 +11,9 @@ checkout and do not establish which release is publicly available.
 
 | Platform | Release target | Package |
 | --- | --- | --- |
-| macOS | Universal: Apple Silicon and Intel | `.dmg` |
-| Linux | x86_64; Ubuntu 22.04 build baseline, glibc 2.35+ | `.AppImage`, `.deb` |
-| Windows | x64; Windows 10/11 | `.msi`, `.exe` |
+| macOS | Universal: Apple Silicon (`arm64`) and Intel (`x86_64`) | `.dmg` |
+| Linux | `x86_64` and `aarch64`; Ubuntu 22.04 build baseline, glibc 2.35+ | `.AppImage`, `.deb` (`.rpm` on stable releases) |
+| Windows | `x64` and `arm64`; Windows 10/11 | `.msi`, `.exe` |
 
 These are the release workflow's targets. Check that the chosen release includes
 the asset for your machine. Building an installer does not establish that every
@@ -63,6 +63,32 @@ Connecting is refused while macOS runs the app from a temporary App
 Translocation location (opened straight from the DMG or Downloads); move it to
 Applications first. `bun run mcp:install` is only for building these binaries
 from a source checkout.
+
+#### First launch, App Translocation & macOS permissions
+
+- **Move `Waylode.app` to `/Applications` before launching.** When an app downloaded
+  from the internet is opened straight from a mounted `.dmg` or `~/Downloads`, macOS
+  Gatekeeper mounts it under a randomized read-only `/private/var/folders/.../AppTranslocation/...`
+  path. Running translocated breaks macOS TCC permission persistence across launches
+  and prevents **Settings → Agents → Connect your agent** from writing durable
+  `~/.local/bin` CLI symlinks.
+- **Asks for no macOS permissions at launch.** Waylode never triggers macOS TCC dialogs on
+  startup. Folder access (Desktop, Documents, Downloads) is requested by macOS only
+  when you pick a repository inside one of those directories; Notifications, Full Disk
+  Access (optional), Automation, and Login Items remain opt-in or on-demand.
+- **Inspect and fix grants in one panel.** Open **Settings → Privacy & Permissions**
+  (or **Help → Privacy & Permissions…**) to check live bundle location/App Translocation
+  status, see your signing identity, inspect live macOS permission states with System
+  Settings deep-link actions, manage/revoke Trusted Repositories, and review the
+  capabilities Waylode does not request (never requests Camera, Microphone, Screen Recording,
+  Accessibility/keylogging, or Contacts/Calendar/Photos; local-first with no analytics
+  dependency added — full network audit pending).
+- **Signing identity behavior:** Developer ID / Apple Development signed builds keep a
+  stable team + bundle identity so macOS TCC permissions and LaunchAgent pins persist
+  across upgrades. Ad-hoc signed beta builds (`signingIdentity: "-"`) bind TCC and
+  LaunchAgent pins to each build's code hash, so macOS treats a replaced ad-hoc build
+  as a new identity and may prompt again for protected folders or Automation. See
+  [Onboarding and permissions](ONBOARDING.md) for the full matrix.
 
 #### Signing local builds
 
@@ -196,14 +222,32 @@ Follow platform prompts, then open Waylode and choose a repository. See
 | --- | --- |
 | GitHub CLI (`gh`) | GitHub pull requests, issues, Actions, releases, and security alerts; authenticate with your own account |
 | DevMap (`devmap`) | Code intelligence and Code → Map |
-| Manvi (`manvi`) | Policy, task enhancement, and agent integration according to configuration |
-| Local model server | Built-in AI assistance through a configured loopback endpoint |
+| DevCouncil analysis suite (`dcstore`, `dcverify`, `dcgrep`, `dcredact`) | Task/lease store, deterministic rigor gates, ignore-aware search, and secret redaction used by Manvi |
+| Manvi (`manvi`) | Policy gates for git mutations, profile workbench, and local/cloud agent runs |
+| Local model server | Built-in AI assistance through a configured loopback endpoint (`Ollama`, `LM Studio`, `vLLM`, `llama.cpp`, `Jan`) |
 | Apple Intelligence | Optional task title/description drafting on supported Mac hardware, OS, settings, and builds |
 
-**Help → Set Up Optional Tools** installs DevMap by default. The setup also offers
-the analysis suite or full DevCouncil host; use only the components you need.
-Copy the offered command or run it in the app's terminal with a repository open.
-Tool installation is separate from GitHub authentication and provider setup.
+### Setting up DevCouncil and Manvi
+
+Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) to run the guided setup wizard, or install from a terminal:
+
+- **DevMap only (Cargo, no local clone required):**
+  ```sh
+  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli
+  ```
+- **DevCouncil analysis suite (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact` — recommended with Manvi):**
+  ```sh
+  git clone https://github.com/bharathvbcr/DevCouncil.git
+  bash DevCouncil/scripts/install.sh analysis
+  ```
+- **Manvi (requires Go matching `Manvi/manvi/go.mod`):**
+  ```sh
+  go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest
+  manvi use local   # or: manvi use cloud
+  manvi doctor
+  ```
+
+Waylode resolves `devmap` and `manvi` from `WAYLODE_DEVMAP_BIN` / `WAYLODE_MANVI_BIN` (and legacy `GITPULSE_*_BIN`), saved tool configuration, `~/.local/bin`, `~/.cargo/bin`, `~/go/bin`, and `PATH`. Tool installation is separate from GitHub authentication and provider setup.
 
 A missing tool is reported as unavailable. A missing policy check is **unchecked**,
 not a successful policy verdict. See [Module integration](MODULE_INTEGRATION.md)
@@ -225,12 +269,29 @@ have been withdrawn; [CHANGELOG.md](../CHANGELOG.md) keeps their history.
 
 On Windows, a beta's `.msi` carries the version `X.Y.Z.N`, because the MSI
 format allows only numbers. On Linux, a beta ships `.deb` and `.AppImage`
-installers only, because the RPM format forbids hyphens in package versions;
-`.rpm` installers ship on stable `X.Y.Z` releases.
+installers only, because RPM forbids hyphens in package versions and the
+bundler has no separate RPM version override; `.rpm` installers ship on stable
+`X.Y.Z` releases.
 
-On Linux, a beta ships the `.deb` and the AppImage but no `.rpm`: RPM does not
-allow `-` in a version, and the bundler has no way to give the rpm a different
-version than the app. Stable releases also ship the `.rpm`.
+## Verifying downloads
+
+Every release attaches `Waylode_<version>_SHA256SUMS.txt` listing the SHA-256
+digest of every installer and SBOM. Download the checksums file beside your
+installer and verify before opening:
+
+- **macOS:**
+  ```sh
+  shasum -a 256 -c --ignore-missing Waylode_<version>_SHA256SUMS.txt
+  ```
+- **Linux:**
+  ```sh
+  sha256sum -c --ignore-missing Waylode_<version>_SHA256SUMS.txt
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  Get-FileHash Waylode_<version>_x64_en-US.msi -Algorithm SHA256
+  # Compare the Hash against the matching line in Waylode_<version>_SHA256SUMS.txt
+  ```
 
 ## Updates
 

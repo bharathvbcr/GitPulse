@@ -128,7 +128,10 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
     // identifier into `collect_non_symbol_locals`, and `name_is_shadowed_by_local`
     // would then drop non-call references to it from inside its own body.
     if c_declarator_declaration(node).is_some_and(|declaration| {
-        matches!(declaration.kind(), "function_definition" | "function_item")
+        matches!(
+            declaration.kind(),
+            "function_definition" | "function_item" | "type_definition"
+        )
     }) {
         return true;
     }
@@ -171,6 +174,7 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
             | "enum_item"
             | "trait_item"
             | "enum_declaration"
+            | "alias_declaration"
     ) && field_contains(parent, "name", node)
     {
         return true;
@@ -219,6 +223,7 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
                 | "shorthand_property_identifier_pattern"
         ) && is_defining_name(node)
             && !js_names_a_loaded_module(node, source)
+            && !is_js_export_specifier_name(node)
         {
             let name = get_node_text(node, source);
             if is_user_ident(&name) {
@@ -269,13 +274,39 @@ pub(super) fn js_owns_member_symbols(declarator: Node) -> bool {
     found
 }
 
-/// Whether `name` is bound by a declarator whose value is a module load —
-/// `const m = await import('./x')`, `const { a } = require('./y')`.
+/// Whether `name` is written in an export specifier: `f` and `g` in
+/// `export { f as g }` or `export { f } from './m'`. Neither form binds a name
+/// in the module. The first exports a binding made elsewhere, and the second
+/// re-exports another module's without touching this one's scope. But the
+/// specifier's `name` and `alias` fields read as defining names, so a facade
+/// that imports `f` and also re-exports it filed `f` as a file-scope local,
+/// and its module-level reads (`export const svc = { f }`) were dropped as
+/// reads of that local.
+fn is_js_export_specifier_name(name: Node) -> bool {
+    bounded_parent(name).is_some_and(|parent| parent.kind() == "export_specifier")
+}
+
+/// Whether `name` is bound by a module load — an `import` statement
+/// (`import f from`, `import { f as g } from`, `import * as m from`), or a
+/// declarator whose value is one, `const m = await import('./x')`,
+/// `const { a } = require('./y')`.
 ///
 /// Such a name is an *import binding*, recorded as one in the file's imports;
 /// counting it as a local variable as well made every `m.f()` through it "a
 /// call on a local whose value is unknown", and the import rung never saw it.
+/// For an `import` statement the cost was every module-level value use of the
+/// name: `export const svc = { humanizeOption }` and `register(handler)` were
+/// dropped as reads of a shadowing local, while the same read inside a
+/// function, whose scope does not hold the import, was kept.
 pub(super) fn js_names_a_loaded_module(name: Node, source: &str) -> bool {
+    if bounded_parent(name).is_some_and(|parent| {
+        matches!(
+            parent.kind(),
+            "import_clause" | "import_specifier" | "namespace_import"
+        )
+    }) {
+        return true;
+    }
     let mut pattern = name;
     while let Some(parent) = pattern.parent() {
         if !matches!(
@@ -344,6 +375,201 @@ pub(super) fn with_scope_locals<R>(
             None => visit(&HashSet::new()),
         }
     })
+}
+
+/// The member and receiver a JS/TS name stands for when it is a `const`
+/// object-pattern binding of a call's result: `goBack` in
+/// `const { goBack } = useNav()`, and `back` in
+/// `const { goBack: back } = useNav()`, are both `("goBack", "useNav()")`.
+///
+/// Destructuring is how a hook's result is read, and the resolver already
+/// binds the member when it is written `useNav().goBack()` or through
+/// `const nav = useNav()`. Read as a plain local instead, a call of it was
+/// ledgered as a local binding and a value use (`{ goBack }`, `[goBack]`,
+/// `onClick={goBack}`) was dropped as a shadowed local, so the hook's member
+/// had neither an edge nor a ledger row.
+///
+/// The name is looked up outward through the enclosing scopes. A scope that
+/// binds it any other way — a parameter, a `let` or `var`, a default value, a
+/// rest element, a second destructuring — answers `None`: its value is then
+/// not only the member's.
+pub(super) fn js_destructured_call_member(node: Node, source: &str) -> Option<(String, String)> {
+    let name = get_node_text(node, source);
+    let mut scope = enclosing_scope_node(node);
+    loop {
+        let found =
+            with_destructured_call_members(scope, source, |members| members.get(&name).cloned());
+        if let Some(entry) = found {
+            return entry;
+        }
+        if with_scope_locals(scope, source, |locals| locals.contains(&name))
+            || callable_binds_parameter(scope, source, &name)
+        {
+            return None;
+        }
+        scope = enclosing_scope_node(bounded_parent(scope)?);
+    }
+}
+
+/// Whether `scope` is a callable that binds `name` as a parameter. The scope's
+/// locals do not answer this for JavaScript: an untyped `function f(a)` puts
+/// `a` straight under `formal_parameters`, which carries no `pattern` field,
+/// so `collect_non_symbol_locals` never sees it. Nor does a lone arrow
+/// parameter, `a => …`, which is the arrow's `parameter` field.
+fn callable_binds_parameter(scope: Node, source: &str, name: &str) -> bool {
+    if !is_callable_node(scope) {
+        return false;
+    }
+    if scope
+        .child_by_field_name("parameter")
+        .is_some_and(|parameter| get_node_text(parameter, source) == name)
+    {
+        return true;
+    }
+    let mut parameters = BTreeSet::new();
+    collect_parameter_names(scope, source, &mut parameters);
+    parameters.contains(name)
+}
+
+fn with_destructured_call_members<R>(
+    scope: Node,
+    source: &str,
+    visit: impl FnOnce(&HashMap<String, Option<(String, String)>>) -> R,
+) -> R {
+    let id = scope.id();
+    let known = DESTRUCTURED_CALL_MEMBERS.with(|cache| cache.borrow().contains_key(&id));
+    if !known {
+        let members = collect_destructured_call_members(scope, source);
+        if walk_overran() {
+            return visit(&members);
+        }
+        DESTRUCTURED_CALL_MEMBERS.with(|cache| cache.borrow_mut().insert(id, members));
+    }
+    DESTRUCTURED_CALL_MEMBERS.with(|cache| {
+        let borrowed = cache.borrow();
+        match borrowed.get(&id) {
+            Some(members) => visit(members),
+            None => visit(&HashMap::new()),
+        }
+    })
+}
+
+/// Every name one scope's `const { … } = call(…)` declarators bind, outside
+/// nested callables: see [`js_destructured_call_member`].
+fn collect_destructured_call_members(
+    scope: Node,
+    source: &str,
+) -> HashMap<String, Option<(String, String)>> {
+    let mut members: HashMap<String, Option<(String, String)>> = HashMap::new();
+    let mut bind = |local: String, entry: Option<(String, String)>| {
+        if local.is_empty() {
+            return;
+        }
+        members
+            .entry(local)
+            .and_modify(|seen| *seen = None)
+            .or_insert(entry);
+    };
+    let mut worklist = Vec::new();
+    push_children(scope, &mut worklist);
+    let mut since_check = 0u32;
+    while let Some(node) = worklist.pop() {
+        since_check += 1;
+        if since_check >= DEADLINE_CHECK_STRIDE {
+            since_check = 0;
+            if walk_deadline_passed() {
+                break;
+            }
+        }
+        if is_callable_node(node) || in_charged_region(node) {
+            continue;
+        }
+        if node.kind() == "variable_declarator" {
+            if let Some(pattern) = node
+                .child_by_field_name("name")
+                .filter(|pattern| pattern.kind() == "object_pattern")
+            {
+                let receiver = js_destructured_call_receiver(node, source);
+                let mut cursor = pattern.walk();
+                for property in pattern.named_children(&mut cursor) {
+                    match property.kind() {
+                        "shorthand_property_identifier_pattern" => {
+                            let local = get_node_text(property, source);
+                            bind(
+                                local.clone(),
+                                receiver.clone().map(|receiver| (local, receiver)),
+                            );
+                        }
+                        "pair_pattern" => {
+                            let (Some(key), Some(value)) = (
+                                property.child_by_field_name("key"),
+                                property.child_by_field_name("value"),
+                            ) else {
+                                continue;
+                            };
+                            if value.kind() != "identifier" {
+                                continue;
+                            }
+                            let local = get_node_text(value, source);
+                            let entry = (key.kind() == "property_identifier")
+                                .then(|| receiver.clone())
+                                .flatten()
+                                .map(|receiver| (get_node_text(key, source), receiver));
+                            bind(local, entry);
+                        }
+                        // `{ a = fallback }` and `{ ...rest }`: the value is not
+                        // only the member's.
+                        "object_assignment_pattern" => {
+                            if let Some(left) = property.child_by_field_name("left") {
+                                bind(get_node_text(left, source), None);
+                            }
+                        }
+                        "rest_pattern" => {
+                            if let Some(inner) = property.named_child(0) {
+                                bind(get_node_text(inner, source), None);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        push_children_reversed(node, &mut worklist);
+    }
+    members
+}
+
+/// The receiver a `const { … } = f(…)` declarator destructures, spelled as a
+/// call's result (`useNav()`, `api.useNav()`) so the resolver's factory rungs
+/// read it as `f(…).member` rather than a property of the function: `None` for a `let`
+/// or `var`, a value that is not a direct call, or a module load, whose
+/// bindings are imports.
+fn js_destructured_call_receiver(declarator: Node, source: &str) -> Option<String> {
+    if !js_declaration_is_const(declarator) {
+        return None;
+    }
+    let mut value = declarator.child_by_field_name("value")?;
+    while matches!(
+        value.kind(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+    ) {
+        value = value.named_child(0)?;
+    }
+    if value.kind() != "call_expression" {
+        return None;
+    }
+    let callee = value.child_by_field_name("function")?;
+    if !matches!(callee.kind(), "identifier" | "member_expression")
+        || matches!(get_node_text(callee, source).as_str(), "require" | "import")
+    {
+        return None;
+    }
+    Some(receiver_identity(value, source, 0))
+        .filter(|receiver| !receiver.is_empty() && !receiver.contains('('))
+        .map(|receiver| format!("{receiver}()"))
 }
 
 /// Module fixtures with an explicit import from pytest. A bare decorator of
@@ -1249,7 +1475,16 @@ pub(super) fn collect_parameter_names(callable: Node, source: &str, out: &mut BT
     };
     let mut worklist = vec![params];
     while let Some(node) = worklist.pop() {
-        if node.kind() == "identifier" {
+        // A JavaScript destructured parameter binds its shorthand names as
+        // `shorthand_property_identifier_pattern`, not `identifier`:
+        // `function probe({ run = spawnSync } = {})` binds `run`. Taking only
+        // `identifier` left `run` out of the parameters, so `run(...)` in the
+        // body fell through to the bare-name rung and bound to the one exported
+        // `run` elsewhere in the project at UniqueGlobal confidence.
+        if matches!(
+            node.kind(),
+            "identifier" | "shorthand_property_identifier_pattern"
+        ) {
             let name = get_node_text(node, source);
             if is_user_ident(&name) {
                 out.insert(name);
@@ -1258,7 +1493,15 @@ pub(super) fn collect_parameter_names(callable: Node, source: &str, out: &mut BT
         let mut cursor = node.walk();
         for (index, child) in node.children(&mut cursor).enumerate() {
             let field = node.field_name_for_child(index as u32);
-            if matches!(field, Some("type") | Some("value")) {
+            // A destructured rename, `{ poll: pollFn }`, is a `pair_pattern`
+            // whose `value` is the binding and whose `key` is the property it
+            // reads (or, computed, an expression). Everywhere else `value` is a
+            // default or an initializer.
+            if node.kind() == "pair_pattern" {
+                if field == Some("key") {
+                    continue;
+                }
+            } else if matches!(field, Some("type") | Some("value")) {
                 continue;
             }
             // A destructuring default — `{ sleep = defaultSleep }` — keeps its
@@ -1526,6 +1769,8 @@ pub(super) fn is_inside_import_or_export(node: Node) -> bool {
                 | "import_clause"
                 | "use_declaration"
                 | "use_list"
+                | "using_declaration"
+                | "namespace_alias_definition"
         ) {
             return true;
         }

@@ -1,0 +1,124 @@
+//! Upgrade-path cases for `client.rs`: a mock protocol-v4 host that answers Hello
+//! and Retire, and the legacy-directory probe. A separate file so the raw thread
+//! scan in `tests/supervised_threads.rs` sees it as test-only code.
+
+use super::*;
+use std::io::BufReader;
+use std::os::unix::net::UnixListener;
+
+/// Serves a single protocol-v4 socket that answers Hello (with configurable
+/// build & session count) and Retire (exiting when sessions == 0).
+fn spawn_mock_host(
+    socket_path: PathBuf,
+    build: &'static str,
+    sessions: usize,
+    retired_flag: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let listener = UnixListener::bind(&socket_path).expect("bind mock socket");
+    std::thread::spawn(move || {
+        let mut served_connections = 0usize;
+        while let Ok((stream, _)) = listener.accept() {
+            served_connections += 1;
+            if served_connections > 6 {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut should_exit = false;
+            while let Ok(Some((header, _))) = proto::read_frame(&mut reader) {
+                let env: Envelope = match proto::decode(&header) {
+                    Ok(e) => e,
+                    Err(_) => break,
+                };
+                let reply = match env.request {
+                    Request::Hello { .. } => HostFrame::Reply {
+                        id: env.id,
+                        ok: Some(
+                            serde_json::to_value(Hello {
+                                protocol: PROTOCOL,
+                                build: build.to_owned(),
+                                pid: std::process::id(),
+                                sessions,
+                            })
+                            .unwrap(),
+                        ),
+                        error: None,
+                    },
+                    Request::Retire => {
+                        let retired = sessions == 0;
+                        if retired {
+                            retired_flag.store(true, Ordering::Release);
+                            should_exit = true;
+                        }
+                        HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(serde_json::to_value(Retired { retired, sessions }).unwrap()),
+                            error: None,
+                        }
+                    }
+                    Request::List => HostFrame::Reply {
+                        id: env.id,
+                        ok: Some(serde_json::json!([])),
+                        error: None,
+                    },
+                    Request::Receipts => HostFrame::Reply {
+                        id: env.id,
+                        ok: Some(serde_json::json!([])),
+                        error: None,
+                    },
+                    _ => HostFrame::Reply {
+                        id: env.id,
+                        ok: Some(serde_json::Value::Null),
+                        error: None,
+                    },
+                };
+                if proto::write_frame(&mut writer, &reply, &[]).is_err() {
+                    break;
+                }
+                if should_exit {
+                    break;
+                }
+            }
+            if should_exit {
+                let _ = std::fs::remove_file(&socket_path);
+                break;
+            }
+        }
+    })
+}
+
+#[test]
+fn try_retire_idle_socket_retires_empty_host_and_leaves_busy_host_running() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let idle_sock = dir.path().join(super::super::socket_name(PROTOCOL));
+    let idle_retired = Arc::new(AtomicBool::new(false));
+    let handle = spawn_mock_host(idle_sock.clone(), "0.9.0", 0, idle_retired.clone());
+    assert!(try_retire_idle_socket(&idle_sock));
+    handle.join().unwrap();
+    assert!(idle_retired.load(Ordering::Acquire));
+
+    let busy_sock = dir.path().join("ptyd-v99.sock");
+    let busy_retired = Arc::new(AtomicBool::new(false));
+    let _busy = spawn_mock_host(busy_sock.clone(), "0.9.0", 2, busy_retired.clone());
+    assert!(!try_retire_idle_socket(&busy_sock));
+    assert!(!busy_retired.load(Ordering::Acquire));
+}
+
+#[test]
+fn legacy_discover_all_includes_same_protocol_sockets_in_legacy_profile_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join(super::super::socket_name(PROTOCOL));
+    let retired = Arc::new(AtomicBool::new(false));
+    let _handle = spawn_mock_host(sock.clone(), "1.4.0", 1, retired);
+
+    let scan = super::super::legacy::discover_all(dir.path());
+    assert_eq!(scan.hosts.len(), 1);
+    assert_eq!(scan.hosts[0].protocol, PROTOCOL);
+    assert_eq!(scan.hosts[0].socket, sock);
+    assert!(matches!(
+        scan.hosts[0].status,
+        super::super::legacy::LegacyStatus::Listed { .. }
+    ));
+}

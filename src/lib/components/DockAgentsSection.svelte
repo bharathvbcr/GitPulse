@@ -26,8 +26,10 @@
     dockRowSecondary,
     filterDockAgents,
     filterDockAgentsByStatus,
+    gatePostureBadge,
     groupDockAgentsByRepo,
     isDockAgentRunning,
+    isolationReducedBadge,
     sortDockTriageRows,
     type DockAgentFilter,
     type DockAgentRow,
@@ -299,7 +301,25 @@
       {/if}
       <span class="flex min-w-0 flex-1 flex-col">
         <span class="flex min-w-0 items-center gap-2">
+          {#if row.parentSessionId}
+            <span class="text-accent shrink-0" title="Child session spawned by parent agent" data-testid="dock-agent-child-badge">↳</span>
+          {/if}
           <span class="truncate font-medium text-textPrimary">{row.title}</span>
+          {#if row.childAlias}
+            <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-kind="label">{row.childAlias}</span>
+          {/if}
+          {#if gatePostureBadge(row.launcher)}
+            {@const gate = gatePostureBadge(row.launcher)}
+            {#if gate}
+              <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={gate.title} data-testid="dock-agent-no-gate">{gate.label}</span>
+            {/if}
+          {/if}
+          {#if isolationReducedBadge(row.isolation)}
+            {@const reduced = isolationReducedBadge(row.isolation)}
+            {#if reduced}
+              <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={reduced.title} data-testid="dock-agent-isolation-reduced">{reduced.label}</span>
+            {/if}
+          {/if}
           {#if row.active}
             <span class="gp-chip shrink-0" data-tone="accent" data-kind="label" data-testid="dock-agent-active">Active</span>
           {/if}
@@ -606,7 +626,19 @@
                     {/if}
                     <span class="flex min-w-0 flex-1 flex-col">
                       <span class="flex min-w-0 items-center gap-2">
+                        {#if row.parentSessionId}
+                          <span class="text-accent shrink-0" title="Child session spawned by parent agent">↳</span>
+                        {/if}
                         <span class="truncate font-medium text-textPrimary">{row.title}</span>
+                        {#if row.childAlias}
+                          <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-kind="label">{row.childAlias}</span>
+                        {/if}
+                        {#if gatePostureBadge(row.launcher)}
+                          {@const gate = gatePostureBadge(row.launcher)}
+                          {#if gate}
+                            <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={gate.title}>{gate.label}</span>
+                          {/if}
+                        {/if}
                         {#if row.active}
                           <span class="gp-chip shrink-0" data-tone="accent" data-kind="label">Active</span>
                         {/if}

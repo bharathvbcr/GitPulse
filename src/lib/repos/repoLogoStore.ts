@@ -539,5 +539,3 @@ export function createRepoLogoStore(deps: RepoLogoDeps) {
     },
   };
 }
-
-export type RepoLogoStore = ReturnType<typeof createRepoLogoStore>;

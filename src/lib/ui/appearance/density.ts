@@ -10,8 +10,6 @@
  */
 export type Density = "compact" | "comfortable" | "spacious";
 
-export const DENSITIES: readonly Density[] = ["compact", "comfortable", "spacious"];
-
 export function isDensity(value: unknown): value is Density {
   return value === "compact" || value === "comfortable" || value === "spacious";
 }

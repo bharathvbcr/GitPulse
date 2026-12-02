@@ -49,24 +49,20 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
     { reason: "internally tagged enum, not a struct; parseSavedTranscript in src/lib/terminal/savedTranscript.ts refuses any shape but the known states (found, missing, unreadable, reused, unavailable), pinned by savedTranscript.test.ts and the Rust proto round-trip test" },
   ],
   [
+    "ToolConfig",
+    { reason: "returned by cmd_config_import, whose only caller (importToolsConfig in src/lib/mods/modStore.ts) discards it: the Profiles pane reports success or the thrown message, and re-reads settings through their own typed commands" },
+  ],
+  [
+    "Value",
+    { reason: "serde_json::Value, the portable config export document of cmd_config_export: free-form JSON by design (schema waylode-tools-export/1), read as Record<string, unknown> and re-validated field by field by cmd_config_import before anything is stored" },
+  ],
+  [
     "AutoFetchOutcome",
     { reason: "internally tagged enum, not a struct; parseAutoFetchOutcome in src/lib/repos/autoFetch.ts refuses any shape but the two variants, pinned by autoFetch.test.ts and the Rust auto_fetch test" },
   ],
   [
     "ClaudeCredentialStatus",
     { reason: "the TS interface is the camelCase result of claudeCredentialStatus in src/lib/workbench/claudeKey.ts, not the wire shape: it reads each snake_case key (key_saved, account, account_error) and throws on a malformed answer, pinned by claudeKey.test.ts. A CONTRACTS row would report the renaming as drift." },
-  ],
-  [
-    "ConventionalCommit",
-    { reason: "returned only by an orphaned command", orphanCommand: "cmd_parse_conventional_commit" },
-  ],
-  [
-    "CubicBezierCurve",
-    { reason: "returned only by an orphaned command", orphanCommand: "cmd_get_bezier_connector" },
-  ],
-  [
-    "LineCounts",
-    { reason: "returned only by an orphaned command", orphanCommand: "cmd_count_loc" },
   ],
   [
     "GraphVizLoad",
@@ -81,14 +77,12 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["BuildOutcome", { reason: "devmap build/refresh outcome; pending CONTRACTS row" }],
   ["CliStatus", { reason: "devmap CLI probe; pending CONTRACTS row" }],
   ["CloneSourceOutcome", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
-  ["CodeintelAffectedTests", { reason: "mirrored in src/lib/codeintel/types.ts — expand codeintel CONTRACTS" }],
-  ["CodeintelClones", { reason: "mirrored in src/lib/codeintel/types.ts — expand codeintel CONTRACTS" }],
-  ["CodeintelExplore", { reason: "mirrored in src/lib/codeintel/types.ts — expand codeintel CONTRACTS" }],
   ["CodeintelFileSymbols", { reason: "mirrored in src/lib/codeintel/types.ts — expand codeintel CONTRACTS" }],
   ["CodeintelLayeredImpact", { reason: "mirrored in src/lib/codeintel/types.ts — expand codeintel CONTRACTS" }],
   ["CodeintelNeighbors", { reason: "mirrored in src/lib/codeintel/types.ts — expand codeintel CONTRACTS" }],
   ["ConnectOutcome", { reason: "mirrored in src/lib/tools/agentConnect.ts; covered by agentConnect.test.ts" }],
   ["ConnectPlan", { reason: "mirrored in src/lib/tools/agentConnect.ts; covered by agentConnect.test.ts" }],
+  ["ConsoleContext", { reason: "Dock Console context read, mirrored in src/lib/terminal/consoleContext.ts; ConsoleScriptSuggestion.kind is a Rust string the TS side narrows to the ConsoleScriptKind union, which a field-for-field row reports as drift" }],
   ["DeadbranchBackupInfo", { reason: "deadbranch backup list; mirrored in src/lib/branches/types.ts" }],
   ["DeadbranchCleanResult", { reason: "deadbranch prune outcome; mirrored in src/lib/branches/types.ts" }],
   ["DeadbranchRestoreResult", { reason: "deadbranch restore outcome; mirrored in src/lib/branches/types.ts" }],
@@ -101,10 +95,12 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["KillOutcome", { reason: "unit enum (`killed` / `skipped_protected`), not a struct; the TypeScript union of the same name in src/lib/terminal/killOrigin.ts is held to its variants by enum-variant-contract.test.ts, and settleKill reads it by value, pinned by killOrigin.test.ts" }],
   ["LadderAssessment", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["LiveRefreshOutcome", { reason: "devmap live refresh; pending CONTRACTS row" }],
+  ["MaviAttachmentInfo", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/mavi/types.ts and built field by field in src-tauri/src/mavi/wire.rs" }],
+  ["FeaturesView", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/features/featureStore.ts and read field by field in adopt(), pinned by featureStore.test.ts and the Rust tool_config features_* tests" }],
   ["ManviStatus", { reason: "`manvi use --json` read-out; carries a serde(skip) typed selection and a nested selection union a field-for-field row cannot express" }],
   ["MergeTeardownError", { reason: "internally tagged enum (`code`) the struct checker does not model; mirrored in src/lib/branches/types.ts and read by src/lib/branches/mergeTeardown.ts, pinned by the Rust contract test the_result_and_every_error_serialize_to_the_contract_shape" }],
+  ["PeerInboxPending", { reason: "the TS PeerInboxPending in src/lib/terminal/peerInbox.ts is the camelCase result of parsePeerInboxPending, which reads each snake_case key (wakes, auto_wake) and drops any wake that names no message, pinned by peerInbox.test.ts and the Rust desktop::peer_wake tests. A CONTRACTS row would report the renaming as drift." }],
   ["PreflightReport", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
-  ["PreviewFileResult", { reason: "devmap preview file envelope; pending CONTRACTS row" }],
   ["PreviewOutcome", { reason: "devmap preview batch; pending CONTRACTS row" }],
   ["ReliefOutcome", { reason: "internally tagged enum (`state`) the struct checker does not model; mirrored as ReliefOutcome in src/lib/health/hostRelief.ts and held to its variants by enum-variant-contract.test.ts, read by hostRelief.test.ts and the Rust wire-name test the_wire_names_are_the_contract" }],
   ["RepoMapLoad", { reason: "repo map panel load; pending CONTRACTS row" }],
@@ -115,10 +111,8 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["ToolsStatus", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["VerifyReport", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["WorkspaceLinksResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
-  ["WorkspaceRegisterResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorkspaceSearchResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorkspaceSnapshot", { reason: "workspace registry IPC; pending CONTRACTS row" }],
-  ["WorkspaceUnregisterResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorktreeRouteInfo", { reason: "worktree route scanner result; mirrored in src/lib/branches/types.ts" }],
 ]);
 
@@ -138,18 +132,31 @@ function rustFiles(dir: string): string[] {
   return out;
 }
 
+/**
+ * Named types a source file's `#[tauri::command]` functions return. A command with no
+ * return type contributes none: the match must stop at the signature's own `{`, not run on to
+ * the next function in the file that happens to have an arrow.
+ * @param source the text of one `.rs` file
+ */
+function returnedTypesOfSource(source: string): Map<string, string> {
+  const found = new Map<string, string>();
+  const commands = source.matchAll(
+    /#\[tauri::command[^\]]*\][\s\S]{0,400}?fn\s+(\w+)\s*\([\s\S]*?\)\s*(?:->\s*([^{]+))?\{/g,
+  );
+  for (const command of commands) {
+    for (const name of (command[2] ?? "").match(/\b[A-Z][A-Za-z0-9_]+\b/g) ?? []) {
+      if (!NOT_PAYLOADS.has(name)) found.set(name, command[1]);
+    }
+  }
+  return found;
+}
+
 /** Named types returned by every `#[tauri::command]` in the Rust tree. */
 function ipcReturnedTypes(): Map<string, string> {
   const found = new Map<string, string>();
   for (const file of rustFiles(RUST_ROOT)) {
-    const source = readFileSync(file, "utf8");
-    const commands = source.matchAll(
-      /#\[tauri::command[^\]]*\][\s\S]{0,400}?fn\s+(\w+)\s*\([\s\S]*?\)\s*->\s*([^{]+)\{/g,
-    );
-    for (const command of commands) {
-      for (const name of command[2].match(/\b[A-Z][A-Za-z0-9_]+\b/g) ?? []) {
-        if (!NOT_PAYLOADS.has(name)) found.set(name, command[1]);
-      }
+    for (const [name, command] of returnedTypesOfSource(readFileSync(file, "utf8"))) {
+      found.set(name, command);
     }
   }
   return found;
@@ -158,6 +165,30 @@ function ipcReturnedTypes(): Map<string, string> {
 describe("IPC type coverage is accounted for, not assumed", () => {
   const returned = ipcReturnedTypes();
   const covered = new Set<string>(CONTRACTS.flatMap((contract) => [...contract.structs]));
+
+  it("gives a command with no return type no payload type", () => {
+    // A void command used to be matched through to the next function with an arrow, so a test
+    // helper returning PeerRecord looked like an IPC payload.
+    const source = `
+#[tauri::command(async)]
+pub fn cmd_void(app: AppHandle, answer: Answer) {
+    answer(&app);
+}
+
+#[cfg(test)]
+mod tests {
+    fn helper() -> crate::engine::agent_bus::PeerRecord {
+        todo!()
+    }
+}
+
+#[tauri::command]
+pub async fn cmd_real(repo: String) -> Result<RealPayload, String> {
+    Ok(RealPayload {})
+}
+`;
+    expect([...returnedTypesOfSource(source).keys()]).toEqual(["RealPayload"]);
+  });
 
   it("finds the commands to check at all", () => {
     // If the scan breaks, every other assertion here passes vacuously.

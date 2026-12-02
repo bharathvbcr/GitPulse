@@ -32,7 +32,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: 135ba7edbb0a02ee2f51ed187efbdfbd915cd3d1
+  DEVMAP_REV: 48b114ee9f7c15e853c249431e756a47df67b1f4
   MANVI_REV: abb2a72276269c63f6300a59a26e774a0383a8ab
 
 jobs:
@@ -67,13 +67,10 @@ jobs:
           fi
           echo "commit=$head" >> "$GITHUB_OUTPUT"
 
-      - name: Install System Dependencies (Linux)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config xvfb xauth dbus-x11
-
       # Bun installs and runs the package scripts; Vitest, Vite and
       # svelte-check still execute on Node through their own shebangs.
+      # Setup Node + Bun first so the zero-dependency version and changelog
+      # gates fail in seconds before apt-get, Rust cache restore, or bun install.
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
@@ -83,6 +80,25 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: package.json
+
+      # The gate that nothing else covers: the tag, tauri.conf.json (which
+      # supplies __VERSION__ in the release name and the bundle version),
+      # Cargo.toml/lock, companion crate locks, plugin manifests, and package.json
+      # must all name one version. Runs before any build minutes are spent.
+      - name: Release Version Gate
+        run: bun run check:release -- --tag "$RELEASE_TAG"
+
+      # Fail here, before system deps or 90-minute platform builds, if CHANGELOG.md
+      # has no section for this tag. The notes themselves are applied after upload:
+      # they are 54 KB for v0.0.5, past the 48 KB environment-file variable cap, so
+      # they must not travel through an environment variable.
+      - name: Changelog Has Notes For This Tag
+        run: bun run release:notes -- --tag "$RELEASE_TAG"
+
+      - name: Install System Dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config xvfb xauth dbus-x11
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -97,7 +113,10 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: |
+            src-tauri
+            crates/waylode-worktree
+            crates/waylode-gate-proxy
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
 
@@ -118,19 +137,8 @@ jobs:
       - name: IPC Wire Type Contract Gate
         run: bun run check:types
 
-      # The gate that nothing else covers: the tag, tauri.conf.json (which
-      # supplies __VERSION__ in the release name and the bundle version),
-      # Cargo.toml/lock, and package.json must all name one version.
-      # Runs before any build minutes are spent.
-      - name: Release Version Gate
-        run: bun run check:release -- --tag "$RELEASE_TAG"
-
-      # Fail here, before 90-minute platform builds, if CHANGELOG.md has no
-      # section for this tag. The notes themselves are applied after upload:
-      # they are 54 KB for v0.0.5, past the 48 KB environment-file variable cap, so
-      # they must not travel through an environment variable.
-      - name: Changelog Has Notes For This Tag
-        run: bun run release:notes -- --tag "$RELEASE_TAG"
+      - name: Brand Assets Parity Check
+        run: bun run check:brand-assets
 
       # Repeat local build checks on the tag; prepare also requires successful
       # cross-platform CI and coverage runs for this exact commit.
@@ -223,6 +231,24 @@ jobs:
 
       - name: Rust Cargo Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Worktree Crate Format Check
+        run: cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check
+
+      - name: Worktree Crate Clippy
+        run: cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Worktree Crate Tests
+        run: cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Gate Proxy Crate Format Check
+        run: cargo fmt --manifest-path crates/waylode-gate-proxy/Cargo.toml -- --check
+
+      - name: Gate Proxy Crate Clippy
+        run: cargo clippy --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Gate Proxy Crate Tests
+        run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       - name: Rust Unit & Integration Tests
         # Match ci.yml: --locked refuses a lockfile the tree would rewrite,

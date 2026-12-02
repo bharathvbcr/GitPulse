@@ -259,15 +259,15 @@ pub async fn cmd_claude_key_delete(
 
 /// Judges `command` for `repo_path` on the calling thread.
 ///
-/// Reserved endpoint, but still an entry point: `root` crosses a process
-/// boundary into the harness sidecar, so it is resolved as a repository here
-/// instead of being forwarded as an arbitrary string. Filesystem-only on
-/// purpose — judging a command starts nothing in the checkout, so this asks
-/// for identity, not execution authority.
+/// `root` crosses a process boundary into the harness sidecar, so it is
+/// resolved as a repository here instead of being forwarded as an arbitrary
+/// string. Filesystem-only on purpose — judging a command starts nothing in
+/// the checkout, so this asks for identity, not execution authority.
 ///
 /// A path that is not a repository comes back unchecked, carrying the
 /// resolution failure as its detail, rather than as a verdict for a root the
 /// gate was never given.
+#[cfg(test)]
 pub(super) fn policy_verdict_for(repo_path: &str, command: &str) -> crate::harness::PolicyVerdict {
     match crate::engine::git_cli::validate_repo_path(repo_path) {
         Ok(repo) => crate::harness::check_command(&repo.to_string_lossy(), command, None),
@@ -276,24 +276,6 @@ pub(super) fn policy_verdict_for(repo_path: &str, command: &str) -> crate::harne
             &crate::harness::HarnessError::Unavailable(reason),
         ),
     }
-}
-
-#[tauri::command(async)]
-pub async fn cmd_policy_check_command(
-    repo_path: String,
-    command: String,
-) -> crate::harness::PolicyVerdict {
-    let command_for_fallback = command.clone();
-    off_thread(move || {
-        Ok::<_, String>(policy_verdict_for(&repo_path, &command)).map_err(CommandError::from)
-    })
-    .await
-    .unwrap_or_else(|e| {
-        crate::harness::PolicyVerdict::unchecked(
-            &command_for_fallback,
-            &crate::harness::HarnessError::Unavailable(e.to_string()),
-        )
-    })
 }
 
 /// Evaluates policy, active capability grants, and sandbox eligibility for a

@@ -172,7 +172,9 @@ describe("RunnerApprovals", () => {
     const { body } = render(RunnerApprovals, { props: { list: list(), runners, ...handlers } });
     expect(body).toContain("lasts a year");
     expect(body).toContain("any");
-    expect(body).toContain("/usr/bin/security");
+    // The Mac copy is the app-owned item (harness/claude_key.rs), not one `security` made.
+    expect(body).toContain("app-owned login-Keychain item");
+    expect(body).not.toMatch(/read it without a prompt/);
     expect(body).not.toMatch(/token is hidden|cannot be read by/i);
   });
 

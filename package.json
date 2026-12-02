@@ -53,6 +53,7 @@
     "vendor": "node scripts/vendor-crates.mjs",
     "vendor:check": "node scripts/vendor-crates.mjs --check",
     "check:vendor-edits": "node scripts/vendor-crates.mjs --check --allow-drift",
+    "release:bump": "node scripts/bump-release-version.mjs",
     "release:notes": "node scripts/release-notes.mjs",
     "release:ready": "node scripts/release-state.mjs ready",
     "ci:local": "node scripts/ci-local.mjs",
@@ -69,6 +70,8 @@
     "test:native:all": "node scripts/browser-regressions.mjs --native --all",
     "test:e2e:driver": "node scripts/e2e-driver-smoke.mjs",
     "test:linux:podman": "node scripts/linux-podman.mjs",
+    "check:headless": "cargo check --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd",
+    "check:headless-tests": "node scripts/check-headless-tests.mjs",
     "check:windows:cross": "node scripts/check-windows-cross.mjs"
   },
   "dependencies": {
@@ -76,7 +79,6 @@
     "@tauri-apps/api": "^2.12.5",
     "@tauri-apps/plugin-autostart": "^2.7.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
-    "@xterm/addon-fit": "0.12.0-beta.335",
     "@xterm/addon-search": "0.17.0-beta.333",
     "@xterm/addon-serialize": "0.15.0-beta.333",
     "@xterm/addon-unicode11": "0.10.0-beta.333",

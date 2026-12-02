@@ -27,6 +27,7 @@ import type { PtyBus } from "./ptyBus";
 import { settleKill, type KillOutcome } from "./killOrigin";
 import { FAMILY_LOOKUP_MS, terminalDeadline } from "./inputQueue";
 import type { TerminalListing } from "./runResult";
+import type { EffectiveIsolation } from "../isolation/types";
 import { hostedClaude, settleConversation, type createHostedClaudeStore, type ExitFacts } from "./hostedClaude";
 import { terminalSessions, type createSessionRegistry, type TerminalSessionRecord } from "./sessionRegistry";
 import { enqueueTaskTerminal } from "./taskLaunches";
@@ -139,7 +140,10 @@ export function parseListing(raw: unknown): TerminalListing | null {
   if (!optional(row.launcher) || !optional(row.run_id) || typeof row.detached !== "boolean") return null;
   if (row.parent_session_id !== undefined && row.parent_session_id !== null && !text(row.parent_session_id, 128)) return null;
   if (row.title !== undefined && row.title !== null && !text(row.title, 512)) return null;
+  if (row.name !== undefined && row.name !== null && !text(row.name, 128)) return null;
+  if (row.isolation !== undefined && row.isolation !== null && !isIsolation(row.isolation, text)) return null;
   const parsedTitle = typeof row.title === "string" ? row.title.trim() : "";
+  const parsedName = typeof row.name === "string" ? row.name.trim() : "";
   return {
     id: row.id as string, shell: row.shell as string, cwd: row.cwd as string, repo: row.repo as string,
     launcher: (row.launcher as string | null) ?? null, run_id: (row.run_id as string | null) ?? null,
@@ -147,8 +151,24 @@ export function parseListing(raw: unknown): TerminalListing | null {
     ...(row.ending === true ? { ending: true } : {}),
     ...(typeof row.parent_session_id === "string" ? { parent_session_id: row.parent_session_id } : {}),
     ...(parsedTitle ? { title: parsedTitle } : {}),
+    ...(parsedName ? { name: parsedName } : {}),
     ...(row.protected === true ? { protected: true } : {}),
+    ...(row.isolation ? { isolation: row.isolation as EffectiveIsolation } : {}),
   };
+}
+
+/**
+ * The shape of `EffectiveIsolation` as far as anything here reads it: four
+ * named strings, a limits object, and an optional bounded reason. A row whose
+ * isolation is anything else is malformed, like any other bad field.
+ */
+function isIsolation(value: unknown, text: (value: unknown, max?: number) => boolean): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const iso = value as Record<string, unknown>;
+  const named = (field: unknown) => text(field, 64);
+  if (!named(iso.owner) || !named(iso.posture) || !named(iso.runtime) || !named(iso.egress_mode)) return false;
+  if (!iso.limits || typeof iso.limits !== "object" || Array.isArray(iso.limits)) return false;
+  return iso.degraded_reason === undefined || iso.degraded_reason === null || text(iso.degraded_reason, 2048);
 }
 
 type Slot = ReturnType<ReturnType<typeof createSessionRegistry>["reserve"]>;
@@ -193,7 +213,10 @@ function listDetached(
     label,
     launcher,
     ...(resolvedTitle ? { title: resolvedTitle } : {}),
+    ...(listing.parent_session_id ? { parentSessionId: listing.parent_session_id } : {}),
+    ...(listing.name ? { childAlias: listing.name } : {}),
     ...(listing.run_id ? { taskRunId: listing.run_id } : {}),
+    ...(listing.isolation ? { isolation: listing.isolation } : {}),
     ...(family ? { family } : {}),
     status: listing.ending ? ENDING_STATUS : DETACHED_STATUS,
     sessionId: listing.id,
@@ -250,8 +273,15 @@ export function keepDetached(
   slot: Slot,
   deps: { invoke?: Invoke; confirm?: Confirm; bus?: PtyBus; family?: string | null; conversations?: Conversations } = {},
 ): void {
-  const liveTitle = slot.current?.()?.title?.trim() || undefined;
-  const mergedListing = liveTitle ? { ...listing, title: liveTitle } : listing;
+  const current = slot.current?.();
+  const liveTitle = current?.title?.trim() || undefined;
+  // An older terminal host lists no isolation; the tab's spawn reported one.
+  const isolation = listing.isolation ?? current?.isolation;
+  const mergedListing = {
+    ...listing,
+    ...(liveTitle ? { title: liveTitle } : {}),
+    ...(isolation ? { isolation } : {}),
+  };
   listDetached(mergedListing, deps.family ?? null, (record) => slot.handOver(record), {
     invoke: deps.invoke ?? (tauriInvoke as Invoke),
     confirm: deps.confirm ?? askConfirm,

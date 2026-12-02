@@ -577,8 +577,9 @@ impl Store {
                  keep it out of the commands the agent runs (one layer, not a guarantee), but \
                  any other process running as that user on the host can still read it from the \
                  agent's environment, and a compromised host could take a token that lasts a \
-                 year. On this Mac the token is a login-Keychain item that any process running \
-                 as you can read without a prompt. Only continue if you trust this host."
+                 year. On this Mac the token is an app-owned login-Keychain item that only \
+                 Waylode reads without the Keychain asking you first. Only continue if you trust \
+                 this host."
             );
             if !confirm("Use your Mac's Claude sign-in on this host?", &message) {
                 return Err(ApprovalError::Declined(

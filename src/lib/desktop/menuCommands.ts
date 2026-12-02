@@ -11,11 +11,13 @@ import { openExternal } from "./openExternal";
 import { revealRepository } from "./openInShell";
 import { remoteWebsite } from "./remoteWebsite";
 import { menuActivity, nativeMenuState } from "./menuStateStore";
-import { menuActionEnabled } from "./menuState";
+import { menuActionEnabled, sameMenuContext } from "./menuState";
 import { formatError } from "../ui/formatError";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { buildMenuState } from "./menuState";
 import { themeStore } from "../stores/themeStore";
+import { disabledFeatures } from "../features/featureStore";
+import { hostPlatform } from "../stores/platformStore";
 import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 
 /** Repository identity folds case on Windows and macOS, not on Linux. */
@@ -43,7 +45,7 @@ export interface MenuCommandDeps {
 export function defaultMenuCommandDeps(): MenuCommandDeps {
   return {
     repo: repoStore, state: () => get(repoStore), enabled: (id) => menuActionEnabled(get(nativeMenuState), id),
-    ready: (id) => menuActionEnabled(buildMenuState(get(repoStore), get(interfaceStore), themeStore.preference(), get(repoStore.mutationActivity), false, undefined, undefined, undefined, repoStore.jumpStopCount()), id),
+    ready: (id) => menuActionEnabled(buildMenuState(get(repoStore), get(interfaceStore), themeStore.preference(), get(repoStore.mutationActivity), false, undefined, undefined, undefined, repoStore.jumpStopCount(), undefined, disabledFeatures(), get(hostPlatform).os), id),
     quickCommit: () => promptQuickCommit(),
     askText, askConfirm, copy: copyText, reveal: revealRepository, open: openExternal,
     commitId: async (repoPath, ref) => ref === "HEAD" ? invoke<string>("cmd_get_head_id", { repoPath }) : ref,
@@ -54,12 +56,6 @@ export function defaultMenuCommandDeps(): MenuCommandDeps {
       return next;
     }),
   };
-}
-
-/** Prompts capture an identity and revalidate it after every await before invoking Git. */
-export function sameMenuContext(before: RepoState, after: RepoState): boolean {
-  return before.currentPath === after.currentPath && before.generation === after.generation
-    && before.currentBranch === after.currentBranch && before.activeTabId === after.activeTabId;
 }
 
 export function createMenuCommands(deps: MenuCommandDeps = defaultMenuCommandDeps()) {
@@ -165,13 +161,36 @@ export function createMenuCommands(deps: MenuCommandDeps = defaultMenuCommandDep
 }
 
 export async function checkUpdatesFromMenu(): Promise<void> {
-  const result = await checkForAppUpdate();
+  const expectedChannel = get(interfaceStore).includeBetaUpdates ? "beta" : "stable";
+  const result = await checkForAppUpdate({ manual: true });
+  const channelStillMatches =
+    (get(interfaceStore).includeBetaUpdates ? "beta" : "stable") === expectedChannel;
+  if (result.checked && channelStillMatches) {
+    interfaceStore.markUpdateChecked(Date.now());
+  }
   const status = describeUpdateCheck(result);
-  if (status.kind === "failed") { toastStore.error(status.message); return; }
+  if (status.kind === "failed") {
+    if (result.releaseUrl) {
+      toastStore.error(status.message, {
+        label: "Releases page",
+        onClick: () => {
+          void openExternal(result.releaseUrl).catch((error) => toastStore.error(formatError(error)));
+        },
+      });
+    } else {
+      toastStore.error(status.message);
+    }
+    return;
+  }
   if (result.updateAvailable) {
-    interfaceStore.dismissUpdateVersion(result.latestVersion);
-    toastStore.action(status.message, "View release", () => {
-      void openExternal(result.releaseUrl).catch((error) => toastStore.error(formatError(error)));
+    toastStore.action(status.message, "View release", async () => {
+      try {
+        await openExternal(result.releaseUrl);
+        interfaceStore.dismissUpdateVersion(result.latestVersion);
+      } catch (error) {
+        toastStore.error(formatError(error));
+        return false;
+      }
     }, 12000);
   } else toastStore.success(status.message);
 }

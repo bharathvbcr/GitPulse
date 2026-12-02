@@ -442,11 +442,6 @@ fn is_backup_file_name(name: &str) -> bool {
     name.starts_with("backup-") && name.ends_with(".txt")
 }
 
-/// Resolves the backup directory for the repository at `repo`.
-pub fn get_backup_dir(repo: &Path) -> Result<PathBuf, CommandError> {
-    BackupLocation::of(repo).map(|location| location.dir)
-}
-
 /// Creates `backup-<now>.txt` in `dir`, or `backup-<now>-<n>.txt` when that
 /// second already has one. `create_new` makes the claim atomic, so two
 /// cleans never write the same file.
@@ -2519,8 +2514,13 @@ mod tests {
         // 16 plus the two `git config` reads that tell a partial clone once
         // for the whole scan (a merge there would make git fetch blobs), plus
         // the dual-read locked-in checks (`waylode.lockedBranch` and
-        // `gitpulse.lockedBranch` + `for-each-ref`) once per scan and clean.
-        const CONSTANT: usize = 22;
+        // `gitpulse.lockedBranch` + `for-each-ref`) once per scan and clean,
+        // plus the two `git check-ignore` spawns of the ledger's first open
+        // in a repository (ask whether its machine files are ignored, write
+        // the exclude rule, ask again to verify the write took effect). That
+        // is once per repository, never per branch: later opens find the
+        // ledger and spawn nothing. Without it this clean spawned 71.
+        const CONSTANT: usize = 24;
         assert!(
             used.len() <= BRANCHES + CONSTANT,
             "{} spawns for {BRANCHES} branches: {used:#?}",

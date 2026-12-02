@@ -22,7 +22,7 @@ describe("export then import", () => {
     );
     expect(exported.ok).toBe(true);
     if (!exported.ok) return;
-    expect(exported.fileName).toBe("round-and-blue.gitpulse-theme.json");
+    expect(exported.fileName).toBe("round-and-blue.waylode-theme.json");
     const imported = importThemeText(exported.json);
     expect(imported.ok).toBe(true);
     if (!imported.ok) return;
@@ -161,6 +161,6 @@ describe("themeFileName", () => {
       colors: { base: "#14101f", accent: "#c08cff" },
     });
     if (!parsed.ok) throw new Error("fixture");
-    expect(themeFileName(parsed.theme)).toBe("my-théme-v2.gitpulse-theme.json");
+    expect(themeFileName(parsed.theme)).toBe("my-théme-v2.waylode-theme.json");
   });
 });

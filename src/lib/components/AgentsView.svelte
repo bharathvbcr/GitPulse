@@ -44,6 +44,7 @@
     X,
   } from "@lucide/svelte";
   import { agentRowActions, type AgentRowAction } from "../agents/rowActions";
+  import { fetchAgentPeers, partitionPeersByLiveness } from "../agents/collaboration";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import type { SessionKind, TabKind } from "../terminal/tabs";
   import AgentInbox from "./AgentInbox.svelte";
@@ -134,6 +135,27 @@
   let focusedInboxThreadKey = $state<string | null>(null);
   let inboxFocusSeq = $state(0);
   const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
+  let peerBusCounts = $state<{ peers: number; handoffs: number }>({ peers: 0, handoffs: 0 });
+
+  $effect(() => {
+    const repo = activeRepoPath;
+    if (!showing || !repo) {
+      peerBusCounts = { peers: 0, handoffs: 0 };
+      return;
+    }
+    let cancelled = false;
+    void fetchAgentPeers(repo)
+      .then((snap) => {
+        if (!cancelled) {
+          // Only peers that can take a turn now: the registry also holds resumable and exited sessions.
+          peerBusCounts = { peers: partitionPeersByLiveness(snap.peers).live.length, handoffs: snap.handoffs.length };
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  });
 
   $effect(() => {
     if (!$inboxFocusRequest) return;
@@ -781,6 +803,11 @@
         >
           <Inbox size={12} />
           <span>Inbox</span>
+          {#if peerBusCounts.peers + peerBusCounts.handoffs > 0}
+            <span class="gp-chip" data-kind="count" data-size="inline" data-tone="neutral">
+              {peerBusCounts.peers}/{peerBusCounts.handoffs}
+            </span>
+          {/if}
         </button>
       </div>
         <button

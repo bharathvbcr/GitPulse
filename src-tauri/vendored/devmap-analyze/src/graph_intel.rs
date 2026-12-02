@@ -225,7 +225,7 @@ impl GraphIntel {
         // hub, which is the failure the Python original names in its docstring.
         let mut ranked: Vec<(&str, u32)> = degree
             .into_iter()
-            .filter(|(id, _)| !devmap_extract::wiring::is_test_path(file_of(id)))
+            .filter(|(id, _)| !devmap_extract::languages::is_test_path(file_of(id)))
             .collect();
         // By degree descending, then by id ascending. The second key is not
         // cosmetic: without it a tie is resolved by whatever order the map

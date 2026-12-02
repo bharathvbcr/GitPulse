@@ -478,17 +478,19 @@ export function readTar(tar) {
 }
 
 /**
- * Returns the one `data.tar.gz` member of a Debian package. Another
- * compression is a layout this check cannot open, so it refuses rather than
- * passing a package it did not read.
+ * Returns the `data.tar.gz` and `control.tar.gz` members of a Debian package.
+ * Another compression for either is a layout this check cannot open, so it
+ * refuses rather than passing a package it did not read.
  *
  * @param {Buffer} deb
- * @returns {Buffer}
+ * @returns {{ data: Buffer, control: Buffer }}
  */
-export function readDebData(deb) {
+export function readDebMembers(deb) {
   if (deb.subarray(0, 8).toString("latin1") !== "!<arch>\n") throw new UnreadableBundle("not an ar archive");
   /** @type {Buffer | null} */
   let data = null;
+  /** @type {Buffer | null} */
+  let control = null;
   let offset = 8;
   while (offset + 60 <= deb.length) {
     const header = deb.subarray(offset, offset + 60);
@@ -504,11 +506,161 @@ export function readDebData(deb) {
       if (name !== "data.tar.gz") throw new UnreadableBundle(`deb data member is ${name}; only data.tar.gz can be opened`);
       if (data) throw new UnreadableBundle("deb has two data members");
       data = deb.subarray(start, start + size);
+    } else if (name.startsWith("control.tar")) {
+      if (name !== "control.tar.gz") throw new UnreadableBundle(`deb control member is ${name}; only control.tar.gz can be opened`);
+      if (control) throw new UnreadableBundle("deb has two control members");
+      control = deb.subarray(start, start + size);
     }
     offset = start + size + (size % 2);
   }
   if (!data) throw new UnreadableBundle("deb has no data.tar.gz member");
-  return data;
+  if (!control) throw new UnreadableBundle("deb has no control.tar.gz member");
+  return { data, control };
+}
+
+/**
+ * Returns the one `data.tar.gz` member of a Debian package.
+ *
+ * @param {Buffer} deb
+ * @returns {Buffer}
+ */
+export function readDebData(deb) {
+  return readDebMembers(deb).data;
+}
+
+/** Expected macOS bundle identifier (`src-tauri/tauri.conf.json > identifier`). */
+export const EXPECTED_BUNDLE_IDENTIFIER = "dev.vbcr.waylode";
+
+/**
+ * Read `<key>K</key><string>V</string>` pairs out of an XML `Info.plist`.
+ *
+ * @param {string} xml
+ * @returns {Map<string, string>}
+ */
+export function parsePlistStrings(xml) {
+  /** @type {Map<string, string>} */
+  const map = new Map();
+  const re = /<key>\s*([^<\s]+)\s*<\/key>\s*<string>([^<]*)<\/string>/g;
+  for (const match of xml.matchAll(re)) {
+    map.set(match[1], match[2].trim());
+  }
+  return map;
+}
+
+/** Expected Debian package name (`src-tauri/tauri.conf.json > productName`, lowercased). */
+export const EXPECTED_DEB_PACKAGE = "waylode";
+
+/**
+ * Validate `CFBundleShortVersionString`, `CFBundleVersion`, and `CFBundleIdentifier`
+ * in an XML `Info.plist`. Note: `tauri-bundler` strips prerelease suffixes (`-beta.N`)
+ * from `CFBundleVersion` because Apple requires 1–3 dot-separated integers.
+ *
+ * @param {string} plistText
+ * @param {{ expectedVersion?: string, expectedIdentifier?: string }} expected
+ * @returns {string[]}
+ */
+export function judgeInfoPlist(plistText, { expectedVersion, expectedIdentifier }) {
+  /** @type {string[]} */
+  const violations = [];
+  const fields = parsePlistStrings(plistText);
+  if (expectedVersion !== undefined) {
+    const got = fields.get("CFBundleShortVersionString");
+    if (got !== expectedVersion) {
+      violations.push(`plist-version: expected ${expectedVersion}, found ${got ?? "<missing>"}`);
+    }
+    const expectedBundleVersion = expectedVersion.split("-")[0];
+    const gotBundle = fields.get("CFBundleVersion");
+    if (gotBundle !== expectedBundleVersion) {
+      violations.push(`plist-bundle-version: expected ${expectedBundleVersion}, found ${gotBundle ?? "<missing>"}`);
+    }
+  }
+  if (expectedIdentifier !== undefined) {
+    const got = fields.get("CFBundleIdentifier");
+    if (got !== expectedIdentifier) {
+      violations.push(`plist-identifier: expected ${expectedIdentifier}, found ${got ?? "<missing>"}`);
+    }
+  }
+  return violations;
+}
+
+/**
+ * Parse top-level `Key: Value` fields from a Debian `control` file.
+ *
+ * @param {string} controlText
+ * @returns {Map<string, string>}
+ */
+export function parseDebControlFields(controlText) {
+  /** @type {Map<string, string>} */
+  const fields = new Map();
+  for (const rawLine of controlText.split(/\r?\n/)) {
+    const match = /^([A-Za-z0-9-]+):\s*(\S+)\s*$/.exec(rawLine);
+    if (match) fields.set(match[1], match[2]);
+  }
+  return fields;
+}
+
+/**
+ * Extract `Version:` from a Debian `control` file.
+ *
+ * @param {string} controlText
+ * @returns {string | null}
+ */
+export function parseDebControlVersion(controlText) {
+  return parseDebControlFields(controlText).get("Version") ?? null;
+}
+
+/**
+ * Validate the `control` file inside a `.deb`'s `control.tar.gz` carries
+ * matching `Package`, `Version`, and `Architecture` fields.
+ *
+ * @param {TarEntry[]} entries
+ * @param {string} expectedVersion
+ * @param {"x64" | "arm64"} arch
+ * @returns {string[]}
+ */
+function judgeDebControl(entries, expectedVersion, arch) {
+  const found = entries.filter((entry) => normalizeTarPath(entry.path) === "control");
+  if (found.length === 0) return ["missing: deb control"];
+  if (found.length > 1) return ["duplicate: deb control"];
+  const [entry] = found;
+  if (entry.type !== "file" || entry.data.length === 0) return ["invalid: deb control"];
+  const fields = parseDebControlFields(entry.data.toString("utf8"));
+  /** @type {string[]} */
+  const violations = [];
+  const gotPkg = fields.get("Package");
+  if (gotPkg !== EXPECTED_DEB_PACKAGE) {
+    violations.push(`deb-package: expected ${EXPECTED_DEB_PACKAGE}, found ${gotPkg ?? "<missing>"}`);
+  }
+  const gotVersion = fields.get("Version");
+  if (gotVersion !== expectedVersion) {
+    violations.push(`deb-version: expected ${expectedVersion}, found ${gotVersion ?? "<missing>"}`);
+  }
+  const expectedDebArch = arch === "arm64" ? "arm64" : "amd64";
+  const gotArch = fields.get("Architecture");
+  if (gotArch !== expectedDebArch) {
+    violations.push(`deb-arch: expected ${expectedDebArch}, found ${gotArch ?? "<missing>"}`);
+  }
+  return violations;
+}
+
+/**
+ * Validate `Waylode.app/Contents/Info.plist` inside a macOS `.app.tar.gz`.
+ *
+ * @param {TarEntry[]} entries
+ * @param {string} expectedVersion
+ * @param {string} expectedIdentifier
+ * @returns {string[]}
+ */
+function judgeTarPlist(entries, expectedVersion, expectedIdentifier) {
+  const found = entries.filter((entry) => normalizeTarPath(entry.path) === "Waylode.app/Contents/Info.plist");
+  if (found.length === 0) return ["missing: Contents/Info.plist"];
+  if (found.length > 1) return ["duplicate: Contents/Info.plist"];
+  const [entry] = found;
+  if (entry.type === "symlink") return ["symlink: Contents/Info.plist"];
+  if (entry.type === "hardlink") return ["hardlink: Contents/Info.plist"];
+  if (entry.type !== "file") return ["not-regular: Contents/Info.plist"];
+  if (entry.data.length === 0) return ["empty: Contents/Info.plist"];
+  return judgeInfoPlist(entry.data.toString("utf8"), { expectedVersion, expectedIdentifier });
 }
 
 /** @param {string} entryPath @returns {string} */
@@ -1034,13 +1186,33 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
         let found;
         if (spec.format === "app-tar" || spec.format === "deb") {
           const archive = readFileSync(file);
-          const packed = spec.format === "deb" ? readDebData(archive) : archive;
-          const entries = readTar(gunzipSync(packed, { maxOutputLength: maxUnpackedBytes }));
-          const wanted = binaries.map((binary) => (spec.format === "deb" ? `usr/bin/${binary}` : `Waylode.app/Contents/MacOS/${binary}`));
-          found = [...unsafeTarPaths(entries), ...judgeTarParents(entries, wanted), ...judgeTarSourceMaps(entries)];
-          for (const [index, binary] of binaries.entries()) {
-            found.push(...judgeTarBinary(entries, wanted[index], binary,
-              spec.format === "deb" ? judgeElf(/** @type {"x64" | "arm64"} */ (spec.arch)) : judgeUniversalMachO));
+          if (spec.format === "deb") {
+            const { data: packedData, control: packedControl } = readDebMembers(archive);
+            const entries = readTar(gunzipSync(packedData, { maxOutputLength: maxUnpackedBytes }));
+            const controlEntries = readTar(gunzipSync(packedControl, { maxOutputLength: Math.min(maxUnpackedBytes, 16 * 1024 * 1024) }));
+            const wanted = binaries.map((binary) => `usr/bin/${binary}`);
+            found = [
+              ...unsafeTarPaths(entries),
+              ...unsafeTarPaths(controlEntries),
+              ...judgeTarParents(entries, wanted),
+              ...judgeTarSourceMaps(entries),
+              ...judgeDebControl(controlEntries, version, /** @type {"x64" | "arm64"} */ (spec.arch)),
+            ];
+            for (const [index, binary] of binaries.entries()) {
+              found.push(...judgeTarBinary(entries, wanted[index], binary, judgeElf(/** @type {"x64" | "arm64"} */ (spec.arch))));
+            }
+          } else {
+            const entries = readTar(gunzipSync(archive, { maxOutputLength: maxUnpackedBytes }));
+            const wanted = binaries.map((binary) => `Waylode.app/Contents/MacOS/${binary}`);
+            found = [
+              ...unsafeTarPaths(entries),
+              ...judgeTarParents(entries, [...wanted, "Waylode.app/Contents/Info.plist"]),
+              ...judgeTarPlist(entries, version, EXPECTED_BUNDLE_IDENTIFIER),
+              ...judgeTarSourceMaps(entries),
+            ];
+            for (const [index, binary] of binaries.entries()) {
+              found.push(...judgeTarBinary(entries, wanted[index], binary, judgeUniversalMachO));
+            }
           }
         } else {
           found = inspectWindowsInstaller(file, spec.format, /** @type {"x64" | "arm64"} */ (spec.arch), binaries, root, extract, maxUnpackedBytes, budget);
@@ -1063,14 +1235,22 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
 }
 
 /**
- * Inspects a built macOS `.app` directory on disk: requires `Contents/Info.plist`,
+ * Inspects a built macOS `.app` directory on disk: requires `Contents/Info.plist`
+ * (and verifies `CFBundleShortVersionString` / `CFBundleIdentifier` when provided),
  * every declared `[[bin]]` as an executable Mach-O under `Contents/MacOS/`, and no
  * `.map` files or `sourceMappingURL` references anywhere inside the bundle.
  *
- * @param {{ appPath: string, binaries: string[], universal?: boolean, maxUnpackedBytes?: number }} input
+ * @param {{ appPath: string, binaries: string[], universal?: boolean, maxUnpackedBytes?: number, expectedVersion?: string, expectedIdentifier?: string }} input
  * @returns {{ ok: boolean, invalid: boolean, violations: string[] }}
  */
-export function inspectAppBundle({ appPath, binaries, universal = false, maxUnpackedBytes = MAX_UNPACKED_BYTES }) {
+export function inspectAppBundle({
+  appPath,
+  binaries,
+  universal = false,
+  maxUnpackedBytes = MAX_UNPACKED_BYTES,
+  expectedVersion,
+  expectedIdentifier,
+}) {
   validateBinaries(binaries);
   if (typeof appPath !== "string" || appPath.trim() === "") throw new Error("appPath must be a non-empty string");
   const root = path.resolve(appPath);
@@ -1098,6 +1278,9 @@ export function inspectAppBundle({ appPath, binaries, universal = false, maxUnpa
     else if (plist.hardlink) violations.push("hardlink: Contents/Info.plist");
     else if (!plist.regular) violations.push("not-regular: Contents/Info.plist");
     else if (plist.size === 0) violations.push("empty: Contents/Info.plist");
+    else if (expectedVersion !== undefined || expectedIdentifier !== undefined) {
+      violations.push(...judgeInfoPlist(readFileSync(plist.full, "utf8"), { expectedVersion, expectedIdentifier }));
+    }
 
     for (const binary of binaries) {
       const entry = byRel.get(`Contents/MacOS/${binary}`);
@@ -1171,11 +1354,16 @@ function parseArgs(argv) {
 
 /** @param {string[]} [argv] */
 
-/** The version `tauri build` bundles: `src-tauri/tauri.conf.json > version`. */
-function tauriConfVersion() {
+/** The version and identifier `tauri build` bundles from `src-tauri/tauri.conf.json`. */
+function tauriConfMeta() {
   const config = JSON.parse(readFileSync(path.join(REPO_ROOT, "src-tauri", "tauri.conf.json"), "utf8"));
   if (typeof config.version !== "string" || !config.version) throw new Error("tauri.conf.json has no version");
-  return config.version;
+  if (typeof config.identifier !== "string" || !config.identifier) throw new Error("tauri.conf.json has no identifier");
+  return { version: config.version, identifier: config.identifier };
+}
+
+function tauriConfVersion() {
+  return tauriConfMeta().version;
 }
 
 /** Backlog A2: asking for help is not an error, so this exits 0. */
@@ -1209,7 +1397,14 @@ export function main(argv = process.argv.slice(2)) {
     }
     if (options.app) {
       const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
-      const result = inspectAppBundle({ appPath: options.app, binaries: declaredBinaryNames(cargo), universal: options.universal });
+      const { version: expectedVersion, identifier: expectedIdentifier } = tauriConfMeta();
+      const result = inspectAppBundle({
+        appPath: options.app,
+        binaries: declaredBinaryNames(cargo),
+        universal: options.universal,
+        expectedVersion,
+        expectedIdentifier,
+      });
       for (const violation of result.violations) console.error(`FAIL: app bundle ${violation}`);
       if (result.invalid) return 2;
       if (!result.ok) return 1;

@@ -91,6 +91,8 @@ pub enum AgentKind {
     Antigravity,
     DevCouncil,
     Manvi,
+    Cursor,
+    Grok,
 }
 
 impl AgentKind {
@@ -98,7 +100,7 @@ impl AgentKind {
     /// own directory (often `/`) and not from the repository it works on. For
     /// the CLI agents the process's cwd is where the agent works.
     pub(crate) fn is_ide_hosted(self) -> bool {
-        matches!(self, Self::Antigravity)
+        matches!(self, Self::Antigravity | Self::Cursor)
     }
 
     pub fn name(self) -> &'static str {
@@ -108,6 +110,8 @@ impl AgentKind {
             Self::Antigravity => "antigravity",
             Self::DevCouncil => "devcouncil",
             Self::Manvi => "manvi",
+            Self::Cursor => "cursor",
+            Self::Grok => "grok",
         }
     }
 }
@@ -145,6 +149,10 @@ fn classify_as(exec: &str, arg1: Option<&str>, windows: bool) -> Option<AgentKin
     if base == "codex" {
         return Some(AgentKind::Codex);
     }
+    // The Grok CLI installs a native binary named `grok`.
+    if base == "grok" {
+        return Some(AgentKind::Grok);
+    }
     // The app bundle's binary is `Antigravity` (capitalised); the CLI is `agy`
     // (or `antigravity`). Helpers (`Antigravity Helper`) are neither.
     if base == "agy"
@@ -162,6 +170,12 @@ fn classify_as(exec: &str, arg1: Option<&str>, windows: bool) -> Option<AgentKin
     }
     if base == "manvi" {
         return Some(AgentKind::Manvi);
+    }
+    // Cursor's app bundle binary is exactly `Cursor` (not its `Cursor Helper`
+    // processes or the `CursorUIViewService` of macOS text input). The CLI
+    // normally runs as `node` and is told apart by argv[0] in [`classify_argv`].
+    if base == "Cursor" || base == "cursor-agent" {
+        return Some(AgentKind::Cursor);
     }
     let runtime = base == "node" || base == "bun" || base.starts_with("node2");
     if runtime {
@@ -201,6 +215,11 @@ pub(crate) fn classify_argv(exec: &str, argv: &[String]) -> Option<AgentKind> {
     if let Some(kind) = classify(exec, argv.get(1).map(String::as_str)) {
         return Some(kind);
     }
+    // The `cursor-agent` launcher runs `exec -a "$0" node [flags] index.js`: the
+    // executable is the bundled `node` and only argv[0] still names the CLI.
+    if is_cursor_agent_launch(exec, argv) {
+        return Some(AgentKind::Cursor);
+    }
     let is_language_server =
         exec_name(Path::new(exec), cfg!(windows)).is_some_and(|n| n == "language_server");
     if !is_language_server {
@@ -222,6 +241,19 @@ pub(crate) fn classify_argv(exec: &str, argv: &[String]) -> Option<AgentKind> {
     None
 }
 
+/// Whether `argv[0]` is `cursor-agent` and the executable is a JavaScript
+/// runtime (the launcher's `exec -a` shape).
+fn is_cursor_agent_launch(exec: &str, argv: &[String]) -> bool {
+    let windows = cfg!(windows);
+    let runtime = exec_name(Path::new(exec), windows)
+        .is_some_and(|b| b == "node" || b == "bun" || b.starts_with("node2"));
+    runtime
+        && argv
+            .first()
+            .and_then(|a0| exec_name(Path::new(a0), windows))
+            .is_some_and(|a0| a0 == "cursor-agent")
+}
+
 /// Whether the short process name is one whose arguments can name an agent.
 ///
 /// Exact for `claude` and `codex`, so `Claude` and `codex-code-mode-host` are
@@ -230,11 +262,14 @@ pub(crate) fn classify_argv(exec: &str, argv: &[String]) -> Option<AgentKind> {
 pub(crate) fn name_selects_procargs(name: &str) -> bool {
     name == "claude"
         || name == "codex"
+        || name == "grok"
         || name == "agy"
         || name.eq_ignore_ascii_case("antigravity")
         || name == "language_server"
         || name == "devcouncil"
         || name == "manvi"
+        || name == "Cursor"
+        || name == "cursor-agent"
         || name == "bun"
         || name.starts_with("node")
 }
@@ -245,10 +280,13 @@ pub(crate) fn name_selects_procargs(name: &str) -> bool {
 /// and infer their workspace from descendants, whereas the `agy` CLI runs in
 /// the developer's working directory like `claude` and `codex`.
 pub(crate) fn is_exec_ide_hosted(exec: &str, kind: AgentKind) -> bool {
-    if !kind.is_ide_hosted() {
-        return false;
+    let name = exec_name(Path::new(exec), cfg!(windows));
+    match kind {
+        AgentKind::Antigravity => name != Some("agy"),
+        // The CLI's executable is `node`; only the app bundle runs from `/`.
+        AgentKind::Cursor => name == Some("Cursor"),
+        _ => false,
     }
-    exec_name(Path::new(exec), cfg!(windows)) != Some("agy")
 }
 
 /// A name the kernel reports for a versioned installer binary: empty, or a
@@ -327,10 +365,13 @@ pub(crate) struct SessionTable {
     pub rows: Vec<SessionRow>,
     pub links: HashMap<i32, ProcLink>,
     /// The working directory already read for a row, so it is read once: the
-    /// OS's, or for an IDE-hosted session outside every repository the one
-    /// repository its work descendants all name. A row not in the map has its
+    /// OS's, or for an IDE-hosted session outside every repository the primary
+    /// repository its work descendants name. A row not in the map has its
     /// directory read when the sessions are assembled.
     pub cwds: HashMap<i32, Option<PathBuf>>,
+    /// All distinct repository roots discovered for each IDE-hosted row (for
+    /// multi-workspace Antigravity IDE windows).
+    pub workspace_roots: HashMap<i32, Vec<PathBuf>>,
 }
 
 impl From<Vec<SessionRow>> for SessionTable {
@@ -353,6 +394,7 @@ impl From<Vec<SessionRow>> for SessionTable {
             rows,
             links,
             cwds: HashMap::new(),
+            workspace_roots: HashMap::new(),
         }
     }
 }
@@ -448,8 +490,69 @@ fn is_tool_server(argv: &[String]) -> bool {
     false
 }
 
+/// Whether `argv[0]` looks like a Cargo unit/integration test binary under a
+/// `deps` directory (`.../deps/<stem>-<16-ascii-hex>[.exe]`).
+fn is_cargo_test_binary(argv: &[String]) -> bool {
+    let Some(program) = argv.first() else {
+        return false;
+    };
+    if !program.contains("/deps/") && !program.contains("\\deps\\") {
+        return false;
+    }
+    let file_name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let stem = winproc::exe_stem(file_name);
+    let Some((prefix, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    !prefix.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `argv` invokes a test runner whose descendants may run inside
+/// temporary fixture repositories (`cargo test`, `cargo nextest`, `go test`,
+/// `pytest`, `vitest`, `bun test`, `npm test`, `pnpm test`).
+///
+/// The runner's own flags and working directory still identify the project
+/// being tested, so it is counted itself, while its subtree is not expanded.
+fn is_test_runner_command(argv: &[String]) -> bool {
+    let mut args = argv.iter().take(MAX_HINT_ARGS).map(String::as_str);
+    let Some(program) = args.next() else {
+        return false;
+    };
+    let file_name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let bin = winproc::exe_stem(file_name);
+    if matches!(bin, "pytest" | "py.test" | "vitest") {
+        return true;
+    }
+    let mut subcmd: Option<&str> = None;
+    let mut prev_took_value = false;
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if prev_took_value {
+            prev_took_value = false;
+            continue;
+        }
+        if HINT_FLAGS.contains(&arg) {
+            prev_took_value = true;
+            continue;
+        }
+        if arg.starts_with('-') || (bin == "cargo" && arg.starts_with('+')) {
+            continue;
+        }
+        subcmd = Some(arg);
+        break;
+    }
+    match bin {
+        "cargo" => matches!(subcmd, Some("test" | "nextest")),
+        "go" | "bun" | "npm" | "pnpm" => subcmd == Some("test"),
+        _ => false,
+    }
+}
+
 /// Descendants of `root` in breadth-first order, to [`MAX_HINT_DEPTH`] levels
 /// and [`MAX_HINT_DESCENDANTS`] processes.
+#[cfg(test)]
 fn descendants_of(root: i32, children: &HashMap<i32, Vec<i32>>) -> Vec<i32> {
     let mut found: Vec<i32> = Vec::new();
     let mut seen = std::collections::HashSet::from([root]);
@@ -472,69 +575,152 @@ fn descendants_of(root: i32, children: &HashMap<i32, Vec<i32>>) -> Vec<i32> {
     found
 }
 
-/// The one repository the work descendants of `pid` all name, or `None`.
+/// All distinct repositories named by the work descendants of `pid`, ranked
+/// deterministically (highest descendant vote count first, then earliest BFS
+/// appearance, then canonical path).
 ///
-/// A descendant is evidence only if its arguments were read and it is not a
-/// tool server ([`is_tool_server`]); it names a repository by a flag from
-/// [`HINT_FLAGS`] or by its own working directory. Any disagreement, and no
-/// evidence, is `None`: a wrong repository is worse than an unknown one.
+/// Walks descendants in breadth-first order up to [`MAX_HINT_DEPTH`] levels and
+/// [`MAX_HINT_DESCENDANTS`] visited processes, skipping any PID in `stop_pids`,
+/// skipping [`is_tool_server`] and [`is_cargo_test_binary`] subtrees without
+/// counting or expanding them, and counting [`is_test_runner_command`] processes
+/// without expanding their children.
+fn work_repos_of(
+    pid: i32,
+    children: &HashMap<i32, Vec<i32>>,
+    stop_pids: &std::collections::HashSet<i32>,
+    cwd_of: &dyn Fn(i32) -> Option<PathBuf>,
+    argv_of: &mut dyn FnMut(i32) -> Option<Vec<String>>,
+) -> Vec<PathBuf> {
+    let mut stats: HashMap<PathBuf, (usize, usize)> = HashMap::new();
+    let mut order = 0usize;
+    let mut visited = 0usize;
+    let mut seen = std::collections::HashSet::from([pid]);
+    let mut level = vec![pid];
+    for _ in 0..MAX_HINT_DEPTH {
+        if level.is_empty() || visited >= MAX_HINT_DESCENDANTS {
+            break;
+        }
+        let mut next = Vec::new();
+        for parent in &level {
+            for &child in children.get(parent).into_iter().flatten() {
+                if visited >= MAX_HINT_DESCENDANTS {
+                    break;
+                }
+                if !seen.insert(child) || stop_pids.contains(&child) {
+                    continue;
+                }
+                visited += 1;
+                let Some(argv) = argv_of(child) else {
+                    next.push(child);
+                    continue;
+                };
+                if is_tool_server(&argv) || is_cargo_test_binary(&argv) {
+                    continue;
+                }
+                let mut child_roots: std::collections::BTreeSet<PathBuf> =
+                    std::collections::BTreeSet::new();
+                child_roots.extend(
+                    hint_paths(&argv)
+                        .into_iter()
+                        .chain(cwd_of(child))
+                        .filter_map(|path| repo_root_of(&path)),
+                );
+                for root in child_roots {
+                    stats
+                        .entry(root)
+                        .and_modify(|(count, _)| *count += 1)
+                        .or_insert_with(|| {
+                            let seen = order;
+                            order += 1;
+                            (1, seen)
+                        });
+                }
+                if !is_test_runner_command(&argv) {
+                    next.push(child);
+                }
+            }
+        }
+        level = next;
+    }
+    let mut ranked: Vec<(PathBuf, usize, usize)> = stats
+        .into_iter()
+        .map(|(path, (count, seen))| (path, count, seen))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked.into_iter().map(|(path, _, _)| path).collect()
+}
+
+/// The primary repository the work descendants of `pid` name, or `None` when
+/// no descendant yields repository evidence.
+#[allow(dead_code)]
 fn work_repo_of(
     pid: i32,
     children: &HashMap<i32, Vec<i32>>,
+    stop_pids: &std::collections::HashSet<i32>,
     cwd_of: &dyn Fn(i32) -> Option<PathBuf>,
     argv_of: &mut dyn FnMut(i32) -> Option<Vec<String>>,
 ) -> Option<PathBuf> {
-    let mut roots: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
-    for child in descendants_of(pid, children) {
-        let Some(argv) = argv_of(child) else {
-            continue;
-        };
-        if is_tool_server(&argv) {
-            continue;
-        }
-        roots.extend(
-            hint_paths(&argv)
-                .into_iter()
-                .chain(cwd_of(child))
-                .filter_map(|path| repo_root_of(&path)),
-        );
-    }
-    if roots.len() == 1 {
-        roots.pop_first()
-    } else {
-        None
-    }
+    work_repos_of(pid, children, stop_pids, cwd_of, argv_of)
+        .into_iter()
+        .next()
 }
 
-/// The working directory of each row, read once. It is the OS's, except for an
-/// IDE-hosted session whose own directory is in no repository, which takes
-/// [`work_repo_of`] when there is one. Reads arguments only, spawns nothing.
-fn session_cwds(
+/// The working directory and all discovered repository roots of each row, read
+/// once. The working directory is the OS's, except for an IDE-hosted session
+/// whose own directory is in no repository, which takes [`work_repo_of`] (and
+/// records every workspace root in `workspace_roots`). Reads arguments only,
+/// spawns nothing.
+fn session_cwds_and_roots(
     rows: &[SessionRow],
     links: &HashMap<i32, ProcLink>,
+    exclude_pid: Option<i32>,
     cwd_of: &dyn Fn(i32) -> Option<PathBuf>,
     argv_of: &mut dyn FnMut(i32) -> Option<Vec<String>>,
-) -> HashMap<i32, Option<PathBuf>> {
+) -> (HashMap<i32, Option<PathBuf>>, HashMap<i32, Vec<PathBuf>>) {
+    let mut stop_pids: std::collections::HashSet<i32> = rows
+        .iter()
+        .filter(|r| !(r.kind == AgentKind::Antigravity && r.ide_hosted))
+        .map(|r| r.pid)
+        .collect();
+    if let Some(pid) = exclude_pid {
+        stop_pids.insert(pid);
+    }
     let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
     let mut cwds = HashMap::new();
+    let mut workspace_roots = HashMap::new();
     for row in rows.iter().take(MAX_SESSIONS) {
         let own = cwd_of(row.pid);
-        let outside = own.as_deref().and_then(repo_root_of).is_none();
-        let hinted = if row.ide_hosted && outside {
+        let own_repo = own.as_deref().and_then(repo_root_of);
+        let hinted = if row.ide_hosted && own_repo.is_none() {
             if children.is_empty() {
                 for (pid, link) in links {
                     if *pid != link.ppid {
                         children.entry(link.ppid).or_default().push(*pid);
                     }
                 }
+                for list in children.values_mut() {
+                    list.sort_unstable();
+                }
             }
-            work_repo_of(row.pid, &children, cwd_of, argv_of)
+            let roots = work_repos_of(row.pid, &children, &stop_pids, cwd_of, argv_of);
+            let primary = roots.first().cloned();
+            if !roots.is_empty() {
+                workspace_roots.insert(row.pid, roots);
+            }
+            primary
         } else {
+            if let Some(root) = own_repo {
+                workspace_roots.insert(row.pid, vec![root]);
+            }
             None
         };
         cwds.insert(row.pid, hinted.or(own));
     }
-    cwds
+    (cwds, workspace_roots)
 }
 
 /// The nearest agent session above the process `pid` (parent `ppid`, started
@@ -554,20 +740,59 @@ fn nearest_agent_ancestor(
     link: impl Fn(i32) -> Option<ProcLink>,
     is_session: impl Fn(i32) -> bool,
 ) -> Option<i32> {
-    let (mut child_start, mut at) = (start_us, ppid);
-    for _ in 0..MAX_DEPTH {
-        if at <= 0 || at == pid {
+    walk_up_to_agent(pid, ProcLink { ppid, start_us }, MAX_DEPTH, |at| {
+        link(at).map(|l| (l, is_session(at).then_some(())))
+    })
+    .map(|hit| hit.pid)
+}
+
+/// What [`walk_up_to_agent`] stopped at: the agent `pid` with its table entry and
+/// classification, how many parents the walk went through, and every pid it saw.
+struct AncestorHit<C> {
+    pid: i32,
+    link: ProcLink,
+    class: C,
+    hops: usize,
+    visited: std::collections::HashSet<i32>,
+}
+
+/// The one walk up a process's parents to the nearest agent, for every caller (the session
+/// scan's `parent_pid`, the hooks' recorded agent pid, a lease's session, the caller identity of
+/// an MCP server). `start` is the walking process's own table entry; `step_of(pid)` reads one
+/// parent and, when it is an agent, classifies it (`None` means walk on). The walk gives up,
+/// returning `None`, at a parent the table lacks, at pid 1 or below, at a pid it has already
+/// seen (a cycle), after `max_hops` parents, and at a parent that started *after* its child:
+/// a pid the kernel handed to a newer process since the child's real parent exited.
+fn walk_up_to_agent<C>(
+    start_pid: i32,
+    start: ProcLink,
+    max_hops: usize,
+    mut step_of: impl FnMut(i32) -> Option<(ProcLink, Option<C>)>,
+) -> Option<AncestorHit<C>> {
+    let mut visited = std::collections::HashSet::from([start_pid]);
+    let mut child_start = start.start_us;
+    let mut at = start.ppid;
+    let mut hops = 0usize;
+    while hops < max_hops {
+        if at <= 1 || !visited.insert(at) {
             return None;
         }
-        let parent = link(at)?;
-        if parent.start_us != 0 && child_start != 0 && parent.start_us > child_start {
+        let (parent_link, classified) = step_of(at)?;
+        if parent_link.start_us != 0 && child_start != 0 && parent_link.start_us > child_start {
             return None;
         }
-        if is_session(at) {
-            return Some(at);
+        hops += 1;
+        if let Some(class) = classified {
+            return Some(AncestorHit {
+                pid: at,
+                link: parent_link,
+                class,
+                hops,
+                visited,
+            });
         }
-        child_start = parent.start_us;
-        at = parent.ppid;
+        child_start = parent_link.start_us;
+        at = parent_link.ppid;
     }
     None
 }
@@ -1105,6 +1330,30 @@ impl Scanner {
         }
     }
 
+    /// Whether an IDE-hosted Antigravity ancestor (`Antigravity` app bundle or
+    /// `language_server`) sits above process `i` through any intermediate
+    /// helpers (`Antigravity Helper`), respecting PID-reuse start-time order.
+    fn has_ide_antigravity_ancestor(&self, i: usize, me_uid: u32) -> bool {
+        let mut child_start = self.facts[i].start_us;
+        let mut at = self.parent_of(i);
+        for _ in 0..MAX_DEPTH {
+            let Some(p) = at else { return false };
+            let parent = &self.facts[p];
+            if parent.start_us != 0 && child_start != 0 && parent.start_us > child_start {
+                return false;
+            }
+            if parent.uid == me_uid
+                && parent.ident.ide_hosted
+                && parent.ident.kind == Some(AgentKind::Antigravity)
+            {
+                return true;
+            }
+            child_start = parent.start_us;
+            at = self.parent_of(p);
+        }
+        false
+    }
+
     /// The topmost agent sessions, and for each process the session whose
     /// subtree it is in.
     fn assign_sessions(&mut self, me_uid: u32) -> Vec<usize> {
@@ -1116,12 +1365,17 @@ impl Scanner {
                 continue;
             }
             // A wrapper whose own child is the real binary (Codex's npm shim
-            // starting the native `codex`) is one session. A Claude started in
-            // a shell somewhere under another Claude — an agent's terminal, a
-            // GitPulse dev build run from one — is a session of its own.
+            // starting the native `codex`) is one session. An IDE-hosted
+            // Antigravity process (`language_server`) under `Antigravity` via
+            // `Antigravity Helper` is the same IDE session. A Claude or `agy`
+            // CLI started in a shell somewhere under another session is a
+            // session of its own.
             let wrapped = self
                 .parent_of(i)
-                .is_some_and(|p| self.facts[p].ident.kind == Some(kind));
+                .is_some_and(|p| self.facts[p].ident.kind == Some(kind))
+                || (kind == AgentKind::Antigravity
+                    && f.ident.ide_hosted
+                    && self.has_ide_antigravity_ancestor(i, me_uid));
             if !wrapped {
                 sessions.push(i);
             }
@@ -1380,7 +1634,11 @@ impl Scanner {
             let count: &mut SessionCount = match kind {
                 AgentKind::Claude => &mut claude,
                 AgentKind::Codex => &mut codex,
-                AgentKind::Antigravity | AgentKind::DevCouncil | AgentKind::Manvi => &mut other,
+                AgentKind::Antigravity
+                | AgentKind::DevCouncil
+                | AgentKind::Manvi
+                | AgentKind::Cursor
+                | AgentKind::Grok => &mut other,
             };
             if tree.is_some() {
                 count.launched += 1;
@@ -2201,6 +2459,39 @@ pub(crate) fn is_stopped(pid: i32, start_us: u64) -> Result<bool, String> {
     Ok(stopped)
 }
 
+/// One process's `(ppid, start_us)`, or `None` when it is gone or unreadable.
+pub(crate) fn parent_of(pid: i32) -> Option<(i32, u64)> {
+    os::pid_ppid_start(pid)
+}
+
+/// Whether `pid` is an agent session (Claude Code, Antigravity, Codex...), judged from its own
+/// executable and arguments, so a hook can walk up its parents without a scan of the whole table.
+pub(crate) fn is_agent_process(pid: i32) -> bool {
+    let (Some(exec), Some(argv)) = (exec_path_of(pid), argv_of_pid(pid)) else {
+        return false;
+    };
+    classify_argv(&exec, &argv).is_some()
+}
+
+/// The nearest agent session above a process (`pid`, parent `ppid`, started `start_us`), walking
+/// parents with `parent_of` and judging each with `is_agent`. The same walk, with the same
+/// reused-pid and depth guards, as the session scan's `parent_pid`.
+pub(crate) fn agent_ancestor_of(
+    pid: i32,
+    ppid: i32,
+    start_us: u64,
+    parent_of: &dyn Fn(i32) -> Option<(i32, u64)>,
+    is_agent: &dyn Fn(i32) -> bool,
+) -> Option<i32> {
+    nearest_agent_ancestor(
+        pid,
+        ppid,
+        start_us,
+        |at| parent_of(at).map(|(ppid, start_us)| ProcLink { ppid, start_us }),
+        is_agent,
+    )
+}
+
 /// Every process as `(pid, ppid, start_us)`, at most `limit` of them, for a
 /// caller that walks descendants once (a shutdown that looks for what
 /// inherited a background priority). Empty when the platform cannot list.
@@ -2403,29 +2694,183 @@ pub fn process_start_us(pid: u32) -> Option<u64> {
     (start_us > 0).then_some(start_us)
 }
 
+/// Maximum ancestor hops walked when resolving the calling agent process
+/// identity (past `/bin/sh`, `zsh`, `bash`, `env`, `Antigravity Helper`, etc.).
+pub(crate) const MAX_ANCESTOR_AGENT_HOPS: usize = 6;
+
+/// One sessions-only process scan paired with the caller's own owning
+/// session and all discovered workspace roots per kept IDE-hosted PID.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionScanWithRoots {
+    pub scan: SessionScan,
+    pub workspace_roots: HashMap<i32, Vec<PathBuf>>,
+}
+
+/// Pure ancestor-PID walk (up to [`MAX_ANCESTOR_AGENT_HOPS`] hops) that skips
+/// intermediate wrappers/shells (`/bin/sh`, `zsh`, `bash`, `env`,
+/// `Antigravity Helper`) and guards against recycled PIDs.
+pub(crate) fn ancestor_agent_identity_from<FStep, FBirth>(
+    start_pid: i32,
+    mut step_of: FStep,
+    mut birth_ns_of: FBirth,
+) -> Option<(u32, Option<u64>, AgentKind)>
+where
+    FStep: FnMut(i32) -> Option<(ProcLink, Option<(AgentKind, bool)>)>,
+    FBirth: FnMut(u32) -> Option<u64>,
+{
+    if start_pid <= 0 {
+        return None;
+    }
+    let (start_link, _) = step_of(start_pid)?;
+    let hit = walk_up_to_agent(start_pid, start_link, MAX_ANCESTOR_AGENT_HOPS, &mut step_of)?;
+    let (kind, ide_hosted) = hit.class;
+    let parent_link = hit.link;
+    let at = hit.pid;
+    let mut hop = hit.hops;
+    let mut visited = hit.visited;
+    {
+        let mut best_pid = at;
+        let mut best_start_us = parent_link.start_us;
+        let mut cur_child_start = parent_link.start_us;
+        let mut cur_at = parent_link.ppid;
+
+        // Match `assemble_scan` deduplication:
+        // - For IDE-hosted Antigravity (`language_server`), walk through
+        //   intermediate `Antigravity Helper` processes to the root
+        //   `Antigravity` process if within the remaining hop budget.
+        // - For CLI agents (`claude`, `codex`, `agy`), step only past a
+        //   direct same-kind wrapper parent (never across a shell).
+        while hop < MAX_ANCESTOR_AGENT_HOPS {
+            if cur_at <= 1 || !visited.insert(cur_at) {
+                break;
+            }
+            let Some((anc_link, anc_class)) = step_of(cur_at) else {
+                break;
+            };
+            if anc_link.start_us != 0 && cur_child_start != 0 && anc_link.start_us > cur_child_start
+            {
+                break;
+            }
+            hop += 1;
+            if ide_hosted && kind == AgentKind::Antigravity {
+                if anc_class == Some((AgentKind::Antigravity, true)) {
+                    best_pid = cur_at;
+                    best_start_us = anc_link.start_us;
+                } else if anc_class.is_some() {
+                    break;
+                }
+                cur_child_start = anc_link.start_us;
+                cur_at = anc_link.ppid;
+            } else if anc_class == Some((kind, ide_hosted)) {
+                best_pid = cur_at;
+                best_start_us = anc_link.start_us;
+                cur_child_start = anc_link.start_us;
+                cur_at = anc_link.ppid;
+            } else {
+                break;
+            }
+        }
+
+        let pid_u32 = u32::try_from(best_pid).ok()?;
+        let proc_start_ns = birth_ns_of(pid_u32)
+            .or_else(|| (best_start_us > 0).then(|| best_start_us.saturating_mul(1_000)));
+        Some((pid_u32, proc_start_ns, kind))
+    }
+}
+
+/// Resolves the calling process's owning agent `(pid, proc_start_ns, kind)`
+/// by walking up to [`MAX_ANCESTOR_AGENT_HOPS`] ancestor PIDs (skipping
+/// `/bin/sh`, `zsh`, `bash`, `env`, `Antigravity Helper`, etc.).
+#[allow(dead_code)]
+pub fn ancestor_agent_process_identity() -> Option<(u32, Option<u64>, AgentKind)> {
+    if !os::SUPPORTED {
+        return None;
+    }
+    let self_pid = i32::try_from(std::process::id()).ok().filter(|&p| p > 0)?;
+    let mut ctx = os::AncestorCtx::new();
+    ancestor_agent_identity_from(
+        self_pid,
+        |pid| os::ancestor_step(pid, &mut ctx),
+        crate::workbench::process_birth::started_unix_nanos,
+    )
+}
+
+/// Topmost `(AgentKind::Antigravity, true)` ancestor above `pid` in `links`,
+/// walking through intermediate `Antigravity Helper` processes with PID-reuse
+/// protection.
+fn ide_antigravity_root_ancestor(
+    pid: i32,
+    ppid: i32,
+    start_us: u64,
+    links: &HashMap<i32, ProcLink>,
+    by_pid: &HashMap<i32, (AgentKind, bool)>,
+) -> Option<i32> {
+    let mut child_start = start_us;
+    let mut at = ppid;
+    let mut visited = std::collections::HashSet::from([pid]);
+    let mut topmost = None;
+    for _ in 0..MAX_DEPTH {
+        if at <= 0 || !visited.insert(at) {
+            break;
+        }
+        let Some(parent) = links.get(&at) else {
+            break;
+        };
+        if parent.start_us != 0 && child_start != 0 && parent.start_us > child_start {
+            break;
+        }
+        if by_pid.get(&at).copied() == Some((AgentKind::Antigravity, true)) {
+            topmost = Some(at);
+        }
+        child_start = parent.start_us;
+        at = parent.ppid;
+    }
+    topmost
+}
+
 /// Turns classified rows into sessions. A row whose parent row is the same
-/// kind is that parent's wrapper target, not a second session. A parent that
-/// is not itself a candidate is not a wrapper. More than [`MAX_SESSIONS`] is
-/// a scan that could not finish. Working directories are read only for the
-/// sessions that remain.
-fn assemble_scan(
+/// kind is that parent's wrapper target, not a second session. An IDE-hosted
+/// Antigravity row (`language_server`) sitting under another IDE-hosted
+/// Antigravity process (`Antigravity`) through intermediate helpers
+/// (`Antigravity Helper`) is merged into that root IDE session rather than
+/// double-counted. More than [`MAX_SESSIONS`] is a scan that could not finish.
+fn assemble_scan_with_roots(
     table: SessionTable,
     mut cwd_of: impl FnMut(i32) -> Option<PathBuf>,
     caller: Option<(i32, Option<(i32, u64)>)>,
-) -> Result<SessionScan, String> {
+) -> Result<SessionScanWithRoots, String> {
     let SessionTable {
         rows,
         links,
         mut cwds,
+        mut workspace_roots,
     } = table;
     let by_pid: HashMap<i32, (AgentKind, bool)> = rows
         .iter()
         .map(|row| (row.pid, (row.kind, row.ide_hosted)))
         .collect();
-    let kept: Vec<&SessionRow> = rows
-        .iter()
-        .filter(|row| by_pid.get(&row.ppid).copied() != Some((row.kind, row.ide_hosted)))
-        .collect();
+    let mut kept: Vec<&SessionRow> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if by_pid.get(&row.ppid).copied() == Some((row.kind, row.ide_hosted)) {
+            if row.kind == AgentKind::Antigravity && row.ide_hosted {
+                if let Some(anc_pid) =
+                    ide_antigravity_root_ancestor(row.pid, row.ppid, row.start_us, &links, &by_pid)
+                {
+                    merge_child_roots(row.pid, anc_pid, &mut cwds, &mut workspace_roots);
+                }
+            }
+            continue;
+        }
+        if row.kind == AgentKind::Antigravity && row.ide_hosted {
+            if let Some(anc_pid) =
+                ide_antigravity_root_ancestor(row.pid, row.ppid, row.start_us, &links, &by_pid)
+            {
+                merge_child_roots(row.pid, anc_pid, &mut cwds, &mut workspace_roots);
+                continue;
+            }
+        }
+        kept.push(row);
+    }
     if kept.len() > MAX_SESSIONS {
         return Err(format!(
             "more than {MAX_SESSIONS} agent sessions are running; the scan does not describe them all"
@@ -2481,10 +2926,50 @@ fn assemble_scan(
             start_us,
         })
     });
-    Ok(SessionScan {
-        sessions,
-        caller: resolved_caller,
+    workspace_roots.retain(|pid, _| start_by_pid.contains_key(pid));
+    Ok(SessionScanWithRoots {
+        scan: SessionScan {
+            sessions,
+            caller: resolved_caller,
+        },
+        workspace_roots,
     })
+}
+
+fn merge_child_roots(
+    child_pid: i32,
+    anc_pid: i32,
+    cwds: &mut HashMap<i32, Option<PathBuf>>,
+    workspace_roots: &mut HashMap<i32, Vec<PathBuf>>,
+) {
+    if let Some(child_roots) = workspace_roots.remove(&child_pid) {
+        let entry = workspace_roots.entry(anc_pid).or_default();
+        for root in child_roots {
+            if !entry.contains(&root) {
+                entry.push(root);
+            }
+        }
+    }
+    let anc_outside = cwds
+        .get(&anc_pid)
+        .and_then(|p| p.as_deref())
+        .and_then(repo_root_of)
+        .is_none();
+    if anc_outside {
+        if let Some(Some(child_cwd)) = cwds.remove(&child_pid) {
+            if repo_root_of(&child_cwd).is_some() {
+                cwds.insert(anc_pid, Some(child_cwd));
+            }
+        }
+    }
+}
+
+fn assemble_scan(
+    table: SessionTable,
+    cwd_of: impl FnMut(i32) -> Option<PathBuf>,
+    caller: Option<(i32, Option<(i32, u64)>)>,
+) -> Result<SessionScan, String> {
+    Ok(assemble_scan_with_roots(table, cwd_of, caller)?.scan)
 }
 
 /// A failed table read stays an error. An empty `Ok` would mean no sessions.
@@ -2523,6 +3008,12 @@ pub fn observe_sessions() -> Result<Vec<AgentSession>, String> {
 /// [`observe_sessions`] plus the nearest owning agent session above the
 /// current process, verified by `(pid, start_us)`.
 pub fn observe_sessions_with_caller() -> Result<SessionScan, String> {
+    Ok(observe_sessions_with_roots()?.scan)
+}
+
+/// [`observe_sessions_with_caller`] plus all discovered workspace roots per
+/// kept IDE-hosted PID (for multi-workspace Antigravity IDE attribution).
+pub(crate) fn observe_sessions_with_roots() -> Result<SessionScanWithRoots, String> {
     if !os::SUPPORTED {
         return Err("this platform has no process scan".into());
     }
@@ -2533,7 +3024,7 @@ pub fn observe_sessions_with_caller() -> Result<SessionScan, String> {
     } else {
         None
     };
-    assemble_scan(
+    assemble_scan_with_roots(
         table,
         os::cwd,
         (self_pid > 0).then_some((self_pid, fallback)),
@@ -3003,10 +3494,30 @@ pub(crate) fn all_pids() -> Result<Vec<i32>, String> {
     Ok(pids)
 }
 
-/// A process's executable path, when the OS will say. macOS only.
+/// A process's executable path, when the OS will say: `proc_pidpath` on macOS,
+/// the `/proc/<pid>/exe` link on Linux, and `None` elsewhere.
+/// [`is_agent_process`] calls this on every platform, so it must exist on each.
 #[cfg(target_os = "macos")]
 pub(crate) fn exec_path_of(pid: i32) -> Option<String> {
     os::pidpath(pid)
+}
+
+/// See the macOS [`exec_path_of`]. A link to a deleted executable reads as
+/// `<path> (deleted)`, which is still the path the process was started from.
+#[cfg(target_os = "linux")]
+pub(crate) fn exec_path_of(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+}
+
+/// See the macOS [`exec_path_of`]. No executable path source on this platform.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn exec_path_of(_pid: i32) -> Option<String> {
+    None
 }
 
 /// A process's phys footprint (bytes) and CPU time (ns). macOS only.
@@ -4056,6 +4567,45 @@ mod os {
         path.starts_with('/').then(|| path.into_owned())
     }
 
+    #[allow(dead_code)]
+    pub(super) struct AncestorCtx {
+        me: u32,
+        args_buf: Vec<u8>,
+    }
+
+    #[allow(dead_code)]
+    impl AncestorCtx {
+        pub(super) fn new() -> Self {
+            Self {
+                me: uid(),
+                args_buf: vec![0u8; argmax()],
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn ancestor_step(
+        pid: i32,
+        ctx: &mut AncestorCtx,
+    ) -> Option<(super::ProcLink, Option<(super::AgentKind, bool)>)> {
+        let info = basic(pid)?;
+        let link = super::ProcLink {
+            ppid: info.ppid,
+            start_us: info.start_us,
+        };
+        if info.zombie || info.uid != ctx.me {
+            return Some((link, None));
+        }
+        let Some(probe) = super::session_probe(&info.name, || pidpath(pid)) else {
+            return Some((link, None));
+        };
+        let args = procargs(pid, &mut ctx.args_buf);
+        let classified =
+            super::session_row(pid, info.ppid, info.start_us, probe, args, || pidpath(pid))
+                .map(|row| (row.kind, row.ide_hosted));
+        Some((link, classified))
+    }
+
     /// Classified agent processes only. `Err` when the pid list itself could
     /// not be read — never an empty list standing in for that failure.
     pub(super) fn read_session_rows() -> Result<super::SessionTable, String> {
@@ -4094,10 +4644,17 @@ mod os {
                 rows.push(row);
             }
         }
-        let cwds = super::session_cwds(&rows, &links, &cwd, &mut |pid| {
-            hint_argv_of(pid, &mut args_buf)
-        });
-        Ok(super::SessionTable { rows, links, cwds })
+        let exclude_pid = i32::try_from(std::process::id()).ok().filter(|&p| p > 0);
+        let (cwds, workspace_roots) =
+            super::session_cwds_and_roots(&rows, &links, exclude_pid, &cwd, &mut |pid| {
+                hint_argv_of(pid, &mut args_buf)
+            });
+        Ok(super::SessionTable {
+            rows,
+            links,
+            cwds,
+            workspace_roots,
+        })
     }
 }
 
@@ -4703,6 +5260,47 @@ mod os {
         Some((exec, argv, launch))
     }
 
+    pub(super) struct AncestorCtx {
+        me: u32,
+        ticks: u64,
+        boot: u64,
+    }
+
+    impl AncestorCtx {
+        pub(super) fn new() -> Self {
+            Self {
+                me: uid(),
+                ticks: clock_ticks().max(1),
+                boot: boot_us(),
+            }
+        }
+    }
+
+    pub(super) fn ancestor_step(
+        pid: i32,
+        ctx: &mut AncestorCtx,
+    ) -> Option<(super::ProcLink, Option<(super::AgentKind, bool)>)> {
+        let info = stat(pid)?;
+        let start_us = ctx
+            .boot
+            .saturating_add(info.start_ticks.saturating_mul(1_000_000) / ctx.ticks);
+        let link = super::ProcLink {
+            ppid: info.ppid,
+            start_us,
+        };
+        if info.zombie || owner(pid) != Some(ctx.me) {
+            return Some((link, None));
+        }
+        let Some(probe) = super::session_probe(&info.name, || exe_path(pid)) else {
+            return Some((link, None));
+        };
+        let args = procargs(pid);
+        let classified =
+            super::session_row(pid, info.ppid, start_us, probe, args, || exe_path(pid))
+                .map(|row| (row.kind, row.ide_hosted));
+        Some((link, classified))
+    }
+
     /// Classified agent processes only. `Err` when the pid list itself could
     /// not be read — never an empty list standing in for that failure.
     pub(super) fn read_session_rows() -> Result<super::SessionTable, String> {
@@ -4749,8 +5347,17 @@ mod os {
                 rows.push(row);
             }
         }
-        let cwds = super::session_cwds(&rows, &links, &cwd, &mut |pid| hint_argv_of(pid));
-        Ok(super::SessionTable { rows, links, cwds })
+        let exclude_pid = i32::try_from(std::process::id()).ok().filter(|&p| p > 0);
+        let (cwds, workspace_roots) =
+            super::session_cwds_and_roots(&rows, &links, exclude_pid, &cwd, &mut |pid| {
+                hint_argv_of(pid)
+            });
+        Ok(super::SessionTable {
+            rows,
+            links,
+            cwds,
+            workspace_roots,
+        })
     }
 }
 
@@ -5226,6 +5833,55 @@ mod os {
         Some((exec, argv, launch))
     }
 
+    pub(super) struct AncestorCtx {
+        by_pid: HashMap<i32, (i32, String)>,
+    }
+
+    impl AncestorCtx {
+        pub(super) fn new() -> Self {
+            let mut by_pid = HashMap::new();
+            if let Ok(entries) = snapshot() {
+                for entry in entries {
+                    if let Some(pid) = pid_of(&entry) {
+                        let ppid = i32::try_from(entry.parent).unwrap_or(0);
+                        by_pid.insert(pid, (ppid, entry.name));
+                    }
+                }
+            }
+            Self { by_pid }
+        }
+    }
+
+    pub(super) fn ancestor_step(
+        pid: i32,
+        ctx: &mut AncestorCtx,
+    ) -> Option<(super::ProcLink, Option<(super::AgentKind, bool)>)> {
+        let (ppid, raw_name) = ctx.by_pid.get(&pid)?.clone();
+        let live = match look(pid) {
+            Look::Gone => return None,
+            Look::Refused | Look::Failed(_) => {
+                return Some((ProcLink { ppid, start_us: 0 }, None));
+            }
+            Look::Live(live) => live,
+        };
+        let link = ProcLink {
+            ppid,
+            start_us: live.start_us,
+        };
+        if live.owner == Owner::Other {
+            return Some((link, None));
+        }
+        let name = stem(&raw_name);
+        let Some(probe) = super::session_probe(&name, || exe_path(pid)) else {
+            return Some((link, None));
+        };
+        let args = procargs(&live);
+        let classified =
+            super::session_row(pid, ppid, live.start_us, probe, args, || exe_path(pid))
+                .map(|row| (row.kind, row.ide_hosted));
+        Some((link, classified))
+    }
+
     /// Classified agent processes only. `Err` when the process table itself
     /// could not be read: never an empty list standing in for that failure.
     pub(super) fn read_session_rows() -> Result<super::SessionTable, String> {
@@ -5272,8 +5928,15 @@ mod os {
                 rows.push(row);
             }
         }
-        let cwds = super::session_cwds(&rows, &links, &cwd, &mut hint_argv_of);
-        Ok(super::SessionTable { rows, links, cwds })
+        let exclude_pid = i32::try_from(std::process::id()).ok().filter(|&p| p > 0);
+        let (cwds, workspace_roots) =
+            super::session_cwds_and_roots(&rows, &links, exclude_pid, &cwd, &mut hint_argv_of);
+        Ok(super::SessionTable {
+            rows,
+            links,
+            cwds,
+            workspace_roots,
+        })
     }
 }
 
@@ -5355,6 +6018,21 @@ mod os {
         }
     }
 
+    pub(super) struct AncestorCtx;
+
+    impl AncestorCtx {
+        pub(super) fn new() -> Self {
+            Self
+        }
+    }
+
+    pub(super) fn ancestor_step(
+        _pid: i32,
+        _ctx: &mut AncestorCtx,
+    ) -> Option<(super::ProcLink, Option<(super::AgentKind, bool)>)> {
+        None
+    }
+
     pub(super) fn read_session_rows() -> Result<super::SessionTable, String> {
         Err("this platform has no process scan".into())
     }
@@ -5366,6 +6044,22 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     pub(crate) const ME: u32 = 501;
+
+    /// `is_agent_process` judges a parent by its executable, so on Linux the
+    /// path has to come back from `/proc/<pid>/exe`, and a pid that names no
+    /// process has to come back as `None`, never as a path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_path_of_reads_this_process_executable_on_linux() {
+        let me = i32::try_from(std::process::id()).expect("pid fits in i32");
+        let expected = std::fs::canonicalize(std::env::current_exe().expect("current exe"))
+            .expect("canonical current exe");
+        let got = exec_path_of(me).expect("this process's own executable path");
+        assert_eq!(std::path::Path::new(&got), expected.as_path());
+        assert_eq!(exec_path_of(0), None);
+        assert_eq!(exec_path_of(-1), None);
+        assert_eq!(exec_path_of(i32::MAX), None);
+    }
 
     fn spinning_orphan() -> Orphan {
         Orphan {
@@ -6551,6 +7245,10 @@ pub(crate) mod tests {
                 None,
             ),
             ("/usr/local/bin/manvi", None, Some(AgentKind::Manvi)),
+            ("/Users/me/.grok/bin/grok", None, Some(AgentKind::Grok)),
+            // Only the CLI's own binary name: a helper or a path under a grok directory is not it.
+            ("/Users/me/.grok/bin/grok-helper", None, None),
+            ("/usr/local/bin/groks", None, None),
             (
                 "/opt/homebrew/bin/node",
                 Some("/Users/me/Code/DevCouncil/bin/devcouncil.js"),
@@ -6725,13 +7423,33 @@ pub(crate) mod tests {
     /// The sessions the scan reports for `table`, with each working directory
     /// read through `fixture`.
     fn sessions_for(mut table: SessionTable, fixture: &ProcFixture) -> Vec<AgentSession> {
-        table.cwds = session_cwds(
+        let (cwds, workspace_roots) = session_cwds_and_roots(
             &table.rows,
             &table.links,
+            None,
             &|pid| fixture.cwd(pid),
             &mut |pid| fixture.argvs.get(&pid).cloned(),
         );
+        table.cwds = cwds;
+        table.workspace_roots = workspace_roots;
         sessions_from_read(Ok(table), |pid| fixture.cwd(pid)).unwrap()
+    }
+
+    fn scan_with_roots_for(
+        mut table: SessionTable,
+        fixture: &ProcFixture,
+        caller: Option<(i32, Option<(i32, u64)>)>,
+    ) -> SessionScanWithRoots {
+        let (cwds, workspace_roots) = session_cwds_and_roots(
+            &table.rows,
+            &table.links,
+            None,
+            &|pid| fixture.cwd(pid),
+            &mut |pid| fixture.argvs.get(&pid).cloned(),
+        );
+        table.cwds = cwds;
+        table.workspace_roots = workspace_roots;
+        assemble_scan_with_roots(table, |pid| fixture.cwd(pid), caller).unwrap()
     }
 
     fn canon(path: &Path) -> String {
@@ -6773,7 +7491,7 @@ pub(crate) mod tests {
             60582,
             60567,
             "/",
-            &["/Users/bharath/.cargo/bin/gitpulse-mcp"],
+            &["/Users/someone/.cargo/bin/gitpulse-mcp"],
         );
         fx.add(
             &mut table,
@@ -6843,7 +7561,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn work_descendants_in_two_repositories_leave_the_worktree_unknown() {
+    fn work_descendants_in_two_repositories_pick_primary_and_keep_all_roots() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut table, mut fx, repo, other) = real_antigravity_table(tmp.path());
         let manifest = repo.join("src-tauri/Cargo.toml");
@@ -6863,8 +7581,369 @@ pub(crate) mod tests {
             other.to_str().unwrap(),
             &["git", "status"],
         );
-        let sessions = sessions_for(table, &fx);
-        assert_eq!(sessions[0].cwd.as_deref(), Some("/"));
+        let result = scan_with_roots_for(table, &fx, None);
+        assert_eq!(result.scan.sessions.len(), 1);
+        assert_eq!(
+            result.scan.sessions[0].cwd.as_deref(),
+            Some(canon(&repo).as_str()),
+            "primary root must be chosen deterministically instead of falling back to '/'"
+        );
+        let roots = result
+            .workspace_roots
+            .get(&60496)
+            .expect("multi-workspace roots recorded for Antigravity IDE");
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        assert!(roots.contains(&repo.canonicalize().unwrap()));
+        assert!(roots.contains(&other.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn antigravity_helper_and_language_server_deduplicate_into_ide_root_while_preserving_cli_children(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_a = checkout(tmp.path(), "RepoA");
+        let repo_b = checkout(tmp.path(), "RepoB");
+
+        // Antigravity (60496) -> Antigravity Helper (60500, unclassified) -> language_server (60567)
+        // Under language_server: work process in repo_b, AND integrated terminal zsh (60600) -> agy CLI (60601) in repo_a.
+        let mut table = SessionTable::from(vec![
+            agent_row(60496, 1, 60496, AgentKind::Antigravity),
+            agent_row(60567, 60500, 60567, AgentKind::Antigravity),
+            SessionRow {
+                pid: 60601,
+                ppid: 60600,
+                start_us: 60601,
+                kind: AgentKind::Antigravity,
+                ide_hosted: false,
+                launch: None,
+            },
+        ]);
+        let mut fx = ProcFixture::default();
+        fx.cwds.insert(60496, PathBuf::from("/"));
+        fx.cwds.insert(60567, PathBuf::from("/"));
+        fx.cwds.insert(60601, repo_a.clone());
+        fx.add(
+            &mut table,
+            60500,
+            60496,
+            "/",
+            &[
+                "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper",
+            ],
+        );
+        fx.add(
+            &mut table,
+            60600,
+            60567,
+            repo_a.to_str().unwrap(),
+            &["/bin/zsh", "-l"],
+        );
+        fx.add(
+            &mut table,
+            60610,
+            60567,
+            repo_b.to_str().unwrap(),
+            &["git", "status"],
+        );
+
+        let result = scan_with_roots_for(table, &fx, None);
+        assert_eq!(
+            result.scan.sessions.len(),
+            2,
+            "Antigravity + Helper + language_server must deduplicate to 1 IDE session, keeping separate agy CLI child: {:?}",
+            result.scan.sessions
+        );
+        let ide = result
+            .scan
+            .sessions
+            .iter()
+            .find(|s| s.pid == 60496)
+            .expect("root Antigravity IDE session kept");
+        assert!(ide.ide_hosted);
+        assert_eq!(ide.cwd.as_deref(), Some(canon(&repo_a).as_str()));
+        let roots = result
+            .workspace_roots
+            .get(&60496)
+            .expect("merged workspace roots on IDE root");
+        assert!(roots.contains(&repo_a.canonicalize().unwrap()));
+        assert!(roots.contains(&repo_b.canonicalize().unwrap()));
+
+        let cli = result
+            .scan
+            .sessions
+            .iter()
+            .find(|s| s.pid == 60601)
+            .expect("agy CLI in integrated terminal must not be deduplicated");
+        assert!(!cli.ide_hosted);
+        assert_eq!(cli.parent_pid, Some(60496));
+
+        // Scanner::scan must apply the same deduplication across Antigravity Helper.
+        let mut scan_facts = facts_of(vec![
+            P {
+                start_us: 100,
+                ..p(60496, 1, AG_APP)
+            },
+            P {
+                start_us: 110,
+                ..p(
+                    60500,
+                    60496,
+                    "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper",
+                )
+            },
+        ]);
+        scan_facts.push(ProcFacts {
+            pid: 60567,
+            ppid: 60500,
+            uid: ME,
+            start_us: 120,
+            ident: Arc::new(Identity::new(
+                "language_server".into(),
+                Some(AG_LS.into()),
+                args(&[AG_LS, "--override_ide_name", "antigravity"]),
+                None,
+            )),
+            footprint: Reading::Value(100),
+            written: Reading::Value(0),
+            cpu_ns: Reading::Value(0),
+        });
+        let mut scan = Scanner::new(Box::new(Fixture {
+            facts: Arc::new(Mutex::new(scan_facts)),
+            cwds: HashMap::new(),
+            fds: HashMap::new(),
+            fail: None,
+        }));
+        let view = scan.scan(&ctx(1_000));
+        assert_eq!(view.other.observed, 1, "{view:?}");
+        assert_eq!(view.sessions.len(), 1, "{view:?}");
+        assert_eq!(view.sessions[0].pid, 60496);
+    }
+
+    #[test]
+    fn ancestor_agent_identity_walks_up_to_six_hops_past_shells_and_helpers() {
+        use std::collections::HashMap;
+        // Chain: Antigravity(10) -> Helper(20) -> language_server(30) -> zsh(40) -> sh(50) -> hook(60)
+        // Hops from 60: 50(1), 40(2), 30(3, language_server), 20(4, Helper), 10(5, Antigravity).
+        let mut tree: HashMap<i32, (ProcLink, Option<(AgentKind, bool)>)> = HashMap::from([
+            (
+                10,
+                (
+                    ProcLink {
+                        ppid: 1,
+                        start_us: 100,
+                    },
+                    Some((AgentKind::Antigravity, true)),
+                ),
+            ),
+            (
+                20,
+                (
+                    ProcLink {
+                        ppid: 10,
+                        start_us: 200,
+                    },
+                    None,
+                ),
+            ),
+            (
+                30,
+                (
+                    ProcLink {
+                        ppid: 20,
+                        start_us: 300,
+                    },
+                    Some((AgentKind::Antigravity, true)),
+                ),
+            ),
+            (
+                40,
+                (
+                    ProcLink {
+                        ppid: 30,
+                        start_us: 400,
+                    },
+                    None,
+                ),
+            ),
+            (
+                50,
+                (
+                    ProcLink {
+                        ppid: 40,
+                        start_us: 500,
+                    },
+                    None,
+                ),
+            ),
+            (
+                60,
+                (
+                    ProcLink {
+                        ppid: 50,
+                        start_us: 600,
+                    },
+                    None,
+                ),
+            ),
+        ]);
+        let birth = |pid: u32| Some(u64::from(pid) * 10_000);
+        let found = ancestor_agent_identity_from(60, |pid| tree.get(&pid).cloned(), birth);
+        assert_eq!(found, Some((10, Some(100_000), AgentKind::Antigravity)));
+
+        // Claude subagent under outer Claude via zsh stops at inner Claude (does not jump across zsh).
+        tree.insert(
+            70,
+            (
+                ProcLink {
+                    ppid: 1,
+                    start_us: 100,
+                },
+                Some((AgentKind::Claude, false)),
+            ),
+        );
+        tree.insert(
+            71,
+            (
+                ProcLink {
+                    ppid: 70,
+                    start_us: 200,
+                },
+                None,
+            ),
+        );
+        tree.insert(
+            72,
+            (
+                ProcLink {
+                    ppid: 71,
+                    start_us: 300,
+                },
+                Some((AgentKind::Claude, false)),
+            ),
+        );
+        tree.insert(
+            73,
+            (
+                ProcLink {
+                    ppid: 72,
+                    start_us: 400,
+                },
+                None,
+            ),
+        );
+        tree.insert(
+            74,
+            (
+                ProcLink {
+                    ppid: 73,
+                    start_us: 500,
+                },
+                None,
+            ),
+        );
+        let claude = ancestor_agent_identity_from(74, |pid| tree.get(&pid).cloned(), birth);
+        assert_eq!(claude, Some((72, Some(720_000), AgentKind::Claude)));
+
+        // PID reuse (parent started after child) cuts the chain.
+        tree.insert(
+            71,
+            (
+                ProcLink {
+                    ppid: 70,
+                    start_us: 999,
+                },
+                None,
+            ),
+        );
+        tree.insert(
+            75,
+            (
+                ProcLink {
+                    ppid: 71,
+                    start_us: 500,
+                },
+                None,
+            ),
+        );
+        assert_eq!(
+            ancestor_agent_identity_from(75, |pid| tree.get(&pid).cloned(), birth),
+            None
+        );
+
+        // Deeper than MAX_ANCESTOR_AGENT_HOPS (6 hops of shells) returns None.
+        let mut deep: HashMap<i32, (ProcLink, Option<(AgentKind, bool)>)> = HashMap::from([(
+            100,
+            (
+                ProcLink {
+                    ppid: 1,
+                    start_us: 10,
+                },
+                Some((AgentKind::Claude, false)),
+            ),
+        )]);
+        for pid in 101..=108 {
+            deep.insert(
+                pid,
+                (
+                    ProcLink {
+                        ppid: pid - 1,
+                        start_us: u64::from(pid as u32) * 10,
+                    },
+                    None,
+                ),
+            );
+        }
+        assert_eq!(
+            ancestor_agent_identity_from(108, |pid| deep.get(&pid).cloned(), |_| None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_grok_ancestor_is_identity_evidence_like_any_other_agent() {
+        // grok (pid 20) -> zsh (21) -> the caller (22).
+        let tree: HashMap<i32, (ProcLink, Option<(AgentKind, bool)>)> = HashMap::from([
+            (
+                20,
+                (
+                    ProcLink {
+                        ppid: 1,
+                        start_us: 100,
+                    },
+                    Some((AgentKind::Grok, false)),
+                ),
+            ),
+            (
+                21,
+                (
+                    ProcLink {
+                        ppid: 20,
+                        start_us: 200,
+                    },
+                    None,
+                ),
+            ),
+            (
+                22,
+                (
+                    ProcLink {
+                        ppid: 21,
+                        start_us: 300,
+                    },
+                    None,
+                ),
+            ),
+        ]);
+        assert_eq!(
+            ancestor_agent_identity_from(
+                22,
+                |pid| tree.get(&pid).cloned(),
+                |pid| Some(u64::from(pid))
+            ),
+            Some((20, Some(20), AgentKind::Grok))
+        );
+        assert_eq!(AgentKind::Grok.name(), "grok");
+        assert!(!AgentKind::Grok.is_ide_hosted());
     }
 
     #[test]
@@ -6887,6 +7966,7 @@ pub(crate) mod tests {
             AgentKind::Codex,
             AgentKind::DevCouncil,
             AgentKind::Manvi,
+            AgentKind::Grok,
         ] {
             let mut table = SessionTable::from(vec![agent_row(10, 1, 1, kind)]);
             let mut fx = ProcFixture::default();
@@ -7080,9 +8160,163 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cargo_test_binaries_and_test_runners_are_identified_accurately() {
+        assert!(is_cargo_test_binary(&args(&[
+            "/repo/target/debug/deps/waylode_lib-1a2b3c4d5e6f7890",
+            "--nocapture",
+        ])));
+        assert!(is_cargo_test_binary(&args(&[
+            r"C:\repo\target\debug\deps\waylode_lib-1a2b3c4d5e6f7890.exe",
+        ])));
+        assert!(!is_cargo_test_binary(&args(&[
+            "/repo/target/debug/waylode",
+        ])));
+        assert!(!is_cargo_test_binary(&args(&[
+            "/repo/target/debug/deps/not_a_hash-1234",
+        ])));
+        assert!(!is_cargo_test_binary(&[]));
+
+        for runner in [
+            &["cargo", "test", "--manifest-path", "/r/Cargo.toml"][..],
+            &["cargo", "+nightly", "test", "--lib"][..],
+            &["cargo", "nextest", "run"][..],
+            &["go", "test", "./..."][..],
+            &["pytest", "-q"][..],
+            &["vitest", "run"][..],
+            &["bun", "test"][..],
+            &["npm", "test"][..],
+            &["pnpm", "test"][..],
+        ] {
+            assert!(is_test_runner_command(&args(runner)), "{runner:?}");
+        }
+        for non_runner in [
+            &["cargo", "build", "--manifest-path", "/r/Cargo.toml"][..],
+            &["cargo", "check", "--test", "foo"][..],
+            &["git", "status"][..],
+            &["/bin/zsh", "-l"][..],
+        ] {
+            assert!(!is_test_runner_command(&args(non_runner)), "{non_runner:?}");
+        }
+    }
+
+    #[test]
+    fn stop_pids_cargo_test_binaries_and_test_runners_bound_descendant_attribution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = checkout(tmp.path(), "MainRepo");
+        let self_repo = checkout(tmp.path(), "SelfRepo");
+        let agent_repo = checkout(tmp.path(), "AgentRepo");
+        let sandbox_repo = checkout(tmp.path(), "SandboxRepo");
+        let cargo_bin_repo = checkout(tmp.path(), "CargoBinRepo");
+        let manifest = main_repo.join("Cargo.toml");
+        std::fs::write(&manifest, "").unwrap();
+        let manifest_str = manifest.to_string_lossy().into_owned();
+
+        // IDE (60496) -> language_server (60567)
+        //   -> 61000: `cargo test --manifest-path <main_repo>/Cargo.toml` (counted itself, NOT expanded)
+        //        -> 61001: `git status` in <sandbox_repo> (must NOT be visited!)
+        //   -> 62000: `/.../deps/waylode_lib-0123456789abcdef` in <cargo_bin_repo> (neither counted nor expanded)
+        //        -> 62001: `git status` in <sandbox_repo> (must NOT be visited!)
+        //   -> 63000: excluded self PID running in <self_repo> (neither counted nor expanded)
+        //        -> 63001: `git status` in <sandbox_repo> (must NOT be visited!)
+        //   -> 64000: non-IDE-hosted Claude row in `/` with child 64001 in <agent_repo> (must NOT leak into IDE)
+        let mut table = SessionTable::from(vec![
+            agent_row(60496, 1, 100, AgentKind::Antigravity),
+            agent_row(60567, 60496, 101, AgentKind::Antigravity),
+            SessionRow {
+                pid: 64000,
+                ppid: 60567,
+                start_us: 102,
+                kind: AgentKind::Claude,
+                ide_hosted: false,
+                launch: None,
+            },
+        ]);
+        let mut fx = ProcFixture::default();
+        fx.cwds.insert(60496, PathBuf::from("/"));
+        fx.cwds.insert(60567, PathBuf::from("/"));
+        fx.cwds.insert(64000, PathBuf::from("/"));
+
+        fx.add(
+            &mut table,
+            61000,
+            60567,
+            "/",
+            &["cargo", "test", "--manifest-path", &manifest_str],
+        );
+        fx.add(
+            &mut table,
+            61001,
+            61000,
+            sandbox_repo.to_str().unwrap(),
+            &["git", "status"],
+        );
+        fx.add(
+            &mut table,
+            62000,
+            60567,
+            cargo_bin_repo.to_str().unwrap(),
+            &["/repo/target/debug/deps/waylode_lib-0123456789abcdef"],
+        );
+        fx.add(
+            &mut table,
+            62001,
+            62000,
+            sandbox_repo.to_str().unwrap(),
+            &["git", "status"],
+        );
+        fx.add(
+            &mut table,
+            63000,
+            60567,
+            self_repo.to_str().unwrap(),
+            &["git", "status"],
+        );
+        fx.add(
+            &mut table,
+            63001,
+            63000,
+            sandbox_repo.to_str().unwrap(),
+            &["git", "status"],
+        );
+        fx.add(
+            &mut table,
+            64001,
+            64000,
+            agent_repo.to_str().unwrap(),
+            &["git", "status"],
+        );
+
+        let (cwds, workspace_roots) = session_cwds_and_roots(
+            &table.rows,
+            &table.links,
+            Some(63000),
+            &|pid| fx.cwd(pid),
+            &mut |pid| fx.argvs.get(&pid).cloned(),
+        );
+        table.cwds = cwds;
+        table.workspace_roots = workspace_roots;
+        let result = assemble_scan_with_roots(table, |pid| fx.cwd(pid), None).unwrap();
+
+        let ide = result
+            .scan
+            .sessions
+            .iter()
+            .find(|s| s.pid == 60496)
+            .expect("IDE session");
+        assert_eq!(ide.cwd.as_deref(), Some(canon(&main_repo).as_str()));
+        let roots = result
+            .workspace_roots
+            .get(&60496)
+            .expect("IDE workspace roots");
+        assert_eq!(roots, &[main_repo.canonicalize().unwrap()]);
+    }
+
+    #[test]
     fn argument_reads_are_limited_to_names_and_paths_that_could_be_agents() {
         assert!(name_selects_procargs("claude"));
         assert!(name_selects_procargs("codex"));
+        assert!(name_selects_procargs("grok"));
+        assert!(!name_selects_procargs("grok-helper"));
         assert!(name_selects_procargs("node"));
         assert!(name_selects_procargs("node20"));
         assert!(name_selects_procargs("bun"));
@@ -8786,6 +10020,95 @@ pub(crate) mod tests {
         );
     }
 
+    const CURSOR_APP: &str = "/Applications/Cursor.app/Contents/MacOS/Cursor";
+    const CURSOR_NODE: &str =
+        "/opt/homebrew/Caskroom/cursor-cli/2026.11.19-f005e9d/dist-package/node";
+    const CURSOR_INDEX: &str =
+        "/opt/homebrew/Caskroom/cursor-cli/2026.11.19-f005e9d/dist-package/index.js";
+
+    /// `cursor-agent` is a launcher that runs `exec -a "$0" node [flags] index.js`
+    /// (read from the installed launcher, 2026-11-27), so the executable is
+    /// `node` and only argv[0] names it. The app bundle's binary is exactly
+    /// `Cursor`; its helpers and macOS's `CursorUIViewService` are not agents.
+    #[test]
+    fn cursor_app_and_cli_are_recognised_without_false_positives() {
+        let cases: Vec<(&str, Vec<String>, Option<AgentKind>)> = vec![
+            (CURSOR_APP, args(&[CURSOR_APP]), Some(AgentKind::Cursor)),
+            (
+                CURSOR_NODE,
+                args(&["cursor-agent", "--use-system-ca", CURSOR_INDEX]),
+                Some(AgentKind::Cursor),
+            ),
+            (
+                CURSOR_NODE,
+                args(&["/opt/homebrew/bin/cursor-agent", CURSOR_INDEX]),
+                Some(AgentKind::Cursor),
+            ),
+            ("/opt/homebrew/bin/cursor-agent", args(&["cursor-agent"]), Some(AgentKind::Cursor)),
+            (
+                "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Renderer).app/Contents/MacOS/Cursor Helper (Renderer)",
+                args(&["Cursor Helper (Renderer)"]),
+                None,
+            ),
+            (
+                "/System/Library/PrivateFrameworks/TextInputUIMacHelper.framework/Versions/A/XPCServices/CursorUIViewService.xpc/Contents/MacOS/CursorUIViewService",
+                args(&["CursorUIViewService"]),
+                None,
+            ),
+            // A node that is not the launcher, and a non-runtime that merely
+            // borrowed the name.
+            (CURSOR_NODE, args(&["node", CURSOR_INDEX]), None),
+            ("/bin/sleep", args(&["cursor-agent", "30"]), None),
+        ];
+        for (exec, argv, want) in cases {
+            assert_eq!(classify_argv(exec, &argv), want, "{exec} {argv:?}");
+        }
+        assert!(name_selects_procargs("Cursor"));
+        assert!(name_selects_procargs("cursor-agent"));
+        assert!(!name_selects_procargs("Cursor Helper (Renderer)"));
+        assert!(!name_selects_procargs("CursorUIViewService"));
+        assert_eq!(AgentKind::Cursor.name(), "cursor");
+        // Only the app runs from `/`; the CLI works in the person's directory.
+        assert!(is_exec_ide_hosted(CURSOR_APP, AgentKind::Cursor));
+        assert!(!is_exec_ide_hosted(CURSOR_NODE, AgentKind::Cursor));
+    }
+
+    /// The Cursor app hosts the person's editor and terminals, and nothing in
+    /// it marks an agent server to slow: the whole tree is spared, and the
+    /// session is still seen (a vacuous "nothing slowed" is not enough).
+    #[test]
+    fn a_cursor_app_tree_is_a_session_and_is_never_slowed() {
+        let facts = Arc::new(Mutex::new(facts_of(vec![
+            p(300, 1, CURSOR_APP),
+            p(
+                301,
+                300,
+                "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper",
+            ),
+            p(302, 301, "/bin/zsh"),
+            p(303, 302, "/Users/dev/.cargo/bin/cargo"),
+        ])));
+        let mut scanner = Scanner::new(Box::new(Fixture {
+            facts,
+            cwds: HashMap::from([
+                (300, PathBuf::from("/")),
+                (302, PathBuf::from("/Users/dev/repo")),
+                (303, PathBuf::from("/Users/dev/repo")),
+            ]),
+            fds: HashMap::new(),
+            fail: None,
+        }));
+        let out = scanner.collect_throttle_candidates(999).expect("scan");
+        assert!(
+            out.is_empty(),
+            "nothing in a Cursor app tree is slowed: {out:?}"
+        );
+        let table = scanner.relief_table(999);
+        assert_eq!(table.sessions.len(), 1, "{table:?}");
+        assert_eq!(table.sessions[0].kind, AgentKind::Cursor);
+        assert!(table.sessions[0].members.iter().all(|m| m.exempt));
+    }
+
     /// On Windows the start time is the process birth reader's. Every consumer
     /// (the steward lease, the session snapshot) reads `None` as "no live
     /// writer", so a `None` for this very process would make every foreign
@@ -8978,5 +10301,86 @@ pub(crate) mod tests {
         child.0.kill().unwrap();
         child.0.wait().unwrap();
         assert!(os::read_use(pid, &mut scratch).is_none());
+    }
+
+    /// One ancestor walk serves every caller: the pure identity walk and the injected-closure
+    /// walk the hooks and the sampler use must give the same answer about what is above a
+    /// process. Init is never an agent, whatever a table says of pid 1.
+    #[test]
+    fn the_two_ancestor_entry_points_agree_that_init_is_not_an_agent_and_on_a_recycled_parent() {
+        use std::collections::HashMap;
+        // Pid 1 is called a session by a confused table; 50 is its child.
+        let table: HashMap<i32, (ProcLink, Option<(AgentKind, bool)>)> = HashMap::from([
+            (
+                1,
+                (
+                    ProcLink {
+                        ppid: 0,
+                        start_us: 10,
+                    },
+                    Some((AgentKind::Claude, false)),
+                ),
+            ),
+            (
+                50,
+                (
+                    ProcLink {
+                        ppid: 1,
+                        start_us: 500,
+                    },
+                    None,
+                ),
+            ),
+        ]);
+        let identity = ancestor_agent_identity_from(50, |pid| table.get(&pid).cloned(), |_| None);
+        let injected = agent_ancestor_of(
+            50,
+            1,
+            500,
+            &|pid| table.get(&pid).map(|(link, _)| (link.ppid, link.start_us)),
+            &|pid| table.get(&pid).is_some_and(|(_, class)| class.is_some()),
+        );
+        assert_eq!(identity, None, "the identity walk stops at init");
+        assert_eq!(injected, None, "so does the walk every other caller uses");
+
+        // A parent that started after its child is a recycled pid, for both.
+        let recycled: HashMap<i32, (ProcLink, Option<(AgentKind, bool)>)> = HashMap::from([
+            (
+                80,
+                (
+                    ProcLink {
+                        ppid: 2,
+                        start_us: 900,
+                    },
+                    Some((AgentKind::Claude, false)),
+                ),
+            ),
+            (
+                90,
+                (
+                    ProcLink {
+                        ppid: 80,
+                        start_us: 200,
+                    },
+                    None,
+                ),
+            ),
+        ]);
+        assert_eq!(
+            ancestor_agent_identity_from(90, |pid| recycled.get(&pid).cloned(), |_| None),
+            None
+        );
+        assert_eq!(
+            agent_ancestor_of(
+                90,
+                80,
+                200,
+                &|pid| recycled
+                    .get(&pid)
+                    .map(|(link, _)| (link.ppid, link.start_us)),
+                &|pid| recycled.get(&pid).is_some_and(|(_, class)| class.is_some()),
+            ),
+            None
+        );
     }
 }

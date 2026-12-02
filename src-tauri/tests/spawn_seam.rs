@@ -26,6 +26,16 @@ use std::path::{Path, PathBuf};
 /// Files permitted to construct a `Command` directly, and why.
 const ALLOWED: &[(&str, &str)] = &[
     (
+        "src/desktop/awake/sleep_guard.rs",
+        "Keep Awake's privileged `sudo -n pmset` write (`run_command`): the child must \
+         inherit the recovery flock across exec (a `pre_exec` clears FD_CLOEXEC on that one \
+         descriptor) and must never be SIGKILLed mid-write (timeout -> SIGTERM + grace, then \
+         report the pid). `engine::process` offers neither. It is spawned under the \
+         inheritance lock, bounded by `wait_privileged_child`'s timeout and 64 KiB pipe caps, \
+         and signalled only through `procguard::signal`. The read-only pmset probes use \
+         `capture_command`",
+    ),
+    (
         "src/engine/process/env.rs",
         "the process seam's command builder (`build_capture_command_in`): pins git environment for tools that shell out to git",
     ),

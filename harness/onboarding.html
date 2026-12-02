@@ -1,5 +1,5 @@
 <!doctype html>
-<html><head><meta charset="utf-8"><title>GitPulse interactive walkthrough checks</title></head>
+<html><head><meta charset="utf-8"><title>Waylode interactive walkthrough checks</title></head>
 <body><div id="app"></div><pre id="result"></pre>
 <script type="module">
   import "../src/app.css";
@@ -7,7 +7,7 @@
   import { get, writable } from "svelte/store";
   import OnboardingHost from "./OnboardingHost.svelte";
   import { createChecks } from "./checks.ts";
-  import { createProductTour } from "../src/lib/tools/productTour";
+  import { createProductTour, TOUR_STEPS } from "../src/lib/tools/productTour";
   import { loadProductTour } from "../src/lib/components/lazyLoaders";
   import { resetHostPlatformForTests } from "../src/lib/stores/platformStore";
   const params = new URLSearchParams(location.search);
@@ -15,9 +15,9 @@
   const errors = [];
   addEventListener("error", e => errors.push(e.message));
   addEventListener("unhandledrejection", e => errors.push(String(e.reason)));
-  let saved = null, fail = false, opened = 0, settings = 0, tools = 0, picker = "cancel";
+  let saved = null, fail = false, opened = 0, settings = 0, tools = 0, palette = 0, shortcuts = 0, permissions = 0, agentSettings = 0, picker = "cancel";
   let releasePicker;
-  const workspace = writable({ path: null, view: "work", tasks: false, settings: false, hideTargets: false });
+  const workspace = writable({ path: null, view: "work", tasks: false, settings: false, fleet: false, agents: false, terminal: false, hideTargets: false });
   const patch = value => workspace.update(s => ({ ...s, ...value }));
   const storage = { getItem: () => saved, setItem: (_key, value) => { if (fail) throw Error("quota"); saved = value; } };
   let tour = createProductTour(() => storage);
@@ -34,6 +34,10 @@
       },
       openSettings: () => { settings++; patch({ settings: true }); },
       openTools: () => tools++,
+      openPalette: () => palette++,
+      openShortcuts: () => shortcuts++,
+      openPermissions: () => { permissions++; patch({ settings: true }); },
+      openAgentSettings: () => { agentSettings++; patch({ settings: true }); },
     }});
     // The tour is its own chunk, mounted by LazyMount. This loader resolves after
     // LazyMount's own continuation, so it waits for the real path, not a sleep.
@@ -68,8 +72,10 @@
       check("first launch opens", () => body());
       check("accessible welcome modal", () => body().getAttribute("aria-modal") === "true");
       check("initial heading focus", () => document.activeElement.id === "product-tour-title");
-      check("progress visible", () => text().includes("1 of 6"));
-      check("back disabled at start", () => [...body().querySelectorAll("button")].find(b => b.textContent === "Back").disabled);
+      check("progress visible for 9 steps", () => text().includes("1 of 9"));
+      check("9 clickable chapter pills rendered", () => body().querySelectorAll('nav[aria-label="Walkthrough steps"] button').length === 9);
+      check("active pill carries aria-current", () => body().querySelector('nav[aria-label="Walkthrough steps"] button[aria-current="step"]')?.getAttribute("aria-label")?.startsWith("Step 1 of 9:"));
+      check("back disabled at start", () => [...body().querySelectorAll("button")].find(b => b.textContent.trim() === "Back").disabled);
       await next();
       check("repository step", () => text().includes("Start with a repository"));
       check("repository step lets users interact with the app", () => body().getAttribute("aria-modal") === "false");
@@ -113,6 +119,10 @@
         check(`${label} changes the host view`, () => get(workspace).view === id);
         check(`${label} reports the actual selection`, () => body().querySelector('[aria-pressed="true"]')?.textContent.trim() === label);
       }
+      await click("Insights");
+      check("active view shows its section lenses", () => text().includes("Pulse") && text().includes("Coverage") && text().includes("Health") && text().includes("Storage"));
+      await click("Work");
+      check("Work view shows its section lenses", () => text().includes("Overview") && text().includes("Remote") && text().includes("Tasks"));
       const rect = spot().getBoundingClientRect();
       const views = document.querySelector('[data-tour="views"]');
       views.style.marginLeft = "45px"; window.dispatchEvent(new Event("resize")); await settle();
@@ -124,8 +134,20 @@
       check("missing target keeps guide within viewport", () => card.left >= 0 && card.top >= 0 && card.right <= innerWidth && card.bottom <= innerHeight);
       patch({ hideTargets: false }); await settle();
       check("remounted target is discovered", () => spot());
+
+      await next();
+      check("workspace step", () => text().includes("Fleet, Agents, and the Dock"));
+      check("Fleet highlighted initially on workspace step", () => spot() && Math.abs(spot().getBoundingClientRect().left - document.querySelector('[data-tour="fleet"]').getBoundingClientRect().left + 4) < 1);
+      await click("Open Fleet");
+      check("Fleet opens without dismissing tour", () => get(workspace).fleet && body());
+      await click("Open Agents");
+      check("Agents opens and moves spotlight to Agents", () => get(workspace).agents && spot() && Math.abs(spot().getBoundingClientRect().left - document.querySelector('[data-tour="agents"]').getBoundingClientRect().left + 4) < 1);
+      await click("Toggle Terminal");
+      check("Toggle Terminal updates host dock state", () => get(workspace).terminal);
+
       await next();
       check("task step", () => text().includes("Turn an idea into a task"));
+      check("quick add syntax chip visible", () => text().includes("Fix parser #bug :: Add edge-case tests"));
       await click("Open Tasks");
       check("Tasks opens without dismissing tour", () => get(workspace).tasks && body());
       check("Tasks success uses host state", () => text().includes("Tasks is open."));
@@ -137,6 +159,13 @@
       check("dismiss removes spotlight", () => !spot());
       await click("Walkthrough");
       check("reopen resumes", () => text().includes("Turn an idea into a task"));
+
+      await next();
+      check("agents-setup step", () => text().includes("Connect agents and tools") && text().includes("waylode-mcp (77 tools)"));
+      await click("Open Agent Settings");
+      check("Open Agent Settings callback fires", () => agentSettings === 1 && get(workspace).settings);
+      await click("Close Settings");
+
       await next();
       check("Windows permission guidance", () => text().includes("Windows Security"));
       resetHostPlatformForTests({ os: "linux", dock_hiding: false }); await settle();
@@ -146,13 +175,30 @@
       resetHostPlatformForTests({ os: "macos", dock_hiding: true }); await settle();
       check("mac permission recovery", () => text().includes("Files and Folders"));
       check("trust distinct from OS access", () => text().includes("does not override denied folder access"));
+      check("live signing and notification status shown", () => {
+        const livePerms = body().querySelector('[data-testid="tour-live-permissions"]')?.textContent ?? "";
+        return livePerms.includes("Notifications") && livePerms.includes("Not asked yet");
+      });
+      check("3-layer privacy highlights visible", () => text().includes("Never Requested") && text().includes("No Camera"));
       await click("Open Settings");
-      check("Settings callback retains active tour", () => settings === 1 && body() && get(tour).step === 4);
+      check("Settings callback retains active tour", () => settings === 1 && body() && get(tour).step === 6);
       check("Settings gets focus above tour", () => document.querySelector('[aria-label="Settings fixture"]').contains(document.activeElement));
       await click("Close Settings");
       check("Settings return acknowledged without a grant claim", () => text().includes("Settings opened. No permission grant"));
+      await click("Open Privacy & Permissions");
+      check("Open Privacy & Permissions callback fires", () => permissions === 1 && get(workspace).settings);
+      await click("Close Settings");
+
+      await next();
+      check("tips step", () => text().includes("Shortcuts and power tips") && text().includes("Command Palette (8 modes)"));
+      await click("Open Command Palette");
+      check("Open Command Palette callback fires", () => palette === 1);
+      await click("Keyboard Shortcuts");
+      check("Keyboard Shortcuts callback fires", () => shortcuts === 1);
+
       await next();
       check("final step", () => text().includes("Ready when you are"));
+      check("setup checklist visible on ready step", () => text().includes("Your Setup Checklist") && text().includes("Permissions"));
       for (let i = 0; i < 30; i++) { try { if (!spot() && body().getAttribute("aria-modal") === "true") break; } catch {} await settle(); } // exits are <=70 ms transitions
       check("final modal has no stale spotlight", () => !spot() && body().getAttribute("aria-modal") === "true");
       const buttons = [...body().querySelectorAll("button")].filter(b => !b.disabled);
@@ -174,6 +220,16 @@
       check("completed relaunch stays closed", () => !body());
       await click("Walkthrough");
       check("replay starts at beginning", () => text().includes("Your work, in one place"));
+
+      const pills = [...body().querySelectorAll('nav[aria-label="Walkthrough steps"] button')];
+      pills[4].click(); await settle();
+      check("clicking chapter pill jumps directly to Tasks step", () => text().includes("Turn an idea into a task") && get(tour).step === 4);
+      pills[0].click(); await settle();
+      check("clicking first pill jumps back to Welcome", () => text().includes("Your work, in one place") && get(tour).step === 0);
+
+      window.dispatchEvent(new CustomEvent("waylode:open-walkthrough")); await settle();
+      check("waylode:open-walkthrough event opens tour", () => body());
+
       body().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true, cancelable: true })); await settle();
       check("IME Escape does not exit", () => body());
       body().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await settle();
@@ -185,7 +241,7 @@
       for (let i = 0; i < 30; i++) { try { if (!body()) break; } catch {} await settle(); } // exits are <=70 ms transitions
       check("explicit session exit", () => !body());
       fail = false; await click("Walkthrough");
-      for (let i = get(tour).step; i < 5; i++) await next();
+      for (let i = get(tour).step; i < TOUR_STEPS.length - 1; i++) await next();
       const before = opened;
       await click("Finish and open a repository");
       for (let i = 0; i < 30; i++) { try { if (opened === before + 1 && !body()) break; } catch {} await settle(); } // exits are <=70 ms transitions

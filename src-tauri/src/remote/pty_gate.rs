@@ -192,6 +192,7 @@ pub enum PtyGateDenial {
     StepUpMustAllowOnce,
     NonceReplayed,
     ProtocolVerificationFailed(String),
+    /// The system entropy source failed, so no consent token was minted.
     EntropyUnavailable(String),
 }
 
@@ -229,13 +230,50 @@ impl std::fmt::Display for PtyGateDenial {
                 write!(f, "waylode-protocol verification failed: {reason}")
             }
             PtyGateDenial::EntropyUnavailable(reason) => {
-                write!(f, "OS entropy unavailable for pty.input token: {reason}")
+                write!(
+                    f,
+                    "no consent token minted: system randomness unavailable: {reason}"
+                )
             }
         }
     }
 }
 
 impl std::error::Error for PtyGateDenial {}
+
+/// `ptyc_` plus 128 random bits, hex-encoded. Fails closed: a failed entropy
+/// source mints nothing, rather than the all-zero id anyone could guess and
+/// present as a consent token. `fill` is the entropy source.
+fn consent_token_id(
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<String, PtyGateDenial> {
+    let mut raw_id = [0u8; 16];
+    fill(&mut raw_id).map_err(|e| PtyGateDenial::EntropyUnavailable(e.to_string()))?;
+    Ok(format!("ptyc_{}", hex_encode(&raw_id)))
+}
+
+#[cfg(test)]
+mod consent_token_id_tests {
+    use super::{consent_token_id, PtyGateDenial};
+
+    /// Before: the failed fill was discarded and the token id was `ptyc_` plus
+    /// 32 zeros.
+    #[test]
+    fn a_failed_entropy_source_mints_no_consent_token() {
+        let err = consent_token_id(|_| Err(getrandom::Error::UNSUPPORTED)).unwrap_err();
+        assert!(matches!(err, PtyGateDenial::EntropyUnavailable(_)), "{err}");
+    }
+
+    #[test]
+    fn a_working_entropy_source_mints_a_prefixed_hex_id() {
+        let id = consent_token_id(|buf| {
+            buf.fill(0xcd);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(id, format!("ptyc_{}", "cd".repeat(16)));
+    }
+}
 
 /// Structured audit record emitted for every `pty.input` evaluation (Opus P0-7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,10 +341,7 @@ impl PtyInputGate {
             return Err(PtyGateDenial::EnterprisePolicyDenied);
         }
         let clamped_ttl = ttl_secs.clamp(1, MAX_PTY_CONSENT_TTL_SECS);
-        let mut raw_id = [0u8; 16];
-        getrandom::fill(&mut raw_id)
-            .map_err(|e| PtyGateDenial::EntropyUnavailable(e.to_string()))?;
-        let token_id = format!("ptyc_{}", hex_encode(&raw_id));
+        let token_id = consent_token_id(getrandom::fill)?;
         let token = PtyInputConsentToken {
             token_id: token_id.clone(),
             session_id: session_id.into(),

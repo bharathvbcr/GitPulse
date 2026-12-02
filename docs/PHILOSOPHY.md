@@ -21,7 +21,7 @@ Most AI coding tools center on a single chat transcript and leave the developer 
 5. **Fail closed and name every incomplete check.**
    A missing `devmap` index, an absent `manvi` sidecar (`Unchecked`), a shell/worktree scan cut short by caps, or a declined Mavi `AskUserQuestion` card (`QUESTION_DECLINED` + `AGENT_GUIDANCE`) never renders as `0` or `Allowed`. `waylode-terminal` spawn rules (`src-tauri/src/terminal/orchestrate.rs`) refuse `bypass` permission mode and unsafe settings files, `port_probe.rs` bounds descendant port discovery at `SHELL_PROCESS_NAMES`, and `waylode-ptyd` protocol `5` (`src-tauri/src/terminal/host/proto.rs`) separates live `needs_input` prompt signals from silent idle shells.
 6. **Zero local paywalls.**
-   Everything Waylode does on your machine, and on compute you bring (SSH runners, `cloud_vms`, your own model keys), is free and needs no sign-in.
+   Everything Waylode does on your machine, and on compute you bring (Mavi SSH hosts, your own model keys), is free and needs no sign-in.
 7. **Native local-first execution without bundled browser weight.**
    Waylode is a Rust + Tauri 2 desktop binary using the OS webview (`WKWebView` / WebKitGTK / WebView2) and a Svelte 5 frontend (`src/lib/views/viewRegistry.ts`, `brand/waylode-mark.json`) with no Waylode cloud account or telemetry server in Primary. Repository metadata stays local; external AI/GitHub checks use explicit user-configured local tools (`gh`, loopback LLM endpoints, or Manvi) and keep `.gitpulse/` disk/config identifiers and `WAYLODE_MCP_EXPOSE_LEGACY=1` aliases intact so existing checkouts upgrade cleanly (`scripts/brand-rename-contract.test.ts`).
 

@@ -373,13 +373,56 @@ describe("annotated but unregistered commands", () => {
     // cmd_host_relief_request_pause (a person's request to end a paused tree,
     // and to pause one of an agent GitPulse did not launch). 370 with
     // cmd_mavi_close_thread_children (forgetting a Mavi thread closes its
-    // terminal children). 371 with cmd_mavi_summarize. 379 with the folder/path
-    // target commands (cmd_resolve_path_target, cmd_list_folder_files,
-    // cmd_get_folder_file_blob) added on top of 376. The crate had 419
-    // annotated commands before the six remote-host approval and Mac sign-in
-    // commands (cmd_runner_approval_list/grant/revoke/set_mac_signin and
-    // cmd_runner_mac_signin_token_save/remove), which make 425.
-    expect(found.size).toBe(425);
+    // terminal children). 371 with cmd_mavi_summarize. 374 after removing
+    // the 5 dead uninvoked commands from lib.rs/commands. 376 with
+    // cmd_peer_inbox_pending and cmd_peer_set_auto_wake (an agy tab pulls the
+    // wakes kept for it, and stores its Auto-wake choice). 366 after removing
+    // the 10 uncalled codeintel/devmap/workspace IPC slices. 370 after the
+    // Antigravity lane's cmd_inbox_answer, cmd_agent_peers, cmd_agent_handoff
+    // and cmd_claim_transfer, without its Labs cloud commands. 376 after
+    // merging main-dirty-snapshot-3, which adds cmd_mavi_set_mode,
+    // cmd_terminal_grant_to_parent and the terminal console/pool commands.
+    // 378 with cmd_features and cmd_features_save (feature enablement, spec 005).
+    // 382 after merging feat/transparent-logs, which adds
+    // cmd_diagnostic_log_files, cmd_diagnostic_log_forward,
+    // cmd_diagnostic_set_detailed and cmd_diagnostic_reveal_logs.
+    // 390 with cmd_mods_* (6) and cmd_config_{export,import} (2).
+    // 391 with cmd_terminal_local_hostnames (this machine's names for the
+    // terminal's OSC 7 host check, spec 004 T-04).
+    // 398 with the seven cmd_isolation_* runtime isolation commands
+    // (feat/isolation-tiers).
+    // 410 with the twelve cmd_awake_* Keep Awake commands (feat/mac-lid-closed).
+    // 414 with the four trusted-folder commands (inspect, grant, list, revoke).
+    // 415 with cmd_terminal_set_split_child_grid (term/lane-i).
+    // 416 with cmd_terminal_publish_split_groups (split peers: a panel publishes
+    // which terminal sessions share a split, for the A2A `split:mine` scope).
+    // 465 after landing the Primary edition train (land/p7b-audit-fixes) on
+    // top of that: its 49 commands are campaigns (cmd_campaign_list, _create,
+    // _export_replay), the folder/path target commands (cmd_resolve_path_target,
+    // cmd_list_folder_files, cmd_get_folder_file_blob), solo spend
+    // (cmd_spend_summary, cmd_spend_breakers_save), multi-forge and trackers
+    // (cmd_forge_discover, _load_context, _post_note, cmd_tracker_import_linear,
+    // _jira), policy dry runs and capability grants (cmd_policy_dry_run,
+    // cmd_create/revoke/list_capability_grant(s)), the BYOK runners
+    // (cmd_runner_* including the six remote-host approval and Mac sign-in
+    // commands, spec 004 T-17/T-54) and provisioning (cmd_provision_*,
+    // cmd_get/save_cloud_vms_config), cmd_export_diagnostics_bundle, best-of-N
+    // (cmd_best_of_n_list, _start, _promote), cmd_transcript_fts_search,
+    // cmd_mcp_inspector_recent, cmd_custom_launchers_list/_save and
+    // cmd_workspace_import_preview. 416 + 49 = 465.
+    // This is the annotated-command count `bun run check:ipc` reports.
+    expect(found.size).toBe(465);
+    for (const isoCmd of [
+      "cmd_isolation_probe_backends",
+      "cmd_isolation_audit_devcontainer",
+      "cmd_isolation_get_policy",
+      "cmd_isolation_set_policy",
+      "cmd_isolation_enforce_floor",
+      "cmd_isolation_reconcile_lanes",
+      "cmd_isolation_egress_log",
+    ]) {
+      expect(found.has(isoCmd)).toBe(true);
+    }
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }
@@ -394,6 +437,7 @@ describe("annotated but unregistered commands", () => {
       expect(found.has(idleCmd)).toBe(true);
     }
     expect(found.has("cmd_mavi_start")).toBe(true);
+    expect(found.has("cmd_mavi_set_mode")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {

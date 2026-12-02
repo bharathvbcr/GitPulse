@@ -78,11 +78,17 @@ pub enum ResolutionAvailability {
 ///   which re-runs the read-only source walk itself, at most once a minute and
 ///   within a time budget; a walk that overruns leaves the null and its reason.
 /// - A verdict a **live watcher backs** (the daemon, from the walk it runs
-///   after each drain) does not age out: an edit the watcher sees queues a
-///   path and ends the verdict at once, so a healthy idle daemon keeps
-///   answering `fresh: true` with a growing `verified_age_ms`.
-/// - A `fresh: false` verdict stays `false` however old, until `status` runs
-///   again.
+///   after each drain) is **exempt from the 60-second age bound** (Owner
+///   Decision A4): an edit the watcher sees queues a path and ends the verdict
+///   at once, so a healthy idle daemon keeps answering `fresh: true` with a
+///   growing `verified_age_ms`.
+/// - A `fresh: false` verdict stays `false` while backed by a live watcher, or
+///   while younger than 60 seconds without one. Once older than 60 seconds
+///   with no live watcher (and no pending queue), long-lived readers with lazy
+///   source verification enabled (such as the MCP server) treat it as walkable
+///   and re-run the bounded read-only source walk at most once a minute,
+///   replacing it if the walk completes; readers without lazy verification
+///   keep reporting `fresh: false` until `status` runs again.
 /// - A `fresh: true` walk over a **resolver-stale base** (the stored edges
 ///   were written by another resolver epoch, or the extraction payload is
 ///   obsolete) is reported as `fresh: null` with a reason naming the

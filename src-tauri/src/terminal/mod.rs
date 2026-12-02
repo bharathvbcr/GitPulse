@@ -12,6 +12,7 @@ use crate::engine::process::{
 use crate::harness::{guard_command, PolicyVerdict};
 use crate::ipc_error::CommandError;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+pub mod console_context;
 pub mod events;
 mod executor;
 mod flow;
@@ -36,8 +37,12 @@ pub mod session_identity;
 pub mod session_ledger;
 pub mod shell_integration;
 mod sink;
+#[cfg(unix)]
+mod sync_scan;
 mod transcript;
-pub use events::{AppEvents, SessionEnded, SessionEvents};
+#[cfg(feature = "gui")]
+pub use events::AppEvents;
+pub use events::{SessionEnded, SessionEvents};
 use executor::Executor;
 use flow::{OutputFlow, Route};
 #[cfg(unix)]
@@ -51,7 +56,9 @@ pub use session_ledger::{
     TerminalResume, SESSION_LEDGER_EVENT,
 };
 use sink::OutputSlot;
-pub use sink::{OutputChannel, OutputSink, END_OF_OUTPUT};
+#[cfg(feature = "gui")]
+pub use sink::OutputChannel;
+pub use sink::{OutputSink, END_OF_OUTPUT};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -59,6 +66,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(feature = "gui")]
 use tauri::AppHandle;
 pub use transcript::{TranscriptRead, TranscriptTail, MAX_TRANSCRIPT_TAIL_BYTES};
 
@@ -210,6 +218,11 @@ pub struct TerminalSpawned {
     pub id: String,
     pub shell: String,
     pub cwd: String,
+    /// The isolation the process runs under, judged where it was started and
+    /// from the spec as launched; `None` for a session started without any.
+    /// Kept on the session entry, so a later attach hands back the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<crate::isolation::policy::EffectiveIsolation>,
 }
 
 /// Bytes one output message may carry, and reserve. The renderer refuses a
@@ -286,6 +299,15 @@ const GATHER_MAX_HOLD: Duration = Duration::from_millis(8);
 /// long for its backlog.
 #[cfg(unix)]
 const HIDDEN_MAX_HOLD: Duration = Duration::from_millis(250);
+/// How often a reader sitting on a hidden session's gathered output looks up to
+/// see whether its tab has been shown, so that a session that becomes visible
+/// is sent its tail within `HIDDEN_WAKE_SLICE` instead of up to
+/// `HIDDEN_MAX_HOLD`. The wait is a `poll` on the master, which nothing else can
+/// interrupt (the readiness backend is only entered once the hold is over), so
+/// the slice is the show latency; 40 ms keeps it under a few frames and a
+/// 250 ms hold to about seven laps. Every lap is counted in `wakeups`.
+#[cfg(unix)]
+const HIDDEN_WAKE_SLICE: Duration = Duration::from_millis(40);
 
 /// How often a reader whose session is being closed looks up from its wait. It
 /// holds back its question about the shell while a close runs (only the closer
@@ -422,6 +444,79 @@ pub struct SessionTelemetry {
     pub agent_prompt: Option<AgentPrompt>,
     #[serde(default)]
     pub last_prompt_event_seq: u64,
+    /// Sticky DECSET/DECRST `?2004h`/`?2004l` bracketed paste mode state.
+    #[serde(default)]
+    pub bracketed_paste_mode: bool,
+    /// True once the agent TUI or `SessionStart` hook signals readiness.
+    #[serde(default)]
+    pub boot_ready: bool,
+    /// Unix milliseconds of the most recent PTY output byte observed.
+    #[serde(default)]
+    pub last_output_ms: u64,
+    /// How the reader cut this session's output into messages. Filled when the
+    /// snapshot is read (the reader counts in atomics, not under this lock);
+    /// absent from the wire while nothing has been sent.
+    #[serde(default, skip_serializing_if = "OutputMessageStats::is_empty")]
+    pub output_messages: OutputMessageStats,
+}
+
+/// Upper bounds, in bytes, of the message-size buckets: below 512, below
+/// 1024, below 4096, below 16384, and up to `OUTPUT_CHUNK_BYTES`.
+pub const MESSAGE_SIZE_BOUNDS: [usize; 5] = [512, 1024, 4096, 16384, 65536];
+
+/// Messages and bytes the reader has sent a view, bucketed by message size
+/// (see [`MESSAGE_SIZE_BOUNDS`]). A message is one flush of the reader's
+/// gather, counted whatever its route (delivered, held or shed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputMessageStats {
+    pub messages: u64,
+    pub bytes: u64,
+    pub buckets: [u64; 5],
+}
+
+impl OutputMessageStats {
+    fn is_empty(&self) -> bool {
+        self.messages == 0
+    }
+}
+
+/// [`OutputMessageStats`] as the reader keeps it: atomics, so a flush costs
+/// three relaxed increments and no lock.
+#[derive(Default)]
+struct OutputMessageCounters {
+    messages: AtomicU64,
+    bytes: AtomicU64,
+    buckets: [AtomicU64; 5],
+}
+
+impl OutputMessageCounters {
+    fn record(&self, len: usize) {
+        let bucket = MESSAGE_SIZE_BOUNDS
+            .iter()
+            .position(|bound| len < *bound)
+            .unwrap_or(MESSAGE_SIZE_BOUNDS.len() - 1);
+        self.messages.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+        self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(unix)]
+    fn snapshot(&self) -> OutputMessageStats {
+        OutputMessageStats {
+            messages: self.messages.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            buckets: std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Origin of a PTY write, used by the per-session input arbiter so only human
+/// keystrokes dismiss standing permission dialogs or latch active human drafts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputOrigin {
+    Human,
+    Orchestrator,
+    PeerWake,
 }
 
 /// What an agent's dialog asks. Only commands waiting for a permission are
@@ -479,8 +574,11 @@ pub struct HostedSessionMeta {
     pub child_launcher: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_title: Option<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_meta: Option<AgentSessionMeta>,
+    #[serde(default)]
+    pub isolation_posture: crate::isolation::policy::IsolationPosture,
     pub telemetry: SessionTelemetry,
 }
 
@@ -517,6 +615,10 @@ struct SessionEntry {
     /// The view reports this session's tab is not on screen, so its output is
     /// batched harder (see `HIDDEN_MAX_HOLD`). Unreported is visible.
     hidden: Arc<AtomicBool>,
+    /// How the reader has cut this session's output into messages. Read by the
+    /// telemetry snapshot, which only Unix hosts serve.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    output_messages: Arc<OutputMessageCounters>,
     /// Closes in progress on this session (see `ClosingGuard`).
     closing: Arc<AtomicUsize>,
     tracked_run: Option<String>,
@@ -542,15 +644,357 @@ struct SessionEntry {
     telemetry: SharedSessionTelemetry,
     rows: Arc<AtomicU16>,
     cols: Arc<AtomicU16>,
+    /// Where in the output the PTY last changed size. Output drawn before that
+    /// was laid out for another width, so replaying it is not enough to
+    /// rebuild the screen at the current one (see `Nudge::Attach`).
+    size_mark: Arc<ring::SizeMark>,
     parent_session_id: Option<String>,
     #[cfg_attr(not(unix), allow(dead_code))]
     child_launcher: Option<String>,
     child_title: Option<String>,
     #[cfg_attr(not(unix), allow(dead_code))]
     token_hash_hex: Option<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    isolation_posture: crate::isolation::policy::IsolationPosture,
+    container_lane: Option<Arc<ContainerLaneGuard>>,
+    os_sandbox_proxy: Option<Arc<ProxyThreadGuard>>,
     /// [`clock_ms`] when the reader last got output from the child: the
     /// session's own clock for "this terminal has been quiet for".
     last_output_ms: Arc<AtomicU64>,
+}
+
+struct ProxyThreadGuard(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+
+impl ProxyThreadGuard {
+    fn new(tx: std::sync::mpsc::Sender<()>) -> Self {
+        Self(Mutex::new(Some(tx)))
+    }
+
+    fn stop(&self) {
+        if let Some(tx) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for ProxyThreadGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct ContainerLaneState {
+    runtime: crate::isolation::policy::ContainerRuntimeKind,
+    lane_id: String,
+    isolated_git: crate::isolation::git_boundary::IsolatedGitLane,
+    lane_root: std::path::PathBuf,
+    proxy_shutdown: Option<std::sync::mpsc::Sender<()>>,
+    preserve_on_drop: bool,
+}
+
+impl Drop for ContainerLaneState {
+    fn drop(&mut self) {
+        if !self.preserve_on_drop {
+            let _ = std::fs::remove_dir_all(&self.lane_root);
+        }
+    }
+}
+
+fn finalize_container_lane_git(state: &mut ContainerLaneState) {
+    match crate::isolation::git_boundary::fetch_lane_back_to_host(&state.isolated_git) {
+        Ok(sha) => {
+            log::info!(
+                target: "terminal",
+                "fetched container lane branch '{}' back to host ({sha})",
+                state.isolated_git.lane_branch
+            );
+            match crate::isolation::git_boundary::verify_lane_clone_clean(
+                &state.isolated_git.clone_dir,
+                &state.isolated_git.lane_branch,
+            ) {
+                Ok(report) if report.clean => {}
+                Ok(report) => {
+                    state.preserve_on_drop = true;
+                    log::warn!(
+                        target: "terminal",
+                        "container lane '{}' has unsaved workspace state (dirty={}, stashes={}, extra_branches={}); preserving clone at '{}' so no work is lost",
+                        state.isolated_git.lane_branch,
+                        report.dirty_entries.len(),
+                        report.stash_entries.len(),
+                        report.extra_branches.len(),
+                        state.isolated_git.clone_dir.display()
+                    );
+                }
+                Err(err) => {
+                    state.preserve_on_drop = true;
+                    log::warn!(
+                        target: "terminal",
+                        "container lane '{}' cleanliness check failed (preserving clone at '{}'): {err}",
+                        state.isolated_git.lane_branch,
+                        state.isolated_git.clone_dir.display()
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            // #27: Preserve clone_dir on fetch failure so user/agent work is never deleted.
+            state.preserve_on_drop = true;
+            log::warn!(
+                target: "terminal",
+                "container lane '{}' fetch-back failed (preserving clone at '{}'): {err}",
+                state.isolated_git.lane_branch,
+                state.isolated_git.clone_dir.display()
+            );
+        }
+    }
+}
+
+struct ContainerLaneGuard {
+    state: Mutex<Option<ContainerLaneState>>,
+}
+
+impl ContainerLaneGuard {
+    fn new(state: ContainerLaneState) -> Self {
+        Self {
+            state: Mutex::new(Some(state)),
+        }
+    }
+
+    fn stop(&self) {
+        let Some(mut state) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        if let Ok(backend) = crate::isolation::backend::select_backend(state.runtime) {
+            if let Err(err) = backend.stop_lane(&state.lane_id) {
+                log::warn!(
+                    target: "terminal",
+                    "failed to stop container lane {}: {err}",
+                    state.lane_id
+                );
+            }
+        }
+        if let Some(ref tx) = state.proxy_shutdown {
+            let _ = tx.send(());
+        }
+        finalize_container_lane_git(&mut state);
+    }
+}
+
+impl Drop for ContainerLaneGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct EgressProxyThread {
+    addr: String,
+    shutdown: std::sync::mpsc::Sender<()>,
+}
+
+fn spawn_egress_proxy_thread(
+    policy: crate::isolation::policy::EgressPolicy,
+    secrets: crate::isolation::egress_proxy::ProxySecretStore,
+    auth_token: String,
+) -> Result<EgressProxyThread, String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    // One proxy thread per isolated session, supervised so a panic is
+    // recorded in Diagnostics; the proxy's accept loop runs on this thread's
+    // own runtime, never detached.
+    crate::supervisor::spawn_one_of_many(
+        "isolation-egress-proxy",
+        "isolation egress proxy",
+        move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("failed to build proxy runtime: {e}")));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let audit = crate::isolation::effective::global_egress_audit_log().clone();
+                match crate::isolation::egress_proxy::start_egress_proxy_with_audit(
+                    policy,
+                    secrets,
+                    audit,
+                    Some(auth_token),
+                )
+                .await
+                {
+                    Ok((handle, server)) => {
+                        let addr = handle.addr.to_string();
+                        let _ = ready_tx.send(Ok(addr));
+                        let stop = tokio::task::spawn_blocking(move || {
+                            let _ = stop_rx.recv();
+                        });
+                        // Serves until the session lets the proxy go; a
+                        // listener that fails ends the proxy as before.
+                        tokio::select! {
+                            () = server.serve() => {}
+                            _ = stop => {}
+                        }
+                        handle.shutdown();
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            });
+        },
+    )
+    .map_err(|e| format!("failed to spawn egress proxy thread: {e}"))?;
+    let addr = ready_rx
+        .recv()
+        .map_err(|_| "egress proxy thread exited before reporting listen address".to_owned())??;
+    Ok(EgressProxyThread {
+        addr,
+        shutdown: stop_tx,
+    })
+}
+
+fn resolve_container_image(
+    audit: &crate::isolation::devcontainer::DevcontainerAudit,
+    is_default_shell: bool,
+    provider: Option<&str>,
+    resolved_shell: &str,
+) -> Result<String, String> {
+    if let Some(ref image) = audit.safe_image {
+        return Ok(image.clone());
+    }
+    let detected_provider = provider
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            (!is_default_shell)
+                .then(|| launcher_kind(resolved_shell))
+                .flatten()
+        });
+    if let Some(cli) = detected_provider {
+        return Err(format!(
+            "Cannot launch provider CLI '{cli}' in Container posture without a `.devcontainer/devcontainer.json` image containing '{cli}'. Provide an admitted `.devcontainer/devcontainer.json` with a pre-built image instead of falling back to bare ubuntu:24.04."
+        ));
+    }
+    Ok("ubuntu:24.04".to_owned())
+}
+
+fn collect_proxy_secrets(
+    egress: &crate::isolation::policy::EgressPolicy,
+    env: Option<&HashMap<String, String>>,
+) -> crate::isolation::egress_proxy::ProxySecretStore {
+    let mut secrets = crate::isolation::egress_proxy::ProxySecretStore::default();
+    for binding in &egress.credential_bindings {
+        if let Some(val) = env
+            .and_then(|m| m.get(&binding.env_var))
+            .cloned()
+            .or_else(|| std::env::var(&binding.env_var).ok())
+        {
+            if !val.is_empty() {
+                secrets.secrets_by_env.insert(binding.env_var.clone(), val);
+            }
+        }
+    }
+    secrets
+}
+
+/// Drops credential-shaped variables (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`,
+/// `NPM_TOKEN`, `OPENAI_API_KEY`, ...) the sandboxed child inherited from this
+/// process, so an ambient token never reaches an agent whose filesystem and
+/// network the sandbox is there to confine. A variable the caller named in
+/// `caller_env` is the launcher's deliberate grant (a provider key for the
+/// CLI being run) and stays. Classification is
+/// [`crate::engine::process::is_credential_env_name`], the env-scrubbing owner's.
+fn scrub_inherited_credential_env(
+    cmd: &mut CommandBuilder,
+    caller_env: Option<&HashMap<String, String>>,
+) {
+    let inherited: Vec<String> = cmd
+        .iter_full_env_as_str()
+        .map(|(key, _)| key)
+        .filter(|key| crate::engine::process::is_credential_env_name(key))
+        .filter(|key| !caller_env.is_some_and(|granted| granted.contains_key(*key)))
+        .map(str::to_owned)
+        .collect();
+    for key in inherited {
+        cmd.env_remove(key);
+    }
+}
+
+fn prepare_os_sandbox_pty_command(
+    resolved_program: &str,
+    is_default_shell: bool,
+    args: Option<&[String]>,
+    env: Option<&HashMap<String, String>>,
+    cwd: &std::path::Path,
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+    proxy_url_override: Option<&str>,
+) -> Result<CommandBuilder, String> {
+    let mut inner_args = Vec::new();
+    if is_default_shell {
+        if let Some(flag) = login_flag(resolved_program) {
+            inner_args.push(flag.to_owned());
+        }
+    }
+    inner_args.extend(args.unwrap_or_default().iter().cloned());
+
+    let wrapped = crate::isolation::os_sandbox::wrap_command(resolved_program, &inner_args, spec)?;
+    let mut cmd = build_pty_command(
+        &wrapped.program,
+        false,
+        Some(&wrapped.args),
+        env,
+        cwd,
+        &PtyEnv::from_process(),
+    )
+    .cmd;
+
+    for key in crate::isolation::os_sandbox::SANDBOX_STRIPPED_ENV_VARS
+        .iter()
+        .copied()
+        .chain(wrapped.env_remove.iter().copied())
+    {
+        cmd.env_remove(key);
+    }
+    // Before the proxy placeholders below: a credential bound to the egress
+    // proxy is re-set to its placeholder, never inherited as the real value.
+    scrub_inherited_credential_env(&mut cmd, env);
+    for (key, value) in &wrapped.env {
+        cmd.env(key, value);
+    }
+    let effective_proxy_url = proxy_url_override.map(str::to_owned).or_else(|| {
+        if spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist {
+            spec.egress_proxy_addr.as_deref().map(|addr| {
+                if addr.starts_with("http://") || addr.starts_with("https://") {
+                    addr.to_owned()
+                } else {
+                    format!("http://{addr}")
+                }
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(proxy_url) = effective_proxy_url {
+        for (key, value) in
+            crate::isolation::egress_proxy::sanitized_child_env(&[], &spec.egress, &proxy_url)
+        {
+            cmd.env(key, value);
+        }
+    }
+    Ok(cmd)
 }
 
 /// Milliseconds on a clock that only this process reads, from its first use:
@@ -841,6 +1285,7 @@ impl Default for TerminalSessions {
                 let serve_cfg = host::server::ServeConfig {
                     dir: cfg.dir.clone(),
                     idle_exit: cfg.idle_exit.unwrap_or(Duration::from_millis(500)),
+                    wakeups: None,
                 };
                 crate::supervisor::spawn_one_of_many(
                     format!("unit-ptyd-{seq}"),
@@ -872,6 +1317,95 @@ impl Default for TerminalSessions {
             test_engine,
             _unit_host_dir: Some(unit_dir),
         }
+    }
+}
+
+/// [`TerminalSessions`] without the claim on the host connection: it can be
+/// stored inside the registry the sessions own and still let them drop.
+#[cfg(unix)]
+struct WeakTerminalSessions {
+    host: host::client::WeakHostClient,
+    orchestration: std::sync::Weak<orchestrate::OrchestrationRegistry>,
+    rest: SessionParts,
+}
+
+/// What a weak handle keeps strongly: state that owns no connection.
+#[cfg(unix)]
+struct SessionParts {
+    limit: Arc<AtomicUsize>,
+    output_stall_ms: Arc<AtomicU64>,
+    incidents: Arc<incident::Recorder>,
+    control: Executor,
+    leave_running: Arc<AtomicBool>,
+    agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
+    session_ledger: Arc<session_ledger::SessionLedger>,
+    #[cfg(test)]
+    test_engine: Engine,
+    #[cfg(test)]
+    unit_host_dir: Option<Arc<tempfile::TempDir>>,
+}
+
+#[cfg(unix)]
+impl TerminalSessions {
+    fn downgrade(&self) -> WeakTerminalSessions {
+        WeakTerminalSessions {
+            host: self.host.downgrade(),
+            orchestration: Arc::downgrade(&self.orchestration),
+            rest: SessionParts {
+                limit: self.limit.clone(),
+                output_stall_ms: self.output_stall_ms.clone(),
+                incidents: self.incidents.clone(),
+                control: self.control.clone(),
+                leave_running: self.leave_running.clone(),
+                agent_meta: self.agent_meta.clone(),
+                session_ledger: self.session_ledger.clone(),
+                #[cfg(test)]
+                test_engine: self.test_engine.clone(),
+                #[cfg(test)]
+                unit_host_dir: self._unit_host_dir.clone(),
+            },
+        }
+    }
+}
+
+#[cfg(unix)]
+impl WeakTerminalSessions {
+    /// `None` once the app has dropped its sessions.
+    fn upgrade(&self) -> Option<TerminalSessions> {
+        let rest = &self.rest;
+        Some(TerminalSessions {
+            limit: rest.limit.clone(),
+            output_stall_ms: rest.output_stall_ms.clone(),
+            incidents: rest.incidents.clone(),
+            control: rest.control.clone(),
+            host: self.host.upgrade()?,
+            leave_running: rest.leave_running.clone(),
+            agent_meta: rest.agent_meta.clone(),
+            orchestration: self.orchestration.upgrade()?,
+            session_ledger: rest.session_ledger.clone(),
+            #[cfg(test)]
+            test_engine: rest.test_engine.clone(),
+            #[cfg(test)]
+            _unit_host_dir: rest.unit_host_dir.clone(),
+        })
+    }
+}
+
+/// No host connection exists off Unix, so there is nothing to keep open.
+#[cfg(not(unix))]
+struct WeakTerminalSessions(TerminalSessions);
+
+#[cfg(not(unix))]
+impl TerminalSessions {
+    fn downgrade(&self) -> WeakTerminalSessions {
+        WeakTerminalSessions(self.clone())
+    }
+}
+
+#[cfg(not(unix))]
+impl WeakTerminalSessions {
+    fn upgrade(&self) -> Option<TerminalSessions> {
+        Some(self.0.clone())
     }
 }
 
@@ -930,8 +1464,21 @@ impl TerminalSessions {
             .begin_reconcile_retry()
             .then(|| self.reconcile_session_ledger())
     }
+
+    pub(crate) fn input_lane(&self, session_id: &str) -> Result<Executor, String> {
+        #[cfg(unix)]
+        {
+            self.host.input_lane(session_id)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = session_id;
+            Err("input lane unavailable".into())
+        }
+    }
 }
 
+#[cfg(feature = "gui")]
 impl TerminalSessions {
     /// Connects what orchestration raises about a session: `mavi-child-state`
     /// events to the app, and hook reports from the alert bridge to this
@@ -943,12 +1490,31 @@ impl TerminalSessions {
         ));
         let registry = self.orchestration.clone();
         crate::alerts::bridge::observe_hook_prompts(move |notice| {
-            if notice.event == Some("permission_prompt") {
-                registry.note_prompt_notice(notice);
-            } else {
-                registry.note_hook_resolution(&notice.key);
-            }
+            registry.note_hook_lifecycle(notice);
         });
+        // The registry holds this closer and the registry is reachable from the
+        // host client, so a strong `TerminalSessions` here would keep the host
+        // connection open after the app dropped it, and an exit that happened
+        // with no app would be delivered live instead of kept as a receipt.
+        let sessions = self.downgrade();
+        let app_handle = app.clone();
+        self.orchestration
+            .set_parent_exit_closer(Arc::new(move |parent_id, child_ids| {
+                let parent = parent_id.to_owned();
+                let Some(state) = sessions.upgrade() else {
+                    return;
+                };
+                let ui = orchestrate::AppOrchestrateUiSink::new(app_handle.clone());
+                let _ = crate::supervisor::spawn_once(
+                    "terminal-parent-exit-close",
+                    "close orchestrated children after parent exit",
+                    move || {
+                        orchestrate::close_children_on_parent_exit(
+                            &state, &ui, &parent, &child_ids,
+                        );
+                    },
+                );
+            }));
     }
 }
 
@@ -1057,6 +1623,7 @@ impl TerminalSessions {
     /// Where session events go in the app (Tauri events, incidents), for the
     /// sessions it did not start itself: those a host kept from an earlier
     /// app. Called once at startup.
+    #[cfg(feature = "gui")]
     pub fn bind_app<R: tauri::Runtime>(&self, app: &AppHandle<R>) {
         self.host.set_events(Arc::new(AppEvents::new(
             app,
@@ -1203,6 +1770,7 @@ impl TerminalSessions {
         let _ = self
             .session_ledger
             .bind_native_id(session_id, &meta.agent, &meta.conversation_id);
+        self.orchestration.note_agent_meta(session_id, &meta);
         let mut map = self
             .agent_meta
             .lock()
@@ -1245,6 +1813,7 @@ impl TerminalSessions {
         "in-process"
     }
 
+    #[cfg(feature = "gui")]
     pub fn bind_app<R: tauri::Runtime>(&self, app: &AppHandle<R>) {
         self.bind_orchestration_events(app);
     }
@@ -1334,12 +1903,14 @@ pub(in crate::terminal) fn engine_session_telemetry(
     session_id: &str,
 ) -> Option<SessionTelemetry> {
     engine.lock_sessions().get(session_id).map(|entry| {
-        entry
+        let mut snapshot = entry
             .telemetry
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        snapshot.output_messages = entry.output_messages.snapshot();
+        snapshot
     })
 }
 
@@ -1375,6 +1946,7 @@ pub(in crate::terminal) fn engine_hosted_session_snapshot(
                     child_launcher: entry.child_launcher.clone(),
                     child_title: entry.child_title.clone(),
                     agent_meta: engine.agent_meta_for(&id),
+                    isolation_posture: entry.isolation_posture,
                     telemetry,
                 }
             })
@@ -1843,11 +2415,13 @@ fn build_pty_command(
     // `env` overrides are applied, so a Waylode or waylode-ptyd started
     // inside an existing agent shell never leaks a parent token or triggers a
     // nested-session error.
-    const SCRUB_ENV_KEYS: [&str; 18] = [
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
+    const SCRUB_ENV_KEYS: [&str; 20] = [
+        crate::agent_env::CLAUDE_CODE,
+        crate::agent_env::CLAUDE_CODE_ENTRYPOINT,
         orchestrate::SESSION_TOKEN_ENV,
         orchestrate::LEGACY_SESSION_TOKEN_ENV,
+        orchestrate::ORCHESTRATE_CALLER_ENV,
+        orchestrate::LEGACY_ORCHESTRATE_CALLER_ENV,
         crate::alerts::bridge::SESSION_ENV,
         crate::alerts::bridge::LEGACY_SESSION_ENV,
         TERMINAL_SESSION_ENV,
@@ -1958,6 +2532,71 @@ fn cmd_would_reinterpret(arg: &str, inside: &mut bool) -> bool {
 /// reads this list and fails if the frontend's drifts from it.
 pub const AGENT_LAUNCHERS: [&str; 5] = ["claude", "manvi", "codex", "grok", "agy"];
 
+/// Names the home directory the agent CLIs Waylode runs itself (today, the
+/// model listing) use, in place of this process's own `HOME`. Opt-in, read
+/// from this process's environment on each run. It sets `HOME` only, so on
+/// Windows, where CLIs read `USERPROFILE`, it does little.
+///
+/// For a Waylode started with a redirected `HOME` (a test build kept apart
+/// from the installed app's state). Its agent CLIs would otherwise inherit that
+/// scratch home, which has no login keychain and none of the person's sign-ins.
+/// `agy models`, run for the model picker, reads its token from the keychain,
+/// and agy saving one there raised macOS's "A keychain cannot be found" dialog.
+/// Applied by [`configured_agent_home`]'s callers. The app's own state stays
+/// under the redirected home.
+pub(crate) const AGENT_HOME_ENV: &str = "WAYLODE_AGENT_HOME";
+
+/// The `HOME` a run of `program` gets from [`AGENT_HOME_ENV`], or `None` when
+/// it keeps the inherited one.
+///
+/// `None` when the variable is unset or empty, when `program` is not an agent
+/// CLI (see [`launcher_kind`]), and when `caller_env` already sets `HOME`. An
+/// explicit caller value always wins. The key is matched exactly where
+/// environment names are case-sensitive, so a `home` key on Unix neither sets
+/// `HOME` nor cancels the override. A value that is not an absolute path to an
+/// existing directory is an error, never a silent fallback to the redirected
+/// home: that fallback is the dialog this setting exists to stop.
+fn agent_home_for_launch(
+    program: Option<&str>,
+    caller_env: &HashMap<String, String>,
+    configured: Option<&std::ffi::OsStr>,
+) -> Result<Option<String>, String> {
+    let Some(configured) = configured.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let sets_home = |key: &String| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case("HOME")
+        } else {
+            key == "HOME"
+        }
+    };
+    if program.and_then(launcher_kind).is_none() || caller_env.keys().any(sets_home) {
+        return Ok(None);
+    }
+    let path = std::path::Path::new(configured);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(format!(
+            "{AGENT_HOME_ENV} must name an existing directory by absolute path; it is {}",
+            path.display()
+        ));
+    }
+    configured
+        .to_str()
+        .map(|home| Some(home.to_owned()))
+        .ok_or_else(|| format!("{AGENT_HOME_ENV} is not valid UTF-8: {}", path.display()))
+}
+
+/// [`agent_home_for_launch`] for an agent CLI this process runs itself (a
+/// model listing, say), where there is no caller environment to defer to.
+pub(crate) fn configured_agent_home(program: &str) -> Result<Option<String>, String> {
+    agent_home_for_launch(
+        Some(program),
+        &HashMap::new(),
+        std::env::var_os(AGENT_HOME_ENV).as_deref(),
+    )
+}
+
 /// Which agent CLI a PTY program is, or `None` for a shell.
 ///
 /// Matched on the file *stem*, not on the whole path. `shell.contains("claude")`
@@ -2057,6 +2696,15 @@ pub(crate) fn apply_telemetry_events(
                 state.last_dev_event_seq = state.event_seq;
                 notify = true;
             }
+            crate::alerts::scan::TelemetryEvent::BracketedPasteMode(on) => {
+                if state.bracketed_paste_mode != on || (on && !state.boot_ready) {
+                    state.bracketed_paste_mode = on;
+                    if on {
+                        state.boot_ready = true;
+                    }
+                    notify = true;
+                }
+            }
             crate::alerts::scan::TelemetryEvent::AgentPrompt { detail } => {
                 let detail: String = orchestrate::scrub_screen_text(&detail)
                     .chars()
@@ -2089,6 +2737,38 @@ pub(crate) fn apply_telemetry_events(
     (notify, herdr_notices, saw_probe)
 }
 
+/// Which agent CLI holds `child`'s terminal foreground now, asked from the
+/// reader thread. Never waits and never reaps: a lock another thread holds, a
+/// close under way or a child with no pid answer `None` (could not tell), and
+/// there is no `try_wait`, because a close relies on the shell staying
+/// unreaped. The child lock is held across the read so the pid cannot be
+/// reused, as in [`engine_session_context`].
+#[cfg(unix)]
+fn foreground_agent_now(
+    child: &Mutex<Box<dyn Child + Send + Sync>>,
+    master: &SharedMaster,
+    closing: &AtomicUsize,
+) -> Option<Option<&'static str>> {
+    if closing.load(Ordering::SeqCst) > 0 {
+        return None;
+    }
+    // Briefly, never for long: `engine_session_context` holds the child lock
+    // across its own process reads, and the frontend asks for that on the
+    // very event this labels. A lock still busy after the budget is "could not
+    // tell". A poisoned one is recovered, as everywhere else here.
+    let child = lock_within(child, FOREGROUND_LOCK_BUDGET).ok()?;
+    let root = child.process_id().and_then(|p| i32::try_from(p).ok())?;
+    let group = lock_within(master, FOREGROUND_LOCK_BUDGET)
+        .ok()?
+        .as_ref()
+        .and_then(|open| open.process_group_leader());
+    // SAFETY: getsid takes a numeric id and reads nothing else.
+    let leader = group.filter(|g| *g > 1 && unsafe { libc::getsid(*g) } == root);
+    let agent = foreground::agent_of(leader.unwrap_or(root));
+    drop(child);
+    Some(agent)
+}
+
 const OSC7501_PROBE_REPLY: &[u8] = b"\x1b]7501;1\x1b\\";
 const OSC7501_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -2098,6 +2778,29 @@ const OSC7501_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// terminal costs no lock. It holds the resumable scanner state plus the two
 /// strings a banner needs, resolved once at spawn.
 type ProbeReplyFn = Box<dyn FnMut(&[u8]) + Send>;
+
+/// Which agent CLI holds the session's terminal foreground now: `Some(None)`
+/// for any other program, `None` when it could not be told without waiting.
+type ForegroundProbeFn = Box<dyn FnMut() -> Option<Option<&'static str>> + Send>;
+
+/// How long one foreground reading labels `OSC 7501` notices, so a flood of
+/// alternating statuses reads the process table at most this often.
+const FOREGROUND_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long a reading that could not tell (a lock held elsewhere) stands
+/// before the next notice asks again: short, so a real agent is not labelled
+/// "not a local agent" for long because a context read was running.
+const FOREGROUND_UNKNOWN_RETRY: Duration = Duration::from_millis(25);
+
+/// The most the reader thread waits for the session's child or master lock to
+/// read the foreground, per lock.
+#[cfg(unix)]
+const FOREGROUND_LOCK_BUDGET: Duration = Duration::from_millis(10);
+
+/// The label of an `OSC 7501` notice whose sender is not a local agent CLI:
+/// a shell that has `ssh`ed to another host, or a local program that is not
+/// an agent. Both are told apart from a local agent, never from each other.
+pub(crate) const NOT_LOCAL_AGENT_LABEL: &str = "Terminal (not a local agent)";
 
 struct SessionWatcher {
     key: String,
@@ -2113,8 +2816,16 @@ struct SessionWatcher {
     telemetry: SharedSessionTelemetry,
     probe_reply: Option<ProbeReplyFn>,
     last_probe_reply: Option<Instant>,
+    /// Reads the foreground for the `OSC 7501` label (spec 004 [T-41]). With
+    /// none wired, no sender is verified as a local agent.
+    foreground_probe: Option<ForegroundProbeFn>,
+    /// The last foreground reading and when: `Some(agent)` when it was read
+    /// (`agent` is the CLI there, if any), `None` when it could not be.
+    foreground_seen: Option<(Instant, Option<Option<&'static str>>)>,
     /// A dialog notice has gone out and not been resolved.
     prompt_announced: bool,
+    /// The label that dialog notice went out under, so its resolution says the same.
+    prompt_label: Option<String>,
 }
 
 impl SessionWatcher {
@@ -2143,7 +2854,10 @@ impl SessionWatcher {
             telemetry: new_shared_telemetry(),
             probe_reply: None,
             last_probe_reply: None,
+            foreground_probe: None,
+            foreground_seen: None,
             prompt_announced: false,
+            prompt_label: None,
         }
     }
 
@@ -2157,12 +2871,69 @@ impl SessionWatcher {
         self
     }
 
+    // Wired only where the foreground can be read (unix); Windows has no
+    // probe, so no notice there is labelled as a local agent's.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn with_foreground_probe(
+        mut self,
+        probe: impl FnMut() -> Option<Option<&'static str>> + Send + 'static,
+    ) -> Self {
+        self.foreground_probe = Some(Box::new(probe));
+        self
+    }
+
+    /// The local agent CLI holding the foreground (`AgentKind::name`), read at
+    /// most once per [`FOREGROUND_PROBE_MIN_INTERVAL`]. No probe, or one that
+    /// could not tell, is no agent: a notice is then not labelled as one.
+    fn foreground_agent(&mut self) -> Option<&'static str> {
+        if let Some((at, reading)) = self.foreground_seen {
+            let stands = if reading.is_some() {
+                FOREGROUND_PROBE_MIN_INTERVAL
+            } else {
+                FOREGROUND_UNKNOWN_RETRY
+            };
+            if at.elapsed() < stands {
+                return reading.flatten();
+            }
+        }
+        let reading = self.foreground_probe.as_mut().and_then(|probe| probe());
+        self.foreground_seen = Some((Instant::now(), reading));
+        reading.flatten()
+    }
+
+    /// The label for a notice read from this session's output that speaks for
+    /// its agent: the launcher's name only while a local agent CLI holds the
+    /// foreground (spec 004 [T-41]). Anything else in the tab can write the
+    /// same bytes.
+    fn verified_agent_label(&mut self) -> String {
+        if self.foreground_agent().is_some() {
+            self.label.clone()
+        } else {
+            NOT_LOCAL_AGENT_LABEL.to_owned()
+        }
+    }
+
     fn observe(&mut self, bytes: &[u8]) -> bool {
-        for signal in self.scanner.feed(bytes) {
+        if !bytes.is_empty() {
+            let now = clock_ms();
+            let (lock, _) = &*self.telemetry;
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .last_output_ms = now;
+        }
+        let signals = self.scanner.feed(bytes);
+        // A shell tab's label ("Terminal") claims no agent; an agent tab's does,
+        // and a bell or an OSC 9/777/99 notification can come from anything in it.
+        let signal_label = if signals.is_empty() || !self.is_agent {
+            self.label.clone()
+        } else {
+            self.verified_agent_label()
+        };
+        for signal in signals {
             self.events.notice(crate::alerts::Notice {
                 key: self.key.clone(),
                 origin: crate::alerts::Origin::Terminal,
-                label: self.label.clone(),
+                label: signal_label.clone(),
                 place: self.place.clone(),
                 // A terminal signal carries no reason of its own; only the
                 // hook bridge knows why. Saying "needs your attention" here
@@ -2204,8 +2975,8 @@ impl SessionWatcher {
             };
             if let Some(detail) = raised {
                 self.prompt_announced = true;
-                self.events
-                    .notice(self.screen_notice("permission_prompt", detail));
+                let notice = self.screen_notice("permission_prompt", detail);
+                self.events.notice(notice);
             }
             if saw_probe
                 && self
@@ -2217,11 +2988,19 @@ impl SessionWatcher {
                     reply(OSC7501_PROBE_REPLY);
                 }
             }
+            // A status says which agent sent it only when a local agent CLI
+            // holds the foreground: anything else in the tab (a shell that has
+            // `ssh`ed away, `cat` of a file) can write the same bytes.
+            let label = if herdr_notices.is_empty() {
+                self.label.clone()
+            } else {
+                self.verified_agent_label()
+            };
             for status in herdr_notices {
                 self.events.notice(crate::alerts::Notice {
                     key: self.key.clone(),
                     origin: crate::alerts::Origin::Terminal,
-                    label: self.label.clone(),
+                    label: label.clone(),
                     place: self.place.clone(),
                     event: Some(status.state.bridge_event()),
                     detail: status.detail,
@@ -2246,12 +3025,27 @@ impl SessionWatcher {
     }
 
     /// A notice about a dialog read off this session's screen, in the hub's
-    /// own words for a hook-reported one.
-    fn screen_notice(&self, event: &'static str, detail: Option<String>) -> crate::alerts::Notice {
-        let label = agent_launcher("agy").unwrap_or("Antigravity");
+    /// own words for a hook-reported one. It says Antigravity only while `agy`
+    /// holds the foreground (spec 004 [T-41]): the same dialog text printed by
+    /// a shell that has `ssh`ed away, or by `cat`, is not agy asking. The
+    /// resolution goes out under the label the dialog did.
+    fn screen_notice(
+        &mut self,
+        event: &'static str,
+        detail: Option<String>,
+    ) -> crate::alerts::Notice {
+        if event == "permission_prompt" || self.prompt_label.is_none() {
+            let label = if self.foreground_agent() == Some("antigravity") {
+                agent_launcher("agy").unwrap_or("Antigravity").to_owned()
+            } else {
+                NOT_LOCAL_AGENT_LABEL.to_owned()
+            };
+            self.prompt_label = Some(label);
+        }
+        let label = self.prompt_label.clone().unwrap_or_default();
         crate::alerts::bridge::screen_prompt_notice(
             &self.key,
-            label,
+            &label,
             self.place.clone(),
             event,
             detail,
@@ -2274,8 +3068,8 @@ impl SessionWatcher {
             .is_some();
         if !open {
             self.prompt_announced = false;
-            self.events
-                .notice(self.screen_notice("prompt_submitted", None));
+            let notice = self.screen_notice("prompt_submitted", None);
+            self.events.notice(notice);
         }
     }
 
@@ -2335,8 +3129,8 @@ fn normalize_task_environment(cmd: &mut CommandBuilder, cwd: &std::path::Path) {
                 | "GIT_CONFIG_SYSTEM"
                 | "GIT_CONFIG_COUNT"
                 | "GIT_CONFIG_PARAMETERS"
-                | "CLAUDECODE"
-                | "CLAUDE_CODE_ENTRYPOINT"
+                | crate::agent_env::CLAUDE_CODE
+                | crate::agent_env::CLAUDE_CODE_ENTRYPOINT
         ) || name.starts_with("GIT_CONFIG_KEY_")
             || name.starts_with("GIT_CONFIG_VALUE_")
         {
@@ -2581,6 +3375,7 @@ fn validate_pty_options(
 /// never started without somewhere to send it, because a prompt printed before
 /// a view attached would be lost.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 pub fn spawn_session<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -2604,6 +3399,7 @@ pub fn spawn_session<R: tauri::Runtime>(
 /// root, because the caller asked for a place and a shell somewhere else is a
 /// different answer it has to be told about.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 pub fn spawn_session_in<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -2623,9 +3419,10 @@ pub fn spawn_session_in<R: tauri::Runtime>(
 
 /// [`spawn_session_in`] for a caller that knows what the session resumes, in
 /// which mode it runs and which offer it reopens ([`session_ledger::SpawnHints`]).
-/// Every session is recorded in the ledger by the spawn owner ([`spawn_at`]),
+/// Every session is recorded in the ledger by the spawn owner ([`spawn_at_with_isolation`]),
 /// whichever route started it; this only carries what the owner cannot see.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 pub fn spawn_session_recorded<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -2639,8 +3436,30 @@ pub fn spawn_session_recorded<R: tauri::Runtime>(
     output: OutputSink,
     hints: session_ledger::SpawnHints,
 ) -> Result<TerminalSpawned, CommandError> {
-    spawn_session_with_hints(
+    spawn_session_recorded_isolated(
+        app, state, repo_path, start_dir, rows, cols, program, args, env, output, hints, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
+pub fn spawn_session_recorded_isolated<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    repo_path: &str,
+    start_dir: Option<&str>,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+) -> Result<TerminalSpawned, CommandError> {
+    spawn_session_with_isolation(
         app, state, repo_path, start_dir, rows, cols, program, args, env, output, None, hints,
+        isolation,
     )
 }
 
@@ -2724,6 +3543,13 @@ fn task_start(cwd: &str) -> Result<(String, Option<String>), String> {
 pub struct TerminalContext {
     /// Name of the program in the terminal's foreground.
     pub process: Option<String>,
+    /// Which agent CLI holds the foreground (`"claude"`, `"codex"`,
+    /// `"antigravity"`, ...), classified from its executable and arguments by
+    /// the process scan's classifier; `None` for any other program or one the
+    /// OS will not describe. `process` cannot answer this: Claude Code runs as
+    /// a version-named binary. A host that predates the field leaves it `None`.
+    #[serde(default)]
+    pub agent: Option<String>,
     /// Whether that program is something other than the session's own
     /// process: a job running under the shell. `None` when the foreground
     /// could not be read.
@@ -2760,6 +3586,105 @@ pub fn session_context(
     #[cfg(not(unix))]
     {
         engine_session_context(&state.engine, session_id)
+    }
+}
+
+/// Lightweight foreground process snapshot (skips full-host PID table walks).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundFast {
+    pub process: Option<String>,
+    pub busy: Option<bool>,
+}
+
+/// Interactive shells and terminal editors where sending raw agent prose
+/// un-gated would either execute arbitrary commands or corrupt an editor buffer.
+pub(crate) fn is_interactive_shell_or_editor(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = lower.strip_prefix('-').unwrap_or(&lower);
+    matches!(
+        stem,
+        "zsh"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "dash"
+            | "csh"
+            | "tcsh"
+            | "ksh"
+            | "nu"
+            | "pwsh"
+            | "cmd"
+            | "cmd.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "vim"
+            | "nvim"
+            | "vi"
+            | "nano"
+            | "emacs"
+            | "less"
+            | "more"
+            | "man"
+            | "tmux"
+            | "screen"
+    )
+}
+
+pub(crate) fn foreground_fast(
+    state: &TerminalSessions,
+    session_id: &str,
+) -> Result<ForegroundFast, String> {
+    #[cfg(unix)]
+    {
+        state.host.foreground_fast(session_id)
+    }
+    #[cfg(not(unix))]
+    {
+        engine_foreground_fast(&state.engine, session_id)
+    }
+}
+
+pub(in crate::terminal) fn engine_foreground_fast(
+    engine: &Engine,
+    session_id: &str,
+) -> Result<ForegroundFast, String> {
+    let (child, master, closing) = engine
+        .lock_sessions()
+        .get(session_id)
+        .map(|s| (s.child.clone(), s.master.clone(), s.closing.clone()))
+        .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?;
+    #[cfg(unix)]
+    {
+        let mut child = child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if closing.load(Ordering::SeqCst) > 0 {
+            return Ok(ForegroundFast::default());
+        }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Ok(ForegroundFast::default());
+        }
+        let Some(root) = child.process_id().and_then(|p| i32::try_from(p).ok()) else {
+            return Ok(ForegroundFast::default());
+        };
+        let group = master
+            .lock()
+            .map_err(|e| format!("Terminal size lock error: {e}"))?
+            .as_ref()
+            .and_then(|open| open.process_group_leader());
+        // SAFETY: getsid takes a numeric id and reads nothing else.
+        let leader = group.filter(|g| *g > 1 && unsafe { libc::getsid(*g) } == root);
+        let view = foreground::describe(leader.unwrap_or(root));
+        drop(child);
+        Ok(ForegroundFast {
+            process: view.name,
+            busy: leader.map(|g| g != root),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (child, master, closing);
+        Ok(ForegroundFast::default())
     }
 }
 
@@ -2818,6 +3743,9 @@ pub(in crate::terminal) fn engine_session_context(
             .ok()
             .map(|members| !members.is_empty());
         let view = foreground::describe(leader.unwrap_or(root));
+        // Read with the child lock held, like the name: the pid cannot be
+        // reused by another program between the two reads.
+        let agent = foreground::agent_of(view.pid).map(str::to_owned);
         // A program the OS will not describe (sudo, a setuid tool) still runs
         // in the shell's directory far more often than not, but "far more
         // often" is not "is": only the shell's own answer stands in for it.
@@ -2837,6 +3765,7 @@ pub(in crate::terminal) fn engine_session_context(
             .map(str::to_owned);
         Ok(TerminalContext {
             process: view.name,
+            agent,
             busy: leader.map(|g| g != root),
             jobs,
             cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
@@ -2980,6 +3909,9 @@ pub struct TerminalListing {
     /// Live or user-named session title observed via OSC 0/2 or the session ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Optional parent-scoped alias assigned at orchestrated spawn or grant time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Milliseconds since the session's child last wrote output (or since it
     /// started, if it never has). `None` when the engine holding the session
     /// cannot say (an older terminal host), which a reader must never treat as
@@ -2992,6 +3924,13 @@ pub struct TerminalListing {
     /// can show the lock. Absent from the wire when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub protected: bool,
+    /// The isolation the session runs under, as its spawn reported it
+    /// (`TerminalSpawned::isolation`). Lets a page that did not start the
+    /// session, or was reloaded since, say when that is less than the policy
+    /// asked for. Absent for a session started without isolation, and from an
+    /// older terminal host that does not report it: absent claims nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<crate::isolation::policy::EffectiveIsolation>,
 }
 
 /// Every session the terminal host (or non-Unix engine) still owns, live or
@@ -3013,6 +3952,14 @@ pub fn list_sessions(state: &TerminalSessions) -> Result<Vec<TerminalListing>, S
             .session_ledger()
             .resolved_title_for_terminal(&item.id, item.title.as_deref());
         item.protected = state.session_ledger().is_protected(&item.id);
+        if let Some((parent, name, _labels)) = state.orchestration().listing_meta(&item.id) {
+            if item.parent_session_id.is_none() {
+                item.parent_session_id = parent;
+            }
+            if item.name.is_none() {
+                item.name = name;
+            }
+        }
     }
     Ok(listed)
 }
@@ -3044,13 +3991,27 @@ pub(in crate::terminal) fn engine_list_sessions(
                 detached: s.flow.is_detached() || s.dead.load(Ordering::Acquire),
                 parent_session_id: s.parent_session_id.clone(),
                 title: s.child_title.clone().or(osc_title),
+                name: None,
                 quiet_ms: Some(clock_ms().saturating_sub(s.last_output_ms.load(Ordering::Relaxed))),
                 protected: false,
+                isolation: s.spawned.isolation.clone(),
             }
         })
         .collect();
     listed.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(listed)
+}
+
+/// Returns all currently active (non-ending) terminal session/lane IDs from the
+/// authoritative host session registry, failing closed if the host cannot be queried.
+pub fn active_container_lane_ids(state: &TerminalSessions) -> Result<Vec<String>, String> {
+    list_sessions(state).map(|listed| {
+        listed
+            .into_iter()
+            .filter(|s| !s.ending)
+            .map(|s| s.id)
+            .collect()
+    })
 }
 
 /// The ids of the sessions still running, for a lifecycle record. Empty when
@@ -3193,6 +4154,7 @@ struct Takeover {
     events: Arc<dyn SessionEvents>,
     master: SharedMaster,
     spawned: TerminalSpawned,
+    size_mark: Arc<ring::SizeMark>,
 }
 
 impl Takeover {
@@ -3204,6 +4166,7 @@ impl Takeover {
             events: session.events.clone(),
             master: session.master.clone(),
             spawned: session.spawned.clone(),
+            size_mark: session.size_mark.clone(),
         }
     }
 
@@ -3226,6 +4189,9 @@ impl Takeover {
             // holding view's credit keeps for as long as it waits.
             return Err("This terminal is already shown in a tab.".into());
         }
+        // Whether the new view is now shown everything the program has
+        // printed (see `Nudge::Attach`).
+        let mut replay_is_whole;
         {
             let mut ring = self
                 .ring
@@ -3245,6 +4211,7 @@ impl Takeover {
                 });
             }
             let sink = self.output.current();
+            replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
             for chunk in replay.bytes.chunks(OUTPUT_CHUNK_BYTES) {
                 // The ring is one window, and the window is fresh, so this
                 // never waits; anything but Deliver means the view went away.
@@ -3252,14 +4219,28 @@ impl Takeover {
                     Ok(Route::Deliver | Route::Resume) => {
                         if sink.bytes(&self.spawned.id, chunk).is_err() {
                             self.flow.shed(chunk.len());
+                            replay_is_whole = false;
                             break;
                         }
                     }
-                    Ok(Route::Hold | Route::Shed { .. }) | Err(_) => break,
+                    Ok(Route::Hold | Route::Shed { .. }) | Err(_) => {
+                        replay_is_whole = false;
+                        break;
+                    }
                 }
             }
         }
-        repaint(&self.master, rows, cols);
+        let changed_size = repaint(
+            &self.master,
+            &program_label(&self.spawned.shell),
+            rows,
+            cols,
+            Nudge::Attach { replay_is_whole },
+        );
+        // What the ring holds was drawn at the size the PTY had until now.
+        if changed_size {
+            self.size_mark.note_resize();
+        }
         Ok(self.spawned)
     }
 }
@@ -3412,7 +4393,7 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
 
 /// Has the program redraw at the size it already has: what a view that
 /// skipped output needs to show the screen as it is.
-fn repaint_current(master: &SharedMaster) {
+fn repaint_current(master: &SharedMaster, program: &str) {
     let size = {
         let held = master
             .lock()
@@ -3424,27 +4405,96 @@ fn repaint_current(master: &SharedMaster) {
         open.get_size()
     };
     match size {
-        Ok(size) => repaint(master, size.rows, size.cols),
+        Ok(size) => {
+            repaint(master, program, size.rows, size.cols, Nudge::Resume);
+        }
         Err(error) => {
             log::warn!(target: "terminal", "could not read a terminal's size to repaint it: {error}")
         }
     }
 }
 
-fn repaint(master: &SharedMaster, rows: u16, cols: u16) {
+/// Why a program is asked to redraw, which decides whether it must be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Nudge {
+    /// A view took the session over and was shown its ring. When that ring
+    /// is every byte the program ever printed (`replay_is_whole`), replaying
+    /// it rebuilds the screen exactly, and a PTY that is already the size
+    /// the view asked for needs no `SIGWINCH` to redraw it: the program
+    /// repainting over a correct screen is the flicker.
+    Attach { replay_is_whole: bool },
+    /// Output was shed while the view fell behind, and what it missed is not
+    /// in the screen it has. Always redrawn.
+    Resume,
+}
+
+impl Nudge {
+    fn cause(self) -> &'static str {
+        match self {
+            Nudge::Attach { .. } => "attach",
+            Nudge::Resume => "resume",
+        }
+    }
+
+    /// Whether the redraw can be left out, given the PTY's size now and the
+    /// size asked for.
+    fn is_redundant(self, current: Option<(u16, u16)>, target: PtySize) -> bool {
+        match self {
+            Nudge::Attach { replay_is_whole } => {
+                replay_is_whole && current == Some((target.rows, target.cols))
+            }
+            Nudge::Resume => false,
+        }
+    }
+}
+
+/// The program's file name, for log lines: not its path, and never the
+/// session's id (see `log_sites_do_not_interpolate_session_identifiers`).
+fn program_label(shell: &str) -> String {
+    std::path::Path::new(shell).file_name().map_or_else(
+        || "shell".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// Returns whether the PTY now has a different size from the one it had.
+fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudge) -> bool {
     let target = bounded_pty_size(rows, cols);
     let nudge = bounded_pty_size(rows, if target.cols > 1 { target.cols - 1 } else { 2 });
     let held = master
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(master) = held.as_ref() else {
-        return;
+        return false;
     };
+    let current = master.get_size().ok().map(|size| (size.rows, size.cols));
+    if why.is_redundant(current, target) {
+        log::info!(
+            target: "terminal",
+            "{program} terminal: resize nudge skipped ({}): the replay is the whole output and the size is unchanged ({}x{})",
+            why.cause(),
+            target.cols,
+            target.rows
+        );
+        return false;
+    }
+    log::info!(
+        target: "terminal",
+        "{program} terminal: resize nudge ({}) {}x{} -> {}x{} -> {}x{}",
+        why.cause(),
+        current.map_or(0, |(_, cols)| cols),
+        current.map_or(0, |(rows, _)| rows),
+        nudge.cols,
+        nudge.rows,
+        target.cols,
+        target.rows
+    );
     for size in [nudge, target] {
         if let Err(error) = master.resize(size) {
             log::warn!(target: "terminal", "could not resize a reattached terminal: {error}");
         }
     }
+    current != Some((target.rows, target.cols))
 }
 
 /// Starts a task attempt's agent in its recorded working directory: the
@@ -3452,7 +4502,8 @@ fn repaint(master: &SharedMaster, rows: u16, cols: u16) {
 /// the directory inside it — a subdirectory when the attempt was prepared
 /// for one.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_tracked_session<R: tauri::Runtime>(
+#[cfg(feature = "gui")]
+pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
     cwd: &str,
@@ -3463,13 +4514,14 @@ pub(crate) fn spawn_tracked_session<R: tauri::Runtime>(
     args: Vec<String>,
     output: OutputSink,
     observer: Arc<dyn SessionObserver>,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 ) -> Result<TerminalSpawned, CommandError> {
     let events: Arc<dyn SessionEvents> = Arc::new(AppEvents::new(
         app,
         state.incidents.clone(),
         state.session_ledger.clone(),
     ));
-    spawn_at_with_hints(
+    spawn_at_with_isolation(
         state,
         Place::Task {
             cwd: cwd.to_owned(),
@@ -3487,6 +4539,7 @@ pub(crate) fn spawn_tracked_session<R: tauri::Runtime>(
             launcher: Some(launcher),
             ..Default::default()
         },
+        isolation,
     )
 }
 
@@ -3553,6 +4606,9 @@ pub struct SpawnRequest {
     /// persisting raw capability tokens to disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_hash_hex: Option<String>,
+    /// Optional runtime isolation specification (`Native` / `Contained` / `Container`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 }
 
 /// One session's lanes: its keystrokes and its resizes, each one thread in
@@ -3592,6 +4648,7 @@ pub(crate) fn is_session_id(id: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 fn spawn_session_inner<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -3622,6 +4679,7 @@ fn spawn_session_inner<R: tauri::Runtime>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 fn spawn_session_with_hints<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -3636,12 +4694,35 @@ fn spawn_session_with_hints<R: tauri::Runtime>(
     observer: Option<Arc<dyn SessionObserver>>,
     hints: session_ledger::SpawnHints,
 ) -> Result<TerminalSpawned, CommandError> {
+    spawn_session_with_isolation(
+        app, state, repo_path, start_dir, rows, cols, program, args, env, output, observer, hints,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
+fn spawn_session_with_isolation<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    repo_path: &str,
+    start_dir: Option<&str>,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    observer: Option<Arc<dyn SessionObserver>>,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+) -> Result<TerminalSpawned, CommandError> {
     let events: Arc<dyn SessionEvents> = Arc::new(AppEvents::new(
         app,
         state.incidents.clone(),
         state.session_ledger.clone(),
     ));
-    spawn_at_with_hints(
+    spawn_at_with_isolation(
         state,
         Place::Repo {
             repo_path: repo_path.to_owned(),
@@ -3657,6 +4738,7 @@ fn spawn_session_with_hints<R: tauri::Runtime>(
         observer,
         None,
         hints,
+        isolation,
     )
 }
 
@@ -3664,40 +4746,10 @@ fn spawn_session_with_hints<R: tauri::Runtime>(
 /// that need this process (the load governor's override is held here), the
 /// session id, the per-session capability token (`GITPULSE_SESSION_TOKEN`) and
 /// Option A lineage registration, and the ledger record once the session exists.
+/// `isolation` carries the posture the session runs under, `None` for a native
+/// spawn.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_at(
-    state: &TerminalSessions,
-    place: Place,
-    rows: u16,
-    cols: u16,
-    program: Option<String>,
-    args: Option<Vec<String>>,
-    env: Option<HashMap<String, String>>,
-    output: OutputSink,
-    events: Arc<dyn SessionEvents>,
-    observer: Option<Arc<dyn SessionObserver>>,
-    orchestrated: Option<orchestrate::ChildSpawnMeta>,
-) -> Result<TerminalSpawned, CommandError> {
-    spawn_at_with_hints(
-        state,
-        place,
-        rows,
-        cols,
-        program,
-        args,
-        env,
-        output,
-        events,
-        observer,
-        orchestrated,
-        session_ledger::SpawnHints::default(),
-    )
-}
-
-/// [`spawn_at`] with what the caller knows of the session's conversation, mode
-/// and reopened offer. The one place a session is recorded in the ledger.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_at_with_hints(
+pub(crate) fn spawn_at_with_isolation(
     state: &TerminalSessions,
     place: Place,
     rows: u16,
@@ -3710,6 +4762,7 @@ pub(crate) fn spawn_at_with_hints(
     observer: Option<Arc<dyn SessionObserver>>,
     orchestrated: Option<orchestrate::ChildSpawnMeta>,
     hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 ) -> Result<TerminalSpawned, CommandError> {
     let token = orchestrate::mint_session_token()?;
     let token_hash_hex = orchestrate::token_hash_hex(&token)?;
@@ -3727,9 +4780,10 @@ pub(crate) fn spawn_at_with_hints(
 
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
     let (repo, start) = place.resolve()?;
-    // An agent CLI is a launch the load governor may refuse under severe
-    // memory pressure; the user's own shell (no program) never is.
-    if program.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+    // An agent CLI or any orchestrated child is a launch the load governor may
+    // refuse under severe memory pressure; the user's own interactive shell
+    // (no program and not orchestrated) is never gated.
+    if program.as_deref().is_some_and(|p| !p.trim().is_empty()) || orchestrated.is_some() {
         crate::sysload::admit(crate::sysload::Site::PtySpawn, &repo.to_string_lossy())
             .map_err(|refused| refused.message())?;
     }
@@ -3770,6 +4824,11 @@ pub(crate) fn spawn_at_with_hints(
         ),
         None => (None, None, None),
     };
+    let posture = isolation
+        .as_ref()
+        .map_or(crate::isolation::policy::IsolationPosture::Native, |spec| {
+            spec.posture
+        });
     state.orchestration.register_session(
         &session_id,
         &token,
@@ -3782,6 +4841,9 @@ pub(crate) fn spawn_at_with_hints(
         orchestrated,
     )?;
     state.orchestration.bind_identity(&session_id, identity);
+    state
+        .orchestration
+        .set_session_isolation_posture(&session_id, posture);
 
     let request = SpawnRequest {
         session_id: session_id.clone(),
@@ -3796,6 +4858,7 @@ pub(crate) fn spawn_at_with_hints(
         child_launcher,
         child_title,
         token_hash_hex: Some(token_hash_hex),
+        isolation,
     };
     let ledger = (
         request
@@ -3961,6 +5024,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         child_launcher,
         child_title,
         token_hash_hex,
+        isolation,
     } = request;
     if !is_session_id(&session_id) {
         return Err("Invalid terminal session id".into());
@@ -4005,7 +5069,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // shell.
     let is_default_shell = requested.is_none();
     let shell = requested.unwrap_or_else(default_shell);
-    let PtyCommand { mut cmd, resolved } = build_pty_command(
+    let inner_pty = build_pty_command(
         &shell,
         is_default_shell,
         args.as_deref(),
@@ -4013,12 +5077,219 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         &start,
         &PtyEnv::from_process(),
     );
-    shell_integration::apply_to_default_shell(
-        &mut cmd,
-        &resolved,
-        is_default_shell,
-        args.as_ref().is_some_and(|a| !a.is_empty()),
-    );
+    let resolved = inner_pty.resolved;
+    let isolation_posture = isolation
+        .as_ref()
+        .map_or(crate::isolation::policy::IsolationPosture::Native, |spec| {
+            spec.posture
+        });
+    let mut container_lane: Option<Arc<ContainerLaneGuard>> = None;
+    let mut os_sandbox_proxy: Option<Arc<ProxyThreadGuard>> = None;
+    // Judged from the spec as launched: the OS sandbox branch replaces it once
+    // it knows the proxy it started.
+    let mut effective_isolation = isolation
+        .as_ref()
+        .map(crate::isolation::policy::IsolationSpawnSpec::effective);
+    let mut cmd = if let Some(ref spec) = isolation {
+        if spec.owner.is_waylode_os_sandbox() {
+            // ONLY Waylode-owned OS sandbox targets (`grok` / raw shells) wrap here;
+            // provider-owned sandboxes (`codex`, `claude`, `agy`) never double-sandbox.
+            let mut effective_spec = spec.clone();
+            let mut proxy_url_override: Option<String> = None;
+            if effective_spec.starts_egress_proxy() {
+                let secrets = collect_proxy_secrets(&effective_spec.egress, env.as_ref());
+                let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()?;
+                let proxy = spawn_egress_proxy_thread(
+                    effective_spec.egress.clone(),
+                    secrets,
+                    proxy_auth_token.clone(),
+                )
+                .map_err(CommandError::plain)?;
+                proxy_url_override =
+                    Some(format!("http://waylode:{proxy_auth_token}@{}", proxy.addr));
+                effective_spec.egress_proxy_addr = Some(proxy.addr);
+                os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
+            }
+            effective_isolation = Some(effective_spec.effective());
+            prepare_os_sandbox_pty_command(
+                &resolved,
+                is_default_shell,
+                args.as_deref(),
+                env.as_ref(),
+                &start,
+                &effective_spec,
+                proxy_url_override.as_deref(),
+            )
+            .map_err(CommandError::plain)?
+        } else if spec.posture == crate::isolation::policy::IsolationPosture::Container {
+            let audit = crate::isolation::devcontainer::audit_devcontainer_in_repo(&repo, true)
+                .map_err(CommandError::plain)?;
+            if audit.found && !audit.admitted {
+                return Err(CommandError::plain(
+                    "devcontainer configuration rejected by hardened isolation policy",
+                ));
+            }
+            let image = resolve_container_image(
+                &audit,
+                is_default_shell,
+                spec.provider.as_deref(),
+                &resolved,
+            )
+            .map_err(CommandError::plain)?;
+            let backend = crate::isolation::backend::select_backend(spec.runtime)
+                .map_err(CommandError::plain)?;
+            let lane_id = spec.lane_id.clone().unwrap_or_else(|| session_id.clone());
+            let active_containers = engine
+                .lock_sessions()
+                .values()
+                .filter(|entry| entry.container_lane.is_some())
+                .count();
+            let limits =
+                crate::sysload::container_lane_memory_budget(&spec.limits, active_containers + 1);
+            let repo_hash = crate::isolation::backend::short_repo_hash(&repo.to_string_lossy());
+
+            // Option A container git boundary (#27): validate lane branch BEFORE touching
+            // directories and place clones outside sandboxed `$TMPDIR`.
+            let lane_branch = format!("waylode-lane/{lane_id}");
+            if !crate::isolation::git_boundary::is_safe_lane_branch(&lane_branch) {
+                return Err(CommandError::plain(format!(
+                    "refusing unsafe container lane branch '{lane_branch}'"
+                )));
+            }
+            let lane_root = crate::isolation::git_boundary::default_container_lane_root(&lane_id);
+            let clone_dir = lane_root.join("workspace");
+            if clone_dir.exists() {
+                return Err(CommandError::plain(format!(
+                    "container lane workspace '{}' already exists; resolve or remove it before reusing lane '{lane_id}'",
+                    clone_dir.display()
+                )));
+            }
+            std::fs::create_dir_all(&lane_root).map_err(|e| {
+                CommandError::plain(format!("failed to create container lane dir: {e}"))
+            })?;
+            let isolated_git = match crate::isolation::git_boundary::prepare_isolated_shallow_clone(
+                &repo,
+                &clone_dir,
+                &lane_branch,
+            ) {
+                Ok(lane) => lane,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&lane_root);
+                    return Err(CommandError::plain(err));
+                }
+            };
+
+            let git_common_dir = spec
+                .git_common_dir
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    crate::isolation::provider_sandbox::detect_git_common_dir_best_effort(&repo)
+                });
+
+            let mut proxy_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
+            let mut egress_proxy_addr = spec.egress_proxy_addr.clone();
+            let mut container_env: HashMap<String, String> = HashMap::new();
+            if spec.starts_egress_proxy() {
+                let secrets = collect_proxy_secrets(&spec.egress, env.as_ref());
+                let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()
+                    .inspect_err(|_| {
+                        let _ = std::fs::remove_dir_all(&lane_root);
+                    })?;
+                let proxy = match spawn_egress_proxy_thread(
+                    spec.egress.clone(),
+                    secrets,
+                    proxy_auth_token.clone(),
+                ) {
+                    Ok(proxy) => proxy,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&lane_root);
+                        return Err(CommandError::plain(err));
+                    }
+                };
+                let gateway_url = format!(
+                    "http://waylode:{}@{}",
+                    proxy_auth_token,
+                    proxy.addr.replace("127.0.0.1", "host.docker.internal")
+                );
+                container_env = crate::isolation::egress_proxy::sanitized_child_env(
+                    &[],
+                    &spec.egress,
+                    &gateway_url,
+                );
+                egress_proxy_addr = Some(proxy.addr);
+                proxy_shutdown = Some(proxy.shutdown);
+            }
+
+            if let Err(err) =
+                backend.start_lane(&crate::isolation::backend::ContainerLaunchConfig {
+                    lane_id: lane_id.clone(),
+                    boot_id: crate::isolation::reconcile::current_boot_id().to_owned(),
+                    repo_hash,
+                    image,
+                    workspace_host_path: isolated_git.clone_dir.clone(),
+                    git_common_dir,
+                    limits,
+                    egress: spec.egress.clone(),
+                    egress_proxy_addr,
+                    env: container_env,
+                    command: vec!["sleep".to_owned(), "infinity".to_owned()],
+                    extra_ro_mounts: Vec::new(),
+                    use_linux_named_caches: true,
+                })
+            {
+                if let Some(tx) = proxy_shutdown {
+                    let _ = tx.send(());
+                }
+                let _ = std::fs::remove_dir_all(&lane_root);
+                return Err(CommandError::plain(err));
+            }
+            container_lane = Some(Arc::new(ContainerLaneGuard::new(ContainerLaneState {
+                runtime: backend.kind(),
+                lane_id: lane_id.clone(),
+                isolated_git,
+                lane_root,
+                proxy_shutdown,
+                preserve_on_drop: false,
+            })));
+            let cli = backend.kind().cli_binary().unwrap_or("docker");
+            let cname = crate::isolation::backend::container_name_for_lane(&lane_id);
+            let inner_prog = if is_default_shell {
+                "/bin/sh".to_owned()
+            } else {
+                spec.provider.clone().unwrap_or_else(|| shell.clone())
+            };
+            let mut exec_args = vec![
+                "exec".to_owned(),
+                "-i".to_owned(),
+                "-t".to_owned(),
+                cname,
+                inner_prog,
+            ];
+            exec_args.extend(args.as_deref().unwrap_or_default().iter().cloned());
+            build_pty_command(
+                cli,
+                false,
+                Some(&exec_args),
+                env.as_ref(),
+                &start,
+                &PtyEnv::from_process(),
+            )
+            .cmd
+        } else {
+            inner_pty.cmd
+        }
+    } else {
+        inner_pty.cmd
+    };
+    if container_lane.is_none() {
+        shell_integration::apply_to_default_shell(
+            &mut cmd,
+            &resolved,
+            is_default_shell,
+            args.as_ref().is_some_and(|a| !a.is_empty()),
+        );
+    }
     if cfg!(windows) {
         if let Some(refusal) = batch_reparse_refusal(&resolved, args.as_deref().unwrap_or_default())
         {
@@ -4153,6 +5424,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let child = match spawn_result {
         Ok(child) => child,
         Err(reason) => {
+            if let Some(ref lane) = container_lane {
+                lane.stop();
+            }
+            if let Some(ref proxy) = os_sandbox_proxy {
+                proxy.stop();
+            }
             if let Some(observer) = &observer {
                 observer.spawn_failed(&session_id, reason.message());
             }
@@ -4180,6 +5457,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let wakeups = Arc::new(AtomicU64::new(0));
     let output_slot = Arc::new(OutputSlot::new(output));
     let hidden = Arc::new(AtomicBool::new(false));
+    let output_messages = Arc::new(OutputMessageCounters::default());
     let master: SharedMaster = Arc::new(Mutex::new(Some(pair.master)));
     #[cfg(windows)]
     close_console_when_the_shell_exits(&session_id, &child, &master);
@@ -4207,12 +5485,14 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         wakeups: wakeups.clone(),
         output: output_slot.clone(),
         hidden: hidden.clone(),
+        output_messages: output_messages.clone(),
         closing: closing.clone(),
         tracked_run: run_id.clone(),
         spawned: TerminalSpawned {
             id: session_id.clone(),
             shell: resolved.clone(),
             cwd: start.to_string_lossy().into_owned(),
+            isolation: effective_isolation.clone(),
         },
         repo: repo.clone(),
         input,
@@ -4222,10 +5502,17 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         telemetry: telemetry.clone(),
         rows: Arc::new(AtomicU16::new(size.rows)),
         cols: Arc::new(AtomicU16::new(size.cols)),
+        size_mark: ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .size_mark(),
         parent_session_id,
         child_launcher,
         child_title,
         token_hash_hex,
+        isolation_posture,
+        container_lane: container_lane.clone(),
+        os_sandbox_proxy: os_sandbox_proxy.clone(),
         last_output_ms: last_output_ms.clone(),
     };
 
@@ -4239,6 +5526,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             if let Err(error) = terminate_pty_child(&child, &master, &closing) {
                 log::error!(target: "terminal", "could not stop a duplicate session: {error}");
             }
+            if let Some(ref lane) = container_lane {
+                lane.stop();
+            }
+            if let Some(ref proxy) = os_sandbox_proxy {
+                proxy.stop();
+            }
             return Err(format!("Terminal session '{session_id}' already exists").into());
         }
         guard.insert(session_id.clone(), entry);
@@ -4247,6 +5540,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // Reader thread: streams output to the session's view through its output sink.
     let thread_events = events.clone();
     let thread_ring = ring.clone();
+    let thread_message_stats = output_messages.clone();
     let thread_orchestration = engine.orchestration.clone();
     let sid_for_thread = session_id.clone();
     let sid_for_exit = session_id.clone();
@@ -4299,6 +5593,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             });
         });
 
+    #[cfg(unix)]
+    let watcher = {
+        let (child, master, closing) = (child.clone(), master.clone(), closing.clone());
+        watcher.with_foreground_probe(move || foreground_agent_now(&child, &master, &closing))
+    };
+
     let slot = SessionSlot {
         sessions: engine.sessions.clone(),
         id: session_id.clone(),
@@ -4332,6 +5632,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // handled here and never ends it.
             let mut deliver = |data: &[u8], failure: &mut Option<String>| {
                 let n = data.len();
+                thread_message_stats.record(n);
                 let stall = if hidden.load(Ordering::Relaxed) {
                     Duration::from_millis(
                         output_stall_ms
@@ -4382,7 +5683,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                             emit_failing = false;
                             if resumed {
                                 log::info!(target: "terminal", "{program_for_log} terminal: view caught up; output resumed");
-                                repaint_current(&thread_master);
+                                repaint_current(&thread_master, &program_for_log);
                             }
                         }
                         // A failed send is the view's trouble (its page is
@@ -4424,13 +5725,38 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             };
             // Sends what has been gathered, unless the session is being torn
             // down: then the bytes are only drained, as `dead_flag` always did.
+            // Where DEC 2026 blocks open and close in what is gathered: a
+            // visible session does not send a message that ends inside one.
+            #[cfg(unix)]
+            let mut sync = sync_scan::SyncScan::new(Instant::now());
             macro_rules! flush {
                 () => {
                     if filled > 0 && !dead_flag.load(Ordering::Relaxed) {
                         deliver(&buf[..filled], &mut failure);
                     }
+                    #[cfg(unix)]
+                    sync.consumed(filled);
                     filled = 0;
                 };
+            }
+            // Sends the first `cut` gathered bytes (the frames that are whole)
+            // and keeps the rest, an open block, to be sent with its closer.
+            #[cfg(unix)]
+            macro_rules! flush_prefix {
+                ($cut:expr) => {{
+                    let cut: usize = $cut;
+                    if cut >= filled {
+                        flush!();
+                    } else if cut > 0 {
+                        if !dead_flag.load(Ordering::Relaxed) {
+                            deliver(&buf[..cut], &mut failure);
+                        }
+                        buf.copy_within(cut..filled, 0);
+                        filled -= cut;
+                        sync.consumed(cut);
+                        gathering_since = Instant::now();
+                    }
+                }};
             }
             // A panic anywhere in the loop (the scanner, an event listener) is
             // contained here: the thread must not end with the child alive and
@@ -4455,11 +5781,15 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if filled == 0 {
                             gathering_since = Instant::now();
                         }
+                        #[cfg(unix)]
+                        sync.feed(&buf[filled..filled + n], filled, Instant::now());
                         filled += n;
                         // On close, drain kernel output until EOF. Leaving a
                         // full tty queue undrained can prevent a killed writer
                         // from completing on macOS, stranding its process slot.
                         if dead_flag.load(Ordering::Relaxed) {
+                            #[cfg(unix)]
+                            sync.consumed(filled);
                             filled = 0;
                             continue;
                         }
@@ -4470,8 +5800,30 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         // has been gathered once the tty is dry. Off Unix the
                         // read blocks and never says WouldBlock, so each read
                         // is its own message there.
+                        //
+                        // A visible session's message does not end inside an
+                        // open DEC 2026 block: the whole frames before it go
+                        // and the open one waits for its closer (at most
+                        // `SYNC_MAX_HOLD`). A full buffer with no whole frame
+                        // in it is sent as it is: a message is never larger
+                        // than `OUTPUT_CHUNK_BYTES`.
                         if filled == buf.len() || cfg!(not(unix)) {
-                            flush!();
+                            #[cfg(unix)]
+                            {
+                                let cut = if hidden.load(Ordering::Relaxed) {
+                                    filled
+                                } else {
+                                    match sync.sendable(filled, Instant::now()) {
+                                        0 => filled,
+                                        whole => whole,
+                                    }
+                                };
+                                flush_prefix!(cut);
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                flush!();
+                            }
                         } else {
                             // A stream that never goes dry still reaches the
                             // view this often: a visible one at frame rate, a
@@ -4482,7 +5834,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                 if held >= GATHER_MAX_HOLD
                                     && !(held < HIDDEN_MAX_HOLD && hidden.load(Ordering::Relaxed))
                                 {
-                                    flush!();
+                                    let cut = if hidden.load(Ordering::Relaxed) {
+                                        filled
+                                    } else {
+                                        sync.sendable(filled, Instant::now())
+                                    };
+                                    flush_prefix!(cut);
                                 }
                             }
                         }
@@ -4499,6 +5856,32 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if filled > 0 {
                             let held = gathering_since.elapsed();
                             let hidden = hidden.load(Ordering::Relaxed);
+                            // A visible session with a DEC 2026 block open
+                            // sends the frames that are whole and waits for
+                            // the closer, bounded by `SYNC_MAX_HOLD`; what
+                            // follows the closer is gathered as usual.
+                            #[cfg(unix)]
+                            if !hidden {
+                                let now = Instant::now();
+                                if sync.holding(now) {
+                                    // The frames before the open block keep
+                                    // gathering for `GATHER_MAX_HOLD` like any
+                                    // other output, then go without it.
+                                    let mut wait = sync.hold_remaining(now);
+                                    if held >= GATHER_MAX_HOLD {
+                                        flush_prefix!(sync.sendable(filled, now));
+                                    } else {
+                                        wait = wait.min(GATHER_MAX_HOLD - held);
+                                    }
+                                    if matches!(
+                                        input::wait_for_output_within(reader_fd, wait),
+                                        Ok(true)
+                                    ) || sync.holding(Instant::now())
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
                             let (limit, quiet) = if hidden {
                                 (HIDDEN_MAX_HOLD, HIDDEN_MAX_HOLD)
                             } else if filled >= GATHER_MIN_BYTES {
@@ -4507,11 +5890,25 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                 (Duration::ZERO, Duration::ZERO)
                             };
                             if held < limit {
-                                let wait = quiet.min(limit - held);
-                                if matches!(
-                                    input::wait_for_output_within(reader_fd, wait),
-                                    Ok(true)
-                                ) {
+                                let mut wait = quiet.min(limit - held);
+                                // A hidden hold is waited out in slices: the
+                                // tab may be shown meanwhile, and nothing
+                                // else wakes this thread for that. Only while
+                                // a hold is in progress, so an idle session
+                                // adds no wakeups.
+                                if hidden {
+                                    wait = wait.min(HIDDEN_WAKE_SLICE);
+                                }
+                                let heard = input::wait_for_output_within(reader_fd, wait);
+                                if hidden {
+                                    wakeups.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if matches!(heard, Ok(true)) {
+                                    continue;
+                                }
+                                if hidden && gathering_since.elapsed() < limit {
+                                    // The next pass re-reads the flag: a tab
+                                    // that is on screen now sends what it has.
                                     continue;
                                 }
                             }
@@ -4662,10 +6059,18 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         }
                     }
                     drop(reservation.take());
-                    sessions_map
+                    let removed_entry = sessions_map
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&sid_for_exit);
+                    if let Some(entry) = removed_entry {
+                        if let Some(lane) = entry.container_lane {
+                            lane.stop();
+                        }
+                        if let Some(proxy) = entry.os_sandbox_proxy {
+                            proxy.stop();
+                        }
+                    }
                     thread_orchestration.mark_ended(&sid_for_exit, payload.exit_code);
                     // After the last byte, before the exit: the page delivers
                     // channel messages in order, but an exit is an event and
@@ -4685,9 +6090,18 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         },
     );
     if let Err(e) = reader_thread {
-        let mut guard = engine.lock_sessions();
-        guard.remove(&session_id);
-        drop(guard);
+        let removed = {
+            let mut guard = engine.lock_sessions();
+            guard.remove(&session_id)
+        };
+        if let Some(entry) = removed {
+            if let Some(lane) = entry.container_lane {
+                lane.stop();
+            }
+            if let Some(proxy) = entry.os_sandbox_proxy {
+                proxy.stop();
+            }
+        }
         dead.store(true, Ordering::SeqCst);
         terminate_pty_child(&child, &master, &closing)?;
         let exit = child
@@ -4715,6 +6129,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // Where the process started, the same value the session entry
             // holds.
             cwd: start.to_string_lossy().into_owned(),
+            isolation: effective_isolation,
         },
         #[cfg(unix)]
         process: identity,
@@ -4807,7 +6222,7 @@ pub fn write_to_session(
 /// clicks `[Deliver]` (or when the 5-invariant quiescent auto-wake fires).
 /// `agy`'s `PreInvocation` hook (`gitpulse-hook peer-inbox`) then atomically
 /// claims and injects the pending `<gitpulse-peer-message>` envelope.
-pub const PEER_WAKE_PROMPT: &str = "Process pending GitPulse peer inbox message.\r";
+pub const PEER_WAKE_PROMPT: &str = "Process pending Waylode peer inbox message.\r";
 
 /// Whether `process_name` names the Antigravity CLI (`agy`) in a terminal's
 /// foreground. Shells (`zsh`, `bash`, `sh`) and editors (`vim`) return `false`
@@ -4833,18 +6248,23 @@ pub(crate) fn deliver_peer_wake_with_mailbox(
     {
         return Ok(false);
     }
+    if !state.orchestration.can_deliver_peer_wake(session_id) {
+        return Ok(false);
+    }
     #[cfg(unix)]
     {
-        let context = state.host.context(session_id)?;
+        let context = foreground_fast(state, session_id)?;
         if !is_agy_foreground_process(context.process.as_deref()) {
             return Err(format!(
                 "Antigravity (`agy`) is not the foreground process in this terminal (found {}).",
                 context.process.as_deref().unwrap_or("unknown")
             ));
         }
-        state
-            .host
-            .write_blocking(session_id, PEER_WAKE_PROMPT.as_bytes())?;
+        state.host.write_blocking_with_origin(
+            session_id,
+            PEER_WAKE_PROMPT.as_bytes(),
+            InputOrigin::PeerWake,
+        )?;
         Ok(true)
     }
     #[cfg(not(unix))]
@@ -4897,6 +6317,15 @@ pub(crate) fn write_input(
     session_id: &str,
     data: &[u8],
 ) -> Result<(), String> {
+    write_input_with_origin(state, session_id, data, InputOrigin::Human)
+}
+
+pub(crate) fn write_input_with_origin(
+    state: &TerminalSessions,
+    session_id: &str,
+    data: &[u8],
+    origin: InputOrigin,
+) -> Result<(), String> {
     #[cfg(unix)]
     {
         if data.len() > MAX_PTY_INPUT_BYTES {
@@ -4905,11 +6334,17 @@ pub(crate) fn write_input(
                 data.len()
             ));
         }
-        state.host.write_blocking(session_id, data)
+        state
+            .host
+            .write_blocking_with_origin(session_id, data, origin)
     }
     #[cfg(not(unix))]
     {
-        engine_write_pty_bytes(&state.engine, session_id, data)
+        engine_write_pty_bytes_with_origin(&state.engine, session_id, data, origin)?;
+        state
+            .orchestration
+            .note_input_with_origin(session_id, data, origin);
+        Ok(())
     }
 }
 
@@ -4978,6 +6413,15 @@ pub(in crate::terminal) fn engine_write_pty_bytes(
     session_id: &str,
     data: &[u8],
 ) -> Result<(), String> {
+    engine_write_pty_bytes_with_origin(engine, session_id, data, InputOrigin::Human)
+}
+
+pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
+    engine: &Engine,
+    session_id: &str,
+    data: &[u8],
+    origin: InputOrigin,
+) -> Result<(), String> {
     if data.len() > MAX_PTY_INPUT_BYTES {
         return Err(format!(
             "Terminal input is {} bytes; the per-write limit is {MAX_PTY_INPUT_BYTES}",
@@ -4998,9 +6442,9 @@ pub(in crate::terminal) fn engine_write_pty_bytes(
             .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?
     };
     note_erase_input(data);
-    // Whatever the keystrokes do, a dialog they answer is no longer open; the
-    // session's watcher says so when the agent next draws (`resolve_answered_prompt`).
-    if input_answers_prompt(data) {
+    // Only human keystrokes dismiss a standing permission dialog; agent/peer
+    // writes are already refused while one is open and must never clear it.
+    if origin == InputOrigin::Human && input_answers_prompt(data) {
         let (lock, cvar) = &*telemetry;
         if clear_agent_prompt(
             &mut lock
@@ -5061,7 +6505,7 @@ pub(in crate::terminal) fn engine_resize_session(
 ) -> Result<(), String> {
     // The map is let go before the master is waited for: one session's busy
     // master must not stall list, write, kill and attach for all the others.
-    let (master, entry_rows, entry_cols) = engine
+    let (master, entry_rows, entry_cols, entry_mark) = engine
         .lock_sessions()
         .get(session_id)
         .map(|session| {
@@ -5069,6 +6513,7 @@ pub(in crate::terminal) fn engine_resize_session(
                 session.master.clone(),
                 session.rows.clone(),
                 session.cols.clone(),
+                session.size_mark.clone(),
             )
         })
         .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?;
@@ -5083,6 +6528,11 @@ pub(in crate::terminal) fn engine_resize_session(
             .resize(size)
     };
     resized.map_err(|e| format!("Failed to resize terminal: {e}"))?;
+    if entry_rows.load(Ordering::Acquire) != size.rows
+        || entry_cols.load(Ordering::Acquire) != size.cols
+    {
+        entry_mark.note_resize();
+    }
     entry_rows.store(size.rows, Ordering::Release);
     entry_cols.store(size.cols, Ordering::Release);
     engine.orchestration.resize(session_id, rows, cols);
@@ -5343,6 +6793,7 @@ pub fn kill_session_as(
     {
         engine_kill_session(&state.engine, session_id)?;
     }
+    state.orchestration.mark_ended(session_id, None);
     Ok(KillOutcome::Killed)
 }
 
@@ -5970,7 +7421,7 @@ fn run_terminal_inner(
 /// the review gate and the ledger's action names match the literal `git`, so
 /// the raw spelling would be gated but read as a non-git command by both. The
 /// program that is spawned stays the one the caller named.
-fn judged_argv<'a>(args: &[&'a str], is_git: bool) -> Vec<&'a str> {
+pub(crate) fn judged_argv<'a>(args: &[&'a str], is_git: bool) -> Vec<&'a str> {
     let mut judged = args.to_vec();
     if is_git {
         if let Some(program) = judged.first_mut() {
@@ -5980,7 +7431,7 @@ fn judged_argv<'a>(args: &[&'a str], is_git: bool) -> Vec<&'a str> {
     judged
 }
 
-fn validate_argv_bounds(args: &[String]) -> Result<(), String> {
+pub(crate) fn validate_argv_bounds(args: &[String]) -> Result<(), String> {
     if args.len() > TERMINAL_ARG_COUNT_CAP {
         return Err(format!(
             "Command has {} arguments; the limit is {TERMINAL_ARG_COUNT_CAP}",
@@ -6022,7 +7473,7 @@ pub(crate) fn normalized_program(program: &str) -> String {
 /// accepted, folded by [`normalized_program`] (lower-case, `.exe`/`.cmd`/`.bat`
 /// stripped), so `git`, `/usr/bin/GIT`, `C:\Git\bin\git.exe` and `git.cmd` all
 /// are.
-fn is_git_program(program: &str) -> bool {
+pub(crate) fn is_git_program(program: &str) -> bool {
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     // Windows resolves `git.` and `git ` to `git.exe`, so trailing dots and
     // spaces are not part of the name. Unix has no such rule; gating there is
@@ -6933,6 +8384,19 @@ mod tests {
     use tempfile::TempDir;
 
     #[cfg(unix)]
+    mod ack_cost;
+    #[cfg(unix)]
+    mod adopt;
+    #[cfg(unix)]
+    mod gather;
+    #[cfg(unix)]
+    mod hidden_stall;
+    #[cfg(unix)]
+    mod nudge;
+    #[cfg(unix)]
+    mod wake;
+
+    #[cfg(unix)]
     const BASE64_STANDARD: base64::engine::general_purpose::GeneralPurpose =
         base64::engine::general_purpose::STANDARD;
 
@@ -7374,6 +8838,164 @@ mod tests {
         assert_eq!(detach_all(&state), 0);
     }
 
+    fn allowlist_spawn_spec(
+        owner: crate::isolation::policy::SandboxOwner,
+        repo: &std::path::Path,
+    ) -> crate::isolation::policy::IsolationSpawnSpec {
+        use crate::isolation::policy::{EgressMode, EgressPolicy, IsolationPosture};
+        crate::isolation::policy::IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner,
+            runtime: Default::default(),
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.example.com".into()],
+                ..Default::default()
+            },
+            limits: Default::default(),
+            repo_root: Some(repo.to_string_lossy().into_owned()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![repo.to_string_lossy().into_owned()],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: None,
+            egress_proxy_addr: None,
+            degraded_reason: None,
+        }
+    }
+
+    /// O1: the isolation a session reports is what it runs under, not what was
+    /// asked for, and a later attach (a reloaded page) reports the same. A
+    /// codex session asked for an Allowlist runs with open egress: codex
+    /// enforces no domain allowlist and nothing else blocks direct connections.
+    #[cfg(unix)]
+    #[test]
+    fn a_spawned_session_reports_and_reattaches_with_its_effective_isolation() {
+        use crate::isolation::policy::{EgressMode, SandboxOwner};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        init_test_repo(&repo);
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_session_recorded_isolated(
+            app.handle(),
+            &state,
+            repo.to_str().unwrap(),
+            None,
+            24,
+            80,
+            Some("/bin/sleep".into()),
+            Some(vec!["30".into()]),
+            None,
+            discard(),
+            session_ledger::SpawnHints::default(),
+            Some(allowlist_spawn_spec(SandboxOwner::ProviderCodex, &repo)),
+        )
+        .unwrap();
+        let reported = spawned
+            .isolation
+            .clone()
+            .expect("an isolated spawn reports its isolation");
+        assert_eq!(reported.owner, SandboxOwner::ProviderCodex);
+        assert_eq!(reported.egress_mode, EgressMode::Open, "{reported:?}");
+        assert!(reported
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("Network allowlist not enforced: ")));
+
+        assert_eq!(detach_all(&state), 1);
+        let shown = attach_session(&state, &spawned.id, 24, 80, discard()).unwrap();
+        assert_eq!(
+            shown.isolation,
+            Some(reported),
+            "attach hands back the same isolation"
+        );
+
+        let native = spawn_session_inner(
+            app.handle(),
+            &state,
+            repo.to_str().unwrap(),
+            None,
+            24,
+            80,
+            Some("/bin/sleep".into()),
+            Some(vec!["30".into()]),
+            None,
+            discard(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            native.isolation, None,
+            "a session without isolation claims none"
+        );
+
+        let listed = list_sessions(&state).unwrap();
+        let listed_isolation = |id: &str| {
+            listed
+                .iter()
+                .find(|item| item.id == id)
+                .unwrap_or_else(|| panic!("{id} is listed"))
+                .isolation
+                .clone()
+        };
+        assert_eq!(
+            listed_isolation(&spawned.id),
+            spawned.isolation,
+            "the listing carries the isolation the spawn reported"
+        );
+        assert_eq!(
+            listed_isolation(&native.id),
+            None,
+            "the listing claims no isolation for a session started without it"
+        );
+
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
+        kill_session(&state, &native.id, KillOrigin::Unspecified).unwrap();
+    }
+
+    /// O1: a Seatbelt Allowlist session starts its own egress proxy, and the
+    /// isolation it reports is judged after that, so it is the enforced
+    /// Allowlist and not the "no proxy" degradation the spec alone would show.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_seatbelt_allowlist_session_reports_the_allowlist_its_proxy_enforces() {
+        use crate::isolation::policy::{EgressMode, SandboxOwner};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        init_test_repo(&repo);
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let state = TerminalSessions::default();
+        let spec = allowlist_spawn_spec(SandboxOwner::WaylodeSeatbelt, &repo);
+        assert_eq!(
+            spec.effective().egress_mode,
+            EgressMode::Open,
+            "before the spawn starts a proxy, the spec alone is unconfined"
+        );
+        let spawned = spawn_session_recorded_isolated(
+            app.handle(),
+            &state,
+            repo.to_str().unwrap(),
+            None,
+            24,
+            80,
+            Some("/bin/sleep".into()),
+            Some(vec!["30".into()]),
+            None,
+            discard(),
+            session_ledger::SpawnHints::default(),
+            Some(spec),
+        )
+        .unwrap();
+        let reported = spawned.isolation.clone().expect("isolated spawn reports");
+        assert_eq!(reported.egress_mode, EgressMode::Allowlist, "{reported:?}");
+        assert_eq!(reported.degraded_reason, None);
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
+    }
+
     /// S2-11's other half: a program that never repaints (a shell prompt, a
     /// test run) printing a little while detached comes back with exactly
     /// that, in order, and with no "not kept" notice, because nothing was lost.
@@ -7564,6 +9186,7 @@ mod tests {
                 child_launcher: None,
                 child_title: None,
                 token_hash_hex: None,
+                isolation: None,
             },
             sink,
             events,
@@ -10874,12 +12497,15 @@ mod tests {
     #[test]
     fn a_watcher_turns_an_agent_bell_into_a_notice_and_a_shell_bell_into_a_flagged_one() {
         let agent_events = Arc::new(RecordedEvents::default());
+        // Claude holds the foreground, as it does when it rings: a notice read
+        // off an agent tab names the agent only then (spec 004 T-41).
         let mut agent = SessionWatcher::new(
             "term-1",
             "/opt/homebrew/bin/claude",
             std::path::Path::new("/w/x"),
             agent_events.clone(),
-        );
+        )
+        .with_foreground_probe(|| Some(Some("claude")));
         assert!(agent.is_agent);
         assert_eq!(agent.label, "Claude Code");
         assert_eq!(agent.place.as_deref(), Some("x"));
@@ -10955,6 +12581,202 @@ mod tests {
         assert_eq!(notices[0].event, Some("agent_needs_input"));
         assert!(notices[0].is_agent);
         assert_eq!(notices[0].detail.as_deref(), Some("Approve migration?"));
+    }
+
+    /// Spec 004 [T-41]: an `OSC 7501` status names the tab's agent only when
+    /// a local agent CLI holds the foreground. Before, a `claude` tab's
+    /// notice said "Claude Code" whatever wrote the bytes (a shell that had
+    /// `ssh`ed to another host included).
+    #[test]
+    fn osc7501_from_an_agent_tab_is_labelled_by_its_foreground_not_its_launcher() {
+        let run = |probe: Option<Option<Option<&'static str>>>| {
+            let events = Arc::new(RecordedEvents::default());
+            let mut watcher = SessionWatcher::new(
+                "term-41",
+                "/usr/local/bin/claude",
+                std::path::Path::new("/w/repo"),
+                events.clone(),
+            );
+            if let Some(answer) = probe {
+                watcher = watcher.with_foreground_probe(move || answer);
+            }
+            watcher.observe(b"\x1b]7501;blocked;Approve migration?\x07");
+            let notices = events.notices.lock().unwrap().clone();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert_eq!(notices[0].event, Some("agent_needs_input"));
+            notices[0].label.clone()
+        };
+        // Nothing wired to read the foreground: nothing verifies the sender.
+        assert_eq!(run(None), NOT_LOCAL_AGENT_LABEL);
+        // The foreground could not be read without waiting.
+        assert_eq!(run(Some(None)), NOT_LOCAL_AGENT_LABEL);
+        // Something that is not an agent (`ssh`, a script) holds it.
+        assert_eq!(run(Some(Some(None))), NOT_LOCAL_AGENT_LABEL);
+        // A local agent CLI holds it: the launcher's name stands.
+        assert_eq!(run(Some(Some(Some("claude")))), "Claude Code");
+    }
+
+    /// The probe the reader thread is wired with, against a real PTY: a
+    /// program that is not an agent reads as such, a close under way and a
+    /// lock held elsewhere read as "could not tell", and the held lock costs at
+    /// most its budget, never a wait.
+    #[cfg(unix)]
+    #[test]
+    fn the_foreground_probe_reads_a_real_pty_and_never_waits_on_a_held_lock() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let mut command = CommandBuilder::new("/bin/sleep");
+        command.arg("30");
+        let child: Mutex<Box<dyn Child + Send + Sync>> =
+            Mutex::new(pair.slave.spawn_command(command).expect("spawn sleep"));
+        let master: SharedMaster = Arc::new(Mutex::new(Some(pair.master)));
+        let closing = AtomicUsize::new(0);
+
+        assert_eq!(
+            foreground_agent_now(&child, &master, &closing),
+            Some(None),
+            "sleep holds the foreground and is not an agent"
+        );
+
+        let held = child.lock().unwrap();
+        let started = Instant::now();
+        assert_eq!(foreground_agent_now(&child, &master, &closing), None);
+        assert!(
+            started.elapsed() < FOREGROUND_LOCK_BUDGET * 20,
+            "waited {:?} on a held lock",
+            started.elapsed()
+        );
+        drop(held);
+
+        closing.store(1, Ordering::SeqCst);
+        assert_eq!(foreground_agent_now(&child, &master, &closing), None);
+
+        let mut child = child.into_inner().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn osc7501_labels_read_the_foreground_at_most_once_per_interval() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let events = Arc::new(RecordedEvents::default());
+        let mut watcher = SessionWatcher::new(
+            "term-41b",
+            "/usr/local/bin/claude",
+            std::path::Path::new("/w/repo"),
+            events.clone(),
+        )
+        .with_foreground_probe(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(None)
+        });
+        let started = Instant::now();
+        for i in 0..50 {
+            watcher.observe(if i % 2 == 0 {
+                b"\x1b]7501;blocked;A\x07".as_slice()
+            } else {
+                b"\x1b]7501;working;B\x07".as_slice()
+            });
+        }
+        // One read per interval at most, however slow a loaded host makes the
+        // loop: never one per status.
+        let windows = 1 + started.elapsed().as_millis() / FOREGROUND_PROBE_MIN_INTERVAL.as_millis();
+        let reads = calls.load(Ordering::SeqCst);
+        assert!(reads >= 1, "the foreground was never read");
+        assert!(
+            reads as u128 <= windows && reads < 50,
+            "a flood re-read the foreground: {reads} reads in {windows} intervals"
+        );
+        let notices = events.notices.lock().unwrap();
+        assert_eq!(notices.len(), 50);
+        assert!(notices.iter().all(|n| n.label == NOT_LOCAL_AGENT_LABEL));
+    }
+
+    /// Spec 004 [T-41] follow-up: every notice read off an agent tab's output
+    /// speaks for that agent only while a local agent CLI holds the
+    /// foreground. A bell or an OSC 9 notification is as easy to print over
+    /// `ssh` as an OSC 7501 status; a shell tab's "Terminal" claims nothing.
+    #[test]
+    fn output_notices_from_an_agent_tab_name_the_agent_only_from_its_foreground() {
+        let run = |program: &str, probe: Option<Option<Option<&'static str>>>| {
+            let events = Arc::new(RecordedEvents::default());
+            let mut watcher = SessionWatcher::new(
+                "term-41c",
+                program,
+                std::path::Path::new("/w/repo"),
+                events.clone(),
+            );
+            if let Some(answer) = probe {
+                watcher = watcher.with_foreground_probe(move || answer);
+            }
+            watcher.observe(b"\x1b]9;Claude needs your permission\x07");
+            let notices = events.notices.lock().unwrap().clone();
+            assert_eq!(notices.len(), 1, "{program}: {notices:?}");
+            notices[0].label.clone()
+        };
+        let claude = "/usr/local/bin/claude";
+        assert_eq!(run(claude, None), NOT_LOCAL_AGENT_LABEL);
+        assert_eq!(run(claude, Some(Some(None))), NOT_LOCAL_AGENT_LABEL);
+        assert_eq!(run(claude, Some(Some(Some("claude")))), "Claude Code");
+        assert_eq!(run("/bin/zsh", None), "Terminal");
+    }
+
+    /// The agy dialog read off the screen says Antigravity only while `agy`
+    /// holds the foreground, and its resolution goes out under the same label.
+    #[test]
+    fn a_screen_read_agy_dialog_names_antigravity_only_from_its_foreground() {
+        for (foreground, expected) in [
+            (Some(Some("antigravity")), "Antigravity"),
+            (Some(Some("claude")), NOT_LOCAL_AGENT_LABEL),
+            (Some(None), NOT_LOCAL_AGENT_LABEL),
+            (None, NOT_LOCAL_AGENT_LABEL),
+        ] {
+            let events = Arc::new(RecordedEvents::default());
+            let telemetry = new_shared_telemetry();
+            let mut watcher = SessionWatcher::new(
+                "term-41d",
+                "/usr/local/bin/agy",
+                std::path::Path::new("/w/repo"),
+                events.clone(),
+            )
+            .with_telemetry(telemetry.clone())
+            .with_foreground_probe(move || foreground);
+            watcher.observe(agy_dialog("git status").as_bytes());
+            assert!(clear_agent_prompt(&mut telemetry.0.lock().unwrap()));
+            watcher.observe(b"ran git status\r\n");
+            watcher.observe(b"more output\r\n");
+            let notices: Vec<_> = events
+                .notices
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|n| n.channel == "screen")
+                .cloned()
+                .collect();
+            let events_seen: Vec<_> = notices.iter().map(|n| n.event).collect();
+            assert_eq!(
+                events_seen,
+                [Some("permission_prompt"), Some("prompt_submitted")],
+                "{foreground:?}"
+            );
+            let expected_label = if expected == "Antigravity" {
+                agent_launcher("agy").unwrap_or("Antigravity")
+            } else {
+                expected
+            };
+            assert!(
+                notices.iter().all(|n| n.label == expected_label),
+                "{foreground:?}: {notices:?}"
+            );
+        }
     }
 
     fn agy_dialog(command: &str) -> String {
@@ -11283,6 +13105,88 @@ mod tests {
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    // -- WAYLODE_AGENT_HOME ---------------------------------------------------
+
+    #[test]
+    fn an_agent_program_gets_the_configured_home() {
+        let home = tempfile::tempdir().unwrap();
+        let want = home.path().to_str().unwrap().to_owned();
+        for program in ["agy", "/opt/bin/agy", "claude", "manvi", "codex", "grok"] {
+            assert_eq!(
+                agent_home_for_launch(
+                    Some(program),
+                    &HashMap::new(),
+                    Some(home.path().as_os_str())
+                ),
+                Ok(Some(want.clone())),
+                "{program}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shell_or_an_unset_setting_keeps_the_inherited_home() {
+        let home = tempfile::tempdir().unwrap();
+        for program in [
+            None,
+            Some("/bin/zsh"),
+            Some("bash"),
+            Some("/Users/claude/bin/zsh"),
+        ] {
+            assert_eq!(
+                agent_home_for_launch(program, &HashMap::new(), Some(home.path().as_os_str())),
+                Ok(None),
+                "{program:?}"
+            );
+        }
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &HashMap::new(), None),
+            Ok(None)
+        );
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &HashMap::new(), Some(std::ffi::OsStr::new(""))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_caller_home_wins_and_only_an_exact_home_key_counts_off_windows() {
+        let home = tempfile::tempdir().unwrap();
+        let want = Some(home.path().to_str().unwrap().to_owned());
+        let caller = HashMap::from([("HOME".to_string(), "/caller/home".to_string())]);
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &caller, Some(home.path().as_os_str())),
+            Ok(None)
+        );
+        // `home` is a different variable where names are case-sensitive: it
+        // sets no HOME, so it must not cancel the configured one.
+        let lower = HashMap::from([("home".to_string(), "/caller/home".to_string())]);
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &lower, Some(home.path().as_os_str())),
+            if cfg!(windows) { Ok(None) } else { Ok(want) }
+        );
+    }
+
+    /// Falling back to the redirected home is what raised the keychain dialog,
+    /// so a setting that cannot be honoured is an error instead.
+    #[test]
+    fn a_configured_home_that_is_not_an_existing_absolute_directory_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let missing = dir.path().join("missing");
+        for bad in [
+            std::path::Path::new("relative/home"),
+            missing.as_path(),
+            file.as_path(),
+        ] {
+            let refusal =
+                agent_home_for_launch(Some("agy"), &HashMap::new(), Some(bad.as_os_str()))
+                    .unwrap_err();
+            assert!(refusal.contains(AGENT_HOME_ENV), "{refusal}");
+        }
     }
 
     /// The defect the user saw first: `clear` reporting "TERM environment
@@ -11939,6 +13843,105 @@ mod tests {
             "wake delivery must leave envelope pending so PreInvocation claims it"
         );
 
+        // 4. Claim that message, then deposit hop-limited, SystemSteward, and
+        // non-auto-wake TeammatePeerAgent envelopes: none may fire PEER_WAKE_PROMPT.
+        assert_eq!(mailbox.try_claim_batch(conv_id, 4, now).unwrap().len(), 1);
+        mailbox
+            .deposit_with_provenance(
+                conv_id,
+                "m-hop-cap",
+                "hop cap reached",
+                crate::agent_mailbox::EnvelopeProvenance::PeerAgent {
+                    msg_id: "m-hop-cap".into(),
+                    from_peer: "claude-main".into(),
+                    provider: "claude".into(),
+                    branch: "main".into(),
+                    thread_key: "t1".into(),
+                    hop: 6,
+                    max_hops: 6,
+                    truncated_in_bus: false,
+                    repo_root: repo.to_string_lossy().into_owned(),
+                },
+                now,
+            )
+            .unwrap();
+        mailbox
+            .deposit_with_provenance(
+                conv_id,
+                "m-steward",
+                "steward note",
+                crate::agent_mailbox::EnvelopeProvenance::SystemSteward {
+                    msg_id: "m-steward".into(),
+                    model: "m".into(),
+                    mode: "advise".into(),
+                    tier: "severe".into(),
+                    binding: "cpu".into(),
+                    repo_root: repo.to_string_lossy().into_owned(),
+                    bus_seq: 1,
+                },
+                now,
+            )
+            .unwrap();
+        mailbox
+            .deposit_with_provenance(
+                conv_id,
+                "m-teammate-no-wake",
+                "teammate note",
+                crate::agent_mailbox::EnvelopeProvenance::TeammatePeerAgent {
+                    msg_id: "m-teammate-no-wake".into(),
+                    space_id: "sp-1".into(),
+                    from_member: "bob".into(),
+                    from_device: "dev-2".into(),
+                    from_peer: "claude:bob".into(),
+                    provider: "claude".into(),
+                    branch: "main".into(),
+                    thread_key: "t1".into(),
+                    hop: 1,
+                    max_hops: 6,
+                    handoff_id: String::new(),
+                    allow_auto_wake: false,
+                    repo_root: repo.to_string_lossy().into_owned(),
+                },
+                now,
+            )
+            .unwrap();
+        assert!(
+            !deliver_peer_wake_with_mailbox(&state, &mailbox, &agy_session.id, conv_id, now)
+                .unwrap(),
+            "hop-limited, SystemSteward, and allow_auto_wake=false teammate envelopes must not wake"
+        );
+        assert_eq!(mailbox.pending(conv_id), 3);
+
+        // 5. Opted-in TeammatePeerAgent (allow_auto_wake=true, hop < max_hops) DOES wake.
+        mailbox
+            .deposit_with_provenance(
+                conv_id,
+                "m-teammate-wake",
+                "opted-in teammate note",
+                crate::agent_mailbox::EnvelopeProvenance::TeammatePeerAgent {
+                    msg_id: "m-teammate-wake".into(),
+                    space_id: "sp-1".into(),
+                    from_member: "bob".into(),
+                    from_device: "dev-2".into(),
+                    from_peer: "claude:bob".into(),
+                    provider: "claude".into(),
+                    branch: "main".into(),
+                    thread_key: "t1".into(),
+                    hop: 1,
+                    max_hops: 6,
+                    handoff_id: String::new(),
+                    allow_auto_wake: true,
+                    repo_root: repo.to_string_lossy().into_owned(),
+                },
+                now,
+            )
+            .unwrap();
+        assert!(
+            deliver_peer_wake_with_mailbox(&state, &mailbox, &agy_session.id, conv_id, now)
+                .unwrap(),
+            "opted-in TeammatePeerAgent below max_hops should fire PEER_WAKE_PROMPT"
+        );
+
         kill_session(&state, &sh_session.id, KillOrigin::Unspecified).unwrap();
         kill_session(&state, &agy_session.id, KillOrigin::Unspecified).unwrap();
     }
@@ -12121,5 +14124,334 @@ mod tests {
             .iter()
             .any(|l| l.contains("webview_terminated") && l.contains(&id)));
         kill_session(&state, &id, KillOrigin::TabClose).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn os_sandbox_pty_command_strips_ambient_sockets_across_all_egress_modes_and_sets_proxy_env() {
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, CredentialBinding, EgressMode, EgressPolicy, IsolationPosture,
+            IsolationSpawnSpec, ResourceLimits, SandboxOwner,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut caller_env = HashMap::new();
+        caller_env.insert("SSH_AUTH_SOCK".to_owned(), "/tmp/fake-ssh.sock".to_owned());
+        caller_env.insert(
+            "DOCKER_HOST".to_owned(),
+            "unix:///var/run/docker.sock".to_owned(),
+        );
+        caller_env.insert("ANTHROPIC_API_KEY".to_owned(), "sk-real-secret".to_owned());
+
+        for mode in [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll] {
+            let spec = IsolationSpawnSpec {
+                posture: IsolationPosture::Contained,
+                owner: SandboxOwner::WaylodeSeatbelt,
+                runtime: ContainerRuntimeKind::Auto,
+                egress: EgressPolicy {
+                    mode,
+                    allowed_domains: vec!["api.anthropic.com".into()],
+                    deny_raw_ips: true,
+                    inject_credential_origins: vec![],
+                    credential_bindings: vec![CredentialBinding {
+                        env_var: "ANTHROPIC_API_KEY".into(),
+                        allowed_origins: vec!["http://api.anthropic.com".into()],
+                        header_name: "x-api-key".into(),
+                        header_prefix: None,
+                    }],
+                },
+                limits: ResourceLimits::default(),
+                repo_root: Some(dir.path().to_string_lossy().into_owned()),
+                git_common_dir: None,
+                deny_read: vec![],
+                deny_write: vec![],
+                allow_write: vec![dir.path().to_string_lossy().into_owned()],
+                claude_settings_json: None,
+                devcontainer_path: None,
+                lane_id: None,
+                provider: Some("grok".into()),
+                egress_proxy_addr: (mode == EgressMode::Allowlist).then(|| "127.0.0.1:4555".into()),
+                degraded_reason: None,
+            };
+
+            let proxy_override =
+                (mode == EgressMode::Allowlist).then_some("http://waylode:tok@127.0.0.1:4555");
+            let cmd = super::prepare_os_sandbox_pty_command(
+                "/bin/sh",
+                false,
+                None,
+                Some(&caller_env),
+                dir.path(),
+                &spec,
+                proxy_override,
+            )
+            .unwrap();
+
+            assert!(
+                cmd.get_env("SSH_AUTH_SOCK").is_none(),
+                "SSH_AUTH_SOCK must be stripped in {mode:?}"
+            );
+            assert!(
+                cmd.get_env("DOCKER_HOST").is_none(),
+                "DOCKER_HOST must be stripped in {mode:?}"
+            );
+            if mode == EgressMode::Allowlist {
+                assert_eq!(
+                    cmd.get_env("HTTP_PROXY").and_then(|v| v.to_str()),
+                    Some("http://waylode:tok@127.0.0.1:4555")
+                );
+                assert_eq!(
+                    cmd.get_env("HTTPS_PROXY").and_then(|v| v.to_str()),
+                    Some("http://waylode:tok@127.0.0.1:4555")
+                );
+                assert_eq!(
+                    cmd.get_env("ALL_PROXY").and_then(|v| v.to_str()),
+                    Some("http://waylode:tok@127.0.0.1:4555")
+                );
+                assert_eq!(
+                    cmd.get_env("ANTHROPIC_API_KEY").and_then(|v| v.to_str()),
+                    Some("waylode-proxy-placeholder:ANTHROPIC_API_KEY")
+                );
+
+                // Also verify wrapped.env propagation when proxy_url_override is omitted.
+                let unauthenticated = super::prepare_os_sandbox_pty_command(
+                    "/bin/sh",
+                    false,
+                    None,
+                    Some(&caller_env),
+                    dir.path(),
+                    &spec,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    unauthenticated
+                        .get_env("HTTP_PROXY")
+                        .and_then(|v| v.to_str()),
+                    Some("http://127.0.0.1:4555")
+                );
+                assert_eq!(
+                    unauthenticated
+                        .get_env("ALL_PROXY")
+                        .and_then(|v| v.to_str()),
+                    Some("http://127.0.0.1:4555")
+                );
+            }
+        }
+    }
+
+    /// A Contained terminal inherits the host environment, but not its ambient
+    /// tokens: `GH_TOKEN` and `AWS_SECRET_ACCESS_KEY` in this process never
+    /// reach the child, the launcher's own grant does, a key bound to the egress
+    /// proxy arrives as its placeholder, and what a terminal needs survives.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn os_sandbox_pty_command_drops_ambient_credentials_and_keeps_grants_and_placeholders() {
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, CredentialBinding, EgressMode, EgressPolicy, IsolationPosture,
+            IsolationSpawnSpec, ResourceLimits, SandboxOwner,
+        };
+
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GH_TOKEN", "ghp-ambient")
+            .set("AWS_SECRET_ACCESS_KEY", "aws-ambient")
+            .set("NPM_TOKEN", "npm-ambient")
+            .set("OPENAI_API_KEY", "sk-ambient-openai")
+            .set("TERM", "xterm-256color")
+            .set("EDITOR", "vi");
+        let dir = tempfile::tempdir().unwrap();
+        let mut caller_env = HashMap::new();
+        caller_env.insert("XAI_API_KEY".to_owned(), "xai-granted".to_owned());
+        let spec = IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner: SandboxOwner::WaylodeSeatbelt,
+            runtime: ContainerRuntimeKind::Auto,
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.openai.com".into()],
+                deny_raw_ips: true,
+                inject_credential_origins: vec![],
+                credential_bindings: vec![CredentialBinding {
+                    env_var: "OPENAI_API_KEY".into(),
+                    allowed_origins: vec!["http://api.openai.com".into()],
+                    header_name: "authorization".into(),
+                    header_prefix: Some("Bearer ".into()),
+                }],
+            },
+            limits: ResourceLimits::default(),
+            repo_root: Some(dir.path().to_string_lossy().into_owned()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![dir.path().to_string_lossy().into_owned()],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: Some("grok".into()),
+            egress_proxy_addr: Some("127.0.0.1:4555".into()),
+            degraded_reason: None,
+        };
+        let cmd = super::prepare_os_sandbox_pty_command(
+            "/bin/sh",
+            false,
+            None,
+            Some(&caller_env),
+            dir.path(),
+            &spec,
+            None,
+        )
+        .unwrap();
+        let get = |key: &str| cmd.get_env(key).and_then(|v| v.to_str());
+        assert_eq!(get("GH_TOKEN"), None);
+        assert_eq!(get("AWS_SECRET_ACCESS_KEY"), None);
+        assert_eq!(get("NPM_TOKEN"), None);
+        assert_eq!(get("XAI_API_KEY"), Some("xai-granted"));
+        assert_eq!(
+            get("OPENAI_API_KEY"),
+            Some("waylode-proxy-placeholder:OPENAI_API_KEY")
+        );
+        assert_eq!(get("TERM"), Some("xterm-256color"));
+        assert_eq!(get("EDITOR"), Some("vi"));
+        assert!(get("PATH").is_some_and(|p| !p.is_empty()));
+    }
+
+    /// The scrub is name-shaped and spares what the caller handed over.
+    #[test]
+    fn scrub_inherited_credential_env_removes_only_ungranted_credential_names() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        for (key, value) in [
+            ("GH_TOKEN", "a"),
+            ("GRANTED_API_KEY", "b"),
+            ("AWS_SECRET_ACCESS_KEY", "c"),
+            ("PATH", "/usr/bin"),
+            ("TERM", "xterm"),
+        ] {
+            cmd.env(key, value);
+        }
+        let granted = HashMap::from([("GRANTED_API_KEY".to_owned(), "b".to_owned())]);
+        scrub_inherited_credential_env(&mut cmd, Some(&granted));
+        assert!(cmd.get_env("GH_TOKEN").is_none());
+        assert!(cmd.get_env("AWS_SECRET_ACCESS_KEY").is_none());
+        assert_eq!(
+            cmd.get_env("GRANTED_API_KEY").and_then(|v| v.to_str()),
+            Some("b")
+        );
+        assert_eq!(
+            cmd.get_env("PATH").and_then(|v| v.to_str()),
+            Some("/usr/bin")
+        );
+        assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm"));
+    }
+
+    #[test]
+    fn resolve_container_image_refuses_provider_cli_without_devcontainer_image() {
+        use crate::isolation::devcontainer::DevcontainerAudit;
+
+        let empty_audit = DevcontainerAudit {
+            found: false,
+            path: None,
+            admitted: true,
+            findings: Vec::new(),
+            safe_image: None,
+            safe_workspace_folder: None,
+            safe_remote_user: None,
+            safe_features: Vec::new(),
+        };
+
+        // Provider CLIs without a configured devcontainer image must refuse with an actionable error.
+        for cli in ["claude", "codex", "agy", "grok"] {
+            let err = super::resolve_container_image(&empty_audit, false, Some(cli), cli)
+                .expect_err(&format!(
+                    "{cli} without devcontainer image must fail closed"
+                ));
+            assert!(
+                err.contains(cli) && err.contains("devcontainer"),
+                "unexpected error for {cli}: {err}"
+            );
+        }
+        // Even if spec.provider is omitted, a non-default shell matching a provider binary refuses.
+        let inferred_err =
+            super::resolve_container_image(&empty_audit, false, None, "/usr/local/bin/claude")
+                .expect_err("provider CLI binary path must refuse without devcontainer image");
+        assert!(inferred_err.contains("claude") && inferred_err.contains("devcontainer"));
+
+        // Plain shells still fall back to ubuntu:24.04 when no devcontainer image is configured.
+        assert_eq!(
+            super::resolve_container_image(&empty_audit, true, None, "/bin/zsh").unwrap(),
+            "ubuntu:24.04"
+        );
+
+        // With an admitted devcontainer image, provider CLIs resolve to that configured image.
+        let admitted_audit = DevcontainerAudit {
+            found: true,
+            path: Some(".devcontainer/devcontainer.json".into()),
+            safe_image: Some("ghcr.io/org/agent-box:1.0".into()),
+            ..empty_audit
+        };
+        assert_eq!(
+            super::resolve_container_image(&admitted_audit, false, Some("claude"), "claude")
+                .unwrap(),
+            "ghcr.io/org/agent-box:1.0"
+        );
+    }
+
+    #[test]
+    fn finalize_container_lane_git_preserves_dirty_clone_and_cleans_clean_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_repo = tmp.path().join("host");
+        std::fs::create_dir_all(&host_repo).unwrap();
+
+        crate::test_support::git_in(&host_repo, &["init"]);
+        std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+        crate::test_support::git_in(&host_repo, &["add", "README.md"]);
+        crate::test_support::git_in(&host_repo, &["commit", "-m", "initial"]);
+
+        // 1. Dirty workspace must set preserve_on_drop = true even after fetch succeeds.
+        let dirty_lane_root = tmp.path().join("lane-dirty");
+        let dirty_clone = dirty_lane_root.join("workspace");
+        std::fs::create_dir_all(&dirty_lane_root).unwrap();
+        let dirty_git = crate::isolation::git_boundary::prepare_isolated_shallow_clone(
+            &host_repo,
+            &dirty_clone,
+            "waylode-lane/test-dirty",
+        )
+        .unwrap();
+        std::fs::write(dirty_clone.join("untracked.txt"), "unsaved\n").unwrap();
+        let mut dirty_state = super::ContainerLaneState {
+            runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
+            lane_id: "test-dirty".into(),
+            isolated_git: dirty_git,
+            lane_root: dirty_lane_root.clone(),
+            proxy_shutdown: None,
+            preserve_on_drop: false,
+        };
+        super::finalize_container_lane_git(&mut dirty_state);
+        assert!(dirty_state.preserve_on_drop);
+        drop(dirty_state);
+        assert!(dirty_lane_root.exists());
+
+        // 2. Clean workspace fetches back and deletes lane_root on drop.
+        let clean_lane_root = tmp.path().join("lane-clean");
+        let clean_clone = clean_lane_root.join("workspace");
+        std::fs::create_dir_all(&clean_lane_root).unwrap();
+        let clean_git = crate::isolation::git_boundary::prepare_isolated_shallow_clone(
+            &host_repo,
+            &clean_clone,
+            "waylode-lane/test-clean",
+        )
+        .unwrap();
+        let mut clean_state = super::ContainerLaneState {
+            runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
+            lane_id: "test-clean".into(),
+            isolated_git: clean_git,
+            lane_root: clean_lane_root.clone(),
+            proxy_shutdown: None,
+            preserve_on_drop: false,
+        };
+        super::finalize_container_lane_git(&mut clean_state);
+        assert!(!clean_state.preserve_on_drop);
+        drop(clean_state);
+        assert!(!clean_lane_root.exists());
     }
 }

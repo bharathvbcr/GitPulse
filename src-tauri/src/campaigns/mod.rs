@@ -1,9 +1,11 @@
 //! Task-Board Campaign DAG supervisor and deterministic Failed-Run Replay Bundle exporter.
 
+#[cfg(feature = "gui")]
 pub mod commands;
 pub mod dag;
 pub mod replay_bundle;
 
+#[cfg(feature = "gui")]
 pub use commands::{
     cmd_campaign_create, cmd_campaign_export_replay, cmd_campaign_list, CampaignDagView,
     CampaignNodeSpec, CampaignNodeView, ReplayBundleExport,

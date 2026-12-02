@@ -336,7 +336,7 @@ pub fn status_with_legacy(
 
 /// The Tauri command the diagnostics view reads. Off the GUI thread: it reads
 /// the lock file from disk on every poll.
-#[tauri::command(async)]
+#[cfg_attr(feature = "gui", tauri::command(async))]
 pub fn cmd_daemon_status() -> DaemonStatus {
     let app_version = env!("CARGO_PKG_VERSION");
     match default_dir() {

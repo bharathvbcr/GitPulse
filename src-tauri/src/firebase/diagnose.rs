@@ -54,9 +54,18 @@ const MAX_ARG_CHARS: usize = 256;
 const MAX_ARGS: usize = 32;
 
 /// Where the CLI's debug logs go: a directory GitPulse owns, never the
-/// repository and never the app's own working directory.
+/// repository and never the app's own working directory. Named for the uid
+/// because the temporary directory is shared on Linux; [`private_log_root`] is
+/// what refuses one another user pre-created.
 pub(crate) fn firebase_log_dir() -> PathBuf {
-    std::env::temp_dir().join("gitpulse-firebase")
+    crate::hooks::advisory_once::per_user_temp_dir("gitpulse-firebase")
+}
+
+/// [`firebase_log_dir`], made if needed and confirmed to be a real directory
+/// owned by this user and closed to everyone else. The request detail the CLI
+/// logs must not be readable by, or redirectable through, another local user.
+fn private_log_root(root: &Path) -> Result<(), String> {
+    crate::hooks::advisory_once::private_dir(root)
 }
 
 /// How long a run directory may outlive its run before a later spawn removes
@@ -76,16 +85,30 @@ static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
 /// grows with every exit-2 failure ("Failed to get Firebase project…") for as
 /// long as the machine lives. And that log records request detail nobody here
 /// reads; the shortest life it can have is the run that wrote it.
-fn run_log_dir() -> PathBuf {
+fn run_log_dir() -> Result<PathBuf, String> {
+    run_log_dir_under(&firebase_log_dir())
+}
+
+fn run_log_dir_under(root: &Path) -> Result<PathBuf, String> {
+    private_log_root(root)?;
     let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-    firebase_log_dir().join(format!("run-{}-{}-{run}", std::process::id(), now_ms()))
+    Ok(root.join(format!("run-{}-{}-{run}", std::process::id(), now_ms())))
 }
 
 /// Removes run directories older than [`STALE_RUN_DIR`]. Bounded, and silent
 /// on failure: a directory that cannot be removed now is tried again later,
 /// and nothing a user asked for depends on it.
 fn sweep_stale_runs() {
-    let Ok(entries) = std::fs::read_dir(firebase_log_dir()) else {
+    sweep_stale_runs_in(&firebase_log_dir());
+}
+
+/// Not run against a directory that is not private to this user: removing the
+/// entries of one another user controls would follow whatever they planted.
+fn sweep_stale_runs_in(root: &Path) {
+    if private_log_root(root).is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten().take(MAX_SWEEP_ENTRIES) {
@@ -129,6 +152,50 @@ pub(crate) struct FirebaseSpawn {
     pub env: Vec<(String, String)>,
 }
 
+/// The environment that points the CLI's debug log at a run directory. Fails
+/// closed: when the log root cannot be made private to this user, the log goes
+/// to a fresh private directory of its own (random name, mode 0700, made with
+/// mkdir semantics under the temporary directory) rather than to a path
+/// another local user may control. Without `FIREBASE_DEBUG_PATH` the CLI
+/// writes `firebase-debug.log` into its working directory, often the user's
+/// repository, so the variable is dropped only when even that directory cannot
+/// be made, and the warning says why. [`spawn_firebase`] removes the
+/// directory after the run.
+fn debug_path_env(run_dir: Result<PathBuf, String>) -> Vec<(String, String)> {
+    debug_path_env_in(run_dir, &std::env::temp_dir())
+}
+
+fn debug_path_env_in(
+    run_dir: Result<PathBuf, String>,
+    fallback_parent: &Path,
+) -> Vec<(String, String)> {
+    let dir = match run_dir {
+        Ok(dir) => dir,
+        Err(error) => {
+            log::warn!(
+                "not using {} for the Firebase CLI debug log, the directory is not private to this user: {error}",
+                firebase_log_dir().display()
+            );
+            match crate::hooks::advisory_once::fresh_private_dir(
+                fallback_parent,
+                "waylode-firebase-run",
+            ) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    log::warn!(
+                        "no private fallback directory for the Firebase CLI debug log, so it is written to the working directory: {error}"
+                    );
+                    return Vec::new();
+                }
+            }
+        }
+    };
+    vec![(
+        FIREBASE_DEBUG_PATH_ENV.to_string(),
+        dir.to_string_lossy().into_owned(),
+    )]
+}
+
 impl FirebaseSpawn {
     pub(crate) fn new(program: String, args: Vec<String>, cwd: PathBuf, timeout: Duration) -> Self {
         FirebaseSpawn {
@@ -136,10 +203,7 @@ impl FirebaseSpawn {
             args,
             cwd,
             timeout,
-            env: vec![(
-                FIREBASE_DEBUG_PATH_ENV.to_string(),
-                run_log_dir().to_string_lossy().into_owned(),
-            )],
+            env: debug_path_env(run_log_dir()),
         }
     }
 
@@ -929,6 +993,111 @@ Error: Unable to obtain permissions for firebase-debug.log
         assert!(!without_project
             .next_step
             .contains("console.cloud.google.com/apis/library"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_root_is_named_for_the_uid() {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        assert!(
+            firebase_log_dir()
+                .to_string_lossy()
+                .ends_with(&format!("-{uid}")),
+            "{:?}",
+            firebase_log_dir()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_root_another_user_could_reach_is_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let parent = tempfile::tempdir().expect("temp dir");
+
+        let open = parent.path().join("open");
+        std::fs::create_dir(&open).expect("mk");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        assert!(run_log_dir_under(&open).is_err(), "a 0777 root is refused");
+
+        let target = parent.path().join("target");
+        std::fs::create_dir(&target).expect("mk");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let link = parent.path().join("link");
+        symlink(&target, &link).expect("link");
+        assert!(
+            run_log_dir_under(&link).is_err(),
+            "a symlink root is refused"
+        );
+
+        let fresh = parent.path().join("fresh");
+        let run = run_log_dir_under(&fresh).expect("a missing root is made private");
+        assert!(run.starts_with(&fresh));
+        assert_eq!(
+            std::fs::metadata(&fresh)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        assert_eq!(debug_path_env(Ok(run)).len(), 1);
+    }
+
+    /// Before: a refused root gave an empty env, so firebase-tools wrote
+    /// `firebase-debug.log` into its working directory (often the repository).
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_log_root_falls_back_to_a_private_directory_of_its_own() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let parent = tempfile::tempdir().expect("temp dir");
+        let open = parent.path().join("open");
+        std::fs::create_dir(&open).expect("mk");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let fallback_parent = tempfile::tempdir().expect("temp dir");
+
+        let env = debug_path_env_in(run_log_dir_under(&open), fallback_parent.path());
+        let [(key, value)] = env.as_slice() else {
+            panic!("a refused root must still carry FIREBASE_DEBUG_PATH: {env:?}");
+        };
+        assert_eq!(key, FIREBASE_DEBUG_PATH_ENV);
+        let dir = PathBuf::from(value);
+        assert!(
+            !dir.starts_with(&open),
+            "not under the refused root: {dir:?}"
+        );
+        assert!(dir.starts_with(fallback_parent.path()));
+        let meta = std::fs::symlink_metadata(&dir).expect("the directory exists");
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        // SAFETY: getuid has no preconditions and cannot fail.
+        assert_eq!(meta.uid(), unsafe { libc::getuid() });
+
+        let other = debug_path_env_in(run_log_dir_under(&open), fallback_parent.path());
+        assert_ne!(other[0].1, *value, "each run gets its own directory");
+
+        // Only when even the fallback cannot be made is the variable dropped.
+        let missing = fallback_parent.path().join("missing");
+        assert!(debug_path_env_in(run_log_dir_under(&open), &missing).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_run_sweep_does_not_touch_a_root_it_cannot_trust() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("temp dir");
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o777))
+            .expect("chmod");
+        let run = root.path().join("run-1-1-1");
+        std::fs::create_dir(&run).expect("mk");
+        let old = std::time::SystemTime::now() - STALE_RUN_DIR - Duration::from_secs(60);
+        std::fs::File::open(&run)
+            .expect("open")
+            .set_modified(old)
+            .expect("age");
+        sweep_stale_runs_in(root.path());
+        assert!(run.exists(), "an untrusted root is not swept");
     }
 
     #[test]

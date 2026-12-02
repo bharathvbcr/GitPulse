@@ -2,6 +2,7 @@ import {
   SETTINGS_SECTIONS,
   type SettingsSectionId,
 } from "./settingsSections";
+import type { InterfacePrefs } from "../stores/interfaceStore";
 
 /**
  * A host capability a setting cannot work without.
@@ -99,6 +100,125 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "diagnostics-bundle", section: "agents", label: "Redacted diagnostics support bundle", keywords: "diagnostics bundle support export dc-redact redacted logs troubleshooting" },
   { id: "hygiene-defaults", section: "hygiene", label: "Hygiene defaults", keywords: "repository hygiene default retention days inherit override per repository shared cache review weekly all repositories scope storage preview" },
   { id: "global-cleaner", section: "hygiene", label: "Global build cleaner", keywords: "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes" },
+  {
+    id: "awake-session-control",
+    section: "awake",
+    label: "Keep Awake session",
+    keywords: "keep awake lid closed sleep caffeinate start stop extend end timer ventilation bag surface",
+    requires: "macos",
+  },
+  {
+    id: "awake-setup",
+    section: "awake",
+    label: "Privileged lid-closed setup",
+    keywords: "sudoers pmset disablesleep install uninstall backstop launchagent privileged setup",
+    requires: "macos",
+  },
+  {
+    id: "awake-default-duration",
+    section: "awake",
+    label: "Default Keep Awake duration",
+    keywords: "duration timer minutes hours 30m 1h 2h 4h 8h awake",
+    requires: "macos",
+  },
+  {
+    id: "awake-auto-agents",
+    section: "awake",
+    label: "Auto-keep-awake while agents run",
+    keywords: "auto agents running cap grace idle automatic awake",
+    requires: "macos",
+  },
+  {
+    id: "awake-keep-screen",
+    section: "awake",
+    label: "Keep screen on & unlocked",
+    keywords: "screen display awake unlocked assertion prevent user idle",
+    requires: "macos",
+  },
+  {
+    id: "awake-tray-countdown",
+    section: "awake",
+    label: "Show countdown in menu bar",
+    keywords: "tray menu bar countdown timer remaining awake",
+    requires: "macos",
+  },
+  {
+    id: "awake-darken-display",
+    section: "awake",
+    label: "Darken display & keyboard on lid close",
+    keywords: "darken dim display brightness keyboard backlight lid close clamshell refused",
+    requires: "macos",
+  },
+  {
+    id: "awake-lock-screen",
+    section: "awake",
+    label: "Lock screen on lid close",
+    keywords: "lock screen security login lid close clamshell",
+    requires: "macos",
+  },
+  {
+    id: "awake-mute-audio",
+    section: "awake",
+    label: "Mute audio on lid close",
+    keywords: "mute audio speakers volume output device waiting disconnected lid close",
+    requires: "macos",
+  },
+  {
+    id: "awake-low-power",
+    section: "awake",
+    label: "Low Power Mode on lid close",
+    keywords: "low power mode lpm battery lid close pmset",
+    requires: "macos",
+  },
+  {
+    id: "awake-freeze-apps",
+    section: "awake",
+    label: "Freeze background apps on lid close",
+    keywords: "freeze pause sigstop slack discord whatsapp apps picker protect agent list lid close",
+    requires: "macos",
+  },
+  {
+    id: "awake-docker-rule",
+    section: "awake",
+    label: "Docker idle rule",
+    keywords: "docker container socket pause freeze idle lid close",
+    requires: "macos",
+  },
+  {
+    id: "awake-app-nap",
+    section: "awake",
+    label: "Disable App Nap for agent apps",
+    keywords: "app nap nsappsleepdisabled cfpreferences background throttling agents",
+    requires: "macos",
+  },
+  {
+    id: "awake-battery-floors",
+    section: "awake",
+    label: "Battery safety floors",
+    keywords: "battery percentage floor low power mode end sleep shutdown protection",
+    requires: "macos",
+  },
+  {
+    id: "awake-thermal-rules",
+    section: "awake",
+    label: "Thermal safety rules",
+    keywords: "thermal heat temperature nominal fair serious critical hold timeout lid closed",
+    requires: "macos",
+  },
+  {
+    id: "awake-browser-throttling",
+    section: "awake",
+    label: "Browser occlusion throttling",
+    keywords: "browser chrome arc brave edge vivaldi comet occlusion backgrounding flags relaunch",
+    requires: "macos",
+  },
+  {
+    id: "awake-hotspot",
+    section: "awake",
+    label: "iPhone Hotspot failover",
+    keywords: "iphone hotspot wifi tethering ssid keychain password location services failover",
+    requires: "macos",
+  },
   {
     id: "theme",
     section: "appearance",
@@ -257,6 +377,13 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "terminal select to copy selection auto copy mouse highlight clipboard xterm shell console",
   },
   {
+    id: "terminal-agent-composer",
+    section: "appearance",
+    label: "Prompt box under agent terminals",
+    keywords:
+      "terminal agent prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools send",
+  },
+  {
     id: "terminal-scrollback",
     section: "appearance",
     label: "Terminal scrollback",
@@ -350,6 +477,36 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "tabs nav navigation hide show work history files health insights fleet",
   },
   {
+    id: "features-views",
+    section: "features",
+    label: "Turn views off",
+    keywords: "disable enable turn off mavi code history insights feature enablement doors palette menu shortcut",
+  },
+  {
+    id: "features-sections",
+    section: "features",
+    label: "Turn sections off",
+    keywords: "disable enable turn off remote tasks map diff coverage health storage section lens chord",
+  },
+  {
+    id: "features-surfaces",
+    section: "features",
+    label: "Turn surfaces off",
+    keywords: "disable enable turn off fleet tasks agents plane surface header palette menu shortcut",
+  },
+  {
+    id: "features-hide",
+    section: "features",
+    label: "Hide interface elements",
+    keywords: "hide terminal dock manvi badge host load gauge status bar interface element",
+  },
+  {
+    id: "features-background",
+    section: "features",
+    label: "Turn background work off",
+    keywords: "disable stop ci watch verification sweep code map live refresh devmap polling gh github actions background worker",
+  },
+  {
     id: "graph-width",
     section: "graph",
     label: "Graph width",
@@ -426,6 +583,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     section: "agents",
     label: "Agent plugin surface",
     keywords: "mcp codex plugin tools read-only agents claude grok antigravity agy protocol",
+  },
+  {
+    id: "agent-isolation",
+    section: "agents",
+    label: "Runtime isolation level",
+    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
+  },
+  {
+    id: "trusted-folders",
+    section: "agents",
+    label: "Trusted folders",
+    keywords: "trusted folder trust approve repository repositories inside folder code directory later added hooks scripts tools agents revoke remove",
   },
   // macOS-only: on every other host the framework cannot exist, so the row
   // would be a permanent "unavailable" with nothing the reader could do.
@@ -534,6 +703,30 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "devmap manvi install update cargo go checks harness code map cli binary toolchain",
   },
   {
+    id: "permissions-environment",
+    section: "permissions",
+    label: "App install & signing identity",
+    keywords: "applications bundle translocation quarantine code signing developer id ad-hoc unsigned persistence",
+  },
+  {
+    id: "permissions-macos",
+    section: "permissions",
+    label: "Operating system permissions",
+    keywords: "privacy security macos tcc files folders desktop documents downloads notifications full disk access automation login items system settings",
+  },
+  {
+    id: "permissions-repo-trust",
+    section: "permissions",
+    label: "Trusted repositories",
+    keywords: "repository trust revoke worktree checkout protected folder desktop documents downloads git safety",
+  },
+  {
+    id: "permissions-privacy-label",
+    section: "permissions",
+    label: "What Waylode never requests",
+    keywords: "privacy label nutrition camera microphone screen recording accessibility input monitoring keylogging contacts calendar photos telemetry analytics local-first",
+  },
+  {
     id: "update-check",
     section: "updates",
     label: "Check for new releases",
@@ -546,12 +739,162 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "update beta prerelease pre-release channel preview early release version",
   },
   {
+    id: "workspace-chrome",
+    section: "layout",
+    label: "Workspace layout & status bar widgets",
+    keywords: "sidebar left right zen mode focus distraction free status bar widgets language cadence host load manvi palette shortcuts",
+  },
+  {
+    id: "view-sections",
+    section: "views",
+    label: "View order, sections & global surfaces",
+    keywords: "reorder header tabs hide sections fleet agents tasks work remote code map insights pulse coverage health storage",
+  },
+  {
+    id: "mods-manager",
+    section: "mods",
+    label: "Installed mods & Safe Mode",
+    keywords: "mods plugin extension safe mode css palette command slot sha256 consent enable install bundle",
+  },
+  {
+    id: "terminal-dock",
+    section: "terminal",
+    label: "Terminal dock & default new tab",
+    keywords: "terminal dock bottom right placement position launcher default new tab session type shell agent",
+  },
+  {
+    id: "terminal-type",
+    section: "terminal",
+    label: "Terminal font size & scrollback",
+    keywords: "terminal font size text scrollback rows lines buffer history shell agent session memory",
+  },
+  {
+    id: "terminal-input",
+    section: "terminal",
+    label: "Terminal input & rendering",
+    keywords: "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
+  },
+  {
+    id: "profiles-presets",
+    section: "profiles",
+    label: "Workspace presets",
+    keywords: "preset presets full agentic pure git minimal workspace profile apply",
+  },
+  {
+    id: "profiles-portable",
+    section: "profiles",
+    label: "Portable profile export & import",
+    keywords: "export import profile json tools.json backup restore portable share copy settings",
+  },
+  {
     id: "update-now",
     section: "updates",
     label: "Check now",
     keywords: "update manual check release version now",
   },
 ];
+
+export const SECTION_RESET_FIELDS: Partial<
+  Record<SettingsSectionId, ReadonlyArray<keyof InterfacePrefs>>
+> = {
+  appearance: [
+    "accent",
+    "customAccent",
+    "fontUi",
+    "fontMono",
+    "uiFontScale",
+    "density",
+    "radiusScale",
+    "materialIntensity",
+    "floatBlur",
+    "fieldLevel",
+    "fieldHue",
+    "reduceMotion",
+    "reduceTransparency",
+    "backdrop",
+    "wallpaperIntensity",
+    "wallpaperMotion",
+    "logoStyle",
+    "logoPalette",
+    "customTheme",
+    "customThemeByAppearance",
+    "timestampStyle",
+  ],
+  layout: [
+    "showStatusIcon",
+    "hideDockWhenClosed",
+    "statusIconCounts",
+    "headerLabels",
+    "diagnosticsButton",
+    "statusBarMode",
+    "showLanguageBar",
+    "codePercentageMode",
+    "showHarnessBadges",
+    "autoHideRepoTabs",
+    "stackWorktreeTabs",
+    "collapseInactiveGroupTabs",
+    "collapseInactiveIncludeShells",
+    "sidebarSide",
+    "zenMode",
+    "statusBarWidgets",
+  ],
+  views: ["hiddenViews", "hiddenSections", "hiddenSurfaces", "viewOrder"],
+  terminal: [
+    "terminalDockPosition",
+    "terminalFontSize",
+    "terminalScrollback",
+    "terminalAgentScrollback",
+    "terminalLauncher",
+    "terminalOptionAsMeta",
+    "terminalCopyOnSelect",
+    "terminalAgentComposer",
+    "terminalSmoothWheel",
+    "terminalGpu",
+    "terminalScreenReader",
+  ],
+  graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
+  diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth"],
+  analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
+  updates: ["checkForUpdates", "includeBetaUpdates"],
+};
+
+export function isSectionModified(
+  section: SettingsSectionId,
+  prefs: InterfacePrefs,
+): boolean {
+  switch (section) {
+    case "views":
+      return (
+        prefs.hiddenViews.length > 0 ||
+        prefs.hiddenSections.length > 0 ||
+        prefs.hiddenSurfaces.length > 0 ||
+        prefs.viewOrder.join(",") !== "work,mavi,code,history,insights"
+      );
+    case "layout":
+      return (
+        prefs.sidebarSide !== "left" ||
+        prefs.zenMode ||
+        prefs.statusBarMode !== "full" ||
+        !prefs.statusBarWidgets.language ||
+        !prefs.statusBarWidgets.cadence ||
+        !prefs.statusBarWidgets.host_load ||
+        !prefs.statusBarWidgets.manvi
+      );
+    case "terminal":
+      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu;
+    case "appearance":
+      return (
+        prefs.accent !== "blue" ||
+        prefs.customAccent !== "" ||
+        prefs.uiFontScale !== 1 ||
+        prefs.density !== "comfortable" ||
+        prefs.backdrop !== "none" ||
+        prefs.customTheme !== null
+      );
+    default:
+      return false;
+  }
+}
 
 /**
  * Ids the host cannot support, given which capabilities it has.

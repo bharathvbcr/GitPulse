@@ -159,6 +159,18 @@ impl EventFilter {
     /// lies in, if any. `git status` never reports inside a directory git
     /// ignores, so a row there means the directory was excluded wrongly.
     pub(crate) fn row_under_excluded(&self, rows: &[FileStatus]) -> Option<String> {
+        self.path_under_excluded(
+            rows.iter()
+                .flat_map(|row| std::iter::once(row.path.as_str()).chain(row.old_path.as_deref())),
+        )
+    }
+
+    /// [`Self::row_under_excluded`] over bare worktree-relative paths: the
+    /// status cell's porcelain rows, both sides of a rename included.
+    pub(crate) fn path_under_excluded<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Option<String> {
         let excluded = self.excluded();
         if excluded.is_empty() {
             return None;
@@ -170,11 +182,7 @@ impl EventFilter {
                     && (path.len() == dir.len() || path.as_bytes()[dir.len()] == b'/')
             })
         };
-        rows.iter().find_map(|row| {
-            under(&row.path)
-                .or_else(|| row.old_path.as_deref().and_then(under))
-                .cloned()
-        })
+        paths.into_iter().find_map(|path| under(path).cloned())
     }
 
     /// Evidence that the narrowing is wrong: the registration is the whole root

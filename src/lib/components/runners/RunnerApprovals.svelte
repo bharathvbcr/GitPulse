@@ -183,9 +183,9 @@
       take it. It lasts a year and the provider documents no way to revoke it.
     </p>
     <p class="text-micro text-textMuted">
-      On a Mac the token is a login-Keychain item created by <code class="font-mono">/usr/bin/security</code>, so any
-      process running as you can read it without a prompt while the Keychain is unlocked. The saved Claude API key is
-      stored the same way.
+      On a Mac the token is an app-owned login-Keychain item that Waylode creates and reads itself, not through
+      <code class="font-mono">/usr/bin/security</code>, so the Keychain asks you before any other process reads it. The
+      saved Claude API key is stored the same way.
     </p>
     <div class="flex items-center gap-2">
       <input

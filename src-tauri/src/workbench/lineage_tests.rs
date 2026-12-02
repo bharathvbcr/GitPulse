@@ -178,6 +178,10 @@ fn the_lineage_read_leaves_the_profile_unchanged() {
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .unwrap()
     };
+    // The host opens its own handle once, and the vendored store commits when
+    // it does. That is the one-time upgrade gate, not the read: take the
+    // baseline after it, so what is measured is the read.
+    host.ensure_existing_profile_upgraded().unwrap();
     let before = version();
     let out = lineage(&host, &[&parent]).unwrap();
     assert_eq!(out["items"][&parent]["children"]["total"], 0, "{out}");

@@ -686,8 +686,28 @@ export interface DiagnosticsHealth {
   suppressedRuntimeEvents: number;
 }
 
+/**
+ * One occurrence as it was recorded, before it is folded into the ring. A
+ * repeat that coalesces into the head entry is still one occurrence here, and
+ * an entry restored from storage at startup never is: it was recorded by an
+ * earlier session.
+ */
+export interface RecordedOccurrence {
+  severity: DiagnosticSeverity;
+  source: string;
+  message: string;
+  /** Epoch milliseconds. */
+  at: number;
+}
+
 export interface DiagnosticsStore {
   subscribe: (run: (entries: readonly DiagnosticEntry[]) => void) => () => void;
+  /**
+   * Hears each occurrence recorded from now on (not the restored history, and
+   * not noise the store suppresses). A throwing listener never disturbs
+   * recording. Returns the unsubscribe.
+   */
+  onRecord(listener: (occurrence: RecordedOccurrence) => void): () => void;
   readonly health: Readable<DiagnosticsHealth>;
   /** Retry explicitly after unavailable/quota-limited storage; never loop per error. */
   retryPersistence(): void;
@@ -1176,6 +1196,18 @@ export function createDiagnostics(deps: { storage?: StorageLike | null; now?: ()
   if (restored.rewritten) persist();
   const pendingSave = createDeferredWrite(() => persist(), DIAGNOSTIC_PERSIST_DELAY_MS, deps.timers);
 
+  const listeners = new Set<(occurrence: RecordedOccurrence) => void>();
+  function announce(occurrence: RecordedOccurrence) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(occurrence);
+      } catch {
+        // A listener's failure must not become a recording failure, and
+        // recording it here would loop through the listener again.
+      }
+    }
+  }
+
   function record(requested: DiagnosticSeverity, source: string, detail: unknown) {
     const safeSource = clampMessage(redactDiagnosticText(source));
     const message = namedObserverMessage(detail, clampMessage(formatDiagnosticFailure(detail)));
@@ -1191,6 +1223,7 @@ export function createDiagnostics(deps: { storage?: StorageLike | null; now?: ()
       health.update(state => ({ ...state, suppressedRuntimeEvents: Math.min(Number.MAX_SAFE_INTEGER, state.suppressedRuntimeEvents + 1) }));
       return;
     }
+    announce({ severity, source: safeSource, message, at: now() });
     const key = diagnosticFingerprint(message);
     const newest = entries[0];
     if (
@@ -1243,6 +1276,12 @@ export function createDiagnostics(deps: { storage?: StorageLike | null; now?: ()
   return {
     subscribe: store.subscribe,
     health: { subscribe: health.subscribe },
+    onRecord: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
     retryPersistence: () => {
       pendingSave.cancel();
       persist(true);

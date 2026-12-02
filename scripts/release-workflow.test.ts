@@ -18,6 +18,13 @@ describe("release workflow contracts", () => {
     expect(preflight).toContain("run: bun run check:ipc");
     expect(preflight).toContain("run: bun run check:types");
     expect(preflight).toContain("run: bun run check:release");
+    expect(preflight).toContain("run: bun run check:brand-assets");
+    expect(preflight).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
+    expect(preflight).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
+    expect(preflight).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
+    // Version and changelog gates fail fast before apt-get / Rust setup.
+    expect(preflight.indexOf("run: bun run check:release")).toBeLessThan(preflight.indexOf("Install System Dependencies (Linux)"));
+    expect(preflight.indexOf("run: bun run release:notes")).toBeLessThan(preflight.indexOf("Install System Dependencies (Linux)"));
   });
 
   it("uses exact asset-manifest verification after the matrix completes", () => {
@@ -27,7 +34,7 @@ describe("release workflow contracts", () => {
 
   it("takes the release body from the changelog, not a literal block", () => {
     expect(workflow).toContain("bun run release:notes -- --tag");
-    expect(stateScript).toContain('extractNotes(readFileSync("CHANGELOG.md", "utf8"), tag)');
+    expect(stateScript).toContain('extractNotes(readFileSync(path.join(REPO_ROOT, "CHANGELOG.md"), "utf8"), tag)');
     expect(stateScript).toContain("confirmed.body !== notes");
     // the old block described v0.0.3 whatever tag was being built
     expect(workflow).not.toContain("GitPulse v__VERSION__ introduces");
@@ -188,7 +195,7 @@ it("opens the bundled installers in verify, with the tools the runner image alre
   expect(verify).toContain("The dmg and both AppImages are not opened.");
   // The names it requires come from Cargo.toml, not from this workflow.
   expect(verify).not.toContain("waylode-hook");
-  expect(stateScript).toContain("declaredBinaryNames(readFileSync(path.join(\"src-tauri\", \"Cargo.toml\")");
+  expect(stateScript).toContain('declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml")');
   expect(stateScript).toContain("downloadDir: process.env.RELEASE_DOWNLOAD_DIR");
 });
 

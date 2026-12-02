@@ -1910,10 +1910,18 @@ fn a_shed_run_brings_the_schedule_forward_with_a_bounded_backoff() {
     );
 }
 
+/// Retired by owner decision: this was `every_reclaim_scope_is_off_by_default_
+/// and_absent_from_saved_state`, which asserted every scope off. The owner made
+/// `worktree_caches` and `agent_scratch_builds` default on; `per_tree_vetoes`
+/// and `prune_worktrees` stay off, and a default is still never written.
 #[test]
-fn every_reclaim_scope_is_off_by_default_and_absent_from_saved_state() {
+fn worktree_caches_and_agent_scratch_are_on_by_default_and_absent_from_saved_state() {
     let config = CleanerConfig::default();
-    assert!(!config.scopes.any());
+    assert!(config.scopes.worktree_caches);
+    assert!(config.scopes.agent_scratch_builds);
+    assert!(!config.scopes.per_tree_vetoes);
+    assert!(!config.scopes.prune_worktrees);
+    assert!(config.scopes.any());
     assert_eq!(config.scopes.worktree_idle_days, 7);
     assert_eq!(
         config.clone_budget.max_target_clones,
@@ -1937,6 +1945,270 @@ fn every_reclaim_scope_is_off_by_default_and_absent_from_saved_state() {
         short.validate().is_err(),
         "the worktree scopes keep DevCouncil's scheduled 7-day minimum"
     );
+}
+
+/// A default-on scope a person turned off must read back off: the field is
+/// written (it differs from the default) rather than omitted, because an
+/// omitted field now means on.
+#[test]
+fn turning_each_default_on_scope_off_round_trips_through_save_and_load() {
+    for field in ["worktree_caches", "agent_scratch_builds"] {
+        let off = |scopes: &mut super::ReclaimScopes| match field {
+            "worktree_caches" => scopes.worktree_caches = false,
+            _ => scopes.agent_scratch_builds = false,
+        };
+        let mut scopes = super::ReclaimScopes::default();
+        off(&mut scopes);
+        let wire = serde_json::to_string(&scopes).unwrap();
+        assert!(wire.contains(&format!("\"{field}\":false")), "{wire}");
+        let back: super::ReclaimScopes = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back, scopes, "{field} serde round trip");
+
+        let (_temp, cleaner, root) = fixture();
+        let saved = scoped(&cleaner, &root, scopes);
+        assert_eq!(saved.scopes, scopes);
+        let loaded = cleaner.state().unwrap().config.scopes;
+        assert_eq!(loaded, scopes, "{field}: off survives save and load");
+        assert!(!scopes_field(&loaded, field));
+        let file = fs::read_to_string(cleaner.dir.join("state.json")).unwrap();
+        assert!(file.contains(&format!("\"{field}\": false")), "{file}");
+    }
+}
+
+fn scopes_field(scopes: &super::ReclaimScopes, field: &str) -> bool {
+    match field {
+        "worktree_caches" => scopes.worktree_caches,
+        _ => scopes.agent_scratch_builds,
+    }
+}
+
+/// Writes `saved` as a policy version 1 build would have: the version stamped
+/// 1 and `worktree_caches` / `agent_scratch_builds` left out of both scope
+/// sets while they were off (their version 1 default).
+fn write_version_1_state(
+    cleaner: &Cleaner,
+    config_scopes: Option<serde_json::Value>,
+    previewed: Option<serde_json::Value>,
+    previewed_at: u64,
+) {
+    cleaner.ensure_dir().unwrap();
+    let mut state = serde_json::to_value(Saved::default()).unwrap();
+    state["config"]["version"] = 1.into();
+    let config = state["config"].as_object_mut().unwrap();
+    config.remove("scopes");
+    if let Some(scopes) = config_scopes {
+        config.insert("scopes".into(), scopes);
+    }
+    if let Some(previewed) = previewed {
+        state["previewed_scopes"] = previewed;
+        if previewed_at != 0 {
+            state["previewed_at"] = previewed_at.into();
+        }
+    }
+    fs::write(
+        cleaner.dir.join("state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+}
+
+/// The migration hazard of the new defaults. A version 1 file whose saved
+/// scopes were all off (so omitted) and whose previewed set was all off (so
+/// `previewed_scopes` had `worktree_caches:false` and no agent field) must not
+/// read as the new default-on set approved by that preview.
+#[test]
+fn a_version_1_all_off_preview_does_not_approve_the_new_default_on_set() {
+    let (_temp, cleaner, _root) = fixture();
+    let all_off = serde_json::json!({
+        "worktree_caches": false, "per_tree_vetoes": false,
+        "prune_worktrees": false, "worktree_idle_days": 7
+    });
+    write_version_1_state(&cleaner, None, Some(all_off), 0);
+    let saved = cleaner.read().unwrap();
+    assert_eq!(saved.config.version, VERSION, "migrated in memory");
+    assert_eq!(saved.config.scopes, super::ReclaimScopes::default());
+    assert_eq!(saved.previewed_scopes, Some(super::ReclaimScopes::none()));
+    assert!(!cleaner.state().unwrap().scopes_previewed);
+    // The new default set is not covered by that preview.
+    let now = super::current_time();
+    let defaults = super::ReclaimScopes::default();
+    assert!(defaults.any());
+    let used = defaults.effective(saved.previewed_scopes, saved.previewed_at, now);
+    assert!(
+        !used.any(),
+        "an old all-off preview approved a scope it never showed: {used:?}"
+    );
+    // And a version 1 file that omitted `previewed_scopes` entirely is the same.
+    write_version_1_state(&cleaner, None, None, 0);
+    let saved = cleaner.read().unwrap();
+    assert_eq!(saved.config.scopes, super::ReclaimScopes::default());
+    assert!(!defaults.effective(saved.previewed_scopes, 0, now).any());
+    // Rewritten, the state is version 2, the scopes sit at the defaults (so
+    // are omitted) and there is still no approval.
+    cleaner.update(|_| Ok(())).unwrap();
+    let again = cleaner.read().unwrap();
+    assert_eq!(again.config.scopes, super::ReclaimScopes::default());
+    assert!(!again
+        .config
+        .scopes
+        .effective(again.previewed_scopes, 0, now)
+        .any());
+    let file: serde_json::Value =
+        serde_json::from_slice(&fs::read(cleaner.dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(file["config"]["version"], u64::from(VERSION));
+    assert!(file["config"].get("scopes").is_none());
+}
+
+/// A version 1 set that omitted `agent_scratch_builds` reads that field at the
+/// new default (on) in the saved scopes, but its preview pins it off, so the
+/// preview no longer covers the set and a fresh inspect is needed.
+#[test]
+fn a_version_1_preview_that_omitted_the_agent_scope_needs_a_fresh_inspect() {
+    let (_temp, cleaner, _root) = fixture();
+    let set = serde_json::json!({
+        "worktree_caches": true, "per_tree_vetoes": false,
+        "prune_worktrees": false, "worktree_idle_days": 7
+    });
+    write_version_1_state(&cleaner, Some(set.clone()), Some(set), 0);
+    let saved = cleaner.read().unwrap();
+    assert!(saved.config.scopes.worktree_caches);
+    assert!(
+        saved.config.scopes.agent_scratch_builds,
+        "an omitted scope field takes the new default"
+    );
+    let previewed = saved.previewed_scopes.unwrap();
+    assert!(previewed.worktree_caches && !previewed.agent_scratch_builds);
+    assert!(!cleaner.state().unwrap().scopes_previewed);
+    let used = saved
+        .config
+        .scopes
+        .effective(saved.previewed_scopes, 0, super::current_time());
+    assert!(!used.any(), "an unseen scope was approved: {used:?}");
+}
+
+/// A version 1 file that wrote every scope field explicitly keeps its approval.
+#[test]
+fn a_version_1_preview_that_wrote_every_field_keeps_its_approval() {
+    let (_temp, cleaner, _root) = fixture();
+    let set = serde_json::json!({
+        "worktree_caches": true, "agent_scratch_builds": false,
+        "per_tree_vetoes": false, "prune_worktrees": false,
+        "worktree_idle_days": 7
+    });
+    write_version_1_state(&cleaner, Some(set.clone()), Some(set), 0);
+    let saved = cleaner.read().unwrap();
+    assert!(saved.config.scopes.worktree_caches);
+    assert!(!saved.config.scopes.agent_scratch_builds);
+    assert_eq!(saved.previewed_scopes, Some(saved.config.scopes));
+    assert!(cleaner.state().unwrap().scopes_previewed);
+    let used = saved
+        .config
+        .scopes
+        .effective(saved.previewed_scopes, 0, super::current_time());
+    assert!(used.worktree_caches && !used.agent_scratch_builds);
+}
+
+fn legacy_state_bytes(version: u64) -> Vec<u8> {
+    let mut state = serde_json::to_value(Saved::default()).unwrap();
+    state["config"]["version"] = version.into();
+    state["config"]["interval_hours"] = 6.into();
+    serde_json::to_vec(&state).unwrap()
+}
+
+#[test]
+fn legacy_policy_is_adopted_when_the_new_state_is_absent_and_the_legacy_file_stays() {
+    let temp = tempfile::tempdir().unwrap();
+    let (legacy, target) = (temp.path().join("GitPulse"), temp.path().join("Waylode"));
+    fs::create_dir_all(&legacy).unwrap();
+    let bytes = legacy_state_bytes(1);
+    fs::write(legacy.join("state.json"), &bytes).unwrap();
+    assert!(super::adopt_legacy_policy(&legacy, &target).unwrap());
+    assert_eq!(fs::read(target.join("state.json")).unwrap(), bytes);
+    assert_eq!(fs::read(legacy.join("state.json")).unwrap(), bytes);
+    let adopted = Cleaner::new(target).read().unwrap();
+    assert_eq!(adopted.config.interval_hours, 6);
+    // A second start finds the state present and does nothing.
+    assert!(!super::adopt_legacy_policy(&legacy, &temp.path().join("Waylode")).unwrap());
+}
+
+#[test]
+fn legacy_policy_never_overwrites_an_existing_new_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let (legacy, target) = (temp.path().join("GitPulse"), temp.path().join("Waylode"));
+    fs::create_dir_all(&legacy).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    fs::write(legacy.join("state.json"), legacy_state_bytes(1)).unwrap();
+    fs::write(target.join("state.json"), b"keep me").unwrap();
+    assert!(!super::adopt_legacy_policy(&legacy, &target).unwrap());
+    assert_eq!(fs::read(target.join("state.json")).unwrap(), b"keep me");
+}
+
+#[test]
+fn an_invalid_or_too_new_legacy_policy_is_not_adopted() {
+    for bytes in [
+        b"{not json".to_vec(),
+        legacy_state_bytes(u64::from(VERSION) + 1),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (legacy, target) = (temp.path().join("GitPulse"), temp.path().join("Waylode"));
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("state.json"), &bytes).unwrap();
+        assert!(super::adopt_legacy_policy(&legacy, &target).is_err());
+        assert!(!target.join("state.json").exists());
+        assert_eq!(fs::read(legacy.join("state.json")).unwrap(), bytes);
+        // The cleaner starts with defaults.
+        assert_eq!(
+            Cleaner::new(target).read().unwrap().config.interval_hours,
+            Saved::default().config.interval_hours
+        );
+    }
+}
+
+/// Adoption makes the ancestor check `Cleaner::read` makes: a legacy hygiene
+/// directory that is a symlink to elsewhere is not adopted, even when the file
+/// it leads to is a valid policy.
+#[cfg(unix)]
+#[test]
+fn a_legacy_policy_behind_a_symlinked_directory_is_not_adopted() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("elsewhere");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("state.json"), legacy_state_bytes(1)).unwrap();
+    let legacy = temp.path().join("GitPulse");
+    std::os::unix::fs::symlink(&real, &legacy).unwrap();
+    let target = temp.path().join("Waylode");
+    assert!(super::adopt_legacy_policy(&legacy, &target).is_err());
+    assert!(!target.join("state.json").exists());
+}
+
+#[test]
+fn a_missing_legacy_policy_adopts_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("Waylode");
+    assert!(!super::adopt_legacy_policy(&temp.path().join("GitPulse"), &target).unwrap());
+    assert!(!target.exists());
+}
+
+/// A brand-new install gets the default-on scopes and no preview, so the app
+/// shows its "inspect first" notice and no run uses them.
+#[test]
+fn a_new_install_has_default_on_scopes_and_no_preview() {
+    let (_temp, cleaner, _root) = fixture();
+    let state = cleaner.state().unwrap();
+    assert_eq!(state.config.scopes, super::ReclaimScopes::default());
+    assert!(state.config.scopes.any());
+    assert!(!state.scopes_previewed);
+    let saved = cleaner.read().unwrap();
+    assert_eq!(saved.previewed_scopes, None);
+    assert!(!state
+        .config
+        .scopes
+        .effective(
+            saved.previewed_scopes,
+            saved.previewed_at,
+            super::current_time()
+        )
+        .any());
 }
 
 #[cfg(unix)]
@@ -2068,7 +2340,7 @@ fn a_worktree_cache_is_reclaimed_only_after_its_scope_was_previewed() {
     let (_repo, wt) = worktree_with_cargo_target(&root);
     let scopes = super::ReclaimScopes {
         worktree_caches: true,
-        ..Default::default()
+        ..super::ReclaimScopes::none()
     };
     let mut c = config(&cleaner, &root);
     c.scopes = scopes;
@@ -2171,7 +2443,7 @@ fn a_lease_on_the_worktrees_branch_in_either_task_store_holds_its_cache() {
     };
     let scopes = super::ReclaimScopes {
         worktree_caches: true,
-        ..Default::default()
+        ..super::ReclaimScopes::none()
     };
     scoped(&cleaner, &root, scopes);
 
@@ -2226,7 +2498,7 @@ fn the_worktree_scope_vetoes_on_the_worktree_not_the_main_checkout() {
         &root,
         super::ReclaimScopes {
             worktree_caches: true,
-            ..Default::default()
+            ..super::ReclaimScopes::none()
         },
     );
     cleaner.inventory().unwrap();
@@ -2265,7 +2537,7 @@ fn per_tree_vetoes_judge_the_producing_project_only() {
     fs::write(r.join("elsewhere/notes.md"), "untracked work").unwrap();
     fs::write(r.join("busy/edit.py"), "untracked work in the project").unwrap();
 
-    let saved = scoped(&cleaner, &root, super::ReclaimScopes::default());
+    let saved = scoped(&cleaner, &root, super::ReclaimScopes::none());
     let run = run_now(&cleaner, &saved, "repo-veto-run");
     assert!(r.join("quiet/__pycache__").exists(), "{run:?}");
 
@@ -2274,7 +2546,7 @@ fn per_tree_vetoes_judge_the_producing_project_only() {
         &root,
         super::ReclaimScopes {
             per_tree_vetoes: true,
-            ..Default::default()
+            ..super::ReclaimScopes::none()
         },
     );
     cleaner.inventory().unwrap();
@@ -2322,7 +2594,7 @@ fn the_prune_scope_removes_only_a_stale_worktree_and_never_forces() {
         &root,
         super::ReclaimScopes {
             prune_worktrees: true,
-            ..Default::default()
+            ..super::ReclaimScopes::none()
         },
     );
     let preview = cleaner.inventory().unwrap();
@@ -2393,7 +2665,7 @@ fn dry_run_reclaim_table() {
         per_tree_vetoes: false,
         prune_worktrees: true,
         worktree_idle_days: 7,
-        ..Default::default()
+        ..super::ReclaimScopes::none()
     };
     let inventory = cleaner.inspect(&config, config.scopes, true).unwrap();
     println!("DRY\tscope\trepo\tpath\tlogical\tprivate\tage_gate");
@@ -2491,7 +2763,7 @@ fn an_inspection_cut_short_does_not_count_as_a_preview() {
     worktree_with_cargo_target(&root);
     let scopes = super::ReclaimScopes {
         prune_worktrees: true,
-        ..Default::default()
+        ..super::ReclaimScopes::none()
     };
     let config = scoped(&cleaner, &root, scopes);
     cleaner
@@ -2507,7 +2779,7 @@ fn an_inspection_cut_short_does_not_count_as_a_preview() {
     assert!(whole.scopes_complete, "{:?}", whole.issues);
     assert_eq!(super::previewed_by(&whole, scopes), Some(scopes));
     assert_eq!(
-        super::previewed_by(&whole, super::ReclaimScopes::default()),
+        super::previewed_by(&whole, super::ReclaimScopes::none()),
         None,
         "nothing enabled is nothing previewed"
     );
@@ -2650,29 +2922,43 @@ fn a_disk_cause_brings_the_schedule_forward_once_per_gap() {
     assert_eq!(next(&cleaner), later);
 }
 
-/// Every scope ships off, and a saved policy written before the agent scratch
-/// scope existed reads with it off.
+/// Retired by owner decision: this was `the_agent_scratch_scope_ships_off_and_
+/// an_older_policy_reads_it_off`. The agent scope now ships on, so a bare
+/// scope set omitting the field reads on (a whole version 1 file is pinned off
+/// by the migration instead, tested above). The approval rule is unchanged: an
+/// on scope is used only when the preview covered exactly this set.
 #[test]
-fn the_agent_scratch_scope_ships_off_and_an_older_policy_reads_it_off() {
+fn the_agent_scratch_scope_ships_on_and_a_run_uses_it_only_when_previewed() {
     let defaults = super::ReclaimScopes::default();
-    assert!(!defaults.agent_scratch_builds);
-    assert!(!defaults.any());
+    assert!(defaults.agent_scratch_builds);
+    assert!(defaults.any());
     assert!(defaults.is_default());
-    let older = r#"{"worktree_caches":true,"per_tree_vetoes":false,"prune_worktrees":false,"worktree_idle_days":7}"#;
-    let read: super::ReclaimScopes = serde_json::from_str(older).unwrap();
-    assert!(!read.agent_scratch_builds);
-    assert_eq!(read.agent_scratch_days, 7);
-    // Turning it on is a change a preview must acknowledge before any run
-    // uses it.
-    let on = super::ReclaimScopes {
-        agent_scratch_builds: true,
+    let omitted: super::ReclaimScopes = serde_json::from_str(
+        r#"{"worktree_caches":true,"per_tree_vetoes":false,"prune_worktrees":false,"worktree_idle_days":7}"#,
+    )
+    .unwrap();
+    assert!(
+        omitted.agent_scratch_builds,
+        "an omitted field is the new default"
+    );
+    assert_eq!(omitted.agent_scratch_days, 7);
+    let off = super::ReclaimScopes {
+        agent_scratch_builds: false,
         ..defaults
     };
-    assert!(on.any());
     let now = 1_000_000_000;
-    assert!(!on.effective(None, now, now).agent_scratch_builds);
-    assert!(!on.effective(Some(defaults), now, now).agent_scratch_builds);
-    assert!(on.effective(Some(on), now, now).agent_scratch_builds);
+    // No preview, or a preview of a different set: nothing is used.
+    assert!(!defaults.effective(None, now, now).any());
+    assert!(!defaults.effective(Some(off), now, now).any());
+    assert!(!defaults
+        .effective(Some(super::ReclaimScopes::none()), now, now)
+        .any());
+    // The exact set, previewed just now, is used; with the agent preview
+    // lapsed, only the agent scope drops out.
+    let used = defaults.effective(Some(defaults), now, now);
+    assert!(used.worktree_caches && used.agent_scratch_builds);
+    let lapsed = defaults.effective(Some(defaults), 0, now);
+    assert!(lapsed.worktree_caches && !lapsed.agent_scratch_builds);
 }
 
 /// What an older build (one whose state reader refuses unknown fields) reads.
@@ -2764,11 +3050,13 @@ impl ParentSaved {
     }
 }
 
-/// A state this build writes stays readable by the build before it, until a
-/// person turns the new scope on: no agent field, no preview stamp and no
-/// bring-forward stamp is written at its default or once it no longer limits
-/// anything. Turning the scope on does write them, and the older build then
-/// refuses the state, which the docs say.
+/// The shape an older build's reader (one that refuses unknown fields) sees:
+/// no agent field, no preview stamp and no bring-forward stamp is written at
+/// its default or once it no longer limits anything. The agent scope is now on
+/// at its default, so its field is omitted while on; the version stamp is not
+/// part of this shape check (a real version 1 build refuses a version 2 file
+/// by that stamp, see `schema_version_tests`). Changing the agent days writes
+/// a field the older shape refuses.
 #[test]
 fn state_written_with_the_new_scope_off_is_readable_by_the_parents_reader() {
     let (_temp, cleaner, root) = fixture();
@@ -2817,7 +3105,7 @@ fn state_written_with_the_new_scope_off_is_readable_by_the_parents_reader() {
 fn a_preview_dated_in_the_future_or_never_taken_lapses_like_an_old_one() {
     let scopes = super::ReclaimScopes {
         agent_scratch_builds: true,
-        ..super::ReclaimScopes::default()
+        ..super::ReclaimScopes::none()
     };
     let now = 1_800_000_000u64;
     let used = |at: u64| scopes.effective(Some(scopes), at, now).agent_scratch_builds;
@@ -2894,7 +3182,7 @@ fn a_previewed_agent_scope_is_cleared_by_roots_or_exclusions_and_lapses_after_th
     let worktrees = super::ReclaimScopes {
         worktree_caches: true,
         agent_scratch_builds: true,
-        ..Default::default()
+        ..super::ReclaimScopes::none()
     };
     let lapsed = worktrees.effective(Some(worktrees), now, now + thirty + 1);
     assert!(lapsed.worktree_caches && !lapsed.agent_scratch_builds);
@@ -2931,7 +3219,7 @@ fn the_agent_scopes_have_their_own_state_veto_and_veto_key() {
         branch: None,
         evidence: vec![],
     };
-    let scopes = super::ReclaimScopes::default();
+    let scopes = super::ReclaimScopes::none();
     let session = candidate(
         "agent-session-scratch",
         &root.join("nowhere"),
@@ -3246,8 +3534,13 @@ fn agent_scratch_builds_are_previewed_then_removed_end_to_end() {
     fs::write(pad.join("notes.txt"), "keep").unwrap();
     quiet_session_folder(&pad);
 
+    // Only the agent scope: this test is about it, and `worktree_caches` is
+    // now on by default and would offer `wt`'s target for the gate too.
     let mut c = config(&cleaner, &root);
-    c.scopes.agent_scratch_builds = true;
+    c.scopes = super::ReclaimScopes {
+        agent_scratch_builds: true,
+        ..super::ReclaimScopes::none()
+    };
     cleaner.save(c).unwrap();
     let preview = cleaner.inventory().unwrap();
     let scopes: std::collections::BTreeSet<&str> = preview

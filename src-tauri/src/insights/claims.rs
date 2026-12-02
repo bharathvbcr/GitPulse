@@ -78,6 +78,23 @@ const COMPACT_BYTES_PER_ROW: u64 = 512;
 /// whole budget is eight seconds; this is deliberately not widened.
 const LOCK_WAIT_MS: u64 = 20;
 
+pub const FILE_CLAIM_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Serialize)]
+struct VersionedClaimLine<'a> {
+    v: u32,
+    #[serde(flatten)]
+    claim: &'a FileClaim,
+}
+
+fn serialize_claim_line(claim: &FileClaim) -> Result<String, String> {
+    serde_json::to_string(&VersionedClaimLine {
+        v: FILE_CLAIM_SCHEMA_VERSION,
+        claim,
+    })
+    .map_err(|error| error.to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimSource {
@@ -109,6 +126,10 @@ pub struct StoreRead {
     /// Lines that were unparsable, unterminated or oversized, plus the cut
     /// head of a store read from its tail. Non-zero is degraded, not clean.
     pub skipped: usize,
+    /// Valid JSON claim lines stamped with a newer schema version
+    /// (`v > FILE_CLAIM_SCHEMA_VERSION`) that this build preserved on disk but
+    /// cannot interpret. Non-zero is degraded, not clean.
+    pub future_rows: usize,
     /// Live claims past the cap that this read did not keep. They are the
     /// oldest; a non-zero count is degraded, not a complete list.
     pub dropped: usize,
@@ -127,6 +148,13 @@ impl StoreRead {
                 "{} unreadable claim line{} skipped",
                 self.skipped,
                 if self.skipped == 1 { "" } else { "s" }
+            ));
+        }
+        if self.future_rows > 0 {
+            parts.push(format!(
+                "{} newer-schema claim line{} unreadable by this build",
+                self.future_rows,
+                if self.future_rows == 1 { "" } else { "s" }
             ));
         }
         if self.dropped > 0 {
@@ -161,7 +189,17 @@ fn git_common(repo: &Path) -> Result<PathBuf, String> {
 /// under its `.git`, and nothing is said about claims there. Any other trust
 /// failure is an error, so it is never read as "untrusted, nothing to report".
 pub fn admitted(worktree: &Path) -> Result<bool, String> {
-    match crate::repository_trust::require(worktree) {
+    admitted_by(crate::repository_trust::require(worktree))
+}
+
+/// [`admitted`] for a READ of the claims: a repository allowed automatically
+/// (nothing in its Git setup runs code) may be read, never written to.
+fn admitted_for_read(worktree: &Path) -> Result<bool, String> {
+    admitted_by(crate::repository_trust::require_git_safe(worktree))
+}
+
+fn admitted_by(verdict: Result<(), crate::ipc_error::CommandError>) -> Result<bool, String> {
+    match verdict {
         Ok(()) => Ok(true),
         Err(error) if crate::repository_trust::refused(error.message()) => Ok(false),
         Err(error) => Err(error.into_message()),
@@ -246,7 +284,7 @@ pub fn last_claimed_cwd<'a>(rows: &'a [FileClaim], session_id: &str) -> Option<&
 /// is empty, and so is an untrusted repository's. Anything else the store
 /// could not do is an error.
 pub fn read_for_worktree(worktree: &Path, now_ms: u64) -> Result<StoreRead, String> {
-    if !admitted(worktree)? {
+    if !admitted_for_read(worktree)? {
         return Ok(StoreRead {
             untrusted: true,
             ..StoreRead::default()
@@ -302,12 +340,13 @@ pub fn read_unified(worktree: &Path, now_ms: u64) -> Result<StoreRead, String> {
 /// and left as it is: the next claim write repairs it.
 pub fn read_store(store: &Path, now_ms: u64, ttl_ms: u64, cap: usize) -> Result<StoreRead, String> {
     let loaded = load_lines(store)?;
-    let (rows, dropped) = trim(loaded.rows, now_ms, ttl_ms, cap);
+    let (rows, dropped) = trim_with_releases(loaded.rows, &loaded.releases, now_ms, ttl_ms, cap);
     // What an earlier compaction had to drop still counts until it is old.
     let evicted = live_evictions(&loaded.evicted, now_ms, ttl_ms);
     Ok(StoreRead {
         rows,
         skipped: loaded.skipped,
+        future_rows: loaded.future_rows.len(),
         dropped: dropped + evicted.1,
         untrusted: false,
     })
@@ -395,6 +434,192 @@ pub fn declare(
     Ok(paths.len())
 }
 
+/// Revokes active `Observed`/`Declared` claims in `file-claims.jsonl` for
+/// `holders` on `files` without acquiring `.bus.lock`.
+pub fn release_file_claims(
+    repo_path: &Path,
+    holders: &[&str],
+    files: &[String],
+    now_ms: u64,
+) -> Result<usize, String> {
+    if holders.is_empty() || files.is_empty() || !admitted(repo_path)? {
+        return Ok(0);
+    }
+    let common = git_common(repo_path)?;
+    let mut clean_holders = Vec::new();
+    for holder in holders {
+        let trimmed = holder.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        bounded(trimmed, "a claim holder")?;
+        if !clean_holders.iter().any(|h| h == trimmed) {
+            clean_holders.push(trimmed.to_string());
+        }
+    }
+    if clean_holders.is_empty() {
+        return Ok(0);
+    }
+    let mut normalized_files = Vec::new();
+    for file in files {
+        let rel = normalize_rel(file)?;
+        if !normalized_files.contains(&rel) {
+            normalized_files.push(rel);
+        }
+    }
+    if normalized_files.is_empty() {
+        return Ok(0);
+    }
+    let mut releases = Vec::with_capacity(clean_holders.len() * normalized_files.len());
+    for holder in &clean_holders {
+        for path in &normalized_files {
+            releases.push(ReleasedMarker {
+                released: true,
+                holder: holder.clone(),
+                path: path.clone(),
+                ts_ms: now_ms,
+            });
+        }
+    }
+    append_entries_with(
+        &store_path(&common),
+        &[],
+        &releases,
+        DEFAULT_CAP,
+        DEFAULT_TTL_MS,
+        now_ms,
+        true,
+    )?;
+    Ok(normalized_files.len())
+}
+
+/// Transfers `files` in `file-claims.jsonl` from `from_session_or_run` to
+/// `to_session_or_run` at `to_worktree` in a single non-nested lock operation:
+/// appends revocation tombstones for `from_session_or_run`'s 30m
+/// `Observed`/`Declared` claims and records `to_session_or_run`'s `Declared`
+/// claim.
+pub fn transfer_file_claims(
+    repo_path: &Path,
+    from_session_or_run: &str,
+    to_session_or_run: &str,
+    to_worktree: &Path,
+    files: &[String],
+) -> Result<usize, String> {
+    let from_clean = from_session_or_run.trim();
+    if from_clean.is_empty() {
+        return Err("from_session_or_run must not be empty".into());
+    }
+    let mut from_holders = vec![from_clean.to_string()];
+    if let Some((_, suffix)) = from_clean.split_once(':') {
+        if crate::workbench::terminal_command::is_canonical_uuid(suffix) {
+            from_holders.push(suffix.to_ascii_lowercase());
+        }
+    }
+    let to_clean = to_session_or_run.trim();
+    let inferred_to_sid = if crate::workbench::terminal_command::is_canonical_uuid(to_clean) {
+        Some(to_clean.to_ascii_lowercase())
+    } else {
+        to_clean
+            .split_once(':')
+            .map(|(_, suffix)| suffix)
+            .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
+            .map(|s| s.to_ascii_lowercase())
+    };
+    transfer_file_claims_with_holders(
+        repo_path,
+        &from_holders,
+        to_clean,
+        inferred_to_sid.as_deref(),
+        to_worktree,
+        files,
+        now_ms(),
+    )
+}
+
+pub(crate) fn transfer_file_claims_with_holders(
+    repo_path: &Path,
+    from_holders: &[String],
+    to_run_or_peer: &str,
+    to_session_id: Option<&str>,
+    to_worktree: &Path,
+    files: &[String],
+    now_ms: u64,
+) -> Result<usize, String> {
+    let to_clean = to_run_or_peer.trim();
+    if to_clean.is_empty() {
+        return Err("to_session_or_run must not be empty".into());
+    }
+    bounded(to_clean, "a claim target holder")?;
+    let to_wt_str = to_worktree.display().to_string();
+    bounded(&to_wt_str, "a claim worktree")?;
+    if files.is_empty() || !admitted(repo_path)? {
+        return Ok(0);
+    }
+    let common = git_common(repo_path)?;
+    let mut normalized_files = Vec::new();
+    for file in files {
+        let rel = normalize_rel(file)?;
+        if !normalized_files.contains(&rel) {
+            normalized_files.push(rel);
+        }
+    }
+    if normalized_files.is_empty() {
+        return Ok(0);
+    }
+
+    let to_sid_clean = to_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref sid) = to_sid_clean {
+        bounded(sid, "a claim session_id")?;
+    }
+
+    let mut releases = Vec::new();
+    let mut seen_holders = std::collections::HashSet::new();
+    for raw in from_holders {
+        let holder = raw.trim();
+        if holder.is_empty() || holder == to_clean || to_sid_clean.as_deref() == Some(holder) {
+            continue;
+        }
+        bounded(holder, "a claim holder")?;
+        if seen_holders.insert(holder.to_string()) {
+            for path in &normalized_files {
+                releases.push(ReleasedMarker {
+                    released: true,
+                    holder: holder.to_string(),
+                    path: path.clone(),
+                    ts_ms: now_ms,
+                });
+            }
+        }
+    }
+
+    let mut new_claims = Vec::with_capacity(normalized_files.len());
+    for path in &normalized_files {
+        new_claims.push(FileClaim {
+            source: ClaimSource::Declared,
+            session_id: to_sid_clean.clone(),
+            run_id: Some(to_clean.to_string()),
+            path: path.clone(),
+            worktree: to_wt_str.clone(),
+            ts_ms: now_ms,
+            cwd: Some(to_wt_str.clone()),
+        });
+    }
+
+    append_entries_with(
+        &store_path(&common),
+        &new_claims,
+        &releases,
+        DEFAULT_CAP,
+        DEFAULT_TTL_MS,
+        now_ms,
+        true,
+    )?;
+    Ok(normalized_files.len())
+}
+
 pub fn append_claim(
     store: &Path,
     claim: &FileClaim,
@@ -438,14 +663,36 @@ fn append_claims_with(
     now_ms: u64,
     repair: bool,
 ) -> Result<(), String> {
-    if claims.is_empty() {
+    append_entries_with(store, claims, &[], cap, ttl_ms, now_ms, repair)
+}
+
+fn append_entries_with(
+    store: &Path,
+    claims: &[FileClaim],
+    releases: &[ReleasedMarker],
+    cap: usize,
+    ttl_ms: u64,
+    now_ms: u64,
+    repair: bool,
+) -> Result<(), String> {
+    if claims.is_empty() && releases.is_empty() {
         return Ok(());
     }
     let cap = cap.max(1);
     let mut buffer = String::new();
+    for release in releases {
+        normalize_rel(&release.path)?;
+        bounded(&release.holder, "a claim holder")?;
+        let line = serde_json::to_string(release).map_err(|error| error.to_string())?;
+        if line.len() > MAX_LINE_BYTES {
+            return Err("a claim release exceeds its size limit".into());
+        }
+        buffer.push_str(&line);
+        buffer.push('\n');
+    }
     for claim in claims {
         validate(claim)?;
-        let line = serde_json::to_string(claim).map_err(|error| error.to_string())?;
+        let line = serialize_claim_line(claim)?;
         if line.len() > MAX_LINE_BYTES {
             return Err("a claim exceeds its size limit".into());
         }
@@ -487,8 +734,10 @@ fn append_claims_with(
     // lock for a second rewrite.
     let repairing = degraded.is_some();
     let mut prepared = match degraded {
-        Some(loaded) => prepare_from_loaded(store, loaded, claims, cap, ttl_ms, now_ms)?,
-        None => prepare_compaction(store, claims, cap, ttl_ms, now_ms)?,
+        Some(loaded) => {
+            prepare_from_loaded_with_releases(store, loaded, claims, releases, cap, ttl_ms, now_ms)?
+        }
+        None => prepare_compaction_with_releases(store, claims, releases, cap, ttl_ms, now_ms)?,
     };
     // A repair never waits for the lock: a store that stays degraded costs the
     // next writer a try, not this one a delay. A size compaction waits the same
@@ -635,23 +884,74 @@ fn prepare_compaction(
     ttl_ms: u64,
     now_ms: u64,
 ) -> Result<Prepared, String> {
-    prepare_from_loaded(store, load_lines(store)?, claims, cap, ttl_ms, now_ms)
+    prepare_compaction_with_releases(store, claims, &[], cap, ttl_ms, now_ms)
 }
 
-/// [`prepare_compaction`] over a read the caller already made.
-fn prepare_from_loaded(
+fn prepare_compaction_with_releases(
+    store: &Path,
+    claims: &[FileClaim],
+    releases: &[ReleasedMarker],
+    cap: usize,
+    ttl_ms: u64,
+    now_ms: u64,
+) -> Result<Prepared, String> {
+    prepare_from_loaded_with_releases(
+        store,
+        load_lines(store)?,
+        claims,
+        releases,
+        cap,
+        ttl_ms,
+        now_ms,
+    )
+}
+
+fn prepare_from_loaded_with_releases(
     store: &Path,
     loaded: Loaded,
     claims: &[FileClaim],
+    releases: &[ReleasedMarker],
     cap: usize,
     ttl_ms: u64,
     now_ms: u64,
 ) -> Result<Prepared, String> {
     let mut rows = loaded.rows;
     rows.extend(claims.iter().cloned());
-    let (kept, mut dropped) = trim(rows, now_ms, ttl_ms, cap);
+    let mut all_releases = loaded.releases;
+    all_releases.extend(releases.iter().cloned());
+    let (kept, mut dropped) = trim_with_releases(rows, &all_releases, now_ms, ttl_ms, cap);
     let (_, keep_bytes) = compaction_limits(cap);
-    let (rows_text, over_bytes) = render(&kept, keep_bytes)?;
+    let mut release_text = String::new();
+    let live_releases = dedupe_live_releases(&all_releases, now_ms, ttl_ms, cap);
+    for rel in &live_releases {
+        let line = serde_json::to_string(rel).map_err(|error| error.to_string())?;
+        if (release_text.len() + line.len() + 1) as u64 <= keep_bytes / 4 {
+            release_text.push_str(&line);
+            release_text.push('\n');
+        }
+    }
+    let mut future_text = String::new();
+    let mut dropped_future = 0usize;
+    for raw in &loaded.future_rows {
+        if (future_text.len() + raw.len() + 1) as u64 <= keep_bytes / 4 {
+            future_text.push_str(raw);
+            future_text.push('\n');
+        } else {
+            dropped_future += 1;
+        }
+    }
+    if dropped_future > 0 {
+        dropped += dropped_future;
+        log::warn!(
+            target: "insights",
+            "the claim store {} dropped {dropped_future} newer-schema claim line(s) that exceeded its compaction byte cap",
+            store.display()
+        );
+    }
+    let remaining_bytes = keep_bytes
+        .saturating_sub(release_text.len() as u64)
+        .saturating_sub(future_text.len() as u64);
+    let (rows_text, over_bytes) = render(&kept, remaining_bytes)?;
     dropped += over_bytes;
     if dropped > 0 {
         log::warn!(
@@ -673,6 +973,8 @@ fn prepare_from_loaded(
         text.push_str(&serde_json::to_string(&marker).map_err(|error| error.to_string())?);
         text.push('\n');
     }
+    text.push_str(&release_text);
+    text.push_str(&future_text);
     text.push_str(&rows_text);
     Prepared::write(store, loaded.end, loaded.id, loaded.read, &text)
 }
@@ -683,7 +985,7 @@ fn render(kept: &[FileClaim], max_bytes: u64) -> Result<(String, usize), String>
     let mut lines = Vec::with_capacity(kept.len());
     let mut bytes = 0u64;
     for row in kept {
-        let line = serde_json::to_string(row).map_err(|error| error.to_string())?;
+        let line = serialize_claim_line(row)?;
         bytes += line.len() as u64 + 1;
         lines.push(line);
     }
@@ -835,14 +1137,70 @@ fn live_evictions(markers: &[(u64, usize)], now_ms: u64, ttl_ms: u64) -> (u64, u
         })
 }
 
-/// Live rows, oldest first: expired rows dropped, one row per holder and path
-/// (the newest), then the newest `cap` kept. Also how many live rows the cap
-/// cost, so a caller never presents a cut list as a whole one.
-fn trim(rows: Vec<FileClaim>, now_ms: u64, ttl_ms: u64, cap: usize) -> (Vec<FileClaim>, usize) {
+fn holder_matches(claim: &FileClaim, holder: &str) -> bool {
+    let eq_id = |candidate: &str| {
+        candidate == holder
+            || (crate::workbench::terminal_command::is_canonical_uuid(candidate)
+                && candidate.eq_ignore_ascii_case(holder))
+    };
+    claim.session_id.as_deref().is_some_and(eq_id) || claim.run_id.as_deref().is_some_and(eq_id)
+}
+
+fn dedupe_live_releases(
+    releases: &[ReleasedMarker],
+    now_ms: u64,
+    ttl_ms: u64,
+    cap: usize,
+) -> Vec<ReleasedMarker> {
+    let mut by_key: std::collections::HashMap<(String, String), ReleasedMarker> =
+        std::collections::HashMap::new();
+    for rel in releases {
+        if !rel.released || now_ms.saturating_sub(rel.ts_ms) > ttl_ms {
+            continue;
+        }
+        let key = (rel.holder.clone(), rel.path.clone());
+        match by_key.get_mut(&key) {
+            Some(existing) if existing.ts_ms <= rel.ts_ms => *existing = rel.clone(),
+            None => {
+                by_key.insert(key, rel.clone());
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<ReleasedMarker> = by_key.into_values().collect();
+    out.sort_by_key(|r| std::cmp::Reverse(r.ts_ms));
+    out.truncate(cap);
+    out.reverse();
+    out
+}
+
+/// Live rows, oldest first: expired and released rows dropped, one row per
+/// holder and path (the newest), then the newest `cap` kept. Also how many live
+/// rows the cap cost, so a caller never presents a cut list as a whole one.
+fn trim_with_releases(
+    rows: Vec<FileClaim>,
+    releases: &[ReleasedMarker],
+    now_ms: u64,
+    ttl_ms: u64,
+    cap: usize,
+) -> (Vec<FileClaim>, usize) {
+    let live_releases: Vec<&ReleasedMarker> = releases
+        .iter()
+        .filter(|rel| rel.released && now_ms.saturating_sub(rel.ts_ms) <= ttl_ms)
+        .collect();
     let mut indexed: Vec<(usize, FileClaim)> = rows
         .into_iter()
         .enumerate()
-        .filter(|(_, claim)| now_ms.saturating_sub(claim.ts_ms) <= ttl_ms)
+        .filter(|(_, claim)| {
+            if now_ms.saturating_sub(claim.ts_ms) > ttl_ms {
+                return false;
+            }
+            !live_releases.iter().any(|rel| {
+                rel.path == claim.path
+                    && rel.ts_ms >= claim.ts_ms
+                    && holder_matches(claim, &rel.holder)
+            })
+        })
         .collect();
     indexed.sort_by_key(|(index, claim)| (claim.ts_ms, *index));
     let mut seen = std::collections::HashSet::new();
@@ -932,7 +1290,9 @@ fn load_lines(store: &Path) -> Result<Loaded, String> {
     let parsed = parse_lines(&buf, cut_head);
     Ok(Loaded {
         rows: parsed.rows,
+        releases: parsed.releases,
         evicted: parsed.evicted,
+        future_rows: parsed.future_rows,
         skipped: parsed.skipped,
         end: start + complete as u64,
         id,
@@ -946,8 +1306,12 @@ fn load_lines(store: &Path) -> Result<Loaded, String> {
 #[derive(Default)]
 struct Loaded {
     rows: Vec<FileClaim>,
+    releases: Vec<ReleasedMarker>,
     /// Evictions a compaction recorded: when, and how many live claims.
     evicted: Vec<(u64, usize)>,
+    /// Valid JSON rows stamped with a newer schema version (`v > FILE_CLAIM_SCHEMA_VERSION`),
+    /// preserved verbatim across compactions so an older build never deletes newer claims.
+    future_rows: Vec<String>,
     skipped: usize,
     /// The byte offset just past the last newline the read saw.
     end: u64,
@@ -956,6 +1320,15 @@ struct Loaded {
     /// That handle, still open: a compaction made from this read keeps it so
     /// `id` cannot be reused by another file meanwhile (see [`Prepared`]).
     read: Option<fs::File>,
+}
+
+/// A line appended when a holder releases or transfers a file claim before TTL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ReleasedMarker {
+    released: bool,
+    holder: String,
+    path: String,
+    ts_ms: u64,
 }
 
 /// A line a compaction writes when it had to drop live claims, so the next read
@@ -968,7 +1341,9 @@ struct EvictedMarker {
 
 struct Parsed {
     rows: Vec<FileClaim>,
+    releases: Vec<ReleasedMarker>,
     evicted: Vec<(u64, usize)>,
+    future_rows: Vec<String>,
     skipped: usize,
 }
 
@@ -978,7 +1353,9 @@ fn parse_lines(buf: &[u8], cut_head: bool) -> Parsed {
     let last = segments.len().saturating_sub(1);
     let mut parsed = Parsed {
         rows: Vec::new(),
+        releases: Vec::new(),
         evicted: Vec::new(),
+        future_rows: Vec::new(),
         skipped: 0,
     };
     for (index, segment) in segments.into_iter().enumerate() {
@@ -991,10 +1368,37 @@ fn parse_lines(buf: &[u8], cut_head: bool) -> Parsed {
             parsed.skipped += 1;
             continue;
         }
-        if let Ok(claim) = serde_json::from_slice::<FileClaim>(segment) {
-            parsed.rows.push(claim);
-        } else if let Ok(marker) = serde_json::from_slice::<EvictedMarker>(segment) {
-            parsed.evicted.push((marker.ts_ms, marker.evicted));
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(segment) {
+            if let Some(raw_v) = value.get("v") {
+                match raw_v.as_u64() {
+                    Some(v) if v > u64::from(FILE_CLAIM_SCHEMA_VERSION) => {
+                        if let Ok(raw_line) = std::str::from_utf8(segment) {
+                            parsed.future_rows.push(raw_line.to_owned());
+                        } else {
+                            parsed.skipped += 1;
+                        }
+                        continue;
+                    }
+                    Some(0) | None => {
+                        parsed.skipped += 1;
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Ok(claim) = serde_json::from_value::<FileClaim>(value.clone()) {
+                parsed.rows.push(claim);
+            } else if let Ok(rel) = serde_json::from_value::<ReleasedMarker>(value.clone()) {
+                if rel.released {
+                    parsed.releases.push(rel);
+                } else {
+                    parsed.skipped += 1;
+                }
+            } else if let Ok(marker) = serde_json::from_value::<EvictedMarker>(value) {
+                parsed.evicted.push((marker.ts_ms, marker.evicted));
+            } else {
+                parsed.skipped += 1;
+            }
         } else {
             parsed.skipped += 1;
         }
@@ -1600,6 +2004,8 @@ mod tests {
     fn an_untrusted_repository_is_neither_written_nor_read() {
         let untrusted = tempfile::tempdir().unwrap();
         crate::test_support::git_in(untrusted.path(), &["--no-pager", "init", "-q"]);
+        // A plain repository is inert and its claims are read; this one names a program.
+        crate::test_support::name_a_program(untrusted.path());
         let read = read_for_worktree(untrusted.path(), 1).unwrap();
         assert!(read.untrusted && read.rows.is_empty(), "{read:?}");
         record_observed(untrusted.path(), "session-a", "a.rs", "/x", 1).unwrap();
@@ -1775,6 +2181,245 @@ mod tests {
             reused.is_some(),
             lost.len(),
             lost.first()
+        );
+    }
+
+    #[test]
+    fn transfer_file_claims_revokes_from_observed_and_declared_and_records_to_without_degrading() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path();
+        let sid_from = "aaaaaaaa-1111-4222-8333-444444444444";
+        let sid_to = "bbbbbbbb-1111-4222-8333-444444444444";
+        let wt_to = tempfile::tempdir().unwrap();
+        let now = now_ms().saturating_sub(1_000);
+
+        record_observed(
+            root,
+            sid_from,
+            "src/handoff.rs",
+            &root.display().to_string(),
+            now,
+        )
+        .unwrap();
+        record_observed(
+            root,
+            sid_from,
+            "src/keep.rs",
+            &root.display().to_string(),
+            now,
+        )
+        .unwrap();
+
+        let count = transfer_file_claims(
+            root,
+            &format!("claude:{sid_from}"),
+            &format!("agy:{sid_to}"),
+            wt_to.path(),
+            &["./src/handoff.rs".to_string()],
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+
+        let read = read_for_worktree(root, now_ms()).unwrap();
+        assert_eq!(
+            read.skipped, 0,
+            "release markers must never read as skipped"
+        );
+        assert!(
+            read.rows
+                .iter()
+                .any(|r| r.path == "src/keep.rs" && r.session_id.as_deref() == Some(sid_from)),
+            "untransferred file claim must remain active: {read:?}"
+        );
+        assert!(
+            !read
+                .rows
+                .iter()
+                .any(|r| r.path == "src/handoff.rs" && r.session_id.as_deref() == Some(sid_from)),
+            "from_session's observed claim on transferred file must be revoked: {read:?}"
+        );
+        let to_claim = read
+            .rows
+            .iter()
+            .find(|r| {
+                r.path == "src/handoff.rs" && r.run_id.as_deref() == Some(&format!("agy:{sid_to}"))
+            })
+            .expect("to_session declared claim recorded");
+        assert_eq!(to_claim.source, ClaimSource::Declared);
+        assert_eq!(to_claim.session_id.as_deref(), Some(sid_to));
+
+        // A later edit by from_session (strictly newer timestamp) creates a fresh active claim.
+        let later = now_ms() + 10;
+        record_observed(
+            root,
+            sid_from,
+            "src/handoff.rs",
+            &root.display().to_string(),
+            later,
+        )
+        .unwrap();
+        let read_later = read_for_worktree(root, later).unwrap();
+        assert!(
+            read_later
+                .rows
+                .iter()
+                .any(|r| r.path == "src/handoff.rs" && r.session_id.as_deref() == Some(sid_from)),
+            "newer observed claim after release must remain active: {read_later:?}"
+        );
+    }
+
+    #[test]
+    fn release_markers_survive_compaction_and_untrusted_transfer_is_noop() {
+        let untrusted = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(untrusted.path(), &["--no-pager", "init", "-q"]);
+        assert_eq!(
+            transfer_file_claims(
+                untrusted.path(),
+                "claude:a",
+                "agy:b",
+                untrusted.path(),
+                &["a.rs".to_string()],
+            )
+            .unwrap(),
+            0
+        );
+        assert!(!untrusted.path().join(".git").join("gitpulse").exists());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("file-claims.jsonl");
+        let cap = 2;
+        let ttl = 10_000;
+        let now = 5_000u64;
+        append_claims_with(
+            &store,
+            &[
+                FileClaim {
+                    source: ClaimSource::Observed,
+                    session_id: Some("sess-from".into()),
+                    run_id: None,
+                    path: "keep.rs".into(),
+                    worktree: "/wt".into(),
+                    ts_ms: now,
+                    cwd: None,
+                },
+                FileClaim {
+                    source: ClaimSource::Observed,
+                    session_id: Some("sess-from".into()),
+                    run_id: None,
+                    path: "drop.rs".into(),
+                    worktree: "/wt".into(),
+                    ts_ms: now,
+                    cwd: None,
+                },
+            ],
+            cap,
+            ttl,
+            now,
+            false,
+        )
+        .unwrap();
+        // Force a compaction via release marker + enough padding claims.
+        let mut filler = Vec::new();
+        for i in 0..8 {
+            filler.push(FileClaim {
+                source: ClaimSource::Observed,
+                session_id: Some(format!("sess-other-{i}")),
+                run_id: None,
+                path: format!("f{i}.rs"),
+                worktree: "/wt".into(),
+                ts_ms: now + 1 + i,
+                cwd: None,
+            });
+        }
+        append_entries_with(
+            &store,
+            &filler,
+            &[ReleasedMarker {
+                released: true,
+                holder: "sess-from".into(),
+                path: "drop.rs".into(),
+                ts_ms: now + 10,
+            }],
+            cap,
+            ttl,
+            now + 10,
+            true,
+        )
+        .unwrap();
+        let read = read_store(&store, now + 11, ttl, cap).unwrap();
+        assert_eq!(read.skipped, 0);
+        assert!(!read.rows.iter().any(|r| r.path == "drop.rs"));
+    }
+
+    #[test]
+    fn claims_stamp_v1_read_legacy_unversioned_and_preserve_future_v2_rows_across_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("file-claims.jsonl");
+        let now = 50_000u64;
+        let ttl = 60_000u64;
+        let cap = 16usize;
+
+        // Seed a legacy unversioned row + a future v2 row with an unknown source variant.
+        let legacy = r#"{"source":"observed","session_id":"sess-old","path":"legacy.rs","worktree":"/wt","ts_ms":49000}"#;
+        let future = r#"{"v":2,"source":"predicted","session_id":"sess-new","path":"future.rs","worktree":"/wt","ts_ms":49500}"#;
+        fs::write(&store, format!("{legacy}\n{future}\n")).unwrap();
+
+        let read = read_store(&store, now, ttl, cap).unwrap();
+        assert_eq!(
+            read.skipped, 0,
+            "future v2 row must not be counted as corrupt"
+        );
+        assert_eq!(
+            read.future_rows, 1,
+            "future v2 row must be counted on StoreRead"
+        );
+        assert!(
+            read.degraded()
+                .as_deref()
+                .is_some_and(|d| d.contains("1 newer-schema claim line unreadable by this build")),
+            "future v2 rows must surface as degraded: {:?}",
+            read.degraded()
+        );
+        assert_eq!(read.rows.len(), 1);
+        assert_eq!(read.rows[0].path, "legacy.rs");
+
+        // Trigger a compaction rewrite (by appending enough rows + repair=true).
+        let mut batch = Vec::new();
+        for i in 0..8 {
+            batch.push(claim(&format!("cur-{i}.rs"), now + 1 + i));
+        }
+        append_claims_repairing(&store, &batch, cap, ttl, now + 20).unwrap();
+
+        // Force explicit compaction rewrite via prepare_compaction_with_releases.
+        let mut prepared = prepare_compaction(&store, &[], cap, ttl, now + 25).unwrap();
+        compact_locked(&store, &mut prepared, "", true, 0).unwrap();
+
+        let raw = fs::read_to_string(&store).unwrap();
+        assert!(
+            raw.lines().any(|line| line == future),
+            "future v2 claim line must be preserved verbatim across compaction; got:\n{raw}"
+        );
+        assert!(
+            raw.lines()
+                .filter(|line| line.contains("\"cur-0.rs\""))
+                .all(|line| line.contains("\"v\":1")),
+            "newly written rows must be stamped with v=1"
+        );
+
+        // When future v2 lines exceed the compaction byte budget (`keep_bytes / 4`),
+        // evicted future lines must be accounted for in `EvictedMarker` (`dropped > 0`).
+        let tiny_cap = 1usize;
+        let big_pad = "p".repeat(600);
+        let big_future = format!(
+            r#"{{"v":2,"source":"predicted","session_id":"sess-new","path":"big.rs","worktree":"/wt","ts_ms":49500,"pad":"{big_pad}"}}"#
+        );
+        fs::write(&store, format!("{big_future}\n{big_future}\n")).unwrap();
+        let mut prepared_small = prepare_compaction(&store, &[], tiny_cap, ttl, now + 30).unwrap();
+        compact_locked(&store, &mut prepared_small, "", true, 0).unwrap();
+        let after_evict = read_store(&store, now + 31, ttl, tiny_cap).unwrap();
+        assert!(
+            after_evict.dropped >= 1,
+            "evicted future rows must increment dropped via EvictedMarker: {after_evict:?}"
         );
     }
 }

@@ -358,6 +358,16 @@ impl OpenFailure {
         }
     }
 
+    /// A failure before SQLite was reached, so it says nothing about the file's
+    /// contents: not busy, and never grounds for deleting the file.
+    fn failed(message: String) -> Self {
+        Self {
+            message,
+            busy: false,
+            unreadable: false,
+        }
+    }
+
     fn into_error(self) -> OpenError {
         if self.busy {
             OpenError::Busy(self.message)
@@ -387,7 +397,7 @@ impl Store {
 
     fn open_within(path: &Path, cap: usize, wal_patience: Duration) -> Result<Self, OpenError> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
+            crate::fs_entry::ensure_private_dir(dir)
                 .map_err(|e| OpenError::Failed(format!("cannot create {}: {e}", dir.display())))?;
         }
         match Self::open_once(path, cap, wal_patience) {
@@ -418,6 +428,9 @@ impl Store {
 
     fn open_once(path: &Path, cap: usize, wal_patience: Duration) -> Result<Self, OpenFailure> {
         let deadline = Instant::now() + wal_patience;
+        // Born 0600, so neither the database nor the -wal/-shm files SQLite
+        // derives from its mode take the umask's.
+        crate::fs_entry::precreate_private_file(path).map_err(OpenFailure::failed)?;
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -738,17 +751,14 @@ fn fingerprint(repo: &Path, private: &Path, common: &Path, probe: &Probe) -> Opt
 /// The attributes file outside the repository git reads: `core.attributesFile`
 /// when set, else the XDG default.
 fn global_attributes(configured: Option<&str>) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME");
     if let Some(value) = configured.map(str::trim).filter(|v| !v.is_empty()) {
         return Some(match value.strip_prefix("~/") {
-            Some(rest) => home?.join(rest),
+            Some(rest) => crate::env_compat::absolute_base(home)?.join(rest),
             None => PathBuf::from(value),
         });
     }
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.map(|h| h.join(".config")))?;
+    let xdg = crate::env_compat::xdg_base(std::env::var_os("XDG_CONFIG_HOME"), home, ".config")?;
     Some(xdg.join("git").join("attributes"))
 }
 
@@ -1025,6 +1035,31 @@ mod tests {
     /// The pin: a worktree `.gitattributes` the branch does not carry neither
     /// changes the branch's churn nor costs a measurement; one the branch
     /// commits does change it.
+    /// The attributes file is an input to the churn key; a relative
+    /// `XDG_CONFIG_HOME` or `HOME` would make it depend on the cwd.
+    #[test]
+    fn the_global_attributes_file_ignores_a_relative_xdg_or_home() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let home = tempfile::tempdir().unwrap();
+        {
+            let _env = bind_env(&serial)
+                .set("XDG_CONFIG_HOME", "rel-config")
+                .set("HOME", home.path());
+            assert_eq!(
+                global_attributes(None),
+                Some(home.path().join(".config/git/attributes"))
+            );
+        }
+        for bad_home in ["", "rel-home"] {
+            let _env = bind_env(&serial)
+                .set("XDG_CONFIG_HOME", "rel-config")
+                .set("HOME", bad_home);
+            assert_eq!(global_attributes(None), None, "HOME={bad_home:?}");
+            assert_eq!(global_attributes(Some("~/a")), None, "HOME={bad_home:?}");
+        }
+    }
+
     #[test]
     fn churn_is_measured_with_the_tips_own_attributes() {
         let (_dir, repo) = fixture();
@@ -1883,6 +1918,32 @@ mod tests {
             .execute("UPDATE churn SET additions = -1", [])
             .unwrap();
         assert!(store.lookup(1, 2, &["a".to_string()]).unwrap().is_empty());
+    }
+
+    /// The cache directory is repaired to 0700 and the database is born 0600,
+    /// whatever the umask or an older build left behind.
+    #[cfg(unix)]
+    #[test]
+    fn the_cache_directory_and_database_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path().join("Waylode");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join(FILE_NAME);
+        let mut store = Store::open(&path, 10).unwrap();
+        store.insert(1, 2, "base", &one("a", 1)).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let mut side = path.as_os_str().to_owned();
+            side.push(suffix);
+            let side = PathBuf::from(side);
+            if side.exists() {
+                assert_eq!(mode(&side), 0o600, "{}", side.display());
+            }
+        }
     }
 
     #[test]

@@ -22,12 +22,15 @@ pub const FOCUS_AGENT_PREFIX: &str = "focus-agent:";
 pub const OPEN: &str = "open";
 pub const CLONE: &str = "clone";
 pub const SETTINGS: &str = "settings";
+pub const WALKTHROUGH: &str = "walkthrough";
+pub const PERMISSIONS: &str = "permissions";
 pub const SHORTCUTS: &str = "shortcuts";
 pub const DIAGNOSTICS: &str = "diagnostics";
 pub const DOCUMENTATION: &str = "documentation";
 pub const RELEASE_NOTES: &str = "release-notes";
 pub const REPORT_ISSUE: &str = "report-issue";
 pub const SETUP_TOOLS: &str = "setup-tools";
+pub const SAFE_MODE: &str = "safe-mode";
 pub const ZOOM_IN: &str = "zoom-in";
 pub const ZOOM_OUT: &str = "zoom-out";
 pub const RESET_ZOOM: &str = "reset-zoom";
@@ -154,12 +157,15 @@ pub enum NativeAction {
     Open,
     Clone,
     Settings,
+    Walkthrough,
+    Permissions,
     Shortcuts,
     Diagnostics,
     Documentation,
     ReleaseNotes,
     ReportIssue,
     SetupTools,
+    SafeMode,
     ZoomIn,
     ZoomOut,
     ResetZoom,
@@ -236,12 +242,15 @@ impl NativeAction {
             OPEN => Self::Open,
             CLONE => Self::Clone,
             SETTINGS => Self::Settings,
+            WALKTHROUGH => Self::Walkthrough,
+            PERMISSIONS => Self::Permissions,
             SHORTCUTS => Self::Shortcuts,
             DIAGNOSTICS => Self::Diagnostics,
             DOCUMENTATION => Self::Documentation,
             RELEASE_NOTES => Self::ReleaseNotes,
             REPORT_ISSUE => Self::ReportIssue,
             SETUP_TOOLS => Self::SetupTools,
+            SAFE_MODE => Self::SafeMode,
             ZOOM_IN => Self::ZoomIn,
             ZOOM_OUT => Self::ZoomOut,
             RESET_ZOOM => Self::ResetZoom,
@@ -307,12 +316,15 @@ impl NativeAction {
             Self::Open => OPEN,
             Self::Clone => CLONE,
             Self::Settings => SETTINGS,
+            Self::Walkthrough => WALKTHROUGH,
+            Self::Permissions => PERMISSIONS,
             Self::Shortcuts => SHORTCUTS,
             Self::Diagnostics => DIAGNOSTICS,
             Self::Documentation => DOCUMENTATION,
             Self::ReleaseNotes => RELEASE_NOTES,
             Self::ReportIssue => REPORT_ISSUE,
             Self::SetupTools => SETUP_TOOLS,
+            Self::SafeMode => SAFE_MODE,
             Self::ZoomIn => ZOOM_IN,
             Self::ZoomOut => ZOOM_OUT,
             Self::ResetZoom => RESET_ZOOM,
@@ -414,6 +426,8 @@ mod tests {
     #[test]
     fn help_and_zoom_actions_round_trip() {
         for id in [
+            WALKTHROUGH,
+            PERMISSIONS,
             SHORTCUTS,
             DIAGNOSTICS,
             DOCUMENTATION,

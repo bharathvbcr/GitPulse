@@ -33,6 +33,44 @@ pub use waylode_protocol::wire::{
 };
 use waylode_protocol::ProtocolError;
 
+/// Builds the rustls client configuration for the hosted-relay `wss://` connection.
+///
+/// The provider is `ring`, named explicitly so no process-default install is needed
+/// (rustls panics at connect time when none is set). Trust anchors are the OS root store,
+/// so a CA a user or their organisation installed keeps working. An empty store is an
+/// error, never an empty `RootCertStore` that would fail every handshake later, and
+/// certificate verification is rustls's default WebPKI verifier: it is never disabled.
+pub(crate) fn relay_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    let loaded = rustls_native_certs::load_native_certs();
+    if !loaded.errors.is_empty() {
+        log::warn!(target: "wayloded", "relay tls: {} native root certificate load error(s): {:?}", loaded.errors.len(), loaded.errors);
+    }
+    relay_tls_config_from_roots(loaded.certs, &format!("{:?}", loaded.errors))
+}
+
+/// The config for a given root set, split from the OS lookup so the fail-closed refusal is
+/// testable on every host. `load_errors` is only text for the refusal.
+pub(super) fn relay_tls_config_from_roots(
+    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
+    load_errors: &str,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, _ignored) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(format!(
+            "no usable root certificates in the OS trust store (errors: {load_errors})"
+        ));
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("protocol versions: {e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 /// WS close code sent by `gitpulse-relay` on device revocation or tier downgrade.
 pub const WS_CLOSE_REVOKED_OR_DOWNGRADED: u16 = 4003;
 
@@ -212,21 +250,42 @@ pub fn write_remote_approval_state(
     state_dir: &Path,
     state: &RemoteApprovalState,
 ) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(state_dir)
-        .map_err(|e| format!("create {}: {e}", state_dir.display()))?;
+    crate::fs_entry::ensure_private_dir(state_dir)?;
     let target = state_dir.join(REMOTE_APPROVAL_STATE_FILE);
     let tmp = state_dir.join(format!(
         "{REMOTE_APPROVAL_STATE_FILE}.tmp.{}",
         std::process::id()
     ));
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| format!("serialize state: {e}"))?;
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    // A leftover or planted entry at the temp name is unlinked (never
+    // followed), then the file is created exclusively with mode 0600 and
+    // `O_NOFOLLOW`: nothing already there can redirect the write, and the
+    // content is never readable by another user, not even briefly.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("clear {}: {e}", tmp.display())),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    std::fs::rename(&tmp, &target).map_err(|e| format!("rename to {}: {e}", target.display()))?;
+    let write = options.open(&tmp).and_then(|mut file| {
+        use std::io::Write;
+        file.write_all(&bytes)?;
+        file.sync_all()
+    });
+    if let Err(e) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename to {}: {e}", target.display())
+    })?;
     Ok(target)
 }
 
@@ -403,6 +462,23 @@ impl HostNoiseManager {
             self.sessions.remove(&frame.from_device);
             return Err(ProtocolError::Revoked(frame.from_device.clone()));
         }
+        // A stream_id that carries no parseable epoch is refused, not skipped:
+        // skipping would let a frame bypass the epoch binding by being malformed.
+        let epoch = frame
+            .stream_id
+            .rsplit_once(':')
+            .and_then(|(_, epoch)| epoch.parse::<u64>().ok())
+            .ok_or_else(|| {
+                ProtocolError::BindingMismatch("stream_id carries no host_epoch".to_string())
+            })?;
+        if epoch != self.host_epoch {
+            return Err(ProtocolError::BindingMismatch(format!(
+                "host_epoch mismatch: expected {}, got {epoch}",
+                self.host_epoch
+            )));
+        }
+        // The whole stream_id must be this host's `<host_device_id>:<host_epoch>`:
+        // a frame addressed to another host id with a matching epoch is refused too.
         let expected_stream_id = self.stream_id();
         if frame.stream_id != expected_stream_id {
             return Err(ProtocolError::BindingMismatch(format!(
@@ -677,10 +753,17 @@ pub async fn run_host_tunnel_once(
         }
     }
 
-    let (ws_stream, _resp) = match tokio_tungstenite::connect_async(req).await {
-        Ok(pair) => pair,
-        Err(e) => return TunnelSessionEnd::TransportError(format!("ws connect failed: {e}")),
+    let connector = match relay_tls_client_config() {
+        Ok(cfg) => tokio_tungstenite::Connector::Rustls(cfg),
+        Err(e) => return TunnelSessionEnd::TransportError(format!("relay tls config: {e}")),
     };
+    let (ws_stream, _resp) =
+        match tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => return TunnelSessionEnd::TransportError(format!("ws connect failed: {e}")),
+        };
 
     let host_epoch = noise_mgr
         .lock()
@@ -984,6 +1067,9 @@ mod tests {
         }
 
         // Genuine frame still opens cleanly (rejected frames did not consume seq in replay window).
-        assert_eq!(host_mgr.open_from_mobile(&valid_frame, &rev_cache).unwrap(), event);
+        assert_eq!(
+            host_mgr.open_from_mobile(&valid_frame, &rev_cache).unwrap(),
+            event
+        );
     }
 }

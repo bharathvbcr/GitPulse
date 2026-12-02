@@ -12,7 +12,7 @@ use crate::daemon_lock::{self, Acquire, Owner};
 use crate::repository_trust;
 use crate::workspace_registry;
 use base64::Engine as _;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -196,15 +196,24 @@ impl OrgPolicyBundle {
         })?;
         let signature = Signature::from_bytes(&sig_arr);
         pinned_org_key
-            .verify(&self.signing_bytes(), &signature)
+            .verify_strict(&self.signing_bytes(), &signature)
             .map_err(|_| "enterprise policy bundle signature verification failed".to_string())?;
         Ok(())
     }
 }
 
+pub const REMOTE_CONFIG_SCHEMA_VERSION: u32 = 1;
+const MAX_REMOTE_CONFIG_BYTES: u64 = 1024 * 1024;
+
+fn default_remote_config_version() -> u32 {
+    REMOTE_CONFIG_SCHEMA_VERSION
+}
+
 /// Persisted remote-control configuration loaded by `wayloded --relay`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteControlConfig {
+    #[serde(default = "default_remote_config_version")]
+    pub version: u32,
     #[serde(default)]
     pub tier: Tier,
     #[serde(default)]
@@ -235,6 +244,7 @@ fn default_keychain_access_group() -> String {
 impl Default for RemoteControlConfig {
     fn default() -> Self {
         Self {
+            version: REMOTE_CONFIG_SCHEMA_VERSION,
             tier: Tier::Free,
             remote_control_enabled: false,
             relay_url: None,
@@ -251,13 +261,66 @@ impl RemoteControlConfig {
     /// Loads `remote-control.json` from `config_dir`. When absent, returns the
     /// safe Free/disabled default so `wayloded --relay` refuses with exit 4.
     pub fn load_from_dir(config_dir: &Path) -> Result<Self, String> {
+        use std::io::Read as _;
         let path = config_dir.join(REMOTE_CONFIG_FILE);
-        match std::fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .map_err(|e| format!("failed to parse {}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(format!("failed to read {}: {e}", path.display())),
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "refusing symlinked or non-regular remote config {}",
+                        path.display()
+                    ));
+                }
+                if meta.len() > MAX_REMOTE_CONFIG_BYTES {
+                    return Err(format!(
+                        "remote config {} exceeds {} byte cap",
+                        path.display(),
+                        MAX_REMOTE_CONFIG_BYTES
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("failed to stat {}: {e}", path.display())),
         }
+        let file = std::fs::File::open(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let mut buf = Vec::new();
+        file.take(MAX_REMOTE_CONFIG_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if buf.len() as u64 > MAX_REMOTE_CONFIG_BYTES {
+            return Err(format!(
+                "remote config {} exceeds {} byte cap",
+                path.display(),
+                MAX_REMOTE_CONFIG_BYTES
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&buf)
+            .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+        if let Some(raw_version) = value.get("version") {
+            let Some(version) = raw_version.as_u64() else {
+                return Err(format!(
+                    "{} has an invalid schema version field",
+                    path.display()
+                ));
+            };
+            if version > u64::from(REMOTE_CONFIG_SCHEMA_VERSION) {
+                return Err(format!(
+                    "{} uses schema version {version}, which is newer than this build supports ({REMOTE_CONFIG_SCHEMA_VERSION}). Update Waylode.",
+                    path.display()
+                ));
+            }
+            if version == 0 {
+                return Err(format!(
+                    "{} has unsupported schema version 0",
+                    path.display()
+                ));
+            }
+        }
+        let mut parsed: Self = serde_json::from_value(value)
+            .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+        parsed.version = REMOTE_CONFIG_SCHEMA_VERSION;
+        Ok(parsed)
     }
 }
 

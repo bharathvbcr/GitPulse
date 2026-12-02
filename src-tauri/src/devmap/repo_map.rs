@@ -311,9 +311,38 @@ pub fn repo_map_path(repo: impl AsRef<Path>) -> PathBuf {
     devmap_query::paths::repo_map_path(repo)
 }
 
+fn parse_repo_map_value(document: serde_json::Value) -> Result<RepoMapDocument, String> {
+    let schema_version = document.get("schema_version").cloned();
+    let map_engine = document
+        .get("map_engine")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    serde_json::from_value(document).map_err(|err| {
+        let mut details = Vec::new();
+        if let Some(sv) = schema_version {
+            details.push(format!("schema_version={sv}"));
+        }
+        if let Some(engine) = map_engine {
+            details.push(format!("map_engine={engine}"));
+        }
+        if details.is_empty() {
+            format!(
+                "repo_map.json schema is incompatible: {err}. Rebuild the code map or update Waylode."
+            )
+        } else {
+            format!(
+                "repo_map.json schema is incompatible ({}): {err}. Rebuild the code map or update Waylode.",
+                details.join(", ")
+            )
+        }
+    })
+}
+
 /// Parse a consumer map document from JSON text.
 pub fn parse_repo_map(text: &str) -> Result<RepoMapDocument, String> {
-    serde_json::from_str(text).map_err(|err| format!("repo_map.json is not valid JSON: {err}"))
+    let document: serde_json::Value = serde_json::from_str(text)
+        .map_err(|err| format!("repo_map.json is not valid JSON: {err}"))?;
+    parse_repo_map_value(document)
 }
 
 /// Read and deserialize the map for a validated repository.
@@ -350,7 +379,7 @@ pub fn load_repo_map(repo_path: &str) -> RepoMapLoad {
             )
         }
     };
-    match serde_json::from_value(document) {
+    match parse_repo_map_value(document) {
         Ok(map) => RepoMapLoad {
             available: true,
             reason: None,
@@ -358,8 +387,8 @@ pub fn load_repo_map(repo_path: &str) -> RepoMapLoad {
             map: Some(map),
             failure: None,
         },
-        Err(e) => RepoMapLoad::unavailable(
-            format!("repo_map.json is not valid JSON: {e}"),
+        Err(reason) => RepoMapLoad::unavailable(
+            reason,
             Some(path_str),
             Some(RepoMapFailure::MapArtifactFailed),
         ),
@@ -484,7 +513,7 @@ mod tests {
         // an object field is not a reliable refusal; a string-for-bool is.
         let err = parse_repo_map(r#"{"graph_degraded":"yes"}"#).expect_err("string is not a bool");
         assert!(
-            err.contains("repo_map.json is not valid JSON"),
+            err.contains("repo_map.json schema is incompatible"),
             "unexpected error: {err}"
         );
     }
@@ -493,7 +522,29 @@ mod tests {
     fn rejects_drop_of_liveness_meta_object_shape() {
         // Renaming the honesty block to a scalar must fail the mirror.
         let err = parse_repo_map(r#"{"liveness_meta":"gone"}"#).expect_err("scalar meta");
-        assert!(err.contains("repo_map.json is not valid JSON"), "{err}");
+        assert!(
+            err.contains("repo_map.json schema is incompatible"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn distinguishes_invalid_json_from_incompatible_schema_version() {
+        let syntax_err = parse_repo_map("{ not json").expect_err("invalid json");
+        assert!(
+            syntax_err.contains("repo_map.json is not valid JSON"),
+            "{syntax_err}"
+        );
+        let schema_err = parse_repo_map(
+            r#"{"schema_version":999,"map_engine":"devmap-future","graph_degraded":"yes"}"#,
+        )
+        .expect_err("incompatible schema");
+        assert!(
+            schema_err.contains("repo_map.json schema is incompatible")
+                && schema_err.contains("schema_version=999")
+                && schema_err.contains("map_engine=devmap-future"),
+            "{schema_err}"
+        );
     }
 
     #[test]

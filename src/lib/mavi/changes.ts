@@ -231,11 +231,6 @@ export interface TurnTotals {
   removed: number;
 }
 
-/** Totals for a turn's footer chip. */
-export function turnTotals(state: ThreadState, root: string | null, turn: number): TurnTotals {
-  return allTurnTotals(state, root).get(turn) ?? { files: 0, added: 0, removed: 0 };
-}
-
 /**
  * Every turn's footer totals in one pass over the thread, instead of one
  * pass per turn. A file counts once it was written (or moved outside the

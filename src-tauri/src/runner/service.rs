@@ -25,6 +25,7 @@ use super::types::{
     RunnerSession, RunnerStarted, RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
 };
 use super::wire::{self, is_session_id};
+#[cfg(feature = "gui")]
 use crate::desktop::confirm;
 use crate::engine::git_cli::{git_with_timeout, validate_repo};
 use crate::ipc_error::CommandError;
@@ -446,7 +447,12 @@ impl RunnerService {
                 state_path: registry::default_path(),
                 ssh,
                 multiplexing_note,
+                #[cfg(feature = "gui")]
                 confirm: Arc::new(confirm::native),
+                // No window to ask in: every confirmation is refused, so host
+                // key trust, teardown and removal never go ahead unasked.
+                #[cfg(not(feature = "gui"))]
+                confirm: Arc::new(|_: &str, _: &str| false),
                 clock: Arc::new(unix_ms),
                 max_bundle_bytes: MAX_BUNDLE_BYTES,
                 provisioner: None,
@@ -1305,8 +1311,10 @@ impl RunnerService {
     }
 
     /// Provisions a Cloud VM through the configured [`provision::Provisioner`]
-    /// after verifying Labs entitlement, explicit budget cap, and out-of-band
-    /// pinned host public key (never TOFU).
+    /// after checking an explicit budget cap and an out-of-band pinned host
+    /// public key (never TOFU). [`Self::gate_cloud_vms`] is called first and
+    /// passes every call: no edition or entitlement gate applies to the person's
+    /// own (BYOK) cloud account.
     pub fn provision_vm(
         &self,
         req: provision::ProvisionRequest,
@@ -3790,7 +3798,7 @@ pub fn start_tick() -> std::io::Result<std::thread::JoinHandle<()>> {
         let report = RunnerService::global().tick_once();
         match &report.unusable {
             // Listed with the other degraded subsystems, which is what the
-            // Health view shows, Labs on or off.
+            // Health view shows.
             Some(why) => crate::supervisor::note_degraded(KILL_SWITCH_SUBSYSTEM, why),
             None => crate::supervisor::note_recovered(KILL_SWITCH_SUBSYSTEM),
         }

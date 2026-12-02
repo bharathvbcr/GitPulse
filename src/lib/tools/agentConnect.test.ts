@@ -43,7 +43,7 @@ function plan(over: Partial<ConnectPlan> = {}): ConnectPlan {
     reason: "",
     mcp_path: MCP,
     hook_path: HOOK,
-    agents_found: ["claude", "codex"],
+    agents_found: ["claude", "codex", "antigravity", "cursor"],
     agent_commands: [
       {
         agent: "claude",
@@ -56,6 +56,18 @@ function plan(over: Partial<ConnectPlan> = {}): ConnectPlan {
         label: "Codex",
         add: `codex mcp add waylode -- ${MCP}`,
         verify: "codex mcp list",
+      },
+      {
+        agent: "antigravity",
+        label: "Antigravity",
+        add: `agy mcp add waylode -- ${MCP}`,
+        verify: "agy mcp list",
+      },
+      {
+        agent: "cursor",
+        label: "Cursor",
+        add: "Write ~/.cursor/mcp.json (server: waylode)",
+        verify: "Inspect ~/.cursor/mcp.json",
       },
     ],
     actions: [action({})],
@@ -78,14 +90,17 @@ describe("connect client", () => {
 });
 
 describe("setup prompt", () => {
-  it("names the absolute bundled paths, what to register and how to verify", () => {
+  it("names the absolute bundled paths, what to register and how to verify across hosts", () => {
     const text = buildSetupPrompt(plan());
     expect(text).toContain(MCP);
     expect(text).toContain(HOOK);
     expect(text).toContain(`claude mcp add --scope user waylode -- ${MCP}`);
     expect(text).toContain(`codex mcp add waylode -- ${MCP}`);
+    expect(text).toContain(`agy mcp add waylode -- ${MCP}`);
     expect(text).toContain("claude mcp list");
     expect(text).toContain("codex mcp list");
+    expect(text).toContain("agy mcp list");
+    expect(text).toContain("~/.cursor/mcp.json");
     expect(text).toContain("never overwrite");
   });
 

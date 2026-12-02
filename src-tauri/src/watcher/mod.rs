@@ -7,8 +7,10 @@ pub mod debouncer;
 pub(crate) mod filter;
 #[cfg(test)]
 mod registration_timing;
+pub(crate) mod scan_watch;
 pub(crate) mod scope;
 pub(crate) mod skip;
+pub(crate) mod vouch;
 #[cfg(all(test, unix))]
 mod storm;
 #[cfg(test)]
@@ -18,7 +20,7 @@ pub use debouncer::{RepoFileWatcher, WatchDegradation, WatchDegradationKind};
 pub use scope::WatchScope;
 
 use crate::engine::git_cli::{
-    git_text_with_timeout, resolve_git_common_dir, resolve_git_dir, validate_repo,
+    git_text_with_timeout, resolve_git_common_dir, resolve_git_dir, validate_repo_git_safe,
 };
 use crate::engine::git_reader::FileStatus;
 use crate::ipc_error::CommandError;
@@ -30,6 +32,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+#[cfg(feature = "gui")]
 use tauri::{AppHandle, Emitter};
 
 /// Native watch sessions held at once. The frontend pools watches by recency
@@ -391,7 +394,7 @@ fn watch_lookup_keys(repo_path: &str) -> Vec<String> {
     if let Ok(canonical) = path.canonicalize() {
         push(canonical.to_string_lossy().into_owned());
     }
-    if let Ok(validated) = validate_repo(repo_path) {
+    if let Ok(validated) = validate_repo_git_safe(repo_path) {
         push(validated.to_string_lossy().into_owned());
     }
     keys
@@ -1580,6 +1583,7 @@ pub struct RepoGonePayload {
 ///
 /// Concurrent watches are keyed by canonical repository path. Re-watching an
 /// existing path is idempotent. Returns the canonical path used as the map key.
+#[cfg(feature = "gui")]
 pub fn start_watch(
     app: AppHandle,
     state: &WatcherState,
@@ -1652,7 +1656,12 @@ where
 {
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: validate repository");
-    let canonical = validate_repo(&repo_path)?;
+    // A watch only reads: it registers OS watches on the work tree and the Git
+    // directory and runs `ls-files` through the bounded git runner. So it takes
+    // the same admission as a Git read, which an inert repository (its Git files
+    // name no program to run) passes without an approval. Staging, stashing and
+    // everything that runs the repository's own code stay on `validate_repo`.
+    let canonical = validate_repo_git_safe(&repo_path)?;
     let key = canonical.to_string_lossy().into_owned();
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: resolve git directory");
@@ -1896,7 +1905,7 @@ pub(crate) fn status_through_watch<F>(
 where
     F: FnOnce() -> Result<Vec<FileStatus>, CommandError>,
 {
-    let filter = validate_repo(repo_path)
+    let filter = validate_repo_git_safe(repo_path)
         .ok()
         .and_then(|repo| state.filter_for(&repo.to_string_lossy()));
     let Some(filter) = filter else {

@@ -19,7 +19,7 @@ func extract(t *testing.T, log string) Report {
 }
 
 // Line shapes below are copied from real logs: tmp/consolidate-1111/*.log
-// (GitPulse ci:local), Manvi tmp/env2/verify-*.log, and ScholarLM's
+// (Waylode ci:local), Manvi tmp/env2/verify-*.log, and ScholarLM's
 // scripts/local-ci.js printers.
 
 // After its Summary nextest lists the failures again, in the run's own shape.
@@ -502,6 +502,62 @@ func TestUnknownLogIsNotComparable(t *testing.T) {
 	r := extract(t, "hello\nworld\n")
 	if r.Complete || r.Format != FormatUnknown {
 		t.Fatalf("%+v", r)
+	}
+}
+
+func TestGenericStandaloneRunners(t *testing.T) {
+	baseCargo := "     Running unittests src/lib.rs (target/debug/deps/app-0a1b)\n" +
+		"test alpha ... ok\n" +
+		"test beta ... FAILED\n" +
+		"test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s\n"
+	batchCargo := "     Running unittests src/lib.rs (target/debug/deps/app-0a1b)\n" +
+		"test alpha ... FAILED\n" +
+		"test beta ... FAILED\n" +
+		"test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s\n"
+	rb := extract(t, baseCargo)
+	rt := extract(t, batchCargo)
+	if rb.Format != FormatGeneric || !rb.Complete || rt.Format != FormatGeneric || !rt.Complete {
+		t.Fatalf("cargo generic failed: base=%+v batch=%+v", rb, rt)
+	}
+	c := Compare(rb, rt)
+	if c.Verdict != "new-failures" || !reflect.DeepEqual(c.New, []string{"libtest :: libtest:app src/lib.rs alpha"}) {
+		t.Fatalf("cargo compare: %+v", c)
+	}
+
+	// Truncated standalone cargo test must stay fail-closed (Complete == false).
+	cutCargo := "     Running unittests src/lib.rs (target/debug/deps/app-0a1b)\ntest alpha ... ok\n"
+	if rc := extract(t, cutCargo); rc.Complete || rc.Format != FormatGeneric {
+		t.Fatalf("truncated cargo test must not be complete: %+v", rc)
+	}
+
+	// Standalone vitest.
+	vitestLog := " RUN  v4.0.0 /repo\n FAIL  src/a.test.ts > fails cleanly\n Test Files  1 failed (1)\n"
+	rv := extract(t, vitestLog)
+	if rv.Format != FormatGeneric || !rv.Complete || !reflect.DeepEqual(rv.Failures, []string{"vitest :: vitest:src/a.test.ts > fails cleanly"}) {
+		t.Fatalf("vitest generic: %+v", rv)
+	}
+
+	// Standalone go test.
+	goLog := "=== RUN   TestAlpha\n--- FAIL: TestAlpha (0.01s)\nFAIL\nFAIL\texample.com/pkg\t0.1s\nok  \texample.com/other\t0.05s\n"
+	rg := extract(t, goLog)
+	if rg.Format != FormatGeneric || !rg.Complete || !reflect.DeepEqual(rg.Failures, []string{"go-test :: go:example.com/pkg.TestAlpha"}) {
+		t.Fatalf("go-test generic: %+v", rg)
+	}
+
+	// Standalone pytest.
+	pytestLog := "============================= test session starts ==============================\n" +
+		"FAILED tests/test_core.py::test_x - assert False\n" +
+		"========================= 1 failed, 2 passed in 0.42s ==========================\n"
+	rp := extract(t, pytestLog)
+	if rp.Format != FormatGeneric || !rp.Complete || !reflect.DeepEqual(rp.Failures, []string{"pytest :: pytest:tests/test_core.py::test_x"}) {
+		t.Fatalf("pytest generic: %+v", rp)
+	}
+
+	// Standalone nextest.
+	nxLog := "    Starting 10 tests across 1 binary\n        PASS [ 0.01s] app::unit ok_test\n     Summary [ 0.10s] 10 tests run: 10 passed, 0 failed, 0 skipped\n"
+	rn := extract(t, nxLog)
+	if rn.Format != FormatGeneric || !rn.Complete || len(rn.Failures) != 0 {
+		t.Fatalf("nextest generic: %+v", rn)
 	}
 }
 

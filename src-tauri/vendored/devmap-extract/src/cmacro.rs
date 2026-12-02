@@ -74,6 +74,7 @@ struct Stamp {
     span: Span,
     name: String,
     is_exported: bool,
+    is_tu_private_static: bool,
     entry_reason: Option<&'static str>,
 }
 
@@ -98,6 +99,7 @@ pub(crate) fn stamp_macro_instantiations(
     calls: &mut Vec<ExtractedCall>,
     references: &mut Vec<ExtractedReference>,
     wiring: &mut Vec<WiringAnnotation>,
+    tu_private_statics: &mut Vec<(String, Span)>,
     deadline: std::time::Instant,
 ) {
     let macros = collect_macro_definitions(root, source);
@@ -148,7 +150,7 @@ pub(crate) fn stamp_macro_instantiations(
         let Some(expansion) = rescan(&substituted, &macros, &mut active, 1) else {
             continue;
         };
-        for (stamped, is_exported, entry_reason) in
+        for (stamped, is_exported, is_tu_private_static, entry_reason) in
             stamped_functions(&expansion, lang, file_symbol_name, is_metal)
         {
             if body_identifiers.contains(stamped.as_str()) {
@@ -165,6 +167,7 @@ pub(crate) fn stamp_macro_instantiations(
                 },
                 name: stamped,
                 is_exported,
+                is_tu_private_static,
                 entry_reason,
             });
         }
@@ -172,6 +175,9 @@ pub(crate) fn stamp_macro_instantiations(
 
     for stamp in stamps {
         let qualified = format!("{file_symbol_name}::{}", stamp.name);
+        if stamp.is_tu_private_static {
+            tu_private_statics.push((qualified.clone(), stamp.span.clone()));
+        }
         if let Some(reason) = stamp.entry_reason {
             wiring.push(WiringAnnotation {
                 kind: WiringKind::RuntimeEntryPoint,
@@ -682,7 +688,7 @@ fn stamped_functions(
     lang: &str,
     file_symbol_name: &str,
     is_metal: bool,
-) -> Vec<(String, bool, Option<&'static str>)> {
+) -> Vec<(String, bool, bool, Option<&'static str>)> {
     let Some(tree) = crate::treesitter::parse_c_probe(lang, expansion) else {
         return Vec::new();
     };
@@ -711,6 +717,12 @@ fn stamped_functions(
                         &declaration.name,
                         file_symbol_name,
                     );
+                    let is_tu_private_static = crate::treesitter::c_function_has_internal_linkage(
+                        node,
+                        expansion,
+                        file_symbol_name,
+                        None,
+                    );
                     let entry_reason = if is_metal {
                         crate::treesitter::metal_shader_entry_reason_of(node, expansion)
                     } else {
@@ -721,7 +733,12 @@ fn stamped_functions(
                             &declaration.name,
                         )
                     };
-                    found.push((declaration.name, is_exported, entry_reason));
+                    found.push((
+                        declaration.name,
+                        is_exported,
+                        is_tu_private_static,
+                        entry_reason,
+                    ));
                 }
             }
             continue;

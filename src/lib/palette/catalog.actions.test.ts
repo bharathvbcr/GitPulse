@@ -4,10 +4,13 @@ import { openSuspectsFor } from "../codeintel/openSuspects";
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore, type RepoState } from "../stores/repoStore";
 import { openConflicts } from "../ui/workConflicts";
+import { copyText } from "../desktop/clipboard";
+import { toastStore } from "../stores/toastStore";
 import { buildCommands } from "./catalog";
 
 vi.mock("../codeintel/openSuspects", () => ({ openSuspectsFor: vi.fn() }));
 vi.mock("../ui/workConflicts", () => ({ openConflicts: vi.fn() }));
+vi.mock("../desktop/clipboard", () => ({ copyText: vi.fn() }));
 
 const snapshot = (patch: Partial<RepoState> = {}): RepoState => ({ ...get(repoStore), ...patch });
 const ready = (patch: Partial<RepoState> = {}) =>
@@ -89,5 +92,17 @@ describe("palette commands that hand off to the stores and views", () => {
     expect(setCollapse).toHaveBeenCalledWith(!current);
     await find(ready(), "collapse_inactive_include_shells").action();
     expect(toggleShells).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks a terminal flicker through the lazily loaded diagnostics and says where the report went", async () => {
+    const toast = vi.spyOn(toastStore, "add").mockImplementation(() => 0 as never);
+    vi.mocked(copyText).mockResolvedValueOnce(true);
+    await find(ready(), "terminal_flicker").action();
+    expect(copyText).toHaveBeenCalledWith(expect.stringMatching(/flicker/i));
+    expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "success" }));
+
+    vi.mocked(copyText).mockResolvedValueOnce(false);
+    await find(ready(), "terminal_flicker").action();
+    expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "warning" }));
   });
 });

@@ -4,7 +4,7 @@ Waylode brings Git, code exploration, tasks, and repository insights into one
 local-first desktop workspace with 11 specialized sections across 5 views. This is the index for maintained documentation.
 
 [Download the 0.2.0 beta](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) ·
-[Website](https://gitpulse.vbcr.dev/) · [Project overview](../README.md) ·
+[Website](https://waylode.vbcr.dev/) · [Project overview](../README.md) ·
 [Release notes](../CHANGELOG.md) · [0.2.0 notes](RELEASE_NOTES_v0.2.0.md)
 
 ## Start here
@@ -40,8 +40,8 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 
 - [Security and repository trust](SECURITY.md): execution authority, local state,
   network boundaries, remote E2EE tunnel guarantees, MCP access, and vulnerability reporting.
-- [Privacy notice](../PRIVACY.md) · [Telemetry notice](../TELEMETRY.md): zero-telemetry
-  commitments, network egress inventory, on-device storage, and user controls.
+- [Privacy notice](../PRIVACY.md) · [Telemetry notice](../TELEMETRY.md): telemetry posture
+  (no analytics dependency added; full network audit pending), network egress inventory, on-device storage, and user controls.
 - [Legal & licensing checklist](LEGAL_CHECKLIST.md) · [Notices](../NOTICE) · [Trademarks](../TRADEMARKS.md):
   dual-license posture (`MIT OR Apache-2.0`), DCO 1.1, cryptography notices, and relay separation.
 - [MCP and agents](../wiki/MCP%20and%20Agents.md): installation, compatible hosts,

@@ -4,6 +4,7 @@ import {
   capacityLine,
   holderCells,
   missesLine,
+  overflowLine,
   parkOffered,
   unleasedLine,
   waiterCells,
@@ -118,5 +119,27 @@ describe("lease wording", () => {
     expect(parkOffered({ ...idle, terminal_session: null }, report)).toBe(false);
     expect(parkOffered({ ...idle, activity: { state: "unknown", why: "x" } }, report)).toBe(false);
     expect(parkOffered({ ...idle, activity: { state: "busy", why: "x" } }, report)).toBe(false);
+  });
+});
+
+describe("overflowLine", () => {
+  it("says nothing without an overflow build", () => {
+    expect(overflowLine(status())).toBeNull();
+    expect(overflowLine(status({ overflow: null }))).toBeNull();
+  });
+
+  it("names the build running beyond the capacity", () => {
+    const line = overflowLine(
+      status({ overflow: { slot: 0, pid: 77, record: record({ overflow: true }) } }),
+    );
+    expect(line).toContain("beyond the capacity");
+    expect(line).toContain("cargo build in /work/repo");
+    expect(line).toContain("pid 77");
+  });
+
+  it("does not pretend to know an unrecorded build", () => {
+    expect(overflowLine(status({ overflow: { slot: 0, pid: 5, record: null } }))).toContain(
+      "an unrecorded build",
+    );
   });
 });

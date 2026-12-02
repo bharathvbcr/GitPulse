@@ -41,8 +41,8 @@ pub use preflight::{
     MIN_GIT_VERSION, MIN_SUBMODULE_GIT_VERSION,
 };
 pub(crate) use preflight::{
-    git_supports, parse_git_version, supports, COMMIT_GRAPH_CHANGED_PATHS, DIFF_MERGES_OPTION,
-    FORCE_IF_INCLUDES, HOOK_LIST, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER,
+    git_supports, parse_git_version, supports, COMMIT_GRAPH_CHANGED_PATHS, FORCE_IF_INCLUDES,
+    HOOK_LIST, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER,
 };
 
 #[cfg(test)]
@@ -62,10 +62,22 @@ pub struct ResolvedRepo {
     pub common_dir: Option<String>,
 }
 
-/// Admits an explicitly trusted Git work tree or bare repository.
+/// Admits a Git work tree or bare repository a person trusted. The default for
+/// everything that is not plainly Git or a read: a script, an install, an agent,
+/// a copy of the repository's caches.
 pub fn validate_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
     let canonical = validate_repo_path(repo_path)?;
     crate::repository_trust::require(&canonical)?;
+    Ok(canonical)
+}
+
+/// [`validate_repo`] for a caller whose every effect is Git or a read: it also
+/// admits a repository whose own Git files name no program to run
+/// (`repository_trust::TrustScope::Inert`). A caller that does anything else
+/// stays on [`validate_repo`], which an inert repository does not satisfy.
+pub fn validate_repo_git_safe(repo_path: &str) -> Result<PathBuf, CommandError> {
+    let canonical = validate_repo_path(repo_path)?;
+    crate::repository_trust::require_git_safe(&canonical)?;
     Ok(canonical)
 }
 
@@ -112,13 +124,60 @@ fn has_bare_layout(path: &Path) -> bool {
 /// makes.
 pub(crate) const RESOLVE_REPO_SOURCE: &str = "git_cli.resolve_repo";
 
-fn rev_parse_is_bare(path: &Path) -> bool {
-    match with_spawn_source(RESOLVE_REPO_SOURCE, || {
+/// Asks Git whether `path` is a bare repository. An error is an error: a Git
+/// that could not be started or did not answer has not said "no".
+fn rev_parse_is_bare(path: &Path) -> Result<bool, CommandError> {
+    with_spawn_source(RESOLVE_REPO_SOURCE, || {
         git_text(path, &["rev-parse", "--is-bare-repository"])
-    }) {
-        Ok(text) => text.trim().eq_ignore_ascii_case("true"),
-        Err(_) => false,
+    })
+    .map(|text| text.trim().eq_ignore_ascii_case("true"))
+}
+
+/// Whether `canonical` is a bare repository, from the repository's own files
+/// when they settle it and from `ask_git` (one `git rev-parse`) when they do
+/// not. A failed `ask_git` is an error, never "not bare".
+///
+/// The files settle it by shape:
+///
+/// * no `.git` and a bare layout (`HEAD` and `objects`): bare.
+/// * a linked worktree (its Git directory is not the common one): not bare, and
+///   the common config's `core.bare` is *not* read as its answer, or every
+///   worktree of a bare repository would read as bare. Only the questions that
+///   could make the shared config the wrong witness are asked of it (an include,
+///   `extensions.worktreeConfig`, a config that does not parse).
+/// * a Git directory of its own (a `.git` directory, or a gitfile naming a
+///   separate one): that directory's `config` says, through `core_bare_of`.
+///
+/// Anything those cannot decide (an unreadable or missing config, an include,
+/// `extensions.worktreeConfig`, `core.worktree`, a value that is not a boolean,
+/// an unreadable layout) goes to `ask_git`. The one question the files do not
+/// ask is a `core.bare` set in the user's global or system config, which Git
+/// would also read; that is not a configuration a work tree survives.
+fn is_bare_with(
+    canonical: &Path,
+    ask_git: &dyn Fn(&Path) -> Result<bool, CommandError>,
+) -> Result<bool, CommandError> {
+    if let Some(answer) = bare_from_files(canonical) {
+        return Ok(answer);
     }
+    Ok(ask_git(canonical)? || (!canonical.join(".git").exists() && has_bare_layout(canonical)))
+}
+
+fn bare_from_files(canonical: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(canonical.join(".git")) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return has_bare_layout(canonical).then_some(true);
+        }
+        Err(_) => return None,
+    }
+    let (git_dir, common_dir) = crate::repository_trust::git_directories(canonical).ok()?;
+    let core_bare = crate::repository_trust::core_bare_of(&common_dir)?;
+    if git_dir != common_dir {
+        // A linked worktree: whatever the shared config says is not its answer.
+        return Some(false);
+    }
+    Some(core_bare)
 }
 
 /// Resolves the private Git directory from bounded filesystem metadata.
@@ -132,10 +191,25 @@ pub fn resolve_git_common_dir(repo: &Path) -> Result<PathBuf, CommandError> {
 }
 
 /// Canonicalizes `repo_path` and reports whether it is a bare repository.
+///
+/// Needs a person's approval ([`validate_repo`]). The task board, an agent's
+/// terminal checkout and the other callers that write Waylode state or launch
+/// something resolve through this, so it never admits an inert repository; a
+/// caller whose every effect is a Git read asks for [`resolve_repo_git_safe`].
 pub fn resolve_repo(repo_path: &str) -> Result<ResolvedRepo, CommandError> {
-    let canonical = validate_repo(repo_path)?;
-    let is_bare = rev_parse_is_bare(&canonical)
-        || (!canonical.join(".git").exists() && has_bare_layout(&canonical));
+    describe_repo(validate_repo(repo_path)?)
+}
+
+/// [`resolve_repo`] for a caller that only reads (the filesystem, and one `git
+/// rev-parse` only when the repository's own files cannot say whether it is
+/// bare, see [`is_bare_with`]): an inert repository is admitted too. Opt-in, by
+/// name.
+pub fn resolve_repo_git_safe(repo_path: &str) -> Result<ResolvedRepo, CommandError> {
+    describe_repo(validate_repo_git_safe(repo_path)?)
+}
+
+fn describe_repo(canonical: PathBuf) -> Result<ResolvedRepo, CommandError> {
+    let is_bare = is_bare_with(&canonical, &rev_parse_is_bare)?;
     let name = canonical
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1029,7 +1103,7 @@ pub(crate) fn git_captured_with_stdin_timeout(
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let label = format!("git {}", subcommand(args));
     run_bounded_capped(
         git_command(Some(repo), args),
@@ -1272,7 +1346,7 @@ fn git_captured_inner(
     stdin_bytes: Option<&[u8]>,
     stdout_cap: usize,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let label = format!("git {}", subcommand(args));
     run_bounded_capped(
         git_command(Some(repo), args),
@@ -1296,7 +1370,7 @@ pub(crate) fn git_observed(
     stdout_cap: usize,
     observer: &mut dyn ProcessObserver,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let label = format!("git {}", subcommand(args));
     let mut cmd = git_command(Some(repo), args);
     let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
@@ -1307,14 +1381,42 @@ pub(crate) fn git_observed(
 /// is written: how a clone reports progress instead of being a silent wait.
 /// The finished run comes back whatever its exit status; a deadline is an
 /// error, as for [`git_global_with_timeout`].
-pub(crate) fn git_global_observed(
+/// A repository-less git whose output streams to `observer`, with extra child
+/// environment set after the scrub like the other pins (an inherited `GIT_*`
+/// name is never trusted, but one the caller asks for here is).
+pub(crate) fn git_global_observed_with_env(
     args: &[&str],
     timeout: Duration,
     observer: &mut dyn ProcessObserver,
+    env: &[(&str, &str)],
 ) -> Result<BoundedRun, CommandError> {
     let label = format!("git {}", subcommand(args));
     let mut cmd = git_command(None, args);
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
     run_observed(&mut cmd, &label, timeout, None, MAX_OUTPUT_BYTES, observer)
+}
+
+/// [`git_captured`] with a caller-chosen timeout and extra child environment,
+/// set after the scrub like the other pins (an inherited `GIT_*` name is never
+/// trusted, but one the caller asks for here is): for a caller whose contract
+/// names a variable the seam does not pin, such as the container git
+/// boundary's `GIT_CONFIG_NOSYSTEM=1`. Same trust check, spawn gate and output
+/// caps; the finished run comes back whatever its exit status.
+pub(crate) fn git_captured_with_env(
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env: &[(&str, &str)],
+) -> Result<BoundedRun, CommandError> {
+    crate::repository_trust::require(repo)?;
+    let label = format!("git {}", subcommand(args));
+    let mut cmd = git_command(Some(repo), args);
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
+    run_bounded_capped(cmd, &label, timeout, None, MAX_OUTPUT_BYTES)
 }
 
 pub fn git_global(args: &[&str]) -> Result<Vec<u8>, CommandError> {
@@ -1342,7 +1444,7 @@ pub(crate) fn git_with_index(
     args: &[&str],
     stdin_bytes: &[u8],
 ) -> Result<Vec<u8>, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let mut command = git_command(Some(repo), args);
     // Canonical paths carry the Windows verbatim prefix, which Git rejects
     // in GIT_INDEX_FILE. The transaction may create this file, so do not
@@ -1387,7 +1489,7 @@ pub(crate) fn git_captured_quarantined(
     alternates: &std::ffi::OsStr,
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let label = format!("git {}", subcommand(args));
     let mut command = git_command(Some(repo), args);
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
@@ -1404,7 +1506,7 @@ pub(crate) fn git_spawn_quarantined_streaming(
     alternates: &std::ffi::OsStr,
     timeout: Duration,
 ) -> Result<super::process::StreamingChild, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let label = format!("git {}", subcommand(args));
     let mut command = git_command(Some(repo), args);
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
@@ -1487,7 +1589,7 @@ fn subcommand_index(args: &[&str]) -> Option<usize> {
 /// becoming unmetered: [`POST_ACTION_CREDIT_SPAWNS`] per activation, for
 /// [`POST_ACTION_CREDIT_WINDOW`], and only in that one repository.
 pub(crate) fn note_tab_activated(repo_path: &str) -> Result<(), CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     grant_post_action_credit_now(&repo);
     Ok(())
 }
@@ -1781,7 +1883,7 @@ fn git_run_inner(
     shared: bool,
 ) -> Result<(Vec<u8>, Option<Incomplete>), CommandError> {
     if let Some(repo) = repo {
-        crate::repository_trust::require(repo)?;
+        crate::repository_trust::require_git_safe(repo)?;
     }
     let sub = subcommand(args);
     let label = format!("git {}", sub);
@@ -2699,6 +2801,11 @@ mod tests {
     #[test]
     fn resolve_repo_attributes_its_rev_parse_to_its_own_source() {
         let dir = init_test_repo(false);
+        // A plain repository is answered from its own files with no launch at
+        // all (see `is_bare_with`); `extensions.worktreeConfig` is one the file
+        // alone cannot settle, so it still reaches `git rev-parse` and its launch
+        // must still be attributed to this source.
+        git_in(dir.path(), &["config", "extensions.worktreeConfig", "true"]);
         let before = super::rev_parse_launches_from(super::RESOLVE_REPO_SOURCE);
         resolve_repo(&dir.path().to_string_lossy()).expect("resolve");
         assert!(
@@ -2706,6 +2813,257 @@ mod tests {
             "resolve_repo's rev-parse was not attributed to {}",
             super::RESOLVE_REPO_SOURCE
         );
+    }
+
+    // ---- `is_bare_with`: the files answer, and Git is asked only when they cannot.
+    //
+    // The oracle is the real `git rev-parse --is-bare-repository`. Each case
+    // states what the answer must be as well, so agreement with Git cannot pass
+    // by both sides being wrong the same way.
+
+    /// A Git launch that fails the test: where the files decide, none may run.
+    #[cfg(unix)]
+    fn no_launch(path: &Path) -> Result<bool, CommandError> {
+        panic!(
+            "the repository's own files decide this, so Git must not be started for {}",
+            path.display()
+        )
+    }
+
+    #[cfg(unix)]
+    fn append_git_config(repo: &Path, text: &str) {
+        use std::io::Write;
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git/config"))
+            .expect("open .git/config");
+        config.write_all(text.as_bytes()).expect("append config");
+    }
+
+    /// The files' answer (no launch allowed), checked against both the stated
+    /// expectation and what Git says.
+    #[cfg(unix)]
+    fn assert_files_decide(repo: &Path, expected: bool, what: &str) {
+        let canonical = repo.canonicalize().expect("canonical");
+        let from_git = rev_parse_is_bare(&canonical).expect("git rev-parse");
+        assert_eq!(
+            from_git, expected,
+            "{what}: the case's premise: Git itself says {from_git}"
+        );
+        let from_files = is_bare_with(&canonical, &no_launch)
+            .unwrap_or_else(|e| panic!("{what}: {}", e.message()));
+        assert_eq!(from_files, expected, "{what}: the files answered wrongly");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_work_tree_is_bare_exactly_when_its_own_config_says_so_with_no_git_launch() {
+        // (what, text appended to .git/config, bare?)
+        let cases: &[(&str, &str, bool)] = &[
+            ("no core.bare key", "", false),
+            ("core.bare = true", "[core]\n\tbare = true\n", true),
+            ("core.bare = false", "[core]\n\tbare = false\n", false),
+            ("a valueless key is true", "[core]\n\tbare\n", true),
+            ("yes", "[core]\n\tbare = yes\n", true),
+            ("on", "[core]\n\tbare = on\n", true),
+            ("1", "[core]\n\tbare = 1\n", true),
+            ("0", "[core]\n\tbare = 0\n", false),
+            ("no", "[core]\n\tbare = no\n", false),
+            ("off", "[core]\n\tbare = off\n", false),
+            (
+                "the last of two keys wins (true)",
+                "[core]\n\tbare = false\n\tbare = true\n",
+                true,
+            ),
+            (
+                "the last of two keys wins (false)",
+                "[core]\n\tbare = true\n\tbare = false\n",
+                false,
+            ),
+            (
+                "section and key are case-insensitive",
+                "[CORE]\n\tBare = TRUE\n",
+                true,
+            ),
+            (
+                "a key in another section",
+                "[other]\n\tbare = true\n",
+                false,
+            ),
+            (
+                "a subsectioned core is not core",
+                "[core \"x\"]\n\tbare = true\n",
+                false,
+            ),
+        ];
+        for (what, text, expected) in cases {
+            let repo = init_test_repo(false);
+            git_in(repo.path(), &["commit", "--allow-empty", "-m", "init"]);
+            append_git_config(repo.path(), text);
+            assert_files_decide(repo.path(), *expected, what);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_layout_is_bare_with_no_git_launch() {
+        let repo = init_test_repo(true);
+        assert_files_decide(repo.path(), true, "a bare repository");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_worktree_is_not_bare_with_no_git_launch() {
+        let (_main, _parent, linked) = init_linked_worktree();
+        assert_files_decide(&linked, false, "a linked worktree of a work tree");
+    }
+
+    /// The guard against the naive fix. Every worktree of a bare repository
+    /// shares the common config, whose `core.bare = true` must not be read as
+    /// the worktree's own answer: Git says the worktree is not bare. The Git
+    /// oracle half of this test held before the change; what it guards is the
+    /// obvious way to remove the launch.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_worktree_of_a_bare_repository_is_not_bare_with_no_git_launch() {
+        let seed = init_test_repo(false);
+        git_in(seed.path(), &["commit", "--allow-empty", "-m", "init"]);
+        let home = tempfile::TempDir::new().unwrap();
+        let bare = home.path().join("bare.git");
+        git_in(
+            home.path(),
+            &[
+                "clone",
+                "--bare",
+                "-q",
+                &seed.path().to_string_lossy(),
+                &bare.to_string_lossy(),
+            ],
+        );
+        let linked = home.path().join("wt");
+        git_in(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                &linked.to_string_lossy(),
+                "-b",
+                "wt-branch",
+            ],
+        );
+        assert!(linked.join(".git").is_file(), "premise: a gitfile");
+        let canonical_bare = bare.canonicalize().unwrap();
+        assert!(
+            rev_parse_is_bare(&canonical_bare).unwrap(),
+            "premise: the repository itself is bare"
+        );
+        assert!(
+            std::fs::read_to_string(bare.join("config"))
+                .unwrap()
+                .contains("bare = true"),
+            "premise: the common config says core.bare = true"
+        );
+        assert_files_decide(&linked, false, "a worktree of a bare repository");
+    }
+
+    /// A gitfile whose Git directory is its own (`--separate-git-dir`): the work
+    /// tree is not bare, and a `core.bare` set in that directory's config is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_separate_git_dir_work_tree_follows_its_own_config_with_no_git_launch() {
+        for (what, bare_line, expected) in [
+            ("separate git dir", "", false),
+            (
+                "separate git dir, core.bare = true",
+                "[core]\n\tbare = true\n",
+                true,
+            ),
+        ] {
+            let parent = tempfile::TempDir::new().unwrap();
+            let gitdir = parent.path().join("elsewhere.git");
+            let work = parent.path().join("work");
+            std::fs::create_dir(&work).unwrap();
+            git_in(
+                &work,
+                &[
+                    "init",
+                    "-q",
+                    "--separate-git-dir",
+                    &gitdir.to_string_lossy(),
+                ],
+            );
+            assert!(work.join(".git").is_file(), "premise: a gitfile");
+            {
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(gitdir.join("config"))
+                    .unwrap()
+                    .write_all(bare_line.as_bytes())
+                    .unwrap();
+            }
+            assert_files_decide(&work, expected, what);
+        }
+    }
+
+    /// Every config the file alone cannot settle goes to Git, once, and Git's
+    /// answer is the answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_the_file_cannot_settle_is_put_to_git_exactly_once() {
+        let cases: &[(&str, &str)] = &[
+            ("an include", "[include]\n\tpath = elsewhere\n"),
+            (
+                "an includeIf",
+                "[includeIf \"gitdir:/x/\"]\n\tpath = elsewhere\n",
+            ),
+            (
+                "extensions.worktreeConfig",
+                "[extensions]\n\tworktreeConfig = true\n",
+            ),
+            ("core.worktree", "[core]\n\tworktree = ../elsewhere\n"),
+            ("an unparsable config", "[core\n\tbare = true\n"),
+            ("a value that is not a boolean", "[core]\n\tbare = maybe\n"),
+        ];
+        for (what, text) in cases {
+            for answer in [true, false] {
+                let repo = init_test_repo(false);
+                append_git_config(repo.path(), text);
+                let canonical = repo.path().canonicalize().unwrap();
+                let asked = Cell::new(0u32);
+                let got = is_bare_with(&canonical, &|_| {
+                    asked.set(asked.get() + 1);
+                    Ok(answer)
+                })
+                .unwrap_or_else(|e| panic!("{what}: {}", e.message()));
+                assert_eq!(asked.get(), 1, "{what}: Git is asked once");
+                assert_eq!(got, answer, "{what}: Git's answer is the answer");
+            }
+        }
+        // No config file at all is also not something to guess about.
+        let repo = init_test_repo(false);
+        std::fs::remove_file(repo.path().join(".git/config")).unwrap();
+        let asked = Cell::new(0u32);
+        let canonical = repo.path().canonicalize().unwrap();
+        is_bare_with(&canonical, &|_| {
+            asked.set(asked.get() + 1);
+            Ok(false)
+        })
+        .expect("answered by the fallback");
+        assert_eq!(asked.get(), 1, "a missing config is put to Git");
+    }
+
+    /// A Git that could not answer is an error, not "not bare": reading it as
+    /// false would let a failed launch describe a bare repository as a work tree.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_git_fallback_is_an_error_not_a_work_tree() {
+        let repo = init_test_repo(false);
+        append_git_config(repo.path(), "[include]\n\tpath = elsewhere\n");
+        let canonical = repo.path().canonicalize().unwrap();
+        let error = is_bare_with(&canonical, &|_| Err("git did not answer".into()))
+            .expect_err("a failed launch must not read as not bare");
+        assert!(error.message().contains("git did not answer"));
     }
 
     #[test]
@@ -4550,6 +4908,8 @@ mod tests {
             .status_locked()
             .expect("git init");
         assert!(status.success());
+        // A plain repository is inert and earns credit; this one names a program.
+        crate::test_support::name_a_program(&untrusted);
         let refused = note_tab_activated(untrusted.to_str().unwrap()).unwrap_err();
         assert!(
             crate::repository_trust::refused(refused.message()),

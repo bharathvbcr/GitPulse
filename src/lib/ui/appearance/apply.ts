@@ -41,7 +41,6 @@ import {
 } from "../color/derive";
 import {
   clampToGamut,
-  contrastRatio,
   formatHex,
   formatTriplet,
   normalizeHue,
@@ -53,7 +52,7 @@ import {
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
-import { RADIUS_SCALE_RANGE, validateTheme, type GitPulseTheme } from "./themeSchema";
+import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
 import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
 import {
   DEFAULT_BRAND_LOGO_PALETTE,
@@ -67,7 +66,6 @@ import {
 import { readSavedThemes } from "./savedThemes";
 
 export type FieldLevel = "off" | "subtle" | "vivid";
-export const FIELD_LEVELS: readonly FieldLevel[] = ["off", "subtle", "vivid"];
 export function isFieldLevel(value: unknown): value is FieldLevel {
   return value === "off" || value === "subtle" || value === "vivid";
 }
@@ -78,8 +76,10 @@ export interface AppearancePrefs {
   readonly accent: AccentId;
   /** `#rrggbb`, or `""` for "use the preset". */
   readonly customAccent: string;
-  /** An imported theme; it draws only in its own appearance. */
+  /** An imported theme; kept for backward compatibility with single-slot callers. */
   readonly customTheme: GitPulseTheme | null;
+  /** Per-appearance custom themes so System Auto keeps custom themes in both modes. */
+  readonly customThemeByAppearance?: Readonly<Record<Appearance, GitPulseTheme | null>>;
   /** A local family name, or `""` for the system font. */
   readonly fontUi: string;
   readonly fontMono: string;
@@ -125,13 +125,13 @@ export const FLOAT_BLUR_SHIPPED = 34;
 /** The wallpaper intensity slider's range. Never above 1: intensity only fades. */
 export const WALLPAPER_INTENSITY_RANGE = { min: 0.1, max: 1 } as const;
 export const FLOAT_BLUR_MAX = 40;
-export const FIELD_HUE_RANGE = { min: 0, max: 360 } as const;
 export const SHIPPED_RADIUS_SCALE = 1;
 
 export const APPEARANCE_DEFAULTS: AppearancePrefs = {
   accent: DEFAULT_ACCENT,
   customAccent: "",
   customTheme: null,
+  customThemeByAppearance: { dark: null, light: null },
   fontUi: "",
   fontMono: "",
   density: "comfortable",
@@ -218,10 +218,22 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
   const custom = typeof raw.customAccent === "string" ? parseHex(raw.customAccent) : null;
   const fontUi = normalizeFamily(raw.fontUi);
   const fontMono = normalizeFamily(raw.fontMono);
+  const singleTheme = readTheme(raw.customTheme);
+  const rawByApp =
+    typeof raw.customThemeByAppearance === "object" && raw.customThemeByAppearance !== null
+      ? (raw.customThemeByAppearance as Readonly<Record<string, unknown>>)
+      : {};
+  const darkTheme = readTheme(rawByApp.dark);
+  const lightTheme = readTheme(rawByApp.light);
+  const customThemeByAppearance: Record<Appearance, GitPulseTheme | null> = {
+    dark: darkTheme?.appearance === "dark" ? darkTheme : singleTheme?.appearance === "dark" ? singleTheme : null,
+    light: lightTheme?.appearance === "light" ? lightTheme : singleTheme?.appearance === "light" ? singleTheme : null,
+  };
   return {
     accent: isAccentId(raw.accent) ? raw.accent : APPEARANCE_DEFAULTS.accent,
     customAccent: custom ? formatHex(custom) : "",
-    customTheme: readTheme(raw.customTheme),
+    customTheme: singleTheme,
+    customThemeByAppearance,
     fontUi: fontUi ?? "",
     fontMono: fontMono ?? "",
     density: isDensity(raw.density) ? raw.density : APPEARANCE_DEFAULTS.density,
@@ -367,12 +379,19 @@ export interface AppearanceContext {
   readonly nativeMaterial: boolean;
   /** The reader's own wallpaper; only read while `backdrop` is `custom`. */
   readonly customBackdrop?: CustomBackdrop;
+  /** Ordered theme layers from enabled Tier 1+ Mods (lowest to highest priority). */
+  readonly modThemes?: readonly GitPulseTheme[];
+}
+
+function ansiVarName(key: AnsiColorKey): string {
+  return `--gp-ansi-${key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
 }
 
 /** Every inline property this module may set, so a plan can clear what it no longer sets. */
 export const MANAGED_VARS: readonly string[] = [
   ...TOKEN_KEYS.filter((key) => key !== "--c-accent"),
   ...SYNTAX_KEYS,
+  ...ANSI_COLOR_KEYS.map(ansiVarName),
   "--gp-font-ui",
   "--gp-font-mono",
   "--gp-radius-scale",
@@ -427,14 +446,24 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
     vars["--brand-gradient"] = brandGradientCss(prefs.logoPalette, theme);
   }
 
-  // Palette and accent.
-  const customTheme = prefs.customTheme;
+  // Palette and accent. Resolve per-appearance custom theme first, falling back to
+  // single-slot `customTheme` and then to the highest-priority enabled Mod theme
+  // for this appearance.
+  const pairSlot = prefs.customThemeByAppearance?.[theme] ?? null;
+  const fallbackSingle = prefs.customTheme;
+  const modTheme = [...(context.modThemes ?? [])].reverse().find((t) => t.appearance === theme) ?? null;
+  const customTheme =
+    pairSlot && pairSlot.appearance === theme
+      ? pairSlot
+      : fallbackSingle !== null && fallbackSingle.appearance === theme
+        ? fallbackSingle
+        : modTheme;
   const themeActive = customTheme !== null && customTheme.appearance === theme;
-  if (customTheme !== null && !themeActive) {
+  if (customTheme === null && fallbackSingle !== null && fallbackSingle.appearance !== theme) {
     notes.push({
       id: "theme-other-mode",
       tone: "info",
-      text: `“${customTheme.name}” draws in ${customTheme.appearance} mode. This window is ${theme}, so it uses the built-in palette.`,
+      text: `“${fallbackSingle.name}” draws in ${fallbackSingle.appearance} mode. This window is ${theme}, so it uses the built-in palette.`,
     });
   }
   const requestedAccent =
@@ -456,6 +485,18 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
       }
       // The code colours follow the palette: guarded against its own code background.
       for (const key of SYNTAX_KEYS) vars[key] = result.syntax[key];
+      if (customTheme.syntax) {
+        for (const key of THEME_SYNTAX_KEYS) {
+          const hex = customTheme.syntax[key];
+          if (hex) vars[`--c-syntax-${key}`] = hex;
+        }
+      }
+      if (customTheme.ansi) {
+        for (const key of ANSI_COLOR_KEYS) {
+          const hex = customTheme.ansi[key];
+          if (hex) vars[ansiVarName(key)] = hex;
+        }
+      }
       const entry = accentEntry(result.report);
       if (entry?.adjusted) {
         notes.push({
@@ -710,12 +751,5 @@ export function installAppearance(sources: AppearanceSources): () => void {
     setUserTransparencyReduced(plan.transparencyReduced);
     noteStore.set(plan.notes);
   });
-}
-
-/** Contrast of two hex colours, for the settings panel's readout. */
-export function hexContrast(a: string, b: string): number | null {
-  const first = parseHex(a);
-  const second = parseHex(b);
-  return first && second ? contrastRatio(first, second) : null;
 }
 

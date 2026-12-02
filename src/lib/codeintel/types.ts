@@ -489,51 +489,6 @@ export interface CodeintelLayeredImpact {
   blast_radius: CodeintelBlastRadius;
 }
 
-export interface CodeintelAffectedTest {
-  path: string;
-  depth: number;
-  symbols: string[];
-  reached_symbols: number;
-}
-
-export interface CodeintelAffectedTests {
-  available: boolean;
-  reason?: string | null;
-  targets: string[];
-  tests: CodeintelResponse<CodeintelAffectedTest>;
-  blast_radius: CodeintelBlastRadius;
-  fail_closed: boolean;
-  fail_closed_reason?: string | null;
-}
-
-export interface CodeintelExploreDefinition {
-  symbol_name: string;
-  file_path: string;
-  kind: string;
-  id: string;
-}
-
-export interface CodeintelExplore {
-  available: boolean;
-  reason?: string | null;
-  definitions: CodeintelResponse<CodeintelExploreDefinition>;
-  blast_radius: CodeintelBlastRadius;
-  limit: number;
-}
-
-export interface CodeintelCloneGroup {
-  size: number;
-  members: string[];
-}
-
-export interface CodeintelClones {
-  available: boolean;
-  reason?: string | null;
-  groups: CodeintelResponse<CodeintelCloneGroup>;
-  signed_symbols: number;
-  unsigned_symbols: number;
-}
-
 export type DevmapLookup = "explicit_env" | "saved_config" | "path_search" | "test_override";
 
 export interface DevmapBuildOutcome {
@@ -941,9 +896,11 @@ export interface SuiteReport {
   warnings: string[];
 }
 
+export type DevcouncilInstallPreset = "devmap" | "analysis";
+
 /* ── Agent-host integration ────────────────────────────────────────────── */
 
-export type IntegrationHost = "claude" | "cursor" | "codex";
+export type IntegrationHost = "claude" | "cursor" | "codex" | "antigravity";
 
 export type IntegrationKind = "guide" | "project_mcp" | "global_mcp" | "hook" | "skill";
 
@@ -1014,6 +971,11 @@ export type LiveRefreshDecision =
    * Nothing was examined; ask again after a backoff, never settle on it.
    */
   | "skip_deferred"
+  /**
+   * The person turned off live index refresh in Settings → Features and this
+   * was a watcher tick. Nothing was examined or built; settle it as a skip.
+   */
+  | "skip_disabled"
   /**
    * A build was started on a background thread and the call did not wait for
    * it. The next ask for the repository collects its outcome (a `refresh`
@@ -1162,19 +1124,6 @@ export interface WorkspaceSnapshot {
   skipped_untrusted: string[];
   /** Open-tab paths this sync could not register, as `path: reason`. Empty on list. */
   skipped_unavailable: string[];
-}
-
-export interface WorkspaceRegisterResult {
-  name: string;
-  root: string;
-  replaced: boolean;
-  registry_path: string;
-}
-
-export interface WorkspaceUnregisterResult {
-  name: string;
-  removed: boolean;
-  registry_path: string;
 }
 
 export interface WorkspaceRepoUnavailable {

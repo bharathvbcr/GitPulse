@@ -34,6 +34,7 @@
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
 
+  import { themeStore } from "../stores/themeStore";
   import type { RefItem } from "../graph/graphDecorations";
   import { wrappedChildren } from "../dom/wrappedChildren";
   import type { SuspectMark } from "../codeintel/suspectsQuery";
@@ -323,7 +324,7 @@
                  so it is handed through as a style, not mapped to a role tone. -->
             <span
               class="gp-chip {refChipFit(r.name)} font-mono font-semibold"
-              style="border-color: {getBranchColor(row.color_index)}; color: {getBranchColor(row.color_index)};"
+              style="border-color: {getBranchColor(row.color_index, $themeStore === 'light' ? 'light' : 'dark')}; color: {getBranchColor(row.color_index, $themeStore === 'light' ? 'light' : 'dark')};"
               title={r.name}
             >
               <GitBranch size={10} class="shrink-0" />

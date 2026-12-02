@@ -498,6 +498,10 @@ pub struct WorktreeMergeBatchOutcome {
     pub checkout_advanced: bool,
     pub checkout_note: Option<String>,
     pub green_ref_note: Option<String>,
+    /// Set when the landing ran no verification and would be refused once
+    /// landing fails closed (phase A: recorded, nothing refused yet).
+    #[serde(default)]
+    pub would_refuse: Option<String>,
     pub worktree_removed: bool,
     pub removal_error: Option<String>,
     pub branch_deleted: bool,
@@ -572,6 +576,7 @@ fn failed_batch_outcome(
         checkout_advanced: false,
         checkout_note: None,
         green_ref_note: None,
+        would_refuse: None,
         worktree_removed: false,
         removal_error: None,
         branch_deleted: false,
@@ -857,6 +862,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                         checkout_advanced: landed.checkout_advanced,
                         checkout_note: landed.checkout_note,
                         green_ref_note: landed.green_ref_note,
+                        would_refuse: landed.would_refuse,
                         worktree_removed,
                         removal_error,
                         branch_deleted,
@@ -1024,6 +1030,13 @@ pub struct InboxSnapshot {
     pub repo_path: String,
     pub threads: Vec<crate::engine::agent_bus::AgentInboxThread>,
     pub lanes: Vec<crate::engine::agent_bus::AgentLaneClaim>,
+    /// The default peer listing: exited, dormant and day-old resumable sessions are left out
+    /// and counted in `peers_hidden`, as `waylode_agent_peers` does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<crate::engine::agent_bus::ReconciledPeer>,
+    pub peers_hidden: crate::mcp::a2a::HiddenPeerCounts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
     pub total: usize,
 }
 
@@ -1034,7 +1047,28 @@ pub struct InboxMessageReceipt {
     pub message: crate::engine::agent_bus::AgentBusMessage,
 }
 
-/// Reads persistent Agent Inbox threads plus active registered agent lanes.
+#[derive(Debug, Serialize)]
+pub struct AgentPeersSnapshot {
+    pub ok: bool,
+    pub repo_path: String,
+    /// The default peer listing; what it left out is counted in `peers_hidden`.
+    pub peers: Vec<crate::engine::agent_bus::ReconciledPeer>,
+    pub peers_hidden: crate::mcp::a2a::HiddenPeerCounts,
+    pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentHandoffReceipt {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::engine::agent_bus::AgentWorkHandoff>,
+    pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<crate::engine::agent_bus::AgentBusMessage>,
+}
+
+/// Reads persistent Agent Inbox threads plus active registered agent lanes,
+/// reconciled peers, and structured work handoffs.
 #[tauri::command(async)]
 pub async fn cmd_inbox_read(
     repo_path: String,
@@ -1062,11 +1096,16 @@ pub async fn cmd_inbox_read(
             threads.truncate(cap);
         }
         let lanes = crate::engine::agent_bus::list_lanes(&repo_path)?;
+        let (peers, peers_hidden) = listed_peers(&repo_path, false)?;
+        let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
         Ok(InboxSnapshot {
             ok: true,
             repo_path,
             threads,
             lanes,
+            peers,
+            peers_hidden,
+            handoffs,
             total,
         })
     })
@@ -1195,10 +1234,301 @@ pub async fn cmd_inbox_withdraw(
     .await
 }
 
+/// Posts a developer answer onto an open structured ask thread (`thread_key`).
+#[tauri::command(async)]
+pub async fn cmd_inbox_answer(
+    repo_path: String,
+    from_agent: String,
+    thread_key: String,
+    body: String,
+) -> Result<InboxMessageReceipt, IpcError> {
+    off_thread(move || {
+        crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+        crate::engine::process::mark_user_action(&repo_path);
+        let message = crate::engine::agent_bus::answer_ask(
+            &repo_path,
+            crate::engine::agent_bus::MessageOrigin::Person,
+            &from_agent,
+            &thread_key,
+            &body,
+        )?;
+        Ok(InboxMessageReceipt {
+            ok: true,
+            thread_key: Some(thread_key),
+            message,
+        })
+    })
+    .await
+}
+
+/// The reconciled peers the app lists, and what that listing left out. By default that is the
+/// MCP default listing; `include_hidden` lists every peer (as `include_exited` does there), with
+/// nothing counted as hidden, so a person can still find an exited peer that holds claims.
+fn listed_peers(
+    repo_path: &str,
+    include_hidden: bool,
+) -> Result<
+    (
+        Vec<crate::engine::agent_bus::ReconciledPeer>,
+        crate::mcp::a2a::HiddenPeerCounts,
+    ),
+    CommandError,
+> {
+    let mut peers = crate::engine::agent_bus::list_reconciled_peers(repo_path)?;
+    if include_hidden {
+        return Ok((peers, crate::mcp::a2a::HiddenPeerCounts::default()));
+    }
+    let hidden = crate::mcp::a2a::retain_default_visible_peers(
+        &mut peers,
+        crate::engine::agent_bus::now_epoch_ms(),
+    );
+    Ok((peers, hidden))
+}
+
+/// Lists reconciled peers (`peers.json` + OS/lock/transcript truth) by the default listing,
+/// or every peer with `include_hidden`, and durable structured work handoffs (`handoffs.json`).
+#[tauri::command(async)]
+pub async fn cmd_agent_peers(
+    repo_path: String,
+    include_hidden: Option<bool>,
+) -> Result<AgentPeersSnapshot, IpcError> {
+    off_thread(move || {
+        let (peers, peers_hidden) = listed_peers(&repo_path, include_hidden.unwrap_or(false))?;
+        let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
+        Ok(AgentPeersSnapshot {
+            ok: true,
+            repo_path,
+            peers,
+            peers_hidden,
+            handoffs,
+        })
+    })
+    .await
+}
+
+/// Creates, transitions, or lists durable structured work handoffs (`lanes/handoffs.json`).
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_agent_handoff(
+    repo_path: String,
+    action: String,
+    actor_peer: Option<String>,
+    handoff_id: Option<String>,
+    to_peer: Option<String>,
+    title: Option<String>,
+    summary: Option<String>,
+    files: Option<Vec<String>>,
+    symbols: Option<Vec<String>>,
+    worktree_path: Option<String>,
+    branch: Option<String>,
+    base_commit: Option<String>,
+    head_commit: Option<String>,
+    acceptance_criteria: Option<Vec<String>>,
+    verification_commands: Option<Vec<String>>,
+    task_id: Option<String>,
+    transfer_claims: Option<bool>,
+    result_summary: Option<String>,
+    status: Option<String>,
+) -> Result<AgentHandoffReceipt, IpcError> {
+    off_thread(move || {
+        let normalized_action = action.trim().to_ascii_lowercase();
+        if normalized_action == "list" {
+            let status_filter = status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "all")
+                .map(crate::engine::agent_bus::HandoffStatus::parse)
+                .transpose()?;
+            let handoffs = crate::engine::agent_bus::list_work_handoffs(
+                &repo_path,
+                actor_peer.as_deref(),
+                status_filter,
+            )?;
+            return Ok(AgentHandoffReceipt {
+                ok: true,
+                handoff: None,
+                handoffs,
+                message: None,
+            });
+        }
+
+        crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+        crate::engine::process::mark_user_action(&repo_path);
+        let actor = actor_peer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("developer")
+            .to_string();
+
+        if normalized_action == "offer" {
+            // The same offer the MCP tool makes (envelope, base commit, record and offer row
+            // under one lock); delivery to a live peer is left to the app, as it always was.
+            let offered = crate::mcp::handoff_tools::record_offer(
+                &crate::mcp::handoff_tools::OfferParams {
+                    repo_path: repo_path.clone(),
+                    origin: crate::engine::agent_bus::MessageOrigin::Person,
+                    from_peer: actor,
+                    to_peer: to_peer.unwrap_or_default(),
+                    title: title.unwrap_or_default(),
+                    summary,
+                    acceptance: acceptance_criteria.unwrap_or_default(),
+                    files: files.unwrap_or_default(),
+                    symbols: symbols.unwrap_or_default(),
+                    steps: Vec::new(),
+                    notes: None,
+                    verification_commands: verification_commands.unwrap_or_default(),
+                    include_uncommitted: false,
+                    force_ignored: false,
+                    task_id,
+                    branch,
+                    worktree_path,
+                    base_commit,
+                    handoff_id,
+                    transfer_claims: transfer_claims.unwrap_or(false),
+                },
+            )
+            .map_err(CommandError::plain)?;
+            let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
+            return Ok(AgentHandoffReceipt {
+                ok: true,
+                handoff: Some(offered.record),
+                handoffs,
+                message: Some(offered.message),
+            });
+        }
+
+        let next_status = match normalized_action.as_str() {
+            "accept" => crate::engine::agent_bus::HandoffStatus::Accepted,
+            "decline" => crate::engine::agent_bus::HandoffStatus::Declined,
+            "progress" | "in_progress" => crate::engine::agent_bus::HandoffStatus::InProgress,
+            "complete" | "completed" => crate::engine::agent_bus::HandoffStatus::Completed,
+            "fail" | "failed" => crate::engine::agent_bus::HandoffStatus::Failed,
+            "block" | "blocked" => crate::engine::agent_bus::HandoffStatus::Blocked,
+            "cancel" | "cancelled" => crate::engine::agent_bus::HandoffStatus::Cancelled,
+            other => {
+                return Err(CommandError::plain(format!(
+                    "Unsupported handoff action '{other}'; expected list, offer, accept, decline, progress, complete, fail, block, or cancel."
+                )));
+            }
+        };
+        let target_id = handoff_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CommandError::plain("handoff_id is required for handoff transitions."))?;
+        let (handoff, message) = crate::engine::agent_bus::transition_work_handoff(
+            &repo_path,
+            crate::engine::agent_bus::MessageOrigin::Person,
+            &actor,
+            target_id,
+            next_status,
+            result_summary.as_deref(),
+            head_commit.as_deref(),
+        )?;
+        let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
+        Ok(AgentHandoffReceipt {
+            ok: true,
+            handoff: Some(handoff),
+            handoffs,
+            message: Some(message),
+        })
+    })
+    .await
+}
+
+/// Atomically transfers file and symbol claims from `from_peer` to `to_peer`
+/// across `lanes/claims.json` and `file-claims.jsonl`.
+#[tauri::command(async)]
+pub async fn cmd_claim_transfer(
+    repo_path: String,
+    from_peer: String,
+    to_peer: String,
+    files: Option<Vec<String>>,
+    symbols: Option<Vec<String>>,
+    worktree_path: Option<String>,
+) -> Result<crate::engine::agent_bus::ClaimTransferResult, IpcError> {
+    off_thread(move || {
+        crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+        crate::engine::process::mark_user_action(&repo_path);
+        crate::engine::agent_bus::execute_claim_transfer(
+            crate::engine::agent_bus::ClaimTransferRequest {
+                repo_path,
+                from_peer,
+                to_peer,
+                files: files.unwrap_or_default(),
+                symbols: symbols.unwrap_or_default(),
+                worktree_path,
+            },
+        )
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn the_inbox_and_peers_commands_list_peers_by_the_default_listing() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let lanes = anchor_dir.path().join(".git/gitpulse/lanes");
+        std::fs::create_dir_all(&lanes).unwrap();
+        let now = crate::engine::agent_bus::now_epoch_ms();
+        // A process that is gone and left no transcript is exited and left out; this test
+        // process is alive, so a record naming it is listed.
+        let me = std::process::id();
+        let my_start =
+            crate::workbench::process_birth::started_unix_nanos(me).expect("own start time");
+        let state = serde_json::json!({ "peers": [
+            { "peer_id": "claude:gone", "provider": "claude", "surface": "external_cli",
+              "worktree_path": anchor, "turn_state": "idle", "updated_at_ms": now,
+              "pid": 2_000_000_000u32, "proc_start_ns": 1u64 },
+            { "peer_id": "claude:alive", "provider": "claude", "surface": "external_cli",
+              "worktree_path": anchor, "turn_state": "idle", "updated_at_ms": now,
+              "pid": me, "proc_start_ns": my_start },
+        ]});
+        std::fs::write(
+            lanes.join("peers.json"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+
+        let all = crate::engine::agent_bus::list_reconciled_peers(anchor).unwrap();
+        let gone = all
+            .iter()
+            .find(|p| p.record.peer_id == "claude:gone")
+            .expect("the stored exited record is reconciled");
+        assert_eq!(gone.liveness, "exited", "{all:?}");
+
+        let (listed, hidden) = listed_peers(anchor, false).unwrap();
+        assert_eq!(hidden.exited, 1, "{hidden:?}");
+        assert!(
+            !listed.iter().any(|p| p.record.peer_id == "claude:gone"),
+            "{listed:?}"
+        );
+        assert!(
+            listed.iter().any(|p| p.record.peer_id == "claude:alive"),
+            "{listed:?}"
+        );
+        assert_eq!(
+            listed.len() + hidden.total(),
+            all.len(),
+            "every reconciled peer is either listed or counted"
+        );
+
+        // Asked for everything, the exited peer is listed and nothing is counted as hidden.
+        let (everything, none_hidden) = listed_peers(anchor, true).unwrap();
+        assert_eq!(none_hidden.total(), 0);
+        assert!(
+            everything.iter().any(|p| p.record.peer_id == "claude:gone"),
+            "{everything:?}"
+        );
+        assert_eq!(everything.len(), all.len());
+    }
 
     #[test]
     fn add_worktree_guarded_supports_zero_copy_devmap_and_sparse_cone() {

@@ -200,8 +200,11 @@ impl Resolver {
     /// (`export { buildTab } from './tabs'`, `export * from './filters'`); the
     /// member path asked the barrel's own declarations and found none, so every
     /// call through a namespace over a barrel was lost.
-    pub(super) fn lookup_module_member(
+    pub(super) fn lookup_module_member_from(
         &self,
+        family: super::LangFamily,
+        caller_file: &str,
+        caller_site: super::rust_site_scope::Site,
         module_file: &str,
         name: &str,
     ) -> Option<(String, String)> {
@@ -213,13 +216,22 @@ impl Resolver {
                 return self.lookup_in_package(module_file, local);
             }
         }
-        self.lookup_in_package(module_file, name).or_else(|| {
-            let terminal = self
-                .reexport_chains
-                .get(&format!("{module_file}::{name}"))?;
-            let (file, declared) = terminal.rsplit_once("::")?;
-            self.lookup_in_package(file, declared)
-        })
+        self.lookup_in_package(module_file, name)
+            .or_else(|| {
+                let terminal = self
+                    .reexport_chains
+                    .get(&format!("{module_file}::{name}"))?;
+                let (file, declared) = terminal.rsplit_once("::")?;
+                self.lookup_in_package(file, declared)
+            })
+            .or_else(|| {
+                if family != super::LangFamily::Rust {
+                    return None;
+                }
+                let (file, declared) =
+                    self.rust_restricted_terminal_at(caller_file, caller_site, module_file, name)?;
+                self.lookup_in_package(&file, &declared)
+            })
     }
 
     pub(super) fn lookup_in_package(&self, file: &str, name: &str) -> Option<(String, String)> {
@@ -634,7 +646,44 @@ impl Resolver {
                         self.type_methods
                             .get(&(family, sub.clone(), method.to_string()))
                     {
-                        candidates.extend(hits.iter().cloned());
+                        if family == LangFamily::Rust {
+                            for (hit_file, hit_symbol) in hits {
+                                if let Some(records) = self.rust_method_impls.get(&(
+                                    hit_file.clone(),
+                                    sub.clone(),
+                                    method.to_string(),
+                                )) {
+                                    let matching: Vec<_> = records
+                                        .iter()
+                                        .filter(|r| r.symbol.is_empty() || r.symbol == *hit_symbol)
+                                        .collect();
+                                    let check = if matching.is_empty() {
+                                        records.iter().collect::<Vec<_>>()
+                                    } else {
+                                        matching
+                                    };
+                                    let matches_protocol =
+                                        check.iter().any(|rec| match &rec.kind {
+                                            devmap_extract::model::RustImplKind::TraitImpl {
+                                                trait_path,
+                                            } => {
+                                                trait_path.rsplit("::").next().unwrap_or(trait_path)
+                                                    == protocol
+                                            }
+                                            _ => false,
+                                        });
+                                    if matches_protocol {
+                                        candidates.insert((hit_file.clone(), hit_symbol.clone()));
+                                    }
+                                } else if !self.rust_impl_row_files.contains(hit_file.as_str())
+                                    && !self.rust_interim_files.contains_key(hit_file.as_str())
+                                {
+                                    candidates.insert((hit_file.clone(), hit_symbol.clone()));
+                                }
+                            }
+                        } else {
+                            candidates.extend(hits.iter().cloned());
+                        }
                     }
                     next.push(sub.clone());
                 }

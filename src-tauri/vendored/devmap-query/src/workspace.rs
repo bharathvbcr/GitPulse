@@ -13,9 +13,10 @@
 //! the graph worse rather than larger — the same failure the resolver already
 //! records at 0.2 confidence within a single repository. Cross-repository links
 //! are asserted only where a repository *declares* the module another one
-//! imports, or the Metal entry point another one names in a string (see
-//! [`link_candidates`]), and they are reported as candidates with their
-//! evidence attached.
+//! imports, where a Rust crate's Cargo `path` dependency resolves into another
+//! repository, or where a string names the Metal entry point another one
+//! declares (see [`link_candidates`]), and they are reported as candidates
+//! with their evidence attached.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -334,6 +335,16 @@ pub struct FederatedSearch {
     pub items: Vec<FederatedHit>,
     pub repos_queried: usize,
     pub unavailable: Vec<RepoUnavailable>,
+    /// Repositories that were queried with pending edits or a degraded
+    /// snapshot: their hits may be out of date. The working tree is not walked
+    /// here (`devmap federate status` does that), so an absent row is
+    /// unverified, not certified fresh.
+    #[serde(default)]
+    pub stale: Vec<RepoUnavailable>,
+    /// Whether repository roots were confined to the registry's directory,
+    /// and why. Absent only in an answer written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_confinement: Option<crate::federate::RootConfinement>,
     /// Hits found across all repositories before the budget was applied.
     pub total: u32,
     pub shown: u32,
@@ -352,6 +363,14 @@ pub struct LinkCandidates {
     /// One row per repository and thing in it that could not be read — a
     /// store, a `go.mod`, a directory — with why.
     pub coverage_gaps: Vec<RepoUnavailable>,
+    /// Repositories examined with pending edits or a degraded snapshot. The
+    /// working tree is not walked here, so an absent row is unverified.
+    #[serde(default)]
+    pub stale: Vec<RepoUnavailable>,
+    /// Whether repository roots were confined to the registry's directory,
+    /// and why. Absent only in an answer written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_confinement: Option<crate::federate::RootConfinement>,
 }
 
 /// A module one repository imports and another declares, or a Metal entry point

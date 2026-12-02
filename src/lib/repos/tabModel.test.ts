@@ -422,3 +422,30 @@ describe("adversarial stress", () => {
   });
 });
 
+
+describe("pinned tabs in collapsed groups", () => {
+  function collapsedWithPin() {
+    const a = mustOpen(emptyWorkspace(), "/code/devtools/r1");
+    const b = mustOpen(a.workspace, "/code/devtools/r2", true);
+    const c = mustOpen(b.workspace, "/code/other/r3");
+    let ws = setTabGroup(c.workspace, a.id, "devtools");
+    ws = setTabGroup(ws, b.id, "devtools");
+    ws = setGroupCollapsed(ws, "devtools", true);
+    return { ws, plain: a.id, pinned: b.id };
+  }
+
+  it("activating a pinned tab leaves its group collapsed: the tab is already on screen", () => {
+    const { ws, pinned } = collapsedWithPin();
+    const next = activateTab(ws, pinned);
+    expect(next.activeId).toBe(pinned);
+    expect(next.collapsedGroups).toEqual(["devtools"]);
+    const reopened = openTab(ws, "/code/devtools/r2", opts);
+    expect(reopened.workspace.collapsedGroups).toEqual(["devtools"]);
+  });
+
+  it("activating a hidden tab still opens its group", () => {
+    const { ws, plain } = collapsedWithPin();
+    expect(activateTab(ws, plain).collapsedGroups).toEqual([]);
+    expect(openTab(ws, "/code/devtools/r1", opts).workspace.collapsedGroups).toEqual([]);
+  });
+});

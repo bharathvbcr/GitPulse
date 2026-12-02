@@ -174,14 +174,14 @@ describe("TerminalSession PTY contracts", () => {
     expect(ensureBody).not.toContain(".open(");
   });
 
-  it("guards ResizeObserver refits with proposeDimensions + shouldRefit", () => {
+  it("guards ResizeObserver refits with proposeGrid + shouldRefit", () => {
     const refitBody = source.slice(
       source.indexOf("function refitIfResized"),
       source.indexOf("function launcherConfig"),
     );
-    expect(refitBody).toContain("proposeDimensions()");
+    expect(refitBody).toContain("proposeGrid(term)");
     expect(refitBody).toContain("shouldRefit(");
-    expect(refitBody).toContain("fitAddon.fit()");
+    expect(refitBody).toContain("term.resize(proposed.cols, proposed.rows)");
   });
 
   it("keeps the resize IPC wired to real dimension changes via onResize", () => {
@@ -189,7 +189,7 @@ describe("TerminalSession PTY contracts", () => {
       source.indexOf("created.onResize("),
       source.indexOf("created.onTitleChange("),
     );
-    expect(onResizeBody).toContain("lifecycle?.resize(rows, cols)");
+    expect(onResizeBody).toContain("lifecycle?.resize(rows, cols, fitCause)");
     expect(source).toContain('resize: (sessionId, rows, cols) => invoke("cmd_terminal_resize"');
   });
 
@@ -253,7 +253,7 @@ describe("TerminalSession PTY contracts", () => {
     }
     const restartBody = source.slice(
       source.indexOf("export function restart()"),
-      source.indexOf("export function reveal()"),
+      source.indexOf("export function reveal("),
     );
     expect(restartBody).toContain("void lifecycle?.restart();");
 
@@ -344,6 +344,12 @@ describe("TerminalSession surface colour", () => {
     expect(source).toContain("onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath)");
     expect(source).toContain("hintArtifactDir:");
     expect(source).toContain('parsed.state === "clear" ? null : parsed');
+    // Spec 004 T-41: a status reaches the tab only through the origin check,
+    // and every clear goes through it too, so a late read cannot revive one.
+    expect(source).toContain('if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);');
+    expect(source).not.toContain("onAgentStatus?.(parsed");
+    expect(source).not.toContain("onAgentStatus?.(null)");
+    expect(source).toContain("emit: (status) => onAgentStatus?.(status),");
   });
 });
 
@@ -393,6 +399,43 @@ describe("TerminalSession linkification", () => {
   });
 });
 
+describe("TerminalSession prompt box", () => {
+  it("shows the prompt box for agent launchers only, behind its preference", () => {
+    expect(source).toContain('{#if launcher !== "shell" && $interfaceStore.terminalAgentComposer}');
+  });
+
+  it("renders it outside the xterm container, whose paste and key capture would take its input", () => {
+    const containerAt = source.indexOf("bind:this={container}");
+    const composerAt = source.indexOf("<AgentComposer");
+    const statusRowAt = source.indexOf('{#if error || exited || spawning || shellPath || hoveredLink');
+    expect(containerAt).toBeGreaterThan(0);
+    expect(composerAt).toBeGreaterThan(containerAt);
+    expect(statusRowAt).toBeGreaterThan(composerAt);
+    // The container's box closes before the composer opens.
+    const between = source.slice(containerAt, composerAt);
+    const opens = (between.match(/<div\b/g) ?? []).length;
+    const closes = (between.match(/<\/div>/g) ?? []).length;
+    expect(closes).toBeGreaterThanOrEqual(opens);
+  });
+
+  it("sends through the session's own input path, then Return", () => {
+    expect(source).toContain("return insertChecked(body, { focus: false });");
+    expect(source).toContain('term.input("\\r", true);');
+  });
+
+  it("holds Send while the agent is asking a question, by hook attention or OSC status", () => {
+    expect(source).toContain("blocking: isBlockingAttention(liveActivity?.attention),");
+    expect(source).toContain('oscBlocked: attentionLabel?.startsWith("Needs input") ?? false,');
+    expect(source).toContain("hold: () => composerHoldReason,");
+    expect(source).toContain("hold={composerHoldReason}");
+  });
+
+  it("sends Return only to the session that took the text", () => {
+    expect(source).toContain("target = { term, lifecycle };");
+    expect(source).toContain('if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";');
+  });
+});
+
 describe("TerminalSession accessibility", () => {
   it("takes screen reader mode from the preference and applies it live", () => {
     expect(source).toContain("screenReaderMode: get(interfaceStore).terminalScreenReader");
@@ -434,10 +477,10 @@ describe("TerminalSession GPU wiring", () => {
     expect(source.indexOf("rafWrites.discard()", cleanupIdx)).toBeLessThan(
       source.indexOf("credit.releaseAll()", cleanupIdx),
     );
-    const revealStart = source.indexOf("export function reveal()");
+    const revealStart = source.indexOf("export function reveal(");
     const revealBody = source.slice(revealStart, source.indexOf("\n  }", revealStart));
-    expect(revealBody.indexOf("fitNow();")).toBeGreaterThan(-1);
-    expect(revealBody.indexOf("fitNow();")).toBeLessThan(revealBody.indexOf("fits.settle();"));
+    expect(revealBody.indexOf('fitNow(cause);')).toBeGreaterThan(-1);
+    expect(revealBody.indexOf('fitNow(cause);')).toBeLessThan(revealBody.indexOf('fits.settle(undefined, cause);'));
     expect(source).toContain("scrollbackSnapshots.capture(");
     expect(source).toContain("scrollbackSnapshots.take(");
   });
@@ -482,7 +525,7 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     // `reveal()` is the tab's one focus seam: the panel calls it after Escape
     // closes a menu, and the Sessions list and notifications call it through
     // the registry, while `active` and the prompt do not change.
-    const start = source.indexOf("export function reveal()");
+    const start = source.indexOf("export function reveal(");
     const body = source.slice(start, source.indexOf("\n  }", start));
     const ask = body.indexOf("if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });");
     expect(ask).toBeGreaterThan(-1);
@@ -519,7 +562,9 @@ describe("TerminalSession bypass prompt and status announcements", () => {
   });
 
   it("announces the error assertively, in full", () => {
-    const alert = source.match(/<span role="alert"[^>]*>\{error\}<\/span>/)?.[0] ?? "";
+    // The text is the error itself, or, for a trust refusal, the sentence that
+    // names the Trust button beside it; never a truncated or tooltip-only one.
+    const alert = source.match(/<span role="alert"[^>]*>\{(?:error|trustNeeded[\s\S]*?: error)\}<\/span>/)?.[0] ?? "";
     expect(alert).not.toBe("");
     expect(alert).not.toContain("truncate");
     expect(alert).toContain("break-words");
@@ -568,6 +613,15 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain("created.onSelectionChange(");
     expect(source).toContain("created.parser.registerOscHandler(52,");
     expect(source).toContain("parseOsc52(payload)");
+    // Spec 004 T-04: the handler routes every write through the tab's consent
+    // gate; nothing in it copies directly.
+    expect(source).toContain("if (decoded !== null) void osc52Gate.write(decoded);");
+    expect(source).not.toContain('void copyAndFlash(decoded, "Copied via OSC 52"');
+    expect(source).toContain('data-testid="terminal-osc52-ask"');
+    expect(source).toContain('onclick={() => osc52Gate.answer("allow")}');
+    expect(source).toContain('onclick={() => osc52Gate.answer("deny")}');
+    expect(source).toContain("return foregroundName(context);");
+    expect(source).toContain("osc7Tracker.onPayload(payload);");
     expect(source).toContain('host.addEventListener("copy", onCopyCapture, true)');
     expect(source).toContain("normalizeSelectedText(term.getSelection())");
     expect(source).toContain("mouseTrackingMode");

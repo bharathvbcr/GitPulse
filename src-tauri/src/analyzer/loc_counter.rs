@@ -573,9 +573,8 @@ impl LocCounter {
     /// Back-compatible entry point: a single line-comment prefix, no block
     /// comments.
     ///
-    /// Kept because it is the shape of the `cmd_count_loc` IPC payload, where
-    /// the caller supplies a prefix rather than a language. `None` means
-    /// C-style, matching the previous default. Prefer
+    /// Used when the caller supplies a prefix rather than a language. `None`
+    /// means C-style, matching the previous default. Prefer
     /// [`LocCounter::count_for_language`] wherever the language is known.
     pub fn count(content: &str, line_comment_prefix: Option<&str>) -> LineCounts {
         match line_comment_prefix {

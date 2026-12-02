@@ -5,14 +5,26 @@ import { fileURLToPath } from "node:url";
 
 const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SetupWizard.svelte"), "utf8");
 
-describe("SetupWizard DevCouncil install", () => {
-  it("offers DevMap-only, analysis, and full presets", () => {
+describe("SetupWizard DevCouncil and Manvi install", () => {
+  it("offers DevMap-only, analysis, and full presets plus Manvi CLI command generation", () => {
     expect(source).toContain("DEVCOUNCIL_PRESETS");
+    expect(source).toContain("buildManviInstallCommand");
+    expect(source).toContain("PREREQ_REMEDIATION");
+    expect(source).toContain("MANVI_NEXT_STEPS");
+    expect(source).toContain("DEVCOUNCIL_NEXT_STEPS");
     expect(source).toContain("Copy command");
     expect(source).toContain("Run in terminal");
     expect(source).toContain("!installSpec.runnable");
     expect(source).not.toContain("uv run");
     expect(source).not.toContain("uv tool");
+  });
+
+  it("shows structured verify metadata (store schema, graph schema, Manvi protocol/posture)", () => {
+    expect(source).toContain("store_schema");
+    expect(source).toContain("code_graph_schema");
+    expect(source).toContain("manvi_protocol");
+    expect(source).toContain("manvi_posture");
+    expect(source).toContain("setup-verify-result");
   });
 
   it("runs the documented command through Console, not the Manvi action gate", () => {
@@ -63,5 +75,13 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('import BrandMark from "../BrandMark.svelte"');
     expect(source).toMatch(/\{#if \$wizard\.tool === "manvi"\}\s*<BrandMark mark="manvi"/);
     expect(source).toMatch(/\{#if t === "manvi"\}\s*<BrandMark mark="manvi"/);
+  });
+
+  it("offers one-click DevCouncil & Manvi express install and in-app analysis preset install", () => {
+    expect(source).toContain('data-testid="setup-express-install"');
+    expect(source).toContain("runInstallStack");
+    expect(source).toContain("bestInstallRung");
+    expect(source).toContain('$wizard.preset !== "all"');
+    expect(source).toContain("Install DevCouncil & Manvi");
   });
 });

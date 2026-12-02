@@ -13,7 +13,7 @@
   import { onMount, untrack } from "svelte";
   import { get } from "svelte/store";
   import { maviStore } from "../../mavi/store.svelte";
-  import { childTabNotice, maviNotices } from "../../mavi/notify";
+  import { childTabNotice, maviNotices, moveMaviAttendance } from "../../mavi/notify";
   import { childTabs } from "../../mavi/childTabs.svelte";
   import { showMaviThread } from "../../mavi/navigate";
   import type { ThreadRecord, ThreadStatus } from "../../mavi/threads";
@@ -28,8 +28,13 @@
   } from "../../notifications/routing";
   import { getNotificationSettings } from "../../workbench/client";
   import { agentEvents } from "../../terminal/agentEvents";
+  import { terminalAttendance } from "../../stores/sessionAlertsStore";
 
   let ready = $state(false);
+  // The whole store publishes on every poll; a derived of the one field read
+  // here compares by value, so the attendance effect below re-runs on a tab
+  // switch, not on every status refresh.
+  const maviTabActive = $derived($repoStore.activeTab === "mavi");
   const seen = new Map<string, ThreadStatus>();
   const announced = new Map<string, number>();
   let profileMutedRepos = $state<string[]>([]);
@@ -112,12 +117,34 @@
       document.visibilityState === "visible" &&
       document.hasFocus() &&
       $interfaceStore.globalSurface === "repository" &&
-      $repoStore.activeTab === "mavi" &&
+      maviTabActive &&
       // False while an expanded terminal dock covers the view.
-      maviStore.viewing &&
-      maviStore.openKey === key
+      maviStore.isShown(key)
     );
   }
+
+  // The native notifier (`crate::alerts`) hears a thread under its agent
+  // session id and stays quiet about the ones on screen: every thread a pane
+  // shows, not only the focused one. Which threads those are only the page
+  // knows; window focus the host reads itself. Reported through the one
+  // attendance list terminals use, since the host keeps one.
+  let attended: string[] = [];
+  $effect(() => {
+    const shown =
+      $interfaceStore.globalSurface === "repository" && maviTabActive && maviStore.viewing;
+    const ids = shown
+      ? maviStore.panes.flatMap((pane) => {
+          const sessionId = pane.key ? maviStore.record(pane.key)?.sessionId : undefined;
+          return sessionId ? [sessionId] : [];
+        })
+      : [];
+    untrack(() => {
+      attended = moveMaviAttendance(terminalAttendance, attended, ids);
+    });
+  });
+  onMount(() => () => {
+    attended = moveMaviAttendance(terminalAttendance, attended, []);
+  });
 
   $effect(() => {
     if (!ready) return;

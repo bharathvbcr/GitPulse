@@ -6,6 +6,7 @@ import { render } from "svelte/server";
 import SettingsModal from "./SettingsModal.svelte";
 import { SETTINGS_SECTIONS } from "../ui/settingsSections";
 import { SETTINGS_CATALOG, matchSettings } from "../ui/settingsCatalog";
+import { SETTINGS_GROUPS } from "../ui/settingsGroups";
 import { ACCENTS } from "../ui/accents";
 import { TAB_WIDTHS } from "../ui/codeDisplay";
 import { VIEW_TABS } from "../repos/persist";
@@ -18,9 +19,19 @@ const source = readFileSync(
   "utf8",
 );
 
-// Appearance rows moved out of the modal into their own component; both files stamp `data-setting` ids.
+// Appearance and Permissions rows moved out of the modal into their own components;
+// all three files stamp `data-setting` ids.
 const appearanceSource = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "AppearanceSettings.svelte"),
+  "utf8",
+);
+const permissionsSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "PermissionsSettings.svelte"),
+  "utf8",
+);
+
+const awakeSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "AwakeSettings.svelte"),
   "utf8",
 );
 
@@ -227,7 +238,7 @@ describe("SettingsModal layout options", () => {
     const pressed = [...layout.matchAll(/aria-pressed="true"[^>]*>\s*([^<]*?)\s*</g)].map(
       (match) => match[1],
     );
-    expect(pressed.sort()).toEqual(["Always", "Automatic", "Full", "Only code files"]);
+    expect(pressed.sort()).toEqual(["Always", "Automatic", "Full", "Left", "Only code files"]);
   });
 });
 
@@ -324,7 +335,7 @@ describe("SettingsModal MCP / Agent Plugins", () => {
     expect(source).toContain("getMcpInfo");
     expect(source).toContain("plugin.json");
     expect(source).toContain("mcp.json");
-    expect(source).toContain("gitpulse_insights");
+    expect(source).toContain("waylode_insights");
   });
 
   it("copies the resolved absolute-path manifests and reports an unreachable hook binary", () => {
@@ -354,8 +365,8 @@ describe("SettingsModal restore defaults", () => {
     expect(fn).toContain("askConfirm");
     expect(fn).toContain("if (!confirmed) return;");
     // Both owners, or "defaults" would silently mean "some of them". Density
-    // is a field of the interface preferences now, so `reset()` restores it.
-    expect(fn).toContain("interfaceStore.reset()");
+    // is a field of the interface preferences now, so `restoreUserDefaults()` restores it while keeping saved user libraries.
+    expect(fn).toContain("interfaceStore.restoreUserDefaults()");
     expect(fn).not.toContain("densityStore");
     expect(fn).toContain("setTheme(");
   });
@@ -364,7 +375,7 @@ describe("SettingsModal restore defaults", () => {
 
 describe("SettingsModal is wired to the search catalog", () => {
   /** Every `data-setting` id the template stamps on a control row. */
-  const stamped = [...(source + appearanceSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
+  const stamped = [...(source + appearanceSource + permissionsSource + awakeSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
 
   it("stamps each id exactly once, so a filter cannot half-hide a row", () => {
     expect(new Set(stamped).size).toBe(stamped.length);
@@ -377,6 +388,8 @@ describe("SettingsModal is wired to the search catalog", () => {
     // external-tools.
     expect(nestedSettings(source)).toEqual([]);
     expect(nestedSettings(appearanceSource)).toEqual([]);
+    expect(nestedSettings(permissionsSource)).toEqual([]);
+    expect(nestedSettings(awakeSource)).toEqual([]);
     expect(nestedSettings('<div data-setting="a"><div data-setting="b"></div></div>')).toEqual(["b in a"]);
     expect(nestedSettings('<div data-setting="a"></div><div data-setting="b"><div></div></div>')).toEqual([]);
   });
@@ -422,7 +435,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     for (const id of stamped) {
       if (soleControl.has(id)) continue;
       expect(
-        prose(source + appearanceSource),
+        prose(source + appearanceSource + permissionsSource + awakeSource),
         `data-setting="${id}" is not gated on the filter`,
       ).toContain(`data-setting="${id}" hidden={!shown("${id}")}`);
     }
@@ -636,25 +649,36 @@ describe("SettingsModal Manvi deep links", () => {
   });
 
   it("opens the destination section with the search cleared before scrolling to the card", () => {
+    const inOrder = (text: string, needles: readonly string[]) => {
+      const order = needles.map((needle) => {
+        const at = text.indexOf(needle);
+        expect(at, needle).toBeGreaterThan(-1);
+        return at;
+      });
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+    };
     const reveal = source.slice(
       source.indexOf("async function revealManviFocus"),
-      source.indexOf("$effect(", source.indexOf("async function revealManviFocus")),
+      source.indexOf("function groupTarget"),
     );
-    const order = [
+    inOrder(reveal, [
       'query = "";',
       "activeSection = destination.section;",
       "await tick();",
       "document.getElementById(manviSectionId(id))",
+      "revealCard(card)",
+    ]);
+    // The scroll, focus and flash steps live in the shared reveal path.
+    const card = source.slice(
+      source.indexOf("function revealCard"),
+      source.indexOf("async function revealManviFocus"),
+    );
+    inOrder(card, [
       "card.scrollIntoView({ block: \"start\" });",
       "card.focus({ preventScroll: true });",
       'card.classList.add("gp-focus-flash");',
       "window.setTimeout(clearFlash, 1600)",
-    ].map((needle) => {
-      const at = reveal.indexOf(needle);
-      expect(at, needle).toBeGreaterThan(-1);
-      return at;
-    });
-    expect(order).toEqual([...order].sort((a, b) => a - b));
+    ]);
   });
 
   it("clears the flash and any pending re-alignment on close and on destroy", () => {
@@ -738,5 +762,165 @@ describe("SettingsModal native rendering switches", () => {
     expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeGreaterThan(-1);
     expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeLessThan(rows.indexOf("{:else if restartNote !== null}"));
     expect(rows).toContain("{#if answer === null}");
+  });
+});
+
+describe("SettingsModal Privacy & Permissions panel", () => {
+  const body = open();
+  const permissions = panel(body, "permissions");
+
+  it("renders all four privacy and permissions catalog sections inside the permissions panel", () => {
+    for (const id of [
+      "permissions-environment",
+      "permissions-macos",
+      "permissions-repo-trust",
+      "permissions-privacy-label",
+    ]) {
+      expect(permissions, `missing ${id}`).toContain(`data-setting="${id}"`);
+    }
+    expect(permissions).toContain("App install &amp; signing identity");
+    expect(permissions).toContain("Operating system permissions");
+    expect(permissions).toContain("Trusted repositories");
+    expect(permissions).toContain("What Waylode never requests");
+  });
+
+  it("matches all four permissions controls through the search catalog and wires waylode:open-settings", () => {
+    for (const [query, expectedId] of [
+      ["translocation", "permissions-environment"],
+      ["full disk access", "permissions-macos"],
+      ["trusted repositories", "permissions-repo-trust"],
+      ["camera", "permissions-privacy-label"],
+    ] as const) {
+      const result = matchSettings(query);
+      expect(result.settings, query).toContain(expectedId);
+      expect(result.sections, query).toContain("permissions");
+    }
+    expect(source).toContain('window.addEventListener("waylode:open-settings"');
+    expect(source).toContain("requestedSection = null");
+  });
+});
+
+describe("SettingsModal Updates panel", () => {
+  const body = open();
+  const updates = panel(body, "updates");
+
+  it("renders installed version, build channel, and last-checked metadata without adding catalog-untracked data-setting rows", () => {
+    expect(updates).toContain("data-installed-version");
+    expect(updates).toContain("Last checked:");
+    expect(updates).toContain('data-setting="update-check"');
+    expect(updates).toContain('data-setting="update-betas"');
+    expect(updates).toContain('data-setting="update-now"');
+  });
+
+  it("wires manual bypass, channel-change reset, failed releases-page fallback, skip action, and SHA-256 install guidance", () => {
+    expect(source).toContain("checkForAppUpdate({ manual: true })");
+    expect(source).toContain("if (activeUpdateChannel !== expectedChannel) return;");
+    expect(source).toContain("updateBusy = $derived(checkingUpdate || $updateCheckInFlight)");
+    expect(source).toContain("Open releases page");
+    expect(source).toContain("Skip this version");
+    expect(source).toContain("{#if updateOpenError}");
+    expect(source).toContain("describeInstallGuidance");
+    expect(source).toContain("formatChecksumsCommand");
+    expect(source).toContain("SHA256SUMS.txt");
+  });
+});
+
+describe("SettingsModal Keep Awake panel", () => {
+  it("mounts AwakeSettings under the awake section and gates all entries on macos", () => {
+    expect(source).toContain('entry.id === "awake"');
+    expect(source).toContain("<AwakeSettings");
+    const awakeEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "awake");
+    expect(awakeEntries.length).toBeGreaterThanOrEqual(10);
+    for (const entry of awakeEntries) {
+      expect(entry.requires, entry.id).toBe("macos");
+    }
+
+    resetHostPlatformForTests({
+      os: "macos",
+      dock_hiding: true,
+      browser_sessions: true,
+      native_material: true,
+      liquid_glass: false,
+      high_refresh: false,
+    });
+    const awakePanel = panel(open(), "awake");
+    expect(awakePanel).toContain("Use on a stable, well-ventilated surface");
+    for (const entry of awakeEntries) {
+      expect(awakePanel).toContain(`data-setting="${entry.id}"`);
+    }
+    resetHostPlatformForTests();
+  });
+});
+
+describe("SettingsModal group pills and rail tooltips", () => {
+  const body = open();
+  const sectionOf = new Map(SETTINGS_CATALOG.map((entry) => [entry.id, entry.section]));
+  /** Each file's `data-setting` ids in source order; a page's rows all live in one file. */
+  const stampedIn = (text: string) =>
+    [...withoutComments(text).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
+  const stampedOrder = [source, appearanceSource, permissionsSource, awakeSource].flatMap(stampedIn);
+
+  it.each(SETTINGS_SECTIONS.map((entry) => [entry.id] as const))(
+    "walks %s's groups in the order the page draws its rows",
+    (id) => {
+      const fromGroups = SETTINGS_GROUPS.filter((group) => group.section === id).flatMap(
+        (group) => group.settings,
+      );
+      const onPage = stampedOrder.filter((setting) => sectionOf.get(setting) === id);
+      expect(fromGroups).toEqual(onPage);
+    },
+  );
+
+  it("puts a pill per group of the open page above the scroller, each with its settings as hover text", () => {
+    const start = body.indexOf('data-settings-groups="appearance"');
+    expect(start).toBeGreaterThan(-1);
+    const nav = body.slice(start, body.indexOf("</nav>", start));
+    for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
+      expect(nav, label).toContain(asRendered(label));
+    }
+    expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
+    // Outside the scroller, so it stays in view while the page scrolls.
+    expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
+    // One bar, for the open page only.
+    expect(body.match(/data-settings-groups=/g) ?? []).toHaveLength(1);
+  });
+
+  it("marks no pill current until the page has been measured", () => {
+    // The server render cannot measure; the browser harness checks the marking.
+    expect(body).not.toContain('aria-current="true"');
+    expect(source).toContain('aria-current={current ? "true" : undefined}');
+  });
+
+  it("splits Terminal and Profiles into a row per card, each still lazily loaded", () => {
+    for (const [id, part] of [
+      ["terminal-dock", "dock"],
+      ["terminal-type", "type"],
+      ["terminal-input", "input"],
+      ["profiles-presets", "presets"],
+      ["profiles-portable", "portable"],
+    ] as const) {
+      const row = source.slice(source.indexOf(`data-setting="${id}"`));
+      expect(row.slice(0, row.indexOf("</div>")), id).toContain(`props={{ part: "${part}" }}`);
+    }
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(3);
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
+  });
+
+  it("lists a page's groups and settings in its rail tab's tooltip", () => {
+    const tab = body.slice(body.indexOf('id="settings-tab-graph"'));
+    const tag = tab.slice(0, tab.indexOf(">"));
+    expect(tag).toContain(
+      asRendered("Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
+    );
+  });
+
+  it("jumps through the shared reveal path, without an attribute selector that would read as a row", () => {
+    const fn = source.slice(source.indexOf("function groupTarget"), source.indexOf("// --- where the reader is"));
+    expect(fn).toContain("revealCard(target)");
+    expect(fn).toContain("el.dataset.setting === first");
+    // The dialog is itself a gp-card: the card search must stop at the panel.
+    expect(fn).toContain("panelEl.contains(card)");
+    const manvi = source.slice(source.indexOf("async function revealManviFocus"), source.indexOf("function groupTarget"));
+    expect(manvi).toContain("revealCard(card)");
   });
 });

@@ -112,11 +112,7 @@ pub(crate) fn require_registered_folder(folder_path: &str) -> Result<PathBuf, Co
         guard.contains(&canonical)
     };
     if !admitted {
-        return Err(format!(
-            "Folder is not open for browsing: {}",
-            canonical.display()
-        )
-        .into());
+        return Err(format!("Folder is not open for browsing: {}", canonical.display()).into());
     }
     Ok(canonical)
 }
@@ -648,10 +644,7 @@ mod tests {
         assert!(res.exists);
         assert_eq!(res.file_name.as_deref(), Some("draft 1.md"));
 
-        let uri = format!(
-            "file://{}",
-            file.to_string_lossy().replace(' ', "%20")
-        );
+        let uri = format!("file://{}", file.to_string_lossy().replace(' ', "%20"));
         let uri_res = resolve_path_target(&uri, None).expect("file URI");
         assert!(uri_res.exists);
         assert_eq!(uri_res.canonical_path, res.canonical_path);
@@ -684,8 +677,8 @@ mod tests {
         assert!(bare.exists);
         assert_eq!(bare.target_kind, "directory");
 
-        let err = resolve_path_target("~otheruser/secret.txt", None)
-            .expect_err("~user must be refused");
+        let err =
+            resolve_path_target("~otheruser/secret.txt", None).expect_err("~user must be refused");
         assert!(err.contains("~user"), "got: {}", err.message());
 
         let _ = fs::remove_dir_all(&marker_dir);
@@ -701,7 +694,13 @@ mod tests {
         assert_eq!(res.file_name, None);
         assert_eq!(
             res.folder_path.as_deref(),
-            Some(dir.path().canonicalize().unwrap().to_string_lossy().as_ref())
+            Some(
+                dir.path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .as_ref()
+            )
         );
     }
 
@@ -738,7 +737,10 @@ mod tests {
 
         let listing = list_folder_files(dir.path().to_str().unwrap()).expect("list");
         assert!(!listing.truncated);
-        assert_eq!(listing.files, vec!["SHORTS.md", "sub/a.txt", "sub/nested/b.txt"]);
+        assert_eq!(
+            listing.files,
+            vec!["SHORTS.md", "sub/a.txt", "sub/nested/b.txt"]
+        );
 
         // File cap triggers truncated = true.
         let capped = list_folder_files_with_limits(dir.path().to_str().unwrap(), 2, 32)
@@ -789,8 +791,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("ok.md"), "ok\n").unwrap();
-        std::os::unix::fs::symlink(outside.path().join("secret.txt"), dir.path().join("leak.txt"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("leak.txt"),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(&outside_dir, dir.path().join("dir-leak")).unwrap();
 
         let root_str = dir.path().to_str().unwrap();

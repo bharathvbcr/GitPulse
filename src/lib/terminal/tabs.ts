@@ -118,6 +118,10 @@ export interface TerminalTab {
    * spawned via `gitpulse_terminal_spawn` / `gitpulse-hook term spawn`.
    */
   parentSessionId?: string;
+  /** Optional parent-scoped alias (`name`) assigned at spawn/grant time. */
+  childAlias?: string;
+  /** Explicit permission mode forwarded from unattended agent kickoff. */
+  permissionMode?: import("./agentDefaults").PermissionMode;
   /**
    * A browser tab's address: the one it was opened on, then whatever its page
    * last loaded (`setTabUrl`). What an agent's or a link's request for the
@@ -618,6 +622,8 @@ export function openAttachedChildTab(
     parentSessionId?: string | null;
     launcher?: string | null;
     title?: string | null;
+    name?: string | null;
+    checkout?: string | null;
     startDir?: string | null;
     focus?: boolean;
   },
@@ -625,14 +631,23 @@ export function openAttachedChildTab(
   const sessionId = options.sessionId.trim();
   if (!sessionId) return { state, id: null, opened: false };
   const parentId = options.parentSessionId?.trim() || undefined;
+  const alias = options.name?.trim() || undefined;
   const existing = state.tabs.find((tab) => tab.attachSessionId === sessionId);
   if (existing) {
-    const updatedTabs =
-      parentId && existing.parentSessionId !== parentId
-        ? state.tabs.map((tab) =>
-            tab.id === existing.id ? { ...tab, parentSessionId: parentId } : tab,
-          )
-        : state.tabs;
+    const needsUpdate =
+      (parentId && existing.parentSessionId !== parentId) ||
+      (alias && existing.childAlias !== alias);
+    const updatedTabs = needsUpdate
+      ? state.tabs.map((tab) =>
+          tab.id === existing.id
+            ? {
+                ...tab,
+                ...(parentId ? { parentSessionId: parentId } : {}),
+                ...(alias ? { childAlias: alias } : {}),
+              }
+            : tab,
+        )
+      : state.tabs;
     const nextBase = updatedTabs === state.tabs ? state : { ...state, tabs: updatedTabs };
     return {
       state: options.focus ? activateTab(nextBase, existing.id) : nextBase,
@@ -648,8 +663,11 @@ export function openAttachedChildTab(
   const tab = createTab(kind);
   tab.attachSessionId = sessionId;
   if (parentId) tab.parentSessionId = parentId;
-  if (options.title) {
-    const cleaned = cleanTabName(options.title, 120);
+  if (alias) tab.childAlias = alias;
+  if (options.checkout?.trim()) tab.checkout = options.checkout.trim();
+  const displaySeed = options.title || options.name;
+  if (displaySeed) {
+    const cleaned = cleanTabName(displaySeed, 120);
     if (cleaned) {
       tab.name = cleaned;
       tab.launchName = cleaned;
@@ -682,10 +700,6 @@ export function childTabsForParent(
   );
 }
 
-const ANSI_CSI_OR_OSC =
-  // eslint-disable-next-line no-control-regex
-  /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
-
 export type AgentLauncherKind = Exclude<LauncherKind, "shell">;
 
 export function isHandoffCapableLauncher(kind: TabKind): kind is AgentLauncherKind {
@@ -696,109 +710,6 @@ export function isHandoffCapableLauncher(kind: TabKind): kind is AgentLauncherKi
     kind === "grok" ||
     kind === "agy"
   );
-}
-
-export interface PairHandoffTarget {
-  readonly id: string;
-  readonly launcher: AgentLauncherKind;
-  readonly slot: number;
-  readonly fromSlot: number;
-  readonly label: string;
-  readonly buttonLabel: string;
-}
-
-/**
- * Resolves live prompt-capable agent peers visible in the current split workspace
- * relative to `activeId`, supporting any agent CLI combination (including same-agent
- * splits like two Claude panes) with `#slot` disambiguation.
- */
-export function resolvePairHandoffTargets(
-  tabs: readonly TerminalTab[],
-  visibleIds: readonly string[],
-  activeId: string | null,
-  statuses?: Readonly<Record<string, string | undefined>>,
-): PairHandoffTarget[] {
-  if (!activeId || visibleIds.length < 2) return [];
-  const fromIdx = visibleIds.indexOf(activeId);
-  if (fromIdx === -1) return [];
-  const activeTab = tabs.find((tab) => tab.id === activeId);
-  if (!activeTab || !isHandoffCapableLauncher(activeTab.launcher)) return [];
-  if (statuses?.[activeTab.id] === "exited") return [];
-
-  const rawTargets: Array<{ tab: TerminalTab; launcher: AgentLauncherKind; slot: number }> = [];
-  const launcherCounts = new Map<AgentLauncherKind, number>();
-  launcherCounts.set(activeTab.launcher, 1);
-
-  for (let i = 0; i < visibleIds.length; i += 1) {
-    const id = visibleIds[i];
-    if (id === activeId) continue;
-    const candidate = tabs.find((tab) => tab.id === id);
-    if (!candidate || !isHandoffCapableLauncher(candidate.launcher)) continue;
-    if (statuses?.[candidate.id] === "exited") continue;
-    rawTargets.push({ tab: candidate, launcher: candidate.launcher, slot: i + 1 });
-    launcherCounts.set(candidate.launcher, (launcherCounts.get(candidate.launcher) ?? 0) + 1);
-  }
-
-  return rawTargets.map(({ tab, launcher, slot }) => {
-    const base = launcherLabel(launcher);
-    const needsSlot =
-      (launcherCounts.get(launcher) ?? 0) > 1 || rawTargets.length > 1;
-    const targetName = needsSlot ? `${base} #${slot}` : base;
-    return {
-      id: tab.id,
-      launcher,
-      slot,
-      fromSlot: fromIdx + 1,
-      label: targetName,
-      buttonLabel: `Handoff -> ${targetName}`,
-    };
-  });
-}
-
-/**
- * Builds a bounded, ANSI-stripped handoff prompt for 1-click context transfer
- * between visible agent split panes.
- */
-export function buildPairHandoffPrompt(options: {
-  fromLauncher: TabKind;
-  fromSlot?: number | null;
-  toLauncher?: TabKind | null;
-  toSlot?: number | null;
-  checkoutBranch?: string | null;
-  openFilePath?: string | null;
-  openFileLine?: number | null;
-  terminalTail?: string | null;
-}): string {
-  const senderBase = launcherLabel(options.fromLauncher);
-  const senderSlot = typeof options.fromSlot === "number" && options.fromSlot > 0 ? ` #${options.fromSlot}` : "";
-  const receiverPart = options.toLauncher
-    ? ` -> ${launcherLabel(options.toLauncher)}${typeof options.toSlot === "number" && options.toSlot > 0 ? ` #${options.toSlot}` : ""}`
-    : "";
-  const branchTag = options.checkoutBranch?.trim() ? ` (${options.checkoutBranch.trim()})` : "";
-  const parts: string[] = [`[Handoff from ${senderBase}${senderSlot}${receiverPart}${branchTag}]`];
-  const filePath = options.openFilePath?.trim();
-  if (filePath) {
-    const lineRef =
-      typeof options.openFileLine === "number" && options.openFileLine > 0
-        ? `#L${options.openFileLine}`
-        : "";
-    parts.push(`Context file: @${filePath}${lineRef}`);
-  }
-  const cleanedTail = (options.terminalTail ?? "")
-    .replace(ANSI_CSI_OR_OSC, "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n")
-    .split("\n")
-    .map((line) => line.trimEnd())
-    .filter((line) => line.trim().length > 0);
-  if (cleanedTail.length > 0) {
-    let tailText = cleanedTail.slice(-20).join("\n");
-    if (tailText.length > 1600) {
-      tailText = `…${tailText.slice(tailText.length - 1600)}`;
-    }
-    parts.push(`Recent terminal context:\n\`\`\`\n${tailText}\n\`\`\``);
-  }
-  return `${parts.join("\n")}\n`;
 }
 
 /**
@@ -903,6 +814,16 @@ export function setTabAutoWake(state: TabState, id: string, autoWake: boolean): 
 export function setTabPurpose(state: TabState, id: string, purpose: "commit"): TabState {
   if (!state.tabs.some((tab) => tab.id === id)) return state;
   return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, purpose } : tab)) };
+}
+
+/** Records an explicit permission mode requested before tab spawn (e.g. kickoff). */
+export function setTabPermissionMode(
+  state: TabState,
+  id: string,
+  permissionMode: import("./agentDefaults").PermissionMode,
+): TabState {
+  if (!state.tabs.some((tab) => tab.id === id)) return state;
+  return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, permissionMode } : tab)) };
 }
 
 /** Sets typed resume metadata (and optional display name) on a newly opened tab. */
@@ -1283,7 +1204,7 @@ export function createTitleCoalescer(
     clearTimeout?: typeof globalThis.clearTimeout;
   } = {},
 ) {
-  const nowFn = timers.now ?? Date.now;
+  const nowFn = timers.now ?? (() => Date.now());
   const setTimer = timers.setTimeout ?? globalThis.setTimeout;
   const clearTimer = timers.clearTimeout ?? globalThis.clearTimeout;
   let lastDelivered: string | null = null;
@@ -1448,11 +1369,3 @@ export function renameTab(state: TabState, id: string, name: string): TabState {
   };
 }
 
-export function moveTab(state: TabState, id: string, step: -1 | 1): TabState {
-  const from = state.tabs.findIndex((tab) => tab.id === id);
-  const to = from + step;
-  if (from < 0 || to < 0 || to >= state.tabs.length) return state;
-  const tabs = [...state.tabs];
-  [tabs[from], tabs[to]] = [tabs[to], tabs[from]];
-  return { ...state, tabs };
-}

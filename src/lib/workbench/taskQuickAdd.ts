@@ -582,10 +582,6 @@ export const QUICK_ADD_HINT = "!priority  #label  @owner  ~type  ^repository  du
 /** Which Return the reader gets: save the line, or save it and ask for a draft. */
 export type QuickAddMode = "manual" | "assist";
 
-export function isQuickAddMode(value: unknown): value is QuickAddMode {
-  return value === "manual" || value === "assist";
-}
-
 export interface QuickAddAssistPlan {
   /** Fields the model would be asked for; empty when the line is not a task. */
   asks: EnhancementField[];

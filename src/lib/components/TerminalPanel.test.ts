@@ -536,13 +536,23 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain("onclick={() => { if (followAgent) stopFollowing(); else startFollowing(); }}");
   });
 
-  it("wires parent-child supervision (↳ badge, Stop children, onChildClosed) and 1-click Claude <-> Antigravity pair handoff", () => {
+  it("wires parent-child supervision (↳ badge, Stop children, onChildClosed) and offers no pane-to-pane handoff button", () => {
     expect(source).toContain("onChildClosed: handleChildClosed");
     expect(source).toContain("function handleChildClosed(payload: TerminalChildClosedPayload)");
     expect(source).toContain('data-testid="terminal-tab-child-badge"');
     expect(source).toContain('data-testid="terminal-stop-children-btn"');
-    expect(source).toContain('data-testid="terminal-pair-handoff-btn"');
-    expect(source).toContain("buildPairHandoffPrompt(");
+    // The header's "Hand off → <agent>" buttons were removed: they pasted a screen tail
+    // into the peer pane and spent header width per peer. Context goes through the
+    // recipient / context tray, and work transfer through the A2A handoff.
+    expect(source).not.toContain("terminal-pair-handoff-btn");
+    expect(source).not.toContain("PairHandoff");
+    // Split peers instead: the panel publishes its split groups so the agents in them reach each
+    // other over the A2A bus, and the group chip (not the header) says how many it links.
+    expect(source).toContain("createSplitPublisher({");
+    expect(source).toContain("splitPublishPayload(splitGroups, backendSessionIdByTabId)");
+    expect(source).toContain('data-testid="terminal-group-agent-link"');
+    expect(source).toContain('data-testid="terminal-tab-ctx-message-agent"');
+    expect(source).toContain("messageSplitAgent({ repoPath: path, peerId, body: body.trim() })");
   });
 
   it("offers all four Workspace Split Presets and delegates isolated worktree provisioning to the dock host", () => {
@@ -623,8 +633,7 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain('data-testid="terminal-inline-rename-input"');
     expect(headerSource).toContain("→ Shell");
 
-    // P2.9: multi-agent pair handoff targets + Sessions across repositories Active & Split #slot badges
-    expect(source).toContain("resolvePairHandoffTargets(");
+    // P2.9: Sessions across repositories Active & Split #slot badges
     expect(source).toContain('data-testid="session-split-slot"');
     expect(source).toContain('data-testid="session-active-badge"');
     expect(source).toContain('data-testid="session-attention-badge"');
@@ -800,6 +809,24 @@ describe("TerminalPanel reload restore wiring", () => {
     expect(source).toContain("{:else if !deferredTabs.has(tab.id)}");
     expect(source).toContain("if (attach) reclaimAdoptedSession(attach);");
   });
+  it("warms through the ledger, only into a laid-out panes area, and lays the pane out until the session starts", () => {
+    const at = source.indexOf("const prewarm = createPrewarmLedger(undefined, pageWarmCount);");
+    const effect = source.slice(at, at + 3200);
+    expect(effect).toContain("prewarm.plan({");
+    // The bound is the page's, and what this host may warm now comes from its profile and pressure.
+    expect(effect).toContain("prewarmTabLimit($resourceProfile, $hostPressure)");
+    expect(effect).toContain("max: prewarmLimit,");
+    expect(source).toContain("warming={warming.has(tab.id)}");
+    expect(effect).toContain("prewarm.begin(next, performance.now()");
+    expect(effect).toContain("hasRenderedBox(panesContainerEl)");
+    expect(effect).toContain("!visible || mode !== \"shell\"");
+    expect(effect).toContain("prewarm.settle(");
+    expect(source).toContain("class:hidden={!isVisiblePane && !warming.has(tab.id)}");
+    expect(source).toContain("class:invisible={!isVisiblePane && warming.has(tab.id)}");
+    expect(source).toContain("inert={!isVisiblePane && warming.has(tab.id)}");
+    // The first-show path and the warm-up share one takeover.
+    expect(source).toContain("untrack(() => takeOverDeferred(due));");
+  });
 });
 
 describe("TerminalPanel names the route of every close", () => {
@@ -859,5 +886,23 @@ describe("TerminalPanel cross-repo and folderMode split wiring", () => {
     expect(source).toContain("onRevealDirectory={(dirPath) => {");
     expect(source).toContain("if (!explorerSidebarOpen) terminalExplorerSidebar.setOpen(true);");
     expect(source).toContain("if (dirPath) requestTreeReveal(dirPath);");
+  });
+});
+
+describe("gate posture on the tab strip (spec 004 T-05)", () => {
+  it("labels a tab from the shared posture helper, not a launcher list of its own", () => {
+    expect(source).toContain('import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";');
+    expect(source).toContain("{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}");
+    expect(source).toContain('data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>');
+    expect(source).not.toMatch(/launcher === "agy"[^\n]*No gate/);
+  });
+
+  // O1: the isolation badge comes from what the session's own start reported,
+  // through the same helper module, never from the launcher or the saved policy.
+  it("labels a tab's reduced isolation from what its session reported", () => {
+    expect(source).toContain("onIsolation={(isolation) => { tabIsolation = { ...tabIsolation, [tab.id]: isolation }; }}");
+    expect(source).toContain("{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}");
+    expect(source).toContain('data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>');
+    expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });

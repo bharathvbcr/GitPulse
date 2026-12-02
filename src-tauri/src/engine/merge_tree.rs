@@ -475,40 +475,117 @@ pub(crate) fn verify_in_scratch(
     verify: &mut CandidateVerifier<'_>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<(), IntegrateFailure> {
-    verify_in_scratch_with_free_space(repo, candidate, verify, gate, free_bytes)
+    verify_in_scratch_with_free_space(repo, candidate, Some(verify), gate, free_bytes).map(|_| ())
 }
 
+/// Why a scratch checkout used a cold detached `temp_dir()` instead of the
+/// pooled, cache-seeded worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScratchFallback {
+    /// Another process or lane holds `pool.lock`.
+    PoolBusy,
+    /// Free disk is below [`LOW_DISK_FLOOR`].
+    LowDisk,
+    /// The pool directory or the common git dir could not be used.
+    PoolUnavailable,
+    /// The pooled worktree could not be reset or added.
+    PoolSetupFailed,
+}
+
+impl ScratchFallback {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::PoolBusy => "pool busy",
+            Self::LowDisk => "low disk",
+            Self::PoolUnavailable => "pool unavailable",
+            Self::PoolSetupFailed => "pool setup failed",
+        }
+    }
+
+    pub(crate) fn note(self) -> String {
+        format!(
+            "cold scratch fallback: {} (a detached temp_dir checkout was used instead of the pooled scratch worktree, so its target/node_modules caches were not reused)",
+            self.reason()
+        )
+    }
+}
+
+/// What a scratch checkout did, beyond its verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScratchReport {
+    /// `Some` when the pooled worktree was not used.
+    pub fallback: Option<ScratchFallback>,
+    /// `true` only when a verifier ran against the checkout and passed.
+    /// A checkout with no verifier is not a verdict.
+    pub verified: bool,
+}
+
+/// Checks `candidate` out in scratch and, when `verify` is `Some`, runs it.
+///
+/// With `verify: None` the candidate is only checked out: nothing ran, so
+/// the candidate is not recorded as verified and `ScratchReport::verified` is
+/// `false`. Every fallback to a cold `temp_dir()` checkout is logged and
+/// returned in the report.
 pub(crate) fn verify_in_scratch_with_free_space(
     repo: &Path,
     candidate: &str,
-    verify: &mut CandidateVerifier<'_>,
+    verify: Option<&mut CandidateVerifier<'_>>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
-) -> Result<(), IntegrateFailure> {
+) -> Result<ScratchReport, IntegrateFailure> {
     let Ok(common) = resolve_git_common_dir(repo) else {
-        return verify_in_detached_temp_dir(repo, candidate, verify, gate);
+        log::warn!("Cold scratch fallback (pool unavailable): the git common dir of {} could not be resolved", repo.display());
+        return verify_in_detached_temp_dir(
+            repo,
+            candidate,
+            verify,
+            gate,
+            ScratchFallback::PoolUnavailable,
+        );
     };
     let pool_root = common.join("gitpulse").join("verify-scratch");
-    if let Err(err) = ensure_private_dir(&pool_root) {
+    if let Err(err) = crate::fs_entry::ensure_private_dir(&pool_root) {
         log::warn!(
-            "Pooled verify scratch dir {} unavailable ({err}); falling back to temp_dir",
+            "Cold scratch fallback (pool unavailable): pooled verify scratch dir {} unavailable ({err}); using temp_dir",
             pool_root.display()
         );
-        return verify_in_detached_temp_dir(repo, candidate, verify, gate);
+        return verify_in_detached_temp_dir(
+            repo,
+            candidate,
+            verify,
+            gate,
+            ScratchFallback::PoolUnavailable,
+        );
     }
 
     if let Reading::Value(free) = crate::engine::cow_clone::read_free(free_space, &pool_root) {
         if free < LOW_DISK_FLOOR {
             log::warn!(
-                "Free disk ({free} B) is below LOW_DISK_FLOOR ({LOW_DISK_FLOOR} B); using detached temp_dir for verify_in_scratch"
+                "Cold scratch fallback (low disk): free disk ({free} B) is below LOW_DISK_FLOOR ({LOW_DISK_FLOOR} B); using detached temp_dir for verify_in_scratch"
             );
-            return verify_in_detached_temp_dir(repo, candidate, verify, gate);
+            return verify_in_detached_temp_dir(
+                repo,
+                candidate,
+                verify,
+                gate,
+                ScratchFallback::LowDisk,
+            );
         }
     }
 
     let lock_path = pool_root.join("pool.lock");
     let Some(_pool_guard) = try_acquire_pool_lock(&lock_path) else {
-        return verify_in_detached_temp_dir(repo, candidate, verify, gate);
+        log::warn!(
+            "Cold scratch fallback (pool busy): {} is held; using detached temp_dir for verify_in_scratch",
+            lock_path.display()
+        );
+        return verify_in_detached_temp_dir(
+            repo,
+            candidate,
+            verify,
+            gate,
+            ScratchFallback::PoolBusy,
+        );
     };
 
     let checkout_dir = pool_root.join("worktree");
@@ -516,15 +593,31 @@ pub(crate) fn verify_in_scratch_with_free_space(
         Ok(true) => {}
         Ok(false) => {
             drop(_pool_guard);
-            return verify_in_detached_temp_dir(repo, candidate, verify, gate);
+            log::warn!("Cold scratch fallback (pool setup failed): using detached temp_dir for verify_in_scratch");
+            return verify_in_detached_temp_dir(
+                repo,
+                candidate,
+                verify,
+                gate,
+                ScratchFallback::PoolSetupFailed,
+            );
         }
         Err(failure) => return Err(failure),
     }
 
+    let Some(verify) = verify else {
+        return Ok(ScratchReport {
+            fallback: None,
+            verified: false,
+        });
+    };
     match verify(&checkout_dir, candidate) {
         Ok(()) => {
             record_verified_candidate(repo, candidate);
-            Ok(())
+            Ok(ScratchReport {
+                fallback: None,
+                verified: true,
+            })
         }
         Err(why) => Err(IntegrateFailure::CandidateFailed {
             message: format!(
@@ -533,23 +626,6 @@ pub(crate) fn verify_in_scratch_with_free_space(
             ),
             candidate: candidate.to_string(),
         }),
-    }
-}
-
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
     }
 }
 
@@ -698,9 +774,10 @@ fn reset_pooled_worktree(
 fn verify_in_detached_temp_dir(
     repo: &Path,
     candidate: &str,
-    verify: &mut CandidateVerifier<'_>,
+    verify: Option<&mut CandidateVerifier<'_>>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
-) -> Result<(), IntegrateFailure> {
+    fallback: ScratchFallback,
+) -> Result<ScratchReport, IntegrateFailure> {
     let scratch = std::env::temp_dir().join(format!(
         "gitpulse-candidate-{}-{}",
         std::process::id(),
@@ -722,7 +799,11 @@ fn verify_in_detached_temp_dir(
     gate(&add).map_err(refused)?;
     git_text(repo, &add).map_err(refused)?;
 
-    let verdict = verify(Path::new(path), candidate);
+    let ran = verify.is_some();
+    let verdict = match verify {
+        Some(verify) => verify(Path::new(path), candidate),
+        None => Ok(()),
+    };
 
     let remove = ["worktree", "remove", "--force", path];
     let removed = gate(&remove).and_then(|()| git_text(repo, &remove));
@@ -743,8 +824,13 @@ fn verify_in_detached_temp_dir(
         }),
         Ok(()) => match removed {
             Ok(_) => {
-                record_verified_candidate(repo, candidate);
-                Ok(())
+                if ran {
+                    record_verified_candidate(repo, candidate);
+                }
+                Ok(ScratchReport {
+                    fallback: Some(fallback),
+                    verified: ran,
+                })
             }
             Err(_) => Err(refused_text(format!(
                 "The candidate {candidate} was verified, but its scratch worktree could not be removed.{leftover} Nothing was merged."

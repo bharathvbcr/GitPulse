@@ -309,6 +309,7 @@ pub fn inspect_point(
     id: &str,
     norm_x: f64,
     norm_y: f64,
+    options: &super::InspectPointOptions,
     done: Box<dyn FnOnce(Result<String, String>) + Send>,
 ) -> Result<(), BrowserError> {
     use block2::RcBlock;
@@ -321,7 +322,7 @@ pub fn inspect_point(
     use std::sync::Mutex;
     use wry::WebViewExtMacOS as _;
 
-    let script = super::inspect_point_script(norm_x, norm_y);
+    let script = super::inspect_point_script(norm_x, norm_y, options);
 
     if let Some(world_cls) = AnyClass::get(c"WKContentWorld") {
         let raw_webview = with_webview(id, |webview| {

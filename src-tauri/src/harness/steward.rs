@@ -68,7 +68,13 @@ use crate::watcher::WatcherState;
 use crate::workbench::WorkbenchState;
 
 /// Optional environment override (`0`/`false`/`off` or `1`/`true`/`on`).
-pub const STEWARD_ENV: &str = "GITPULSE_MANVI_STEWARD";
+pub const STEWARD_ENV: &str = "WAYLODE_MANVI_STEWARD";
+/// Legacy environment variable alias for [`STEWARD_ENV`].
+pub const LEGACY_STEWARD_ENV: &str = "GITPULSE_MANVI_STEWARD";
+
+fn read_steward_env() -> Option<String> {
+    crate::env_compat::var_compat(STEWARD_ENV, LEGACY_STEWARD_ENV)
+}
 /// Subdirectory inside the per-user GitPulse config folder.
 pub const STEWARD_SUBDIR: &str = "steward";
 /// Active critical-slowdown lease read by `hooks::load_gate`.
@@ -108,8 +114,8 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SERVICE: OnceLock<Arc<StewardRuntime>> = OnceLock::new();
 
 const STEWARD_SYSTEM_PROMPT: &str = "\
-You are GitPulse's Manvi system steward monitoring a developer workstation running coding agents. \
-Given the measured host telemetry and actions GitPulse just took, write a concise, direct 2 to 4 \
+You are Waylode's Manvi system steward monitoring a developer workstation running coding agents. \
+Given the measured host telemetry and actions Waylode just took, write a concise, direct 2 to 4 \
 sentence operational directive for the active coding agents on this machine. \
 State the exact bottleneck (memory/swap/compressor, CPU/thermal, or low disk), instruct agents \
 to cap build/test concurrency (e.g. CARGO_BUILD_JOBS=2 --test-threads=2, GOMAXPROCS=4 -p 2) or \
@@ -118,9 +124,9 @@ target directories under .gitpulse/scratch. Plain text only; no markdown heading
 and never invent numbers not in the telemetry.";
 
 const STEWARD_CLEAN_SYSTEM_PROMPT: &str = "\
-You are GitPulse's Manvi cloud storage steward evaluating pre-verified idle build and cache \
+You are Waylode's Manvi cloud storage steward evaluating pre-verified idle build and cache \
 candidates on a developer workstation under critical storage or resource pressure. \
-Every candidate in `candidates` has already passed GitPulse's producer-marker, git-ignore, \
+Every candidate in `candidates` has already passed Waylode's producer-marker, git-ignore, \
 untracked, symlink, open-file, task-lease, and process-table checks. \
 Select which candidate `id`s to reclaim now: \
 1. When `disk_critical` is true, reclaim enough idle space to relieve the disk emergency: \
@@ -522,19 +528,90 @@ fn detect_steward_claude_credential(
     detect_steward_claude_credential_cached(
         already_verified,
         crate::harness::anthropic_account::try_detect,
-        || {
-            let Ok(keychain) = crate::harness::claude_key::Keychain::system() else {
-                return Ok(false);
-            };
-            keychain.item_exists()
+        || match steward_keychain()? {
+            Some(keychain) => keychain.item_exists(),
+            None => Ok(false),
         },
-        || {
-            let Ok(keychain) = crate::harness::claude_key::Keychain::system() else {
-                return Ok(false);
-            };
-            keychain.present()
+        || match steward_keychain()? {
+            Some(keychain) => keychain.present(),
+            None => Ok(false),
         },
     )
+}
+
+/// The Keychain a status probe may ask about Waylode's Claude key.
+///
+/// `None` means no key can exist here (not macOS, or a `HOME` with no login
+/// Keychain), which the probes read as "no key saved". A process that is not
+/// the Waylode app is an `Err` instead: it cannot see the key, which is not the
+/// same as there being none, and answering "none" would tell the person to
+/// save a key that is already there.
+fn steward_keychain(
+) -> Result<Option<crate::harness::claude_key::Keychain>, crate::ipc_error::CommandError> {
+    probe_keychain(
+        crate::harness::claude_key::is_key_owner(),
+        crate::harness::claude_key::Keychain::system(),
+    )
+}
+
+fn probe_keychain(
+    owner: bool,
+    keychain: Result<crate::harness::claude_key::Keychain, String>,
+) -> Result<Option<crate::harness::claude_key::Keychain>, crate::ipc_error::CommandError> {
+    match keychain {
+        Ok(keychain) => Ok(Some(keychain)),
+        Err(_) if owner => Ok(None),
+        Err(why) => Err(why.into()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod key_owner_tests {
+    use super::*;
+    use crate::harness::anthropic_account::Detection;
+
+    /// A probe in a process that is not the app reports a failed Keychain with
+    /// the reason, not an absent key: `key_saved = false` there would be a lie.
+    #[test]
+    fn a_probe_outside_the_app_is_an_error_not_an_absent_key() {
+        assert!(
+            probe_keychain(false, Err("not the app".into())).is_err(),
+            "a non-owner probe must fail, not report no key"
+        );
+        assert!(
+            probe_keychain(true, Err("no login Keychain".into()))
+                .unwrap()
+                .is_none(),
+            "an owner with no Keychain here has no key"
+        );
+
+        // The test binary never declares itself the app, so the real probe fails.
+        let why = match steward_keychain() {
+            Err(error) => error.into_message(),
+            Ok(_) => panic!("a process that is not the app must not get a probe Keychain"),
+        };
+        assert!(why.contains("available only to the Waylode app"), "{why}");
+
+        let mut verified = true;
+        let credential = detect_steward_claude_credential_cached(
+            &mut verified,
+            || Ok(Detection::Absent),
+            || match steward_keychain()? {
+                Some(keychain) => keychain.item_exists(),
+                None => Ok(false),
+            },
+            || panic!("the secret must not be read after a failed existence check"),
+        )
+        .unwrap();
+        assert!(
+            matches!(&credential, StewardClaudeCredential::InvalidKeychain(why) if why.contains("only to the Waylode app")),
+            "{credential:?}"
+        );
+        assert!(
+            !verified,
+            "a failed probe must not leave the key marked verified"
+        );
+    }
 }
 
 /// Resolves Manvi's configuration for the system steward: explicit `manvi use
@@ -684,7 +761,7 @@ fn resolve_manvi_cached_or_probe(
     repo_path: Option<&str>,
     prefer_cached: bool,
 ) -> ManviStatus {
-    let (forced, _) = env_override_of(std::env::var(STEWARD_ENV).ok().as_deref());
+    let (forced, _) = env_override_of(read_steward_env().as_deref());
     let master_on = is_master_enabled(settings, forced);
     let cached = crate::supervisor::lock_or_recover(&rt.inner)
         .cached_manvi
@@ -840,6 +917,7 @@ pub fn note_cloud_key_answer(model: &str, answer: Option<bool>) {
 
 /// Installs and starts the periodic Manvi steward background loop in the
 /// GitPulse desktop app process. Idempotent.
+#[cfg(feature = "gui")]
 pub fn install<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     workbench: WorkbenchState,
@@ -1074,7 +1152,7 @@ fn worker_loop(rt: &Arc<StewardRuntime>) {
     // Seed cached `manvi use` status once while startup is calm (only when
     // enabled) so a later severe-load wakeup never lacks Manvi's model selection.
     let initial_settings = crate::tool_config::manvi_steward_settings();
-    let (initial_forced, _) = env_override_of(std::env::var(STEWARD_ENV).ok().as_deref());
+    let (initial_forced, _) = env_override_of(read_steward_env().as_deref());
     if is_master_enabled(&initial_settings, initial_forced) {
         if let ManviProbe::Answered(initial) = probe_live_manvi_on(rt, false) {
             crate::supervisor::lock_or_recover(&rt.inner).cached_manvi = Some(*initial);
@@ -1086,7 +1164,7 @@ fn worker_loop(rt: &Arc<StewardRuntime>) {
     }
     while !rt.closed.load(Ordering::Relaxed) {
         let settings = crate::tool_config::manvi_steward_settings();
-        let (forced, _) = env_override_of(std::env::var(STEWARD_ENV).ok().as_deref());
+        let (forced, _) = env_override_of(read_steward_env().as_deref());
         let (decision, seen_epoch) =
             decide_worker_step_with_epoch(rt, &settings, forced, now_epoch_ms());
         let trigger = match decision {
@@ -1212,7 +1290,7 @@ fn bump_settings_and_reconcile_live_throttles(
     rt: &StewardRuntime,
     settings: &ManviStewardSettings,
 ) {
-    let (forced_enabled, _) = env_override_of(std::env::var(STEWARD_ENV).ok().as_deref());
+    let (forced_enabled, _) = env_override_of(read_steward_env().as_deref());
     let any_slow = any_slow_policy_enabled(settings, forced_enabled);
     if !any_slow {
         if let Some(dir) = crate::tool_config::default_config_dir() {
@@ -1321,7 +1399,7 @@ fn build_status(
         settings,
         manvi,
         repo_path,
-        std::env::var(STEWARD_ENV).ok().as_deref(),
+        read_steward_env().as_deref(),
     )
 }
 
@@ -1677,7 +1755,7 @@ pub(crate) fn active_throttle_for_cwd(cwd: &str) -> Option<ActiveThrottleRecord>
         &dir,
         cwd,
         now_epoch_ms(),
-        std::env::var(STEWARD_ENV).ok().as_deref(),
+        read_steward_env().as_deref(),
         crate::tool_config::manvi_steward_settings,
     )
 }
@@ -1908,7 +1986,7 @@ impl StewardDeps for LiveDeps<'_> {
     }
 
     fn env_var(&self) -> Option<String> {
-        std::env::var(STEWARD_ENV).ok()
+        read_steward_env()
     }
 
     fn manvi_probe(&self, disk_remedy: bool) -> ManviProbe {
@@ -6494,21 +6572,15 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&sec_dir).unwrap();
 
-        // Items are kept per service, as the real Keychain keeps them: `item`
-        // is the current service and `item-legacy` the pre-rename one. A fake
-        // that ignored the service would let `save`'s cleanup of the old item
-        // delete the key it had just written.
-        let sec_item = sec_dir.join("item");
-        let sec_legacy = sec_dir.join("item-legacy");
-        let sec_script = format!(
-            "#!/bin/sh\npick() {{\n  case \"$1\" in\n    dev.vbcr.gitpulse*|com.gitpulse.desktop*) item='{legacy}' ;;\n    *) item='{item}' ;;\n  esac\n}}\ncase \"$1\" in\n  -i)\n    read -r line\n    key=${{line##* -w }}\n    svc=${{line#* -s }}; svc=${{svc%% *}}\n    pick \"$svc\"\n    printf '%s' \"$key\" > \"$item\"\n    exit 0 ;;\n  find-generic-password)\n    pick \"$3\"\n    [ -f \"$item\" ] || exit 44\n    cat \"$item\"; echo; exit 0 ;;\n  delete-generic-password)\n    pick \"$3\"\n    rm -f \"$item\"; exit 0 ;;\nesac\nexit 2\n",
-            item = sec_item.display(),
-            legacy = sec_legacy.display(),
-        );
+        // The app-owned item lives in an in-memory store (what the in-process
+        // Keychain client would hold); only the pre-in-process items go through
+        // `security`, and this stand-in has none of them.
+        let sec_script = "#!/bin/sh\ncase \"$1\" in\n  find-generic-password) exit 44 ;;\n  delete-generic-password) exit 44 ;;\nesac\nexit 2\n";
         let sec_bin = sec_dir.join("security");
         fs::write(&sec_bin, sec_script).unwrap();
         fs::set_permissions(&sec_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let keychain = crate::harness::claude_key::Keychain::at(sec_bin);
+        let mem = std::sync::Arc::new(crate::secitem::MemGenericPasswords::default());
+        let keychain = crate::harness::claude_key::Keychain::at(sec_bin, mem.clone());
 
         let probe_cred = || {
             detect_steward_claude_credential_with(
@@ -6559,7 +6631,11 @@ mod tests {
 
         // 3b. Corrupted Keychain item (when ~/.anthropic-accounts is absent) also reports `failed`.
         fs::remove_file(home.join(".anthropic-accounts")).unwrap();
-        fs::write(&sec_item, "not-a-valid-key").unwrap();
+        mem.put(
+            crate::harness::claude_key::SERVICE,
+            crate::harness::claude_key::ACCOUNT,
+            "not-a-valid-key",
+        );
         let bad_kc = resolve_steward_manvi_status(raw_unchosen.clone(), probe_cred).unwrap();
         assert_eq!(bad_kc.state, "failed");
         assert!(bad_kc.typed.is_none());

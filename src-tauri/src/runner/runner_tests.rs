@@ -117,6 +117,7 @@ impl TabSpawner for Recorder {
             id: "term-1-0".into(),
             shell: tab.program.clone(),
             cwd: tab.repo_path.clone(),
+            isolation: None,
         })
     }
 }
@@ -857,12 +858,12 @@ fn an_env_file_in_an_unpushed_commit_refuses_even_after_it_was_deleted() {
     git_in(r, &["rm", "-q", "svc/.env.production"]);
     git_in(r, &["commit", "-m", "remove it again"]);
     assert!(
-        snapshot_paths(r, "HEAD").iter().all(|p| !p.contains(".env")),
+        snapshot_paths(r, "HEAD")
+            .iter()
+            .all(|p| !p.contains(".env")),
         "the final tree is clean"
     );
-    let error = try_snapshot(r)
-        .err()
-        .expect("the history would carry it");
+    let error = try_snapshot(r).err().expect("the history would carry it");
     assert!(
         error.message().contains("svc/.env.production"),
         "{}",
@@ -1819,7 +1820,8 @@ fn an_unreadable_registry_is_a_tick_that_did_not_run_not_one_with_nothing_to_do(
     assert!(w.service.status().kill_switch_problem.is_none());
     drop(w);
 
-    // Reload works identically on Primary without Labs state files.
+    // A fresh service whose own registry file is broken reports it the same
+    // way, and its status still says this is the Primary edition.
     let reloaded = World::new();
     std::fs::write(reloaded.root().join(registry::FILE_NAME), "{ not json").unwrap();
     assert!(reloaded.service.tick_once().unusable.is_some());
@@ -1952,7 +1954,11 @@ fn the_first_tab_sets_the_tmux_options_on_the_runner_socket_only() {
     let remote = super::ssh::attach_command(&tools.tmux, &sid).unwrap();
     let argv = super::ssh::batch_argv(&env, "mini", &remote).unwrap();
     let out = Command::new(&env.ssh).args(argv).output_locked().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let log = std::fs::read_to_string(w.home("mini").join(".fake-tmux/commands.log")).unwrap();
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(
@@ -1993,7 +1999,11 @@ fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight
         let repo = laptop();
         let runner = w.add();
         assert_eq!(
-            w.registry().runners[0].tools.as_ref().unwrap().claude_signed_in,
+            w.registry().runners[0]
+                .tools
+                .as_ref()
+                .unwrap()
+                .claude_signed_in,
             signed_in,
             "exit {exit}"
         );
@@ -2006,7 +2016,11 @@ fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight
                 .join("start.sh"),
         )
         .unwrap();
-        assert_eq!(script.contains(" auth login"), login, "exit {exit}:\n{script}");
+        assert_eq!(
+            script.contains(" auth login"),
+            login,
+            "exit {exit}:\n{script}"
+        );
 
         // The first tab's command, as the app builds it, run on the runner.
         let tools = w.registry().runners[0].tools.clone().unwrap();
@@ -2023,7 +2037,11 @@ fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight
         )
         .unwrap();
         let out = Command::new(&env.ssh).args(argv).output_locked().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let auth_log = std::fs::read_to_string(w.home("mini").join("claude.auth.log")).unwrap();
         let calls: Vec<&str> = auth_log.lines().collect();
         if login {
@@ -2035,7 +2053,10 @@ fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight
         } else {
             assert_eq!(calls, ["auth status"], "only the probe asked (exit {exit})");
         }
-        assert!(w.home("mini").join("claude.argv").exists(), "the agent ran after it");
+        assert!(
+            w.home("mini").join("claude.argv").exists(),
+            "the agent ran after it"
+        );
 
         // No credential or token anywhere a command line or the tab can carry one.
         let mut everything: Vec<String> = w.log().into_iter().map(|(_, c)| c).collect();
@@ -2279,7 +2300,7 @@ fn no_gitpulse_name_reaches_ssh_from_the_tab_or_from_gits_transport() {
 
 /// The one test that needs a real tmux and a real shell: it starts the session
 /// under the real tmux through the fake ssh, lists it, and stops it. Run with
-/// `cargo test --features cloud-labs --lib real_tmux_round_trip -- --ignored`.
+/// `cargo test --manifest-path src-tauri/Cargo.toml --lib real_tmux_round_trip -- --ignored`.
 /// With no tmux installed it fails loudly; it never passes by returning early.
 #[test]
 #[ignore = "needs a real tmux on PATH"]
@@ -3044,7 +3065,11 @@ fn registry_tolerates_unknown_launcher_per_session() {
     };
     let others = [
         variant("2222222222222222", "launcher", serde_json::json!("agy")),
-        variant("3333333333333333", "future_field", serde_json::json!({"a": [1]})),
+        variant(
+            "3333333333333333",
+            "future_field",
+            serde_json::json!({"a": [1]}),
+        ),
         variant("4444444444444444", "state", serde_json::json!("paused")),
         // The value would reach a command line: a session failing the check on
         // it is unsupported, never trusted.
@@ -3067,14 +3092,22 @@ fn registry_tolerates_unknown_launcher_per_session() {
     // The service reports each one as unsupported and the good one as live.
     let listed = w.service.sessions(None).unwrap();
     assert_eq!(listed.len(), 5);
-    for sid in ["2222222222222222", "3333333333333333", "4444444444444444", "5555555555555555"] {
+    for sid in [
+        "2222222222222222",
+        "3333333333333333",
+        "4444444444444444",
+        "5555555555555555",
+    ] {
         assert_eq!(
             listed.iter().find(|s| s.id == sid).unwrap().liveness,
             "unsupported",
             "{sid}"
         );
     }
-    assert_eq!(listed.iter().find(|s| s.id == good).unwrap().liveness, "live");
+    assert_eq!(
+        listed.iter().find(|s| s.id == good).unwrap().liveness,
+        "live"
+    );
     // Nothing acts on an unsupported session.
     assert_eq!(
         code_of(w.service.stop("2222222222222222")),
@@ -3132,17 +3165,16 @@ fn tmux_permission_denied_is_not_no_sessions() {
     for _ in 0..5 {
         w.advance(60_000);
         let listed = w.service.sessions(None).unwrap();
-        assert_eq!(listed[0].liveness, "unknown", "could not check is not a miss");
+        assert_eq!(
+            listed[0].liveness, "unknown",
+            "could not check is not a miss"
+        );
     }
     assert_eq!(w.session_state(sid), Some(SessionState::Active));
     assert_eq!(w.registry().runners[0].sessions[0].missed, 0);
 
     // The same words with "no server running" are a real answer: no sessions.
-    std::fs::write(
-        &error_file,
-        "no server running on /tmp/tmux-501/waylode\n",
-    )
-    .unwrap();
+    std::fs::write(&error_file, "no server running on /tmp/tmux-501/waylode\n").unwrap();
     for _ in 0..4 {
         w.advance(60_000);
         w.service.sessions(None).unwrap();
@@ -3169,9 +3201,8 @@ fn batch_argv_carries_keepalive_and_short_persist() {
         known_hosts_file: None,
         control_dir: Some(dir.path().to_path_buf()),
     };
-    let has = |argv: &[String], option: &str| {
-        argv.windows(2).any(|w| w[0] == "-o" && w[1] == option)
-    };
+    let has =
+        |argv: &[String], option: &str| argv.windows(2).any(|w| w[0] == "-o" && w[1] == option);
     let batch = super::ssh::batch_argv(&env, "mini", "true").unwrap();
     assert!(has(&batch, "ServerAliveInterval=15"), "{batch:?}");
     assert!(has(&batch, "ServerAliveCountMax=4"), "{batch:?}");
@@ -3184,8 +3215,9 @@ fn batch_argv_carries_keepalive_and_short_persist() {
     let tab = super::ssh::tab_argv(&env, "mini", "true").unwrap();
     assert!(has(&tab, "ServerAliveInterval=15"), "{tab:?}");
     assert!(
-        !tab.iter()
-            .any(|a| a.contains("ControlMaster") || a.contains("ControlPath") || a.contains("ControlPersist")),
+        !tab.iter().any(|a| a.contains("ControlMaster")
+            || a.contains("ControlPath")
+            || a.contains("ControlPersist")),
         "an interactive tab must not carry connection sharing: {tab:?}"
     );
     // Destinations stay behind `--`.
@@ -3225,7 +3257,10 @@ fn remote_dir_quoting_accepts_real_folders() {
             "read back through sh: {quoted}"
         );
         // The word the runner puts on a command line is the same quoting.
-        assert_eq!(super::ssh::sh_quote(folder).unwrap(), quote_remote_dir(folder).unwrap());
+        assert_eq!(
+            super::ssh::sh_quote(folder).unwrap(),
+            quote_remote_dir(folder).unwrap()
+        );
     }
     assert!(!marker.exists(), "something in a folder name ran");
 
@@ -3297,7 +3332,10 @@ fn key_b64(line: &str) -> &str {
 #[test]
 fn a_host_ca_pin_is_confirmed_written_exactly_and_never_scanned() {
     let w = World::new();
-    let line = format!("@cert-authority mini.test ssh-ed25519 {}", key_b64(OTHER_HOST_KEY));
+    let line = format!(
+        "@cert-authority mini.test ssh-ed25519 {}",
+        key_b64(OTHER_HOST_KEY)
+    );
     let view = w
         .service
         .add_with_pins(
@@ -3325,7 +3363,10 @@ fn a_host_ca_pin_is_confirmed_written_exactly_and_never_scanned() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(kh).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(kh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
     assert!(w.keyscans().is_empty(), "a CA is never fetched or scanned");
     w.service.remove(&view.id).unwrap();
@@ -3338,7 +3379,10 @@ fn a_host_ca_pin_is_confirmed_written_exactly_and_never_scanned() {
 fn a_plain_key_is_refused_under_a_ca_pin_and_never_offered_for_pinning() {
     let w = World::new();
     w.host_key("mini", HOST_KEY);
-    let line = format!("@cert-authority mini.test ssh-ed25519 {}", key_b64(OTHER_HOST_KEY));
+    let line = format!(
+        "@cert-authority mini.test ssh-ed25519 {}",
+        key_b64(OTHER_HOST_KEY)
+    );
     let error = w
         .service
         .add_with_pins(
@@ -3360,7 +3404,10 @@ fn a_plain_key_is_refused_under_a_ca_pin_and_never_offered_for_pinning() {
 #[test]
 fn a_ca_pin_is_refused_when_declined_malformed_too_broad_or_mixed_with_a_key() {
     let w = World::new();
-    let good = format!("@cert-authority mini.test ssh-ed25519 {}", key_b64(OTHER_HOST_KEY));
+    let good = format!(
+        "@cert-authority mini.test ssh-ed25519 {}",
+        key_b64(OTHER_HOST_KEY)
+    );
     let pins = |key: Option<&'static str>, ca: Option<&str>| {
         let ca = ca.map(str::to_string);
         move |w: &World| {
@@ -3425,8 +3472,15 @@ fn a_pasted_host_key_onboards_a_host_a_scan_cannot_reach() {
     // No pasted key: the scan is refused, and says what to do.
     let error = w.service.add("mini", None, None).unwrap_err();
     assert_eq!(error.code(), Some(Code::HostKeyUnknown));
-    assert!(error.message().contains("Paste its public key"), "{}", error.message());
-    assert!(w.keyscans().is_empty(), "nothing was scanned through the proxy");
+    assert!(
+        error.message().contains("Paste its public key"),
+        "{}",
+        error.message()
+    );
+    assert!(
+        w.keyscans().is_empty(),
+        "nothing was scanned through the proxy"
+    );
     assert!(w.asked().is_empty());
 
     // Pasted: confirmed with its fingerprint first, then added.
@@ -3453,7 +3507,11 @@ fn a_pasted_key_that_is_not_the_hosts_or_not_confirmed_pins_nothing() {
         Code::Declined
     );
     assert!(pinned_files(&w).is_empty());
-    assert_eq!(w.asked().len(), 1, "declined at the fingerprint, before any connection");
+    assert_eq!(
+        w.asked().len(),
+        1,
+        "declined at the fingerprint, before any connection"
+    );
 
     w.yes.store(true, Ordering::SeqCst);
     assert_eq!(
@@ -3526,7 +3584,10 @@ fn an_unreadable_host_identity_refuses_a_start_but_not_a_reconnect() {
 
     let sent_before = w.connections();
     let refused = w.start(repo.path(), &runner, &spawner);
-    assert!(refused.is_err(), "a start with an unreadable identity must refuse");
+    assert!(
+        refused.is_err(),
+        "a start with an unreadable identity must refuse"
+    );
     assert_eq!(
         w.connections(),
         sent_before,
@@ -3601,7 +3662,10 @@ fn an_approval_is_granted_only_after_the_person_confirms_it() {
 
     // A folder is an absolute path.
     assert_eq!(
-        code_of(w.service.approval_grant(&runner.id, Tier::Folder, Some("work"))),
+        code_of(
+            w.service
+                .approval_grant(&runner.id, Tier::Folder, Some("work"))
+        ),
         Code::InvalidConfig
     );
     assert_eq!(
@@ -3661,26 +3725,44 @@ fn an_approval_ends_with_a_new_host_key_a_new_target_a_revoke_or_ninety_idle_day
 fn approvals_whose_host_cannot_be_read_say_unverified_and_are_not_deleted() {
     use super::approval::Tier;
     let (w, runner) = pinned_world();
-    w.service.approval_grant(&runner.id, Tier::Host, None).unwrap();
+    w.service
+        .approval_grant(&runner.id, Tier::Host, None)
+        .unwrap();
     // `ssh -G` cannot say where the alias goes: the machine's folder is gone.
-    std::fs::rename(w.root().join("runners/mini"), w.root().join("runners/mini.away")).unwrap();
+    std::fs::rename(
+        w.root().join("runners/mini"),
+        w.root().join("runners/mini.away"),
+    )
+    .unwrap();
     let listed = w.service.approval_list(None).unwrap();
     assert_eq!(listed.approvals.len(), 1, "an unread host does not end it");
     assert_eq!(listed.approvals[0].status, "unverified");
     assert!(listed.approvals[0].mac_signin_label.is_none());
-    std::fs::rename(w.root().join("runners/mini.away"), w.root().join("runners/mini")).unwrap();
-    assert_eq!(w.service.approval_list(None).unwrap().approvals[0].status, "valid");
+    std::fs::rename(
+        w.root().join("runners/mini.away"),
+        w.root().join("runners/mini"),
+    )
+    .unwrap();
+    assert_eq!(
+        w.service.approval_list(None).unwrap().approvals[0].status,
+        "valid"
+    );
 }
 
 #[test]
 fn removing_a_runner_takes_its_approvals_with_it() {
     use super::approval::Tier;
     let (w, runner) = pinned_world();
-    w.service.approval_grant(&runner.id, Tier::Host, None).unwrap();
+    w.service
+        .approval_grant(&runner.id, Tier::Host, None)
+        .unwrap();
     w.service.remove(&runner.id).unwrap();
     assert!(w.service.approval_list(None).unwrap().approvals.is_empty());
     let store = super::approval::Store::at(w.root().join(super::approval::STORE_DIR));
-    assert!(store.list().unwrap().items.is_empty(), "the record itself is gone");
+    assert!(
+        store.list().unwrap().items.is_empty(),
+        "the record itself is gone"
+    );
 }
 
 // ---------------------------------------------------------------- spec 004 T-54: the Mac's sign-in
@@ -3744,6 +3826,7 @@ impl TabSpawner for RunningTabs {
             id: "term-1-0".into(),
             shell: tab.program.clone(),
             cwd: tab.repo_path.clone(),
+            isolation: None,
         })
     }
 }
@@ -3820,9 +3903,15 @@ fn the_mac_sign_in_is_off_by_default_and_a_started_agent_gets_nothing() {
     let sid = w.start(repo.path(), &runner, &tabs).unwrap();
     assert!(tabs.finish());
     assert_eq!(token_check(&w), "unset", "the agent got no token ({sid})");
-    assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0, "the Keychain was not asked");
+    assert_eq!(
+        w.tokens.loads.load(Ordering::SeqCst),
+        0,
+        "the Keychain was not asked"
+    );
     assert!(
-        !w.log().iter().any(|(_, command)| command.contains("token.pipe")),
+        !w.log()
+            .iter()
+            .any(|(_, command)| command.contains("token.pipe")),
         "no pipe was made or written: {:?}",
         w.log()
     );
@@ -3832,9 +3921,15 @@ fn the_mac_sign_in_is_off_by_default_and_a_started_agent_gets_nothing() {
 #[test]
 fn the_mac_sign_in_reaches_the_agent_and_nothing_else() {
     let (w, runner, approval) = signed_in_world();
-    let view = w.service.approval_set_mac_signin(&approval, true).expect("turned on");
+    let view = w
+        .service
+        .approval_set_mac_signin(&approval, true)
+        .expect("turned on");
     assert!(view.use_mac_signin);
-    assert_eq!(view.mac_signin_label.as_deref(), Some("uses your Mac's sign-in"));
+    assert_eq!(
+        view.mac_signin_label.as_deref(),
+        Some("uses your Mac's sign-in")
+    );
     assert_eq!(
         w.asked().last().unwrap().0,
         "Use your Mac's Claude sign-in on this host?",
@@ -3865,22 +3960,35 @@ fn the_mac_sign_in_reaches_the_agent_and_nothing_else() {
     assert!(holding.is_empty(), "files holding the token: {holding:?}");
     assert!(pipes.is_empty(), "a pipe is left on the host: {pipes:?}");
     for tab in tabs.tabs.lock().unwrap().iter() {
-        assert!(!tab.args.iter().any(|a| a.contains(FAKE_TOKEN)), "{:?}", tab.args);
+        assert!(
+            !tab.args.iter().any(|a| a.contains(FAKE_TOKEN)),
+            "{:?}",
+            tab.args
+        );
     }
     let log = w.log();
-    assert!(log.iter().all(|(_, command)| !command.contains(FAKE_TOKEN)), "{log:?}");
+    assert!(
+        log.iter().all(|(_, command)| !command.contains(FAKE_TOKEN)),
+        "{log:?}"
+    );
     let writes: Vec<_> = log
         .iter()
         .filter(|(_, command)| command.contains("[ -p "))
         .collect();
     assert_eq!(writes.len(), 1, "one write, to the pipe only: {log:?}");
     assert!(
-        writes[0].1.contains(&format!(".waylode-runner/sessions/{sid}/token.pipe")),
+        writes[0]
+            .1
+            .contains(&format!(".waylode-runner/sessions/{sid}/token.pipe")),
         "{}",
         writes[0].1
     );
-    let tmux = std::fs::read_to_string(w.home("mini").join(".fake-tmux/commands.log")).unwrap_or_default();
-    assert!(!tmux.contains("environment") && !tmux.contains("OAUTH"), "{tmux}");
+    let tmux =
+        std::fs::read_to_string(w.home("mini").join(".fake-tmux/commands.log")).unwrap_or_default();
+    assert!(
+        !tmux.contains("environment") && !tmux.contains("OAUTH"),
+        "{tmux}"
+    );
 
     // Using the approval counts as use: its 90 days run from here.
     let store = super::approval::Store::at(w.root().join(super::approval::STORE_DIR));
@@ -3911,7 +4019,11 @@ fn turning_the_mac_sign_in_off_or_revoking_the_approval_sends_nothing() {
     let tabs = RunningTabs::new();
     w.start(repo.path(), &runner, &tabs).unwrap();
     assert!(tabs.finish());
-    assert_eq!(token_check(&w), "unset", "a revoked approval hands over nothing");
+    assert_eq!(
+        token_check(&w),
+        "unset",
+        "a revoked approval hands over nothing"
+    );
     assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
     assert!(files_holding(&w.root(), FAKE_TOKEN).0.is_empty());
 }
@@ -3967,12 +4079,18 @@ fn no_token_in_the_keychain_is_a_refusal_not_an_empty_token() {
     let refused = w.start(repo.path(), &runner, &RunningTabs::new());
     let error = refused.expect_err("refused");
     assert_eq!(error.code(), Some(Code::RunnerNotReady));
-    assert!(error.message().contains("no Claude sign-in token"), "{}", error.message());
+    assert!(
+        error.message().contains("no Claude sign-in token"),
+        "{}",
+        error.message()
+    );
     // Reading where the alias goes (`ssh -G`, which connects to nothing and
     // logs no command) is all that was asked of ssh.
     let calls = w.log();
     assert!(
-        calls[before..].iter().all(|(_, command)| command.is_empty()),
+        calls[before..]
+            .iter()
+            .all(|(_, command)| command.is_empty()),
         "nothing was sent to the host: {:?}",
         &calls[before..]
     );
@@ -4011,13 +4129,19 @@ fn a_pipe_that_is_missing_is_a_failure_and_never_a_file_holding_the_token() {
     use std::io::Write as _;
     let _ = child.stdin.take().unwrap().write_all(FAKE_TOKEN.as_bytes());
     assert!(!child.wait().unwrap().success());
-    assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing was created");
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "nothing was created"
+    );
     assert!(files_holding(&w.root(), FAKE_TOKEN).0.is_empty());
 }
 
 /// How many `ssh -G` calls (an empty command: they connect to nothing) the log holds.
 fn config_reads(w: &World) -> usize {
-    w.log().iter().filter(|(_, command)| command.is_empty()).count()
+    w.log()
+        .iter()
+        .filter(|(_, command)| command.is_empty())
+        .count()
 }
 
 fn signin_line(w: &World) -> super::types::ProbeCheck {
@@ -4040,15 +4164,31 @@ fn the_runners_list_scans_the_approvals_once_and_asks_ssh_only_when_the_switch_i
     let reads = config_reads(&w);
     super::approval::SCANS.with(|scans| scans.set(0));
     w.service.list().unwrap();
-    assert_eq!(super::approval::SCANS.with(|scans| scans.get()), 1, "one scan, switch off");
-    assert_eq!(config_reads(&w), reads, "ssh was not asked about a host with the switch off");
+    assert_eq!(
+        super::approval::SCANS.with(|scans| scans.get()),
+        1,
+        "one scan, switch off"
+    );
+    assert_eq!(
+        config_reads(&w),
+        reads,
+        "ssh was not asked about a host with the switch off"
+    );
 
     w.service.approval_set_mac_signin(&approval, true).unwrap();
     let reads = config_reads(&w);
     super::approval::SCANS.with(|scans| scans.set(0));
     let line = signin_line(&w);
-    assert_eq!(super::approval::SCANS.with(|scans| scans.get()), 1, "one scan, switch on");
-    assert_eq!(config_reads(&w), reads + 1, "one ssh -G for the one switched-on host");
+    assert_eq!(
+        super::approval::SCANS.with(|scans| scans.get()),
+        1,
+        "one scan, switch on"
+    );
+    assert_eq!(
+        config_reads(&w),
+        reads + 1,
+        "one ssh -G for the one switched-on host"
+    );
     assert!(line.detail.contains("uses your Mac's sign-in"), "{line:?}");
 }
 
@@ -4058,7 +4198,10 @@ fn the_runners_list_scans_the_approvals_once_and_asks_ssh_only_when_the_switch_i
 fn a_switched_on_host_that_cannot_be_read_is_not_verified_and_never_a_pass() {
     let (w, _runner, approval) = signed_in_world();
     w.service.approval_set_mac_signin(&approval, true).unwrap();
-    w.fail("mini", "ssh: connect to host mini port 22: Connection refused");
+    w.fail(
+        "mini",
+        "ssh: connect to host mini port 22: Connection refused",
+    );
     let line = signin_line(&w);
     assert!(line.detail.contains("not verified just now"), "{line:?}");
     assert_ne!(line.status, super::types::CheckStatus::Pass, "{line:?}");
@@ -4076,7 +4219,10 @@ fn a_switched_on_host_whose_target_changed_is_not_said_to_use_the_mac_sign_in() 
     std::fs::write(w.root().join("runners/mini/proxy"), "jump.test").unwrap();
     let line = signin_line(&w);
     assert!(!line.detail.contains("uses your Mac's sign-in"), "{line:?}");
-    assert!(!line.detail.contains("not verified just now"), "it was read, not unread: {line:?}");
+    assert!(
+        !line.detail.contains("not verified just now"),
+        "it was read, not unread: {line:?}"
+    );
 }
 
 /// The approvals list is drawn when the panel opens, so a slow ssh
@@ -4086,13 +4232,22 @@ fn a_switched_on_host_whose_target_changed_is_not_said_to_use_the_mac_sign_in() 
 fn the_approvals_list_is_bounded_by_the_listing_timeout_when_ssh_is_slow() {
     use super::approval::Tier;
     let (w, runner) = pinned_world();
-    w.service.approval_grant(&runner.id, Tier::Host, None).unwrap();
+    w.service
+        .approval_grant(&runner.id, Tier::Host, None)
+        .unwrap();
     w.hold("mini");
     let started = std::time::Instant::now();
     let listed = w.service.approval_list(None).unwrap();
     let took = started.elapsed();
     w.release("mini");
-    assert!(took < std::time::Duration::from_secs(12), "the list waited {took:?}");
-    assert_eq!(listed.approvals.len(), 1, "a slow host does not end its approval");
+    assert!(
+        took < std::time::Duration::from_secs(12),
+        "the list waited {took:?}"
+    );
+    assert_eq!(
+        listed.approvals.len(),
+        1,
+        "a slow host does not end its approval"
+    );
     assert_eq!(listed.approvals[0].status, "unverified");
 }

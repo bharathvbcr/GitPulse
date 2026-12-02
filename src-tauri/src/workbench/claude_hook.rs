@@ -42,11 +42,14 @@ use serde_json::{json, Map, Value};
 /// The plugin's hook manifest: the one owner of which hooks run and when.
 const PLUGIN_HOOKS: &str = include_str!("../../../plugins/waylode/hooks/hooks.json");
 
-/// The hook events injected, by the plugin manifest's own name for each.
+/// The hook events injected on every launch, by the plugin manifest's own name
+/// for each.
 ///
-/// `PreToolUse` is the safety gate. `UserPromptSubmit` and `PostToolUse` also
-/// carry `waylode-hook peer-inbox` (`timeout: 5`), injecting pending peer or
-/// human-confirmed mailbox messages at `0ms` hook boundaries in trusted repos.
+/// `PreToolUse` is the safety gate. `SessionStart`, `UserPromptSubmit`, and
+/// `PostToolUse` carry `waylode-hook peer-inbox` (`timeout: 5`), injecting
+/// pending peer or human-confirmed mailbox messages at `0ms` hook boundaries
+/// in trusted repos (for `SessionStart`, only `peer-inbox` is injected —
+/// `session-brief` stays with the plugin / Settings copy).
 /// The remaining entries are the notification hooks that say what a session is
 /// doing: a question asked (`PermissionRequest`), a tool run (`PostToolUse`,
 /// `PostToolUseFailure`), a prompt answered (`UserPromptSubmit`), a turn ended
@@ -65,23 +68,30 @@ const PLUGIN_HOOKS: &str = include_str!("../../../plugins/waylode/hooks/hooks.js
 /// holds both copies to them. Two copies of it can run for one stop; the
 /// mailbox's one-use claim is what keeps that to one wake.
 ///
-/// Left to the plugin: the `Notification` matchers and `StopFailure`, which
-/// are banners, and `SessionStart`'s brief. A session without the plugin gets
-/// its banners from the bell it already rings.
+/// On Unix launches where the `waylode@waylode` plugin is NOT enabled in the
+/// active Claude config directory (`CLAUDE_CONFIG_DIR` or `~/.claude`),
+/// [`settings_hooks_for_launch`] also injects `WorktreeCreate` and
+/// `WorktreeRemove` (`PLUGIN_LESS_WORKTREE_EVENTS`) so plugin-less / alt-profile
+/// Claude sessions still get Waylode worktree provisioning without duplicating
+/// those hooks when the plugin is already active.
 ///
-/// A session that does enable the plugin runs both copies of each. The
-/// `PreToolUse` copies are made harmless by `hooks::advisory_once`; the
-/// notification copies by the order book (`alerts::intake`), which folds one
-/// event reported twice into one report.
-const INJECTED_EVENTS: [&str; 7] = [
+/// Left to the plugin: the `Notification` matchers and `StopFailure`, which
+/// are banners, and `SessionStart`'s `session-brief`.
+const INJECTED_EVENTS: [&str; 8] = [
     "PreToolUse",
     "PermissionRequest",
     "PostToolUse",
     "PostToolUseFailure",
     "UserPromptSubmit",
     "Stop",
+    "SessionStart",
     "SessionEnd",
 ];
+
+/// Worktree lifecycle events injected on Unix launches only when the Waylode
+/// plugin is not enabled in the active Claude profile (avoiding duplicate
+/// `WorktreeCreate`/`WorktreeRemove` invocations when the plugin already owns them).
+const PLUGIN_LESS_WORKTREE_EVENTS: [&str; 2] = ["WorktreeCreate", "WorktreeRemove"];
 
 /// The `timeout` of the injected `SessionEnd` hook, in seconds.
 ///
@@ -211,26 +221,140 @@ fn shell_quote(path: &str) -> String {
     format!("'{}'", path.replace('\'', r"'\''"))
 }
 
-/// The `hooks` value for a `--settings` object: the plugin manifest's
-/// injected events with the hook invoked by absolute path.
-pub(crate) fn settings_hooks(binary: &Path) -> Result<Value, String> {
-    settings_hooks_for(binary, cfg!(windows))
+/// Returns whether the `waylode@waylode` plugin is enabled AND its installed
+/// `hooks/hooks.json` exists on disk under `config_dir`. Legacy `gitpulse@gitpulse`
+/// is intentionally ignored so stale legacy profiles still get injected hooks.
+/// Fails closed (`false`) on any missing or unreadable config file.
+pub(crate) fn waylode_plugin_enabled_in(config_dir: &Path) -> bool {
+    let settings_raw = match std::fs::read_to_string(config_dir.join("settings.json")) {
+        Ok(raw) => raw,
+        Err(_) => return false,
+    };
+    let settings: Value = match serde_json::from_str(&settings_raw) {
+        Ok(val) => val,
+        Err(_) => return false,
+    };
+    let enabled = settings
+        .get("enabledPlugins")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get("waylode@waylode"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !enabled {
+        return false;
+    }
+    let installed_raw =
+        match std::fs::read_to_string(config_dir.join("plugins").join("installed_plugins.json")) {
+            Ok(raw) => raw,
+            Err(_) => return false,
+        };
+    let installed: Value = match serde_json::from_str(&installed_raw) {
+        Ok(val) => val,
+        Err(_) => return false,
+    };
+    let entry = installed
+        .get("plugins")
+        .and_then(|p| p.get("waylode@waylode"))
+        .or_else(|| installed.get("waylode@waylode"));
+    let install_path = match entry {
+        Some(Value::Array(items)) => items
+            .first()
+            .and_then(|item| item.get("installPath"))
+            .and_then(Value::as_str),
+        Some(Value::Object(map)) => map.get("installPath").and_then(Value::as_str),
+        _ => None,
+    };
+    install_path.is_some_and(|p| Path::new(p).join("hooks").join("hooks.json").is_file())
 }
 
-/// [`settings_hooks`] for the platform `windows` names, so a test on one
-/// platform can check the other's.
+fn active_claude_config_dir() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".claude"))
+}
+
+/// The `hooks` value for a `--settings` object: the plugin manifest's
+/// injected events with the hook invoked by absolute path, adding Unix
+/// `WorktreeCreate`/`WorktreeRemove` hooks when the `waylode@waylode` plugin
+/// is not enabled in the active Claude profile.
+pub(crate) fn settings_hooks(binary: &Path) -> Result<Value, String> {
+    let plugin_enabled =
+        active_claude_config_dir().is_some_and(|dir| waylode_plugin_enabled_in(&dir));
+    settings_hooks_for_launch(binary, cfg!(windows), plugin_enabled)
+}
+
+/// [`settings_hooks`] parameterized over platform (`windows`) and whether the
+/// `waylode@waylode` plugin is already enabled in the target Claude profile.
+pub(crate) fn settings_hooks_for_launch(
+    binary: &Path,
+    windows: bool,
+    plugin_enabled: bool,
+) -> Result<Value, String> {
+    let mut hooks = settings_hooks_for(binary, windows)?;
+    if windows || plugin_enabled {
+        return Ok(hooks);
+    }
+    let manifest: Value = serde_json::from_str(PLUGIN_HOOKS)
+        .map_err(|e| format!("the plugin hook manifest is not JSON: {e}"))?;
+    let events = manifest
+        .get("hooks")
+        .and_then(Value::as_object)
+        .ok_or("the plugin hook manifest has no hooks object")?;
+    let binary_str = binary.to_string_lossy();
+    let quoted = shell_quote(&binary_str);
+    let prefix = format!("{HOOK_NAME} ");
+    let Some(out) = hooks.as_object_mut() else {
+        return Ok(hooks);
+    };
+    for event in PLUGIN_LESS_WORKTREE_EVENTS {
+        let mut groups = events
+            .get(event)
+            .cloned()
+            .ok_or_else(|| format!("the plugin hook manifest has no {event} hooks"))?;
+        let mut rewritten = 0;
+        for group in groups.as_array_mut().into_iter().flatten() {
+            for hook in group
+                .get_mut("hooks")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let command = hook
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let (bare, _) = crate::hooks::worktree::strip_launcher(&command);
+                if let Some(rest) = bare.strip_prefix(&prefix) {
+                    hook["command"] = json!(format!("{quoted} {rest}"));
+                    rewritten += 1;
+                }
+            }
+        }
+        if rewritten == 0 {
+            return Err(format!(
+                "no {event} hook in the plugin manifest runs {HOOK_NAME}"
+            ));
+        }
+        out.insert(event.to_owned(), groups);
+    }
+    Ok(hooks)
+}
+
+/// Core injected events (`INJECTED_EVENTS`) for the platform `windows` names,
+/// with handler-for-handler parity between Unix and Windows.
 ///
 /// On Windows each handler is made by the same generator as the hooks.json the
 /// Settings page copies, [`crate::insights::windows_hook_handler`]: Claude
 /// Code's documented exec form (`command` is the absolute path, `args` the
 /// subcommand words, no shell), with `"onFailure": "block"` on the deciding
 /// hooks (`collision-guard`, `command-gate`) and none on the notify-only ones
-/// (`notify`, `deliver`), whose loss costs a report, never a verdict. A quoted
-/// path followed by bare words is not a command PowerShell can run, and a host
-/// without Git Bash runs shell-form hooks under PowerShell, which blocked every
-/// tool call. The Claude Code versions involved (`onFailure` needs 2.1.295, and
-/// what an older host does) are recorded on that function. Unix keeps the
-/// POSIX-quoted shell form.
+/// (`notify`, `deliver`, `peer-inbox`), whose loss costs a report, never a
+/// verdict. Unix keeps the POSIX-quoted shell form.
 pub(crate) fn settings_hooks_for(binary: &Path, windows: bool) -> Result<Value, String> {
     let manifest: Value = serde_json::from_str(PLUGIN_HOOKS)
         .map_err(|e| format!("the plugin hook manifest is not JSON: {e}"))?;
@@ -249,27 +373,34 @@ pub(crate) fn settings_hooks_for(binary: &Path, windows: bool) -> Result<Value, 
             .ok_or_else(|| format!("the plugin hook manifest has no {event} hooks"))?;
         let mut rewritten = 0;
         for group in groups.as_array_mut().into_iter().flatten() {
-            for hook in group
-                .get_mut("hooks")
-                .and_then(Value::as_array_mut)
-                .into_iter()
-                .flatten()
-            {
-                let command = hook
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                if let Some(rest) = command.strip_prefix(&prefix) {
-                    if windows {
-                        crate::insights::windows_hook_handler(hook, &binary, rest)?;
-                    } else {
-                        hook["command"] = json!(format!("{quoted} {rest}"));
+            if let Some(hook_list) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                // On SessionStart, inject only `peer-inbox`; `session-brief` stays
+                // with the plugin / Settings copy so brief notices are never duplicated.
+                if event == "SessionStart" {
+                    hook_list.retain(|hook| {
+                        hook.get("command")
+                            .and_then(Value::as_str)
+                            .and_then(|c| c.strip_prefix(&prefix))
+                            .is_some_and(|rest| rest == "peer-inbox")
+                    });
+                }
+                for hook in hook_list.iter_mut() {
+                    let command = hook
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if let Some(rest) = command.strip_prefix(&prefix) {
+                        if windows {
+                            crate::insights::windows_hook_handler(hook, &binary, rest)?;
+                        } else {
+                            hook["command"] = json!(format!("{quoted} {rest}"));
+                        }
+                        if event == "SessionEnd" {
+                            hook["timeout"] = json!(SESSION_END_TIMEOUT_SECS);
+                        }
+                        rewritten += 1;
                     }
-                    if event == "SessionEnd" {
-                        hook["timeout"] = json!(SESSION_END_TIMEOUT_SECS);
-                    }
-                    rewritten += 1;
                 }
             }
         }
@@ -448,7 +579,7 @@ mod tests {
     #[test]
     fn the_injected_hooks_are_the_manifests_pre_tool_use_by_absolute_path() {
         let binary = Path::new("/Applications/Waylode App.app/Contents/MacOS/waylode-hook");
-        let hooks = settings_hooks(binary).unwrap();
+        let hooks = settings_hooks_for(binary, cfg!(windows)).unwrap();
         let mut keys: Vec<&str> = hooks
             .as_object()
             .unwrap()
@@ -459,6 +590,10 @@ mod tests {
         let mut events = INJECTED_EVENTS.to_vec();
         events.sort_unstable();
         assert_eq!(keys, events);
+        // SessionStart injects peer-inbox only (never session-brief).
+        let session_start_hooks = hooks["SessionStart"][0]["hooks"].as_array().unwrap();
+        assert_eq!(session_start_hooks.len(), 1);
+        assert!(invocation(&session_start_hooks[0]).ends_with(" peer-inbox"));
         let manifest: Value = serde_json::from_str(PLUGIN_HOOKS).unwrap();
         let shipped = manifest["hooks"]["PreToolUse"].as_array().unwrap();
         let injected = hooks["PreToolUse"].as_array().unwrap();
@@ -488,6 +623,76 @@ mod tests {
         }
         subcommands.sort();
         assert_eq!(subcommands, ["collision-guard", "command-gate"]);
+    }
+
+    #[test]
+    fn plugin_less_unix_launch_injects_worktree_hooks_and_enabled_plugin_avoids_duplicates() {
+        let binary = Path::new("/Applications/Waylode.app/Contents/MacOS/waylode-hook");
+        let plugin_less = settings_hooks_for_launch(binary, false, false).unwrap();
+        assert_eq!(
+            plugin_less["WorktreeCreate"][0]["hooks"][0]["command"],
+            "'/Applications/Waylode.app/Contents/MacOS/waylode-hook' worktree-create"
+        );
+        assert_eq!(
+            plugin_less["WorktreeRemove"][0]["hooks"][0]["command"],
+            "'/Applications/Waylode.app/Contents/MacOS/waylode-hook' worktree-remove"
+        );
+        assert_eq!(
+            plugin_less["SessionStart"][0]["hooks"][0]["command"],
+            "'/Applications/Waylode.app/Contents/MacOS/waylode-hook' peer-inbox"
+        );
+
+        let with_plugin = settings_hooks_for_launch(binary, false, true).unwrap();
+        assert!(with_plugin.get("WorktreeCreate").is_none());
+        assert!(with_plugin.get("WorktreeRemove").is_none());
+        assert!(with_plugin.get("SessionStart").is_some());
+
+        let windows_plugin_less = settings_hooks_for_launch(binary, true, false).unwrap();
+        assert!(windows_plugin_less.get("WorktreeCreate").is_none());
+        assert!(windows_plugin_less.get("WorktreeRemove").is_none());
+    }
+
+    #[test]
+    fn waylode_plugin_detection_requires_enabled_waylode_plugin_with_hooks_file() {
+        let dir = temp("plugin-detect");
+        assert!(!waylode_plugin_enabled_in(&dir));
+
+        let install_dir = dir.join("installed/waylode");
+        write(&install_dir, "hooks/hooks.json", "{}");
+
+        // Legacy gitpulse@gitpulse never satisfies waylode@waylode.
+        write(
+            &dir,
+            "settings.json",
+            r#"{"enabledPlugins":{"gitpulse@gitpulse":true}}"#,
+        );
+        write(
+            &dir,
+            "plugins/installed_plugins.json",
+            &json!({"plugins":{"gitpulse@gitpulse":[{"installPath": install_dir}]}}).to_string(),
+        );
+        assert!(!waylode_plugin_enabled_in(&dir));
+
+        // Enabled waylode@waylode with valid installPath/hooks/hooks.json returns true.
+        write(
+            &dir,
+            "settings.json",
+            r#"{"enabledPlugins":{"waylode@waylode":true}}"#,
+        );
+        write(
+            &dir,
+            "plugins/installed_plugins.json",
+            &json!({"plugins":{"waylode@waylode":[{"installPath": install_dir}]}}).to_string(),
+        );
+        assert!(waylode_plugin_enabled_in(&dir));
+
+        // Disabled waylode@waylode returns false.
+        write(
+            &dir,
+            "settings.json",
+            r#"{"enabledPlugins":{"waylode@waylode":false}}"#,
+        );
+        assert!(!waylode_plugin_enabled_in(&dir));
     }
 
     /// The injected Windows hooks are the documented exec form: `command` the
@@ -699,7 +904,17 @@ mod tests {
             for event in INJECTED_EVENTS {
                 let mut groups = manifest["hooks"][event].clone();
                 for group in groups.as_array_mut().unwrap() {
-                    for hook in group["hooks"].as_array_mut().unwrap() {
+                    let hook_list = group["hooks"].as_array_mut().unwrap();
+                    if event == "SessionStart" {
+                        hook_list.retain(|hook| {
+                            hook["command"]
+                                .as_str()
+                                .unwrap()
+                                .strip_prefix("waylode-hook ")
+                                == Some("peer-inbox")
+                        });
+                    }
+                    for hook in hook_list {
                         let command = hook["command"].as_str().unwrap().to_owned();
                         if let Some(rest) = command.strip_prefix("waylode-hook ") {
                             hook["command"] = json!(format!("{quoted} {rest}"));
@@ -715,7 +930,10 @@ mod tests {
             let got = settings_hooks_for(Path::new(binary), false).unwrap();
             assert_eq!(serde_json::to_string(&got).unwrap(), expected, "{binary}");
             assert_eq!(
-                serde_json::to_string(&settings_hooks(Path::new(binary)).unwrap()).unwrap(),
+                serde_json::to_string(
+                    &settings_hooks_for_launch(Path::new(binary), cfg!(windows), true).unwrap()
+                )
+                .unwrap(),
                 if cfg!(windows) {
                     serde_json::to_string(&settings_hooks_for(Path::new(binary), true).unwrap())
                         .unwrap()
@@ -751,12 +969,18 @@ mod tests {
                 assert_eq!(src.len(), got.len(), "{event}");
                 for (sg, gg) in src.iter().zip(got) {
                     assert_eq!(sg["matcher"], gg["matcher"], "{event}");
-                    for (sh, gh) in sg["hooks"]
+                    let filtered_src: Vec<&Value> = sg["hooks"]
                         .as_array()
                         .unwrap()
                         .iter()
-                        .zip(gg["hooks"].as_array().unwrap())
-                    {
+                        .filter(|sh| {
+                            event != "SessionStart"
+                                || sh["command"].as_str().unwrap() == "waylode-hook peer-inbox"
+                        })
+                        .collect();
+                    let got_hooks = gg["hooks"].as_array().unwrap();
+                    assert_eq!(filtered_src.len(), got_hooks.len(), "{event}");
+                    for (sh, gh) in filtered_src.into_iter().zip(got_hooks) {
                         let cmd = sh["command"].as_str().unwrap();
                         let rest = cmd.strip_prefix("waylode-hook ").unwrap();
                         assert_eq!(gh["command"], binary);

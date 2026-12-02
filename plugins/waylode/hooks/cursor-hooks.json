@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "waylode-hook peer-inbox",
+        "timeout": 5
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "waylode-hook peer-inbox",
+        "timeout": 5
+      }
+    ]
+  }
+}

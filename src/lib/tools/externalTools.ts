@@ -21,6 +21,8 @@ const MAP_FAILURE_MAX_CHARS = 240;
 
 export type ExternalTool = "devmap" | "manvi";
 
+export type DevcouncilInAppPreset = "devmap" | "analysis";
+
 export type ToolLookup =
   | "explicit_env"
   | "saved_config"
@@ -161,11 +163,23 @@ export async function getExternalToolsStatus(): Promise<ToolsStatus> {
   return status;
 }
 
+export function bestInstallRung(ladder: LadderAssessment | null): InstallRung | null {
+  if (!ladder) return null;
+  const available = ladder.rungs.find((r) => r.available && r.rung !== "already_on_path");
+  return available?.rung ?? null;
+}
+
 export async function installExternalTool(
   tool: ExternalTool,
   rung?: InstallRung | null,
+  preset?: DevcouncilInAppPreset | null,
 ): Promise<InstallOutcome> {
-  const outcome = await invoke<InstallOutcome>("cmd_external_tool_install", { tool, rung: rung ?? null });
+  const payload = {
+    tool,
+    rung: rung ?? null,
+    ...(preset ? { preset } : {}),
+  };
+  const outcome = await invoke<InstallOutcome>("cmd_external_tool_install", payload);
   if (!outcome.ok && outcome.rung === "local_checkout" && outcome.source_used &&
       outcome.reason_kind === "repository_trust_required") {
     if (!(await requestRepositoryTrust(outcome.source_used, "Trust and Install"))) {
@@ -173,7 +187,11 @@ export async function installExternalTool(
     }
     // Retry this explicit install once. Changed source identity is rechecked
     // natively and cannot silently trigger another grant or an endless retry.
-    return invoke<InstallOutcome>("cmd_external_tool_install", { tool, rung: "local_checkout" });
+    return invoke<InstallOutcome>("cmd_external_tool_install", {
+      tool,
+      rung: "local_checkout",
+      ...(preset ? { preset } : {}),
+    });
   }
   return outcome;
 }

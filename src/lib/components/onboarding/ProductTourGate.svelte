@@ -25,6 +25,15 @@
   // idempotent, so ProductTour's own call stays harmless. Reading it here also
   // means Settings' replay resumes from the saved step rather than from step 0.
   onMount(() => tour.initialize());
+
+  // Help → Guided Walkthrough… and the Command Palette trigger this custom
+  // window event so App.svelte never statically imports `productTour` or
+  // `ProductTour.svelte` into the entry chunk.
+  onMount(() => {
+    const openWalkthrough = () => tour.open();
+    window.addEventListener("waylode:open-walkthrough", openWalkthrough);
+    return () => window.removeEventListener("waylode:open-walkthrough", openWalkthrough);
+  });
 </script>
 
 {#if $tour.open}

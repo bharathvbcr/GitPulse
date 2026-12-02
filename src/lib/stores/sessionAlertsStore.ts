@@ -229,11 +229,6 @@ function current(): SessionAlertsView {
   return snapshot;
 }
 
-/** Synchronous read for a code path that cannot await, such as a spawn. */
-export function sessionAlertSettings(): SessionAlertSettings {
-  return snapshot.settings;
-}
-
 export const sessionAlerts: Readable<SessionAlertsView> = { subscribe: store.subscribe };
 
 /**

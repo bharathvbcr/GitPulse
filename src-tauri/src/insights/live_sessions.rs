@@ -88,6 +88,10 @@ pub(crate) struct KindObservation {
     pub unverified: Vec<Option<String>>,
     /// True when the registry held more entries than one probe reads.
     pub truncated: bool,
+    /// Additional workspace roots per PID (multi-workspace Antigravity IDE).
+    pub(crate) workspace_paths_by_pid: HashMap<u32, Vec<String>>,
+    /// Additional workspace roots per canonical lowercase `session_id`.
+    pub(crate) workspace_paths_by_sid: HashMap<String, Vec<String>>,
 }
 
 /// Every detector's observation. Repository-independent, so one probe can
@@ -125,8 +129,18 @@ pub(crate) fn observe() -> Observation {
         .iter()
         .map(|dir| dir.join("sessions"))
         .collect();
-    match crate::sysload::procscan::observe_sessions_with_caller() {
-        Ok(scan) => from_scan_with(&scan.sessions, scan.caller, &registries),
+    match crate::sysload::procscan::observe_sessions_with_roots() {
+        Ok(scanned) => {
+            let reg = read_claude_registry_snapshot(&registries, None);
+            let agy_snap = crate::workbench::conversation::discover_antigravity_sessions();
+            from_scan_snapshot_with(
+                &scanned.scan.sessions,
+                scanned.scan.caller,
+                &reg,
+                &agy_snap,
+                &scanned.workspace_roots,
+            )
+        }
         // A scan that exists and failed is a failed detector; falling back to
         // the registry would report its undercount as if it were the answer.
         Err(error) if crate::sysload::procscan::SCAN_SUPPORTED => failed_scan(&error),
@@ -139,12 +153,13 @@ pub(crate) fn observe() -> Observation {
 }
 
 /// The kinds the process scan observes.
-const SCANNED_KINDS: [crate::sysload::AgentKind; 5] = [
+const SCANNED_KINDS: [crate::sysload::AgentKind; 6] = [
     crate::sysload::AgentKind::Claude,
     crate::sysload::AgentKind::Codex,
     crate::sysload::AgentKind::Antigravity,
     crate::sysload::AgentKind::DevCouncil,
     crate::sysload::AgentKind::Manvi,
+    crate::sysload::AgentKind::Cursor,
 ];
 
 /// Turns the process scan's sessions into per-kind observations, enriched
@@ -164,14 +179,73 @@ pub(crate) fn from_scan_with(
     claude_sessions: &[PathBuf],
 ) -> Observation {
     let reg = read_claude_registry_snapshot(claude_sessions, None);
-    from_scan_snapshot(sessions, caller, &reg)
+    let agy_snap = crate::workbench::conversation::AntigravityDiscoverySnapshot::default();
+    let empty_roots = HashMap::new();
+    from_scan_snapshot_with(sessions, caller, &reg, &agy_snap, &empty_roots)
 }
 
-fn from_scan_snapshot(
+fn agy_birth_matches(
+    start_us: u64,
+    proc_start_ns: Option<u64>,
+    updated_at_ms: Option<u64>,
+) -> bool {
+    if start_us == 0 {
+        return true;
+    }
+    let start_ns = u128::from(start_us) * 1_000;
+    if let Some(ns) = proc_start_ns.filter(|&v| v > 0) {
+        let recorded = u128::from(ns);
+        return start_ns.abs_diff(recorded) <= BIRTH_CLOCK_SLACK_NANOS;
+    }
+    if let Some(ms) = updated_at_ms {
+        return start_ns <= u128::from(ms) * 1_000_000 + BIRTH_CLOCK_SLACK_NANOS;
+    }
+    true
+}
+
+fn agy_workspace_overlaps(
+    proc_roots: &[String],
+    proc_cwd: Option<&str>,
+    discovered: &crate::workbench::conversation::DiscoveredAntigravitySession,
+) -> bool {
+    let mut candidates: Vec<PathBuf> = proc_roots.iter().map(|p| comparable(p)).collect();
+    if let Some(cwd) = proc_cwd.filter(|c| *c != "/") {
+        candidates.push(comparable(cwd));
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let disc_paths: Vec<PathBuf> = discovered
+        .workspace_paths
+        .iter()
+        .chain(discovered.cwd.iter())
+        .map(|p| comparable(p))
+        .collect();
+    candidates.iter().any(|c| {
+        disc_paths
+            .iter()
+            .any(|d| c.starts_with(d) || d.starts_with(c))
+    })
+}
+
+fn push_unique_paths(target: &mut Vec<String>, paths: impl IntoIterator<Item = String>) {
+    for p in paths {
+        if !p.is_empty() && !target.iter().any(|existing| existing == &p) {
+            target.push(p);
+        }
+    }
+}
+
+fn from_scan_snapshot_with(
     sessions: &[crate::sysload::AgentSession],
     caller: Option<crate::sysload::CallerIdentity>,
     reg: &ClaudeRegistrySnapshot,
+    agy_snap: &crate::workbench::conversation::AntigravityDiscoverySnapshot,
+    proc_workspace_roots: &HashMap<i32, Vec<PathBuf>>,
 ) -> Observation {
+    use crate::sysload::AgentKind;
+    use crate::workbench::conversation::DiscoveredAntigravitySession;
+
     let mut kinds: Vec<KindObservation> = SCANNED_KINDS
         .iter()
         .map(|kind| KindObservation {
@@ -180,6 +254,125 @@ fn from_scan_snapshot(
             ..KindObservation::default()
         })
         .collect();
+
+    // Match Antigravity process rows against discovered Antigravity sessions
+    // (1: exact PID + start_us from `agy-workspaces/*.json`, 2: unambiguous
+    // `presence/*.lock` fallback, 3: unambiguous recent `brain/<uuid>/` fallback).
+    let mut agy_matched: HashMap<i32, &DiscoveredAntigravitySession> = HashMap::new();
+    let mut agy_brain_matched: HashMap<i32, &str> = HashMap::new();
+    let mut claimed_sids: HashSet<String> = HashSet::new();
+
+    let agy_procs: Vec<&crate::sysload::AgentSession> = sessions
+        .iter()
+        .filter(|s| {
+            s.kind == AgentKind::Antigravity && u32::try_from(s.pid).is_ok() && s.cwd.is_some()
+        })
+        .collect();
+
+    // Pass 1: exact PID + birth match from `agy-workspaces/<uuid>.json`.
+    for s in &agy_procs {
+        let Ok(pid_u32) = u32::try_from(s.pid) else {
+            continue;
+        };
+        if let Some(best) = agy_snap
+            .sessions
+            .iter()
+            .filter(|d| {
+                d.pid == Some(pid_u32)
+                    && !claimed_sids.contains(&d.session_id)
+                    && agy_birth_matches(s.start_us, d.proc_start_ns, d.updated_at_ms)
+            })
+            .max_by(|a, b| {
+                a.presence_locked
+                    .cmp(&b.presence_locked)
+                    .then_with(|| a.updated_at_ms.cmp(&b.updated_at_ms))
+                    .then_with(|| a.lock_mtime_ms.cmp(&b.lock_mtime_ms))
+                    .then_with(|| b.session_id.cmp(&a.session_id))
+            })
+        {
+            claimed_sids.insert(best.session_id.clone());
+            agy_matched.insert(s.pid, best);
+        }
+    }
+
+    // Pass 2: unambiguous `presence/*.lock` matching for unmatched Antigravity processes.
+    for ide_hosted in [true, false] {
+        let unmatched: Vec<&&crate::sysload::AgentSession> = agy_procs
+            .iter()
+            .filter(|s| s.ide_hosted == ide_hosted && !agy_matched.contains_key(&s.pid))
+            .collect();
+        if unmatched.is_empty() {
+            continue;
+        }
+        // First match by overlapping workspace roots when unique.
+        for s in &unmatched {
+            let roots: Vec<String> = proc_workspace_roots
+                .get(&s.pid)
+                .map(|v| v.iter().map(|p| p.to_string_lossy().into_owned()).collect())
+                .unwrap_or_default();
+            let overlapping: Vec<&DiscoveredAntigravitySession> = agy_snap
+                .sessions
+                .iter()
+                .filter(|d| {
+                    d.presence_locked
+                        && d.is_cli_home == !ide_hosted
+                        && !claimed_sids.contains(&d.session_id)
+                        && d.pid.is_none()
+                        && agy_workspace_overlaps(&roots, s.cwd.as_deref(), d)
+                })
+                .collect();
+            if overlapping.len() == 1 {
+                let d = overlapping[0];
+                claimed_sids.insert(d.session_id.clone());
+                agy_matched.insert(s.pid, d);
+            }
+        }
+        // If exactly 1 unmatched process of this flavor remains and 1 unclaimed
+        // locked session of this flavor exists (or 1+ for IDE where extra tabs
+        // are surfaced by `augment_ide_peers`), attach unambiguously.
+        let remaining: Vec<&&crate::sysload::AgentSession> = unmatched
+            .into_iter()
+            .filter(|s| !agy_matched.contains_key(&s.pid))
+            .collect();
+        if remaining.len() == 1 {
+            let s = remaining[0];
+            let locked_pool: Vec<&DiscoveredAntigravitySession> = agy_snap
+                .sessions
+                .iter()
+                .filter(|d| {
+                    d.presence_locked
+                        && d.is_cli_home == !ide_hosted
+                        && !claimed_sids.contains(&d.session_id)
+                        && d.pid.is_none()
+                })
+                .collect();
+            if locked_pool.len() == 1 || (ide_hosted && !locked_pool.is_empty()) {
+                let d = locked_pool[0];
+                claimed_sids.insert(d.session_id.clone());
+                agy_matched.insert(s.pid, d);
+            } else if locked_pool.is_empty() && s.start_us > 0 {
+                // Pass 3: unambiguous recent `<agy_home>/brain/<uuid>/` fallback
+                // (for lockless/pre-lock environments such as Windows).
+                let start_ms = s.start_us / 1_000;
+                let recent_brains: Vec<&str> = agy_snap
+                    .brain_candidates
+                    .iter()
+                    .filter(|b| {
+                        b.is_cli_home == !ide_hosted
+                            && !claimed_sids.contains(&b.session_id)
+                            && b.modified_ms.is_some_and(|m| m + 5_000 >= start_ms)
+                    })
+                    .map(|b| b.session_id.as_str())
+                    .collect();
+                if recent_brains.len() == 1 {
+                    let sid = recent_brains[0];
+                    claimed_sids.insert(sid.to_string());
+                    agy_brain_matched.insert(s.pid, sid);
+                }
+            }
+        }
+    }
+
     for session in sessions {
         let Some(seen) = kinds.iter_mut().find(|k| k.kind == session.kind.name()) else {
             continue;
@@ -193,20 +386,74 @@ fn from_scan_snapshot(
         // running when the entry was written; a later process on the same pid
         // is a reuse and inherits nothing from it.
         let entry = reg.matching_entry(pid, session.start_us).map(|r| &r.entry);
+        let agy_match = (session.kind == AgentKind::Antigravity)
+            .then(|| agy_matched.get(&session.pid).copied())
+            .flatten();
+        let agy_brain_sid = (session.kind == AgentKind::Antigravity)
+            .then(|| agy_brain_matched.get(&session.pid).copied())
+            .flatten();
+        let session_id = entry
+            .and_then(|e| nonempty(&e.session_id))
+            .or_else(|| agy_match.map(|m| m.session_id.clone()))
+            .or_else(|| agy_brain_sid.map(str::to_string));
+        let registry_cwd = entry.map(|e| e.cwd.clone()).or_else(|| {
+            agy_match.and_then(|m| m.cwd.clone().or_else(|| m.workspace_paths.first().cloned()))
+        });
+        let entrypoint = if let Some(e) = entry {
+            e.entrypoint.clone()
+        } else if let Some(m) = agy_match {
+            m.surface.clone().unwrap_or_else(|| {
+                if session.ide_hosted {
+                    "ide".into()
+                } else {
+                    "cli".into()
+                }
+            })
+        } else if session.kind == AgentKind::Antigravity {
+            if session.ide_hosted {
+                "ide".into()
+            } else {
+                "cli".into()
+            }
+        } else {
+            String::new()
+        };
+
+        let mut extra_roots: Vec<String> = Vec::new();
+        if let Some(roots) = proc_workspace_roots.get(&session.pid) {
+            push_unique_paths(
+                &mut extra_roots,
+                roots.iter().map(|p| p.to_string_lossy().into_owned()),
+            );
+        }
+        if let Some(m) = agy_match {
+            push_unique_paths(&mut extra_roots, m.workspace_paths.iter().cloned());
+            if let Some(ref c) = m.cwd {
+                push_unique_paths(&mut extra_roots, std::iter::once(c.clone()));
+            }
+        }
+        if !extra_roots.is_empty() {
+            seen.workspace_paths_by_pid.insert(pid, extra_roots.clone());
+            if let Some(ref sid) = session_id {
+                seen.workspace_paths_by_sid
+                    .insert(sid.to_ascii_lowercase(), extra_roots);
+            }
+        }
+
         let is_caller =
             caller.is_some_and(|c| c.pid == session.pid && c.start_us == session.start_us);
         seen.live.push(LiveSession {
             kind: session.kind.name().into(),
             pid,
-            entrypoint: entry.map(|e| e.entrypoint.clone()).unwrap_or_default(),
+            entrypoint,
             status: entry.map(|e| e.status.clone()).unwrap_or_default(),
             cwd: cwd.clone(),
             tree: session.tree.clone(),
             run_id: session.run_id.clone(),
             parent_pid: session.parent_pid.and_then(|pid| u32::try_from(pid).ok()),
-            session_id: entry.and_then(|e| nonempty(&e.session_id)),
+            session_id,
             proc_start: entry.and_then(|e| nonempty(&e.proc_start)),
-            registry_cwd: entry.map(|e| e.cwd.clone()),
+            registry_cwd,
             start_us: (session.start_us > 0).then_some(session.start_us),
             is_caller,
             ide_hosted: session.ide_hosted,
@@ -601,31 +848,90 @@ struct IdePeerRecord {
     run_id: Option<String>,
     #[serde(default)]
     worktree_path: String,
+    #[serde(default, alias = "workspacePaths")]
+    workspace_paths: Vec<String>,
     #[serde(default)]
     turn_state: String,
     #[serde(default)]
     pid: Option<u32>,
     #[serde(default)]
     proc_start_ns: Option<u64>,
+    #[serde(default)]
+    proc_identity: Option<String>,
+    #[serde(default)]
+    updated_at_ms: u64,
 }
 
 /// Supplements `facet` with live Antigravity IDE sessions recorded in
-/// `<git-common-dir>/gitpulse/lanes/peers.json` whose presence lock is actively
-/// held (or whose `(pid, proc_start_ns)` is alive and `turn_state != "exited"`).
+/// `<git-common-dir>/gitpulse/lanes/peers.json` and discovered from
+/// `<agy_home>/presence/*.lock` + `<waylode_config>/agy-workspaces/*.json`
+/// whose presence lock is actively held (or whose `(pid, proc_start_ns)` is
+/// alive, `turn_state != "exited"` and which was active within
+/// [`crate::engine::agent_bus::IDE_ACTIVE_WINDOW_MS`]: every conversation of an IDE window
+/// records the IDE's one pid, so a live pid alone proves nothing about one conversation).
 /// Strictly read-only: never takes `.bus.lock` or writes any files.
 pub(crate) fn augment_ide_peers(worktree_paths: &[String], facet: &mut LiveSessionFacet) {
     let agy_homes = crate::workbench::conversation::antigravity_homes();
-    augment_ide_peers_in(
+    let waylode_cfg = crate::workbench::conversation::waylode_config_dir();
+    let agy_snap = crate::workbench::conversation::discover_antigravity_sessions_in(
+        &agy_homes,
+        waylode_cfg.as_deref(),
+    );
+    augment_ide_peers_with(
         worktree_paths,
         &agy_homes,
+        &agy_snap,
         &process_birth::running_since,
         facet,
     );
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn augment_ide_peers_in(
     worktree_paths: &[String],
     agy_homes: &[PathBuf],
+    alive_probe: &dyn Fn(u32, u128) -> Liveness,
+    facet: &mut LiveSessionFacet,
+) {
+    let empty = crate::workbench::conversation::AntigravityDiscoverySnapshot::default();
+    augment_ide_peers_with(worktree_paths, agy_homes, &empty, alive_probe, facet);
+}
+
+fn enrich_agy_placeholder(
+    facet: &mut LiveSessionFacet,
+    pid: u32,
+    sid: &str,
+    entrypoint: &str,
+    registry_cwd: Option<&str>,
+    start_us: Option<u64>,
+) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    for wt in &mut facet.worktrees {
+        for s in &mut wt.sessions {
+            if s.kind == "antigravity" && s.pid == pid && s.session_id.is_none() {
+                s.session_id = Some(sid.to_string());
+                if s.entrypoint.is_empty() && !entrypoint.is_empty() {
+                    s.entrypoint = entrypoint.to_string();
+                }
+                if s.registry_cwd.is_none() {
+                    s.registry_cwd = registry_cwd.map(str::to_string);
+                }
+                if s.start_us.is_none() {
+                    s.start_us = start_us;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn augment_ide_peers_with(
+    worktree_paths: &[String],
+    agy_homes: &[PathBuf],
+    agy_snap: &crate::workbench::conversation::AntigravityDiscoverySnapshot,
     alive_probe: &dyn Fn(u32, u128) -> Liveness,
     facet: &mut LiveSessionFacet,
 ) {
@@ -690,11 +996,17 @@ pub(crate) fn augment_ide_peers_in(
             if provider != "agy" || surface != "ide" {
                 continue;
             }
-            if peer.worktree_path.trim().is_empty() {
-                continue;
-            }
-            let peer_wt_comp = comparable(&peer.worktree_path);
-            let Some(owner_wt) = owning_worktree(&peer_wt_comp, &roots) else {
+            let owner_wt = (!peer.worktree_path.trim().is_empty())
+                .then(|| owning_worktree(&comparable(peer.worktree_path.trim()), &roots))
+                .flatten()
+                .or_else(|| {
+                    peer.workspace_paths
+                        .iter()
+                        .map(|p| p.trim())
+                        .filter(|p| !p.is_empty() && Path::new(p).is_absolute())
+                        .find_map(|p| owning_worktree(&comparable(p), &roots))
+                });
+            let Some(owner_wt) = owner_wt else {
                 continue;
             };
             let sid_lower = peer
@@ -705,22 +1017,52 @@ pub(crate) fn augment_ide_peers_in(
                 .map(|s| s.to_ascii_lowercase());
             let presence_locked = sid_lower.as_deref().is_some_and(|sid| {
                 crate::engine::agent_bus::is_antigravity_presence_locked(agy_homes, sid)
+                    || agy_snap
+                        .sessions
+                        .iter()
+                        .any(|d| d.session_id == sid && d.presence_locked)
             });
             let pid_alive = peer.turn_state != "exited"
+                && crate::engine::agent_bus::ide_recently_active(
+                    peer.updated_at_ms,
+                    crate::engine::agent_bus::now_epoch_ms(),
+                )
                 && match (peer.pid, peer.proc_start_ns) {
-                    (Some(pid), Some(start_ns)) => {
-                        matches!(alive_probe(pid, u128::from(start_ns)), Liveness::Alive)
-                    }
+                    (Some(pid), Some(start_ns)) => matches!(
+                        process_birth::recorded_liveness(
+                            pid,
+                            start_ns,
+                            peer.proc_identity.as_deref(),
+                            alive_probe,
+                        ),
+                        Liveness::Alive
+                    ),
                     _ => false,
                 };
             if !presence_locked && !pid_alive {
                 continue;
             }
+            let peer_start_us = peer.proc_start_ns.filter(|&ns| ns > 0).map(|ns| ns / 1_000);
+            let reg_cwd = (!peer.worktree_path.trim().is_empty())
+                .then(|| peer.worktree_path.trim().to_string())
+                .or_else(|| peer.workspace_paths.first().cloned());
             if let Some(ref sid) = sid_lower {
                 if existing_sids.contains(sid) {
                     continue;
                 }
                 existing_sids.insert(sid.clone());
+                if let Some(pid) = peer.pid.filter(|&p| p > 0) {
+                    if enrich_agy_placeholder(
+                        facet,
+                        pid,
+                        sid,
+                        "ide",
+                        reg_cwd.as_deref(),
+                        peer_start_us,
+                    ) {
+                        continue;
+                    }
+                }
             } else if let Some(pid) = peer.pid.filter(|&p| p > 0) {
                 if existing_pids.contains(&pid) {
                     continue;
@@ -744,8 +1086,8 @@ pub(crate) fn augment_ide_peers_in(
                 parent_pid: None,
                 session_id: sid_lower,
                 proc_start: None,
-                registry_cwd: Some(peer.worktree_path.clone()),
-                start_us: None,
+                registry_cwd: reg_cwd,
+                start_us: peer_start_us,
                 is_caller: false,
                 ide_hosted: true,
                 terminal_session_id: None,
@@ -766,6 +1108,110 @@ pub(crate) fn augment_ide_peers_in(
             }
             added += 1;
         }
+    }
+
+    // Surface live presence-locked / hook-mapped Antigravity sessions from
+    // `<agy_home>/presence/*.lock` + `<waylode_config>/agy-workspaces/*.json`
+    // even when `peers.json` has not yet recorded them for this checkout.
+    for discovered in &agy_snap.sessions {
+        if existing_sids.contains(&discovered.session_id) {
+            continue;
+        }
+        let pid_alive = match (discovered.pid, discovered.proc_start_ns) {
+            (Some(pid), Some(start_ns)) => matches!(
+                process_birth::recorded_liveness(
+                    pid,
+                    start_ns,
+                    discovered.proc_identity.as_deref(),
+                    alive_probe,
+                ),
+                Liveness::Alive
+            ),
+            _ => false,
+        };
+        if !discovered.presence_locked && !pid_alive {
+            continue;
+        }
+        let owner_wt = discovered
+            .cwd
+            .as_deref()
+            .filter(|c| !c.trim().is_empty() && Path::new(c).is_absolute())
+            .and_then(|c| owning_worktree(&comparable(c), &roots))
+            .or_else(|| {
+                discovered
+                    .workspace_paths
+                    .iter()
+                    .filter(|p| !p.trim().is_empty() && Path::new(p).is_absolute())
+                    .find_map(|p| owning_worktree(&comparable(p), &roots))
+            });
+        let Some(owner_wt) = owner_wt else {
+            continue;
+        };
+        existing_sids.insert(discovered.session_id.clone());
+        let ide_hosted = discovered.surface.as_deref() != Some("external_cli")
+            && discovered.surface.as_deref() != Some("terminal")
+            && !discovered.is_cli_home;
+        let entrypoint = discovered.surface.clone().unwrap_or_else(|| {
+            if ide_hosted {
+                "ide".into()
+            } else {
+                "cli".into()
+            }
+        });
+        let disc_start_us = discovered
+            .proc_start_ns
+            .filter(|&ns| ns > 0)
+            .map(|ns| ns / 1_000);
+        let reg_cwd = discovered
+            .cwd
+            .as_deref()
+            .or_else(|| discovered.workspace_paths.first().map(String::as_str));
+        if let Some(pid) = discovered.pid.filter(|&p| p > 0) {
+            if enrich_agy_placeholder(
+                facet,
+                pid,
+                &discovered.session_id,
+                &entrypoint,
+                reg_cwd,
+                disc_start_us,
+            ) {
+                continue;
+            }
+        }
+
+        let owner_wt_owned = owner_wt.to_string();
+        let session = LiveSession {
+            kind: "antigravity".to_string(),
+            pid: discovered.pid.unwrap_or(0),
+            entrypoint,
+            status: "idle".to_string(),
+            cwd: owner_wt_owned.clone(),
+            tree: None,
+            run_id: None,
+            parent_pid: None,
+            session_id: Some(discovered.session_id.clone()),
+            proc_start: None,
+            registry_cwd: reg_cwd.map(str::to_string),
+            start_us: disc_start_us,
+            is_caller: false,
+            ide_hosted,
+            terminal_session_id: None,
+        };
+        touched_worktrees.insert(owner_wt_owned.clone());
+        match facet
+            .worktrees
+            .iter_mut()
+            .find(|w| w.path == owner_wt_owned)
+        {
+            Some(row) => row.sessions.push(session),
+            None => facet.worktrees.push(LiveWorktree {
+                path: owner_wt_owned,
+                sessions: vec![session],
+                children: Vec::new(),
+                children_truncated: false,
+            }),
+        }
+        added += 1;
     }
 
     if added > 0 {
@@ -807,15 +1253,27 @@ pub(crate) fn attribute_with(
     for seen in observation {
         let mut sessions = 0u32;
         for session in &seen.live {
-            let Some(owner) = owner_of(session, &roots, locks, claims) else {
+            let extra = session
+                .session_id
+                .as_deref()
+                .and_then(|sid| seen.workspace_paths_by_sid.get(&sid.to_ascii_lowercase()))
+                .or_else(|| seen.workspace_paths_by_pid.get(&session.pid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let Some(owner) = owner_of_with_workspaces(session, &roots, locks, claims, extra)
+            else {
                 continue;
             };
             sessions += 1;
+            let mut placed = session.clone();
+            if placed.cwd == "/" {
+                placed.cwd = owner.to_string();
+            }
             match worktrees.iter_mut().find(|w| w.path == owner) {
-                Some(row) => row.sessions.push(session.clone()),
+                Some(row) => row.sessions.push(placed),
                 None => worktrees.push(LiveWorktree {
                     path: owner.to_string(),
-                    sessions: vec![session.clone()],
+                    sessions: vec![placed],
                     children: Vec::new(),
                     children_truncated: false,
                 }),
@@ -857,11 +1315,12 @@ pub(crate) fn attribute_with(
     }
 }
 
-fn owner_of<'a>(
+fn owner_of_with_workspaces<'a>(
     session: &LiveSession,
     roots: &'a [(String, PathBuf)],
     locks: &[WorktreeLock],
     claims: &[super::claims::FileClaim],
+    extra_workspaces: &[String],
 ) -> Option<&'a str> {
     // One parent CLI that started several isolation agents has one pid and one
     // start across all their locks, so "the lock names this session" is true of
@@ -889,7 +1348,44 @@ fn owner_of<'a>(
             }
         }
     }
-    owning_worktree(&comparable(&session.cwd), roots)
+    if let Some(owner) = owning_worktree(&comparable(&session.cwd), roots) {
+        return Some(owner);
+    }
+    let resolve_common = |p: &str| {
+        (Path::new(p).is_absolute() && p != "/")
+            .then(|| crate::engine::git_cli::resolve_git_common_dir(Path::new(p)).ok())
+            .flatten()
+    };
+    let primary_common = session
+        .registry_cwd
+        .as_deref()
+        .and_then(resolve_common)
+        .or_else(|| resolve_common(&session.cwd));
+    for ws in extra_workspaces {
+        if Path::new(ws).is_absolute() {
+            if let Some(owner) = owning_worktree(&comparable(ws), roots) {
+                if primary_common.is_some()
+                    && crate::engine::git_cli::resolve_git_common_dir(Path::new(owner)).ok()
+                        == primary_common
+                {
+                    continue;
+                }
+                return Some(owner);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn owner_of<'a>(
+    session: &LiveSession,
+    roots: &'a [(String, PathBuf)],
+    locks: &[WorktreeLock],
+    claims: &[super::claims::FileClaim],
+) -> Option<&'a str> {
+    owner_of_with_workspaces(session, roots, locks, claims, &[])
 }
 
 fn lock_matches(session: &LiveSession, lock: &WorktreeLock) -> bool {
@@ -1216,14 +1712,14 @@ pub struct SessionsReport {
 }
 
 /// Read-only `gitpulse_sessions` query: process scan + Claude registry +
-/// CARD 11 worktree attribution + desktop hook-state snapshot, with zero `git`
-/// subprocesses.
+/// Antigravity discovery + CARD 11 worktree attribution + desktop hook-state
+/// snapshot, with zero `git` subprocesses.
 pub fn sessions(
     repo_path: &str,
     cap: Option<u32>,
     run_task_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<SessionsReport, String> {
-    let pair = crate::engine::worktree::admit_worktree_pair(repo_path, repo_path)
+    let pair = crate::engine::worktree::admit_worktree_pair_git_safe(repo_path, repo_path)
         .map_err(|e| e.into_message())?;
     let (checkouts, checkouts_error) = match pair.registered_checkouts() {
         Some(paths) => (paths, None),
@@ -1272,8 +1768,18 @@ pub fn sessions(
         .iter()
         .map(|dir| dir.join("sessions"))
         .collect();
-    let scan = crate::sysload::procscan::observe_sessions_with_caller();
+    let (scan, proc_workspace_roots) = match crate::sysload::procscan::observe_sessions_with_roots()
+    {
+        Ok(with_roots) => (Ok(with_roots.scan), with_roots.workspace_roots),
+        Err(err) => (Err(err), HashMap::new()),
+    };
     let reg = read_claude_registry_snapshot(&registries, configs.error.as_deref());
+    let agy_homes = crate::workbench::conversation::antigravity_homes();
+    let waylode_cfg = crate::workbench::conversation::waylode_config_dir();
+    let agy_snap = crate::workbench::conversation::discover_antigravity_sessions_in(
+        &agy_homes,
+        waylode_cfg.as_deref(),
+    );
     let hub_read = crate::alerts::read_state_snapshot();
     let ledger_task = |wt: &str| {
         if crate::ledger::is_initialised(&primary_repo) {
@@ -1291,14 +1797,18 @@ pub fn sessions(
         None
     };
 
-    Ok(assemble_sessions_report(
+    Ok(assemble_sessions_report_with(
         pair.repo_path().to_string_lossy().into_owned(),
         &worktree_paths,
         &locks,
         &claim_rows,
         problems,
         scan,
+        &proc_workspace_roots,
         &reg,
+        &agy_homes,
+        &agy_snap,
+        &process_birth::running_since,
         hub_read,
         cap,
         now_ms,
@@ -1307,15 +1817,58 @@ pub fn sessions(
     ))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn assemble_sessions_report(
     repo_path: String,
     worktree_paths: &[String],
     locks: &[WorktreeLock],
     claim_rows: &[super::claims::FileClaim],
-    mut problems: Vec<String>,
+    problems: Vec<String>,
     scan: Result<crate::sysload::SessionScan, String>,
     reg: &ClaudeRegistrySnapshot,
+    hub_read: HubStateRead,
+    cap: Option<u32>,
+    now_ms: u64,
+    run_task_lookup: &dyn Fn(&str) -> Option<String>,
+    ledger_task_lookup: &dyn Fn(&str) -> Option<String>,
+) -> SessionsReport {
+    let agy_homes = crate::workbench::conversation::antigravity_homes();
+    let agy_snap = crate::workbench::conversation::AntigravityDiscoverySnapshot::default();
+    let empty_roots = HashMap::new();
+    assemble_sessions_report_with(
+        repo_path,
+        worktree_paths,
+        locks,
+        claim_rows,
+        problems,
+        scan,
+        &empty_roots,
+        reg,
+        &agy_homes,
+        &agy_snap,
+        &process_birth::running_since,
+        hub_read,
+        cap,
+        now_ms,
+        run_task_lookup,
+        ledger_task_lookup,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_sessions_report_with(
+    repo_path: String,
+    worktree_paths: &[String],
+    locks: &[WorktreeLock],
+    claim_rows: &[super::claims::FileClaim],
+    mut problems: Vec<String>,
+    scan: Result<crate::sysload::SessionScan, String>,
+    proc_workspace_roots: &HashMap<i32, Vec<PathBuf>>,
+    reg: &ClaudeRegistrySnapshot,
+    agy_homes: &[PathBuf],
+    agy_snap: &crate::workbench::conversation::AntigravityDiscoverySnapshot,
+    alive_probe: &dyn Fn(u32, u128) -> Liveness,
     hub_read: HubStateRead,
     cap: Option<u32>,
     now_ms: u64,
@@ -1345,57 +1898,42 @@ fn assemble_sessions_report(
     };
 
     let obs = match scan {
-        Ok(ref scanned) => from_scan_snapshot(&scanned.sessions, scanned.caller, reg),
+        Ok(ref scanned) => from_scan_snapshot_with(
+            &scanned.sessions,
+            scanned.caller,
+            reg,
+            agy_snap,
+            proc_workspace_roots,
+        ),
         Err(ref error) => failed_scan(error),
     };
-    let worktrees: Vec<(String, PathBuf)> = worktree_paths
-        .iter()
-        .map(|p| (p.clone(), comparable(p)))
-        .collect();
+    let mut facet = attribute_with(&obs, worktree_paths, locks, claim_rows);
+    augment_ide_peers_with(worktree_paths, agy_homes, agy_snap, alive_probe, &mut facet);
 
-    let mut kinds = Vec::with_capacity(obs.len());
-    let mut attributed: Vec<(String, LiveSession)> = Vec::new();
-    for item in obs {
-        let mut count: u32 = 0;
-        let mut unverified_here: u32 = 0;
-        for session in item.live {
-            if let Some(wt) = owner_of(&session, &worktrees, locks, claim_rows) {
-                count = count.saturating_add(1);
-                attributed.push((wt.to_string(), session));
-            }
-        }
-        for cwd in &item.unverified {
-            let possible = match cwd {
-                Some(dir) => owning_worktree(&comparable(dir), &worktrees).is_some(),
-                None => true,
-            };
-            if possible {
-                unverified_here = unverified_here.saturating_add(1);
-            }
-        }
-        let mut kind_ok = item.ok && unverified_here == 0 && !item.truncated;
-        let mut kind_error = item.error;
-        if item.kind == "claude" {
+    let mut kinds = Vec::with_capacity(facet.kinds.len());
+    for mut kind in facet.kinds {
+        kind.ok = kind.ok && kind.unverified == 0 && !kind.truncated;
+        if kind.kind == "claude" {
             if let Some(reg_err) = reg.degraded_error() {
-                kind_ok = false;
-                if kind_error.is_empty() {
-                    kind_error = reg_err;
+                kind.ok = false;
+                if kind.error.is_empty() {
+                    kind.error = reg_err;
                 } else {
-                    kind_error = format!("{kind_error}; {reg_err}");
+                    kind.error = format!("{}; {reg_err}", kind.error);
                 }
             }
         }
-        if !kind_ok && !kind_error.is_empty() {
-            problems.push(format!("{}: {kind_error}", item.kind));
+        if !kind.ok && !kind.error.is_empty() {
+            problems.push(format!("{}: {}", kind.kind, kind.error));
         }
-        kinds.push(LiveKindStatus {
-            kind: item.kind,
-            ok: kind_ok,
-            error: kind_error,
-            sessions: count,
-            unverified: unverified_here,
-            truncated: item.truncated,
-        });
+        kinds.push(kind);
+    }
+
+    let mut attributed: Vec<(String, LiveSession)> = Vec::new();
+    for wt in facet.worktrees {
+        for session in wt.sessions {
+            attributed.push((wt.path.clone(), session));
+        }
     }
 
     let hub_index = hub_snap
@@ -2044,6 +2582,23 @@ mod tests {
         assert_eq!(busy, 5, "the five with registry entries are enriched");
     }
 
+    /// Cursor is a scanned kind: its sessions are counted under `cursor`, the
+    /// provider the hook path records, and are not dropped as an unknown kind.
+    #[test]
+    fn a_scanned_cursor_session_is_observed_under_its_own_kind() {
+        use crate::sysload::AgentKind;
+        let repo = tempfile::TempDir::new().unwrap();
+        let sessions = vec![scanned(AgentKind::Cursor, 404, Some(repo.path()))];
+        let facet = attribute(
+            &from_scan(&sessions, &[]),
+            &[repo.path().to_string_lossy().into_owned()],
+        );
+        assert_eq!(facet.sessions, 1, "{facet:?}");
+        let cursor = facet.kinds.iter().find(|k| k.kind == "cursor").unwrap();
+        assert_eq!(cursor.sessions, 1);
+        assert_eq!(facet.worktrees[0].sessions[0].kind, "cursor");
+    }
+
     /// Enrichment reads every config directory's registry, not only the
     /// default one: a session registered under a second account's directory
     /// is enriched as well as counted.
@@ -2688,5 +3243,454 @@ mod tests {
         }
         drop(lock_file);
         drop(lock_file_2);
+    }
+
+    /// Every conversation of one IDE window records the IDE's language-server pid, so a live
+    /// pid must not surface a conversation nobody has touched for days: only its own
+    /// presence lock, or recent activity, does.
+    #[test]
+    fn augment_ide_peers_skips_a_conversation_that_only_shares_the_live_ide_pid() {
+        let repo = crate::test_support::git_repo();
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let common = crate::engine::git_cli::resolve_git_common_dir(repo.path()).unwrap();
+        let lanes_dir = common.join("gitpulse").join("lanes");
+        std::fs::create_dir_all(&lanes_dir).unwrap();
+        let agy_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(agy_home.path().join("presence")).unwrap();
+
+        let (recent, stale) = (
+            "aaaaaaaa-2222-4222-8333-444444444444",
+            "bbbbbbbb-2222-4222-8333-444444444444",
+        );
+        let now_ms = crate::engine::agent_bus::now_epoch_ms();
+        let record = |sid: &str, updated_at_ms: u64| {
+            serde_json::json!({
+                "peer_id": format!("agy:{sid}"),
+                "provider": "agy",
+                "surface": "ide",
+                "provider_session_id": sid,
+                "pid": 40908,
+                "proc_start_ns": 1,
+                "worktree_path": repo_str,
+                "turn_state": "idle",
+                "updated_at_ms": updated_at_ms,
+            })
+        };
+        let fifty_hours_ms = 50 * 60 * 60 * 1000;
+        std::fs::write(
+            lanes_dir.join("peers.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "peers": [record(recent, now_ms), record(stale, now_ms - fifty_hours_ms)]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let obs = from_scan(&[], &[]);
+        let mut facet = attribute_with(&obs, std::slice::from_ref(&repo_str), &[], &[]);
+        augment_ide_peers_in(
+            std::slice::from_ref(&repo_str),
+            &[agy_home.path().to_path_buf()],
+            &|_, _| Liveness::Alive,
+            &mut facet,
+        );
+
+        let sids: Vec<Option<&str>> = facet
+            .worktrees
+            .iter()
+            .flat_map(|w| w.sessions.iter().map(|s| s.session_id.as_deref()))
+            .collect();
+        assert_eq!(sids, vec![Some(recent)], "{facet:?}");
+    }
+
+    #[test]
+    fn procscan_antigravity_matches_workspace_mapping_presence_lock_and_rejects_pid_reuse() {
+        use crate::sysload::AgentKind;
+        use crate::workbench::conversation::{
+            agy_workspace_mapping_path, antigravity_homes_in, discover_antigravity_sessions_in,
+        };
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let home = sandbox.path().join("home");
+        let agy_home = sandbox.path().join("agy-home");
+        let cli_home = home.join(".gemini").join("antigravity-cli");
+        let waylode_cfg = sandbox.path().join("waylode-cfg");
+        let repo_a = crate::test_support::git_repo();
+        let repo_b = crate::test_support::git_repo();
+        let repo_a_str = repo_a.path().to_string_lossy().into_owned();
+        let repo_b_str = repo_b.path().to_string_lossy().into_owned();
+
+        std::fs::create_dir_all(agy_home.join("presence")).unwrap();
+        std::fs::create_dir_all(agy_home.join("brain")).unwrap();
+        std::fs::create_dir_all(cli_home.join("presence")).unwrap();
+
+        let ide_sid = "11111111-aaaa-4111-8111-111111111111";
+        let cli_sid = "22222222-bbbb-4222-8222-222222222222";
+        let reused_sid = "33333333-cccc-4333-8333-333333333333";
+
+        let ide_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(agy_home.join("presence").join(format!("{ide_sid}.lock")))
+            .unwrap();
+        let cli_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(cli_home.join("presence").join(format!("{cli_sid}.lock")))
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            assert_eq!(
+                unsafe { libc::flock(ide_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            assert_eq!(
+                unsafe { libc::flock(cli_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+        }
+
+        // Write multi-workspace mapping for IDE PID 5001 (start_us = 2_000_000)
+        // and a stale mapping for reused PID 5002 (old proc_start_ns = 1_000_000).
+        for (sid, pid, start_ns, ws) in [
+            (
+                ide_sid,
+                5001u32,
+                2_000_000_000u64,
+                vec![repo_a_str.clone(), repo_b_str.clone()],
+            ),
+            (reused_sid, 5002u32, 1_000_000u64, vec![repo_a_str.clone()]),
+        ] {
+            let p = agy_workspace_mapping_path(&waylode_cfg, sid).unwrap();
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(
+                p,
+                serde_json::json!({
+                    "session_id": sid,
+                    "workspacePaths": ws,
+                    "cwd": repo_a_str,
+                    "pid": pid,
+                    "proc_start_ns": start_ns,
+                    "surface": "ide",
+                    "updated_at_ms": 5000
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        let homes = antigravity_homes_in(Some(agy_home.clone()), Some(&home));
+        let agy_snap = discover_antigravity_sessions_in(&homes, Some(&waylode_cfg));
+
+        let mut ide_proc = scanned(AgentKind::Antigravity, 5001, Some(repo_a.path()));
+        ide_proc.ide_hosted = true;
+        ide_proc.start_us = 2_000_000;
+
+        let mut cli_proc = scanned(AgentKind::Antigravity, 5003, Some(repo_b.path()));
+        cli_proc.ide_hosted = false;
+        cli_proc.start_us = 3_000_000;
+
+        // PID 5002 started much later (100s) than `reused_sid`'s recorded 1ms -> must NOT inherit `reused_sid`.
+        let mut reused_proc = scanned(AgentKind::Antigravity, 5002, Some(repo_a.path()));
+        reused_proc.ide_hosted = true;
+        reused_proc.start_us = 100_000_000;
+
+        let mut proc_roots = HashMap::new();
+        proc_roots.insert(
+            5001,
+            vec![repo_a.path().to_path_buf(), repo_b.path().to_path_buf()],
+        );
+
+        let reg = ClaudeRegistrySnapshot::default();
+        let obs = from_scan_snapshot_with(
+            &[ide_proc, cli_proc, reused_proc],
+            None,
+            &reg,
+            &agy_snap,
+            &proc_roots,
+        );
+
+        let agy = obs.iter().find(|k| k.kind == "antigravity").unwrap();
+        let s_ide = agy.live.iter().find(|s| s.pid == 5001).unwrap();
+        assert_eq!(s_ide.session_id.as_deref(), Some(ide_sid));
+        assert_eq!(s_ide.entrypoint, "ide");
+        assert_eq!(s_ide.start_us, Some(2_000_000));
+
+        let s_reused = agy.live.iter().find(|s| s.pid == 5002).unwrap();
+        assert_ne!(
+            s_reused.session_id.as_deref(),
+            Some(reused_sid),
+            "reused PID must never inherit an earlier session's UUID"
+        );
+
+        #[cfg(unix)]
+        {
+            let s_cli = agy.live.iter().find(|s| s.pid == 5003).unwrap();
+            assert_eq!(
+                s_cli.session_id.as_deref(),
+                Some(cli_sid),
+                "unmapped agy CLI process must resolve UUID from locked antigravity-cli presence lock"
+            );
+            assert_eq!(s_cli.entrypoint, "cli");
+        }
+
+        // Multi-workspace attribution: IDE PID 5001 (whose primary cwd is repo_a)
+        // must ALSO be attributed when querying repo_b!
+        let facet_b = attribute_with(&obs, std::slice::from_ref(&repo_b_str), &[], &[]);
+        assert!(
+            facet_b
+                .worktrees
+                .iter()
+                .flat_map(|w| w.sessions.iter())
+                .any(|s| s.pid == 5001 && s.session_id.as_deref() == Some(ide_sid)),
+            "multi-workspace Antigravity IDE must be visible in secondary workspace repo_b: {facet_b:?}"
+        );
+
+        drop(ide_lock);
+        drop(cli_lock);
+    }
+
+    #[test]
+    fn assemble_sessions_report_wires_augment_ide_peers_alongside_other_agents() {
+        use crate::sysload::AgentKind;
+        use crate::workbench::conversation::{
+            agy_workspace_mapping_path, discover_antigravity_sessions_in,
+        };
+
+        let repo = crate::test_support::git_repo();
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let common = crate::engine::git_cli::resolve_git_common_dir(repo.path()).unwrap();
+        let lanes_dir = common.join("gitpulse").join("lanes");
+        std::fs::create_dir_all(&lanes_dir).unwrap();
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let agy_home = sandbox.path().join("agy");
+        let waylode_cfg = sandbox.path().join("waylode-cfg");
+        std::fs::create_dir_all(agy_home.join("presence")).unwrap();
+
+        let conv_peers = "dddddddd-1111-4222-8333-444444444444";
+        let conv_ws_only = "eeeeeeee-1111-4222-8333-444444444444";
+
+        let lock1 = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(agy_home.join("presence").join(format!("{conv_peers}.lock")))
+            .unwrap();
+        let lock2 = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(
+                agy_home
+                    .join("presence")
+                    .join(format!("{conv_ws_only}.lock")),
+            )
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            assert_eq!(
+                unsafe { libc::flock(lock1.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            assert_eq!(
+                unsafe { libc::flock(lock2.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+        }
+
+        // conv_peers is in peers.json with proc_start_ns; conv_ws_only is only in agy-workspaces.
+        std::fs::write(
+            lanes_dir.join("peers.json"),
+            serde_json::json!({
+                "peers": [{
+                    "peer_id": format!("agy:{conv_peers}"),
+                    "provider": "agy",
+                    "surface": "ide",
+                    "provider_session_id": conv_peers,
+                    "pid": 77100,
+                    "proc_start_ns": 9_000_000_000u64,
+                    "worktree_path": repo_str,
+                    "turn_state": "idle",
+                    "updated_at_ms": 1000
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ws_path = agy_workspace_mapping_path(&waylode_cfg, conv_ws_only).unwrap();
+        std::fs::create_dir_all(ws_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            ws_path,
+            serde_json::json!({
+                "session_id": conv_ws_only,
+                "workspacePaths": [repo_str],
+                "pid": 77100,
+                "proc_start_ns": 9_000_000_000u64,
+                "surface": "ide",
+                "updated_at_ms": 2000
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let agy_homes = vec![agy_home];
+        let agy_snap = discover_antigravity_sessions_in(&agy_homes, Some(&waylode_cfg));
+
+        let scan_sessions = vec![
+            scanned(AgentKind::Claude, 70001, Some(repo.path())),
+            scanned(AgentKind::Codex, 70002, Some(repo.path())),
+            scanned(AgentKind::Manvi, 70003, Some(repo.path())),
+        ];
+        let reg = ClaudeRegistrySnapshot::default();
+        let report = assemble_sessions_report_with(
+            repo_str.clone(),
+            std::slice::from_ref(&repo_str),
+            &[],
+            &[],
+            Vec::new(),
+            Ok(crate::sysload::SessionScan {
+                sessions: scan_sessions,
+                caller: None,
+            }),
+            &HashMap::new(),
+            &reg,
+            &agy_homes,
+            &agy_snap,
+            &|_, _| Liveness::Gone,
+            HubStateRead::Unavailable("offline".into()),
+            None,
+            10_000,
+            &|_| None,
+            &|_| None,
+        );
+
+        let kinds_present: Vec<&str> = report.sessions.iter().map(|s| s.kind.as_str()).collect();
+        assert!(kinds_present.contains(&"claude"));
+        assert!(kinds_present.contains(&"codex"));
+        assert!(kinds_present.contains(&"manvi"));
+
+        if cfg!(unix) {
+            let agy_rows: Vec<&SessionRow> = report
+                .sessions
+                .iter()
+                .filter(|s| s.kind == "antigravity")
+                .collect();
+            assert_eq!(
+                agy_rows.len(),
+                2,
+                "both external presence-locked Antigravity IDE sessions must surface in assemble_sessions_report: {:?}",
+                report.sessions
+            );
+            let sids: Vec<Option<&str>> =
+                agy_rows.iter().map(|r| r.session_id.as_deref()).collect();
+            assert!(sids.contains(&Some(conv_peers)), "{sids:?}");
+            assert!(sids.contains(&Some(conv_ws_only)), "{sids:?}");
+            assert!(agy_rows.iter().all(|r| r.start_us == Some(9_000_000)));
+        }
+
+        drop(lock1);
+        drop(lock2);
+    }
+
+    #[test]
+    fn extra_workspaces_attribute_distinct_repos_but_never_hijack_same_repo_linked_worktree() {
+        let repo_a = crate::test_support::git_repo();
+        let repo_b = crate::test_support::git_repo();
+        crate::test_support::git_in(repo_a.path(), &["commit", "--allow-empty", "-m", "init"]);
+        let lane_parent = tempfile::tempdir().unwrap();
+        let lane_a = lane_parent.path().join("lane-a");
+        let lane_a_str = lane_a.to_string_lossy().into_owned();
+        crate::test_support::git_in(
+            repo_a.path(),
+            &["worktree", "add", "-b", "lane-a", &lane_a_str],
+        );
+
+        let repo_a_str = repo_a.path().to_string_lossy().into_owned();
+        let repo_b_str = repo_b.path().to_string_lossy().into_owned();
+
+        // Case 1: primary cwd is `repo_a` (`registry_cwd = None`), extra_workspaces has `[repo_a, lane_a, repo_b]`.
+        let mut session = session_at(9001, repo_a.path());
+        session.kind = "antigravity".into();
+        session.ide_hosted = true;
+        let obs = vec![KindObservation {
+            kind: "antigravity".into(),
+            ok: true,
+            live: vec![session.clone()],
+            workspace_paths_by_pid: HashMap::from([(
+                9001,
+                vec![repo_a_str.clone(), lane_a_str.clone(), repo_b_str.clone()],
+            )]),
+            ..KindObservation::default()
+        }];
+
+        let facet_lane = attribute_with(&obs, std::slice::from_ref(&lane_a_str), &[], &[]);
+        assert_eq!(
+            facet_lane.sessions, 0,
+            "IDE session standing in main of repo_a must not hijack same-repo linked worktree lane-a: {facet_lane:?}"
+        );
+
+        let facet_b = attribute_with(&obs, std::slice::from_ref(&repo_b_str), &[], &[]);
+        assert_eq!(
+            owner_of_pid(&facet_b, 9001).map(Path::new),
+            Some(repo_b.path()),
+            "distinct repo_b in extra_workspaces must still attribute cleanly: {facet_b:?}"
+        );
+
+        // Case 2: `registry_cwd` points to `repo_a` even when `cwd` is `/`.
+        let mut reg_session = session_at(9002, Path::new("/"));
+        reg_session.kind = "antigravity".into();
+        reg_session.ide_hosted = true;
+        reg_session.registry_cwd = Some(repo_a_str);
+        let obs_reg = vec![KindObservation {
+            kind: "antigravity".into(),
+            ok: true,
+            live: vec![reg_session],
+            workspace_paths_by_pid: HashMap::from([(
+                9002,
+                vec![lane_a_str.clone(), repo_b_str.clone()],
+            )]),
+            ..KindObservation::default()
+        }];
+
+        let facet_lane_reg = attribute_with(&obs_reg, std::slice::from_ref(&lane_a_str), &[], &[]);
+        assert_eq!(
+            facet_lane_reg.sessions, 0,
+            "IDE session with registry_cwd in repo_a must not hijack same-repo linked worktree lane-a: {facet_lane_reg:?}"
+        );
+        let facet_b_reg = attribute_with(&obs_reg, std::slice::from_ref(&repo_b_str), &[], &[]);
+        assert_eq!(
+            owner_of_pid(&facet_b_reg, 9002).map(Path::new),
+            Some(repo_b.path()),
+            "distinct repo_b must still attribute when registry_cwd is repo_a: {facet_b_reg:?}"
+        );
+    }
+}
+
+/// `peers.json` is read here through its own narrow record. The creation identity written beside
+/// the start stamp must reach this reader, or its liveness check silently stays on the stamp.
+#[cfg(test)]
+mod ide_peer_identity_tests {
+    use super::*;
+
+    #[test]
+    fn the_creation_identity_is_read_beside_the_start_stamp_and_its_absence_is_fine() {
+        let with: IdePeerRecord = serde_json::from_value(serde_json::json!({
+            "pid": 7, "proc_start_ns": 9, "proc_identity": "linux:b:7:9"
+        }))
+        .unwrap();
+        assert_eq!(with.proc_identity.as_deref(), Some("linux:b:7:9"));
+        let without: IdePeerRecord =
+            serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
+        assert_eq!(without.proc_identity, None);
     }
 }

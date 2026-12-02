@@ -55,9 +55,9 @@ export function dueState(dueAt: number | null | undefined, nowSec: number): DueS
 /**
  * A calendar day (`YYYY-MM-DD`) as the unix second its local midnight falls
  * on, or null when the text is not a real day (`2026-02-30` is not February's).
- * Local, because a due date is shown and entered in the reader's own clock
- * (`dueInputValue`); built with the date constructor so a zone with a shifted
- * midnight still names the day it was asked for.
+ * Local, because a due date is shown and entered in the reader's own clock;
+ * built with the date constructor so a zone with a shifted midnight still
+ * names the day it was asked for.
  */
 export function dayStartSec(day: string): number | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
@@ -220,24 +220,6 @@ export function visibleHiddenDetails(
 ): HiddenDetail[] {
   if (!Array.isArray(details)) return [];
   return showEmpty ? [...details] : details.filter((row) => !row.empty);
-}
-
-export function dueInputValue(dueAt: number | null | undefined): string {
-  if (dueAt == null || !Number.isFinite(dueAt) || dueAt <= 0) return "";
-  const date = new Date(dueAt * 1000);
-  if (!Number.isFinite(date.getTime())) return "";
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-export function parseDueInput(value: unknown): number | null {
-  if (typeof value !== "string") return null;
-  const text = value.trim();
-  if (!text || text.length > 32) return null;
-  const ms = Date.parse(text);
-  if (!Number.isFinite(ms)) return null;
-  const seconds = Math.floor(ms / 1000);
-  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null;
 }
 
 export function enhanceableFields(task: Pick<Task, "locked_fields">): EnhancementField[] {

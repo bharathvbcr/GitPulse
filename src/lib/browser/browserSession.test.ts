@@ -85,6 +85,14 @@ describe("the commands", () => {
     await browserIpc.snapshot("t1");
     await browserIpc.snapshotPreview("t1");
     await browserIpc.inspectPoint("t1", 120, 80, 640, 480);
+    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, { stackIndex: 2, ancestorDepth: 1 });
+    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, { stackIndex: 0 });
+    await browserIpc.inspectPoint("t1", 0, 0, 640, 480, {
+      selector: "button#save",
+      query: "@button Save",
+      frameUrl: "http://localhost:5173/frame",
+      shadowHost: "my-widget",
+    });
     expect(invoke.mock.calls).toEqual([
       ["cmd_browser_open", { id: "t1", url: "http://localhost:3000/", bounds }],
       ["cmd_browser_set_bounds", { id: "t1", bounds }],
@@ -95,6 +103,25 @@ describe("the commands", () => {
       ["cmd_browser_snapshot", { id: "t1" }],
       ["cmd_browser_snapshot_preview", { id: "t1" }],
       ["cmd_browser_inspect_point", { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480 }],
+      [
+        "cmd_browser_inspect_point",
+        { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, stackIndex: 2, ancestorDepth: 1 },
+      ],
+      ["cmd_browser_inspect_point", { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, stackIndex: 0 }],
+      [
+        "cmd_browser_inspect_point",
+        {
+          id: "t1",
+          x: 0,
+          y: 0,
+          viewportWidth: 640,
+          viewportHeight: 480,
+          selector: "button#save",
+          query: "@button Save",
+          frameUrl: "http://localhost:5173/frame",
+          shadowHost: "my-widget",
+        },
+      ],
     ]);
   });
 });

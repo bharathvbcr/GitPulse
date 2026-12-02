@@ -1188,6 +1188,7 @@ fn live_antigravity_terminal_attempt_and_peer_id_route_through_mailbox() {
             turn_state: Some("idle".into()),
             auto_wake: Some(false),
             pid: Some(my_pid),
+            proc_identity: None,
             proc_start_ns: my_start_ns,
             transcript_path: None,
         },

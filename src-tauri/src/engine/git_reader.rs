@@ -4,7 +4,7 @@ use crate::engine::churn_store::{self, Churn, ZERO_CHURN};
 use crate::engine::commit_signature::{read_walk_signatures, CommitSignature, WalkSignatures};
 use crate::engine::git_cli::{
     self, git, git_text, git_text_capped, git_text_shared, git_text_with_timeout, sandbox_join,
-    sandbox_join_canonical, sandbox_join_entry, validate_repo,
+    sandbox_join_canonical, sandbox_join_entry, validate_repo_git_safe,
 };
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::process::{self, Incomplete};
@@ -700,7 +700,7 @@ impl GitReader {
     pub const MAX_HISTORY_COMMITS: usize = 100_000;
 
     pub fn list_branches(repo_path: &str) -> Result<Vec<BranchInfo>, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         // The default branch follows the primary remote's HEAD, and the
         // primary remote is not always named "origin" (upstream, gitlab,
         // company forks); guessing origin here mislabels the churn base.
@@ -826,7 +826,7 @@ impl GitReader {
         repo_path: &str,
         budget: Duration,
     ) -> Result<BranchStatsReport, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         let DefaultBase {
             remote,
             remote_head: origin_head,
@@ -937,7 +937,7 @@ impl GitReader {
     }
 
     pub fn head_id(repo_path: &str) -> Result<String, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         Ok(process::with_spawn_source("git_reader.head_id", || {
             ref_cache::git_text(&repo, &["refs/heads"], &["rev-parse", "HEAD"])
         })?
@@ -951,7 +951,7 @@ impl GitReader {
     /// remote — or `None` when nothing resolves. Config and ref probes only,
     /// no history walk, so the graph load can run it alongside the walk.
     pub fn default_branch_name(repo_path: &str) -> Result<Option<String>, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         Ok(default_base(&repo).checked()?.base.map(|(name, _)| name))
     }
 
@@ -996,7 +996,7 @@ impl GitReader {
         path: Option<&str>,
         scope: RefScope,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         let count = Self::page_count_limit(max_count);
         let skipped = skip.min(Self::MAX_HISTORY_COMMITS);
         // History reads Git objects, not today's filesystem. A historical
@@ -1190,7 +1190,7 @@ impl GitReader {
         max_commits: usize,
         deadline: Duration,
     ) -> Result<FirstParentPass, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         let mut unique: Vec<&str> = tips.iter().map(String::as_str).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -1258,7 +1258,7 @@ impl GitReader {
         deadline: Option<&crate::engine::worktree::ScanDeadline>,
         not_before: Instant,
     ) -> Result<Vec<FileStatus>, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         let stdout = crate::engine::worktree::read_status_since(&repo, deadline, not_before)?.bytes;
         Ok(Self::status_summary_from_porcelain(stdout.as_bytes()))
     }
@@ -1334,7 +1334,7 @@ impl GitReader {
         not_before: Instant,
         reach: NumstatReach,
     ) -> Result<Vec<FileStatus>, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         // -z disables path quoting outright; core.quotepath=off is kept as
         // belt-and-braces so a future non-z invocation still gets raw UTF-8.
         // -u ensures all untracked files are individually enumerated rather
@@ -1486,7 +1486,7 @@ impl GitReader {
         file_path: &str,
         revision: Option<&str>,
     ) -> Result<Vec<BlameLine>, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         if let Some(revision) = revision {
             return blame_at_revision(&repo, file_path, revision);
         }
@@ -1577,7 +1577,7 @@ impl GitReader {
     /// belt-and-braces pairing as [`GitReader::get_status`], so spaces,
     /// quotes, glob characters, and non-ASCII names survive verbatim.
     pub fn list_repo_files(repo_path: &str) -> Result<Vec<String>, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         let stdout = git_text(
             &repo,
             &[
@@ -1620,7 +1620,7 @@ impl GitReader {
         is_staged: bool,
         ignore_whitespace: bool,
     ) -> Result<DiffPayload, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         if is_staged {
             sandbox_join(&repo, file_path)?;
         } else {
@@ -1667,24 +1667,16 @@ impl GitReader {
     /// The argv words that make `git show` render a merge as ordinary changes
     /// against its first parent: the one owner of "how a merge is rendered".
     /// The default (`--cc`) draws the patch as @@@ hunks the frontend cannot
-    /// number and a clean merge as nothing at all. `--diff-merges=first-parent`
-    /// needs git >= 2.31; an older git gets `-m --first-parent`, which says the
-    /// same but follows `log.diffMerges`, so it is only the fallback.
-    fn merge_render_args(modern: bool) -> &'static [&'static str] {
-        if modern {
-            &["--diff-merges=first-parent"]
-        } else {
-            &["-m", "--first-parent"]
-        }
-    }
-
+    /// number and a clean merge as nothing at all. `--diff-merges` (git 2.31)
+    /// is below the app's git floor ([`git_cli::MIN_GIT_VERSION`], 2.36), so
+    /// there is one spelling and no capability probe on this path.
     fn merge_render_args_here() -> &'static [&'static str] {
-        Self::merge_render_args(git_cli::git_supports(git_cli::DIFF_MERGES_OPTION))
+        &["--diff-merges=first-parent"]
     }
 
     /// The one argv for a patch from `source`, whole or narrowed to
     /// `pathspecs`. A commit's file list and details take their merge
-    /// rendering from [`Self::merge_render_args`] too, so the list, the counts
+    /// rendering from [`Self::merge_render_args_here`] too, so the list, the counts
     /// and the hunks cannot disagree about a merge. A narrowed read must carry
     /// every path a rename or copy pairs (see [`Self::paired_sources`]).
     fn patch_args<'a>(
@@ -1749,7 +1741,7 @@ impl GitReader {
     }
 
     pub fn get_commit_diff(repo_path: &str, commit_id: &str) -> Result<DiffPayload, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
         Self::capped_diff(
             &repo,
@@ -1762,7 +1754,7 @@ impl GitReader {
         commit_id: &str,
         file_path: &str,
     ) -> Result<DiffPayload, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
         Self::file_diff_paired(&repo, PatchSource::Commit(commit_id), file_path)
     }
@@ -1778,7 +1770,7 @@ impl GitReader {
         from: &str,
         to: &str,
     ) -> Result<DiffPayload, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(from)?;
         validate_oid(to)?;
         Self::capped_diff(
@@ -1795,7 +1787,7 @@ impl GitReader {
         to: &str,
         file_path: &str,
     ) -> Result<DiffPayload, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(from)?;
         validate_oid(to)?;
         Self::file_diff_paired(&repo, PatchSource::Between { from, to }, file_path)
@@ -1808,7 +1800,7 @@ impl GitReader {
         from: &str,
         to: &str,
     ) -> Result<CompareFiles, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(from)?;
         validate_oid(to)?;
         let args = ["diff", "--numstat", "-z", from, to];
@@ -1874,7 +1866,7 @@ impl GitReader {
         placeholder: &str,
         what: &str,
     ) -> Result<Vec<Option<String>>, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         if commit_ids.len() > MAX_NOTES_BATCH {
             return Err(format!(
                 "asked for the {what} of {} commits; at most {MAX_NOTES_BATCH} are read at once",
@@ -1981,7 +1973,7 @@ impl GitReader {
         from: &str,
         to: &str,
     ) -> Result<DiffPayload, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         validate_ref_name(from)?;
         validate_ref_name(to)?;
         let spec = format!("{}...{}", from, to);
@@ -1995,7 +1987,7 @@ impl GitReader {
         repo_path: &str,
         commit_id: &str,
     ) -> Result<Vec<CommitFileChange>, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
         let mut args = vec!["show", "--pretty=format:", "--numstat", "-z"];
         args.extend_from_slice(Self::merge_render_args_here());
@@ -2050,7 +2042,7 @@ impl GitReader {
         commit_id: Option<&str>,
         with_base: bool,
     ) -> Result<FileBlob, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         sandbox_join(&repo, file_path)?;
         let mut disk_base = None;
         let bytes = if let Some(id) = commit_id {
@@ -2109,7 +2101,7 @@ impl GitReader {
         commit_id: &str,
         cap: usize,
     ) -> Result<CommitDetails, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
         let mut args = vec!["show", "--numstat", "-z"];
         args.extend_from_slice(Self::merge_render_args_here());
@@ -2131,12 +2123,12 @@ impl GitReader {
     /// cannot reach the crate-private function.
     #[doc(hidden)]
     pub fn bench_tip_counts(repo_path: &str, base_oid: &str) -> Option<usize> {
-        let repo = validate_repo(repo_path).ok()?;
+        let repo = validate_repo_git_safe(repo_path).ok()?;
         tip_counts_against(&repo, base_oid).map(|counts| counts.len())
     }
 
     pub fn list_tags(repo_path: &str) -> Result<TagList, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         // A tag row could name a commit but never say where that commit stood.
         // Work parked on a tag (`retired/...`) sits on no branch, so the branch
         // list and the cleanup plan — both of which read only refs/heads and
@@ -2209,7 +2201,7 @@ impl GitReader {
         max_entries: usize,
         timeout: Option<std::time::Duration>,
     ) -> Result<Vec<ReflogEntry>, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         validate_ref_name(ref_name)?;
         let limit = format!("-n{}", max_entries.clamp(1, 10_000));
         // `%gd` under `--date=unix` is `HEAD@{<seconds the ref moved at>}`:
@@ -2278,7 +2270,7 @@ impl GitReader {
     /// Exit 1 is git's answer "HEAD is detached"; any other failure is a read
     /// that did not happen and is an error, never reported as detached.
     pub fn current_branch(repo_path: &str) -> Result<Option<String>, CommandError> {
-        head_branch(&validate_repo(repo_path)?)
+        head_branch(&validate_repo_git_safe(repo_path)?)
     }
 
     /// Reads what a reset of HEAD's branch to `target` would take off it.
@@ -2286,7 +2278,7 @@ impl GitReader {
     /// Read-only and ungated: it answers the question the confirmation must
     /// ask before the guarded `cmd_reset` runs.
     pub fn reset_preview(repo_path: &str, target: &str) -> Result<ResetPreview, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         crate::engine::git_writer::validate_oid_or_revision(target)?;
         let peel = |rev: &str| -> Result<String, String> {
             let spec = format!("{rev}^{{commit}}");
@@ -2377,7 +2369,7 @@ impl GitReader {
             Result<LanguageStatsReport, CommandError>,
         >;
         static FLIGHTS: OnceLock<Flights> = OnceLock::new();
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         let key = (
             repo.canonicalize().unwrap_or(repo),
             process::current_admission(),
@@ -2399,7 +2391,7 @@ impl GitReader {
         deadline: Option<Duration>,
     ) -> Result<LanguageStatsReport, CommandError> {
         let started = Instant::now();
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         #[cfg(test)]
         lang_probe::note_scan(&repo);
         let candidates = language_candidates(&repo)?;
@@ -2499,7 +2491,7 @@ impl GitReader {
         max_commits: Option<usize>,
     ) -> Result<PulseReport, CommandError> {
         let started = Instant::now();
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         let has_mailmap = repo.join(".mailmap").is_file();
 
         let cap = max_commits
@@ -2601,7 +2593,7 @@ impl GitReader {
     /// listed path must equal the request: a leaked glob match must not
     /// answer for a different file.
     pub fn is_tracked(repo_path: &str, file_path: &str) -> Result<bool, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         let spec = literal_pathspec(file_path);
         let stdout = git_text(&repo, &["ls-files", "-z", "--", spec.as_str()])?;
         Ok(stdout.split('\0').any(|p| !p.is_empty() && p == file_path))
@@ -2622,7 +2614,7 @@ impl GitReader {
         blame_cap: usize,
     ) -> Result<KnowledgeReport, CommandError> {
         let started = Instant::now();
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         let cap = max_files.unwrap_or(128).clamp(1, 512);
 
         // The report describes the commit HEAD names, not the worktree: it is
@@ -2942,7 +2934,7 @@ impl GitReader {
         now_secs: i64,
         walk: DateWalk,
     ) -> Result<DoraReport, CommandError> {
-        let repo = validate_repo(repo_path)?;
+        let repo = validate_repo_git_safe(repo_path)?;
         let started = Instant::now();
         let window = window_days.unwrap_or(90).clamp(7, 365);
         let since_secs = now_secs.saturating_sub((window as i64) * 86400);
@@ -6383,7 +6375,10 @@ pub(crate) fn read_working_tree_file(path: &Path, max_bytes: u64) -> Result<Vec<
         return Err("Expected a regular working-tree file".into());
     }
     check_working_tree_size(path, max_bytes)?;
-    let file = open_working_tree_file(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    // Pinned: the checks above resolved the parent chain by name, so a
+    // directory swapped for a link since then must not redirect this open.
+    let file = crate::fs_entry::open_nofollow_pinned(path)
+        .map_err(|e| format!("Cannot open file: {e}"))?;
     let file_meta = file
         .metadata()
         .map_err(|e| format!("Cannot inspect open file: {e}"))?;
@@ -7912,13 +7907,15 @@ fn tally_file(path: &Path, len: u64, rel_path: &str, path_info: LanguageInfo) ->
 }
 
 /// Up to `limit` bytes of the regular file at `path`, which measured `len`
-/// bytes. Opened without following a final link and without blocking (a FIFO
+/// bytes. Opened without following a link at any component (the parent chain
+/// is pinned, so a directory swapped for a link after the caller resolved the
+/// path is refused) and without blocking (a FIFO
 /// swapped in after the caller's `lstat` cannot hang the read), and refused
 /// unless the open handle is a regular file. The buffer is sized from `len`
 /// so an unchanged file takes one read and one end-of-file read: `open`,
 /// `fstat`, two `read`s and `close`.
 fn read_file_prefix(path: &Path, limit: u64, len: u64) -> std::io::Result<Vec<u8>> {
-    let mut file = open_working_tree_file(path)?;
+    let mut file = crate::fs_entry::open_nofollow_pinned(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
@@ -13091,18 +13088,18 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         assert!(parse_log_fields("").is_empty());
     }
 
-    /// Without `--diff-merges` (git < 2.31) the same first-parent rendering is
-    /// spelled `-m --first-parent`; the modern spelling must not leak into it.
+    /// The `-m --first-parent` spelling for git < 2.31 was removed once the
+    /// floor reached 2.36: every supported git takes `--diff-merges`, and the
+    /// floor must stay at or above the version that spelling needs.
     #[test]
-    fn merge_rendering_has_a_spelling_for_git_before_diff_merges() {
+    fn merge_rendering_has_one_spelling_the_git_floor_supports() {
         assert_eq!(
-            GitReader::merge_render_args(true),
+            GitReader::merge_render_args_here(),
             ["--diff-merges=first-parent"]
         );
-        assert_eq!(
-            GitReader::merge_render_args(false),
-            ["-m", "--first-parent"]
-        );
+        // 2.31 is the `--diff-merges` row of the capability table, which
+        // preflight's own tests pin.
+        assert!(git_cli::MIN_GIT_VERSION >= (2, 31, 0));
     }
 
     /// Per-file sections of a patch, keyed by the `b/` path (fixtures use
@@ -14211,8 +14208,8 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         git_in(dir.path(), &["add", "code.rs"]);
         git_in(dir.path(), &["commit", "-m", "feat: add main"]);
 
-        let report =
-            GitReader::knowledge_report(path, Some(10)).expect("knowledge_report should succeed");
+        let report = unhurried(|| GitReader::knowledge_report(path, Some(10)))
+            .expect("knowledge_report should succeed");
         assert!(report.scanned_files >= 1);
         assert!(report.scanned_lines >= 3);
         assert!(report.bus_factor >= 1);
@@ -14263,12 +14260,14 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
     }
 
     /// S4-09: the sample was the first 128 paths in path order, so the files
-    /// that change most could be left out entirely.
+    /// that change most could be left out entirely. 128 blames run past the
+    /// shipped 10 s bound on a loaded host, which cut the sample short and
+    /// failed the line count, so the claim here is made with the bound lifted.
     #[test]
     fn the_ownership_sample_includes_the_highest_churn_files_that_sort_last() {
         let dir = churn_fixture(290, 10);
         let path = dir.path().to_str().unwrap();
-        let report = GitReader::knowledge_report(path, None).expect("report");
+        let report = unhurried(|| GitReader::knowledge_report(path, None)).expect("report");
         assert_eq!(report.candidate_files, 300);
         assert!(report.truncated, "128 of 300 is a sample");
         // Each hot file carries 60 lines and each cold one a single line, so
@@ -14292,7 +14291,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         git_in(dir.path(), &["add", "-A"]);
         git_in(dir.path(), &["commit", "-m", "docs: more areas"]);
 
-        let whole = GitReader::knowledge_report(path, None).expect("whole");
+        let whole = unhurried(|| GitReader::knowledge_report(path, None)).expect("whole");
         assert_eq!(whole.areas_total, 5);
         assert!(
             whole
@@ -14305,7 +14304,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
 
         // Two slots for five areas: the busiest areas are sampled, and the
         // rest are named with zero files sampled rather than left out.
-        let cut = GitReader::knowledge_report(path, Some(2)).expect("cut");
+        let cut = unhurried(|| GitReader::knowledge_report(path, Some(2))).expect("cut");
         assert!(cut.truncated);
         assert_eq!(cut.areas_total, 5);
         assert_eq!(cut.areas.len(), 5, "no area is silently missing");
@@ -14388,7 +14387,8 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
                 "--author=Old Name <old@example.com>",
             ],
         );
-        let own = GitReader::knowledge_report(dir.path().to_str().unwrap(), None).expect("report");
+        let own = unhurried(|| GitReader::knowledge_report(dir.path().to_str().unwrap(), None))
+            .expect("report");
         assert_eq!(own.scanned_files, 2, "{own:?}");
         assert!(
             own.primary_authors
@@ -14467,10 +14467,11 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         git_in(dir.path(), &["add", "code.rs"]);
         git_in(dir.path(), &["commit", "-m", "feat: many lines"]);
 
-        let whole = GitReader::knowledge_report(path, Some(10)).expect("whole");
+        let whole = unhurried(|| GitReader::knowledge_report(path, Some(10))).expect("whole");
         assert!(!whole.truncated, "the control must be a whole scan");
 
-        let cut = GitReader::knowledge_report_with(path, Some(10), 8192).expect("cut");
+        let cut =
+            unhurried(|| GitReader::knowledge_report_with(path, Some(10), 8192)).expect("cut");
         assert!(
             cut.truncated,
             "a blame cut at its cap reported as a whole scan: {cut:?}"
@@ -18546,6 +18547,44 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
             "evil merge"
         );
         assert_rename_pairs(path, &oid, "evil.txt", "old.txt", "evil merge");
+    }
+
+    /// A directory swapped for a link after a path was validated must not
+    /// redirect the read: both readers open through a pinned, no-follow parent
+    /// chain. (A check by name, then an open by name, followed the link.)
+    #[cfg(unix)]
+    mod swapped_parent_directory {
+        use super::*;
+
+        /// `<root>/a/f.txt` was validated; `a` is then replaced by a link to a
+        /// directory outside holding its own `f.txt`.
+        fn swapped() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+            let root = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let base = root.path().canonicalize().unwrap();
+            std::fs::create_dir(base.join("a")).unwrap();
+            std::fs::write(base.join("a/f.txt"), "inside").unwrap();
+            std::fs::write(outside.path().join("f.txt"), "outside").unwrap();
+            let validated = base.join("a/f.txt");
+            assert_eq!(read_working_tree_file(&validated, 1024).unwrap(), b"inside");
+            std::fs::rename(base.join("a"), base.join("a.parked")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), base.join("a")).unwrap();
+            (root, outside, validated)
+        }
+
+        #[test]
+        fn read_working_tree_file_refuses_a_link_swapped_into_the_parent_chain() {
+            let (_root, _outside, validated) = swapped();
+            let result = read_working_tree_file(&validated, 1024);
+            assert!(result.is_err(), "read through a swapped link: {result:?}");
+        }
+
+        #[test]
+        fn read_file_prefix_refuses_a_link_swapped_into_the_parent_chain() {
+            let (_root, _outside, validated) = swapped();
+            let result = read_file_prefix(&validated, 1024, 7);
+            assert!(result.is_err(), "read through a swapped link: {result:?}");
+        }
     }
 
     /// Adversarial review of the ownership sample (card 21, S4-09). Tests that

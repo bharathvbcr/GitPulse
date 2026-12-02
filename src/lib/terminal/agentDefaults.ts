@@ -389,11 +389,6 @@ export function isLiveRunLimit(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_LIVE_RUNS;
 }
 
-/** The limit a launch will pass: the stored one, or the store's default. */
-export function liveRunLimit(defaults: AgentDefaults): number {
-  return isLiveRunLimit(defaults.max_live_runs) ? defaults.max_live_runs : DEFAULT_LIVE_RUNS;
-}
-
 /**
  * Whether managed agent runs keep running when GitPulse quits.
  *

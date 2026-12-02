@@ -198,6 +198,29 @@
 +    "cfg(feature, values(\"v2_42\"))",
 +    "cfg(macos_12_unavailable)",
  ]
+--- a/wry/examples/custom_protocol/script.js
++++ b/wry/examples/custom_protocol/script.js
+@@ -5,18 +5,4 @@
+   console.log("hello from javascript in page2");
+ } else {
+   console.log("hello from javascript in page1");
+-
+-  if (typeof WebAssembly.instantiateStreaming !== "undefined") {
+-    WebAssembly.instantiateStreaming(fetch("/wasm.wasm")).then((wasm) => {
+-      console.log(wasm.instance.exports.main()); // should log 42
+-    });
+-  } else {
+-    // Older WKWebView may not support `WebAssembly.instantiateStreaming` yet.
+-    fetch("/wasm.wasm")
+-      .then((response) => response.arrayBuffer())
+-      .then((bytes) => WebAssembly.instantiate(bytes))
+-      .then((wasm) => {
+-        console.log(wasm.instance.exports.main()); // should log 42
+-      });
+-  }
+ }diff --git a/wry/examples/custom_protocol/wasm.wasm b/wry/examples/custom_protocol/wasm.wasm
+deleted file mode 100644
+Binary files a/wry/examples/custom_protocol/wasm.wasm and /dev/null differ
 --- a/wry/src/webkitgtk/mod.rs
 +++ b/wry/src/webkitgtk/mod.rs
 @@ -2,6 +2,8 @@
@@ -810,6 +833,366 @@
    panic!(
      "Failed to load ayatana-appindicator3 or appindicator3 dynamic library\n{}\n{}",
      libayatana.unwrap_err(),
+@@ -93,7 +94,7 @@
+     concat!("Alignment of ", stringify!(_GSList))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GSList>())).data as *const _ as usize },
++    ::std::mem::offset_of!(_GSList, data),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -103,7 +104,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GSList>())).next as *const _ as usize },
++    ::std::mem::offset_of!(_GSList, next),
+     8usize,
+     concat!(
+       "Offset of field: ",
+@@ -138,7 +139,7 @@
+     concat!("Alignment of ", stringify!(_GTypeClass))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GTypeClass>())).g_type as *const _ as usize },
++    ::std::mem::offset_of!(_GTypeClass, g_type),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -169,7 +170,7 @@
+     concat!("Alignment of ", stringify!(_GTypeInstance))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GTypeInstance>())).g_class as *const _ as usize },
++    ::std::mem::offset_of!(_GTypeInstance, g_class),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -222,7 +223,7 @@
+     concat!("Alignment of ", stringify!(_GValue__bindgen_ty_1))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_int as *const _ as usize },
++    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_int),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -232,7 +233,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_uint as *const _ as usize },
++    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_uint),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -242,7 +243,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_long as *const _ as usize },
++    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_long),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -252,7 +253,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_ulong as *const _ as usize },
++    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_ulong),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -262,7 +263,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_int64 as *const _ as usize },
++    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_int64),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -272,7 +273,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_uint64 as *const _ as usize },
++    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_uint64),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -282,7 +283,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_float as *const _ as usize },
++    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_float),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -292,7 +293,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_double as *const _ as usize },
++    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_double),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -302,7 +303,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_pointer as *const _ as usize },
++    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_pointer),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -325,7 +326,7 @@
+     concat!("Alignment of ", stringify!(_GValue))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GValue>())).g_type as *const _ as usize },
++    ::std::mem::offset_of!(_GValue, g_type),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -335,7 +336,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GValue>())).data as *const _ as usize },
++    ::std::mem::offset_of!(_GValue, data),
+     8usize,
+     concat!(
+       "Offset of field: ",
+@@ -427,7 +428,7 @@
+     concat!("Alignment of ", stringify!(_GParamSpec))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).g_type_instance as *const _ as usize },
++    ::std::mem::offset_of!(_GParamSpec, g_type_instance),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -437,7 +438,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).name as *const _ as usize },
++    ::std::mem::offset_of!(_GParamSpec, name),
+     8usize,
+     concat!(
+       "Offset of field: ",
+@@ -447,7 +448,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).flags as *const _ as usize },
++    ::std::mem::offset_of!(_GParamSpec, flags),
+     16usize,
+     concat!(
+       "Offset of field: ",
+@@ -457,7 +458,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).value_type as *const _ as usize },
++    ::std::mem::offset_of!(_GParamSpec, value_type),
+     24usize,
+     concat!(
+       "Offset of field: ",
+@@ -467,7 +468,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).owner_type as *const _ as usize },
++    ::std::mem::offset_of!(_GParamSpec, owner_type),
+     32usize,
+     concat!(
+       "Offset of field: ",
+@@ -477,7 +478,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GParamSpec>()))._nick as *const _ as usize },
++    ::std::mem::offset_of!(_GParamSpec, _nick),
+     40usize,
+     concat!(
+       "Offset of field: ",
+@@ -487,7 +488,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GParamSpec>()))._blurb as *const _ as usize },
++    ::std::mem::offset_of!(_GParamSpec, _blurb),
+     48usize,
+     concat!(
+       "Offset of field: ",
+@@ -497,7 +498,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).qdata as *const _ as usize },
++    ::std::mem::offset_of!(_GParamSpec, qdata),
+     56usize,
+     concat!(
+       "Offset of field: ",
+@@ -507,7 +508,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).ref_count as *const _ as usize },
++    ::std::mem::offset_of!(_GParamSpec, ref_count),
+     64usize,
+     concat!(
+       "Offset of field: ",
+@@ -517,7 +518,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).param_id as *const _ as usize },
++    ::std::mem::offset_of!(_GParamSpec, param_id),
+     68usize,
+     concat!(
+       "Offset of field: ",
+@@ -553,7 +554,7 @@
+     concat!("Alignment of ", stringify!(_GObject))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GObject>())).g_type_instance as *const _ as usize },
++    ::std::mem::offset_of!(_GObject, g_type_instance),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -563,7 +564,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GObject>())).ref_count as *const _ as usize },
++    ::std::mem::offset_of!(_GObject, ref_count),
+     8usize,
+     concat!(
+       "Offset of field: ",
+@@ -573,7 +574,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GObject>())).qdata as *const _ as usize },
++    ::std::mem::offset_of!(_GObject, qdata),
+     16usize,
+     concat!(
+       "Offset of field: ",
+@@ -622,7 +623,7 @@
+     concat!("Alignment of ", stringify!(_GtkWidget))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GtkWidget>())).parent_instance as *const _ as usize },
++    ::std::mem::offset_of!(_GtkWidget, parent_instance),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -632,7 +633,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GtkWidget>())).priv_ as *const _ as usize },
++    ::std::mem::offset_of!(_GtkWidget, priv_),
+     24usize,
+     concat!(
+       "Offset of field: ",
+@@ -665,7 +666,7 @@
+     concat!("Alignment of ", stringify!(_GtkContainer))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GtkContainer>())).widget as *const _ as usize },
++    ::std::mem::offset_of!(_GtkContainer, widget),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -675,7 +676,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GtkContainer>())).priv_ as *const _ as usize },
++    ::std::mem::offset_of!(_GtkContainer, priv_),
+     32usize,
+     concat!(
+       "Offset of field: ",
+@@ -708,7 +709,7 @@
+     concat!("Alignment of ", stringify!(_GtkMenuShell))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GtkMenuShell>())).container as *const _ as usize },
++    ::std::mem::offset_of!(_GtkMenuShell, container),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -718,7 +719,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GtkMenuShell>())).priv_ as *const _ as usize },
++    ::std::mem::offset_of!(_GtkMenuShell, priv_),
+     40usize,
+     concat!(
+       "Offset of field: ",
+@@ -751,7 +752,7 @@
+     concat!("Alignment of ", stringify!(_GtkMenu))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GtkMenu>())).menu_shell as *const _ as usize },
++    ::std::mem::offset_of!(_GtkMenu, menu_shell),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -761,7 +762,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GtkMenu>())).priv_ as *const _ as usize },
++    ::std::mem::offset_of!(_GtkMenu, priv_),
+     48usize,
+     concat!(
+       "Offset of field: ",
+@@ -795,7 +796,7 @@
+     concat!("Alignment of ", stringify!(_GtkStatusIcon))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GtkStatusIcon>())).parent_instance as *const _ as usize },
++    ::std::mem::offset_of!(_GtkStatusIcon, parent_instance),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -805,7 +806,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_GtkStatusIcon>())).priv_ as *const _ as usize },
++    ::std::mem::offset_of!(_GtkStatusIcon, priv_),
+     24usize,
+     concat!(
+       "Offset of field: ",
+@@ -879,7 +880,7 @@
+     concat!("Alignment of ", stringify!(_AppIndicator))
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_AppIndicator>())).parent as *const _ as usize },
++    ::std::mem::offset_of!(_AppIndicator, parent),
+     0usize,
+     concat!(
+       "Offset of field: ",
+@@ -889,7 +890,7 @@
+     )
+   );
+   assert_eq!(
+-    unsafe { &(*(::std::ptr::null::<_AppIndicator>())).priv_ as *const _ as usize },
++    ::std::mem::offset_of!(_AppIndicator, priv_),
+     24usize,
+     concat!(
+       "Offset of field: ",
 @@ -915,7 +916,7 @@
    icon_name: *const gchar,
    category: AppIndicatorCategory,

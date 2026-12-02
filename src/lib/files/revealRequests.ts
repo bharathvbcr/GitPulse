@@ -179,17 +179,6 @@ export function parseColonLineJump(
   return { line: parsed.target, column: parsed.column };
 }
 
-/**
- * Recognizes `:42` or `:42:10` entered into Find as a line-jump shorthand when
- * regex mode is off and the file does not already contain matching literal text.
- */
-export function colonLineJump(
-  query: string,
-  lineCount: number,
-  options: { regex?: boolean; hasMatches?: boolean } = {},
-): number | null {
-  return parseColonLineJump(query, lineCount, options)?.line ?? null;
-}
 
 /** Drops any pending request. For teardown and tests. */
 export function clearReveal(): void {

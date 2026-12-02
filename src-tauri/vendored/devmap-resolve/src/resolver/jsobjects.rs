@@ -641,6 +641,17 @@ impl Resolver {
         self.object_member_walk(&object_file, &object, member, limit, &mut Vec::new())
     }
 
+    /// A receiver the extractor wrote as a call's result, and the callee it
+    /// names: `useNav()` for a member destructured out of
+    /// `const { goBack } = useNav()`. The call is not at the use site, so
+    /// [`Self::is_chained_factory_receiver`] cannot see it; the spelling says
+    /// it instead, and the extractor's receivers carry no `()` otherwise.
+    pub(super) fn called_receiver(receiver: &str) -> Option<&str> {
+        receiver
+            .strip_suffix("()")
+            .filter(|callee| !callee.is_empty() && !callee.contains('('))
+    }
+
     /// Whether `ext` contains an inner call to `receiver` starting at the same
     /// byte as `span` and ending strictly before it — i.e., `receiver(...).m`.
     /// Distinguishes `createPanelTabCounts().report()` from a property lookup

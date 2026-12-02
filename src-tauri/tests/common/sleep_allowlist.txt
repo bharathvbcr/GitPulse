@@ -19,7 +19,7 @@
 #
 # Files another lane still holds are covered by a prefix with an exact count.
 # That is temporary: replace each with per-site entries once the owner lands.
-prefix | src/engine/worktree.rs | owned-elsewhere:b1108w2 | 2
+prefix | src/engine/worktree.rs | owned-elsewhere:b1108w2 | 4
 prefix | src/insights/ | owned-elsewhere:b1108w2 | 1
 prefix | src/engine/git_reader.rs | owned-elsewhere:b1108w2 | 2
 prefix | src/watcher/mod.rs | owned-elsewhere:ft-ade6e999 | 2
@@ -108,6 +108,8 @@ site | src/devmap/cli.rs | wait_test_status_delay | 0 | bounded-poll
 site | src/devmap/live.rs | LockHolder::hold | 0 | bounded-poll
 site | src/devmap/live.rs | LockHolder::release_and_reap | 0 | bounded-poll
 site | src/devmap/live.rs | ReleaseStub::drop | 0 | bounded-poll
+site | src/devmap/live.rs | a_build_running_when_live_refresh_is_turned_off_is_still_collected | 0 | bounded-poll
+site | src/devmap/live.rs | activation_still_builds_a_stale_index_when_live_refresh_is_off | 0 | bounded-poll
 site | src/devmap/live.rs | RemovalFixture::release_and_wait | 0 | bounded-poll
 site | src/devmap/live.rs | concurrency_stress_multiple_distinct_repositories | 0 | hold
 site | src/devmap/live.rs | removal_waits_for_the_seeded_refresh_and_leaves_no_directory | 1 | bounded-poll
@@ -260,6 +262,9 @@ site | src/logging/performance.rs | wait_until | 0 | bounded-poll
 # src/mavi/session.rs
 site | src/mavi/session.rs | written_answer | 0 | bounded-poll
 
+# src/mcp/a2a_tests.rs
+site | src/mcp/a2a_tests.rs | a_registration_never_reads_another_tests_session_binding_as_its_own | 0 | hold
+
 # src/mcp/worktree_seed_tests.rs
 site | src/mcp/worktree_seed_tests.rs | assert_build_runs_in | 0 | bounded-poll
 
@@ -337,6 +342,7 @@ site | src/terminal/host/client_tests.rs | FakeHost::start_on | 0 | unbounded-po
 site | src/terminal/host/client_tests.rs | a_failed_first_listing_is_retried_in_the_background | 0 | bounded-poll
 site | src/terminal/host/client_tests.rs | a_session_that_exited_is_no_longer_known | 0 | bounded-poll
 site | src/terminal/host/client_tests.rs | delivered_exits_are_not_vouched_for_while_their_recording_is_pending | 0 | bounded-poll
+site | src/terminal/host/client_tests.rs | legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host | 0 | unbounded-poll
 
 # src/terminal/host/legacy_tests.rs
 site | src/terminal/host/legacy_tests.rs | Fake::on | 0 | unbounded-poll
@@ -357,6 +363,12 @@ site | src/terminal/mod.rs | wait_until | 0 | bounded-poll
 
 # src/terminal/port_probe.rs
 site | src/terminal/port_probe.rs | start_listener_named | 0 | bounded-poll
+
+# src/terminal/tests/ack_cost.rs
+# The pause between a measurement's sets (ACKCOST_GAP_MS, 3000 ms unless set, 0 to skip it): it spaces
+# independent sets over host load and nothing asserts on its length.
+site | src/terminal/tests/ack_cost.rs | what_an_output_acknowledgement_costs | 0 | spacing
+site | src/terminal/tests/ack_cost.rs | what_an_output_acknowledgement_costs | 1 | spacing
 
 # src/test_support.rs
 site | src/test_support.rs | wait_gone | 0 | bounded-poll

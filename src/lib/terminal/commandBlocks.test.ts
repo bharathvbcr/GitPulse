@@ -36,7 +36,7 @@ function mockMarker(initialLine: number): BufferMarker & { shift(delta: number):
 
 describe("commandBlocks", () => {
   it("parses OSC 7 file URIs with percent-encoded UTF-8 and refuses sibling prefix escapes", () => {
-    expect(parseOsc7Path("file://macbook.local/Users/dev/Code/GitPulse/src%20dir/sub/")).toBe(
+    expect(parseOsc7Path("file://macbook.local/Users/dev/Code/GitPulse/src%20dir/sub/", ["macbook.local"])).toBe(
       "/Users/dev/Code/GitPulse/src dir/sub",
     );
     expect(parseOsc7Path("file:///C:/Users/dev/repo/src")).toBe("C:/Users/dev/repo/src");
@@ -47,6 +47,27 @@ describe("commandBlocks", () => {
     expect(resolveOsc7Subdir("/Users/dev/repo", "/Users/dev/repo/packages/ui")).toBe("packages/ui");
     expect(resolveOsc7Subdir("/Users/dev/repo", "/Users/dev/repo-evil/packages/ui")).toBeNull();
     expect(resolveOsc7Subdir("/Users/dev/repo", "/etc")).toBeNull();
+  });
+
+  it("ignores an OSC 7 cwd whose file:// host is not this machine", () => {
+    expect(parseOsc7Path("file://build-box.example.com/home/ci/repo", [])).toBeNull();
+    expect(parseOsc7Path("file://macbook.local/Users/dev/repo", [])).toBeNull();
+    expect(parseOsc7Path("file://macbook.local/Users/dev/repo", ["other.local"])).toBeNull();
+    expect(parseOsc7Path("file://localhost.evil.example/Users/dev/repo", ["macbook.local"])).toBeNull();
+    expect(parseOsc7Path("file://user@localhost/Users/dev/repo", [])).toBeNull();
+    expect(parseOsc7Path("file:///Users/dev/repo", [])).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://localhost/Users/dev/repo", [])).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://LOCALHOST/Users/dev/repo", [])).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://MacBook.local/Users/dev/repo", ["macbook.local"])).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("/Users/dev/repo")).toBe("/Users/dev/repo");
+  });
+
+  it("keeps a named local host when the caller does not know this machine's name", () => {
+    // Waylode's own shell integration emits file://$HOST/..., so an unknown hostname list
+    // must not stop local tabs following their folder (spec 004 T-01; T-04 wires the names).
+    expect(parseOsc7Path("file://Dev-Mac.local/Users/dev/repo")).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://Dev-Mac.local/Users/dev/repo", null)).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://Dev-Mac.local/Users/dev/repo", ["dev-mac.local"])).toBe("/Users/dev/repo");
   });
 
   it("parses OSC 133 prompt/command boundaries and exit statuses", () => {

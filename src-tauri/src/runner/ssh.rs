@@ -1148,7 +1148,11 @@ mod target_hash_tests {
     fn the_hash_covers_where_the_connection_goes_and_nothing_else() {
         let base = hash("user fake\nhostname mini.test\nport 22\n");
         assert_eq!(base.len(), 64, "a hex SHA-256");
-        assert_eq!(base, resolved_target_hash(GOOD).unwrap(), "other options are not part of it");
+        assert_eq!(
+            base,
+            resolved_target_hash(GOOD).unwrap(),
+            "other options are not part of it"
+        );
         assert_eq!(
             base,
             hash("port 22\nidentityfile /x\nhostname mini.test\nuser fake\n"),

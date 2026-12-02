@@ -197,8 +197,8 @@ impl std::fmt::Display for ManviTicketError {
                 write!(f, "Manvi single-use grant '{id}' was already consumed")
             }
             ManviTicketError::GrantExpired(id) => write!(f, "Manvi grant '{id}' expired"),
-            ManviTicketError::EntropyUnavailable(reason) => {
-                write!(f, "OS entropy unavailable for Manvi ticket/grant ID: {reason}")
+            ManviTicketError::EntropyUnavailable(m) => {
+                write!(f, "no ticket or grant minted: system randomness unavailable: {m}")
             }
         }
     }
@@ -209,6 +209,18 @@ impl std::error::Error for ManviTicketError {}
 const MAX_OPEN_MANVI_TICKETS: usize = 512;
 const MAX_MANVI_GRANTS: usize = 512;
 const MAX_MANVI_AUDIT_ENTRIES: usize = 1024;
+
+/// `prefix` plus 96 random bits, hex-encoded. Fails closed: when the entropy
+/// source fails nothing is minted, rather than an id derived from an
+/// all-zero buffer that anyone could guess. `fill` is the entropy source.
+fn mint_id(
+    prefix: &str,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<String, ManviTicketError> {
+    let mut raw_id = [0u8; 12];
+    fill(&mut raw_id).map_err(|e| ManviTicketError::EntropyUnavailable(e.to_string()))?;
+    Ok(format!("{prefix}{}", hex_encode(&raw_id)))
+}
 
 /// Stateful host bridge transporting Manvi soft-deny approval requests and
 /// redeeming single-use, hash-bound, TTL'd grants.
@@ -311,10 +323,7 @@ impl ManviTicketBridge {
         };
 
         let clamped_ttl = ttl_secs.clamp(1, MAX_MANVI_GRANT_TTL_SECS);
-        let mut raw_id = [0u8; 12];
-        getrandom::fill(&mut raw_id)
-            .map_err(|e| ManviTicketError::EntropyUnavailable(e.to_string()))?;
-        let ticket_id = format!("mvtk_{}", hex_encode(&raw_id));
+        let ticket_id = mint_id("mvtk_", getrandom::fill)?;
 
         let ticket = ManviPolicyTicket {
             ticket_id: ticket_id.clone(),
@@ -460,10 +469,7 @@ impl ManviTicketBridge {
 
         match verified_kind {
             ApprovalDecisionKind::AllowOnce => {
-                let mut raw_id = [0u8; 12];
-                getrandom::fill(&mut raw_id)
-                    .map_err(|e| ManviTicketError::EntropyUnavailable(e.to_string()))?;
-                let grant_id = format!("mvgr_{}", hex_encode(&raw_id));
+                let grant_id = mint_id("mvgr_", getrandom::fill)?;
                 let grant_expires = ticket.expires_at.min(now_secs + MAX_MANVI_GRANT_TTL_SECS);
                 let grant = ManviSingleUseGrant {
                     grant_id: grant_id.clone(),
@@ -484,7 +490,8 @@ impl ManviTicketBridge {
                         .grants
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    grants.retain(|_, existing| !existing.consumed && now_secs < existing.expires_at);
+                    grants
+                        .retain(|_, existing| !existing.consumed && now_secs < existing.expires_at);
                     while grants.len() >= MAX_MANVI_GRANTS {
                         let Some(oldest_key) = grants
                             .iter()
@@ -637,5 +644,34 @@ impl ManviTicketBridge {
             action_sha256: action_sha256.to_string(),
             outcome: outcome.to_string(),
         });
+    }
+}
+
+#[cfg(test)]
+mod mint_id_tests {
+    use super::{mint_id, ManviTicketError};
+
+    /// Before: the failed fill was discarded and the id was `mvtk_` plus 24
+    /// zeros, a guessable bearer id.
+    #[test]
+    fn a_failed_entropy_source_mints_no_id() {
+        let err = mint_id("mvtk_", |_| Err(getrandom::Error::UNSUPPORTED)).unwrap_err();
+        assert!(
+            matches!(err, ManviTicketError::EntropyUnavailable(_)),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_working_entropy_source_mints_a_prefixed_hex_id() {
+        let id = mint_id("mvgr_", |buf| {
+            buf.fill(0xab);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(id, format!("mvgr_{}", "ab".repeat(12)));
+        let real = mint_id("mvtk_", getrandom::fill).unwrap();
+        assert_eq!(real.len(), "mvtk_".len() + 24);
+        assert_ne!(real, format!("mvtk_{}", "0".repeat(24)));
     }
 }

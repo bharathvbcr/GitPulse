@@ -3,7 +3,7 @@
   "title": "Waylode ADE Surface Manifest",
   "version": "1.0.0",
   "owner_repo": "Waylode",
-  "repo_root": "/Users/bharath/Code/devtools/GitPulse",
+  "repo_root": ".",
   "ui": {
     "views": ["work", "mavi", "code", "history", "insights"],
     "view_count": 5,

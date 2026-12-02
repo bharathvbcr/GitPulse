@@ -79,11 +79,11 @@ const PAUSED_AT_HOP_LIMIT: &str =
 /// Hook processes waiting on one session.
 pub(crate) const MAX_WAITERS_PER_SESSION: usize = 2;
 /// Guaranteed minimum places reserved for GitPulse-hosted terminal sessions.
-pub(crate) const MAX_WAITERS_HOSTED: usize = 48;
+pub(crate) const MAX_WAITERS_HOSTED: usize = 96;
 /// Maximum places external sessions may occupy across the machine.
-pub(crate) const MAX_WAITERS_EXTERNAL: usize = 16;
+pub(crate) const MAX_WAITERS_EXTERNAL: usize = 32;
 /// Hook processes waiting on any session (`MAX_WAITERS_HOSTED + MAX_WAITERS_EXTERNAL`).
-pub(crate) const MAX_WAITERS_TOTAL: usize = 64;
+pub(crate) const MAX_WAITERS_TOTAL: usize = 128;
 /// Maximum consecutive Antigravity `PostInvocation` / `Stop` auto-continuations
 /// allowed within a single user turn.
 pub(crate) const MAX_CONTINUATIONS: u32 = 3;
@@ -362,6 +362,28 @@ pub(crate) enum EnvelopeProvenance {
         #[serde(default)]
         repo_root: String,
     },
+    /// Cross-teammate Cloud A2A envelope received over Waylode Labs relay.
+    /// Never promotable to `HumanConfirmed` or `SystemSteward`.
+    TeammatePeerAgent {
+        msg_id: String,
+        space_id: String,
+        from_member: String,
+        from_device: String,
+        from_peer: String,
+        provider: String,
+        #[serde(default)]
+        branch: String,
+        #[serde(default)]
+        thread_key: String,
+        hop: u32,
+        max_hops: u32,
+        #[serde(default)]
+        handoff_id: String,
+        #[serde(default)]
+        allow_auto_wake: bool,
+        #[serde(default)]
+        repo_root: String,
+    },
     SystemSteward {
         msg_id: String,
         model: String,
@@ -373,6 +395,27 @@ pub(crate) enum EnvelopeProvenance {
         #[serde(default)]
         bus_seq: u64,
     },
+}
+
+impl EnvelopeProvenance {
+    /// Whether delivering this envelope may wake or continue a host that is idle: a person's
+    /// message always, a peer's only while it is under its hop limit (the message at the limit is
+    /// shown to a running turn and is never a reason to start one), and a steward directive
+    /// never (waking a quiet session under host pressure would add load). The one answer behind
+    /// every continue-or-wake decision.
+    pub(crate) fn can_wake(&self) -> bool {
+        match self {
+            Self::HumanConfirmed => true,
+            Self::PeerAgent { hop, max_hops, .. } => hop < max_hops,
+            Self::TeammatePeerAgent {
+                allow_auto_wake,
+                hop,
+                max_hops,
+                ..
+            } => *allow_auto_wake && hop < max_hops,
+            Self::SystemSteward { .. } => false,
+        }
+    }
 }
 
 fn same_steward_repo(existing_root: &str, new_root: &str) -> bool {
@@ -482,6 +525,32 @@ pub(crate) struct ClaimedEnvelope {
     pub(crate) human_verified: bool,
 }
 
+/// Most expired-delivery records held at once.
+const MAX_EXPIRED_NOTICES: usize = 64;
+/// How long an expired-delivery record waits for a caller that can tell the sender.
+const EXPIRED_NOTICE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A peer message that was deleted unread because it outlived [`PENDING_TTL`]: what the sender
+/// needs to be told. The provenance sidecar supplied it, so it is the sender's own claim and the
+/// fields are checked before use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExpiredPeerNotice {
+    /// The recipient's session (the mailbox directory the message sat in).
+    pub session: String,
+    pub msg_id: String,
+    pub from_peer: String,
+    pub thread_key: String,
+    pub repo_root: String,
+    pub hop: u32,
+    pub max_hops: u32,
+}
+
+impl ExpiredPeerNotice {
+    fn file_name(&self) -> String {
+        format!("{}.{}.json", self.session, self.msg_id)
+    }
+}
+
 /// Where one deposited message stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Delivery {
@@ -505,7 +574,11 @@ pub(crate) enum Wait {
 }
 
 /// The outcome of waiting for a message with provenance.
+///
+/// The envelope is large (the teammate variant carries a space, a member and a device), but this
+/// is returned once per hook run and never stored, so boxing it would only add a call-site `*`.
 #[derive(Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum EnvelopeWait {
     Message(ClaimedEnvelope),
     TimedOut,
@@ -899,7 +972,7 @@ impl Mailbox {
             } else {
                 log::warn!(
                     target: "mailbox",
-                    "downgrading unverified HumanConfirmed envelope (session={session_uuid}, request_id={request_id}) to untrusted PeerAgent framing"
+                    "downgrading unverified HumanConfirmed envelope (request_id={request_id}) to untrusted PeerAgent framing"
                 );
                 (downgraded_peer_provenance(request_id), false)
             }
@@ -1123,11 +1196,140 @@ impl Mailbox {
                 continue;
             };
             if age(now, modified) > ttl && std::fs::remove_file(dir.join(&name)).is_ok() {
-                if let Some((_, _, id)) = parse_message_name(&name) {
+                if let Some((kind, _, id)) = parse_message_name(&name) {
+                    if kind == 'p' {
+                        self.record_expired_peer(session_uuid, id, now);
+                    }
                     self.remove_provenance(session_uuid, id);
                 }
             }
         }
+    }
+
+    /// Directory of the expired-delivery records, beside the session directories (it is not a
+    /// session: its name is not a session key).
+    fn expired_dir(&self) -> PathBuf {
+        self.root.join(".expired")
+    }
+
+    /// Notes that a pending peer message was deleted unread, so the sender can be told. Only a
+    /// peer message has a sender to tell; one with no readable provenance is dropped as before.
+    /// The record name is the session and the request id, so recording one message twice leaves
+    /// one record, and the number of records is capped: past it the notice is skipped (and
+    /// logged), never the sweep.
+    fn record_expired_peer(&self, session_uuid: &str, request_id: &str, now: SystemTime) {
+        let Ok(EnvelopeProvenance::PeerAgent {
+            msg_id,
+            from_peer,
+            thread_key,
+            hop,
+            max_hops,
+            repo_root,
+            ..
+        }) = self.read_provenance(session_uuid, request_id)
+        else {
+            return;
+        };
+        let notice = ExpiredPeerNotice {
+            session: session_uuid.to_string(),
+            msg_id,
+            from_peer,
+            thread_key,
+            repo_root,
+            hop,
+            max_hops,
+        };
+        let dir = self.expired_dir();
+        if private_dir(&dir).is_err() {
+            return;
+        }
+        let target = dir.join(notice.file_name());
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return;
+        }
+        if regular_files(&dir).len() >= MAX_EXPIRED_NOTICES {
+            log::warn!(target: "mailbox", "expired-delivery records are full; the sender of an expired message is not told");
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(&notice) else {
+            return;
+        };
+        let temp = dir.join(format!(".tmp-{}-{:08x}", std::process::id(), nonce(now)));
+        if write_private(&temp, &bytes).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return;
+        }
+        if crate::fs_entry::rename_noreplace(&temp, &target).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+
+    /// Deletes what has outlived its time in every session, so a message nobody has touched since
+    /// it was deposited still expires (and is recorded by [`record_expired_peer`]). Best effort.
+    pub(crate) fn sweep_expired(&self, now: SystemTime) {
+        if let Ok(_root_lock) = self.lock_root() {
+            self.prune_sessions(now);
+        }
+    }
+
+    /// [`Self::sweep_expired`] unless a sweep ran within `every`, in any process: the stamp is a file
+    /// in the mailbox root, because a hook is a fresh process on every call and so cannot keep the
+    /// time in memory. Whether a sweep ran.
+    pub(crate) fn sweep_expired_throttled(&self, now: SystemTime, every: Duration) -> bool {
+        let stamp = self.root.join(".last-sweep");
+        let due = std::fs::metadata(&stamp)
+            .and_then(|meta| meta.modified())
+            .map_or(true, |modified| age(now, modified) >= every);
+        if !due {
+            return false;
+        }
+        // Stamped before the sweep, so a hook that arrives while it runs does not queue a second
+        // one on the root lock; with changing content so the modification time moves everywhere.
+        if private_dir(&self.root).is_ok() {
+            let _ = std::fs::write(&stamp, millis(now).to_string());
+        }
+        self.sweep_expired(now);
+        true
+    }
+
+    /// The peer messages that expired unread and whose sender has not been told yet, oldest
+    /// first, at most [`MAX_EXPIRED_NOTICES`]. A record nobody settled within
+    /// [`EXPIRED_NOTICE_TTL`], or one that no longer parses, is deleted rather than kept forever.
+    pub(crate) fn expired_peer_notices(&self, now: SystemTime) -> Vec<ExpiredPeerNotice> {
+        let dir = self.expired_dir();
+        let mut files = regular_files(&dir);
+        files.retain(|(name, _)| name.ends_with(".json"));
+        files.sort_by_key(|(_, modified)| *modified);
+        let mut out = Vec::new();
+        for (name, modified) in files.into_iter().take(MAX_EXPIRED_NOTICES) {
+            let path = dir.join(&name);
+            if age(now, modified) > EXPIRED_NOTICE_TTL {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            let parsed = std::fs::metadata(&path)
+                .ok()
+                .filter(|meta| meta.len() <= MAX_META_BYTES)
+                .and_then(|_| std::fs::read_to_string(&path).ok())
+                .and_then(|text| serde_json::from_str::<ExpiredPeerNotice>(&text).ok())
+                .filter(|n| {
+                    session_key(&n.session).is_ok()
+                        && valid_request_id(&n.msg_id)
+                        && n.file_name() == name
+                });
+            match parsed {
+                Some(notice) => out.push(notice),
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        out
+    }
+
+    /// Forgets one expired-delivery record once its sender has been told.
+    pub(crate) fn settle_expired_peer_notice(&self, notice: &ExpiredPeerNotice) {
+        let _ = std::fs::remove_file(self.expired_dir().join(notice.file_name()));
     }
 
     /// The creation stamp for the next envelope of a session: the caller's clock, but strictly
@@ -1250,8 +1452,10 @@ impl Mailbox {
         }
         let mut pending = 0usize;
         let mut peer_pending = 0usize;
-        let counts_as_peer =
-            matches!(provenance, EnvelopeProvenance::PeerAgent { .. }) && !overflow_notice;
+        let counts_as_peer = matches!(
+            provenance,
+            EnvelopeProvenance::PeerAgent { .. } | EnvelopeProvenance::TeammatePeerAgent { .. }
+        ) && !overflow_notice;
         let steward_repo = match &provenance {
             EnvelopeProvenance::SystemSteward { repo_root, .. } => Some(repo_root.as_str()),
             _ => None,
@@ -1282,7 +1486,8 @@ impl Mailbox {
                 if let Some((_, _, id)) = parse_message_name(name) {
                     if matches!(
                         self.read_provenance(&key, id),
-                        Ok(ref held @ EnvelopeProvenance::PeerAgent { .. })
+                        Ok(ref held @ (EnvelopeProvenance::PeerAgent { .. }
+                            | EnvelopeProvenance::TeammatePeerAgent { .. }))
                             if !is_overflow_notice(id, held)
                     ) {
                         peer_pending += 1;
@@ -1345,6 +1550,11 @@ impl Mailbox {
                 repo_root,
                 max_hops,
                 ..
+            }
+            | EnvelopeProvenance::TeammatePeerAgent {
+                repo_root,
+                max_hops,
+                ..
             } => (repo_root.clone(), *max_hops),
             _ => {
                 return self
@@ -1358,8 +1568,8 @@ impl Mailbox {
         }
         let for_peer = session.to_ascii_lowercase();
         let notice_text = format!(
-            "More peer messages are waiting on the GitPulse agent bus for this session in {repo_root}. \
-             Call gitpulse_agent_inbox with repo_path={repo_root} and for_peer={for_peer} to read them; \
+            "More peer messages are waiting on the Waylode agent bus for this session in {repo_root}. \
+             Call waylode_agent_inbox with repo_path={repo_root} and for_peer={for_peer} to read them; \
              pass ack=true to mark what it reads as read, or page with next_since_seq (as since_seq) and mailbox_cursor_ms (as since_mailbox_ms)."
         );
         let notice_id = overflow_notice_id(&repo_root);
@@ -1688,10 +1898,31 @@ impl Mailbox {
         Ok(false)
     }
 
-    /// Checks whether unread pending messages exist for `session` without
-    /// claiming them (used by `cmd_terminal_deliver_peer` so modal prompts do
-    /// not drop messages).
+    /// Checks whether unread pending messages that may wake the session exist for it, without
+    /// claiming them (used by `cmd_terminal_deliver_peer` so modal prompts do not drop messages).
+    /// A message at its hop limit, or a steward directive, is pending but is not a reason to
+    /// type a wake prompt into the terminal: it is shown to a turn already running, never starts
+    /// one ([`EnvelopeProvenance::can_wake`]).
     pub(crate) fn has_pending(&self, session: &str, now: SystemTime) -> Result<bool, MailboxError> {
+        Ok(!self
+            .peek_named(session, 1, now, EnvelopeProvenance::can_wake)?
+            .is_empty())
+    }
+
+    /// Checks whether at least one unread pending envelope for `session` satisfies
+    /// `accept` after provenance authentication, without claiming any envelope. Production asks
+    /// [`Self::has_pending`], which is [`EnvelopeProvenance::can_wake`]; this is the same
+    /// question with the answer supplied, which the tests use to hold the two to one answer.
+    #[cfg(test)]
+    pub(crate) fn has_pending_matching<F>(
+        &self,
+        session: &str,
+        now: SystemTime,
+        accept: F,
+    ) -> Result<bool, MailboxError>
+    where
+        F: Fn(&EnvelopeProvenance) -> bool,
+    {
         let key = session_key(session)?;
         let dir = self.root.join(&key);
         match std::fs::symlink_metadata(&dir) {
@@ -1701,9 +1932,35 @@ impl Mailbox {
         }
         let _session_lock = self.lock_session(&key)?;
         self.expire_session(&key, &dir, now);
-        Ok(regular_files(&dir)
-            .iter()
-            .any(|(n, _)| n.starts_with("p-") && parse_message_name(n).is_some()))
+        let mut pending: Vec<String> = regular_files(&dir)
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with("p-") && parse_message_name(name).is_some())
+            .collect();
+        pending.sort();
+        for name in pending {
+            let Some((_, _, id)) = parse_message_name(&name) else {
+                continue;
+            };
+            match (
+                read_message(&dir.join(&name)),
+                self.read_provenance(&key, id),
+            ) {
+                (Ok(text), Ok(provenance)) => {
+                    let (provenance, _) = self.authenticate_provenance(&key, id, &text, provenance);
+                    if accept(&provenance) {
+                        return Ok(true);
+                    }
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    log::warn!(
+                        target: "mailbox",
+                        "skipped an unreadable pending envelope during match check: {error}"
+                    );
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn read_u64_counter(&self, subdir: &str, session_uuid: &str) -> Result<u64, MailboxError> {
@@ -1801,6 +2058,24 @@ impl Mailbox {
         self.write_u64_counter(".continuations", &key, 0, now)?;
         self.write_u64_counter(".stop_continued", &key, 0, now)?;
         Ok(true)
+    }
+
+    /// The signature of the split-group notice last shown to this session (`0`: none, or "not in
+    /// a split" was the last thing said).
+    pub(crate) fn split_notice_signature(&self, session: &str) -> Result<u64, MailboxError> {
+        let key = session_key(session)?;
+        self.read_u64_counter(".split_notice", &key)
+    }
+
+    /// Records the signature of the split-group notice just shown to this session.
+    pub(crate) fn set_split_notice_signature(
+        &self,
+        session: &str,
+        value: u64,
+    ) -> Result<(), MailboxError> {
+        let key = session_key(session)?;
+        let _session_lock = self.lock_session(&key)?;
+        self.write_u64_counter(".split_notice", &key, value, SystemTime::now())
     }
 
     /// Reads the current per-turn continuation count for Antigravity hooks.

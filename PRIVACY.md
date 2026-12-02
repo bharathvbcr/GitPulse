@@ -2,13 +2,13 @@
 
 **Scope:** Waylode Primary (`main`, dual-licensed `MIT OR Apache-2.0`), including the Waylode Desktop application (`src-tauri`), local helper binaries (`waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-worktree`), and the mobile companion (`apps/mobile`). For the opt-in remote team/cloud capabilities in Waylode Labs, see the Labs branch documentation (`docs/LABS.md`) and the separate `gitpulse-relay` server repository (`PRIVACY.md`).
 
-**Core commitment:** **Waylode is local-first, zero-account, and zero-telemetry by default.** Your source code, Git history, diffs, worktrees, terminal output, DevMap code indexes, and local task boards reside on your own hardware and are never sent to Waylode-operated analytics or telemetry servers.
+**Core commitment:** **Waylode is local-first and needs no account; no analytics dependency is added (no PostHog, Sentry or other analytics package in `Cargo.toml` or `package.json`), and a full network audit is pending.** Your source code, Git history, diffs, worktrees, terminal output, DevMap code indexes, and local task boards reside on your own hardware; Waylode operates no analytics or telemetry server to send them to. The network is used for git remotes, GitHub, release checks you turn on, tool downloads and the providers you configure.
 
 ---
 
 ## 1. Network Egress & Data Flow Summary
 
-Waylode makes no outbound network requests in the background by default. Network traffic occurs only when you explicitly invoke or enable a feature below:
+These are the paths known to use the network, each started by something you do or turn on. Until the full network audit is done, this table is an inventory of the known paths, not a guarantee that no other path exists:
 
 | Feature / Path | Default State | Destination | Data Leaving Your Device | Safeguards |
 | --- | --- | --- | --- | --- |

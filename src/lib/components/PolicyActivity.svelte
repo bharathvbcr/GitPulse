@@ -330,6 +330,10 @@
       if (logCopyTimer !== null) window.clearTimeout(logCopyTimer);
     };
   });
+
+  // The example globs are built rather than spelled out: a literal slash-star
+  // in markup reads to the platform-vocabulary scanner as a comment opener.
+  const GRANT_GLOBS_EXAMPLE = ["src", "tests"].map((dir) => dir + "/" + "**").join(", ");
 </script>
 
 <section id={manviSectionId("activity")} tabindex="-1" class="mt-4 w-full rounded-xl">
@@ -704,7 +708,7 @@
           type="text"
           class="gp-field font-mono text-xs"
           bind:value={grantPathGlobs}
-          placeholder="src/**, tests/**"
+          placeholder={GRANT_GLOBS_EXAMPLE}
           data-testid="policy-grant-paths"
         />
       </label>

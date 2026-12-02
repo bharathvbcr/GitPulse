@@ -236,6 +236,7 @@ const UNMETERED_ALLOWLIST: &[(&str, &str)] = &[
     ("github_integration.rs", "no spawn: builds `gh` argv without running it"),
     ("gitpulsed_single_owner.rs", "subprocess-only: drives the daemon binary; daemon_lock::running reads a lock"),
     ("gtk_runtime.rs", "no git spawn: desktop runtime probing"),
+    ("headless_wiring_process.rs", "subprocess-only: drives waylode-mcp and waylode-hook built for this feature set; the library supplies LockedSpawn, and nothing here reaches the metered git gate"),
     ("hook_deadline_reap.rs", "subprocess-only: drives gitpulse-hook"),
     ("hook_gate_app.rs", "no git spawn: desktop::instance claim and hooks::serve_gate resolve paths through find_git_root, which reads the filesystem"),
     ("hook_gate_bench.rs", "no git spawn: desktop::instance claim and hooks::serve_gate resolve paths through find_git_root, which reads the filesystem"),
@@ -265,6 +266,7 @@ const UNMETERED_ALLOWLIST: &[(&str, &str)] = &[
     ("signal_guard_live.rs", "no git spawn: hooks::signal_guard reads the process table"),
     ("signal_teardown.rs", "subprocess-only: signal teardown of child processes; procguard only"),
     ("spawn_budget_isolation.rs", "builds the gate once from its first spawn and must stay off the shared record; lifting the cap would defeat it"),
+    ("trust_cli_process.rs", "subprocess-only: drives `waylode-mcp trust` and `call` as a child process; the library supplies agent_env::CLAUDE_CODE_ENV and LockedSpawn (it runs `git init` through it), and nothing here reaches the metered git gate"),
     ("updates_integration.rs", "no spawn: updates::{evaluate, latest_stable_tag} parse text handed to them"),
     ("windows_runtime.rs", "no git spawn: the Windows WebView2/Win32 runtime smoke test, parallel to gtk_runtime.rs; the library supplies desktop::{install_menu, set_recent_menu, DesktopState}, and on other targets main only prints that it does not apply"),
 ];

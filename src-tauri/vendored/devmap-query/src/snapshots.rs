@@ -47,8 +47,16 @@ fn snapshot_tokens(snapshot: &SemanticSnapshot) -> u32 {
     SNAPSHOT_HEADER_TOKENS.saturating_add(rows.saturating_mul(SNAPSHOT_SYMBOL_TOKENS))
 }
 
+fn reported_language(ext: &Extraction) -> &str {
+    if ext.language == "c" {
+        devmap_extract::model::code_language_of(&ext.language, &ext.engine)
+    } else {
+        ext.language.as_str()
+    }
+}
+
 fn is_public_symbol(sym: &ExtractedSymbol, ext: &Extraction) -> bool {
-    match ext.language.as_str() {
+    match reported_language(ext) {
         "python" => !sym.name.starts_with('_'),
         "rust" => sym.is_exported,
         "go" => sym.is_exported,
@@ -86,7 +94,7 @@ pub fn semantic_snapshot_for_file(
         budget_take(symbols, token_budget, |_| SNAPSHOT_SYMBOL_TOKENS);
     SemanticSnapshot {
         file_path: ext.file_path.clone(),
-        language: ext.language.clone(),
+        language: reported_language(ext).to_string(),
         symbols: resp.items,
         shown: resp.shown,
         total: resp.total,

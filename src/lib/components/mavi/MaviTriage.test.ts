@@ -24,6 +24,7 @@ describe("MaviApproval keyboard triage", () => {
       reason: null,
     },
     background: false,
+    startedAt: null,
   };
 
   it("renders guarded modifier keycaps for Allow and Deny", () => {
@@ -97,6 +98,7 @@ describe("MaviChanges cross-worktree actions", () => {
           parentId: null,
           approval: null,
           background: false,
+          startedAt: null,
         },
       ],
       turn: 1,
@@ -108,6 +110,7 @@ describe("MaviChanges cross-worktree actions", () => {
       activity: null,
       costUsd: 0,
       backgroundTasks: [],
+      lineAt: null,
       turnFiles: {},
       stderr: [],
       ended: null,

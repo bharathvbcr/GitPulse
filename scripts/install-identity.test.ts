@@ -96,6 +96,33 @@ describe("source digest", () => {
     expect(sourceDigest(root).digest).not.toBe(before);
   });
 
+  it("covers compile-time embedded SQL migrations, plugin assets, and contracts", () => {
+    expect(RECORD_VERSION).toBe(2);
+    const root = tree({
+      ...BASE,
+      "src-tauri/vendored/dc-store/src/workbench/schema.sql": "CREATE TABLE x(id INT);\n",
+      "plugins/waylode/plugin.json": '{"name":"waylode","version":"1.2.3"}\n',
+      "plugins/waylode/skills/insights/SKILL.md": "# Insights\n",
+      "contracts/verdict.schema.json": '{"type":"object"}\n',
+    });
+    const d0 = sourceDigest(root).digest;
+    writeFileSync(path.join(root, "src-tauri/vendored/dc-store/src/workbench/schema.sql"), "CREATE TABLE x(id INT, y TEXT);\n");
+    const d1 = sourceDigest(root).digest;
+    expect(d1).not.toBe(d0);
+
+    writeFileSync(path.join(root, "plugins/waylode/plugin.json"), '{"name":"waylode","version":"1.2.4"}\n');
+    const d2 = sourceDigest(root).digest;
+    expect(d2).not.toBe(d1);
+
+    writeFileSync(path.join(root, "plugins/waylode/skills/insights/SKILL.md"), "# Insights v2\n");
+    const d3 = sourceDigest(root).digest;
+    expect(d3).not.toBe(d2);
+
+    writeFileSync(path.join(root, "contracts/verdict.schema.json"), '{"type":"object","required":["action"]}\n');
+    const d4 = sourceDigest(root).digest;
+    expect(d4).not.toBe(d3);
+  });
+
   it("refuses an empty walk rather than hashing nothing into a stable value", () => {
     // A digest over no files would compare equal to itself forever, which is a
     // check that agrees with everything it is asked.
@@ -212,5 +239,42 @@ describe("what the recorder records", () => {
     expect(names.length).toBeGreaterThan(0);
     expect(names).toContain("waylode-hook");
     expect(names).toContain("waylode-mcp");
+  });
+
+  it("writes install records atomically via temp+rename without leaving temp files", async () => {
+    const { readFileSync, readdirSync } = await import("node:fs");
+    const { writeInstallRecord } = await import("./install-identity.mjs");
+    const source = readFileSync(new URL("./install-identity.mjs", import.meta.url), "utf8");
+    expect(source).toContain("renameSync(tmp, file)");
+    expect(source).toContain("unlinkSync(tmp)");
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), "waylode-record-atomic-"));
+    const prevHome = process.env.HOME;
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    const prevAppData = process.env.APPDATA;
+    process.env.HOME = dir;
+    process.env.XDG_CONFIG_HOME = dir;
+    process.env.APPDATA = dir;
+    try {
+      const writtenPath = writeInstallRecord({
+        version: RECORD_VERSION,
+        installedAt: "2026-11-27T00:00:00.000Z",
+        sourceRoot: "/repo",
+        sourceDigest: "a".repeat(64),
+        sourceFileCount: 3,
+        binaries: { "/usr/bin/waylode-mcp": "b".repeat(64) },
+      });
+      const files = readdirSync(path.dirname(writtenPath));
+      expect(files).toEqual(["mcp-install-v1.json"]);
+      expect(JSON.parse(readFileSync(writtenPath, "utf8")).version).toBe(RECORD_VERSION);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prevXdg;
+      if (prevAppData === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = prevAppData;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

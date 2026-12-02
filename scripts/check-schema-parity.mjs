@@ -28,7 +28,7 @@
  *   GitPulse keeps a copy it builds its side of the seam against. That row
  *   compares the two files byte for byte.
  *
- * - GitPulse serves 11 `devmap_*` tools through gitpulse-mcp without vendoring
+ * - GitPulse serves 12 `devmap_*` tools through gitpulse-mcp without vendoring
  *   devmap-serve, so no Rust test can see upstream's `TOOL_NAMES`. That row
  *   asserts GitPulse's names are a subset of devmap-serve's at the vendored
  *   DevCouncil commit.
@@ -53,13 +53,17 @@
  * or the owner could not be read · 2 usage.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import { DEFAULT_TIMEOUT_MS, SERVER_BIN, probeServer, resolveOnPath } from "./check-mcp-install.mjs";
 import { failOnGitBound, findSibling } from "./vendor-crates.mjs";
+
+const LEGACY_SERVER_BIN = "gitpulse-mcp";
+const DEFAULT_LEGACY_APP = "/Applications/GitPulse.app";
+const DEFAULT_LEGACY_LABS_APP = "/Users/Shared/GitPulse-Labs/GitPulse-Labs.app";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -495,19 +499,60 @@ export function contractRow(reader, copy, ownerCheckout) {
 }
 
 /**
- * An installed `waylode-mcp`: what its manifest says it reads. A binary from
- * before the manifest named dc-store and the workbench reports only the store,
- * and is unverifiable for the other two rather than assumed to match.
+ * Reads DevCouncil's `protocols/schema-versions/v1.json` manifest (including
+ * `devmap_formats.extraction_schema_version` and `stack_lease_format`) so drift
+ * between the Rust source constants and the shared protocol JSON is caught.
+ *
+ * @param {string} devcouncil
+ * @returns {Reading}
+ */
+export function protocolManifestReading(devcouncil) {
+  const reader = "DevCouncil protocols/schema-versions/v1.json";
+  const file = path.join(devcouncil, "protocols", "schema-versions", "v1.json");
+  if (!existsSync(file)) return { reader, keys: ALL_KEYS, absent: `${file} not present` };
+  /** @type {any} */
+  let doc;
+  try {
+    doc = JSON.parse(readFileSync(file, "utf8"));
+  } catch (err) {
+    return { reader, keys: ALL_KEYS, error: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  /** @type {Schemas} */
+  const schemas = {};
+  const toInt = (/** @type {unknown} */ v) => {
+    if (typeof v === "number" && Number.isSafeInteger(v) && v > 0) return v;
+    if (typeof v === "string" && /^\d+$/.test(v)) return Number(v);
+    return undefined;
+  };
+  const store = toInt(doc?.devmap_store?.current_schema_version);
+  const dcStore = toInt(doc?.dc_store?.schema_version);
+  const workbench = toInt(doc?.dc_store?.workbench_schema);
+  const extract = toInt(doc?.devmap_formats?.extraction_schema_version);
+  const lease = toInt(doc?.devmap_formats?.stack_lease_format);
+  if (store !== undefined) schemas.store = store;
+  if (dcStore !== undefined) schemas.dcStore = dcStore;
+  if (workbench !== undefined) schemas.workbench = workbench;
+  if (extract !== undefined) schemas.extract = extract;
+  if (lease !== undefined) schemas.lease = lease;
+  return { reader, keys: ALL_KEYS, schemas };
+}
+
+/**
+ * An installed `waylode-mcp` or legacy `gitpulse-mcp`: what its manifest says
+ * it reads. A binary from before the manifest named dc-store and the workbench
+ * reports only the store, and is unverifiable for the other two rather than
+ * assumed to match.
  *
  * @param {string} reader
  * @param {string | null} bin
  * @param {string} absent
  * @param {number} timeoutMs
+ * @param {{ allowLegacyManifestUri?: boolean }} [opts]
  * @returns {Promise<Reading>}
  */
-async function serverReading(reader, bin, absent, timeoutMs) {
+export async function serverReading(reader, bin, absent, timeoutMs, opts = {}) {
   if (bin === null || !existsSync(bin)) return { reader, keys: ALL_KEYS, absent };
-  const probe = await probeServer(bin, timeoutMs);
+  const probe = await probeServer(bin, timeoutMs, opts);
   if (probe.error !== null && probe.storeSchema === null) return { reader, keys: ALL_KEYS, error: `${bin}: ${probe.error}` };
   /** @type {Schemas} */
   const schemas = {};
@@ -519,8 +564,18 @@ async function serverReading(reader, bin, absent, timeoutMs) {
   // A binary built before the manifest named `stackLeaseFormatVersion` is
   // unverifiable for the lease format, never assumed to match.
   return schemas.lease === undefined
-    ? { reader, keys: ALL_KEYS, schemas, note: "the waylode-mcp manifest does not name its stack lease format" }
+    ? { reader, keys: ALL_KEYS, schemas, note: "the MCP server manifest does not name its stack lease format" }
     : { reader, keys: ALL_KEYS, schemas };
+}
+
+/** @param {string | null} a @param {string | null} b */
+function sameRealPath(a, b) {
+  if (!a || !b) return false;
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return path.resolve(a) === path.resolve(b);
+  }
 }
 
 /**
@@ -614,15 +669,49 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   } catch (err) {
     readings.push({ reader: "Waylode vendored crates", keys: ALL_KEYS, error: err instanceof Error ? err.message : String(err) });
   }
+  readings.push(protocolManifestReading(devcouncil));
   readings.push(devmapReading());
   readings.push(dcstoreReading());
-  readings.push(await serverReading(`${SERVER_BIN} (PATH)`, resolveOnPath(SERVER_BIN), "not on PATH", timeoutMs));
+  const waylodeOnPath = resolveOnPath(SERVER_BIN);
+  readings.push(await serverReading(`${SERVER_BIN} (PATH)`, waylodeOnPath, "not on PATH", timeoutMs));
+  const legacyOnPath = resolveOnPath(LEGACY_SERVER_BIN);
+  if (legacyOnPath !== null && !sameRealPath(legacyOnPath, waylodeOnPath)) {
+    readings.push(await serverReading(
+      `${LEGACY_SERVER_BIN} (PATH, distinct legacy binary)`,
+      legacyOnPath,
+      "not on PATH",
+      timeoutMs,
+      { allowLegacyManifestUri: true },
+    ));
+  }
   readings.push(await serverReading(
     `Waylode.app (its bundled ${SERVER_BIN})`,
     path.join(app, "Contents", "MacOS", SERVER_BIN),
     `no ${app}`,
     timeoutMs,
   ));
+  const legacyApp = env.WAYLODE_LEGACY_APP ?? DEFAULT_LEGACY_APP;
+  const legacyAppBin = path.join(legacyApp, "Contents", "MacOS", LEGACY_SERVER_BIN);
+  if (existsSync(legacyAppBin)) {
+    readings.push(await serverReading(
+      `GitPulse.app (legacy bundled ${LEGACY_SERVER_BIN})`,
+      legacyAppBin,
+      `no ${legacyApp}`,
+      timeoutMs,
+      { allowLegacyManifestUri: true },
+    ));
+  }
+  const legacyLabsApp = env.WAYLODE_LEGACY_LABS_APP ?? env.GITPULSE_LABS_APP ?? DEFAULT_LEGACY_LABS_APP;
+  const legacyLabsBin = path.join(legacyLabsApp, "Contents", "MacOS", LEGACY_SERVER_BIN);
+  if (existsSync(legacyLabsBin)) {
+    readings.push(await serverReading(
+      `GitPulse-Labs.app (legacy bundled ${LEGACY_SERVER_BIN})`,
+      legacyLabsBin,
+      `no ${legacyLabsApp}`,
+      timeoutMs,
+      { allowLegacyManifestUri: true },
+    ));
+  }
   const manvi = checkout("Manvi", env.WAYLODE_MANVI_ROOT ?? env.GITPULSE_MANVI_ROOT);
   readings.push(pinReading("Manvi pin (scripts/module-pins.txt)", devcouncil, head, manvi, path.join("scripts", "module-pins.txt"), manviPin));
   readings.push(pinReading("Jarvis pin (upstream.lock.json)", devcouncil, head, checkout("Jarvis", env.WAYLODE_JARVIS_ROOT ?? env.GITPULSE_JARVIS_ROOT), "upstream.lock.json", jarvisPin));

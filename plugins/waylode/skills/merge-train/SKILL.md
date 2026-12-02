@@ -1,9 +1,11 @@
 ---
 name: merge-train
-description: Verify several branches together with ONE full gate run instead of one per branch, in any repository. Merges the batch onto a persistent integration worktree, runs the repository's own full gate once, compares individual failures against the default branch (which is often already red), re-checks suspected failures alone, and bisects with only the failing tests to name the branch that broke them. Use when two or more finished branches or lanes are waiting to merge, when asked to "verify these branches together", "run a merge train", or "check what this batch breaks". Produces a verified train branch and a report; it never lands, pushes or deletes anything.
+description: Verify multiple branches together in one full gate run on an isolated integration worktree. Compares per-test failures against the default branch with failset, re-runs suspected regressions to filter load flakes, and bisects culprits. Produces a verified train branch and report; never lands, pushes, or deletes branches.
+argument-hint: "[<branch1> <branch2> ...]"
 license: MIT
-compatibility: git 2.38+ (merge-tree --write-tree), Go 1.27.4+ (the version failset/go.mod names) to build the failset tool, and the repository's own gate toolchain.
+compatibility: git 2.38+ (merge-tree --write-tree), Go 1.27.4+ (or failset/go.mod version) to build the failset tool, and the repository's own gate toolchain.
 metadata:
+  mcp-protocol: "2026-07-28"
   agent-plugins: "1.0.0"
 ---
 
@@ -16,21 +18,23 @@ One full gate run per **batch**, not per branch.
 Below, **main** means the repository's default branch, worked out as `waylode:commit-and-merge` describes.
 
 **What this skill does not do:**
-- It does not land, push, delete branches or remove worktrees. It ends with a `train/<stamp>` branch and a report, and the owner decides what lands. The `waylode:commit-and-merge` and `waylode:wrap-up` skills land a verified train.
+- It does not land, push, delete branches or remove worktrees. It ends with a `train/<stamp>` branch and a report, and the owner decides what lands. The `waylode:commit-and-merge` and `waylode:wrap-up` skills land a verified train (via `waylode_worktree_merge_batch`).
 - It never runs in a repository's main checkout. Other sessions build and edit there, so a gate run there measures their work too.
 
 ## Before you start
 
-1. **Orient.** Call `waylode_insights` for the repository. Check each facet's `ok`: a facet that could not scan has not come back clean.
+1. **Orient.** Call `waylode_insights`, `waylode_merge_conflicts`, and `waylode_stack_info` for the repository (passing absolute `repo_path`). Check each facet's `ok`: a facet that could not scan has not come back clean.
 2. **Choose the batch with the owner.** List candidate branches with their ahead/behind counts against main.
    - Leave out branches whose tip moved in the last hour, or whose worktree has a live agent session. Those are live work, not finished work.
    - A branch 0 ahead / 0 behind with its own fresh worktree is an unstarted lane, not a leftover.
    - Show the list and get a yes before merging anything. When `waylode:commit-and-merge` or `waylode:wrap-up` called this skill, the batch is the plan the owner already approved.
 3. **Coordination & locks.**
-   - Waylode's Rust landing engine (`LandQueue`, `waylode_worktree_merge`, `waylode-worktree merge`) already serializes cross-process ref/checkout mutations with a kernel-released `flock` at `"$(git rev-parse --path-format=absolute --git-common-dir)/gitpulse/mutation.lock"` and coordinates concurrent conflict resolution via `<common>/gitpulse/land_tickets.sqlite`.
-   - For multi-step external gate runs orchestrated by this skill, keep a lightweight train coordinator lock only if needed by the caller (`waylode:commit-and-merge`, `waylode:merge-prs`, `waylode:wrap-up`), and prefer Waylode's pooled CoW scratch worktree (`<common>/gitpulse/verify-scratch/`, which preserves `target/` and `node_modules/` via APFS CoW cloning and `git clean -fdx -e target -e node_modules`) or `gitpulse.trainWorktree` over the main checkout.
-   - If a legacy directory lock `merge-train.lock` exists from an older script and `kill -0 <pid>` fails on its `owner` file, tell the owner it is stale; only they remove it.
-4. **Check the disk.** `df -h .` must show at least `gitpulse.gateDiskGb` free (30 GB when unset). Below it, stop and report.
+   - Follow the two-layer lock protocol in `waylode:commit-and-merge` "Before you start":
+     - Acquire `<common>/gitpulse/coordinator.lock` unless a calling skill (`waylode:commit-and-merge`, `waylode:merge-prs`, `waylode:wrap-up`) already holds it. Release it on every exit path if you acquired it.
+     - Waylode's Rust engine (`waylode_worktree_merge` / `waylode_worktree_merge_batch` / `LandQueue`) handles its own `<common>/gitpulse/mutation.lock` (`flock`) and `<common>/gitpulse/land_tickets.sqlite` automatically during landing and scratch checkout (`verify_in_scratch: true`, which only checks the candidate out in a scratch worktree: no command runs, so it does not verify anything).
+     - Prefer Waylode's pooled CoW scratch worktree (`<common>/gitpulse/verify-scratch/`, which preserves `target/` and `node_modules/` via APFS CoW cloning) or `gitpulse.trainWorktree` over the main checkout.
+     - If a legacy directory lock `merge-train.lock` exists from an older script and `kill -0 <pid>` fails on its `owner` file, tell the owner it is stale; only they remove it.
+4. **Check host load and disk.** Call `waylode_host_load` (see `waylode:load`). `df -h .` must show at least `gitpulse.gateDiskGb` free (30 GB when unset). Below it, stop and report.
 
 ## The repository's gate
 
@@ -61,7 +65,7 @@ Before the first train in a repository, read the gate script itself and answer t
 ### 1. The integration worktree (once per repository, then reused)
 
 - From the repository root, run `git worktree add --detach <path> main`. If it already exists, keep it: its warm build output saves a cold build every train.
-- Do the rest of the train **from inside that worktree**: enter it with `EnterWorktree` by path, or brief a subagent whose working directory is that worktree.
+- Do the rest of the train **from inside that worktree**: enter it by path, or run a worker whose working directory is that worktree.
   - Command gates can refuse `git -C <other worktree>` and `cd` into one.
   - Never move another checkout's refs with plumbing (`update-ref`, `commit-tree`).
 
@@ -79,20 +83,12 @@ go -C <this skill's directory>/failset build -o "$LOGS/failset" .
 - **2** cannot compare: a log has no verdict, because it was killed, ran out of disk, or is still running;
 - **3** partial: no new failures where it could compare, but something could not be compared.
 
-**Supported gate output.** `failset` can only compare gates whose output it recognises. For any other gate it exits 2, and the compare is done by hand: collect each log's failing test ids and diff the two sets. Say in the report that you did.
-
-**The summaries it reads:**
-- a `ci-local.mjs`-style summary block, in its default, `--continue` and `--only` forms;
-- a `verify.sh` that prints one line per step;
-- a `local-ci.js` runner.
-
-**The runners it reads inside those:** nextest, libtest, vitest, `go test`, pytest, Playwright and the Waylode browser harness.
+**Supported gate output.** `failset` recognises:
+- **Wrapper summaries:** a `ci-local.mjs`-style summary block (`--continue`, `--only`, or default), a `verify.sh` printing `==> step` lines, and a `local-ci.js` step table.
+- **Generic standalone runners (`generic-runner` fallback):** direct `cargo nextest`, `cargo test` (libtest), `vitest`, `go test`, or `pytest` logs that reach a complete runner summary line (truncated runs without a summary still fail closed with exit 2).
+- **Runners inside any wrapper:** nextest, libtest, vitest, `go test`, pytest, Playwright, and the Waylode browser harness.
 - Where a gate prints a summary block, its rows are the verdict for every step, including a nested block such as a `verify.sh` that the outer runner calls last.
-- A step is one of:
-  - passed;
-  - failed;
-  - skipped (it could not run);
-  - not-applicable (it had nothing to do here, such as a release-tag step with no local tag).
+- A step is one of: `passed`, `failed`, `skipped` (could not run), or `not-applicable` (nothing to do here).
 - A gate whose output matches none of these is `cannot compare` (exit 2). Compare its failing test names by hand, and say so in the report.
 
 ### 3. Base run: main as it is now
@@ -115,7 +111,7 @@ Otherwise run it again. A base log from a different main, from different tools o
 
 1. `git switch -C train/<yyyymmdd-hhmm> main`.
 2. For each branch in the agreed order:
-   - Check it first against what the train branch holds **now**: `git merge-tree --write-tree --name-only --messages HEAD <branch>`.
+   - Check it first against what the train branch holds **now**: `git merge-tree --write-tree --name-only --messages HEAD <branch>` (supplemented by `waylode_merge_conflicts`).
    - Never pre-check two branches against each other with `--merge-base=main`. A branch that is behind main then appears to revert main's newer commits, which shows a conflict that a real sequential merge does not have.
    - On a conflict, **leave that branch out** and record why; don't resolve conflicts on a branch you don't own.
    - Otherwise `git merge --no-ff --no-edit <branch>`. When the batch was pinned to commits, merge the pinned sha, not the moving branch name.
@@ -166,7 +162,7 @@ Machines running several agents are often loaded, and load-sensitive tests fail 
 ### 7. Bisect with only the confirmed failures
 
 1. Split the batch in half, merge the first half onto main in the same worktree, and re-run **only** the confirmed failing tests. Do not re-run the full gate.
-2. Recurse into the half that fails. With one branch left, that branch is the culprit.
+2. Recurse into the half that fails. With one branch left, that branch is the culprit. Pull `waylode_provenance` on the culprit's touched files for the report.
 3. If both halves pass and the whole batch fails, the failure needs branches from both halves together. Report the pair; don't name either alone.
 4. Leave the culprits out, rebuild `train/<stamp>` from the rest, and run the **full** gate once more.
    - The reduced batch is a different tree, so the earlier batch run does not vouch for it.
@@ -175,20 +171,20 @@ Machines running several agents are often loaded, and load-sensitive tests fail 
 ### 8. Report and stop
 
 Write `$LOGS/report-<stamp>.md` with:
-- the batch as agreed, the branches left out for conflicts, and the culprits with their failing tests;
+- the batch as agreed, the branches left out for conflicts, and the culprits with their failing tests and provenance;
 - the final verdict and every MASKED and NOT COMPARED item;
 - the gate facts from "The repository's gate";
 - the wall time of each run.
 
 Then tell the owner:
 - the train branch, and that nothing landed;
-- what verified clean;
+- what verified clean (ready for `waylode_worktree_merge_batch` via `waylode:commit-and-merge`);
 - what could not be compared, and why.
 
-Remove the lock, unless a calling skill holds it. Leave the integration worktree for the next train, apart from build output you deleted for disk.
+Release `coordinator.lock`, unless a calling skill holds it. Leave the integration worktree for the next train, apart from build output you deleted for disk.
 
 ## What is built in the Rust engine vs external gates
 
-- **Landing & verification pointers (`LandQueue` + `refs/gitpulse/green/`):** Waylode's Rust `LandQueue` performs single-quarantine batched landing, cross-process `mutation.lock` serialization, disjoint-dirty target advancement (`read-tree -m -u` with 5 safety guards), `land_identities` idempotency (`revertOf`), tree-OID equivalence checks (`^{tree}`), and monotonic CAS updates to `refs/gitpulse/green/<branch>` after verified lands.
+- **Landing & verification pointers (`LandQueue` + `refs/gitpulse/green/`):** Waylode's Rust `LandQueue` (`waylode_worktree_merge_batch`, with optional `verify_in_scratch: true`, a scratch checkout only: it runs no command, so nothing it does counts as verification) performs single-quarantine batched landing, cross-process `mutation.lock` serialization, disjoint-dirty target advancement (`read-tree -m -u` with 5 safety guards), `land_identities` idempotency (`revertOf`), tree-OID equivalence checks (`^{tree}`), and monotonic CAS updates to `refs/gitpulse/green/<branch>` only when a real verifier ran against the candidate. `waylode_worktree_merge_batch` runs none, so it never advances the green ref; its `green_ref_note` says so. Run the gate yourself before landing.
 - **Skipping gates a diff cannot affect.** That belongs inside each repository's own gate, not in a second gate list here.
 - **Telling lanes to stop running the full suite.** Until a train has actually run in a repository, every lane still runs its full suite.

@@ -1059,3 +1059,73 @@ fn a_plain_checkout_or_missing_profile_is_not_an_attempt_and_creates_nothing() {
         "looking for an attempt must not create a task profile"
     );
 }
+
+// --- turning the watcher off ----------------------------------------------
+
+#[test]
+fn a_turned_off_watcher_asks_nobody_and_says_it_is_off() {
+    let world = world();
+    let fake = Fake::new();
+    let mut watcher = Watcher::default();
+    assert!(
+        watcher
+            .sweep_if_enabled(false, &world.store, &fake)
+            .is_none(),
+        "a disabled watcher does not sweep"
+    );
+    assert_eq!(
+        (fake.asked.get(), fake.remote_asked.get(), fake.wakes.get()),
+        (0, 0, 0),
+        "no repository was asked, so no gh call was made"
+    );
+    let off = watcher.health(false).expect("off is reported, not healthy");
+    assert!(off.contains("turned off"), "{off}");
+    assert_eq!(
+        watcher.health(true),
+        None,
+        "on and with nothing wrong, nothing is listed"
+    );
+}
+
+#[test]
+fn turning_the_watcher_back_on_clears_turned_off_even_with_no_profile_open() {
+    let _serial = crate::harness::sidecar::test_serial();
+    let fake = Fake::new();
+    let mut watcher = Watcher::default();
+    let listed = || {
+        crate::supervisor::degraded()
+            .into_iter()
+            .any(|entry| entry.subsystem == SUBSYSTEM)
+    };
+    assert!(watcher.tick(false, None, &fake).is_none());
+    assert!(watcher.tick(false, None, &fake).is_none());
+    let off: Vec<_> = crate::supervisor::degraded()
+        .into_iter()
+        .filter(|entry| entry.subsystem == SUBSYSTEM)
+        .collect();
+    assert_eq!(off.len(), 1, "off is listed in Diagnostics");
+    assert_eq!(
+        off[0].panics, 1,
+        "an unchanged health is recorded once, not once per wake"
+    );
+    assert!(watcher.tick(true, None, &fake).is_none());
+    assert!(
+        !listed(),
+        "back on, the turned-off entry is cleared though no profile is open"
+    );
+    assert_eq!(
+        (fake.asked.get(), fake.remote_asked.get(), fake.wakes.get()),
+        (0, 0, 0),
+        "with no profile open nothing is asked"
+    );
+}
+
+#[test]
+fn an_enabled_watcher_still_sweeps() {
+    let world = world();
+    let fake = Fake::new();
+    let mut watcher = Watcher::default();
+    assert!(watcher
+        .sweep_if_enabled(true, &world.store, &fake)
+        .is_some());
+}

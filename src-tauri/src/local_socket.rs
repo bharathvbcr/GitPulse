@@ -239,6 +239,19 @@ pub struct Ready {
 /// would only ever find the stop late. An interrupted wait returns with
 /// nothing ready, and the caller's loop asks again.
 pub fn wait_readable_or_woken(fd: RawFd, wake: RawFd) -> Ready {
+    wait_readable_or_woken_within(fd, wake, None)
+}
+
+/// [`wait_readable_or_woken`] that also returns, with nothing ready, once
+/// `timeout` has passed. `None` waits indefinitely. For a loop that must act at
+/// a known time as well as on a connection: it sleeps to that time and not in
+/// laps shorter than it.
+pub fn wait_readable_or_woken_within(fd: RawFd, wake: RawFd, timeout: Option<Duration>) -> Ready {
+    let millis = timeout.map_or(-1, |t| {
+        // Rounded up, so the wait never ends before the time asked for.
+        i32::try_from(t.as_millis() + u128::from(t.subsec_nanos() % 1_000_000 != 0))
+            .unwrap_or(i32::MAX)
+    });
     let mut descriptors = [
         libc::pollfd {
             fd,
@@ -253,7 +266,7 @@ pub fn wait_readable_or_woken(fd: RawFd, wake: RawFd) -> Ready {
     ];
     // SAFETY: two initialised `pollfd`s describing descriptors this thread
     // holds open for the duration of the call; -1 waits indefinitely.
-    let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) };
+    let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, millis) };
     if ready <= 0 {
         return Ready::default();
     }

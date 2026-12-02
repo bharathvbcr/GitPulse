@@ -220,6 +220,22 @@ fn launch_with(
     // A refusal here, before Manvi is asked, hands the repository back like
     // any other: left at `prepared`, the row would hold it until expiry.
     terminal_launch::revalidate(&row).map_err(|error| release_unclaimed(state, &id, error))?;
+    let isolation_policy = crate::isolation::effective::effective_isolation_policy().map_err(|msg| {
+        release_unclaimed(state, &id, WorkbenchError::new("isolation_error", msg))
+    })?;
+    if isolation_policy.posture != crate::isolation::policy::IsolationPosture::Native {
+        return Err(release_unclaimed(
+            state,
+            &id,
+            WorkbenchError::new(
+                "isolation_unsupported",
+                format!(
+                    "Managed Manvi runs execute in host-native posture and do not enforce '{}' runtime isolation; switch the attempt to a terminal adapter or set runtime isolation posture to Native.",
+                    isolation_policy.posture.as_str()
+                ),
+            ),
+        ));
+    }
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
@@ -257,41 +273,51 @@ fn launch_with(
         terminal_launch::revalidate(&current)?;
         let birth = observe(prepared.process_id)
             .map_err(|e| WorkbenchError::new("process_unavailable", e))?;
-        call(
+        let activate_reply = call(
             "work.runs.managed.activate",
             json!({"id":id,"owner_id":prepared.owner_id,"session_id":prepared.session_id,"process_id":prepared.process_id,"process_start":birth}),
         )?;
-        Ok((saved(state, &id)?, prepared.process_id))
+        Ok((saved(state, &id)?, prepared.process_id, activate_reply))
     })();
     match activation {
-        Ok((result, process_id)) => {
-            if let (Some(cwd), Some(provider)) = (
-                result["item"]["cwd"].as_str().filter(|s| !s.is_empty()),
-                result["item"]["provider"]
-                    .as_str()
-                    .filter(|s| !s.is_empty()),
-            ) {
-                let thread_sid = result["item"]["provider_thread_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let _ = crate::engine::agent_bus::upsert_peer(
-                    cwd,
-                    crate::engine::agent_bus::PeerUpsert {
-                        peer_id: None,
-                        provider: provider.to_owned(),
-                        surface: "managed".to_owned(),
-                        provider_session_id: thread_sid,
-                        terminal_session_id: None,
-                        run_id: Some(id.clone()),
-                        worktree_path: cwd.to_owned(),
-                        branch: None,
-                        role: None,
-                        turn_state: Some("running".to_owned()),
-                        auto_wake: Some(true),
-                        pid: Some(process_id),
-                        proc_start_ns: process_birth::started_unix_nanos(process_id),
-                        transcript_path: None,
+        Ok((result, process_id, activate_reply)) => {
+            let activate_thread_sid = activate_reply
+                .get("provider_thread_id")
+                .or_else(|| activate_reply.pointer("/item/provider_thread_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let had_thread_sid = sync_peer_from_run_item(
+                &result["item"],
+                Some(process_id),
+                activate_thread_sid.as_deref(),
+            );
+            // Manvi's `go r.drive()` may report `provider_state: "ready"` with
+            // `provider_thread_id` asynchronously after activate returns. Watch
+            // briefly in the background so `peers.json` receives the real
+            // `provider_session_id` without waiting for a manual poll.
+            if !had_thread_sid {
+                let bg_state = state.clone();
+                let bg_id = id.clone();
+                let _ = crate::supervisor::spawn_one_of_many(
+                    "managed-peer-sync",
+                    "managed-peer-sync",
+                    move || {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(15);
+                        while std::time::Instant::now() < deadline {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            let Ok(row) = saved(&bg_state, &bg_id) else {
+                                break;
+                            };
+                            if sync_peer_from_run_item(&row["item"], Some(process_id), None) {
+                                break;
+                            }
+                            let run_state = row["item"]["state"].as_str().unwrap_or_default();
+                            if !matches!(run_state, "starting" | "running") {
+                                break;
+                            }
+                        }
                     },
                 );
             }
@@ -314,6 +340,65 @@ fn launch_with(
     }
 }
 
+/// Upserts a live managed run into `<git-common-dir>/gitpulse/lanes/peers.json`,
+/// returning `true` once a non-empty `provider_thread_id` was recorded on the peer.
+pub(crate) fn sync_peer_from_run_item(
+    item: &Value,
+    pid_override: Option<u32>,
+    thread_sid_override: Option<&str>,
+) -> bool {
+    if item["kind"] != "managed" {
+        return false;
+    }
+    let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(cwd) = item["cwd"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(provider) = item["provider"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let state = item["state"].as_str().unwrap_or("running");
+    let turn_state = match state {
+        "starting" | "running" => "running",
+        _ => "exited",
+    };
+    let thread_sid = item["provider_thread_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| thread_sid_override.filter(|s| !s.is_empty()))
+        .map(str::to_owned);
+    let pid = pid_override.or_else(|| {
+        item["process_id"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|p| *p > 0)
+    });
+    let stamp = pid.and_then(process_birth::stamp);
+    let _ = crate::engine::agent_bus::upsert_peer(
+        cwd,
+        crate::engine::agent_bus::PeerUpsert {
+            peer_id: None,
+            provider: provider.to_owned(),
+            surface: "managed".to_owned(),
+            provider_session_id: thread_sid.clone(),
+            terminal_session_id: None,
+            run_id: Some(id.to_owned()),
+            worktree_path: cwd.to_owned(),
+            branch: None,
+            role: None,
+            turn_state: Some(turn_state.to_owned()),
+            auto_wake: Some(true),
+            pid,
+            proc_start_ns: stamp.as_ref().map(|stamp| stamp.start_ns),
+            proc_identity: stamp.map(|stamp| stamp.identity),
+            transcript_path: None,
+        },
+    );
+    thread_sid.is_some()
+}
+
 pub(super) fn stop(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
     let id = parse(input)?;
     let row = saved(state, &id)?;
@@ -326,7 +411,11 @@ pub(super) fn stop(state: &WorkbenchState, input: &str) -> Result<Value, Workben
             "This managed attempt has no active process to stop.",
         ));
     }
-    state.worker_call_current("work.runs.managed.stop", json!({"id":id}))
+    let res = state.worker_call_current("work.runs.managed.stop", json!({"id":id}))?;
+    if let Some(cwd) = row["item"]["cwd"].as_str().filter(|s| !s.is_empty()) {
+        let _ = crate::engine::agent_bus::deregister_peer(cwd, &id);
+    }
+    Ok(res)
 }
 
 /// The op Manvi serves for another turn of a managed run.
@@ -345,6 +434,15 @@ pub(crate) fn continue_params(id: &str, request_id: Option<&str>, message: Optio
     if let Some(message) = message {
         params["message"] = json!(message);
     }
+    params
+}
+
+/// Builds `work.runs.managed.continue` params for mid-turn A2A delivery with
+/// `queue_if_busy: true` so Manvi queues the peer message instead of failing
+/// with `E_TURN_IN_FLIGHT` while a turn is running.
+pub(crate) fn continue_params_queued(id: &str, request_id: &str, message: &str) -> Value {
+    let mut params = continue_params(id, Some(request_id), Some(message));
+    params["queue_if_busy"] = json!(true);
     params
 }
 
@@ -370,8 +468,16 @@ pub(crate) const WROTE_NOTHING: [&str; 6] = [
     "E_BAD_REQUEST",
 ];
 
-/// Every state a run can report between turns.
-const FOLLOW_UP_STATES: [&str; 5] = ["delivered", "parked", "running", "unresolved", "ended"];
+/// Every state a run can report between turns (including `"queued"` when
+/// `queue_if_busy: true` accepted a mid-turn follow-up).
+const FOLLOW_UP_STATES: [&str; 6] = [
+    "delivered",
+    "queued",
+    "parked",
+    "running",
+    "unresolved",
+    "ended",
+];
 
 /// A follow-up's answer, as the renderer reads it.
 ///
@@ -520,7 +626,8 @@ pub(super) fn follow_up_with(
 }
 
 /// Delivers an A2A peer message to a live managed run when it is parked between
-/// turns (`Request::AgentDeliver`), using the profile worker's `work.runs.managed.continue`.
+/// turns — or queues it for the end of the current turn via `queue_if_busy: true`
+/// when a turn is in flight (`Request::AgentDeliver`).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn deliver_peer_follow_up(
     state: &WorkbenchState,
@@ -528,9 +635,39 @@ pub(crate) fn deliver_peer_follow_up(
     request_id: &str,
     message: &str,
 ) -> Result<Value, WorkbenchError> {
-    follow_up_with(state, id, Some(request_id), Some(message), |op, params| {
-        state.worker_call_current(op, params)
-    })
+    if !valid_id(id) {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            "Select a saved managed attempt.",
+        ));
+    }
+    if !valid_id(request_id) {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            "A request id is letters, digits, - or _.",
+        ));
+    }
+    crate::agent_mailbox::validate_message(message)
+        .map_err(|e| WorkbenchError::new("invalid_input", e.to_string()))?;
+    let row = saved(state, id)?;
+    if row["item"]["provider_thread_id"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+    {
+        let _ = sync_peer_from_run_item(&row["item"], None, None);
+    }
+    if !["starting", "running"]
+        .iter()
+        .any(|s| row["item"]["state"] == *s)
+    {
+        return Err(WorkbenchError::new(
+            "invalid_state",
+            "This managed attempt has no running process to send a follow-up to.",
+        ));
+    }
+    follow_up_answer(
+        state.worker_call_current(OP_CONTINUE, continue_params_queued(id, request_id, message)),
+    )
 }
 
 #[cfg(test)]

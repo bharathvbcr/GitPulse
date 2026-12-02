@@ -1045,3 +1045,88 @@ fn local_replace_targets_are_recognised_by_either_marker() {
         "a module-path target must remain a module path"
     );
 }
+
+/// Root-level Go package files (`files_by_dir["."]`) resolve via both
+/// `go_files_in_dir("")` and `resolve_go_import("<module-prefix>")`, while
+/// excluding `*_test.go` files (including `package pkg_test` at the root).
+#[test]
+#[cfg(feature = "parse")]
+fn root_go_package_resolves_root_files_and_excludes_tests() {
+    use devmap_extract::extract_file;
+
+    let files = [
+        ("handle.go", "package pkg\nfunc Open() {}\n"),
+        ("buffer.go", "package pkg\nfunc NewBuffer() {}\n"),
+        (
+            "handle_external_test.go",
+            "package pkg_test\nfunc TestExt() {}\n",
+        ),
+        (
+            "handle_internal_test.go",
+            "package pkg\nfunc TestInt() {}\n",
+        ),
+        ("README.md", "# pkg\n"),
+        ("sub/sub.go", "package sub\nfunc Sub() {}\n"),
+    ];
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, source)| extract_file(path, source))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    resolver.index_go_modules(&[module(
+        "",
+        "example.com/pkg",
+        &[("example.com/replaced", ".")],
+    )]);
+
+    assert_eq!(
+        resolver.go_files_in_dir(""),
+        ["buffer.go", "handle.go"],
+        "`go_files_in_dir(\"\")` must map root to `.` and exclude `*_test.go`"
+    );
+    assert_eq!(resolver.go_files_in_dir("."), ["buffer.go", "handle.go"]);
+    assert_eq!(resolver.go_files_in_dir("/"), ["buffer.go", "handle.go"]);
+    assert_eq!(
+        resolver.resolve_go_import("example.com/pkg"),
+        ["buffer.go", "handle.go"],
+        "importing a root Go module must resolve root `.go` files"
+    );
+    assert_eq!(
+        resolver.resolve_go_import("example.com/pkg/sub"),
+        ["sub/sub.go"]
+    );
+    assert_eq!(
+        resolver.resolve_go_import("example.com/replaced"),
+        ["buffer.go", "handle.go"],
+        "a replace directive targeting `.` must resolve root `.go` files"
+    );
+    assert_eq!(
+        resolver.resolve_go_import("example.com/replaced/sub"),
+        ["sub/sub.go"],
+        "a replace directive targeting `.` with a subpackage suffix must not prepend `/`"
+    );
+    assert_eq!(
+        resolver.files_in_dir_with_extensions("", &[".go"]),
+        [
+            "buffer.go",
+            "handle.go",
+            "handle_external_test.go",
+            "handle_internal_test.go",
+        ]
+    );
+
+    // A root directory holding only `*_test.go` has no importable Go package.
+    let test_only = [extract_file(
+        "only_test.go",
+        "package pkg_test\nfunc TestOnly() {}\n",
+    )];
+    let mut test_only_resolver = Resolver::new();
+    test_only_resolver.index_extractions(&test_only);
+    test_only_resolver.index_go_modules(&[module("", "example.com/pkg", &[])]);
+    assert!(test_only_resolver.go_files_in_dir("").is_empty());
+    assert!(test_only_resolver
+        .resolve_go_import("example.com/pkg")
+        .is_empty());
+    assert!(test_only_resolver.go_package_dirs().next().is_none());
+}

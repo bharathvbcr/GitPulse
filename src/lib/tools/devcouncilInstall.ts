@@ -1,12 +1,16 @@
 /**
- * Documented one-liners for DevCouncil components.
+ * Documented one-liners for DevCouncil components and Manvi.
  *
  * Native Go/Rust binaries only — there is no uv / Python install path.
- * The in-app ladder still installs `devmap` alone; this module is the
- * bulk / selective path the setup wizard copies or runs in Console.
+ * The in-app ladder installs `devmap` or `manvi`; this module also powers the
+ * bulk / selective Terminal and Copy command paths in the setup wizard.
  */
+import type { InstallRung } from "./externalTools";
 
 export const PUBLIC_DEVCOUNCIL_GIT = "https://github.com/bharathvbcr/DevCouncil.git";
+export const PUBLIC_MANVI_GIT = "https://github.com/bharathvbcr/Manvi.git";
+export const MANVI_GO_INSTALL_LATEST =
+  "go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest";
 
 /** Wall-clock budget matching the in-app install deadline (20 minutes). */
 export const INSTALL_TIMEOUT_SECS = 1200;
@@ -26,18 +30,24 @@ export const DEVCOUNCIL_PRESETS: {
   {
     id: "analysis",
     label: "Analysis suite",
-    detail: "The code map (DevMap), dcstore, dcverify and dcgrep commands — no Go host.",
+    detail: "DevMap, dcstore, dcverify and dcgrep commands (recommended for Manvi).",
   },
   {
     id: "all",
     label: "Full DevCouncil",
-    detail: "Go host (devcouncil / dev) plus the analysis suite.",
+    detail: "Go host (devcouncil / dev) plus the analysis suite (local checkout required).",
   },
 ];
 
 export interface InstallCommandInput {
   preset: DevcouncilPreset;
-  /** Absolute DevCouncil checkout, when GitPulse has detected one. */
+  /** Absolute DevCouncil checkout, when Waylode has detected one. */
+  sourceCheckout: string | null;
+  windows?: boolean;
+}
+
+export interface ManviInstallCommandInput {
+  /** Absolute Manvi checkout, when Waylode has detected one. */
   sourceCheckout: string | null;
   windows?: boolean;
 }
@@ -48,7 +58,98 @@ export interface InstallCommand {
   timeoutSecs: number;
   /** True when the command is a single argv-runnable line (Console can run it). */
   runnable: boolean;
+  /** Clarification shown when no single terminal command applies or extra steps are required. */
+  note?: string;
 }
+
+export interface PrereqRemediation {
+  label: string;
+  installHint: string;
+  command?: string;
+}
+
+export const PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
+  cargo: {
+    label: "Rust / Cargo",
+    installHint: "Install Rust & Cargo via rustup, then restart Waylode so PATH refreshes.",
+    command: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+  },
+  c_compiler: {
+    label: "C compiler",
+    installHint: "Required to compile tree-sitter grammars for DevMap. On macOS, install Xcode Command Line Tools.",
+    command: "xcode-select --install",
+  },
+  go: {
+    label: "Go toolchain",
+    installHint: "Install Go (matching go.mod) via Homebrew or go.dev/dl/, then reopen Waylode.",
+    command: "brew install go",
+  },
+  curl: {
+    label: "curl",
+    installHint: "Required only when fetching prebuilt GitHub release archives.",
+  },
+};
+
+export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }> = {
+  already_on_path: {
+    title: "Already installed",
+    detail: "Resolved from environment override, saved config, or PATH",
+  },
+  prebuilt_release: {
+    title: "Prebuilt release",
+    detail: "Checksum-verified archive downloaded into Waylode's bin folder",
+  },
+  toolchain_remote: {
+    title: "Install via toolchain",
+    detail: "Builds the pinned commit directly with Cargo or Go (no clone needed)",
+  },
+  local_checkout: {
+    title: "Build from local checkout",
+    detail: "Builds from a sibling or chosen local repository clone",
+  },
+};
+
+export interface QuickCheckCommand {
+  label: string;
+  command: string;
+  detail: string;
+}
+
+export const DEVCOUNCIL_NEXT_STEPS: QuickCheckCommand[] = [
+  {
+    label: "Verify binary & schema",
+    command: "devmap doctor --json",
+    detail: "Prints store schema compatibility and checks PATH shadowing.",
+  },
+  {
+    label: "Index a repository",
+    command: "devmap build --manifest",
+    detail: "Builds the SQLite code map and its overview file.",
+  },
+  {
+    label: "Preview agent MCP wiring",
+    command: "devmap integrate claude --dry-run",
+    detail: "Inspect what Claude Code / Cursor / Codex integration would write.",
+  },
+];
+
+export const MANVI_NEXT_STEPS: QuickCheckCommand[] = [
+  {
+    label: "Inspect configuration & gates",
+    command: "manvi doctor",
+    detail: "Verifies dcstore, dcverify, dcgrep, DevMap, and provider readiness.",
+  },
+  {
+    label: "Switch all apps to local models",
+    command: "manvi local && manvi use local",
+    detail: "Finds Ollama/LM Studio/vLLM/llama.cpp and persists local mode.",
+  },
+  {
+    label: "Switch all apps to Claude API",
+    command: "manvi use cloud",
+    detail: "Configures Manvi to use Anthropic via your configured key.",
+  },
+];
 
 function quoteUnix(path: string): string {
   return `'${path.replace(/'/g, `'\\''`)}'`;
@@ -74,14 +175,10 @@ const REMOTE_DEVMAP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --f
 const REMOTE_DCSTORE = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcstore dc-store`;
 const REMOTE_DCVERIFY = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcverify dc-verify`;
 const REMOTE_DCGREP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcgrep dc-grep`;
-const REMOTE_HOST =
-  "go install github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/cmd/devcouncil@latest";
 
-function remoteChain(preset: DevcouncilPreset): string {
-  const rust = [REMOTE_DEVMAP, REMOTE_DCSTORE, REMOTE_DCVERIFY, REMOTE_DCGREP];
+function remoteChain(preset: Exclude<DevcouncilPreset, "all">): string {
   if (preset === "devmap") return REMOTE_DEVMAP;
-  if (preset === "analysis") return rust.join(" && ");
-  return [REMOTE_HOST, ...rust].join(" && ");
+  return [REMOTE_DEVMAP, REMOTE_DCSTORE, REMOTE_DCVERIFY, REMOTE_DCGREP].join(" && ");
 }
 
 export function buildDevcouncilInstallCommand(input: InstallCommandInput): InstallCommand {
@@ -114,9 +211,10 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
         runnable: true,
       };
     }
+    const installScript = quoteUnix(joinUnix(checkout, "scripts", "install.sh"));
     if (input.preset === "all") {
       return {
-        command: `bash ${quoteUnix(joinUnix(checkout, "scripts", "install.sh"))}`,
+        command: `bash ${installScript}`,
         label,
         timeoutSecs,
         runnable: true,
@@ -124,17 +222,27 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
     }
     if (input.preset === "analysis") {
       return {
-        command: `bash ${quoteUnix(joinUnix(checkout, "scripts", "install-components.sh"))} analysis`,
+        command: `bash ${installScript} analysis`,
         label,
         timeoutSecs,
         runnable: true,
       };
     }
     return {
-      command: `bash ${quoteUnix(joinUnix(checkout, "scripts", "install-components.sh"))} devmap`,
+      command: `bash ${installScript} --only=devmap`,
       label,
       timeoutSecs,
       runnable: true,
+    };
+  }
+
+  if (input.preset === "all") {
+    return {
+      command: "",
+      label,
+      timeoutSecs,
+      runnable: false,
+      note: "The DevCouncil Go host links Gusset via cgo and installs only from a local checkout (with Gusset beside it). Clone DevCouncil in the Source step, or choose Analysis suite / Code map only.",
     };
   }
 
@@ -153,6 +261,39 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
   return {
     command: `bash -c ${quoteUnix(chain)}`,
     label,
+    timeoutSecs,
+    runnable: true,
+  };
+}
+
+export function buildManviInstallCommand(input: ManviInstallCommandInput): InstallCommand {
+  const windows = input.windows ?? false;
+  const timeoutSecs = INSTALL_TIMEOUT_SECS;
+  const checkout = input.sourceCheckout?.trim() || null;
+
+  if (checkout && unsafePath(checkout)) {
+    return {
+      command: "",
+      label: "Install Manvi",
+      timeoutSecs,
+      runnable: false,
+    };
+  }
+
+  if (checkout) {
+    const moduleDir = windows ? joinWin(checkout, "manvi") : joinUnix(checkout, "manvi");
+    const quoted = windows ? quoteWin(moduleDir) : quoteUnix(moduleDir);
+    return {
+      command: `go -C ${quoted} install ./cmd/manvi`,
+      label: "Install Manvi from local checkout",
+      timeoutSecs,
+      runnable: true,
+    };
+  }
+
+  return {
+    command: MANVI_GO_INSTALL_LATEST,
+    label: "Install Manvi via Go",
     timeoutSecs,
     runnable: true,
   };

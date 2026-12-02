@@ -20,6 +20,9 @@
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import MissingToolNotice from "./MissingToolNotice.svelte";
   import { buildCommands, helpCommands, repoUnavailable, worktreeUnavailable, type PaletteHostActions } from "../palette/catalog";
+  import { featureStore } from "../features/featureStore";
+  import { buildModPaletteItems } from "../palette/actionRegistry";
+  import { activeModPaletteCommands, modStore } from "../mods/modStore";
   import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
   import { emptySearch, scheduleSearch, workspaceRoot } from "../palette/search";
 
@@ -75,7 +78,13 @@
   let effectiveSearchText = $derived(parsed.text);
   let currentMode = $derived(PALETTE_MODES.find(entry => entry.mode === mode) ?? PALETTE_MODES[0]);
   let repoPath = $derived($currentRepoPath);
-  let commands = $derived(buildCommands($repoStore, changeMode, { onClone, onRebase }));
+  let commands = $derived([
+    ...buildCommands($repoStore, changeMode, { onClone, onRebase }),
+    ...buildModPaletteItems(
+      activeModPaletteCommands($modStore),
+      $featureStore.disabled,
+    ),
+  ]);
   let isRemoteSearch = $derived(mode === "files" || mode === "symbols" || mode === "workspace");
   let symbolSearchNote = $derived(mode === "symbols" ? searchResult.note : null);
   let workspaceSearchNote = $derived(mode === "workspace" ? searchResult.note : null);

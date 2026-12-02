@@ -2346,7 +2346,8 @@ exit 2
             let _env = crate::test_support::env::bind_env(&_lock)
                 .set("WAYLODE_DEVMAP_BIN", "/no/such/waylode-devmap")
                 .set("GITPULSE_DEVMAP_BIN", &old_bin);
-            let err = resolve_binary_uncached().expect_err("must refuse missing WAYLODE_DEVMAP_BIN");
+            let err =
+                resolve_binary_uncached().expect_err("must refuse missing WAYLODE_DEVMAP_BIN");
             assert!(err.contains("WAYLODE_DEVMAP_BIN"), "{err}");
         }
     }

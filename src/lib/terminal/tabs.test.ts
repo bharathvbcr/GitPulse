@@ -1,5 +1,5 @@
 import { DEFAULT_TERMINAL_SESSIONS, setTerminalSessionLimit } from "./sessionLimit";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   activateTab,
   canOpenTab,
@@ -484,7 +484,7 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
     expect(refused.state).toBe(full);
   });
 
-  it("records parentSessionId on attached child tabs, filters live children per parent, and builds pair handoff prompts", async () => {
+  it("records parentSessionId on attached child tabs, and filters live children per parent", async () => {
     const mod = await import("./tabs");
     const base = initialState("claude");
     const adoptedA = openAttachedChildTab(base, {
@@ -510,17 +510,6 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
       [adoptedB.id!]: "exited",
     });
     expect(childTabs.map((t: { id: string }) => t.id)).toEqual([adoptedA.id]);
-
-    const handoff = mod.buildPairHandoffPrompt({
-      fromLauncher: "claude",
-      openFilePath: "src/lib/app.ts",
-      openFileLine: 42,
-      terminalTail: "\x1b[32mPASS\x1b[0m src/lib/app.test.ts\nNeeds UI polish in Header\n",
-    });
-    expect(handoff).toContain("Handoff from Claude");
-    expect(handoff).toContain("@src/lib/app.ts#L42");
-    expect(handoff).toContain("PASS src/lib/app.test.ts");
-    expect(handoff).not.toContain("\x1b[");
   });
 
   it("validates worktree slugs and opens checkout-bound agent tabs without fake taskRunIds", async () => {
@@ -798,9 +787,9 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
     expect(tabLabel(updatedSnip)).toBe("vitest run");
   });
 
-  it("toggles split-pane pinning idempotently and resolves multi-agent pair handoff targets with #slot disambiguation", async () => {
+  it("toggles split-pane pinning idempotently", async () => {
     const mod = await import("./tabs");
-    let state = initialState("claude");
+    const state = initialState("claude");
     const c1 = state.activeId!;
     expect(mod.toggleTabPinned(state, "missing-id")).toBe(state);
     expect(mod.toggleTabPinned(state, c1, false)).toBe(state);
@@ -809,69 +798,6 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
     expect(mod.toggleTabPinned(pinned, c1, true)).toBe(pinned);
     const unpinned = mod.toggleTabPinned(pinned, c1);
     expect(unpinned.tabs[0].pinned).toBeUndefined();
-
-    // Multi-agent & same-agent pair handoff
-    state = openTab(state, "codex");
-    const codexId = state.activeId!;
-    state = openTab(state, "claude");
-    const c2 = state.activeId!;
-    state = openTab(state, "shell");
-    const shellId = state.activeId!;
-
-    // 2-pane Codex <-> Claude: distinct launchers need no #slot suffix
-    expect(mod.resolvePairHandoffTargets(state.tabs, [c1, codexId], c1)).toEqual([
-      {
-        id: codexId,
-        launcher: "codex",
-        slot: 2,
-        fromSlot: 1,
-        label: "Codex",
-        buttonLabel: "Handoff -> Codex",
-      },
-    ]);
-
-    // 2-pane Claude #1 <-> Claude #2: same launcher adds #slot disambiguation
-    expect(mod.resolvePairHandoffTargets(state.tabs, [c1, c2], c1)).toEqual([
-      {
-        id: c2,
-        launcher: "claude",
-        slot: 2,
-        fromSlot: 1,
-        label: "Claude #2",
-        buttonLabel: "Handoff -> Claude #2",
-      },
-    ]);
-
-    // 4-pane split with exited peer and non-agent shell: filters shell + exited, numbers visible slots accurately
-    const threeWay = mod.resolvePairHandoffTargets(
-      state.tabs,
-      [c1, shellId, codexId, c2],
-      c1,
-      { [c1]: "running", [codexId]: "running", [c2]: "exited" },
-    );
-    expect(threeWay).toEqual([
-      {
-        id: codexId,
-        launcher: "codex",
-        slot: 3,
-        fromSlot: 1,
-        label: "Codex",
-        buttonLabel: "Handoff -> Codex",
-      },
-    ]);
-
-    // Active shell or exited active agent offers no handoff
-    expect(mod.resolvePairHandoffTargets(state.tabs, [shellId, codexId], shellId)).toEqual([]);
-    expect(mod.resolvePairHandoffTargets(state.tabs, [c1, codexId], c1, { [c1]: "exited" })).toEqual([]);
-
-    const prompt = mod.buildPairHandoffPrompt({
-      fromLauncher: "claude",
-      fromSlot: 1,
-      toLauncher: "claude",
-      toSlot: 2,
-      checkoutBranch: "feat/split-ux",
-    });
-    expect(prompt).toBe("[Handoff from Claude #1 -> Claude #2 (feat/split-ux)]\n");
   });
 
   it("exposes File Explorer in dockTabTypesFor and offeredDockTabKind without polluting process LAUNCHERS or SESSION_TYPES", async () => {
@@ -1082,5 +1008,21 @@ describe("folderMode file tabs", () => {
     const retargetedTab = retargeted.tabs.find((t) => t.id === id)!;
     expect(retargetedTab.checkout).toBe("/Users/bharath/Code/devtools/GitPulse");
     expect(retargetedTab.folderMode).toBeUndefined();
+  });
+});
+
+describe("createTitleCoalescer's default clock", () => {
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+  it("reads the page's wall clock when a title arrives, not the one it was built with", async () => {
+    vi.useFakeTimers();
+    const { createTitleCoalescer } = await import("./tabs");
+    const delivered: string[] = [];
+    const coalescer = createTitleCoalescer((title) => delivered.push(title), 150);
+    coalescer.push("First");
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
+    coalescer.push("Second");
+    expect(delivered).toEqual(["First", "Second"]);
+    coalescer.dispose();
   });
 });

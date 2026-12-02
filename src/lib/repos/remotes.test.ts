@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   describeRemotes,
-  effectivePushUrl,
   hasSplitUrls,
   isDestructiveRemoteChange,
   parseRemoteList,
@@ -26,8 +25,7 @@ function remote(extra: Partial<RemoteInfo> = {}): RemoteInfo {
 }
 
 describe("push URL handling", () => {
-  it("falls back to the fetch URL when no push URL is set", () => {
-    expect(effectivePushUrl(remote())).toBe("https://github.com/owner/repo.git");
+  it("treats unset push URL as non-split", () => {
     expect(hasSplitUrls(remote())).toBe(false);
   });
 
@@ -36,7 +34,6 @@ describe("push URL handling", () => {
     // collapsing the two fields makes both invisible.
     const split = remote({ push_url: "ssh://git@github.com/me/fork.git" });
     expect(hasSplitUrls(split)).toBe(true);
-    expect(effectivePushUrl(split)).toBe("ssh://git@github.com/me/fork.git");
   });
 
   it("does not call identical URLs a split", () => {

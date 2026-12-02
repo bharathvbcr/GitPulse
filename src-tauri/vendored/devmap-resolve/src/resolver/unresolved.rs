@@ -3,12 +3,32 @@ use super::*;
 impl Resolver {
     /// Bare-name miss: [`NoNamesake`] when the corpus has no symbol of that
     /// name, otherwise [`Unresolved`].
-    pub(super) fn bare_name_miss(&self, callee_name: &str) -> UnresolvedClass {
-        if self.symbol_index.contains_key(callee_name) {
+    ///
+    /// Absence is evidence only where every declaration in scope was read. A
+    /// call in a file whose parse may have lost a declaration — or, for Go, in
+    /// a package one of whose files may have — is [`Unresolved`] even with no
+    /// namesake: the declaration may be the one the parser dropped. On
+    /// scholarlm at 155f2e82 every call to `readHybridSearchRequestBody` was
+    /// filed `no_namesake` (explained, so silent) because its declaration sat
+    /// inside an ERROR region of `search.go`.
+    pub(super) fn bare_name_miss(&self, file_path: &str, callee_name: &str) -> UnresolvedClass {
+        if self.symbol_index.contains_key(callee_name)
+            || self.declaration_may_be_lost_for(file_path)
+        {
             UnresolvedClass::Unresolved
         } else {
             UnresolvedClass::NoNamesake
         }
+    }
+
+    /// Whether a declaration visible to a bare name in `file_path` may have
+    /// been lost to the parse: in the file itself, or in its Go package.
+    fn declaration_may_be_lost_for(&self, file_path: &str) -> bool {
+        self.declaration_loss_scopes.contains(file_path)
+            || (file_path.ends_with(".go")
+                && self
+                    .declaration_loss_scopes
+                    .contains(&format!("go:{}", Self::parent_dir(file_path))))
     }
 
     /// Resolve a spelling in the nearest declaring scope, retaining the full
@@ -20,7 +40,53 @@ impl Resolver {
         caller: Option<&str>,
         name: &str,
     ) -> Option<String> {
-        self.lexical_scope_target(file, family, caller, name, false)
+        self.lexical_scope_target(file, family, None, caller, name, false, false)
+    }
+
+    /// [`Self::lexical_target`] restricted to type declarations (`Struct`,
+    /// `Class`, `Enum`, `Interface`, `Trait`) in the same file.
+    ///
+    /// Used for C-family `Type` / `Heritage` references where
+    /// `settle_c_family_type_collisions` disambiguated a same-named type and
+    /// callable into distinct identities (`file::typedef.X` vs `file::X` or
+    /// `file::struct.X` vs `file::X`) so a type reference still resolves at
+    /// `SameFile` instead of abstaining on the callable namesake.
+    pub(super) fn lexical_type_target(
+        &self,
+        file: &str,
+        family: LangFamily,
+        caller: Option<&str>,
+        name: &str,
+    ) -> Option<String> {
+        self.lexical_scope_target(file, family, None, caller, name, false, true)
+    }
+
+    /// Whether `identity` is an Objective-C method that a bare C-syntax call
+    /// (`bar()`) can never invoke.
+    ///
+    /// Objective-C has no implicit `self` for bare calls: methods are reached
+    /// only through `[receiver selector]` (`message_expression`, which sets
+    /// `receiver_expr: Some(...)`), never through a bare `call_expression`.
+    /// In a pure `.m` file every `SymbolKind::Method` is an Objective-C method.
+    /// In an Objective-C++ `.mm` file C++ `struct`/`class` methods coexist
+    /// with Objective-C methods (`T.-bar` / `T.+bar`); only the `-`/`+`
+    /// Objective-C selector methods are excluded, so C++ implicit-`this` calls
+    /// inside `struct W` keep binding.
+    fn is_objc_bare_call_excluded_method(
+        file: &str,
+        language: Option<&str>,
+        kind: SymbolKind,
+        identity: &str,
+    ) -> bool {
+        if language != Some("objc") || kind != SymbolKind::Method {
+            return false;
+        }
+        if !file.ends_with(".mm") {
+            return true;
+        }
+        let tail = identity.rsplit("::").next().unwrap_or(identity);
+        let leaf = tail.rsplit('.').next().unwrap_or(tail);
+        leaf.starts_with('-') || leaf.starts_with('+')
     }
 
     /// [`Self::lexical_target`] for a bare **call**: a Kotlin property of an
@@ -34,19 +100,23 @@ impl Resolver {
         &self,
         file: &str,
         family: LangFamily,
+        language: &str,
         caller: Option<&str>,
         name: &str,
     ) -> Option<String> {
-        self.lexical_scope_target(file, family, caller, name, true)
+        self.lexical_scope_target(file, family, Some(language), caller, name, true, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lexical_scope_target(
         &self,
         file: &str,
         family: LangFamily,
+        language: Option<&str>,
         caller: Option<&str>,
         name: &str,
         for_a_call: bool,
+        types_only: bool,
     ) -> Option<String> {
         // Absent everywhere: no scope can declare it.
         let declared = self.symbol_index.get(name)?;
@@ -67,7 +137,27 @@ impl Resolver {
                 .into_iter()
                 .flatten()
                 .filter(|(kind, _)| {
+                    !types_only
+                        || matches!(
+                            kind,
+                            SymbolKind::Class
+                                | SymbolKind::Struct
+                                | SymbolKind::Enum
+                                | SymbolKind::Interface
+                                | SymbolKind::Trait
+                        )
+                })
+                .filter(|(kind, _)| {
                     !Self::family_needs_explicit_receiver(family) || *kind != SymbolKind::Method
+                })
+                .filter(|(kind, identity)| {
+                    !(for_a_call
+                        && Self::is_objc_bare_call_excluded_method(
+                            file,
+                            language,
+                            *kind,
+                            identity.as_ref(),
+                        ))
                 })
                 .filter(|(kind, _)| !(for_a_call && Self::is_kotlin_member_property(family, *kind)))
                 // The right-hand side of `typealias T = pkg.T` names another
@@ -114,11 +204,13 @@ impl Resolver {
     /// names the package function, not the method it sits in, and `delete(m,
     /// k)` inside `func (c *cache) delete` is the builtin. The caller's own
     /// identity matches below (a function calling itself), which for a method
-    /// caller used to answer a self-edge at DETERMINISTIC.
+    /// caller used to answer a self-edge at DETERMINISTIC. The same holds for
+    /// an Objective-C method calling a bare C function of the same name.
     pub(super) fn local_extracted_callee(
         &self,
         file: &str,
         family: LangFamily,
+        language: &str,
         caller: Option<&str>,
         name: &str,
     ) -> Option<String> {
@@ -129,6 +221,12 @@ impl Resolver {
                 return None;
             }
             if (family == LangFamily::Go && *kind == SymbolKind::Method)
+                || Self::is_objc_bare_call_excluded_method(
+                    file,
+                    Some(language),
+                    *kind,
+                    identity.as_ref(),
+                )
                 || Self::never_a_call_target(family, *kind)
             {
                 return None;
@@ -214,15 +312,17 @@ impl Resolver {
     /// `example.com/pkg/sub` about `example.com`. All three separators, because
     /// the caller does not know which language wrote the string.
     pub(super) fn path_root(path: &str) -> &str {
-        path.split("::")
+        let trimmed = path.strip_prefix("::").unwrap_or(path);
+        trimmed
+            .split("::")
             .next()
-            .unwrap_or(path)
+            .unwrap_or(trimmed)
             .split('.')
             .next()
-            .unwrap_or(path)
+            .unwrap_or(trimmed)
             .split('/')
             .next()
-            .unwrap_or(path)
+            .unwrap_or(trimmed)
     }
 
     /// Whether any indexed file this family may resolve into declares `name`.
@@ -311,18 +411,19 @@ impl Resolver {
 
     /// Whether a bare type name in `file_path` is a `java.lang` type, as far as
     /// the index can prove: a Java file, a `java.lang` spelling, no JVM-language
-    /// declaration of it, and **no type-parameter list anywhere in the file**.
+    /// declaration of it, and not shadowed by a type parameter.
     ///
-    /// The extractor does not record which names a class's type-parameter list
-    /// declares, so `class Box<Record> { Record held; }` cannot be told from the
-    /// JDK's `Record`. Failing closed means a file that declares any list does
-    /// not claim `java.lang` for any name; the miss keeps the class the name
-    /// would have without this rung.
+    /// On fresh extractions carrying `JavaFacts` (scoped per-name type
+    /// parameters), in-scope type parameters are already classified as
+    /// `LocalBinding` before `classify_unresolved` runs, so `String` in
+    /// `class Holder<T>` is truthfully `java.lang.String`. Pre-`JavaFacts`
+    /// payloads still fail closed on `FILE_DECLARES_TYPE_PARAMETERS`.
     pub(super) fn claims_java_lang(&self, file_path: &str, name: &str) -> bool {
         file_path.ends_with(".java")
             && crate::builtins::is_java_lang_type(name)
             && !self.jvm_source_declares(name)
-            && !self.file_declares_type_parameters(file_path)
+            && (self.file_has_java_facts(file_path)
+                || !self.file_declares_type_parameters(file_path))
     }
 
     /// Whether the extractor saw a Java type-parameter list in `file_path`.
@@ -525,7 +626,7 @@ impl Resolver {
             if local_gap.is_some_and(|imports| imports.contains_key(STAR_IMPORT)) {
                 return UnresolvedClass::Unresolved;
             }
-            return self.bare_name_miss(callee_name);
+            return self.bare_name_miss(file_path, callee_name);
         };
 
         // A path receiver is rooted at its leftmost segment, so
@@ -814,8 +915,10 @@ impl Resolver {
     /// a path — `std::fs::write("out.txt", body)` as the receiver of `unwrap()`
     /// — from being read as one.
     pub(super) fn receiver_is_module_path(receiver: &str) -> bool {
+        let rest = receiver.strip_prefix("::").unwrap_or(receiver);
         receiver.contains("::")
-            && receiver.split("::").all(|segment| {
+            && !rest.is_empty()
+            && rest.split("::").all(|segment| {
                 !segment.is_empty()
                     && segment
                         .chars()

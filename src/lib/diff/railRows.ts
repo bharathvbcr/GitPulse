@@ -75,8 +75,6 @@ export interface RailRowsResult {
   total: number;
 }
 
-export const EMPTY_RAIL_ROWS: RailRowsResult = { rows: [], matched: 0, total: 0 };
-
 /**
  * Final path segment, ignoring a trailing slash.
  *

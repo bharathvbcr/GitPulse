@@ -99,22 +99,7 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
  * quietly grow. Stale entries (handler removed from the registry) also fail,
  * keeping the list honest.
  */
-export const ORPHAN_ALLOWLIST = Object.freeze({
-  // Word-diff engine exposed for future parity/perf work.
-  cmd_compute_word_diff: "frontend computes word diffs client-side; Rust engine reserved",
-  // Language LOC endpoint without a UI surface yet.
-  cmd_count_loc: "utility endpoint; no LOC display wired yet",
-  // The commit-type filter is parsed inside cmd_get_commit_graph itself
-  // (analyzer/filter.rs CommitFilter::parse); this parser endpoint is unused.
-  cmd_parse_conventional_commit: "commit-type filtering happens inside cmd_get_commit_graph",
-  // The canvas renderer solves connector geometry internally; endpoint kept
-  // in case layout moves back to Rust.
-  cmd_get_bezier_connector: "canvas draws connectors internally; geometry endpoint reserved",
-
-  // Direct policy verdicts flow through runMutating()'s gate; this explicit
-  // per-command check is reserved for harness diagnostics surfaces.
-  cmd_policy_check_command: "policy gate reached via store mutations; direct endpoint reserved",
-});
+export const ORPHAN_ALLOWLIST = Object.freeze({});
 
 // "coverage" is deliberately absent: src/lib/coverage holds production invoke
 // sites, while vitest's coverage/ output lives at the repo root, which is
@@ -131,8 +116,11 @@ const HANDLER_ENTRY = /^(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*$/;
  * contract entries, masking real orphans (false pass) or inventing phantom
  * missing commands (false fail). A new wrapper name must be added here
  * explicitly — fail-closed, like every other list in this checker.
+ * `tauriInvoke` is Tauri's own `invoke` imported under another name by
+ * src/lib/diagnostics/logFiles.ts, which must not record its failures through
+ * the wrapper in src/lib/ipc/invoke.ts.
  */
-const INVOKE_CALLEE = /^(?:invoke|invokeFn)$/;
+const INVOKE_CALLEE = /^(?:invoke|invokeFn|tauriInvoke)$/;
 
 /**
  * Extract the token list inside `generate_handler![ ... ]`.
@@ -211,7 +199,10 @@ export function scanAnnotatedCommands(roots) {
       if (!entry.name.endsWith(".rs")) continue;
       const lines = readFileSync(full, "utf8").split("\n");
       for (let index = 0; index < lines.length; index += 1) {
-        if (!/^\s*#\[tauri::command\b/.test(lines[index])) continue;
+        // A command the headless build also compiles is declared
+        // `#[cfg_attr(feature = "gui", tauri::command...)]`: the desktop
+        // registers it, the headless build calls it as a plain function.
+        if (!/^\s*#\[(?:cfg_attr\(feature = "gui", )?tauri::command\b/.test(lines[index])) continue;
         // The fn may sit a few lines below the attribute (other attributes,
         // doc comments, or a multi-line signature can intervene).
         for (let ahead = index + 1; ahead < Math.min(index + 8, lines.length); ahead += 1) {

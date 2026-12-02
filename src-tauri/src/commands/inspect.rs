@@ -311,11 +311,6 @@ pub async fn cmd_create_file(
     .map_err(|e| e.message)?
 }
 
-#[tauri::command(async)]
-pub fn cmd_compute_word_diff(old_line: String, new_line: String) -> IntraLineDiff {
-    compute_word_diff(&old_line, &new_line)
-}
-
 /// Syntax highlight spans for one document (UTF-16 offsets).
 ///
 /// Uses MarkDev Tree-sitter grammars on the fast path and falls back to
@@ -333,16 +328,6 @@ pub async fn cmd_syntax_highlight(
 #[tauri::command(async)]
 pub fn cmd_detect_language(file_path: String) -> LanguageInfo {
     LanguageDetector::detect_from_path(&file_path)
-}
-
-#[tauri::command(async)]
-pub fn cmd_count_loc(content: String, comment_prefix: Option<String>) -> LineCounts {
-    LocCounter::count(&content, comment_prefix.as_deref())
-}
-
-#[tauri::command(async)]
-pub fn cmd_parse_conventional_commit(message: String) -> Option<ConventionalCommit> {
-    ConventionalCommitParser::new().parse(&message)
 }
 
 #[tauri::command(async)]

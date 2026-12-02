@@ -5,7 +5,7 @@ import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import HostLoadSection from "./HostLoadSection.svelte";
 import { hostLoadStatusFixture } from "../../../../harness/hostLoadFixture";
-import { bytes } from "../../health/hostLoad";
+import { bytes, execLatencyLine } from "../../health/hostLoad";
 import { hostLoadStatus, refreshHostLoad, resetHostLoadForTests } from "../../stores/hostLoadStore";
 import {
   DEFAULT_MANVI_STEWARD_SETTINGS,
@@ -59,6 +59,29 @@ describe("HostLoadSection", () => {
     expect(withoutTotalDd).not.toBe("");
     expect(withoutTotalDd).not.toContain(" of ");
     expect(withoutTotalDd).not.toContain("not published");
+  });
+
+  it("renders governor process start-up latency and degrades honestly when probe data is absent", async () => {
+    const withLatency = hostLoadStatusFixture();
+    vi.mocked(invoke).mockResolvedValueOnce(withLatency);
+    await refreshHostLoad();
+
+    const body = render(HostLoadSection).body;
+    const line = execLatencyLine(withLatency.governor);
+    expect(body).toContain(`data-testid="host-load-exec-latency">${line}<`);
+    expect(findBannedTerms(line, BANNED_UI_TERMS)).toEqual([]);
+    expect(findBannedTerms(line, RETIRED_VERB_TERMS)).toEqual([]);
+    expect(findBannedTerms(line, VOICE_TERMS)).toEqual([]);
+
+    const withoutLatency = hostLoadStatusFixture();
+    delete withoutLatency.governor.exec_latency;
+    vi.mocked(invoke).mockResolvedValueOnce(withoutLatency);
+    await refreshHostLoad();
+
+    const emptyBody = render(HostLoadSection).body;
+    const emptyLine = execLatencyLine(withoutLatency.governor);
+    expect(emptyLine).toContain("unknown");
+    expect(emptyBody).toContain(`data-testid="host-load-exec-latency">${emptyLine}<`);
   });
 
   it("surfaces Manvi system steward status, active critical slowdown, latest directive, reclaimed storage, and Settings deep link", async () => {

@@ -61,6 +61,118 @@ pub fn set_app_hibernated(hibernated: bool) {
     }
 }
 
+pub fn active_agent_work_present(dir: &Path) -> bool {
+    if let Some(shared) = APP_SAMPLER.get() {
+        let procs = shared
+            .status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|s| s.procs.clone());
+        if active_work_present(dir, procs.as_ref()) {
+            return true;
+        }
+    } else if active_work_present(dir, None) {
+        return true;
+    }
+
+    // Recent snapshot check (covers launched agents even before procs field is populated).
+    if let Ok(snap) = snapshot::read(&dir.join(snapshot::SNAPSHOT_FILE_NAME)) {
+        if snap.enabled
+            && super::age_ms(snap.written, Clock::now())
+                .is_ok_and(|age| age <= super::STALE_RECENT_MS)
+            && (snap.claude.value().is_some_and(|c| c.launched > 0)
+                || snap.codex.value().is_some_and(|c| c.launched > 0))
+        {
+            return true;
+        }
+    }
+
+    // Check active workbench runs in <dir>/workbench.sqlite if present.
+    if active_workbench_runs_present(&dir.join("workbench.sqlite")) {
+        return true;
+    }
+
+    // Check active agent terminal tabs if pty-host is live.
+    if active_agent_terminals_present(dir) {
+        return true;
+    }
+
+    false
+}
+
+fn active_workbench_runs_present(db_path: &Path) -> bool {
+    if !db_path.is_file() {
+        return false;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(50));
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0i64, |d| d.as_secs() as i64);
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved') OR (state='prepared' AND expires_at>?1))",
+        rusqlite::params![now_s],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn active_agent_terminals_present(dir: &Path) -> bool {
+    use std::io::Read;
+    #[cfg(unix)]
+    {
+        let host_dir = dir.join("pty-host");
+        let lock = crate::terminal::host::lock_name(crate::terminal::host::PROTOCOL);
+        if !matches!(
+            crate::daemon_lock::running_named(&host_dir, &lock),
+            Ok(Some(_))
+        ) {
+            return false;
+        }
+    }
+    let ledger_path = dir.join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
+    let Ok(file) = std::fs::File::open(&ledger_path) else {
+        return false;
+    };
+    let mut text = String::new();
+    if file.take(512 * 1024).read_to_string(&mut text).is_err() {
+        return false;
+    }
+    let mut latest: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(row_id) = val.get("row_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let end_state = val
+            .get("end_state")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let launcher = val
+            .get("launcher")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        latest.insert(row_id.to_string(), (end_state, launcher));
+    }
+    latest
+        .values()
+        .any(|(state, launcher)| state == "running" && launcher != "shell" && !launcher.is_empty())
+}
+
 fn active_work_present(dir: &Path, procs: Option<&ProcView>) -> bool {
     if let Some(view) = procs {
         if view.claude.launched > 0
@@ -305,6 +417,9 @@ pub struct SamplerOptions {
     pub hibernated_cadence: Duration,
     /// Whether the main WebView is hibernated. Defaults to `APP_HIBERNATED`.
     pub hibernated: Box<dyn Fn() -> bool + Send>,
+    /// Whether Keep Awake is currently active, keeping App Nap disabled and
+    /// cadence unstretched even if the main WebView is hibernated.
+    pub awake_active: Box<dyn Fn() -> bool + Send>,
     /// Whether active managed runs, builds, or launched agents are running.
     pub active_work: ActiveWorkCheck,
     /// Test seam to supply a deterministic [`Sensor`] (e.g. [`super::sensor::ReplaySensor`])
@@ -341,6 +456,7 @@ impl SamplerOptions {
             exec_latency: Box::new(Reading::default),
             hibernated_cadence: Duration::from_millis(HIBERNATED_CADENCE_MS),
             hibernated: Box::new(|| APP_HIBERNATED.load(Ordering::Acquire)),
+            awake_active: Box::new(crate::desktop::awake::is_session_active),
             active_work: Box::new(move |procs| active_work_present(&lease_dir, procs)),
             #[cfg(test)]
             sensor_factory: None,
@@ -530,8 +646,9 @@ pub fn status() -> HostLoadStatus {
         );
     }
     match crate::tool_config::default_config_dir() {
-        Some(dir) => reader_status(
+        Some(dir) => reader_status_with_fallback(
             &dir,
+            legacy_host_load_dir(&dir).as_deref(),
             Role::NotSampling,
             Vec::new(),
             TickStats::default(),
@@ -575,6 +692,54 @@ fn stored_profile_choice() -> ProfileChoice {
 /// itself failed.
 pub fn profile() -> ResourceProfile {
     current_profile(stored_profile_choice())
+}
+
+/// Legacy `GitPulse/` directory for read-only `host-load.v1` fallback when
+/// `Waylode/host-load.v1` is absent or dead/stale while legacy `GitPulse.app` /
+/// `GitPulse-Labs.app` is still the live sampler. Disabled in tests and under
+/// explicit config env overrides so tests stay hermetic.
+fn legacy_host_load_dir(primary: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        let _ = primary;
+        None
+    }
+    #[cfg(not(test))]
+    {
+        if crate::env_compat::var_os_compat(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            crate::tool_config::LEGACY_TOOL_CONFIG_ENV,
+        )
+        .is_some()
+            || std::env::var_os("WAYLODE_CONFIG_DIR").is_some()
+        {
+            return None;
+        }
+        crate::tool_config::legacy_config_dir().filter(|dir| dir != primary)
+    }
+}
+
+fn reader_status_with_fallback(
+    primary: &Path,
+    legacy: Option<&Path>,
+    role: Role,
+    problems: Vec<String>,
+    tick: TickStats,
+    choice: ProfileChoice,
+) -> HostLoadStatus {
+    let primary_status = reader_status(primary, role, problems.clone(), tick, choice);
+    if primary_status.sensor.state.governs() {
+        return primary_status;
+    }
+    if let Some(legacy_dir) = legacy.filter(|d| *d != primary && d.is_dir()) {
+        let legacy_status = reader_status(legacy_dir, role, problems, tick, choice);
+        if legacy_status.sensor.state.governs()
+            || (primary_status.snapshot.is_none() && legacy_status.snapshot.is_some())
+        {
+            return legacy_status;
+        }
+    }
+    primary_status
 }
 
 fn reader_status(
@@ -736,12 +901,13 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         let began = Instant::now();
         let mut tick_problems = problems.clone();
         let enabled = (options.enabled)();
-        let hibernated_requested = (options.hibernated)();
+        let awake_active = (options.awake_active)();
+        let hibernated_requested = (options.hibernated)() && !awake_active;
         let mut activity_checked = false;
-        if !enabled || !hibernated_requested {
+        if awake_active || !enabled || !hibernated_requested {
             tick_problems.extend(
                 activity
-                    .follow(enabled, options.begin_activity.as_ref())
+                    .follow(enabled || awake_active, options.begin_activity.as_ref())
                     .map(str::to_string),
             );
             activity_checked = true;
@@ -826,12 +992,15 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                     snap.disk_fill_sustained = Reading::Unavailable(Why::Disabled);
                 }
                 let active_work = (options.active_work)(procs.as_ref());
-                hibernated_idle = hibernated_requested && !active_work;
+                hibernated_idle = hibernated_requested && !active_work && !awake_active;
                 let nap_allowed = hibernated_idle && last_governor_clear;
                 if !activity_checked {
                     tick_problems.extend(
                         activity
-                            .follow(enabled && !nap_allowed, options.begin_activity.as_ref())
+                            .follow(
+                                (enabled && !nap_allowed) || awake_active,
+                                options.begin_activity.as_ref(),
+                            )
                             .map(str::to_string),
                     );
                 }
@@ -870,12 +1039,15 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             }
             None => {
                 let active_work = (options.active_work)(None);
-                hibernated_idle = hibernated_requested && !active_work;
+                hibernated_idle = hibernated_requested && !active_work && !awake_active;
                 let nap_allowed = hibernated_idle && last_governor_clear;
                 if !activity_checked {
                     tick_problems.extend(
                         activity
-                            .follow(enabled && !nap_allowed, options.begin_activity.as_ref())
+                            .follow(
+                                (enabled && !nap_allowed) || awake_active,
+                                options.begin_activity.as_ref(),
+                            )
                             .map(str::to_string),
                     );
                 }
@@ -991,8 +1163,8 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         // supervisor clears its record only when the body returns.
         crate::supervisor::note_recovered(SUBSYSTEM);
 
-        let nap_sleep = hibernated_idle && governor_clear;
-        if !nap_sleep && enabled && !activity.engaged {
+        let nap_sleep = hibernated_idle && governor_clear && !awake_active;
+        if !nap_sleep && (enabled || awake_active) && !activity.engaged {
             let _ = activity.follow(true, options.begin_activity.as_ref());
         }
 
@@ -2390,6 +2562,114 @@ mod tests {
         });
         assert_eq!(live.load(Ordering::SeqCst), 1);
 
+        sampler.stop();
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn reader_status_with_fallback_uses_fresh_legacy_when_primary_absent_and_stays_hermetic_when_none(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let primary = root.path().join("Waylode");
+        let legacy = root.path().join("GitPulse");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+
+        let mut snap = Snapshot::empty(Clock::now(), own_identity(), true);
+        snap.cadence_ms = 5_000;
+        snap.host.pressure = Reading::Value(super::super::Level::Normal);
+        let mut legacy_writer = snapshot::Writer::elect(&legacy).unwrap().unwrap();
+        legacy_writer.publish(&snap).unwrap();
+
+        // Primary absent, legacy fresh -> falls back read-only to legacy fresh snapshot.
+        let status = reader_status_with_fallback(
+            &primary,
+            Some(&legacy),
+            Role::NotSampling,
+            Vec::new(),
+            TickStats::default(),
+            ProfileChoice::Auto,
+        );
+        assert_eq!(status.sensor.state, SensorState::Fresh);
+        assert!(status.snapshot.is_some());
+
+        // Hermetic mode (legacy = None) -> stays Dead/absent, never reads outside primary.
+        let hermetic = reader_status_with_fallback(
+            &primary,
+            None,
+            Role::NotSampling,
+            Vec::new(),
+            TickStats::default(),
+            ProfileChoice::Auto,
+        );
+        assert_eq!(hermetic.sensor.state, SensorState::Dead);
+        assert!(hermetic.snapshot.is_none());
+
+        // Once primary has its own fresh snapshot, primary wins over legacy.
+        let mut primary_snap = Snapshot::empty(Clock::now(), own_identity(), true);
+        primary_snap.cadence_ms = 5_000;
+        primary_snap.host.pressure = Reading::Value(super::super::Level::Warn);
+        let mut primary_writer = snapshot::Writer::elect(&primary).unwrap().unwrap();
+        primary_writer.publish(&primary_snap).unwrap();
+
+        let from_primary = reader_status_with_fallback(
+            &primary,
+            Some(&legacy),
+            Role::NotSampling,
+            Vec::new(),
+            TickStats::default(),
+            ProfileChoice::Auto,
+        );
+        assert_eq!(from_primary.sensor.state, SensorState::Fresh);
+        assert_eq!(
+            from_primary
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.host.pressure.value()),
+            Some(super::super::Level::Warn)
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn real_sampler_holds_app_nap_while_awake_session_active_even_when_hibernated() {
+        let dir = tempfile::tempdir().unwrap();
+        let hibernated = Arc::new(AtomicBool::new(true));
+        let awake_active = Arc::new(AtomicBool::new(true));
+        let begun = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(80);
+        options.hibernated_cadence = Duration::from_secs(10);
+        let hib_read = hibernated.clone();
+        options.hibernated = Box::new(move || hib_read.load(Ordering::Acquire));
+        let awake_read = awake_active.clone();
+        options.awake_active = Box::new(move || awake_read.load(Ordering::Acquire));
+        options.active_work = Box::new(|_| false);
+        options.begin_activity = Box::new(counting_begin(&begun, &live));
+        options.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+
+        let sampler = start(options).unwrap();
+        let reached = crate::test_support::wait_until(Duration::from_secs(20), || {
+            live.load(Ordering::SeqCst) == 1 && sampler.status().is_some_and(|s| s.tick.ticks >= 3)
+        });
+        assert!(
+            reached,
+            "awake session must keep App Nap token held and fast ticks running"
+        );
+        assert_eq!(
+            sampler
+                .status()
+                .and_then(|s| s.snapshot)
+                .map(|s| s.cadence_ms),
+            Some(80)
+        );
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
     }

@@ -12,6 +12,9 @@ const REOPEN_REPO_TAB_ACCEL: &str = "CmdOrCtrl+Shift+Y";
 const NEXT_REPO_TAB_ACCEL: &str = "Ctrl+Tab";
 const PREV_REPO_TAB_ACCEL: &str = "Ctrl+Shift+Tab";
 
+/// The Work view's accelerator (the other views take `VIEW_TAB_BINDINGS_*`).
+const WORK_ACCEL: &str = "F10";
+
 /// App-menu Settings accelerator. The comma is the platform-standard ⌘, binding.
 const SETTINGS_ACCEL: &str = "CmdOrCtrl+,";
 
@@ -83,6 +86,31 @@ fn view_tab_bindings() -> &'static [(&'static str, &'static str, &'static str)] 
     } else {
         VIEW_TAB_BINDINGS_OTHER
     }
+}
+
+/// The accelerator a menu item is built with, for the items a person can
+/// rebind (the view tabs); `None` for every other item.
+fn default_accelerator(id: &str) -> Option<&'static str> {
+    if id == actions::TAB_WORK {
+        return Some(WORK_ACCEL);
+    }
+    view_tab_bindings()
+        .iter()
+        .find(|(tab, _, _)| *tab == id)
+        .map(|(_, _, accel)| *accel)
+}
+
+/// The accelerator to put on an item now: the person's override when one
+/// applies, otherwise its default, so removing or rejecting an override takes
+/// the old chord off instead of leaving it until restart.
+fn accelerator_to_apply<'a>(
+    id: &str,
+    overrides: &'a std::collections::BTreeMap<String, String>,
+) -> Option<&'a str> {
+    overrides
+        .get(id)
+        .map(String::as_str)
+        .or_else(|| default_accelerator(id))
 }
 
 fn item<R: Runtime>(
@@ -275,7 +303,7 @@ pub fn build_native_menu<R: Runtime>(
     #[cfg(not(target_os = "macos"))]
     let file_settings_item = item(app, actions::SETTINGS, "Settings…", Some(SETTINGS_ACCEL))?;
 
-    #[allow(unused_mut)]
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut file_refs: Vec<&dyn tauri::menu::IsMenuItem<R>> = vec![
         &open_item,
         &clone_item,
@@ -321,7 +349,12 @@ pub fn build_native_menu<R: Runtime>(
         .map(|(id, title, accel)| item(app, id, title, Some(accel)))
         .collect::<tauri::Result<_>>()?;
 
-    let work_item = item(app, actions::TAB_WORK, "Work", Some("F10"))?;
+    let work_item = item(
+        app,
+        actions::TAB_WORK,
+        "Work",
+        default_accelerator(actions::TAB_WORK),
+    )?;
     let sep_one = PredefinedMenuItem::separator(app)?;
     let fleet_item = item(app, actions::FLEET, "Fleet", Some(FLEET_ACCEL))?;
     let agents_item = item(app, actions::AGENTS, "Agents", Some(AGENTS_ACCEL))?;
@@ -477,6 +510,7 @@ pub fn build_native_menu<R: Runtime>(
             #[cfg(not(target_os = "macos"))]
             &PredefinedMenuItem::about(app, None, Some(about.clone()))?,
             &item(app, actions::DOCUMENTATION, "Waylode Help", None)?,
+            &item(app, actions::WALKTHROUGH, "Guided Walkthrough…", None)?,
             &item(
                 app,
                 actions::SHORTCUTS,
@@ -485,7 +519,14 @@ pub fn build_native_menu<R: Runtime>(
             )?,
             &PredefinedMenuItem::separator(app)?,
             &item(app, actions::DIAGNOSTICS, "Diagnostics…", None)?,
+            &item(app, actions::PERMISSIONS, "Privacy & Permissions…", None)?,
             &item(app, actions::SETUP_TOOLS, "Set Up Optional Tools…", None)?,
+            &item(
+                app,
+                actions::SAFE_MODE,
+                "Enable Safe Mode (Disable Mods)",
+                None,
+            )?,
             &PredefinedMenuItem::separator(app)?,
             #[cfg(not(target_os = "macos"))]
             &item(app, actions::CHECK_UPDATES, "Check for Updates…", None)?,
@@ -566,6 +607,9 @@ pub fn apply_presentation<R: Runtime>(
                 MenuItemKind::Submenu(sub) => visit(sub.items()?, state)?,
                 MenuItemKind::MenuItem(item) if !dynamic && NativeAction::parse(id).is_some() => {
                     item.set_enabled(state.enabled(id))?;
+                    if let Some(accel) = accelerator_to_apply(id, &state.accelerators) {
+                        let _ = item.set_accelerator(Some(accel));
+                    }
                     if let Some(label) = label {
                         item.set_text(super::state::menu_text(&label.text))?;
                     }
@@ -583,6 +627,9 @@ pub fn apply_presentation<R: Runtime>(
                 }
                 MenuItemKind::Check(item) if !dynamic => {
                     item.set_enabled(state.enabled(id))?;
+                    if let Some(accel) = accelerator_to_apply(id, &state.accelerators) {
+                        let _ = item.set_accelerator(Some(accel));
+                    }
                     item.set_checked(state.checked.iter().any(|checked| checked == id))?;
                     if let Some(label) = label {
                         item.set_text(super::state::menu_text(&label.text))?;
@@ -599,6 +646,34 @@ pub fn apply_presentation<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_an_override_puts_the_default_accelerator_back() {
+        use std::collections::BTreeMap;
+        let mut overrides = BTreeMap::new();
+        for (id, _, default) in view_tab_bindings() {
+            assert_eq!(accelerator_to_apply(id, &overrides), Some(*default), "{id}");
+        }
+        assert_eq!(
+            accelerator_to_apply(actions::TAB_WORK, &overrides),
+            Some("F10")
+        );
+
+        overrides.insert(actions::TAB_CODE.to_string(), "Ctrl+Alt+J".to_string());
+        assert_eq!(
+            accelerator_to_apply(actions::TAB_CODE, &overrides),
+            Some("Ctrl+Alt+J")
+        );
+        // The override is gone from the next presentation: the default returns.
+        overrides.clear();
+        assert_eq!(
+            accelerator_to_apply(actions::TAB_CODE, &overrides),
+            default_accelerator(actions::TAB_CODE)
+        );
+        assert!(default_accelerator(actions::TAB_CODE).is_some());
+        // Items nobody can rebind are left as built.
+        assert_eq!(accelerator_to_apply(actions::FETCH, &overrides), None);
+    }
 
     #[test]
     fn hidden_repositories_label_counts_what_the_switcher_left_out() {

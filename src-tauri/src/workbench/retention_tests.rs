@@ -214,3 +214,152 @@ fn tick_defers_under_background_load_without_stamping() {
         "deferring under host load must not start compaction"
     );
 }
+
+#[test]
+fn evidence_retention_prunes_oldest_rows_keeping_newest_and_bounds_per_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workbench.sqlite");
+    let _store = dc_store::Store::open(&path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for i in 0..25 {
+        conn.execute(
+            "INSERT INTO evidence (type, task_id, data_json) VALUES ('work.verify.task', ?1, '{\"ok\":true}')",
+            [format!("task-{i}")],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    // Keep newest 10, cap deletion to 8 per pass -> 15 eligible, 8 deleted, truncated=true.
+    let (deleted, eligible, truncated) = prune_evidence_rows(&path, 10, 8).unwrap();
+    assert_eq!((deleted, eligible, truncated), (8, 15, true));
+
+    // Second pass deletes the remaining 7 eligible rows -> truncated=false.
+    let (deleted2, eligible2, truncated2) = prune_evidence_rows(&path, 10, 8).unwrap();
+    assert_eq!((deleted2, eligible2, truncated2), (7, 7, false));
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))
+        .unwrap();
+    let oldest_kept: String = conn
+        .query_row("SELECT task_id FROM evidence ORDER BY id ASC LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, 10);
+    assert_eq!(oldest_kept, "task-15");
+}
+
+#[test]
+fn compact_and_reclaim_reports_evidence_counts_and_runs_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workbench.sqlite");
+    let _store = dc_store::Store::open(&path).unwrap();
+    let report = compact_and_reclaim(&path).unwrap();
+    let text = summary(&report).unwrap();
+    assert!(text.contains("evidence deleted=0 eligible=0 truncated=false"), "{text}");
+}
+
+#[test]
+fn retention_refuses_newer_and_unupgraded_workbench_schemas_without_deleting_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workbench.sqlite");
+    // Initialize workbench tables (`work_meta` at WORKBENCH_SCHEMA).
+    let host = super::super::WorkbenchState::for_profile(&path);
+    host.board_request("items.list", r#"{"limit":1,"query":""}"#)
+        .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for i in 0..20 {
+        conn.execute(
+            "INSERT INTO evidence (type, task_id, data_json) VALUES ('work.verify.task', ?1, '{\"ok\":true}')",
+            [format!("task-{i}")],
+        )
+        .unwrap();
+    }
+    // 1. Newer schema (`WORKBENCH_SCHEMA + 1`): must fail closed with zero rows deleted.
+    let newer = super::super::WORKBENCH_SCHEMA + 1;
+    conn.execute("UPDATE work_meta SET version = ?1 WHERE id = 1", [newer])
+        .unwrap();
+    drop(conn);
+
+    let prune_err = prune_evidence_rows(&path, 5, 100)
+        .expect_err("prune_evidence_rows must refuse newer schema");
+    assert!(prune_err.contains("newer than this build supports"), "{prune_err}");
+    let compact_err = compact_and_reclaim(&path)
+        .expect_err("compact_and_reclaim must refuse newer schema");
+    assert!(compact_err.contains("newer than this build supports"), "{compact_err}");
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, 20, "newer schema profile must not have rows deleted");
+
+    // 2. Un-upgraded older schema (`WORKBENCH_SCHEMA - 1`): must refuse without silently upgrading.
+    let older = super::super::WORKBENCH_SCHEMA - 1;
+    conn.execute("UPDATE work_meta SET version = ?1 WHERE id = 1", [older])
+        .unwrap();
+    drop(conn);
+
+    let older_err = compact_and_reclaim(&path)
+        .expect_err("compact_and_reclaim must refuse un-upgraded profile");
+    assert!(older_err.contains("requires upgrade"), "{older_err}");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let still_older: i64 = conn
+        .query_row("SELECT version FROM work_meta WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(still_older, older, "retention must never trigger unbacked-up upgrade");
+    let still_remaining: i64 = conn
+        .query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(still_remaining, 20);
+}
+
+#[test]
+fn retention_helpers_never_create_a_missing_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.sqlite");
+    assert!(prune_evidence_rows(&missing, 5, 10).is_err());
+    assert!(freelist_needs_vacuum(&missing).is_err());
+    assert!(compact_and_reclaim(&missing).is_err());
+    assert!(!missing.exists(), "retention must never create a profile file");
+}
+
+#[test]
+fn retention_refuses_newer_profile_read_only_without_switching_journal_mode_to_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workbench.sqlite");
+    let host = super::super::WorkbenchState::for_profile(&path);
+    host.board_request("items.list", r#"{"limit":1,"query":""}"#)
+        .unwrap();
+    drop(host);
+    // Put the profile into rollback-journal (DELETE) mode and bump work_meta to newer version.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        conn.execute(
+            "UPDATE work_meta SET version = ?1 WHERE id = 1",
+            [super::super::WORKBENCH_SCHEMA + 1],
+        )
+        .unwrap();
+    }
+    let err = compact_and_reclaim(&path)
+        .expect_err("compact_and_reclaim must refuse newer workbench schema");
+    assert!(err.contains("newer than this build supports"), "{err}");
+
+    let conn = rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mode_after: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        mode_after.to_ascii_lowercase(),
+        "delete",
+        "read-only pre-check must refuse before Store::prepare switches journal_mode to WAL"
+    );
+}

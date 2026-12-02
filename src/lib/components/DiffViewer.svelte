@@ -257,18 +257,9 @@
   } from "../diff/fileRail";
   import { createCommitPicker, type CommitFilesRead } from "../diff/commitPick";
   import { commitLabel, compareLabel, toggleHistoryView, toggleTurnsView, type RailTab } from "../diff/historyRail";
-  import { createCommitHover } from "../diff/commitHover";
   import { shortHash } from "../format";
-  import type { CommitBody, CompareFiles, CommitNote } from "../diff/compareTypes";
-  import {
-    buildCloseTargets,
-    buildRefsByCommit,
-    countCommitsByAuthor,
-  } from "../graph/graphDecorations";
-  import { nextLoadLimit } from "../stores/graphLimits";
-  import { filterStore } from "../stores/filterStore";
-  import { freshnessStore } from "../provenance/store";
-  import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
+  import type { CompareFiles } from "../diff/compareTypes";
+  import CommitGraphRail from "./CommitGraphRail.svelte";
   import { formatError } from "../ui/formatError";
   import { invoke } from "../ipc/invoke";
   import {
@@ -1489,85 +1480,10 @@
     stepFile(rail, $repoStore.selectedFilePath, $repoStore.selectedIsStaged, 1),
   );
 
-  /** Recent commits, straight from the rows the graph already drew. */
   // --- History tab ----------------------------------------------------------
-  // The rows, refs and decorations the Graph view draws, so the two views
-  // cannot disagree about a commit. Nothing here costs IPC: the graph store
-  // already holds every row it drew.
+  // The rows the Graph view draws; `CommitGraphRail` reads the rest (refs,
+  // decorations, older pages, the hover card's reads) from the same stores.
   const historyRows = $derived($graphStore.rows);
-  const historyRefs = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
-  const historyCloseTargets = $derived(buildCloseTargets(historyRows));
-  const historyAuthorCounts = $derived(countCommitsByAuthor(historyRows));
-  const historyHasMore = $derived(
-    $graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null,
-  );
-  let historyLoadingMore = $state(false);
-  let historyLoadError = $state<string | null>(null);
-
-  async function loadOlderHistory(): Promise<void> {
-    const path = $repoStore.currentPath;
-    if (!path || historyLoadingMore) return;
-    historyLoadingMore = true;
-    historyLoadError = null;
-    try {
-      await graphStore.loadMore(path, $filterStore.searchQuery, $filterStore.selectedBranch);
-      // The store records a failed load on itself rather than throwing.
-      const failed = get(graphStore).error;
-      if (failed) historyLoadError = failed;
-    } catch (error) {
-      historyLoadError = formatError(error);
-    } finally {
-      historyLoadingMore = false;
-    }
-  }
-
-  /**
-   * The hover card's reads beyond the row: the message body (the details
-   * read the Graph view's pane uses, shared when both ask at once) and the
-   * plain git note.
-   */
-  const commitHover = createCommitHover({
-    // The message alone: the details read walks the whole patch, which on a
-    // commit of thousands of files is seconds spent to show a paragraph.
-    readBody: async (repoPath, commitId) => {
-      const rows = await invoke<CommitBody[]>("cmd_get_commit_bodies", {
-        repoPath,
-        commitIds: [commitId],
-      });
-      if (rows.length !== 1) throw new Error(`asked for 1 message and got ${rows.length}`);
-      return rows[0].body;
-    },
-    readNote: async (repoPath, commitId) => {
-      const rows = await invoke<CommitNote[]>("cmd_get_commit_notes", {
-        repoPath,
-        commitIds: [commitId],
-      });
-      // One row per id asked, in order; anything else is a malformed answer,
-      // never "no note".
-      if (rows.length !== 1) throw new Error(`asked for 1 note and got ${rows.length}`);
-      return rows[0].note;
-    },
-  });
-  // A reload (a watcher event, a write, a page of older history) may have
-  // changed a note: answers are dropped with the rows they were read beside.
-  $effect(() => {
-    historyRows;
-    $currentRepoPath;
-    untrack(() => commitHover.reset());
-  });
-
-  const historyFreshness = freshnessStore.consumer("diff-history");
-
-  function hoverCommit(commitId: string | null): void {
-    const repo = $repoStore.currentPath;
-    if (!repo || !commitId) commitHover.hide();
-    else commitHover.show(repo, commitId);
-  }
-
-  function historyVisible(commitIds: string[]): void {
-    const repo = $repoStore.currentPath;
-    if (repo) void historyFreshness.load(repo, commitIds);
-  }
 
   /** What the rail's change line says is on screen. */
   const changeLabel = $derived.by(() => {
@@ -2972,25 +2888,12 @@
         bind:tab={railTab}
       >
         {#snippet history()}
-          <DiffHistoryGraph
-            rows={historyRows}
-            refsByCommit={historyRefs}
-            closeTargets={historyCloseTargets}
-            authorCounts={historyAuthorCounts}
-            headId={$graphStore.headId}
-            mainlineName={$graphStore.mainlineName}
-            hasMore={historyHasMore}
-            loadingMore={historyLoadingMore}
-            loadError={historyLoadError}
+          <CommitGraphRail
+            consumer="diff-history"
+            idPrefix="diff-history"
+            width={railWidth}
             selectedCommitId={$repoStore.selectedCommitId}
             {compareBase}
-            workingTreeCount={$repoStore.statuses.length}
-            width={railWidth}
-            hover={$commitHover}
-            freshness={$freshnessStore.byRevision}
-            onHover={hoverCommit}
-            onVisible={historyVisible}
-            onLoadMore={() => void loadOlderHistory()}
             onOpenCommit={pickHistoryCommit}
             onCompare={compareCommits}
             onExitCompare={exitCompare}

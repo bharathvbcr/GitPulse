@@ -209,6 +209,20 @@ fn ref_arg(notes_ref: &str) -> String {
     format!("--ref={notes_ref}")
 }
 
+/// `git notes` takes the object as a positional argument, where git reads a leading `-` as
+/// an option (`--file=<path>` would load a note from a file). `--end-of-options` is not
+/// understood by every git a host may have, and no object name begins with a dash, so such a
+/// name is refused before git runs.
+fn refuse_option_like_object(commit_sha: &str) -> Result<(), CommandError> {
+    if commit_sha.starts_with('-') {
+        return Err(format!(
+            "refusing object {commit_sha:?}: it begins with '-', so git would read it as an option"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Writes `payload` as `commit_sha`'s note on `notes_ref`, replacing any note
 /// already there.
 fn write_note(
@@ -217,6 +231,7 @@ fn write_note(
     commit_sha: &str,
     payload: &str,
 ) -> Result<(), CommandError> {
+    refuse_option_like_object(commit_sha)?;
     let ref_arg = ref_arg(notes_ref);
     git(
         repo,
@@ -244,6 +259,7 @@ fn read_note<T: DeserializeOwned>(
     notes_ref: &str,
     commit_sha: &str,
 ) -> Result<Option<T>, CommandError> {
+    refuse_option_like_object(commit_sha)?;
     let ref_arg = ref_arg(notes_ref);
     let run = git_captured(repo, &["notes", &ref_arg, "show", commit_sha])?;
     if !run.success {
@@ -325,15 +341,6 @@ pub fn read_verification_note(
 ) -> Result<Option<VerificationNote>, CommandError> {
     let repo = validate_repo(repo_path)?;
     read_note(&repo, VERIFICATION_NOTES_REF, commit_sha)
-}
-
-/// Reads a session episode note for a commit.
-pub fn read_session_note(
-    repo_path: &str,
-    commit_sha: &str,
-) -> Result<Option<SessionEpisodeNote>, CommandError> {
-    let repo = validate_repo(repo_path)?;
-    read_note(&repo, SESSION_NOTES_REF, commit_sha)
 }
 
 fn is_full_lowercase_oid(oid: &str) -> bool {
@@ -580,7 +587,7 @@ pub fn compute_freshness(
     commit_sha: &str,
     base_branch: Option<&str>,
 ) -> ProvenanceFreshness {
-    let repo = match validate_repo(repo_path) {
+    let repo = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
         Ok(repo) => repo,
         Err(e) => return ProvenanceFreshness::unexamined(commit_sha, e.into_message()),
     };
@@ -632,6 +639,40 @@ mod tests {
             .expect("initial commit");
         crate::test_support::trust_repo(dir.path());
         dir
+    }
+
+    #[test]
+    fn an_object_that_looks_like_an_option_is_refused_before_git_reads_it() {
+        let dir = init_git_repo();
+        let path = dir.path().to_str().expect("utf8 path");
+        let payload_file = dir.path().join("payload.txt");
+        std::fs::write(&payload_file, "secret").expect("payload file");
+        let note = VerificationNote {
+            verdict: "pass".into(),
+            verified_at: 1,
+            checked_by: "x".into(),
+            task_id: None,
+            details: None,
+            tree_oid: None,
+        };
+        for evil in [
+            format!("--file={}", payload_file.display()),
+            "--output=/tmp/x".to_string(),
+            "-c core.pager=sh".to_string(),
+        ] {
+            let write = write_verification_note(path, &evil, &note).expect_err("write refused");
+            assert!(
+                write.message().contains("begins with '-'"),
+                "{evil}: {}",
+                write.message()
+            );
+            let read = read_verification_note(path, &evil).expect_err("read refused");
+            assert!(
+                read.message().contains("begins with '-'"),
+                "{evil}: {}",
+                read.message()
+            );
+        }
     }
 
     #[test]
@@ -1963,7 +2004,7 @@ pub fn landed(repo_path: &str, commit: &str, base_branch: Option<&str>) -> Lande
 /// The body of [`landed`], run with lazy fetch off.
 fn landed_unfenced(repo_path: &str, commit: &str, base_branch: Option<&str>) -> Landed {
     let base_name = base_branch.unwrap_or(DEFAULT_BASE);
-    let repo = match validate_repo(repo_path) {
+    let repo = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
         Ok(repo) => repo,
         Err(error) => {
             return Landed::unknown(
@@ -2385,7 +2426,7 @@ pub fn freshness_batch_within(
     base_branch: Option<&str>,
     budget: usize,
 ) -> Vec<ProvenanceFreshness> {
-    let repo = match validate_repo(repo_path) {
+    let repo = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
         Ok(repo) => repo,
         Err(e) => {
             return revisions

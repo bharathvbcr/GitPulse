@@ -75,7 +75,7 @@ impl ImportSourceFilter {
 }
 
 /// Wave-3 IPC entry point (registered in `lib.rs` at Wave-3 integration).
-#[tauri::command(async)]
+#[cfg_attr(feature = "gui", tauri::command(async))]
 pub async fn cmd_workspace_import_preview(
     source_kind: Option<String>,
     custom_path: Option<String>,

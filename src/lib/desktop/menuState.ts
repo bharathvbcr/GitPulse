@@ -2,8 +2,12 @@ import type { OpenRepoTab, RepoState } from "../stores/repoStore";
 import type { InterfacePrefs } from "../stores/interfaceStore";
 import type { ThemePreference } from "../stores/themeStore";
 import { REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
+import { sectionDisabled, surfaceDisabled, viewDisabled, elementHidden } from "../features/clamp";
+import { chordToTauriAccelerator, resolveKeymap } from "../keyboard/keymap";
+import type { HostOS } from "../platform";
 import { actionLabel, blocksOtherMutations, headline } from "../repos/operation";
 import type { NativeEvent } from "./nativeActions";
+import type { MenuPickGuard } from "./menuCommandsLazy";
 import { jumpTargetIndex } from "../repos/stripNav";
 import { hasUnstagedChanges } from "../files/fileStatus";
 import {
@@ -18,6 +22,7 @@ import { sessionIsLive } from "../terminal/sessionStatus";
 import type { TaskRun } from "../workbench/client";
 import type { PendingRequests } from "../workbench/taskSessions";
 import type { AgentInboxThread } from "../agents/inboxTypes";
+import type { AwakeSummary } from "../awake/types";
 import {
   byteLength,
   clampCount,
@@ -133,12 +138,15 @@ export interface MenuState {
   agentRequestsHidden: number;
   agentsRunning: number;
   agentsInformational: number;
+  accelerators?: Record<string, string>;
+  /** Optional Keep Awake status projected on macOS for the tray/status popover. */
+  awake?: AwakeSummary | null;
   status: StatusCard;
 }
 
 const GLOBAL_ACTIONS = ["open", "clone", "settings", "shortcuts", "diagnostics", "documentation",
-  "release-notes", "report-issue", "setup-tools", "toggle-theme", "theme-system", "theme-light",
-  "theme-dark", "fleet", "agents", "palette"];
+  "release-notes", "report-issue", "setup-tools", "safe-mode", "walkthrough", "permissions", "toggle-theme",
+  "theme-system", "theme-light", "theme-dark", "fleet", "agents", "palette"];
 
 /** Menu titles must not turn path control characters into accelerators or extra rows. */
 export function menuText(value: string, max = 240): string {
@@ -517,8 +525,22 @@ export function buildMenuState(
   // an item that may do nothing.
   jumpStops = 0,
   agentState?: MenuAgentProjection,
+  // Feature ids turned off in Settings → Features. Their menu items are
+  // subtracted from `enabled`, so the native item greys and its accelerator
+  // does nothing.
+  disabledFeatures: readonly string[] = [],
+  // The host the keymap is judged on. Passed in, not read from a store here:
+  // this module is also in the status popover's import graph, which may call
+  // only the commands it is granted.
+  os: HostOS = "macos",
 ): MenuState {
-  const enabled = new Set(GLOBAL_ACTIONS);
+  const enabled = new Set(
+    GLOBAL_ACTIONS.filter((id) => {
+      if (id === "fleet") return !surfaceDisabled("fleet", disabledFeatures);
+      if (id === "agents") return !surfaceDisabled("agents", disabledFeatures);
+      return true;
+    }),
+  );
   const checked = new Set([`theme-${theme}`]);
   // Keyed by id: state.rs rejects a payload that labels the same item twice,
   // and `apply_presentation` would silently honour only the first row anyway.
@@ -552,7 +574,8 @@ export function buildMenuState(
   // ⌘9 needs any, because it selects the last. `jumpStops` counts stops as the
   // strip draws them (a folded worktree stack is one), never open tabs.
   REPO_TAB_JUMP_IDS.forEach((id, index) => allow(id, jumpTargetIndex(index + 1, jumpStops) !== null));
-  for (const id of ["copy-repo-path", "reveal-repo", "terminal-dock", "focus-filter"]) allow(id, hasRepo);
+  for (const id of ["copy-repo-path", "reveal-repo", "focus-filter"]) allow(id, hasRepo);
+  allow("terminal-dock", hasRepo && !elementHidden("terminal", disabledFeatures));
   allow("copy-branch", loaded && !!repo.currentBranch);
   allow("copy-commit", loaded);
   allow("open-remote", idle);
@@ -588,11 +611,11 @@ export function buildMenuState(
   if (prefs.globalSurface === "fleet") checked.add("fleet");
   if (prefs.globalSurface === "agents") checked.add("agents");
   for (const view of REGISTERED_VIEWS) {
-    allow(`tab-${view.id}`, hasRepo);
+    allow(`tab-${view.id}`, hasRepo && !viewDisabled(view.id, disabledFeatures));
     if (hasRepo && prefs.globalSurface === "repository" && repo.activeTab === view.id) checked.add(`tab-${view.id}`);
     for (const section of view.sections ?? []) {
       const id = `section:${view.id}:${section.id}`;
-      allow(id, hasRepo);
+      allow(id, hasRepo && !sectionDisabled(view.id, section.id, disabledFeatures));
       if (hasRepo && prefs.globalSurface === "repository" && repo.activeTab === view.id && resolveSection(view.id, repo.viewSections[view.id]) === section.id) checked.add(id);
     }
   }
@@ -628,7 +651,8 @@ export function buildMenuState(
     ...workingRepos
       .slice(0, 8).map(([path, actions]) => `${path.split(/[\\/]/).pop()}: ${actions.join(", ")}`));
   const trayTarget = !hasRepo ? "open" : !loaded || repo.operation.probeFailed ? "refresh"
-    : conflicts || changes || operation || gitBusy.length ? "section:work:overview" : "section:history:graph";
+    : conflicts || changes || operation || gitBusy.length || !enabled.has("section:history:graph")
+      ? "section:work:overview" : "section:history:graph";
   const brief = !hasRepo ? "Open a repository…" : !loaded || repo.operation.probeFailed ? status
     : conflicts ? `Resolve ${conflicts} conflict${conflicts === 1 ? "" : "s"}`
     : gitBusy.length ? labelText(gitBusy[0] === "unstash" ? "stash-pop" : gitBusy[0]) ?? "Git action running…"
@@ -719,6 +743,14 @@ export function buildMenuState(
   const agentsInformational = agentState
     ? (clampCount(agentState.agentsInformational, MENU_LIMITS.agentsWaiting) ?? 0)
     : 0;
+  const accelerators: Record<string, string> = {};
+  // Only overrides the keymap accepts reach the native menu: a refused chord
+  // (a bare key, a reserved chord, a conflict) never becomes an accelerator.
+  for (const binding of resolveKeymap(prefs.keymapOverrides ?? {}, os)) {
+    if (!binding.nativeMenuId || !binding.overridden) continue;
+    const accel = chordToTauriAccelerator(binding.chord, os);
+    if (accel) accelerators[binding.nativeMenuId] = accel;
+  }
   return {
     // Every list is capped on the way out. The counts below sit well inside
     // their ceilings today, but the ceilings belong to state.rs, and a payload
@@ -772,6 +804,7 @@ export function buildMenuState(
     agentRequestsHidden,
     agentsRunning,
     agentsInformational,
+    ...(Object.keys(accelerators).length > 0 ? { accelerators } : {}),
   };
 }
 
@@ -866,6 +899,42 @@ const HELD_WHILE_PROMPTING: ReadonlySet<string> = new Set([
  */
 export function blockedWhilePrompting(eventId: string): boolean {
   return HELD_WHILE_PROMPTING.has(eventId);
+}
+
+/**
+ * `blockedWhilePrompting` for a menu command by its handler name
+ * (`createBranch` is the `create-branch` item), for a pick that waited on a
+ * lazily loaded chunk and must be held by the same rule when it lands.
+ */
+export function blockedWhilePromptingCommand(name: string): boolean {
+  return blockedWhilePrompting(name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`));
+}
+
+/** Prompts capture an identity and revalidate it after every await before invoking Git. */
+export function sameMenuContext(before: RepoState, after: RepoState): boolean {
+  return before.currentPath === after.currentPath && before.generation === after.generation
+    && before.currentBranch === after.currentBranch && before.activeTabId === after.activeTabId;
+}
+
+/**
+ * The guard for a menu pick that waits on a lazily loaded chunk. The workspace
+ * is read synchronously, when `guard(name)` is called at the pick; the returned
+ * test, run once the chunk has landed, holds only while no quit has been asked
+ * for, the workspace is the one the pick was made on, and no prompt is open for
+ * a command the dispatcher holds while prompting.
+ */
+export function createMenuPickGuard(deps: {
+  readRepo: () => RepoState;
+  quitRequested: () => boolean;
+  promptOpen: () => boolean;
+}): MenuPickGuard {
+  return (name) => {
+    const picked = deps.readRepo();
+    return () =>
+      !deps.quitRequested() &&
+      sameMenuContext(picked, deps.readRepo()) &&
+      !(deps.promptOpen() && blockedWhilePromptingCommand(name));
+  };
 }
 
 /**

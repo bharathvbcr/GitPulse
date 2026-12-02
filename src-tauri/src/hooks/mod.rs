@@ -81,6 +81,7 @@ pub use notify_input::SESSION_END_HOST_TIMEOUT;
 use notify_outcome::send_unsupported as notify_send;
 pub use notify_outcome::{diagnostic, Diagnostic, HookError, SendError};
 pub mod signal_guard;
+mod split_notice;
 mod turn_checkpoint;
 pub mod worktree;
 
@@ -279,7 +280,10 @@ pub fn is_antigravity_env() -> bool {
             == Some("agy")
         || std::env::var_os("PLUGIN_ROOT").is_some_and(|p| {
             let s = p.to_string_lossy();
-            s.contains("waylode-agy") || s.contains("gitpulse-agy")
+            s.contains("waylode-agy")
+                || s.contains("gitpulse-agy")
+                || s.contains("/.gemini/config/plugins/waylode")
+                || s.contains("\\.gemini\\config\\plugins\\waylode")
         })
 }
 
@@ -394,6 +398,9 @@ pub struct HookInput {
     /// Raw `tool_input` (or Antigravity `toolCall.args`) JSON value preserved
     /// verbatim for canonical SHA-256 hashing in [`permission_bridge`].
     pub raw_tool_input: Option<Value>,
+    /// All workspace paths reported by the host (`workspacePaths`,
+    /// `workspace_roots`, or `workspaceRoots`), deduplicated and bounded.
+    pub workspace_paths: Vec<String>,
 }
 
 /// The Antigravity event a subcommand serves, for a payload that does not name
@@ -457,6 +464,9 @@ impl HookInput {
         let session_id = first_non_empty([
             string_at(Some(value), "session_id"),
             string_at(Some(value), "conversationId"),
+            // Cursor names the conversation `conversation_id` on every hook;
+            // only `sessionStart` also carries `session_id`.
+            string_at(Some(value), "conversation_id"),
         ]);
         let tool_name = first_non_empty([
             string_at(Some(value), "tool_name"),
@@ -519,6 +529,7 @@ impl HookInput {
             worktree_path: string_at(Some(value), "worktree_path"),
             discard_changes: value.get("discard_changes").and_then(Value::as_bool) == Some(true),
             raw_tool_input: tool_input.or(tool_args).cloned(),
+            workspace_paths: collect_workspace_roots(value),
         }
     }
 }
@@ -765,6 +776,26 @@ fn first_workspace_root(value: &Value) -> String {
         .find(|entry| !entry.is_empty())
         .unwrap_or("")
         .to_string()
+}
+
+fn collect_workspace_roots(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["workspacePaths", "workspace_roots", "workspaceRoots"] {
+        if let Some(arr) = value.get(key).and_then(Value::as_array) {
+            for entry in arr.iter().take(MAX_WORKSPACE_ROOTS) {
+                let Some(trimmed) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if !out.iter().any(|existing: &String| existing == trimmed) {
+                    out.push(trimmed.to_owned());
+                    if out.len() >= 32 {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A non-string (or absent) field reads as empty rather than failing the parse.
@@ -1038,25 +1069,42 @@ impl HookOutput {
     fn render_cursor(&self) -> Option<String> {
         if let Some(specific) = &self.hook_specific_output {
             if let Some(decision) = specific.permission_decision {
-                // Claude's nested `permissionDecision` is a schema mismatch that
-                // blocks a Cursor tool, so it is not sent. Printing nothing
-                // instead made a deny look like a clean pass, so the decision
-                // goes out as a visible warning that says what it was.
-                let verb = match decision {
-                    PermissionDecision::Deny => "GitPulse would block this call",
-                    PermissionDecision::Ask => "GitPulse asks you to confirm this call",
+                // Cursor preToolUse expects top-level `permission` ("deny" | "ask"),
+                // `user_message`, and `agent_message` (never Claude's nested
+                // `hookSpecificOutput.permissionDecision`). Also include `systemMessage`
+                // so older Cursor builds still surface the decision clearly.
+                let (permission, verb) = match decision {
+                    PermissionDecision::Deny => ("deny", "Waylode blocked this call"),
+                    PermissionDecision::Ask => ("ask", "Waylode asks you to confirm this call"),
                 };
                 let reason = specific
                     .permission_decision_reason
                     .as_deref()
                     .unwrap_or_default();
                 let message = match &self.system_message {
-                    Some(note) => format!("{verb}: {reason}\n{note}"),
-                    None => format!("{verb}: {reason}"),
+                    Some(note) if !note.is_empty() => format!("{verb}: {reason}\n{note}"),
+                    _ => format!("{verb}: {reason}"),
                 };
-                return Some(json!({ "systemMessage": message }).to_string());
+                return Some(
+                    json!({
+                        "permission": permission,
+                        "user_message": message,
+                        "agent_message": message,
+                        "systemMessage": message,
+                    })
+                    .to_string(),
+                );
             }
             if let Some(ctx) = &specific.additional_context {
+                if let Some(note) = self.system_message.as_deref().filter(|s| !s.is_empty()) {
+                    return Some(
+                        json!({
+                            "additional_context": ctx,
+                            "systemMessage": note,
+                        })
+                        .to_string(),
+                    );
+                }
                 return Some(json!({ "additional_context": ctx }).to_string());
             }
         }
@@ -1671,6 +1719,8 @@ struct HookPeersFile {
 #[derive(serde::Deserialize)]
 struct HookPeerRecord {
     #[serde(default)]
+    peer_id: String,
+    #[serde(default)]
     provider: String,
     #[serde(default)]
     surface: String,
@@ -1684,6 +1734,8 @@ struct HookPeerRecord {
     pid: Option<u32>,
     #[serde(default)]
     proc_start_ns: Option<u64>,
+    #[serde(default)]
+    proc_identity: Option<String>,
 }
 
 /// Bounded, read-only read of `<git-common-dir>/gitpulse/lanes/peers.json`
@@ -1742,7 +1794,12 @@ fn is_session_live_in_shared(
         }
         let pid_alive = match (peer.pid, peer.proc_start_ns) {
             (Some(pid), Some(start_ns)) => matches!(
-                crate::workbench::process_birth::running_since(pid, u128::from(start_ns)),
+                crate::workbench::process_birth::recorded_liveness(
+                    pid,
+                    start_ns,
+                    peer.proc_identity.as_deref(),
+                    &crate::workbench::process_birth::running_since,
+                ),
                 crate::workbench::process_birth::Liveness::Alive
             ),
             _ => false,
@@ -4681,15 +4738,36 @@ fn announce_unscoped(
     if refused || !first_notice_in_session(&input.session_id, &input.cwd, why) {
         return output;
     }
-    with_unscoped_note(output, why, what)
+    let cwd = PathBuf::from(&input.cwd);
+    let checkout = find_git_root(&cwd).unwrap_or(cwd);
+    with_unscoped_note(
+        output,
+        why,
+        what,
+        crate::repository_trust::HEADLESS,
+        &checkout,
+    )
 }
 
-/// The pure half of [`announce_unscoped`].
-fn with_unscoped_note(mut output: HookOutput, why: &str, what: Judged) -> HookOutput {
+/// The pure half of [`announce_unscoped`]. `headless` picks how the note says
+/// to trust `checkout`: in the app, or with `waylode-mcp trust` on a host that
+/// has no app.
+fn with_unscoped_note(
+    mut output: HookOutput,
+    why: &str,
+    what: Judged,
+    headless: bool,
+    checkout: &Path,
+) -> HookOutput {
+    let how = if headless {
+        crate::repository_trust::how_to_trust(true, checkout)
+    } else {
+        "Trust the repository in Waylode".to_owned()
+    };
     let note = format!(
-        "GitPulse judged this {} {why}: no task scope it could read applies here, so \
-         nothing outside a task's plan is fenced in this checkout. Trust the repository \
-         in GitPulse to have a bound task's scope enforced.",
+        "Waylode judged this {} {why}: no task scope it could read applies here, so \
+         nothing outside a task's plan is fenced in this checkout. {how} to have a bound \
+         task's scope enforced.",
         what.noun()
     );
     output.system_message = Some(match output.system_message.take() {
@@ -4713,11 +4791,20 @@ fn first_notice_in_session(session: &str, cwd: &str, why: &str) -> bool {
     let root = find_git_root(Path::new(cwd))
         .map(|root| root.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd.to_string());
-    let dir = std::env::temp_dir().join("gitpulse-hook-notices");
-    if std::fs::create_dir_all(&dir).is_err() {
+    first_notice_in(
+        &advisory_once::per_user_temp_dir("gitpulse-hook-notices"),
+        &[session, &root, why].join("\0"),
+    )
+}
+
+/// [`first_notice_in_session`] against an explicit directory. A directory that
+/// is not private to this user (planted by another local user, or a link) is
+/// not written into: that is one more way of not knowing, so it answers true.
+fn first_notice_in(dir: &Path, key: &str) -> bool {
+    if advisory_once::private_dir(dir).is_err() {
         return true;
     }
-    let marker = dir.join(format!("{:016x}", fnv1a(&[session, &root, why].join("\0"))));
+    let marker = dir.join(format!("{:016x}", fnv1a(key)));
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -4801,11 +4888,13 @@ pub fn session_brief(snapshot: &InsightsSnapshot, here: &str, source: &str) -> S
 /// (`tmp`, `.cache` and `.claude` are), and the cleaner's agent scratch scope
 /// knows it, so output kept there is accounted for. The path is absolute
 /// because a relative `--target-dir` or `CARGO_TARGET_DIR` is invisible to the
-/// check that a build is still running in it.
+/// check that a build is still running in it. The line also carries the lane
+/// build rules: one target per lane, `CARGO_INCREMENTAL=0`, never shared by
+/// concurrent lanes, removed by its owner when the lane ends.
 fn scratch_build_line(checkout: &str) -> String {
     let root = checkout.trim_end_matches('/');
     format!(
-        "scratch builds: put throwaway build output in {root}/.gitpulse/scratch/target-<label>, as an absolute --target-dir or CARGO_TARGET_DIR (a relative one is resolved against the build's working directory); never put build output directly inside a checkout's .claude/ folder, because new session worktrees are seeded with a copy of it"
+        "scratch builds: one target per lane in {root}/.gitpulse/scratch/target-<label> (absolute --target-dir or CARGO_TARGET_DIR, CARGO_INCREMENTAL=0), never shared by concurrent lanes; delete it when the lane ends once nothing holds it; never put build output directly inside a checkout's .claude/ folder: new worktrees are seeded with a copy of it"
     )
 }
 
@@ -4828,7 +4917,7 @@ fn session_brief_with(
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "GitPulse brief ({})\nrepo: {}\n",
+        "Waylode brief ({})\nrepo: {}\n",
         if source.is_empty() {
             "session start"
         } else {
@@ -5222,6 +5311,10 @@ pub(crate) fn compaction_state_capsule(
                     let from = match &env.provenance {
                         crate::agent_mailbox::EnvelopeProvenance::PeerAgent {
                             from_peer, ..
+                        }
+                        | crate::agent_mailbox::EnvelopeProvenance::TeammatePeerAgent {
+                            from_peer,
+                            ..
                         } => from_peer.as_str(),
                         crate::agent_mailbox::EnvelopeProvenance::SystemSteward { .. } => {
                             "manvi-steward"
@@ -5304,6 +5397,11 @@ fn run_session_brief_with(
         ));
     };
     report_agent_session_meta(&here, input);
+    if let Some(trusted_root) = resolve_active_trusted_root(input)
+        .or_else(|| (crate::repository_trust::require(&root).is_ok()).then(|| root.clone()))
+    {
+        let _ = upsert_hook_peers_fanout(&trusted_root, input, "idle");
+    }
     let load_line = load_gate::brief_line_live();
     #[cfg(unix)]
     let load_line = {
@@ -5647,25 +5745,81 @@ fn fast_head_branch(worktree_root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn parent_agent_process_identity() -> (Option<u32>, Option<u64>) {
-    #[cfg(unix)]
+/// The pid a hook records as its agent: the nearest agent session above it, which is not its
+/// parent when the hook runs through `sh -c` or a wrapper, and otherwise the parent. `parent_of`
+/// reads one process's `(ppid, start_us)` and `is_agent` says whether a pid is an agent
+/// session, both injected so a test can give a process chain.
+fn agent_pid_above_hook(
+    me: u32,
+    parent: u32,
+    parent_of: &dyn Fn(i32) -> Option<(i32, u64)>,
+    is_agent: &dyn Fn(i32) -> bool,
+) -> u32 {
+    let start_us = parent_of(me as i32).map_or(0, |(_, start_us)| start_us);
+    crate::sysload::procscan::agent_ancestor_of(
+        me as i32,
+        parent as i32,
+        start_us,
+        parent_of,
+        is_agent,
+    )
+    .and_then(|pid| u32::try_from(pid).ok())
+    .unwrap_or(parent)
+}
+
+/// The agent process above this hook: its pid, start stamp and creation identity. The
+/// identity is recorded only when it describes the same observation as the start (see
+/// [`crate::workbench::process_birth::Stamp`]), so it is never paired with another process.
+fn parent_agent_process_identity() -> (Option<u32>, Option<u64>, Option<String>) {
+    if let Some((pid, start_ns, _kind)) =
+        crate::sysload::procscan::ancestor_agent_process_identity()
     {
+        let identity = crate::workbench::process_birth::stamp(pid)
+            .filter(|stamp| start_ns.is_none_or(|ns| ns == stamp.start_ns))
+            .map(|stamp| stamp.identity);
+        return (Some(pid), start_ns, identity);
+    }
+    #[cfg(unix)]
+    let parent = {
         // SAFETY: `getppid` has no preconditions and cannot fail.
         let ppid = unsafe { libc::getppid() };
-        if ppid > 1 {
-            let pid = ppid as u32;
-            let start_ns = crate::workbench::process_birth::started_unix_nanos(pid);
-            return (Some(pid), start_ns);
-        }
-    }
+        (ppid > 1).then_some(ppid as u32)
+    };
     #[cfg(windows)]
-    {
-        if let Some(pid) = crate::workbench::process_birth::parent_pid() {
-            let start_ns = crate::workbench::process_birth::started_unix_nanos(pid);
-            return (Some(pid), start_ns);
-        }
+    let parent = crate::workbench::process_birth::parent_pid();
+    #[cfg(not(any(unix, windows)))]
+    let parent: Option<u32> = None;
+    let Some(parent) = parent else {
+        return (None, None, None);
+    };
+    let pid = agent_pid_above_hook(
+        std::process::id(),
+        parent,
+        &crate::sysload::procscan::parent_of,
+        &crate::sysload::procscan::is_agent_process,
+    );
+    match crate::workbench::process_birth::stamp(pid) {
+        Some(stamp) => (Some(pid), Some(stamp.start_ns), Some(stamp.identity)),
+        None => (Some(pid), None, None),
     }
-    (None, None)
+}
+
+fn is_agy_ide_path(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains("antigravity-cli")
+        && (raw.contains("/antigravity/")
+            || raw.contains("\\antigravity\\")
+            || raw.contains("/antigravity-ide/")
+            || raw.contains("\\antigravity-ide\\"))
+}
+
+fn agy_home_looks_like_ide() -> bool {
+    std::env::var_os("ANTIGRAVITY_HOME").is_some_and(|raw| {
+        let s = raw.to_string_lossy();
+        let trimmed = s.trim_end_matches(['/', '\\']);
+        !trimmed.ends_with("antigravity-cli")
+            && (trimmed.ends_with("antigravity") || trimmed.ends_with("antigravity-ide"))
+    })
 }
 
 fn peer_provider_and_surface(input: &HookInput) -> (&'static str, &'static str) {
@@ -5683,14 +5837,14 @@ fn peer_provider_and_surface(input: &HookInput) -> (&'static str, &'static str) 
         _ if input.host == HostKind::Cursor => "cursor",
         _ => "claude",
     };
-    let is_agy_ide_transcript = !input.transcript_path.contains("antigravity-cli")
-        && (input.transcript_path.contains("/antigravity/")
-            || input.transcript_path.contains("\\antigravity\\")
-            || input.transcript_path.contains("/antigravity-ide/"));
+    let is_agy_ide_paths = is_agy_ide_path(&input.transcript_path)
+        || is_agy_ide_path(&input.artifact_dir)
+        || agy_home_looks_like_ide();
     let surface = if session_env().is_some() {
         "terminal"
     } else if input.is_antigravity()
-        && (std::env::var_os("ANTIGRAVITY_EDITOR_APP_ROOT").is_some() || is_agy_ide_transcript)
+        && (std::env::var_os(crate::agent_env::ANTIGRAVITY_EDITOR_APP_ROOT).is_some()
+            || is_agy_ide_paths)
     {
         "ide"
     } else {
@@ -5699,9 +5853,189 @@ fn peer_provider_and_surface(input: &HookInput) -> (&'static str, &'static str) 
     (provider, surface)
 }
 
-fn upsert_hook_peer(root: &Path, input: &HookInput, turn_state: &str) -> Option<String> {
-    let (provider, surface) = peer_provider_and_surface(input);
-    let (pid, proc_start_ns) = parent_agent_process_identity();
+const MAX_HOOK_FANOUT_REPOS: usize = 16;
+
+fn merged_input_workspace_paths(input: &HookInput) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in input
+        .workspace_paths
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(input.cwd.as_str()))
+    {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+            if out.len() >= 32 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn find_git_root_for_path(path: &Path) -> Option<PathBuf> {
+    if let Some(root) = find_git_root(path) {
+        return Some(root);
+    }
+    let mut cur = path.parent();
+    for _ in 0..8 {
+        let Some(dir) = cur else { break };
+        if dir.exists() {
+            return find_git_root(dir);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Resolves the active trusted git repository root for a hook invocation in
+/// priority order: `file_path` -> `cwd` -> trusted `workspace_paths`.
+fn resolve_active_trusted_root(input: &HookInput) -> Option<PathBuf> {
+    if !input.file_path.trim().is_empty() {
+        let file_path = Path::new(input.file_path.trim());
+        let abs = if file_path.is_absolute() || input.cwd.trim().is_empty() {
+            file_path.to_path_buf()
+        } else {
+            Path::new(input.cwd.trim()).join(file_path)
+        };
+        if let Some(root) = find_git_root_for_path(&abs)
+            .filter(|root| crate::repository_trust::require(root).is_ok())
+        {
+            return Some(root);
+        }
+    }
+    if !input.cwd.trim().is_empty() {
+        if let Some(root) = find_git_root(Path::new(input.cwd.trim()))
+            .filter(|root| crate::repository_trust::require(root).is_ok())
+        {
+            return Some(root);
+        }
+    }
+    for ws in &input.workspace_paths {
+        let trimmed = ws.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(root) = find_git_root(Path::new(trimmed))
+            .filter(|root| crate::repository_trust::require(root).is_ok())
+        {
+            return Some(root);
+        }
+    }
+    None
+}
+
+fn collect_trusted_hook_roots(input: &HookInput, primary: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen_common = std::collections::HashSet::new();
+    let mut push_if_trusted = |candidate: PathBuf| {
+        if out.len() >= MAX_HOOK_FANOUT_REPOS {
+            return;
+        }
+        if crate::repository_trust::require(&candidate).is_err() {
+            return;
+        }
+        let common = crate::harness::steward::canonical_common_dir(&candidate.to_string_lossy())
+            .unwrap_or_else(|| candidate.to_string_lossy().into_owned());
+        if seen_common.insert(common) {
+            out.push(candidate);
+        }
+    };
+    if let Some(p) = primary {
+        push_if_trusted(p.to_path_buf());
+    }
+    if !input.cwd.trim().is_empty() {
+        if let Some(root) = find_git_root(Path::new(input.cwd.trim())) {
+            push_if_trusted(root);
+        }
+    }
+    for ws in &input.workspace_paths {
+        let trimmed = ws.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(root) = find_git_root(Path::new(trimmed)) {
+            push_if_trusted(root);
+        }
+    }
+    out
+}
+
+fn persist_agy_workspace_mapping(
+    input: &HookInput,
+    surface: &str,
+    pid: Option<u32>,
+    proc_start_ns: Option<u64>,
+    proc_identity: Option<String>,
+) {
+    if !input.is_antigravity()
+        || !crate::workbench::terminal_command::is_canonical_uuid(&input.session_id)
+    {
+        return;
+    }
+    let Some(config_dir) = crate::workbench::conversation::waylode_config_dir() else {
+        return;
+    };
+    let Some(target) =
+        crate::workbench::conversation::agy_workspace_mapping_path(&config_dir, &input.session_id)
+    else {
+        return;
+    };
+    let workspaces = merged_input_workspace_paths(input);
+    if workspaces.is_empty() {
+        return;
+    }
+    let ws_dir = crate::workbench::conversation::agy_workspaces_dir(&config_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&ws_dir);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::create_dir_all(&ws_dir);
+    }
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let updated_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok());
+    let mapping = crate::workbench::conversation::AgyWorkspaceMapping {
+        session_id: input.session_id.to_ascii_lowercase(),
+        workspace_paths: workspaces,
+        cwd: (!input.cwd.trim().is_empty()).then(|| input.cwd.trim().to_string()),
+        pid,
+        proc_start_ns,
+        proc_identity,
+        surface: Some(surface.to_string()),
+        updated_at_ms,
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&mapping) {
+        let _ = ::devmap_query::write_atomic(&target, &bytes);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_hook_peer_on(
+    root: &Path,
+    input: &HookInput,
+    turn_state: &str,
+    provider: &str,
+    surface: &str,
+    pid: Option<u32>,
+    proc_start_ns: Option<u64>,
+    proc_identity: Option<String>,
+    workspace_paths: &[String],
+) -> Option<String> {
     let branch = fast_head_branch(root);
     let run_id = crate::env_compat::var_compat(
         crate::sysload::RUN_ID_ENV,
@@ -5709,28 +6043,105 @@ fn upsert_hook_peer(root: &Path, input: &HookInput, turn_state: &str) -> Option<
     )
     .map(|s| s.trim().to_owned())
     .filter(|s| !s.is_empty());
-    let record = crate::engine::agent_bus::upsert_peer(
+    // Any valid mailbox session key, not only a UUID: Codex, Grok, OpenCode and
+    // Manvi name their sessions with non-UUID ids. `session_key` lowercases.
+    let provider_sid = crate::agent_mailbox::session_key(&input.session_id).ok();
+    let term_sid = session_env();
+    let existing_peer_id = read_hook_peers(root).and_then(|peers| {
+        peers
+            .into_iter()
+            .find(|p| {
+                !p.peer_id.trim().is_empty()
+                    && ((provider_sid.is_some()
+                        && p.provider_session_id.as_deref().is_some_and(|s| {
+                            Some(&s.to_ascii_lowercase()) == provider_sid.as_ref()
+                        }))
+                        || (term_sid.is_some()
+                            && provider_sid.is_none()
+                            && p.terminal_session_id == term_sid
+                            && crate::engine::agent_bus::canonical_provider(&p.provider)
+                                == provider))
+            })
+            .map(|p| p.peer_id)
+    });
+    let artifact_dir =
+        (!input.artifact_dir.trim().is_empty()).then(|| input.artifact_dir.trim().to_string());
+    let record = crate::engine::agent_bus::upsert_peer_with_meta(
         &root.to_string_lossy(),
-        crate::engine::agent_bus::PeerUpsert {
-            peer_id: None,
-            provider: provider.to_string(),
-            surface: surface.to_string(),
-            provider_session_id: crate::agent_mailbox::session_key(&input.session_id).ok(),
-            terminal_session_id: session_env(),
-            run_id,
-            worktree_path: root.to_string_lossy().into_owned(),
-            branch,
-            role: None,
-            turn_state: Some(turn_state.to_string()),
-            auto_wake: None,
-            pid,
-            proc_start_ns,
-            transcript_path: (!input.transcript_path.is_empty())
-                .then(|| input.transcript_path.clone()),
+        crate::engine::agent_bus::PeerRichUpsert {
+            base: crate::engine::agent_bus::PeerUpsert {
+                peer_id: existing_peer_id,
+                provider: provider.to_string(),
+                surface: surface.to_string(),
+                provider_session_id: provider_sid,
+                terminal_session_id: term_sid,
+                run_id,
+                // Leave empty so `upsert_peer_checked` preserves an existing bound
+                // `worktree_path` (e.g. a linked worktree) while defaulting new records to `root`.
+                worktree_path: String::new(),
+                branch,
+                role: None,
+                turn_state: Some(turn_state.to_string()),
+                auto_wake: None,
+                pid,
+                proc_start_ns,
+                proc_identity,
+                transcript_path: (!input.transcript_path.is_empty())
+                    .then(|| input.transcript_path.clone()),
+            },
+            workspace_paths: (!workspace_paths.is_empty()).then(|| workspace_paths.to_vec()),
+            artifact_dir,
+            ..Default::default()
         },
     )
     .ok()?;
     Some(record.peer_id)
+}
+
+fn upsert_hook_peer(root: &Path, input: &HookInput, turn_state: &str) -> Option<String> {
+    let (provider, surface) = peer_provider_and_surface(input);
+    let (pid, proc_start_ns, proc_identity) = parent_agent_process_identity();
+    let workspace_paths = merged_input_workspace_paths(input);
+    persist_agy_workspace_mapping(input, surface, pid, proc_start_ns, proc_identity.clone());
+    upsert_hook_peer_on(
+        root,
+        input,
+        turn_state,
+        provider,
+        surface,
+        pid,
+        proc_start_ns,
+        proc_identity,
+        &workspace_paths,
+    )
+}
+
+fn upsert_hook_peers_fanout(primary: &Path, input: &HookInput, turn_state: &str) -> Option<String> {
+    let (provider, surface) = peer_provider_and_surface(input);
+    let (pid, proc_start_ns, proc_identity) = parent_agent_process_identity();
+    let workspace_paths = merged_input_workspace_paths(input);
+    persist_agy_workspace_mapping(input, surface, pid, proc_start_ns, proc_identity.clone());
+    let mut primary_peer_id = None;
+    for (idx, repo_root) in collect_trusted_hook_roots(input, Some(primary))
+        .into_iter()
+        .enumerate()
+    {
+        let upserted = upsert_hook_peer_on(
+            &repo_root,
+            input,
+            turn_state,
+            provider,
+            surface,
+            pid,
+            proc_start_ns,
+            proc_identity.clone(),
+            &workspace_paths,
+        );
+        if idx == 0 {
+            primary_peer_id = upserted;
+        }
+    }
+    primary_peer_id
 }
 
 /// Synchronous `0ms` boundary delivery (`SessionStart`, `UserPromptSubmit` /
@@ -5748,6 +6159,7 @@ pub fn run_peer_inbox(input: &HookInput) -> HookOutput {
     let output = deliver_within(PEER_INBOX_BUDGET, input, move || {
         peer_inbox_in_default(&owned)
     });
+    let output = split_notice::attach(output, input);
     if input.hook_event_name == "UserPromptSubmit" {
         let _ = turn_checkpoint::at_turn_start(input);
     }
@@ -5755,10 +6167,7 @@ pub fn run_peer_inbox(input: &HookInput) -> HookOutput {
 }
 
 fn trusted_hook_root(input: &HookInput) -> Option<PathBuf> {
-    (!input.cwd.is_empty())
-        .then(|| find_git_root(Path::new(&input.cwd)))
-        .flatten()
-        .filter(|root| crate::repository_trust::require(root).is_ok())
+    resolve_active_trusted_root(input)
 }
 
 fn is_fresh_untrusted_turn(input: &HookInput) -> bool {
@@ -5907,15 +6316,25 @@ fn peer_inbox_prepare(
     input: &HookInput,
     checkpoint: &dyn Fn(),
 ) -> (Option<PeerInboxReady>, bool) {
-    let Some(root) = (!input.cwd.is_empty())
-        .then(|| find_git_root(Path::new(&input.cwd)))
-        .flatten()
-        .filter(|root| crate::repository_trust::require(root).is_ok())
-    else {
+    // P2-1 CRITICAL guard: Antigravity `PostToolUse` (and `PreToolUse` / `Stop`)
+    // never consume `injectSteps` from `peer-inbox`; preparing/committing there
+    // would silently destroy mailbox envelopes.
+    if input.is_antigravity()
+        && !matches!(
+            input.hook_event_name.as_str(),
+            "SessionStart" | "PreInvocation" | "PostInvocation"
+        )
+    {
+        return (None, false);
+    }
+    let Some(root) = resolve_active_trusted_root(input) else {
         return (None, false);
     };
 
-    let reader_id = upsert_hook_peer(&root, input, "working");
+    let reader_id = upsert_hook_peers_fanout(&root, input, "working");
+    // A sender that talks only through hooks learns that its message expired unread here: the
+    // notice is posted and left in its mailbox, ahead of the "anything waiting?" check below.
+    crate::mcp::a2a::settle_expired_delivery_notices_in(mailbox, &root.to_string_lossy());
     let fresh_user_turn = advance_turn_boundary(mailbox, input);
     let Ok(sid_key) = crate::agent_mailbox::session_key(&input.session_id) else {
         return (None, fresh_user_turn);
@@ -5938,7 +6357,7 @@ fn peer_inbox_prepare(
             if !announced.replace(true) {
                 checkpoint();
             }
-            deliver::render_message(envelope, Some(&root))
+            deliver::render_message(envelope, Some(&root), Some(reader_id.as_str()))
         },
     );
     let delivery = match prepared {
@@ -6150,10 +6569,7 @@ pub(crate) fn stop_continue_in(
     mailbox: &crate::agent_mailbox::Mailbox,
     input: &HookInput,
 ) -> Option<HookOutput> {
-    let root = (!input.cwd.is_empty())
-        .then(|| find_git_root(Path::new(&input.cwd)))
-        .flatten()
-        .filter(|root| crate::repository_trust::require(root).is_ok())?;
+    let root = resolve_active_trusted_root(input)?;
 
     if let Ok(Some(continuation)) = claim_stop_continuation(mailbox, input, Some(&root)) {
         return Some(continuation);
@@ -6161,7 +6577,7 @@ pub(crate) fn stop_continue_in(
     if crate::agent_mailbox::session_key(&input.session_id).is_ok() {
         let _ = mailbox.clear_stop_continue(&input.session_id);
     }
-    let _ = upsert_hook_peer(&root, input, "idle");
+    let _ = upsert_hook_peers_fanout(&root, input, "idle");
     // The turn really ends here: nothing continued it.
     let _ = turn_checkpoint::at_turn_end(input);
     None
@@ -6216,7 +6632,14 @@ fn run_notify(
     // idle itself), so without this the peer stayed "working" after its turn.
     if argument == Some("turn_finished") {
         if let Some(root) = trusted_hook_root(input) {
-            let _ = upsert_hook_peer(&root, input, "idle");
+            let _ = upsert_hook_peers_fanout(&root, input, "idle");
+        }
+    } else if argument == Some("session_ended") {
+        if let Some(root) = trusted_hook_root(input) {
+            let owned_input = input.clone();
+            let _ = within_budget(Duration::from_millis(200), move || {
+                let _ = upsert_hook_peers_fanout(&root, &owned_input, "exited");
+            });
         }
     }
     let out = run_notify_within(
@@ -7014,9 +7437,13 @@ fn truncate_marked(mut text: String, limit: usize) -> String {
 }
 
 #[cfg(test)]
+mod a2a_loop_tests;
+#[cfg(test)]
 mod adv_l5_tests;
 #[cfg(all(test, unix))]
 mod adv_w3c_tests;
+#[cfg(test)]
+mod cursor_peer_inbox_tests;
 #[cfg(test)]
 mod hidden_channel_tests;
 #[cfg(test)]
@@ -7294,12 +7721,12 @@ mod tests {
                 "hook_event_name": "sessionStart",
                 "cursor_version": "3.20.7",
                 "composer_mode": "agent",
-                "workspace_roots": ["/Users/bharath/Code/devtools/GitPulse"],
+                "workspace_roots": ["/Users/someone/Code/devtools/GitPulse"],
             })
             .to_string(),
         )
         .expect("Cursor payload parses");
-        assert_eq!(input.cwd, "/Users/bharath/Code/devtools/GitPulse");
+        assert_eq!(input.cwd, "/Users/someone/Code/devtools/GitPulse");
         assert!(
             input.is_cursor,
             "cursor_version must select the Cursor stdout schema"
@@ -10699,6 +11126,62 @@ done
         );
     }
 
+    /// On a host with no app the unscoped note names the command that trusts
+    /// this checkout, quoted for a shell; on the desktop build it names the app.
+    #[test]
+    fn the_unscoped_note_says_how_to_trust_in_this_build() {
+        let bare = || HookOutput {
+            hook_specific_output: None,
+            system_message: None,
+        };
+        let checkout = Path::new("/home/dev/my repo");
+        let headless = with_unscoped_note(
+            bare(),
+            harness::UNSCOPED_UNTRUSTED,
+            Judged::Command,
+            true,
+            checkout,
+        )
+        .system_message
+        .unwrap_or_default();
+        assert!(
+            headless.contains(
+                "The person who owns this host can run `waylode-mcp trust '/home/dev/my repo'` \
+                 in their own terminal (an agent must not run it)"
+            ),
+            "{headless}"
+        );
+        assert!(
+            !headless.contains("yourself") && !headless.contains("--yes"),
+            "{headless}"
+        );
+        assert!(!headless.contains("in Waylode to"), "{headless}");
+        assert!(!headless.contains("GitPulse"), "{headless}");
+
+        let desktop = with_unscoped_note(
+            bare(),
+            harness::UNSCOPED_UNTRUSTED,
+            Judged::Command,
+            false,
+            checkout,
+        )
+        .system_message
+        .unwrap_or_default();
+        assert!(
+            desktop.contains("Trust the repository in Waylode to have a bound task's scope"),
+            "{desktop}"
+        );
+        assert!(!desktop.contains("waylode-mcp trust"), "{desktop}");
+    }
+
+    /// The brief's first line names the product a person sees, on every host.
+    #[test]
+    fn the_session_brief_is_headed_waylode() {
+        let brief = session_brief(&snapshot_fixture(), "/repo", "startup");
+        assert!(brief.starts_with("Waylode brief (startup)\n"), "{brief}");
+        assert!(!brief.contains("GitPulse brief"), "{brief}");
+    }
+
     /// Every refusal reached without a scope that might exist names that, so
     /// the model and the person can tell why no task fenced it.
     #[test]
@@ -11154,6 +11637,14 @@ done
         );
         assert!(named[0].contains("absolute --target-dir"), "{}", named[0]);
         assert!(
+            named[0].contains("one target per lane")
+                && named[0].contains("CARGO_INCREMENTAL=0")
+                && named[0].contains("never shared by concurrent lanes")
+                && named[0].contains("delete it when the lane ends"),
+            "the brief carries the lane build rules: {}",
+            named[0]
+        );
+        assert!(
             named[0].contains("never put build output directly inside a checkout's .claude/")
                 && named[0].contains("seeded with a copy"),
             "{}",
@@ -11276,15 +11767,18 @@ done
         );
     }
 
-    /// Cursor preToolUse is a permission hook. Claude's nested
-    /// `permissionDecision` is a schema mismatch that blocks the tool, so it is
-    /// not sent; but printing nothing made a deny or ask look like a clean
-    /// pass, so it goes out as a visible `systemMessage` naming the decision.
+    /// Cursor preToolUse expects top-level `permission` ("deny" | "ask") with
+    /// `user_message`/`agent_message` (plus `systemMessage` for visibility) and
+    /// never Claude's nested `hookSpecificOutput.permissionDecision`.
     #[test]
     fn a_cursor_permission_decision_renders_as_a_visible_system_message() {
-        for (decision_kind, verb) in [
-            (PermissionDecision::Deny, "would block"),
-            (PermissionDecision::Ask, "asks you to confirm"),
+        for (decision_kind, expected_perm, verb) in [
+            (PermissionDecision::Deny, "deny", "Waylode blocked"),
+            (
+                PermissionDecision::Ask,
+                "ask",
+                "Waylode asks you to confirm",
+            ),
         ] {
             let output = HookOutput {
                 hook_specific_output: Some(decision(
@@ -11296,7 +11790,10 @@ done
             };
             let rendered = output.render_for_host(true).expect("Cursor must be told");
             let value: Value = serde_json::from_str(&rendered).expect("JSON");
+            assert_eq!(value["permission"], expected_perm);
             let message = value["systemMessage"].as_str().expect("a system message");
+            assert_eq!(value["user_message"].as_str(), Some(message));
+            assert_eq!(value["agent_message"].as_str(), Some(message));
             assert!(message.contains(verb), "{message}");
             assert!(
                 message.contains("other worktree holds this file"),
@@ -11314,6 +11811,23 @@ done
                 "Claude must still receive deny/ask"
             );
         }
+    }
+
+    #[test]
+    fn a_cursor_additional_context_preserves_system_message() {
+        let output = HookOutput {
+            hook_specific_output: Some(HookSpecificOutput {
+                hook_event_name: SESSION_START.to_string(),
+                permission_decision: None,
+                permission_decision_reason: None,
+                additional_context: Some("repo brief".to_string()),
+            }),
+            system_message: Some("warning note".to_string()),
+        };
+        let rendered = output.render_for_host(true).expect("Cursor brief");
+        let value: Value = serde_json::from_str(&rendered).expect("JSON");
+        assert_eq!(value["additional_context"], "repo brief");
+        assert_eq!(value["systemMessage"], "warning note");
     }
 
     /// Notices (`systemMessage`) already parse on Cursor sessionStart. Keep
@@ -13331,7 +13845,7 @@ done
                     permission_decision: None,
                     permission_decision_reason: None,
                     additional_context: Some(
-                        "GitPulse brief (session start)\nrepo: /Users/dev/Code/repo".into(),
+                        "Waylode brief (session start)\nrepo: /Users/dev/Code/repo".into(),
                     ),
                 }),
                 system_message: None,
@@ -13344,7 +13858,7 @@ done
             .unwrap();
             assert_eq!(
                 brief_json["injectSteps"][0]["systemMessage"]["systemMessage"],
-                "GitPulse brief (session start)\nrepo: /Users/dev/Code/repo"
+                "Waylode brief (session start)\nrepo: /Users/dev/Code/repo"
             );
 
             let edit_call = parse_input(
@@ -14458,6 +14972,268 @@ done
             assert_eq!(obj_resolve["hook_event"], "PostToolUse");
             assert_eq!(antigravity_event_for("stop-or-notify"), "Stop");
         }
+
+        #[test]
+        fn antigravity_post_tool_use_refuses_peer_inbox_without_consuming_messages() {
+            let serial = crate::test_support::env::env_serial();
+            let (_dir, home, repo) = init_trusted_repo();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", home.join(".config"))
+                .remove(crate::alerts::bridge::SESSION_ENV)
+                .remove(AGENT_KIND_ENV);
+            let mailbox = Mailbox::at_default().unwrap();
+            mailbox
+                .deposit(
+                    AGY_SESSION,
+                    "m-post-guard",
+                    "do not drop me",
+                    SystemTime::now(),
+                )
+                .unwrap();
+
+            for bad_event in ["PostToolUse", "PreToolUse", "Stop", ""] {
+                let input = HookInput {
+                    host: HostKind::Antigravity,
+                    is_agy: true,
+                    hook_event_name: bad_event.into(),
+                    session_id: AGY_SESSION.into(),
+                    cwd: repo.to_string_lossy().into_owned(),
+                    ..HookInput::default()
+                };
+                let out = peer_inbox_in(&mailbox, &input);
+                assert!(
+                    out.is_silent(),
+                    "Antigravity {bad_event:?} must never consume peer_inbox: {out:?}"
+                );
+                assert_eq!(mailbox.pending(AGY_SESSION), 1);
+            }
+
+            // PreInvocation still delivers cleanly!
+            let pre_input = HookInput {
+                host: HostKind::Antigravity,
+                is_agy: true,
+                hook_event_name: "PreInvocation".into(),
+                session_id: AGY_SESSION.into(),
+                cwd: repo.to_string_lossy().into_owned(),
+                ..HookInput::default()
+            };
+            let delivered = peer_inbox_in(&mailbox, &pre_input);
+            assert!(
+                delivered
+                    .hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.additional_context.as_deref())
+                    .is_some_and(|t| t.contains("do not drop me")),
+                "{delivered:?}"
+            );
+            assert_eq!(mailbox.pending(AGY_SESSION), 0);
+        }
+
+        #[test]
+        fn antigravity_multi_workspace_resolves_file_path_writes_mapping_and_preserves_bound_worktree(
+        ) {
+            let serial = crate::test_support::env::env_serial();
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let waylode_cfg = dir.path().join("waylode-cfg");
+            let repo_a = dir.path().join("repo-a");
+            let repo_b = dir.path().join("repo-b");
+            let untrusted = dir.path().join("untrusted");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&waylode_cfg).unwrap();
+            std::fs::create_dir_all(&repo_a).unwrap();
+            std::fs::create_dir_all(&repo_b).unwrap();
+            std::fs::create_dir_all(&untrusted).unwrap();
+            git_in(&repo_a, &["init", "-b", "main"]);
+            git_in(&repo_b, &["init", "-b", "feat/b"]);
+            git_in(&untrusted, &["init", "-b", "main"]);
+            crate::repository_trust::revoke(&untrusted.to_string_lossy()).unwrap();
+
+            // Create a linked worktree in repo_a and pre-bind a peer to that linked worktree.
+            let linked_wt = dir.path().join("repo-a-wt");
+            git_in(&repo_a, &["commit", "--allow-empty", "-m", "init"]);
+            git_in(
+                &repo_a,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feat/linked",
+                    linked_wt.to_str().unwrap(),
+                ],
+            );
+
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", home.join(".config"))
+                .set("WAYLODE_CONFIG_DIR", &waylode_cfg)
+                .remove(crate::alerts::bridge::SESSION_ENV)
+                .remove("ANTIGRAVITY_EDITOR_APP_ROOT")
+                .remove("ANTIGRAVITY_HOME");
+
+            let repo_a_str = repo_a.to_string_lossy().into_owned();
+            let repo_b_str = repo_b.to_string_lossy().into_owned();
+            let linked_canon = std::fs::canonicalize(&linked_wt)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+
+            // Pre-bind peer in repo_a to the linked worktree path.
+            crate::engine::agent_bus::upsert_peer(
+                &repo_a_str,
+                crate::engine::agent_bus::PeerUpsert {
+                    peer_id: None,
+                    provider: "agy".into(),
+                    surface: "ide".into(),
+                    provider_session_id: Some(AGY_SESSION.into()),
+                    terminal_session_id: None,
+                    run_id: None,
+                    worktree_path: linked_canon.clone(),
+                    branch: Some("feat/linked".into()),
+                    role: None,
+                    turn_state: Some("idle".into()),
+                    auto_wake: None,
+                    pid: None,
+                    proc_identity: None,
+                    proc_start_ns: None,
+                    transcript_path: None,
+                },
+            )
+            .unwrap();
+
+            let art_dir = home.join(".gemini/antigravity/brain").join(AGY_SESSION);
+            let input = parse_input(
+                &json!({
+                    "hookEventName": "PreInvocation",
+                    "conversationId": AGY_SESSION,
+                    "cwd": untrusted.to_string_lossy(),
+                    "workspacePaths": [
+                        untrusted.to_string_lossy(),
+                        repo_a_str,
+                        repo_b_str
+                    ],
+                    "artifactDirectoryPath": art_dir.to_string_lossy(),
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": { "Path": repo_b.join("src/new_file.rs").to_string_lossy() }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            // 1. Surface detected from IDE artifactDirectoryPath even without ANTIGRAVITY_EDITOR_APP_ROOT.
+            assert_eq!(peer_provider_and_surface(&input), ("agy", "ide"));
+
+            // 2. Active repo resolves file_path (repo_b) -> cwd -> trusted workspacePaths.
+            let active = resolve_active_trusted_root(&input).unwrap();
+            assert_eq!(
+                std::fs::canonicalize(&active).unwrap(),
+                std::fs::canonicalize(&repo_b).unwrap()
+            );
+
+            // 3. peer_inbox_prepare fans out to repo_a and repo_b, writes agy-workspaces/<uuid>.json,
+            //    and preserves repo_a's bound linked worktree_path!
+            let mailbox = Mailbox::at_default().unwrap();
+            let _ = peer_inbox_in(&mailbox, &input);
+
+            let map_path = crate::workbench::conversation::agy_workspace_mapping_path(
+                &waylode_cfg,
+                AGY_SESSION,
+            )
+            .unwrap();
+            assert!(map_path.exists(), "expected {}", map_path.display());
+            let mapping: crate::workbench::conversation::AgyWorkspaceMapping =
+                serde_json::from_slice(&std::fs::read(&map_path).unwrap()).unwrap();
+            assert_eq!(mapping.session_id, AGY_SESSION);
+            assert!(mapping.workspace_paths.contains(&repo_a_str));
+            assert!(mapping.workspace_paths.contains(&repo_b_str));
+
+            let peers_a = crate::engine::agent_bus::list_reconciled_peers(&repo_a_str).unwrap();
+            let peer_a = peers_a
+                .iter()
+                .find(|p| p.record.provider_session_id.as_deref() == Some(AGY_SESSION))
+                .expect("fanned out to repo_a");
+            assert_eq!(
+                peer_a.record.worktree_path, linked_canon,
+                "fan-out must not clobber bound primary worktree_path"
+            );
+            assert_eq!(
+                peer_a.record.artifact_dir.as_deref(),
+                Some(art_dir.to_string_lossy().as_ref())
+            );
+            assert!(peer_a.record.workspace_paths.contains(&repo_b_str));
+
+            let peers_b = crate::engine::agent_bus::list_reconciled_peers(&repo_b_str).unwrap();
+            assert!(
+                peers_b
+                    .iter()
+                    .any(|p| p.record.provider_session_id.as_deref() == Some(AGY_SESSION)),
+                "fanned out to repo_b"
+            );
+
+            // 4. session_ended notify marks peers exited in peers.json.
+            let _ = run_notify_within(
+                Some("session_ended"),
+                &input,
+                |_, _| Ok(()),
+                &NotifyDrops::new(),
+                None,
+                INJECTED_TRANSPORT,
+            );
+            // Drive the run_notify session_ended sync path directly:
+            let _ = run_notify(
+                Some("session_ended"),
+                &input,
+                |_, _| Ok(()),
+                INJECTED_TRANSPORT,
+            );
+            let after_end = crate::engine::agent_bus::list_reconciled_peers(&repo_b_str).unwrap();
+            let ended_peer = after_end
+                .iter()
+                .find(|p| p.record.provider_session_id.as_deref() == Some(AGY_SESSION))
+                .unwrap();
+            assert_eq!(ended_peer.record.turn_state, "exited");
+        }
+
+        #[test]
+        fn session_brief_syncs_peer_with_meta_and_cli_artifact_dir_stays_external_cli() {
+            let serial = crate::test_support::env::env_serial();
+            let (_dir, home, repo) = init_trusted_repo();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", home.join(".config"))
+                .remove(crate::alerts::bridge::SESSION_ENV)
+                .remove("ANTIGRAVITY_EDITOR_APP_ROOT")
+                .remove("ANTIGRAVITY_HOME");
+
+            let cli_art = home.join(".gemini/antigravity-cli/brain").join(AGY_SESSION);
+            let input = HookInput {
+                host: HostKind::Antigravity,
+                is_agy: true,
+                hook_event_name: "SessionStart".into(),
+                session_id: AGY_SESSION.into(),
+                cwd: repo.to_string_lossy().into_owned(),
+                artifact_dir: cli_art.to_string_lossy().into_owned(),
+                source: "startup".into(),
+                ..HookInput::default()
+            };
+            assert_eq!(peer_provider_and_surface(&input), ("agy", "external_cli"));
+            let _ = run_session_brief(&input);
+            let peers =
+                crate::engine::agent_bus::list_reconciled_peers(&repo.to_string_lossy()).unwrap();
+            let peer = peers
+                .iter()
+                .find(|p| p.record.provider_session_id.as_deref() == Some(AGY_SESSION))
+                .expect("run_session_brief synced peer");
+            assert_eq!(peer.record.surface, "external_cli");
+            assert_eq!(peer.record.turn_state, "idle");
+            assert_eq!(
+                peer.record.artifact_dir.as_deref(),
+                Some(cli_art.to_string_lossy().as_ref())
+            );
+        }
     }
 
     #[test]
@@ -15557,6 +16333,11 @@ done
         let common = crate::engine::git_cli::resolve_git_common_dir(repo.path()).unwrap();
         let lanes_dir = common.join("gitpulse").join("lanes");
         std::fs::create_dir_all(&lanes_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&lanes_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let my_pid = std::process::id();
         let my_start = crate::workbench::process_birth::started_unix_nanos(my_pid);
         let peer_sid = "11111111-2222-4333-8444-555555555555";
@@ -15813,5 +16594,24 @@ done
             1,
             "{ctx}"
         );
+    }
+}
+
+/// `peers.json` is read here through its own narrow record. The creation identity written beside
+/// the start stamp must reach this reader, or its liveness check silently stays on the stamp.
+#[cfg(test)]
+mod hook_peer_identity_tests {
+    use super::*;
+
+    #[test]
+    fn the_creation_identity_is_read_beside_the_start_stamp_and_its_absence_is_fine() {
+        let with: HookPeerRecord = serde_json::from_value(serde_json::json!({
+            "pid": 7, "proc_start_ns": 9, "proc_identity": "linux:b:7:9"
+        }))
+        .unwrap();
+        assert_eq!(with.proc_identity.as_deref(), Some("linux:b:7:9"));
+        let without: HookPeerRecord =
+            serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
+        assert_eq!(without.proc_identity, None);
     }
 }

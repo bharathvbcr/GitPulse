@@ -987,6 +987,7 @@ fn shared_coordinator() -> &'static BestOfNCoordinator {
 }
 
 /// Wave-3 IPC helper: lists Best-of-N races for `repo_path`.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_best_of_n_list(repo_path: String) -> Result<Vec<BestOfNRaceView>, IpcError> {
     crate::commands::off_thread(move || {
@@ -998,6 +999,7 @@ pub async fn cmd_best_of_n_list(repo_path: String) -> Result<Vec<BestOfNRaceView
 
 /// Wave-3 IPC helper: starts a new Best-of-N worktree race across heterogeneous
 /// candidate providers/models.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_best_of_n_start(
     repo_path: String,
@@ -1015,6 +1017,7 @@ pub async fn cmd_best_of_n_start(
 
 /// Wave-3 IPC helper: promotes the selected winning candidate into the race's
 /// base branch and retires all losing worktrees.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_best_of_n_promote(
     repo_path: String,
@@ -1046,6 +1049,7 @@ pub async fn cmd_best_of_n_promote(
 
 /// Wave-3 Rust/IPC helper: runs `ci_local` verification inside a candidate lane
 /// and returns the updated comparison matrix.
+#[cfg(feature = "gui")]
 #[allow(dead_code)]
 pub async fn cmd_best_of_n_verify(
     race_id: String,
@@ -1058,6 +1062,7 @@ pub async fn cmd_best_of_n_verify(
 }
 
 /// Wave-3 Rust/IPC helper: returns the current comparison matrix for `race_id`.
+#[cfg(feature = "gui")]
 #[allow(dead_code)]
 pub async fn cmd_best_of_n_compare(race_id: String) -> Result<ComparisonMatrix, IpcError> {
     crate::commands::off_thread(move || shared_coordinator().comparison_matrix(&race_id)).await

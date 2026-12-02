@@ -1,6 +1,15 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
+  import { featureStore } from "../features/featureStore";
+  import { elementHidden, featureReason, surfaceDisabled } from "../features/clamp";
+  import { resolveKeymap, type KeybindingActionId } from "../keyboard/keymap";
+  import {
+    findKeybindingConflicts,
+    formatKeyboardEventAsChord,
+    validateKeybinding,
+  } from "../keyboard/keymapEditing";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
@@ -25,6 +34,40 @@
   } = $props();
 
   let filterQuery = $state("");
+  let recordingAction = $state<KeybindingActionId | null>(null);
+  let recordError = $state<string | null>(null);
+
+  const customizableBindings = $derived(
+    resolveKeymap($interfaceStore.keymapOverrides, $hostPlatform.os).filter(
+      (b) => !b.feature || featureReason(b.feature, $featureStore.disabled) === undefined,
+    ),
+  );
+  const keyConflicts = $derived(
+    findKeybindingConflicts($interfaceStore.keymapOverrides, $hostPlatform.os),
+  );
+  const conflictedActions = $derived(
+    new Set(keyConflicts.flatMap((c) => c.actionIds)),
+  );
+
+  function captureChord(event: KeyboardEvent, actionId: KeybindingActionId) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") {
+      recordingAction = null;
+      return;
+    }
+    const chord = formatKeyboardEventAsChord(event, $hostPlatform.os);
+    if (!chord) return;
+    const verdict = validateKeybinding(actionId, chord, $interfaceStore.keymapOverrides, $hostPlatform.os);
+    if (!verdict.ok) {
+      // Refused, not stored: the row stays in recording so another chord can be tried.
+      recordError = `${chord} was not applied: ${verdict.reason}.`;
+      return;
+    }
+    recordError = null;
+    interfaceStore.setKeymapOverride(actionId, chord);
+    recordingAction = null;
+  }
 
   interface ShortcutItem {
     keys: string[];
@@ -67,11 +110,18 @@
         // views ("Files, Graph, Diff, Resolve, Blame, Stack, GitHub, Coverage,
         // Health") for months after the app consolidated to four — from the
         // one screen whose entire job is to be right about this.
-        ...viewShortcutRows(os),
-        ...sectionShortcutRows(),
-        { keys: ["⌘", "⇧", "F"], description: "Open the Fleet dashboard" },
-        { keys: ["⌘", "⇧", "A"], description: "Open the Agents plane" },
-        { keys: ["Ctrl", "`"], description: "Toggle the dock" },
+        ...viewShortcutRows(os, $featureStore.disabled),
+        ...sectionShortcutRows($featureStore.disabled),
+        ...(surfaceDisabled("fleet", $featureStore.disabled)
+          ? []
+          : [{ keys: ["⌘", "⇧", "F"], description: "Open the Fleet dashboard" }]),
+        ...(surfaceDisabled("agents", $featureStore.disabled)
+          ? []
+          : [{ keys: ["⌘", "⇧", "A"], description: "Open the Agents plane" }]),
+        ...(elementHidden("terminal", $featureStore.disabled)
+          ? []
+          : [{ keys: ["Ctrl", "`"], description: "Toggle the dock" }]),
+        { keys: ["⌥", "⇧", "Z"], description: "Toggle Zen mode" },
         { keys: ["⌘", "F"], description: "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff." },
         { keys: ["?"], description: "Show keyboard shortcuts cheat sheet" },
         { keys: ["⌘", "⇧", "T"], description: "Toggle dark / light appearance" },
@@ -307,6 +357,74 @@
             No shortcuts match "{filterQuery}"
           </div>
         {/if}
+
+        <div class="pt-4">
+          <div class="mb-2 flex items-center justify-between">
+            <div>
+              <div class="text-xs font-semibold text-textPrimary">Customize keybindings</div>
+              <p class="text-meta text-textMuted">Click a chord to record a new shortcut (Esc cancels)</p>
+            </div>
+            {#if Object.keys($interfaceStore.keymapOverrides).length > 0}
+              <button
+                type="button"
+                class="gp-btn text-micro px-2 py-0.5"
+                onclick={() => interfaceStore.resetKeymapOverrides()}
+              >
+                Reset all
+              </button>
+            {/if}
+          </div>
+          {#if recordError}
+            <div class="mb-2 rounded-lg border border-warn bg-warn/10 px-2.5 py-1.5 text-micro text-warn" role="alert">
+              {recordError}
+            </div>
+          {/if}
+          {#if keyConflicts.length > 0}
+            <div class="mb-2 rounded-lg border border-warn bg-warn/10 px-2.5 py-1.5 text-micro text-warn">
+              {keyConflicts.length} keybinding conflict{keyConflicts.length === 1 ? "" : "s"} detected — duplicate chords are highlighted.
+            </div>
+          {/if}
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            {#each customizableBindings as binding (binding.id)}
+              {@const recording = recordingAction === binding.id}
+              {@const conflict = conflictedActions.has(binding.id)}
+              <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-background/40 border {conflict ? 'border-warn' : 'border-edge'}">
+                <span class="text-meta text-textMuted truncate">{binding.label}</span>
+                <div class="flex items-center gap-1 shrink-0">
+                  {#if recording}
+                    <button
+                      type="button"
+                      class="gp-keycap text-micro px-2 py-0.5 border-accent text-accent"
+                      onkeydown={(e) => captureChord(e, binding.id)}
+                      onblur={() => (recordingAction = null)}
+                    >
+                      Press chord…
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="gp-keycap text-micro px-1.5 py-0.5 cursor-pointer hover:border-accent"
+                      title="Click to rebind {binding.label}"
+                      onclick={() => { recordError = null; recordingAction = binding.id; }}
+                    >
+                      {binding.chord}
+                    </button>
+                  {/if}
+                  {#if binding.overridden}
+                    <button
+                      type="button"
+                      class="text-micro text-textMuted hover:text-textPrimary px-1"
+                      title="Reset to default"
+                      onclick={() => interfaceStore.setKeymapOverride(binding.id, null)}
+                    >
+                      ↺
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
       </div>
 
       <!-- Footer -->

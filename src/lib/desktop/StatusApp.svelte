@@ -39,6 +39,10 @@
     // WKWebView lacks `prefers-reduced-transparency`; the native bridge stamps
     // `data-transparency` on <html> for StatusPopover to key off.
     const stopTransparency = installTransparencyPreference();
+    const stopThemeSync = listen<string>("waylode:theme-changed", ({ payload }) => {
+      document.documentElement.classList.toggle("dark", payload === "dark");
+      document.documentElement.classList.toggle("light", payload === "light");
+    });
     const stopResize = mountStatusResize(host, {
       send: (height) => invoke("cmd_resize_status", { height }),
       failed: (cause) => { if (!disposed) error = formatError(cause); },
@@ -48,6 +52,7 @@
       disposed = true;
       connection.dispose();
       void stopTransparency.then((stop) => stop());
+      void stopThemeSync.then((unlisten) => unlisten());
       stopResize();
     };
   });

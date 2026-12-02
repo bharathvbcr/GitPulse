@@ -13,6 +13,56 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **A prompt box under agent terminals, for dictation and proofreading.** Turn
+  on **Settings → Appearance → Prompt box under agent terminals**, or **Prompt
+  box** in an agent tab's options. A terminal's input line is not a text field,
+  so dictation and writing tools that edit the focused field (macOS dictation,
+  Writing Tools, DevType's voice and proofread actions) cannot work inside it.
+  This box is an ordinary text field for them to edit. While the agent is
+  asking a permission question, Send waits and says why, because typed text
+  would answer that question. Return types the prompt into the session through the
+  same path as your own typing (a block of lines as one bracketed paste), then
+  presses Return after the same 40 ms settle that `waylode_terminal_send` uses.
+  Shift+Return adds a line, and Escape goes back to the terminal. The box has a
+  fixed height, so typing never resizes the agent's screen. Off by default.
+
+- **Allowed automatically: repositories whose Git setup runs nothing.** A
+  repository whose own Git files name no program to run (no hooks but samples,
+  no `include`, no program-naming key, no submodule or embedded repository)
+  opens with no prompt on Unix hosts (not Windows), and Git and the repository read
+  tools work in it, including over MCP and the file watch. Everything that
+  runs the repository's own code still asks: staging, committing, stashing,
+  scripts, installs, agents, terminals, the task board and the agent-to-agent
+  reads. The sidebar says so and offers **Trust**; a refused terminal, stage,
+  stash or commit offers the prompt and retries. Security impact: this widens
+  who can run Git without asking, but only against a configuration that names
+  no program, and a process running as the same user could already write the
+  trust store ([Security](docs/SECURITY.md)).
+- **Trusted folders.** **Settings → Agents → Trusted folders**, the `Trust
+  <parent folder>` choice in the trust prompt, or `waylode-mcp trust --folder
+  <dir>` trusts every repository inside a folder, including ones added later.
+  The home folder and what contains it, temporary and shared folders,
+  Downloads, the Trash and the folders that hold drives cannot be trusted; a
+  folder another account owns or can write is refused; at most 32 can be
+  trusted. Security impact: a repository cloned into the folder later is
+  trusted, including its hooks and scripts, which the confirmation says.
+- **Revoking a repository means "always ask".** The repository asks every time
+  until you trust it again, even where it is inert or sits in a trusted
+  folder, so Git and the read tools stop working in it too. The prompt says why
+  a repository asks.
+- **`waylode-mcp trust` for hosts with no desktop.** In the headless build
+  (from source; no Linux build is published) the person who owns the host
+  grants trust in a terminal with `waylode-mcp trust <path>`, `--folder <dir>`,
+  `--list` (which shows when and by which surface each grant was made) and
+  `--revoke`, each change written to the durable log; its grant forms
+  (`<path>` and `--folder`, `--yes` for a setup script included) refuse inside
+  an agent session, while `--list` and `--revoke` are not gated. On a host where the agent runs as the same
+  user that check is a speed bump, not a gate. The MCP server still never grants trust,
+  the refusal names the command and the parent folder when it may be trusted,
+  and a kickoff with no desktop reports `no_desktop_on_host` instead of a
+  queued spawn that can never happen. [Cloud, SSH and Remote Control
+  sessions](docs/CLOUD_SESSIONS.md) says how to set a host up by hand.
+
 - **Mavi**, a chat-first view for coding agents ([docs/MAVI.md](docs/MAVI.md)).
   Claude Code runs in its structured stream-json mode, here or on an SSH host,
   and its work reads as a timeline: tool runs collapsed by what they did,
@@ -126,6 +176,38 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the spelling its host uses.
 
 ### Fixed
+
+- **The Agents inbox counts only live peers as live.** The "Live peers" strip,
+  the **Peers** button and the **Inbox** tab badge counted every session the
+  registry held (239 on a busy repository, 26 of them live). The app's inbox
+  and peers reads now apply the same default listing as `waylode_agent_peers`
+  (exited, dormant and resumable-but-idle-over-a-day sessions are left out and
+  counted; **Show them** in the Peers panel lists every peer, so an exited one
+  that still holds claims can be named), the strip chips only live peers with a "N not live" count that opens
+  the panel, and the panel lists live peers first, then the rest. Thread
+  selection, "Select visible" (now a select-all box that shows a partial
+  selection), checklist steps and "Transfer claims with handoff" are checkboxes
+  instead of switches.
+- **Old dead peers are pruned again.** A peer write probes at most 32 old
+  records, and always the same first 32 in id order. Resumable sessions, which a
+  saved transcript always keeps, filled that budget, so provably dead records
+  sorted after them were never removed. The probe window now rotates with each
+  write, so every old record is checked within a few writes.
+- **`REPOSITORY_DIRECTORY_IS_SHARED` no longer refuses every directory under a
+  `umask 002` home on Linux** (the headless source build; no Linux build is
+  published). A group-write bit counts as private when the group is one only
+  you can be in (your own primary group, no other member, no other local
+  account), which Ubuntu's default 775 directories are. Other write never
+  counts, and every lookup that fails, every directory-service account and
+  every platform other than Linux still answers "shared".
+- **`waylode-mcp` reports a non-UTF-8 argument as a usage error** (exit 2,
+  naming its position) instead of panicking with status 101.
+- **A config, cache, state or home directory taken from the environment is
+  used only when it is absolute and non-empty**, so the trust store and the
+  durable log no longer move with the working directory.
+- **Linux: a live agent no longer reads as gone, and loses its lane claim, after
+  the system clock is stepped.** Peers and claims record the process's creation
+  identity beside its start stamp.
 
 - File claims are no longer lost when several hooks compact or repair the claim
   store at once. A compaction recognised the file it had read by its device and

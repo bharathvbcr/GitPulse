@@ -11,11 +11,16 @@
    * neither carries it to another thread nor loses it.
    */
   import { tick } from "svelte";
-  import { ArrowUp, Square, X, ShieldAlert } from "@lucide/svelte";
+  import { ArrowUp, Paperclip, Square, X, ShieldAlert } from "@lucide/svelte";
   import { hostPlatform } from "../../stores/platformStore";
+  import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
+  import { terminalDropZones } from "../../terminal/dropZoneRegistry";
+  import { extractClipboardImageFiles } from "../../mavi/attachments";
+  import type { MaviModeId } from "../../mavi/client";
+  import type { MaviAttachmentDraft } from "../../mavi/types";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
@@ -27,16 +32,27 @@
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
+  import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
+  import MaviModePicker from "./MaviModePicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
 
   let {
     disabled = false,
     working,
     queue,
+    queuedAttachments = [],
     pendingApprovals,
     draft = "",
+    attachments = [],
+    dropActive = false,
     onDraft,
-    modeLabel,
+    onAttachmentsChange,
+    onPickFiles,
+    onDropPaths,
+    onDropFiles,
+    mode = "ask",
+    remote = false,
+    onChangeMode,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
     textSize = "md",
@@ -55,18 +71,28 @@
     disabled?: boolean;
     working: boolean;
     queue: readonly string[];
+    queuedAttachments?: readonly (readonly MaviAttachmentDraft[])[];
     /** Open requests not on screen now; the bar points at them. */
     pendingApprovals: number;
     draft?: string;
+    attachments?: readonly MaviAttachmentDraft[];
+    dropActive?: boolean;
     onDraft?: (text: string) => void;
-    modeLabel: string;
+    onAttachmentsChange?: (next: MaviAttachmentDraft[]) => void;
+    onPickFiles?: () => Promise<void>;
+    onDropPaths?: (paths: readonly string[]) => Promise<void>;
+    onDropFiles?: (files: FileList | readonly File[]) => Promise<void>;
+    mode?: MaviModeId;
+    /** The thread runs over ssh, so the mode pill offers only the remote modes. */
+    remote?: boolean;
+    onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
     touchedFiles?: readonly string[];
     pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
-    onSend: (text: string) => Promise<void>;
+    onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
     onReviewApproval: () => void;
@@ -85,7 +111,11 @@
   let selectedIndex = $state(0);
   let error = $state<string | null>(null);
   let sending = $state(false);
+  let changingMode = $state(false);
   let field: HTMLTextAreaElement | undefined = $state();
+  let fileInputEl: HTMLInputElement | undefined = $state();
+  let dragDepth = 0;
+  let localDragOver = $state(false);
 
   let repoFiles = $state<readonly string[]>([]);
   let filesLoading = $state(false);
@@ -232,6 +262,11 @@
         });
         return;
       }
+      if (cmd.id === "attach") {
+        void applyReplacement("");
+        void triggerAttach();
+        return;
+      }
       void applyReplacement("");
       onSlashAction?.(cmd.id);
       return;
@@ -286,19 +321,109 @@
     fit();
   }
 
+  async function triggerAttach() {
+    if (disabled) return;
+    if (isTauri() && onPickFiles) {
+      await onPickFiles();
+    } else {
+      fileInputEl?.click();
+    }
+  }
+
+  function handleFileInputChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    if (input.files && input.files.length > 0) {
+      void onDropFiles?.(input.files);
+    }
+    input.value = "";
+  }
+
+  function removeAttachment(id: string) {
+    onAttachmentsChange?.(attachments.filter((a) => a.id !== id));
+  }
+
+  function hasAcceptedDrag(event: DragEvent): boolean {
+    if (disabled) return false;
+    if (terminalDropZones.currentInAppDrag()) return true;
+    const types = event.dataTransfer?.types;
+    if (!types) return false;
+    return types.includes("application/x-waylode-filepath") || types.includes("Files");
+  }
+
+  function handleDragEnter(event: DragEvent) {
+    if (!hasAcceptedDrag(event)) return;
+    event.preventDefault();
+    dragDepth += 1;
+    localDragOver = true;
+  }
+
+  function handleDragOver(event: DragEvent) {
+    if (!hasAcceptedDrag(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    localDragOver = true;
+  }
+
+  function resetDrag() {
+    dragDepth = 0;
+    localDragOver = false;
+  }
+
+  function handleDragLeave() {
+    if (!localDragOver && dragDepth === 0) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) localDragOver = false;
+  }
+
+  function handleDrop(event: DragEvent) {
+    const inApp = terminalDropZones.currentInAppDrag();
+    const transferred = event.dataTransfer?.getData("application/x-waylode-filepath")?.trim();
+    const files = event.dataTransfer?.files;
+    const paths = inApp?.paths ?? (transferred ? [transferred] : []);
+    const hasFiles = Boolean(files && files.length > 0);
+    if (paths.length === 0 && !hasFiles) {
+      dragDepth = 0;
+      localDragOver = false;
+      return;
+    }
+    event.preventDefault();
+    dragDepth = 0;
+    localDragOver = false;
+    if (disabled) return;
+    if (paths.length > 0) {
+      terminalDropZones.endInAppDrag();
+      void onDropPaths?.(paths);
+    } else if (files && files.length > 0) {
+      void onDropFiles?.(files);
+    }
+  }
+
+  function handlePaste(event: ClipboardEvent) {
+    if (disabled) return;
+    const images = extractClipboardImageFiles(event.clipboardData);
+    if (images.length === 0) return;
+    event.preventDefault();
+    void onDropFiles?.(images);
+  }
+
   async function send() {
     const value = text.trim();
-    if (!value || sending || disabled) return;
+    const sentAttachments = [...attachments];
+    if ((!value && sentAttachments.length === 0) || sending || disabled) return;
     sending = true;
     error = null;
     try {
-      await onSend(value);
+      await onSend(value, sentAttachments);
       // Only what was sent is cleared: words typed while it went stay.
       if (text.trim() === value) {
         text = "";
         caret = 0;
       }
       onDraft?.(text);
+      if (sentAttachments.length > 0) {
+        const sentIds = new Set(sentAttachments.map((a) => a.id));
+        onAttachmentsChange?.(attachments.filter((a) => !sentIds.has(a.id)));
+      }
       queueMicrotask(fit);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -313,6 +438,20 @@
       await onStop();
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function handleChangeMode(next: MaviModeId, acknowledged: boolean) {
+    if (!onChangeMode || changingMode) return;
+    changingMode = true;
+    error = null;
+    try {
+      await onChangeMode(next, acknowledged);
+    } catch (e) {
+      if (acknowledged) throw e;
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      changingMode = false;
     }
   }
 
@@ -357,7 +496,7 @@
         event.preventDefault();
         void send();
       }
-    } else if (event.key === "Escape" && working && !text) {
+    } else if (event.key === "Escape" && working && !text && attachments.length === 0) {
       event.preventDefault();
       void stop();
     }
@@ -367,6 +506,8 @@
     field?.focus();
   }
 </script>
+
+<svelte:window ondragend={resetDrag} ondrop={resetDrag} onblur={resetDrag} />
 
 <div class="mavi-composer-wrap">
   <div class="mavi-lane">
@@ -387,9 +528,17 @@
         </div>
         <ul class="mavi-queue-list" aria-label="Queued messages">
           {#each queue as item, i (i)}
+            {@const qAtts = queuedAttachments[i] ?? []}
             <li class="mavi-queue-item flex items-center gap-2 text-meta">
               <span class="gp-chip shrink-0" data-kind="count" data-tone="neutral">#{i + 1}</span>
-              <span class="truncate flex-1 text-textPrimary">{item}</span>
+              <span class="truncate flex-1 text-textPrimary">
+                {item || (qAtts.length ? `${qAtts.length} ${qAtts.length === 1 ? "attachment" : "attachments"}` : "")}
+              </span>
+              {#if qAtts.length > 0}
+                <span class="gp-chip shrink-0" data-kind="count" data-tone="accent" title={`${qAtts.length} attached`}>
+                  <Paperclip size={10} aria-hidden="true" /> {qAtts.length}
+                </span>
+              {/if}
               <button
                 class="gp-icon-btn shrink-0"
                 data-size="sm"
@@ -439,7 +588,36 @@
           if (activeTrigger) dismissedKey = `${activeTrigger.kind}:${activeTrigger.start}`;
         }}
       />
-      <div class="mavi-composer gp-card" class:mavi-composer-disabled={disabled}>
+      <!-- Justified: HTML5 drag-and-drop dropzone on the composer card container; interactive controls sit inside. -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="mavi-composer gp-card"
+        class:mavi-composer-disabled={disabled}
+        class:mavi-composer-drop={dropActive || localDragOver}
+        ondragenter={handleDragEnter}
+        ondragover={handleDragOver}
+        ondragleave={handleDragLeave}
+        ondrop={handleDrop}
+      >
+        {#if localDragOver && !dropActive}
+          <div class="mavi-drop-cue text-micro text-accent font-medium mb-1.5" aria-hidden="true">
+            Drop files to attach
+          </div>
+        {/if}
+        {#if attachments.length > 0}
+          <div class="pb-2">
+            <MaviAttachmentBar {attachments} root={repoPath} onRemove={removeAttachment} />
+          </div>
+        {/if}
+        <input
+          bind:this={fileInputEl}
+          type="file"
+          multiple
+          class="hidden"
+          aria-hidden="true"
+          tabindex="-1"
+          onchange={handleFileInputChange}
+        />
         <textarea
           bind:this={field}
           bind:value={text}
@@ -452,6 +630,7 @@
           onkeyup={syncCaret}
           onclick={syncCaret}
           onfocus={syncCaret}
+          onpaste={handlePaste}
           onblur={() => {
             if (activeTrigger) dismissedKey = `${activeTrigger.kind}:${activeTrigger.start}`;
           }}
@@ -462,8 +641,31 @@
           }}
         ></textarea>
         <div class="flex items-center gap-1.5 pt-1">
-          <span class="gp-chip shrink-0" data-kind="label" title="Permission mode, chosen when the thread started">{modeLabel}</span>
+          {#if onChangeMode}
+            <MaviModePicker
+              {mode}
+              place="above"
+              requireBypassAck={true}
+              {remote}
+              {disabled}
+              busy={changingMode}
+              testId="mavi-composer-mode-pill"
+              onSelect={handleChangeMode}
+            />
+          {/if}
           <div class="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              {disabled}
+              aria-label="Attach files"
+              title="Attach files (/attach)"
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => void triggerAttach()}
+            >
+              <Paperclip size={12} aria-hidden="true" />
+            </button>
             <button
               type="button"
               class="gp-icon-btn"
@@ -511,7 +713,7 @@
           <button
             class="gp-btn shrink-0"
             data-variant="primary"
-            disabled={disabled || sending || !text.trim()}
+            disabled={disabled || sending || (!text.trim() && attachments.length === 0)}
             onclick={send}
             title={sendTitle}
           >
@@ -529,7 +731,6 @@
 <style>
   .mavi-composer-wrap {
     padding: 8px 0 14px;
-    background: linear-gradient(to bottom, transparent, rgb(var(--c-bg)) 18px);
   }
   .mavi-lane {
     max-width: var(--mavi-lane-max, 52rem);
@@ -542,6 +743,10 @@
   }
   .mavi-composer:focus-within {
     border-color: var(--field-focus-edge, rgb(var(--c-accent) / 0.65));
+  }
+  .mavi-composer-drop {
+    border-color: rgb(var(--c-accent) / 0.65);
+    background: rgb(var(--c-accent) / 0.06);
   }
   .mavi-composer-disabled {
     opacity: 0.6;

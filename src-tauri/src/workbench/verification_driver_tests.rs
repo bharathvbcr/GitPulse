@@ -632,6 +632,10 @@ fn the_host_verdict_read_leaves_the_profile_unchanged() {
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .unwrap()
     };
+    // The host opens its own handle once, and the vendored store commits when
+    // it does. That is the one-time upgrade gate, not the read: take the
+    // baseline after it, so what is measured is the read.
+    host.ensure_existing_profile_upgraded().unwrap();
     let before = version();
     let out = host
         .request("verifications.board", &json!({"ids": [id]}).to_string())

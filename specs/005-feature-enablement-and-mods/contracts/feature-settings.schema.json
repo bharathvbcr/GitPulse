@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://waylode.dev/specs/005/feature-settings.schema.json",
+  "title": "Waylode feature enablement (spec 005): the `features` block of tools.json",
+  "description": "Owner: src-tauri/src/tool_config.rs. Enablement only narrows; it never grants a capability the edition gate (spec 003) refuses. An absent block means every feature is enabled.",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "disabled": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "maxLength": 64,
+        "pattern": "^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide):-*[a-z][a-z-]*)$"
+      }
+    }
+  },
+  "examples": [
+    {
+      "disabled": [
+        "view:mavi",
+        "section:insights:coverage",
+        "surface:fleet",
+        "hide:host-load",
+        "bg:ci-watch"
+      ]
+    }
+  ],
+  "$defs": {
+    "pinned": {
+      "enum": [
+        "view:work",
+        "section:work:overview",
+        "section:code:explorer",
+        "section:history:graph",
+        "section:insights:pulse"
+      ]
+    },
+    "background": {
+      "enum": [
+        "bg:ci-watch",
+        "bg:devmap-live-refresh"
+      ]
+    },
+    "surface": {
+      "enum": [
+        "surface:fleet",
+        "surface:tasks",
+        "surface:agents"
+      ]
+    },
+    "hide": {
+      "description": "Only hides something that is drawn. No protection, policy or background work is switched off.",
+      "enum": [
+        "hide:terminal",
+        "hide:manvi",
+        "hide:host-load"
+      ]
+    }
+  }
+}

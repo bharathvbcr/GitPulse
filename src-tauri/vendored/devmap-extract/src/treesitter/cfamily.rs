@@ -9,6 +9,402 @@ pub(crate) fn is_c_family_grammar(lang: &str) -> bool {
     matches!(lang, "c" | "cpp" | "objc" | "cuda")
 }
 
+/// Whether `path` is a `.h` / `.H` header (the ambiguous C/C++ header extension).
+pub(super) fn is_dot_h_header(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("h"))
+}
+
+/// Whether `source` contains positive syntactic markers of C++ outside
+/// comments and string/char literals.
+///
+/// Used as one half of the `.h` C→C++ re-parse gate: a plain C header must
+/// never pay for a second parse, and `#ifdef __cplusplus\nextern "C" {`
+/// compatibility guards are deliberately NOT markers.
+pub(super) fn source_has_cpp_markers(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut prev_punct: u8 = 0;
+    let mut prev_two_punct: [u8; 2] = [0, 0];
+
+    while i < len {
+        let b = bytes[i];
+        // Line comment: // ... \n
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment: /* ... */
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // String literal: "..."
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_punct = 0;
+            prev_two_punct = [0, 0];
+            continue;
+        }
+        // Char literal: '...'
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_punct = 0;
+            prev_two_punct = [0, 0];
+            continue;
+        }
+        // Scope resolution operator `::`
+        if b == b':' && bytes.get(i + 1) == Some(&b':') {
+            return true;
+        }
+        // Identifier / keyword (also handles C++ raw string prefixes `R"..."`,
+        // `u8R"..."`, `uR"..."`, `UR"..."`, `LR"..."`).
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &source[start..i];
+            if matches!(word, "R" | "u8R" | "uR" | "UR" | "LR") && bytes.get(i) == Some(&b'"') {
+                // Skip C++ raw string literal: R"delim(...)delim"
+                i += 1;
+                let delim_start = i;
+                while i < len && bytes[i] != b'(' && bytes[i] != b'\n' && (i - delim_start) <= 16 {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'(' {
+                    let delim = &bytes[delim_start..i];
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == b')'
+                            && bytes.get(i + 1..i + 1 + delim.len()) == Some(delim)
+                            && bytes.get(i + 1 + delim.len()) == Some(&b'"')
+                        {
+                            i += 2 + delim.len();
+                            break;
+                        }
+                        i += 1;
+                    }
+                    prev_punct = 0;
+                    prev_two_punct = [0, 0];
+                    continue;
+                }
+            }
+            let after_member_op = prev_punct == b'.' || prev_two_punct == *b"->";
+            if !after_member_op {
+                let mut next = i;
+                while next < len && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                match word {
+                    "constexpr" | "nullptr" | "typename" | "noexcept" => return true,
+                    "namespace" => {
+                        if let Some(&nb) = bytes.get(next) {
+                            if nb.is_ascii_alphabetic() || nb == b'_' || nb == b'{' || nb == b'[' {
+                                return true;
+                            }
+                        }
+                    }
+                    "template" => {
+                        if let Some(&nb) = bytes.get(next) {
+                            if nb == b'<' || nb.is_ascii_alphabetic() || nb == b'_' {
+                                return true;
+                            }
+                        }
+                    }
+                    "class" => {
+                        if let Some(&nb) = bytes.get(next) {
+                            if nb.is_ascii_alphabetic()
+                                || nb == b'_'
+                                || (nb == b'[' && bytes.get(next + 1) == Some(&b'['))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    "public" | "private" | "protected" => {
+                        if bytes.get(next) == Some(&b':') {
+                            return true;
+                        }
+                    }
+                    "using" => {
+                        if let Some(&nb) = bytes.get(next) {
+                            if nb.is_ascii_alphabetic() || nb == b'_' {
+                                let mut w_end = next + 1;
+                                while w_end < len
+                                    && (bytes[w_end].is_ascii_alphanumeric()
+                                        || bytes[w_end] == b'_')
+                                {
+                                    w_end += 1;
+                                }
+                                let next_word = &source[next..w_end];
+                                if next_word == "namespace" {
+                                    return true;
+                                }
+                                let mut after_w = w_end;
+                                while after_w < len && bytes[after_w].is_ascii_whitespace() {
+                                    after_w += 1;
+                                }
+                                if bytes.get(after_w) == Some(&b'=') {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            prev_punct = 0;
+            prev_two_punct = [0, 0];
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            prev_two_punct = [prev_punct, b];
+            prev_punct = b;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Compute `(merged_bytes, unique_region_count)` from a list of charged
+/// `(start_byte, end_byte)` intervals.
+fn merge_charged_intervals(mut intervals: Vec<(usize, usize)>) -> (usize, usize) {
+    if intervals.is_empty() {
+        return (0, 0);
+    }
+    if intervals.len() == 1 {
+        let (start, end) = intervals[0];
+        return (end - start, 1);
+    }
+    intervals.sort_unstable();
+    intervals.dedup();
+    let region_count = intervals.len();
+    let mut total = 0usize;
+    let (mut cur_start, mut cur_end) = intervals[0];
+    for (start, end) in intervals.into_iter().skip(1) {
+        if start <= cur_end {
+            cur_end = cur_end.max(end);
+        } else {
+            total += cur_end - cur_start;
+            cur_start = start;
+            cur_end = end;
+        }
+    }
+    (total + (cur_end - cur_start), region_count)
+}
+
+/// Fast-path `(charged_error_bytes, charged_error_region_count)` directly on a
+/// C/C++ syntax tree without constructing `ParseOutcome` / `nameless_ranges` /
+/// `LostScan`.
+///
+/// Matches `charged_error_score(&parse_outcome_of(root, source, false, false, false, &LostScan::default()))`
+/// identically for C/C++ `.h` headers (which never contain JSX, Metal, Python,
+/// or Kotlin nodes).
+pub(super) fn charged_error_score_of_c_tree(root: Node, source: &str) -> (usize, usize) {
+    if !root.has_error() {
+        return (0, 0);
+    }
+    let mut first: Option<(usize, usize)> = None;
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    let mut since_check = 0u32;
+    while let Some(node) = stack.pop() {
+        since_check += 1;
+        if since_check >= DEADLINE_CHECK_STRIDE {
+            since_check = 0;
+            if walk_deadline_passed() {
+                return (usize::MAX, usize::MAX);
+            }
+        }
+        if node.is_error() || node.is_missing() {
+            let start = node.start_byte();
+            let end = node.end_byte();
+            if end > start
+                && !range_is_nameless(
+                    source,
+                    &TextRange {
+                        start_byte: start,
+                        end_byte: end,
+                    },
+                )
+            {
+                match first {
+                    None => first = Some((start, end)),
+                    Some(prev) => {
+                        if intervals.is_empty() {
+                            intervals.push(prev);
+                        }
+                        intervals.push((start, end));
+                    }
+                }
+            }
+        }
+        cursor.reset(node);
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.has_error() {
+                    stack.push(child);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+    if !intervals.is_empty() {
+        merge_charged_intervals(intervals)
+    } else if let Some((start, end)) = first {
+        (end - start, 1)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Single-pass `ParseOutcome` + `(charged_error_bytes, charged_error_region_count)`
+/// for a C/C++ `.h` syntax tree, avoiding a second tree walk when the winning
+/// tree enters final extraction.
+pub(super) fn c_header_parse_outcome_and_score(
+    root: Node,
+    source: &str,
+) -> (ParseOutcome, (usize, usize)) {
+    if !root.has_error() {
+        return (ParseOutcome::Clean, (0, 0));
+    }
+    let mut error_ranges = Vec::new();
+    let mut nameless_ranges = Vec::new();
+    let mut charged: Vec<(usize, usize)> = Vec::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    let mut since_check = 0u32;
+    while let Some(node) = stack.pop() {
+        since_check += 1;
+        if since_check >= DEADLINE_CHECK_STRIDE {
+            since_check = 0;
+            if walk_deadline_passed() {
+                return (
+                    ParseOutcome::Failed {
+                        reason: budget_refusal_reason(
+                            "parse outcome validation exceeded the extraction budget".to_string(),
+                        ),
+                    },
+                    (usize::MAX, usize::MAX),
+                );
+            }
+        }
+        if node.is_error() || node.is_missing() {
+            let range = TextRange {
+                start_byte: node.start_byte(),
+                end_byte: node.end_byte(),
+            };
+            let is_nameless = range_is_nameless(source, &range);
+            if is_nameless {
+                nameless_ranges.push(range.clone());
+            } else if range.end_byte > range.start_byte {
+                charged.push((range.start_byte, range.end_byte));
+            }
+            error_ranges.push(range);
+        }
+        cursor.reset(node);
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.has_error() {
+                    stack.push(child);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+    if error_ranges.is_empty() {
+        (ParseOutcome::Clean, (0, 0))
+    } else {
+        let score = merge_charged_intervals(charged);
+        (
+            ParseOutcome::Partial {
+                error_ranges,
+                nameless_ranges,
+            },
+            score,
+        )
+    }
+}
+
+/// `(charged_error_bytes, charged_error_region_count)` for `outcome`, used to
+/// compare a C parse against a C++ re-parse on a `.h` file.
+///
+/// The primary key is the merged byte count of charged (non-empty,
+/// non-nameless) error regions. When both parses have a root-spanning `ERROR`
+/// node covering the same merged byte span (as happens on C++ headers with
+/// multi-line macro definitions like `mlx/primitives.h`), the secondary key
+/// breaks the tie by counting distinct charged error regions: a C++ re-parse
+/// with fewer error regions strictly improves the parse, while a genuine tie
+/// (equal merged bytes AND equal region count) keeps C.
+#[allow(dead_code)]
+pub(super) fn charged_error_score(outcome: &ParseOutcome) -> (usize, usize) {
+    match outcome {
+        ParseOutcome::Clean => (0, 0),
+        ParseOutcome::Partial {
+            error_ranges,
+            nameless_ranges,
+        } => {
+            let intervals: Vec<(usize, usize)> = error_ranges
+                .iter()
+                .filter(|r| r.end_byte > r.start_byte && !nameless_ranges.contains(r))
+                .map(|r| (r.start_byte, r.end_byte))
+                .collect();
+            merge_charged_intervals(intervals)
+        }
+        ParseOutcome::Failed { .. }
+        | ParseOutcome::Skipped { .. }
+        | ParseOutcome::Fallback { .. } => (usize::MAX, usize::MAX),
+    }
+}
+
+/// Merged byte count of charged (non-empty, non-nameless) error regions in
+/// `outcome`.
+#[allow(dead_code)]
+pub(super) fn charged_error_bytes(outcome: &ParseOutcome) -> usize {
+    charged_error_score(outcome).0
+}
+
 /// Whether `path` is a C-family header rather than an implementation file.
 ///
 /// In C, C++ and Objective-C the header *is* the declaration surface: a
@@ -113,6 +509,32 @@ pub(crate) fn c_family_is_exported(node: Node, source: &str, path: &str) -> bool
     is_c_header_path(path) || c_declaration_is_explicitly_external(node, source)
 }
 
+/// Whether `node` is a C/C++/ObjC/CUDA translation-unit-private `static` free
+/// function (internal linkage in a non-header implementation file).
+///
+/// Excludes:
+/// - headers (`.h`/`.hh`/`.hpp`/`.hxx`/`.cuh`), where `static` / `static inline`
+///   helpers are meant to be called by `#include` sites in other files;
+/// - member functions (`owner.is_some()`), because C++ `static` class methods
+///   have external linkage;
+/// - non-`function_definition` nodes (Objective-C methods, `typedef`, macros,
+///   local `static` variables inside function bodies).
+pub(crate) fn c_function_has_internal_linkage(
+    node: Node,
+    source: &str,
+    path: &str,
+    owner: Option<&str>,
+) -> bool {
+    if node.kind() != "function_definition" || owner.is_some() || is_c_header_path(path) {
+        return false;
+    }
+    let mut cursor = node.walk();
+    let has_static = node.named_children(&mut cursor).any(|child| {
+        child.kind() == "storage_class_specifier" && get_node_text(child, source) == "static"
+    });
+    has_static
+}
+
 /// The node a C-family declarator chain ultimately names.
 ///
 /// `function_definition -> function_declarator -> identifier` is the common
@@ -161,14 +583,13 @@ pub(super) fn c_declarator_declares_parameters(declarator: Node) -> bool {
     false
 }
 
-/// Splits a C++ qualified name into `(innermost scope, final name)`.
+/// Splits a C++ qualified name into `(scope segments, final name)`.
 ///
-/// tree-sitter-cpp nests these to the right — `a::b::c` is `a::(b::c)` — so the
-/// scope that owns the final name is the *innermost* one. `void ns::S::m()`
-/// therefore yields `(Some("S"), "m")`, which is the type the in-class
-/// declaration would have given, rather than the namespace.
-pub(super) fn split_qualified_identifier(node: Node, source: &str) -> (Option<String>, String) {
-    let mut scope = None;
+/// tree-sitter-cpp nests these to the right — `a::b::S::m` is `a::(b::(S::m))`
+/// — so collecting every `scope` segment preserves outer namespaces (`["a", "b"]`)
+/// alongside the innermost owner (`"S"`).
+pub(super) fn split_qualified_identifier_parts(node: Node, source: &str) -> (Vec<String>, String) {
+    let mut scopes = Vec::new();
     let mut current = node;
     for _ in 0..16 {
         if current.kind() != "qualified_identifier" {
@@ -177,13 +598,342 @@ pub(super) fn split_qualified_identifier(node: Node, source: &str) -> (Option<St
         let Some(name) = current.child_by_field_name("name") else {
             break;
         };
-        scope = current
-            .child_by_field_name("scope")
-            .map(|node| get_node_text(node, source))
-            .filter(|text| !text.is_empty());
+        if let Some(scope_node) = current.child_by_field_name("scope") {
+            let text = get_node_text(scope_node, source);
+            for part in text.split("::") {
+                let part = part.trim();
+                if !part.is_empty() {
+                    scopes.push(part.to_string());
+                }
+            }
+        }
         current = name;
     }
-    (scope, get_node_text(current, source))
+    (scopes, get_node_text(current, source))
+}
+
+/// Splits a C++ qualified name into `(innermost scope, final name)`.
+pub(super) fn split_qualified_identifier(node: Node, source: &str) -> (Option<String>, String) {
+    let (mut scopes, name) = split_qualified_identifier_parts(node, source);
+    (scopes.pop(), name)
+}
+
+/// Enclosing C++ `namespace` segments (outermost first) plus whether any
+/// enclosing `namespace` is anonymous (`namespace { ... }`).
+///
+/// Single canonical namespace walker shared by symbol identity
+/// ([`c_enclosing_namespace`]) and M2/M3 `using` & namespace-scope extraction
+/// ([`collect_cpp_usings_and_namespaces`]).
+pub(crate) fn c_enclosing_namespace_segments(node: Node, source: &str) -> (Vec<String>, bool) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut is_anonymous = false;
+    let mut ancestor = bounded_parent(node);
+    while let Some(parent) = ancestor {
+        if parent.kind() == "namespace_definition" {
+            let mut local: Vec<String> = match get_child_text(parent, "name", source) {
+                Some(raw) if !raw.trim().is_empty() => raw
+                    .split("::")
+                    .map(|seg| {
+                        let trimmed = seg.trim();
+                        trimmed.strip_prefix("inline ").unwrap_or(trimmed).trim()
+                    })
+                    .filter(|seg| !seg.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                _ => {
+                    is_anonymous = true;
+                    vec!["anon".to_string()]
+                }
+            };
+            local.reverse();
+            parts.extend(local);
+        }
+        ancestor = bounded_parent(parent);
+    }
+    parts.reverse();
+    (parts, is_anonymous)
+}
+
+/// Enclosing C++ `namespace` path joined by `.` (outermost first), keeping
+/// qualified names strictly to one `::` separator (`<file>::<ns>.<name>`).
+///
+/// Handles nested `namespace a { namespace b { ... } }`, C++17 nested
+/// `namespace mlx::core { ... }`, and anonymous `namespace { ... }` (`"anon"`).
+pub(crate) fn c_enclosing_namespace(node: Node, source: &str) -> Option<String> {
+    let (parts, _) = c_enclosing_namespace_segments(node, source);
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
+/// Output of [`collect_cpp_usings_and_namespaces`].
+#[derive(Default)]
+pub(super) struct CppUsingExtraction {
+    pub usings: Vec<CppUsingFact>,
+    pub namespace_scopes: Vec<CppNamespaceScope>,
+    pub diagnostics: Vec<String>,
+    pub capped: bool,
+}
+
+fn cpp_lexical_scope_span(node: Node, source_len: usize) -> (TextRange, bool) {
+    let mut ancestor = bounded_parent(node);
+    while let Some(parent) = ancestor {
+        match parent.kind() {
+            "compound_statement" => {
+                return (
+                    TextRange {
+                        start_byte: parent.start_byte(),
+                        end_byte: parent.end_byte(),
+                    },
+                    false,
+                );
+            }
+            "field_declaration_list" => {
+                return (
+                    TextRange {
+                        start_byte: parent.start_byte(),
+                        end_byte: parent.end_byte(),
+                    },
+                    true,
+                );
+            }
+            "declaration_list" => {
+                // `extern "C" { ... }` wraps declarations in a `declaration_list`
+                // without introducing a new lexical lookup scope.
+                if bounded_parent(parent)
+                    .is_some_and(|grand| grand.kind() == "linkage_specification")
+                {
+                    ancestor = bounded_parent(parent);
+                    continue;
+                }
+                return (
+                    TextRange {
+                        start_byte: parent.start_byte(),
+                        end_byte: parent.end_byte(),
+                    },
+                    false,
+                );
+            }
+            "translation_unit" => {
+                return (
+                    TextRange {
+                        start_byte: 0,
+                        end_byte: source_len,
+                    },
+                    false,
+                );
+            }
+            _ => ancestor = bounded_parent(parent),
+        }
+    }
+    (
+        TextRange {
+            start_byte: 0,
+            end_byte: source_len,
+        },
+        false,
+    )
+}
+
+fn parse_cpp_qualified_path(node: Node, source: &str) -> (bool, Vec<String>) {
+    let raw = get_node_text(node, source);
+    let leading_global = raw.trim_start().starts_with("::");
+    if node.kind() == "qualified_identifier" {
+        let (mut scopes, name) = split_qualified_identifier_parts(node, source);
+        let name = name.trim().to_string();
+        if !name.is_empty() {
+            scopes.push(name);
+        }
+        return (leading_global, scopes);
+    }
+    let segments = raw
+        .split("::")
+        .map(|seg| {
+            let trimmed = seg.trim();
+            trimmed.strip_prefix("inline ").unwrap_or(trimmed).trim()
+        })
+        .filter(|seg| !seg.is_empty())
+        .map(str::to_string)
+        .collect();
+    (leading_global, segments)
+}
+
+/// Collect C++ `using` declarations/directives, `namespace alias = ...`
+/// definitions (M2), and `namespace` block spans (M3) in one bounded walk.
+pub(super) fn collect_cpp_usings_and_namespaces(root: Node, source: &str) -> CppUsingExtraction {
+    let mut out = CppUsingExtraction::default();
+    let mut stack = vec![root];
+    let mut since_check = 0u32;
+
+    while let Some(node) = stack.pop() {
+        since_check += 1;
+        if since_check >= DEADLINE_CHECK_STRIDE {
+            since_check = 0;
+            if walk_deadline_passed() {
+                break;
+            }
+        }
+        if !in_charged_region(node) {
+            match node.kind() {
+                "namespace_definition" => {
+                    if let Some(body) = node.child_by_field_name("body") {
+                        let (path, is_anonymous) = c_enclosing_namespace_segments(body, source);
+                        let mut cursor = node.walk();
+                        let has_inline_kw =
+                            node.children(&mut cursor).any(|c| c.kind() == "inline");
+                        let name_has_inline =
+                            get_child_text(node, "name", source).is_some_and(|raw| {
+                                raw.split("::").any(|s| s.trim().starts_with("inline "))
+                            });
+                        out.namespace_scopes.push(CppNamespaceScope {
+                            span: TextRange {
+                                start_byte: body.start_byte(),
+                                end_byte: body.end_byte(),
+                            },
+                            path,
+                            is_anonymous,
+                            is_inline: has_inline_kw || name_has_inline,
+                        });
+                    }
+                }
+                "using_declaration" => {
+                    let mut cursor = node.walk();
+                    let mut is_directive = false;
+                    let mut is_enum = false;
+                    let mut target: Option<Node> = None;
+                    for child in node.children(&mut cursor) {
+                        match child.kind() {
+                            "namespace" => is_directive = true,
+                            "enum" => is_enum = true,
+                            "identifier" | "qualified_identifier" => target = Some(child),
+                            _ => {}
+                        }
+                    }
+                    if !is_enum {
+                        if let Some(target_node) = target {
+                            let (leading_global, target_path) =
+                                parse_cpp_qualified_path(target_node, source);
+                            if !target_path.is_empty() {
+                                let (scope_span, in_class_scope) =
+                                    cpp_lexical_scope_span(node, source.len());
+                                let (enclosing_namespace, _) =
+                                    c_enclosing_namespace_segments(node, source);
+                                let (kind, local_name) = if is_directive {
+                                    (CppUsingKind::Directive, None)
+                                } else {
+                                    (CppUsingKind::Declaration, target_path.last().cloned())
+                                };
+                                out.usings.push(CppUsingFact {
+                                    kind,
+                                    start_byte: node.start_byte(),
+                                    scope_span,
+                                    enclosing_namespace,
+                                    leading_global,
+                                    target_path,
+                                    local_name,
+                                    in_class_scope,
+                                });
+                            }
+                        }
+                    }
+                }
+                "namespace_alias_definition" => {
+                    let name_node = node.child_by_field_name("name");
+                    let alias_name = name_node
+                        .map(|n| get_node_text(n, source).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let mut cursor = node.walk();
+                    let target_node = node.named_children(&mut cursor).find(|child| {
+                        name_node.is_none_or(|n| n.id() != child.id())
+                            && matches!(
+                                child.kind(),
+                                "namespace_identifier" | "nested_namespace_specifier"
+                            )
+                    });
+                    if let (Some(alias_name), Some(target_node)) = (alias_name, target_node) {
+                        let (leading_global, target_path) =
+                            parse_cpp_qualified_path(target_node, source);
+                        if !target_path.is_empty() {
+                            let (scope_span, in_class_scope) =
+                                cpp_lexical_scope_span(node, source.len());
+                            let (enclosing_namespace, _) =
+                                c_enclosing_namespace_segments(node, source);
+                            out.usings.push(CppUsingFact {
+                                kind: CppUsingKind::NamespaceAlias,
+                                start_byte: node.start_byte(),
+                                scope_span,
+                                enclosing_namespace,
+                                leading_global,
+                                target_path,
+                                local_name: Some(alias_name),
+                                in_class_scope,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        push_children_reversed(node, &mut stack);
+    }
+
+    out.usings.sort();
+    out.usings.dedup();
+    if out.usings.len() > MAX_CPP_USINGS_PER_FILE {
+        let dropped = out.usings.len() - MAX_CPP_USINGS_PER_FILE;
+        out.usings.truncate(MAX_CPP_USINGS_PER_FILE);
+        out.capped = true;
+        out.diagnostics.push(format!(
+            "cpp usings dropped at single-file ceiling: {dropped} entry(s) exceeded {MAX_CPP_USINGS_PER_FILE}"
+        ));
+    }
+
+    out.namespace_scopes.sort();
+    out.namespace_scopes.dedup();
+    if out.namespace_scopes.len() > MAX_CPP_NAMESPACE_SCOPES_PER_FILE {
+        let dropped = out.namespace_scopes.len() - MAX_CPP_NAMESPACE_SCOPES_PER_FILE;
+        out.namespace_scopes
+            .truncate(MAX_CPP_NAMESPACE_SCOPES_PER_FILE);
+        out.capped = true;
+        out.diagnostics.push(format!(
+            "cpp namespace scopes dropped at single-file ceiling: {dropped} entry(s) exceeded {MAX_CPP_NAMESPACE_SCOPES_PER_FILE}"
+        ));
+    }
+
+    out
+}
+
+fn join_dotted(outer: Option<String>, inner: Option<String>) -> Option<String> {
+    match (
+        outer.filter(|s| !s.is_empty()),
+        inner.filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) => Some(format!("{a}.{b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Leading `-` (instance) or `+` (class) sigil on an Objective-C
+/// `method_definition`.
+pub(super) fn objc_method_sigil(node: Node, source: &str) -> &'static str {
+    if let Some(first) = node.child(0) {
+        match first.kind() {
+            "+" => return "+",
+            "-" => return "-",
+            _ => {}
+        }
+    }
+    if get_node_text(node, source).trim_start().starts_with('+') {
+        "+"
+    } else {
+        "-"
+    }
+}
+
+/// Category name of an Objective-C `@interface Foo (Cat)` /
+/// `@implementation Foo (Cat)`, if present.
+pub(super) fn objc_category_name(node: Node, source: &str) -> Option<String> {
+    get_child_text(node, "category", source).filter(|cat| !cat.is_empty())
 }
 
 /// The full Objective-C selector a method definition declares: `run`, `setX:`,
@@ -293,6 +1043,7 @@ pub(super) fn objc_interface_is_implemented_here(node: Node, source: &str) -> bo
     let Some(name) = objc_container_name(node, source) else {
         return false;
     };
+    let category = objc_category_name(node, source);
     let mut root = node;
     while let Some(parent) = bounded_parent(root) {
         root = parent;
@@ -301,6 +1052,7 @@ pub(super) fn objc_interface_is_implemented_here(node: Node, source: &str) -> bo
     let found = root.named_children(&mut cursor).any(|sibling| {
         sibling.kind() == implementation_kind
             && objc_container_name(sibling, source).as_deref() == Some(name.as_str())
+            && objc_category_name(sibling, source) == category
     });
     found
 }
@@ -363,68 +1115,7 @@ pub(super) fn is_objc_declaring_identifier(node: Node) -> bool {
     }
 }
 
-/// `(owner, name)` a C-family callable carries as a graph node.
-///
-/// **One canonical owner for C-family identity**, read by the symbol emitter and
-/// by `enclosing_callable_qualified` alike. SC14 recorded that deriving member
-/// identity and call-scope identity through two independent walks is what makes
-/// them silently disagree; for the C family they did disagree in two ways at
-/// once — `callable_binding_name` looks for a `name` field no C-family
-/// declaration has, and `enclosing_type_name` knows nothing of
-/// `struct_specifier` — so an edge out of any C-family function named a source
-/// no node carried. Both now come from here.
-///
-/// `Some(owner)` for a member, `None` for a free function. An out-of-line
-/// definition (`int S::m(…)`) resolves to the same `(S, m)` its in-class
-/// declaration would, so the two are one symbol rather than two.
-pub(super) fn c_callable_identity(node: Node, source: &str) -> Option<(Option<String>, String)> {
-    if node.kind() == "method_definition" {
-        // Objective-C. The JS grammar reuses this node kind but puts the name in
-        // a `name` field, so a JS method never reaches the selector rule.
-        if node.child_by_field_name("name").is_none() {
-            let selector = objc_selector(node, source)?;
-            return Some((objc_enclosing_container(node, source), selector));
-        }
-        return None;
-    }
-    if is_c_macro_invocation(node) {
-        return None;
-    }
-    let declarator = node.child_by_field_name("declarator")?;
-    // A function definition declares parameters. Anything else that a C-family
-    // grammar reports as a `function_definition` is a construct it could not
-    // parse, and there are two common ones — both of which appear thousands of
-    // times in a real header tree.
-    //
-    // `.h` is ambiguous between C and C++ and routes to the C grammar, which
-    // has no notion of a namespace, so `namespace at { … }` parses as a
-    // definition with `namespace` as the return type and `at` as the whole
-    // declarator. LibTorch declares `namespace at` in 2,486 of 3,028 sampled
-    // headers, and taking each as a function put 2,486 nodes named `at` into
-    // one corpus. `struct TORCH_API Foo { … }` misparses the same way, the
-    // macro standing where the grammar expects the declarator.
-    //
-    // Neither has a parameter list, and every real definition does — including
-    // constructors, destructors, conversion operators and trailing-return-type
-    // functions, all of which keep a `function_declarator` in the chain.
-    if !c_declarator_declares_parameters(declarator) {
-        return None;
-    }
-    let name_node = c_declarator_name_node(declarator)?;
-    let (scope, name) = if name_node.kind() == "qualified_identifier" {
-        split_qualified_identifier(name_node, source)
-    } else {
-        (None, get_node_text(name_node, source))
-    };
-    if name.is_empty() {
-        return None;
-    }
-    // A qualified declarator names its own owner; otherwise the owner is the
-    // type whose body lexically encloses the definition.
-    Some((scope.or_else(|| c_enclosing_type(node, source)), name))
-}
-
-/// Whether a C-family `function_definition` is really a function-like macro
+/// Whether `node` is a C-family `function_definition` is really a function-like macro
 /// invocation that happens to be followed by a brace-enclosed block.
 ///
 /// `PYBIND11_MODULE(NAME, m) { … }`, `TORCH_LIBRARY(ops, m) { … }` and
@@ -483,17 +1174,24 @@ pub(super) fn objc_enclosing_container(node: Node, source: &str) -> Option<Strin
     None
 }
 
-/// Nearest enclosing C-family type whose body contains `node`.
+/// Full enclosing C-family type chain (`Outer.W`) whose body contains `node`.
 ///
-/// Stops at a function body so a type declared inside a function does not adopt
-/// a definition that merely follows it, and stops at a `function_definition` so
-/// a nested lambda is not made a member.
-pub(super) fn c_enclosing_type(node: Node, source: &str) -> Option<String> {
+/// Stops at Objective-C containers (so C functions between `@implementation`
+/// and `@end` stay free functions), at function bodies, and at C++
+/// `namespace_definition` (namespaces are carried separately by
+/// [`c_enclosing_namespace`]).
+pub(crate) fn c_enclosing_type(node: Node, source: &str) -> Option<String> {
+    let mut types = Vec::new();
     let mut ancestor = bounded_parent(node);
     while let Some(parent) = ancestor {
         match parent.kind() {
             "struct_specifier" | "class_specifier" | "union_specifier" => {
-                return get_child_text(parent, "name", source).filter(|name| !name.is_empty());
+                if let Some(name) =
+                    get_child_text(parent, "name", source).filter(|name| !name.is_empty())
+                {
+                    types.push(name);
+                }
+                ancestor = bounded_parent(parent);
             }
             // C syntax written between `@implementation` and `@end` is a C
             // function: it belongs to no class and C code can call it by its
@@ -505,11 +1203,60 @@ pub(super) fn c_enclosing_type(node: Node, source: &str) -> Option<String> {
             | "category_implementation"
             | "category_interface"
             | "function_definition"
-            | "compound_statement" => return None,
+            | "compound_statement"
+            | "namespace_definition" => break,
             _ => ancestor = bounded_parent(parent),
         }
     }
-    None
+    if types.is_empty() {
+        return None;
+    }
+    types.reverse();
+    Some(types.join("."))
+}
+
+/// Declarator names of a C/C++/ObjC `type_definition` (`typedef ...;`),
+/// skipping a plain (non-pointer/non-array/non-function) declarator whose name
+/// matches the `struct`/`union`/`enum`/`class` tag it wraps — both inline
+/// (`typedef struct X { ... } X;`) and forward/separate
+/// (`typedef struct X X;`, `struct X { ... }; typedef struct X X;`).
+///
+/// In C, `typedef struct X X;` only lifts tag `struct X` into the ordinary
+/// identifier namespace; the actual definition is `struct X { ... };` (either
+/// in the same header or an internal header like `lib/mime.h`). Emitting a
+/// second `Struct` node for the self-typedef creates duplicate symbols that
+/// break `UniqueGlobal` resolution on `Type` references.
+pub(super) fn c_typedef_declarator_names(node: Node, source: &str) -> Vec<String> {
+    let tag_name = node
+        .child_by_field_name("type")
+        .filter(|ty| {
+            matches!(
+                ty.kind(),
+                "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
+            )
+        })
+        .and_then(|ty| get_child_text(ty, "name", source))
+        .filter(|name| !name.is_empty());
+
+    let mut names = Vec::new();
+    let mut cursor = node.walk();
+    for declarator in node.children_by_field_name("declarator", &mut cursor) {
+        let Some(name_node) = c_declarator_name_node(declarator) else {
+            continue;
+        };
+        let name = get_node_text(name_node, source);
+        if name.is_empty() {
+            continue;
+        }
+        let is_plain_declarator = matches!(declarator.kind(), "type_identifier" | "identifier");
+        if is_plain_declarator && tag_name.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// Whether `node` sits inside a C-family attribute.
@@ -557,15 +1304,55 @@ pub(crate) fn c_family_declaration(
             if objc_interface_is_implemented_here(node, source) {
                 return None;
             }
-            crate::langdecl::Declaration::new(
-                SymbolKind::Class,
-                None,
-                objc_container_name(node, source)?,
-            )
+            let class_name = objc_container_name(node, source)?;
+            let decl = crate::langdecl::Declaration::new(SymbolKind::Class, None, &class_name)?;
+            if let Some(cat) = objc_category_name(node, source) {
+                Some(decl.with_qualified_leaf(format!("{class_name}({cat})")))
+            } else {
+                Some(decl)
+            }
         }
-        "function_definition" | "method_definition" => {
-            let (owner, name) = c_callable_identity(node, source)?;
+        "method_definition" => {
+            // Objective-C. The JS grammar reuses this node kind but puts the
+            // name in a `name` field, so a JS method never reaches the selector
+            // rule.
+            if node.child_by_field_name("name").is_some() {
+                return None;
+            }
+            let selector = objc_selector(node, source)?;
+            let sigil = objc_method_sigil(node, source);
+            let owner = objc_enclosing_container(node, source);
+            crate::langdecl::Declaration::new(SymbolKind::Function, owner, &selector)
+                .map(|decl| decl.with_qualified_leaf(format!("{sigil}{selector}")))
+        }
+        "function_definition" => {
+            if is_c_macro_invocation(node) {
+                return None;
+            }
+            let declarator = node.child_by_field_name("declarator")?;
+            // A function definition declares parameters. Anything else that a
+            // C-family grammar reports as a `function_definition` is a
+            // construct it could not parse (e.g. `namespace at { ... }` or
+            // `struct TORCH_API Foo { ... }` in tree-sitter-c).
+            if !c_declarator_declares_parameters(declarator) {
+                return None;
+            }
+            let name_node = c_declarator_name_node(declarator)?;
+            let lexical_ns = c_enclosing_namespace(node, source);
+            let (namespace, owner, name) = if name_node.kind() == "qualified_identifier" {
+                let (mut scopes, name) = split_qualified_identifier_parts(name_node, source);
+                let owner = scopes.pop();
+                let qual_ns = (!scopes.is_empty()).then(|| scopes.join("."));
+                (join_dotted(lexical_ns, qual_ns), owner, name)
+            } else {
+                (
+                    lexical_ns,
+                    c_enclosing_type(node, source),
+                    get_node_text(name_node, source),
+                )
+            };
             crate::langdecl::Declaration::new(SymbolKind::Function, owner, name)
+                .map(|decl| decl.with_namespace(namespace))
         }
         // A function-like macro is a callable in C, and SC31 made that
         // observable: once C-family calls are extracted, `ACTIONS(1)` is
@@ -601,6 +1388,35 @@ pub(crate) fn c_family_declaration(
         // Making it explicit keeps the new identity rule from silently
         // reversing it.
         "function_declarator" => None,
+        // `typedef ... Alias;` in C / C++ / Objective-C. Multi-declarator
+        // typedefs (`typedef int A, *B;`) emit their first name here and any
+        // additional declarators through `c_family_extra_declarations`.
+        "type_definition" => {
+            let mut names = c_typedef_declarator_names(node, source);
+            if names.is_empty() {
+                return None;
+            }
+            let first = names.remove(0);
+            crate::langdecl::Declaration::new(
+                SymbolKind::Struct,
+                c_enclosing_type(node, source),
+                first,
+            )
+            .map(|decl| decl.with_namespace(c_enclosing_namespace(node, source)))
+        }
+        // C++ type alias: `using Alias = Type;` (including inside
+        // `template_declaration`, `namespace_definition`, and class bodies).
+        // Disjoint from `using_declaration` (`using a::b;`) and
+        // `using_directive` (`using namespace std;`).
+        "alias_declaration" => {
+            let name = get_child_text(node, "name", source).filter(|n| !n.is_empty())?;
+            crate::langdecl::Declaration::new(
+                SymbolKind::Struct,
+                c_enclosing_type(node, source),
+                name,
+            )
+            .map(|decl| decl.with_namespace(c_enclosing_namespace(node, source)))
+        }
         // `struct arena_chunk *prev` is a *use* of a type, not a declaration of
         // one, and C spells the use with the same node kind as the definition —
         // the difference is that only a definition has a `body`.
@@ -614,12 +1430,242 @@ pub(crate) fn c_family_declaration(
             node.child_by_field_name("body")?;
             let kind = generic_symbol_kind(node.kind())?;
             let name = generic_declaration_name(node, source).filter(|name| !name.is_empty())?;
-            crate::langdecl::Declaration::new(kind, generic_enclosing_type(node, source), name)
+            crate::langdecl::Declaration::new(kind, c_enclosing_type(node, source), name)
+                .map(|decl| decl.with_namespace(c_enclosing_namespace(node, source)))
         }
         _ => {
             let kind = generic_symbol_kind(node.kind())?;
             let name = generic_declaration_name(node, source).filter(|name| !name.is_empty())?;
-            crate::langdecl::Declaration::new(kind, generic_enclosing_type(node, source), name)
+            crate::langdecl::Declaration::new(kind, c_enclosing_type(node, source), name)
+                .map(|decl| decl.with_namespace(c_enclosing_namespace(node, source)))
+        }
+    }
+}
+
+/// Additional declarations emitted by a single C-family AST node beyond its
+/// primary [`c_family_declaration`] (multi-declarator `typedef int A, *B;`).
+pub(crate) fn c_family_extra_declarations(
+    node: Node,
+    source: &str,
+) -> Vec<crate::langdecl::Declaration> {
+    if node.kind() != "type_definition" {
+        return Vec::new();
+    }
+    let names = c_typedef_declarator_names(node, source);
+    if names.len() <= 1 {
+        return Vec::new();
+    }
+    let owner = c_enclosing_type(node, source);
+    let ns = c_enclosing_namespace(node, source);
+    names
+        .into_iter()
+        .skip(1)
+        .filter_map(|name| {
+            crate::langdecl::Declaration::new(SymbolKind::Struct, owner.clone(), name)
+                .map(|decl| decl.with_namespace(ns.clone()))
+        })
+        .collect()
+}
+
+/// Collect `(qualified_name, span)` of every C/C++/ObjC/CUDA translation-unit-private
+/// `static` free function in `root`.
+pub(super) fn collect_c_tu_private_statics(
+    root: Node,
+    source: &str,
+    path: &str,
+    file_symbol_name: &str,
+) -> Vec<(String, Span)> {
+    if is_c_header_path(path) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    let mut since_check = 0u32;
+    while let Some(node) = stack.pop() {
+        since_check += 1;
+        if since_check >= DEADLINE_CHECK_STRIDE {
+            since_check = 0;
+            if walk_deadline_passed() {
+                break;
+            }
+        }
+        if node.kind() == "function_definition" && !in_charged_region(node) {
+            if let Some(decl) = c_family_declaration(node, source) {
+                if c_function_has_internal_linkage(node, source, path, decl.owner.as_deref()) {
+                    found.push((decl.qualified(file_symbol_name), node_span(node)));
+                }
+            }
+        }
+        push_children_reversed(node, &mut stack);
+    }
+    found
+}
+
+/// Deduplicate same-file C-family type symbols sharing an exact `qualified_name`
+/// where a `typedef` (`type_definition`) coexists with a `struct`/`union`/
+/// `enum`/`class` definition (keeping the definition and dropping the duplicate
+/// `typedef` twin while preserving `is_exported`).
+pub(super) fn dedup_c_family_typedef_twins(extraction: &mut Extraction, source: &str) {
+    let is_type_sym = |kind: SymbolKind| {
+        matches!(
+            kind,
+            SymbolKind::Struct | SymbolKind::Class | SymbolKind::Enum | SymbolKind::Interface
+        )
+    };
+    let is_typedef_sym = |sym: &ExtractedSymbol| {
+        source
+            .get(sym.span.start_byte..sym.span.end_byte.min(sym.span.start_byte + 32))
+            .unwrap_or("")
+            .trim_start()
+            .starts_with("typedef")
+    };
+    let mut non_typedef_type_ids: HashSet<String> = HashSet::new();
+    for sym in &extraction.symbols {
+        if is_type_sym(sym.kind) && !is_typedef_sym(sym) {
+            non_typedef_type_ids.insert(sym.qualified_name.clone());
+        }
+    }
+    if non_typedef_type_ids.is_empty() {
+        return;
+    }
+    let mut promoted_exported: HashSet<String> = HashSet::new();
+    extraction.symbols.retain(|sym| {
+        if is_type_sym(sym.kind)
+            && is_typedef_sym(sym)
+            && non_typedef_type_ids.contains(&sym.qualified_name)
+        {
+            if sym.is_exported {
+                promoted_exported.insert(sym.qualified_name.clone());
+            }
+            return false;
+        }
+        true
+    });
+    if !promoted_exported.is_empty() {
+        for sym in &mut extraction.symbols {
+            if is_type_sym(sym.kind) && promoted_exported.contains(&sym.qualified_name) {
+                sym.is_exported = true;
+            }
+        }
+    }
+}
+
+/// Disambiguate C-family type-vs-callable qualified-name collisions in place
+/// (e.g. `struct X { ... }; int X() {}` in one C file).
+///
+/// Leaves all non-colliding IDs untouched. When a type (`Struct`/`Class`/`Enum`)
+/// and a callable (`Function`/`Method`) share `file::X` (or `file::ns.X`), the
+/// type is renamed with a dot-prefix (`file::struct.X`, `file::union.X`,
+/// `file::enum.X`, `file::typedef.X`, `file::class.X`) so `tail.rsplit('.').next()`
+/// still yields `"X"`, and references/wiring/children inside the type's span are
+/// retargeted to match.
+pub(super) fn settle_c_family_type_collisions(extraction: &mut Extraction, source: &str) {
+    let callable_ids: HashSet<String> = extraction
+        .symbols
+        .iter()
+        .filter(|sym| matches!(sym.kind, SymbolKind::Function | SymbolKind::Method))
+        .map(|sym| sym.qualified_name.clone())
+        .collect();
+    if callable_ids.is_empty() {
+        return;
+    }
+    let mut taken: HashSet<String> = extraction
+        .symbols
+        .iter()
+        .map(|sym| sym.qualified_name.clone())
+        .collect();
+    // Conditional-compilation siblings (`#if` / `#elif` / `#else` copies of the
+    // same `(old_qname, kind_tag)`) must all move to the same disambiguated name
+    // so `split_cfg_copies` splits them into canonical `typedef.X` + `typedef.X@<byte>`
+    // copies rather than leaving copies #2..N colliding with the callable.
+    let mut claimed_groups: HashMap<(String, &'static str), String> = HashMap::new();
+
+    struct TypeRename {
+        old: String,
+        new_name: String,
+        start: usize,
+        end: usize,
+        index: usize,
+    }
+
+    let mut renames = Vec::new();
+    for (index, sym) in extraction.symbols.iter().enumerate() {
+        if !matches!(
+            sym.kind,
+            SymbolKind::Struct | SymbolKind::Class | SymbolKind::Enum | SymbolKind::Interface
+        ) {
+            continue;
+        }
+        if !callable_ids.contains(&sym.qualified_name) {
+            continue;
+        }
+        let snippet = source
+            .get(sym.span.start_byte..sym.span.end_byte.min(sym.span.start_byte + 32))
+            .unwrap_or("")
+            .trim_start();
+        let kind_tag = if snippet.starts_with("typedef") {
+            "typedef"
+        } else if snippet.starts_with("union") {
+            "union"
+        } else if sym.kind == SymbolKind::Enum {
+            "enum"
+        } else if sym.kind == SymbolKind::Class {
+            "class"
+        } else {
+            "struct"
+        };
+        let Some((file_part, tail)) = sym.qualified_name.split_once("::") else {
+            continue;
+        };
+        let candidate = match tail.rsplit_once('.') {
+            Some((prefix, leaf)) => format!("{file_part}::{prefix}.{kind_tag}.{leaf}"),
+            None => format!("{file_part}::{kind_tag}.{tail}"),
+        };
+        let group_key = (sym.qualified_name.clone(), kind_tag);
+        let allowed = if claimed_groups.get(&group_key) == Some(&candidate) {
+            true
+        } else if taken.insert(candidate.clone()) {
+            claimed_groups.insert(group_key, candidate.clone());
+            true
+        } else {
+            false
+        };
+        if allowed {
+            renames.push(TypeRename {
+                old: sym.qualified_name.clone(),
+                new_name: candidate,
+                start: sym.span.start_byte,
+                end: sym.span.end_byte,
+                index,
+            });
+        }
+    }
+    if renames.is_empty() {
+        return;
+    }
+    for rename in &renames {
+        extraction.symbols[rename.index]
+            .qualified_name
+            .clone_from(&rename.new_name);
+    }
+    for sym in &mut extraction.symbols {
+        if let Some(parent) = sym.parent_symbol.as_mut() {
+            if let Some(rename) = renames.iter().find(|r| {
+                *parent == r.old && r.start <= sym.span.start_byte && sym.span.end_byte <= r.end
+            }) {
+                parent.clone_from(&rename.new_name);
+            }
+        }
+    }
+    for reference in &mut extraction.references {
+        if let Some(enclosing) = reference.enclosing_symbol.as_mut() {
+            if let Some(rename) = renames.iter().find(|r| {
+                *enclosing == r.old
+                    && r.start <= reference.span.start_byte
+                    && reference.span.end_byte <= r.end
+            }) {
+                enclosing.clone_from(&rename.new_name);
+            }
         }
     }
 }
@@ -790,14 +1836,18 @@ pub(super) fn extract_c_family_call(
     if callee_name.is_empty() || !is_user_ident(&callee_name.replace(':', "")) {
         return;
     }
-    references.push(extracted_reference(
+    let mut reference = extracted_reference(
         target,
         source,
         file_symbol_name,
         callee_name.clone(),
         reference_kind,
         assignment_binding(node, source),
-    ));
+    );
+    if reference.receiver_expr.is_none() {
+        reference.receiver_expr = receiver_expr.clone();
+    }
+    references.push(reference);
     calls.push(ExtractedCall {
         caller_symbol: enclosing_callable_qualified(node, source, file_symbol_name),
         callee_name,
@@ -1034,4 +2084,317 @@ pub(crate) fn is_anonymous_callable(kind: &str) -> bool {
         kind,
         "func_literal" | "closure_expression" | "function_expression" | "arrow_function" | "lambda"
     )
+}
+
+/// Whether `path` is an Objective-C++ translation unit (`.mm`).
+pub(super) fn is_objcpp_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mm"))
+}
+
+/// Targeted `tree-sitter-cpp` recovery for C++ fragments inside `.mm`
+/// Objective-C++ files (such as `struct W { int inl() {} };` or out-of-line
+/// `int W::inl2() {}` inside `@implementation T ... @end`).
+///
+/// `tree-sitter-objc` has no C++ `qualified_identifier`, `class_specifier`, or
+/// in-struct `function_definition` productions, so those fragments land in
+/// error-bearing `implementation_definition` (or top-level) nodes while
+/// Objective-C methods and plain C functions beside them parse cleanly.
+/// Re-parsing only those error-bearing fragments with `tree-sitter-cpp` keeps
+/// `@implementation` / `-x` / `+x` intact while recovering C++ `Struct` and
+/// `Method` (`file::W.inl`, `file::W.inl2`) symbols, calls, and references.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recover_objcpp_cpp_fragments(
+    root: Node,
+    source: &str,
+    path: &str,
+    file_symbol_name: &str,
+    parse_outcome: &mut ParseOutcome,
+    symbols: &mut Vec<ExtractedSymbol>,
+    imports: &mut Vec<ExtractedImport>,
+    calls: &mut Vec<ExtractedCall>,
+    exports: &mut Vec<ExtractedExport>,
+    references: &mut Vec<ExtractedReference>,
+    wiring: &mut Vec<WiringAnnotation>,
+    tu_private_static_spans: &mut Vec<(String, Span)>,
+    cpp_usings: &mut Vec<CppUsingFact>,
+    cpp_namespace_scopes: &mut Vec<CppNamespaceScope>,
+    deadline: std::time::Instant,
+) {
+    if !is_objcpp_path(path) || !root.has_error() {
+        return;
+    }
+    let mut fragments: Vec<(usize, usize)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if walk_deadline_passed() {
+            break;
+        }
+        let candidate = match node.kind() {
+            "implementation_definition" => node.has_error(),
+            _ if bounded_parent(node).is_some_and(|p| p.kind() == "translation_unit")
+                && !matches!(
+                    node.kind(),
+                    "class_implementation"
+                        | "class_interface"
+                        | "category_implementation"
+                        | "category_interface"
+                        | "protocol_declaration"
+                ) =>
+            {
+                node.has_error()
+            }
+            _ => false,
+        };
+        if candidate {
+            let start = node.start_byte();
+            let end = node.end_byte();
+            if end > start && (end - start) <= C_MACRO_BODY_MAX_BYTES {
+                let text = source.get(start..end).unwrap_or("");
+                let trimmed = text.trim_start();
+                if !trimmed.starts_with('@')
+                    && !trimmed.starts_with('-')
+                    && !trimmed.starts_with('+')
+                {
+                    fragments.push((start, end));
+                    continue;
+                }
+            }
+        }
+        if node.has_error() {
+            push_children_reversed(node, &mut stack);
+        }
+    }
+    if fragments.is_empty() {
+        return;
+    }
+    fragments.sort_unstable();
+    fragments.dedup();
+
+    let mut cleanly_recovered: Vec<(usize, usize)> = Vec::new();
+    for (frag_start, frag_end) in fragments {
+        if walk_deadline_passed() {
+            break;
+        }
+        let Some(slice) = source.get(frag_start..frag_end) else {
+            continue;
+        };
+        let Some(cpp_tree) = parse_c_probe("cpp", slice) else {
+            continue;
+        };
+        let cpp_outcome = parse_outcome_of(
+            cpp_tree.root_node(),
+            slice,
+            false,
+            false,
+            false,
+            &crate::kotlinloss::LostScan::default(),
+        );
+        let cpp_charged = charged_error_bytes(&cpp_outcome);
+        let objc_charged = match parse_outcome {
+            ParseOutcome::Partial {
+                error_ranges,
+                nameless_ranges,
+            } => {
+                let mut total = 0usize;
+                for r in error_ranges.iter() {
+                    if r.start_byte >= frag_start
+                        && r.end_byte <= frag_end
+                        && r.end_byte > r.start_byte
+                        && !nameless_ranges.contains(r)
+                    {
+                        total += r.end_byte - r.start_byte;
+                    }
+                }
+                total
+            }
+            _ => 0,
+        };
+        if cpp_charged >= objc_charged {
+            continue;
+        }
+
+        // Drop mangled ObjC items inside this fragment before inserting the
+        // clean C++ parse of the exact same bytes.
+        let in_frag = |span: &Span| span.start_byte >= frag_start && span.end_byte <= frag_end;
+        let dropped_ids: HashSet<String> = symbols
+            .iter()
+            .filter(|s| s.kind != SymbolKind::File && in_frag(&s.span))
+            .map(|s| s.qualified_name.clone())
+            .collect();
+        symbols.retain(|s| s.kind == SymbolKind::File || !in_frag(&s.span));
+        calls.retain(|c| !in_frag(&c.span));
+        references.retain(|r| !in_frag(&r.span));
+        imports.retain(|i| !in_frag(&i.span));
+        exports.retain(|e| !in_frag(&e.span));
+        tu_private_static_spans.retain(|(_, sp)| !in_frag(sp));
+        if !dropped_ids.is_empty() {
+            wiring.retain(|w| !dropped_ids.contains(&w.target_symbol));
+        }
+
+        let mut sub_symbols = Vec::new();
+        let mut sub_imports = Vec::new();
+        let mut sub_calls = Vec::new();
+        let mut sub_exports = Vec::new();
+        let mut sub_references = Vec::new();
+        let mut sub_wiring = Vec::new();
+        let mut sub_statics = Vec::new();
+        let mut sub_cpp_facts = CppUsingExtraction::default();
+
+        let ok = crate::parent_index::with_index(&cpp_tree, deadline, || {
+            let completed = walk_tree(
+                cpp_tree.root_node(),
+                slice,
+                "cpp",
+                file_symbol_name,
+                &mut sub_symbols,
+                &mut sub_imports,
+                &mut sub_calls,
+                &mut sub_exports,
+                &mut sub_references,
+                &mut sub_wiring,
+                deadline,
+            );
+            if completed {
+                sub_statics = collect_c_tu_private_statics(
+                    cpp_tree.root_node(),
+                    slice,
+                    path,
+                    file_symbol_name,
+                );
+                sub_cpp_facts = collect_cpp_usings_and_namespaces(cpp_tree.root_node(), slice);
+            }
+            completed
+        });
+        SCOPE_LOCALS.with(|cache| cache.borrow_mut().clear());
+        if !ok {
+            continue;
+        }
+
+        let shift_span = |span: &mut Span| {
+            span.start_byte += frag_start;
+            span.end_byte += frag_start;
+        };
+        for s in &mut sub_symbols {
+            shift_span(&mut s.span);
+        }
+        for i in &mut sub_imports {
+            shift_span(&mut i.span);
+        }
+        for c in &mut sub_calls {
+            shift_span(&mut c.span);
+        }
+        for e in &mut sub_exports {
+            shift_span(&mut e.span);
+        }
+        for r in &mut sub_references {
+            shift_span(&mut r.span);
+        }
+        for (_, sp) in &mut sub_statics {
+            shift_span(sp);
+        }
+        for u in &mut sub_cpp_facts.usings {
+            u.start_byte += frag_start;
+            u.scope_span.start_byte += frag_start;
+            u.scope_span.end_byte += frag_start;
+        }
+        for ns in &mut sub_cpp_facts.namespace_scopes {
+            ns.span.start_byte += frag_start;
+            ns.span.end_byte += frag_start;
+        }
+
+        symbols.extend(sub_symbols);
+        imports.extend(sub_imports);
+        calls.extend(sub_calls);
+        exports.extend(sub_exports);
+        references.extend(sub_references);
+        wiring.extend(sub_wiring);
+        tu_private_static_spans.extend(sub_statics);
+        cpp_usings.extend(sub_cpp_facts.usings);
+        cpp_namespace_scopes.extend(sub_cpp_facts.namespace_scopes);
+
+        if cpp_charged == 0 {
+            cleanly_recovered.push((frag_start, frag_end));
+        }
+    }
+
+    if !cleanly_recovered.is_empty() {
+        if let ParseOutcome::Partial {
+            error_ranges,
+            nameless_ranges,
+        } = parse_outcome
+        {
+            let covered = |r: &TextRange| {
+                cleanly_recovered
+                    .iter()
+                    .any(|&(s, e)| r.start_byte >= s && r.end_byte <= e)
+            };
+            error_ranges.retain(|r| !covered(r));
+            nameless_ranges.retain(|r| !covered(r));
+            if error_ranges.is_empty() {
+                *parse_outcome = ParseOutcome::Clean;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn range(start_byte: usize, end_byte: usize) -> TextRange {
+        TextRange {
+            start_byte,
+            end_byte,
+        }
+    }
+
+    #[test]
+    fn charged_error_score_breaks_root_error_byte_ties_by_region_count_and_keeps_genuine_ties() {
+        // Root-spanning ERROR (0..1000) in both C and C++, with C having more
+        // nested error regions than C++ (as observed on `mlx/primitives.h`).
+        let c_outcome = ParseOutcome::Partial {
+            error_ranges: vec![
+                range(0, 1000),
+                range(100, 150),
+                range(200, 260),
+                range(300, 340),
+                range(400, 450),
+            ],
+            nameless_ranges: vec![],
+        };
+        let cpp_outcome = ParseOutcome::Partial {
+            error_ranges: vec![range(0, 1000), range(200, 260)],
+            nameless_ranges: vec![],
+        };
+        let c_score = charged_error_score(&c_outcome);
+        let cpp_score = charged_error_score(&cpp_outcome);
+        assert_eq!(c_score, (1000, 5));
+        assert_eq!(cpp_score, (1000, 2));
+        assert!(
+            cpp_score < c_score,
+            "same merged bytes with fewer charged error regions must switch to C++"
+        );
+
+        // Genuine tie: identical merged bytes AND identical region count keeps C.
+        let tie_cpp = ParseOutcome::Partial {
+            error_ranges: vec![
+                range(0, 1000),
+                range(100, 150),
+                range(200, 260),
+                range(300, 340),
+                range(400, 450),
+                range(500, 501), // nameless range excluded from both bytes and count
+            ],
+            nameless_ranges: vec![range(500, 501)],
+        };
+        let tie_score = charged_error_score(&tie_cpp);
+        assert_eq!(tie_score, c_score);
+        assert!(
+            !(tie_score < c_score),
+            "genuine (bytes, regions) tie must keep C"
+        );
+    }
 }

@@ -412,15 +412,60 @@ fn reveal<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) -> Result<(
     shown
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AwakeAction {
+    StartTimed(u64),
+    StartAuto,
+    Extend(u64),
+    End,
+    OpenSettings,
+}
+
+fn parse_awake_action(id: &str) -> Option<AwakeAction> {
+    match id {
+        "awake:start-auto" => Some(AwakeAction::StartAuto),
+        "awake:end" => Some(AwakeAction::End),
+        "awake:open-settings" => Some(AwakeAction::OpenSettings),
+        _ => {
+            if let Some(raw) = id.strip_prefix("awake:start:") {
+                let secs = raw.parse::<u64>().ok()?;
+                if (super::awake::model::MIN_DURATION_SECS..=super::awake::model::MAX_DURATION_SECS)
+                    .contains(&secs)
+                {
+                    return Some(AwakeAction::StartTimed(secs));
+                }
+            } else if let Some(raw) = id.strip_prefix("awake:extend:") {
+                let secs = raw.parse::<u64>().ok()?;
+                if (super::awake::model::MIN_DURATION_SECS..=super::awake::model::MAX_DURATION_SECS)
+                    .contains(&secs)
+                {
+                    return Some(AwakeAction::Extend(secs));
+                }
+            }
+            None
+        }
+    }
+}
+
 fn keeps_popover(id: &str) -> bool {
     matches!(
         id,
         "refresh" | "toggle-theme" | "copy-branch" | "copy-repo-path" | "copy-commit"
     ) || id.starts_with(super::actions::REPOSITORY_PREFIX)
+        || matches!(
+            parse_awake_action(id),
+            Some(
+                AwakeAction::StartTimed(_)
+                    | AwakeAction::StartAuto
+                    | AwakeAction::Extend(_)
+                    | AwakeAction::End
+            )
+        )
 }
 
 fn is_status_allowed(id: &str) -> bool {
     matches!(id, "show" | "settings" | "quit" | "dismiss")
+        || parse_awake_action(id).is_some()
         || matches!(
             NativeAction::parse(id),
             Some(
@@ -452,7 +497,9 @@ fn is_status_allowed(id: &str) -> bool {
 }
 
 fn validate_action(state: &MenuState, id: &str, repo_path: Option<&str>) -> Result<(), String> {
-    if matches!(id, "show" | "settings" | "quit" | "dismiss" | "palette") {
+    if matches!(id, "show" | "settings" | "quit" | "dismiss" | "palette")
+        || parse_awake_action(id).is_some()
+    {
         return Ok(());
     }
     if !is_status_allowed(id) || !state.enabled(id) {
@@ -498,6 +545,34 @@ pub async fn cmd_status_action(
     repo_path: Option<String>,
 ) -> Result<(), String> {
     require_status_window(&window)?;
+    if let Some(awake_action) = parse_awake_action(&id) {
+        if awake_action == AwakeAction::OpenSettings {
+            return super::on_main_thread(app, move |app| {
+                validate_action(&menu_state(app), &id, repo_path.as_deref())?;
+                hide(app)?;
+                super::handle_menu_event(app, "tray:settings");
+                let _ = super::deliver_to_main(app, "awake-open-settings", "awake", true);
+                Ok(())
+            })
+            .await;
+        }
+        super::on_main_thread(app, move |app| {
+            validate_action(&menu_state(app), &id, repo_path.as_deref())
+        })
+        .await?;
+        return super::awake::commands::run_blocking(move || match awake_action {
+            AwakeAction::StartTimed(secs) => super::awake::global()
+                .start(Some(secs), Some(false), None)
+                .map(|_| ()),
+            AwakeAction::StartAuto => super::awake::global()
+                .start(None, Some(true), None)
+                .map(|_| ()),
+            AwakeAction::Extend(secs) => super::awake::global().extend(secs).map(|_| ()),
+            AwakeAction::End => super::awake::global().end_from_user().map(|_| ()),
+            AwakeAction::OpenSettings => Ok(()),
+        })
+        .await;
+    }
     super::on_main_thread(app, move |app| {
         validate_action(&menu_state(app), &id, repo_path.as_deref())?;
         if id == "dismiss" {

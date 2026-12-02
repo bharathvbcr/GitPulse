@@ -93,6 +93,7 @@
     FolderGit2,
     FolderTree,
     GitBranch,
+    GitGraph,
     Minus,
     PanelLeftClose,
     PanelLeftOpen,
@@ -102,6 +103,7 @@
     Search,
   } from "@lucide/svelte";
   import ScrollCue from "./ScrollCue.svelte";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { prefersReducedMotion } from "../motion/easing";
   import { onDestroy, tick, untrack } from "svelte";
   import { motionExitMs, motionMs } from "../motion/tokens";
@@ -235,6 +237,7 @@
   /* --- Persisted shell + section state ------------------------------------ */
 
   const loadSidebarExplorer = () => import("./SidebarExplorerPane.svelte");
+  const loadSidebarGraph = () => import("./SidebarGraphPane.svelte");
   let sidebarView = $derived<SidebarView>($sidebarNavStore.view);
   let explorerMounted = $state($sidebarNavStore.view === "files");
 
@@ -946,6 +949,23 @@
           />
         {/if}
       </div>
+
+      <!-- Mounted only while shown: the graph pages history in and reads
+           provenance for the rows in view, work nobody asked for while the
+           tab is hidden. Its rows come from the graph store, so showing it
+           again draws at once. -->
+      <div
+        class="flex-1 min-h-0 flex flex-col"
+        class:hidden={sidebarView !== "graph"}
+        role="tabpanel"
+        id={panelId("sidebar-view", "graph")}
+        aria-labelledby={tabId("sidebar-view", "graph")}
+        data-testid="sidebar-graph-container"
+      >
+        {#if sidebarView === "graph"}
+          <LazyView load={loadSidebarGraph} name="the commit graph" />
+        {/if}
+      </div>
     {/if}
 {/snippet}
 
@@ -974,6 +994,17 @@
         <FolderGit2 size={15} />
       </button>
       {#if $repoStore.currentPath}
+        <button
+          type="button"
+          onclick={() => selectRailView("graph")}
+          title="Show the commit graph in sidebar"
+          aria-label="Show the commit graph in sidebar"
+          aria-pressed={sidebarView === "graph"}
+          data-testid="sidebar-rail-graph"
+          class="gp-icon-btn {sidebarView === 'graph' ? 'text-accent bg-accent/15' : 'hover:text-accent'}"
+        >
+          <GitGraph size={15} />
+        </button>
         <button
           type="button"
           onclick={() => selectRailView("files")}
@@ -1070,10 +1101,12 @@
      over the workspace, sliding on transform and opacity. -->
 <svelte:window onkeydown={escapeCloses} />
 
-{#if overlay}
+  {#if overlay}
   <aside
     class="gp-glass gp-sidebar relative bg-surface flex flex-col font-sans select-none text-xs shrink-0 h-full gp-pane"
     style="width:{SIDEBAR_COLLAPSED_WIDTH}px"
+    data-waylode-moddable="true"
+    data-waylode-region="sidebar"
     data-sidebar-mode="overlay"
     data-sidebar-rail-slot
     inert={!collapsed}
@@ -1083,7 +1116,9 @@
   {#if !collapsed}
     <aside
       class="gp-glass gp-sidebar bg-surface flex flex-col font-sans select-none text-xs h-full gp-pane shadow-float"
-      style="position:absolute; top:0; bottom:0; left:0; width:{$layoutStore.width}px; z-index:{LAYERS.STICKY}"
+      style="position:absolute; top:0; bottom:0; {$interfaceStore.sidebarSide === 'right' ? 'right:0' : 'left:0'}; width:{$layoutStore.width}px; z-index:{LAYERS.STICKY}"
+      data-waylode-moddable="true"
+      data-waylode-region="sidebar"
       data-sidebar-mode="overlay"
       data-sidebar-panel
       use:popover={panelDismissOptions}
@@ -1099,6 +1134,8 @@
     bind:this={dockedAside}
     class="gp-glass gp-sidebar relative bg-surface flex flex-col font-sans select-none text-xs shrink-0 h-full gp-pane"
     style="width:{shownCollapsed ? SIDEBAR_COLLAPSED_WIDTH : $layoutStore.width}px"
+    data-waylode-moddable="true"
+    data-waylode-region="sidebar"
     data-sidebar-mode="docked"
   >
     {#if !shownCollapsed}

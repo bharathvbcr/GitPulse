@@ -4,9 +4,11 @@ import { mount } from "svelte";
 import { applyPlatformClass, isTauri } from "./lib/platform";
 import { installBrowseRequests } from "./lib/browser/browseRequests";
 import { installAgentKickoffRequests } from "./lib/terminal/launchRequests";
+import { installChildSpawnListener } from "./lib/terminal/agentEvents";
 import { loadHostPlatform } from "./lib/stores/platformStore";
 import { installNativeRendering } from "./lib/desktop/nativeRendering";
 import { installGlobalDiagnostics, diagnostics } from "./lib/diagnostics/diagnostics";
+import { installLogForwarding } from "./lib/diagnostics/forward";
 import { installResponsivenessDiagnostics } from "./lib/diagnostics/responsiveness";
 import { installNavigationDiagnostics } from "./lib/diagnostics/navigation";
 import { get } from "svelte/store";
@@ -47,6 +49,23 @@ if (isTauri()) {
 // reach devtools with the same prefixes as before. Retrieve via the
 // Diagnostics panel (header bug icon or the command palette).
 installGlobalDiagnostics(diagnostics);
+// Warnings and errors also go to the durable log on disk, which keeps seven
+// days; inert outside the Tauri runtime (browser harness pages, unit tests).
+const stopLogForwarding = installLogForwarding(diagnostics);
+import.meta.hot?.dispose(stopLogForwarding);
+// One info line per terminal resize, renderer swap and context loss, so a flicker
+// can be matched to its cause in the same log. Loaded apart from the main chunk:
+// the ring itself lives with the (lazy) terminal code, which records into it
+// whether or not this forwarder has attached yet.
+const stopResizeLogForwarding = import("./lib/terminal/resizeLogDiagnostics")
+  .then(({ installResizeLogForwarding }) => installResizeLogForwarding())
+  .catch((error: unknown) => {
+    console.warn("[terminal] resize lines are not reaching the app log:", error);
+    return null;
+  });
+import.meta.hot?.dispose(() => {
+  void stopResizeLogForwarding.then((stop) => stop?.());
+});
 // Late samples name the visible surface; a repository view also names its tab.
 const stopResponsivenessDiagnostics = installResponsivenessDiagnostics(diagnostics, {
   view: () => {
@@ -91,10 +110,15 @@ if (isTauri()) {
     console.warn("[terminal] agent kickoff session requests are not being heard:", error);
     return null;
   });
-  registerBootListenersPromise(Promise.all([stopBrowseRequests, stopKickoffRequests]));
+  const stopChildSpawnListener = installChildSpawnListener().catch((error: unknown) => {
+    console.warn("[terminal] child spawn boot listener is not active:", error);
+    return null;
+  });
+  registerBootListenersPromise(Promise.all([stopBrowseRequests, stopKickoffRequests, stopChildSpawnListener]));
   import.meta.hot?.dispose(() => {
     void stopBrowseRequests.then((stop) => stop?.());
     void stopKickoffRequests.then((stop) => stop?.());
+    void stopChildSpawnListener.then((stop) => stop?.());
   });
 }
 

@@ -1,5 +1,6 @@
 import type { HostOS } from "../platform";
 import type { ViewTab } from "../repos/persist";
+import { enabledSectionIds, viewDisabled } from "../features/clamp";
 import { REGISTERED_VIEWS, sectionsFor, type ViewSection } from "./viewRegistry";
 
 /**
@@ -114,11 +115,19 @@ export interface SectionChord {
  * of them too would give one keystroke two owners, which is the defect this
  * file exists to stop repeating.
  */
-export function sectionForChord(view: ViewTab, chord: SectionChord): ViewSection | null {
+export function sectionForChord(
+  view: ViewTab,
+  chord: SectionChord,
+  disabled: readonly string[] = [],
+): ViewSection | null {
   if (!chord.alt || chord.ctrl || chord.meta || chord.shift) return null;
+  if (viewDisabled(view, disabled)) return null;
   const index = SECTION_KEY_CODES.indexOf(chord.code);
   if (index === -1) return null;
-  const sections = sectionsFor(view);
+  // Chords count the sections the bar shows: a section that is turned off
+  // takes its digit with it, and the ones after it move up.
+  const on = new Set(enabledSectionIds(view, disabled));
+  const sections = sectionsFor(view).filter((section) => on.has(section.id));
   return sections[index] ?? null;
 }
 
@@ -128,8 +137,9 @@ export interface ShortcutRow {
 }
 
 /** Cheat-sheet rows for every view accelerator, derived from the registry. */
-export function viewShortcutRows(os: HostOS = "macos"): ShortcutRow[] {
+export function viewShortcutRows(os: HostOS = "macos", disabled: readonly string[] = []): ShortcutRow[] {
   return REGISTERED_VIEWS.flatMap((view) => {
+    if (viewDisabled(view.id, disabled)) return [];
     const accelerator = viewAccelerator(view.id, os);
     if (!accelerator) return [];
     const index = VIEW_DIGIT_ORDER.indexOf(view.id);
@@ -154,9 +164,11 @@ const MODIFIER_KEYS: Readonly<Record<ChordModifier, string>> = {
 };
 
 /** Cheat-sheet rows for the sections of every view that has more than one. */
-export function sectionShortcutRows(): ShortcutRow[] {
+export function sectionShortcutRows(disabled: readonly string[] = []): ShortcutRow[] {
   return REGISTERED_VIEWS.flatMap((view) => {
-    const sections = sectionsFor(view.id);
+    if (viewDisabled(view.id, disabled)) return [];
+    const on = new Set(enabledSectionIds(view.id, disabled));
+    const sections = sectionsFor(view.id).filter((section) => on.has(section.id));
     if (sections.length < 2) return [];
     const range =
       sections.length === 1

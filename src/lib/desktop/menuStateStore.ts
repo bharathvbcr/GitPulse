@@ -6,11 +6,13 @@ import { updateCheckInFlight } from "../updates/updateCheck";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { sessionActivity, type SessionActivity } from "../terminal/sessionActivity";
 import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
+import { featureStore } from "../features/featureStore";
+import { hostPlatform } from "../stores/platformStore";
 import { buildMenuState, projectMenuAgentState, type MenuState } from "./menuState";
 import { fallbackMenuState, sendableMenuState } from "./menuContract";
 import { expandedStacks } from "../repos/stackState";
 import { collapsedInactiveGroups, explicitlyExpandedGroups } from "../repos/groupState";
-import { isTauri } from "../platform";
+import { isTauri, type HostOS } from "../platform";
 import { invoke } from "../ipc/invoke";
 import { createBoardAgents, type BoardAgents } from "../workbench/boardAgents";
 import { subscribeWorkbenchChanges } from "../workbench/client";
@@ -44,6 +46,8 @@ function computeMenuState(
   records: readonly TerminalSessionRecord[],
   board: BoardAgents,
   inboxThreads: readonly AgentInboxThread[],
+  disabledFeatures: readonly string[],
+  os: HostOS,
 ): MenuState {
   const agentProjection = projectMenuAgentState(
     sessions,
@@ -66,6 +70,8 @@ function computeMenuState(
     agentProjection.agentsWaiting,
     repoStore.jumpStopCount(),
     agentProjection,
+    disabledFeatures,
+    os,
   );
   const { state, problem } = sendableMenuState(built);
   if (problem !== null && !reported.has(problem)) {
@@ -82,6 +88,13 @@ const INITIAL_MENU_STATE: MenuState = fallbackMenuState({
     get(themeStore.preferenceState),
     {},
     false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    get(hostPlatform).os,
   ),
 });
 
@@ -123,10 +136,12 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
   let queuedInboxForce = false;
   let disposed = false;
   let started = false;
+  let disabledFeatures: readonly string[] = get(featureStore).disabled;
+  let os: HostOS = get(hostPlatform).os;
 
   const publish = () => {
     if (!started || disposed) return;
-    set(computeMenuState(repo, prefs, theme, activity, pending, checking, sessions, records, board, inboxThreads));
+    set(computeMenuState(repo, prefs, theme, activity, pending, checking, sessions, records, board, inboxThreads, disabledFeatures, os));
   };
 
   const refreshInbox = async (force: boolean) => {
@@ -211,8 +226,10 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
     repoStore.mutationActivity.subscribe((value) => { activity = value; publish(); }),
     menuActivity.subscribe((value) => { pending = value; publish(); }),
     updateCheckInFlight.subscribe((value) => { checking = value; publish(); }),
-    sessionActivity.subscribe((value) => { sessions = value; publish(); }),
+    sessionActivity.subscribeStructural((value) => { sessions = value; publish(); }),
     terminalSessions.subscribe((value) => { records = value; publish(); }),
+    featureStore.subscribe(({ disabled }) => { disabledFeatures = disabled; publish(); }),
+    hostPlatform.subscribe((value) => { os = value.os; publish(); }),
     expandedStacks.subscribe(() => publish()),
     collapsedInactiveGroups.subscribe(() => publish()),
     explicitlyExpandedGroups.subscribe(() => publish()),

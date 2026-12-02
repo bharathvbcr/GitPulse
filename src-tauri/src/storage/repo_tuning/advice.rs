@@ -22,7 +22,6 @@
 //! [`plan_apply`] refuses a change that is not currently offered.
 
 use super::{config_true, IndexReadState, RepoTuningReport};
-use crate::engine::git_reader::ConfigScope;
 use serde::{Deserialize, Serialize};
 
 /// `core.fsmonitor` slowed `git status` 1.29-1.73x below ~10k tracked files and
@@ -708,18 +707,6 @@ pub fn plan_apply(
         steps,
         timeout_secs: TUNING_APPLY_TIMEOUT_SECS,
     })
-}
-
-/// A scope label for the wire format of a key's origin (display only).
-pub fn origin_label(scope: Option<ConfigScope>) -> &'static str {
-    match scope {
-        Some(ConfigScope::System) => "system config",
-        Some(ConfigScope::Global) => "global config",
-        Some(ConfigScope::Local) => "repository config",
-        Some(ConfigScope::Worktree) => "worktree config",
-        Some(ConfigScope::Command) => "command line",
-        Some(ConfigScope::Unknown) | None => "unknown",
-    }
 }
 
 // ---------------------------------------------------------------------------

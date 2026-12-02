@@ -17,9 +17,11 @@ import {
   manviPin,
   parseArgs,
   pinReading,
+  protocolManifestReading,
   readSchemas,
   rustConstant,
   schemasAt,
+  serverReading,
   summarize,
   toolNamesRow,
   toolNamesRowAt,
@@ -510,4 +512,98 @@ pub const TOOL_NAMES: &[&str] = &[
   it("is unverifiable when the file at the rev has no TOOLS table", () => {
     expect(toolNamesRowAt("/nowhere", REV, shown("fn x() {}")).verdict).toBe("unverifiable");
   });
+});
+
+describe("protocolManifestReading and legacy server mismatch detection", () => {
+  it("checks DevCouncil protocols/schema-versions/v1.json including EXTRACTION_SCHEMA_VERSION", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "waylode-proto-v1-"));
+    tempDirs.push(root);
+    const v1 = path.join(root, "protocols", "schema-versions", "v1.json");
+    mkdirSync(path.dirname(v1), { recursive: true });
+    writeFileSync(
+      v1,
+      JSON.stringify({
+        devmap_store: { current_schema_version: owner.store },
+        dc_store: { schema_version: owner.dcStore, workbench_schema: owner.workbench },
+        devmap_formats: {
+          extraction_schema_version: String(owner.extract),
+          stack_lease_format: owner.lease,
+        },
+      }),
+    );
+    expect(judge(owner, protocolManifestReading(root)).verdict).toBe("match");
+
+    // Stale EXTRACTION_SCHEMA_VERSION (e.g. 99 vs 102) fails closed as stale.
+    writeFileSync(
+      v1,
+      JSON.stringify({
+        devmap_store: { current_schema_version: owner.store },
+        dc_store: { schema_version: owner.dcStore, workbench_schema: owner.workbench },
+        devmap_formats: {
+          extraction_schema_version: "91",
+          stack_lease_format: owner.lease,
+        },
+      }),
+    );
+    const stale = judge(owner, protocolManifestReading(root));
+    expect(stale.verdict).toBe("stale");
+    expect(stale.detail).toContain("devmap-extract 91, DevCouncil writes 94");
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "probes a legacy gitpulse-mcp serving gitpulse://server/manifest and flags extraction mismatch",
+    async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "waylode-legacy-mcp-"));
+      tempDirs.push(dir);
+      const bin = path.join(dir, "gitpulse-mcp");
+      writeFileSync(
+        bin,
+        `#!/usr/bin/env node
+let buf = "";
+process.stdin.on("data", (c) => {
+  buf += c;
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const req = JSON.parse(buf.slice(0, nl));
+    buf = buf.slice(nl + 1);
+    if (req.id === 1) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { serverInfo: { name: "gitpulse", version: "0.2.0" } } }) + "\\n");
+    } else if (req.params?.uri === "waylode://server/manifest") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "unknown uri" } }) + "\\n");
+    } else if (req.params?.uri === "gitpulse://server/manifest") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          contents: [{
+            uri: "gitpulse://server/manifest",
+            mimeType: "application/json",
+            text: JSON.stringify({
+              storeSchemaVersion: ${owner.store},
+              dcStoreSchemaVersion: ${owner.dcStore},
+              workbenchSchemaVersion: ${owner.workbench},
+              extractionSchemaVersion: 91,
+              stackLeaseFormatVersion: ${owner.lease},
+            }),
+          }],
+        },
+      }) + "\\n");
+    }
+  }
+});
+`,
+      );
+      chmodSync(bin, 0o755);
+      const reading = await serverReading(
+        "GitPulse-Labs.app (legacy bundled gitpulse-mcp)",
+        bin,
+        "absent",
+        5000,
+        { allowLegacyManifestUri: true },
+      );
+      const row = judge(owner, reading);
+      expect(row.verdict).toBe("stale");
+      expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
+    },
+  );
 });

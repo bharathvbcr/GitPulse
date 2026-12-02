@@ -825,3 +825,342 @@ fn adv_a_thousand_low_disk_launches_do_not_write_a_thousand_events() {
         "{events} host_load.advisory events for 1000 identical launches"
     );
 }
+
+// ── The session cap: a launch is refused on how many agents already run. ──
+
+use crate::tool_config::HostLoadSessions;
+
+fn clear_report() -> GovernorReport {
+    let mut governor = Governor::default();
+    let (_, t) = feed(&mut governor, Instant::now(), vec![input(Level::Normal); 3]);
+    governor.report(t)
+}
+
+fn elevated_report() -> GovernorReport {
+    let mut governor = Governor::default();
+    let (_, t) = feed(&mut governor, Instant::now(), vec![input(Level::Warn); 3]);
+    let report = governor.report(t);
+    assert_eq!(report.verdict.tier, Tier::Elevated, "{:?}", report.verdict);
+    assert!(report.verdict.admit);
+    report
+}
+
+fn critical_report() -> GovernorReport {
+    let mut governor = Governor::default();
+    let (_, t) = feed(
+        &mut governor,
+        Instant::now(),
+        vec![input(Level::Critical); 3],
+    );
+    governor.report(t)
+}
+
+fn launch(report: &GovernorReport, sessions: u32, token: &mut bool) -> Result<Admitted, Refused> {
+    admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        report,
+        &SessionReading::Count(sessions),
+        &HostLoadSessions::default(),
+        &mut |_, _| std::mem::take(token),
+    )
+}
+
+#[test]
+fn the_session_caps_default_to_36_48_and_24() {
+    let caps = HostLoadSessions::default();
+    assert_eq!(
+        (caps.warn_at, caps.refuse_at, caps.elevated_refuse_above),
+        (36, 48, 24)
+    );
+}
+
+#[test]
+fn thirty_six_sessions_warn_and_forty_eight_refuse_a_new_launch() {
+    let report = clear_report();
+    let mut none = false;
+    let below = launch(&report, 35, &mut none).unwrap();
+    assert_eq!(below.warning, None);
+    let warned = launch(&report, 36, &mut none).unwrap();
+    assert!(
+        warned
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("36 live agent sessions")),
+        "{warned:?}"
+    );
+    assert!(launch(&report, 47, &mut none).is_ok());
+
+    let refused = launch(&report, 48, &mut none).unwrap_err();
+    assert_eq!(refused.verdict.reason, Reason::SessionCap);
+    assert!(!refused.verdict.admit);
+    let message = refused.message();
+    assert!(message.contains("48 live agent sessions"), "{message}");
+    assert!(message.contains("limit of 48"), "{message}");
+    assert!(message.contains("Admit anyway"), "{message}");
+}
+
+#[test]
+fn more_than_24_sessions_are_refused_once_memory_is_elevated() {
+    let elevated = elevated_report();
+    let mut none = false;
+    assert!(launch(&elevated, 24, &mut none).is_ok());
+    let refused = launch(&elevated, 25, &mut none).unwrap_err();
+    let message = refused.message();
+    assert!(message.contains("25 live agent sessions"), "{message}");
+    assert!(message.contains("above 24"), "{message}");
+    assert!(message.contains("memory"), "{message}");
+    // The same 25 on a healthy host are not refused.
+    assert!(launch(&clear_report(), 25, &mut none).is_ok());
+}
+
+#[test]
+fn a_persons_session_override_admits_exactly_one_launch() {
+    let report = clear_report();
+    let mut token = true;
+    let first = launch(&report, 50, &mut token).unwrap();
+    assert!(first.overridden);
+    assert!(
+        first
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("override")),
+        "{first:?}"
+    );
+    assert!(!token, "the override was consumed");
+    assert!(
+        launch(&report, 50, &mut token).is_err(),
+        "the next launch is refused again"
+    );
+}
+
+#[test]
+fn the_session_override_is_one_launch_each_site_passing_once_within_a_minute() {
+    let t = Instant::now();
+    let mut governor = Governor::default();
+    assert!(
+        !governor.take_session_override(Site::CheckoutProbe, "/a", t),
+        "nothing was granted"
+    );
+    governor.grant_session_override(t);
+    assert!(governor.take_session_override(Site::CheckoutProbe, "/a", t));
+    assert!(governor.take_session_override(Site::EnsureRoom, "/a", t + SECOND));
+    assert!(governor.take_session_override(Site::PtySpawn, "/a", t + 2 * SECOND));
+    // One launch asks each site once: a second ask is another launch.
+    for site in Site::ALL {
+        assert!(
+            !governor.take_session_override(site, "/a", t + 3 * SECOND),
+            "{site:?} passed twice"
+        );
+    }
+}
+
+#[test]
+fn the_session_override_is_for_one_repository_and_ends_a_minute_after_it_was_used() {
+    let t = Instant::now();
+    let mut governor = Governor::default();
+    governor.grant_session_override(t);
+    assert!(governor.take_session_override(Site::CheckoutProbe, "/a", t));
+    assert!(
+        !governor.take_session_override(Site::EnsureRoom, "/b", t + SECOND),
+        "another repository is another launch"
+    );
+    assert!(
+        !governor.take_session_override(Site::EnsureRoom, "/a", t + SESSION_LAUNCH_GRACE + SECOND),
+        "the launch's steps are not unbounded in time"
+    );
+}
+
+#[test]
+fn the_session_override_names_a_repository_by_its_real_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("repo");
+    std::fs::create_dir(&real).unwrap();
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let t = Instant::now();
+    let mut governor = Governor::default();
+    governor.grant_session_override(t);
+    let real_text = real.to_string_lossy().into_owned();
+    assert!(governor.take_session_override(Site::CheckoutProbe, &real_text, t));
+    assert!(
+        governor.take_session_override(Site::EnsureRoom, &link.to_string_lossy(), t),
+        "a symlink to it is the same repository"
+    );
+    assert!(
+        governor.take_session_override(Site::PtySpawn, &format!("{real_text}/"), t),
+        "a trailing slash is the same repository"
+    );
+
+    // A path that cannot be resolved falls back to its trimmed spelling.
+    let mut governor = Governor::default();
+    governor.grant_session_override(t);
+    assert!(governor.take_session_override(Site::CheckoutProbe, "/no/such/repo/", t));
+    assert!(governor.take_session_override(Site::EnsureRoom, "/no/such/repo", t));
+    assert!(!governor.take_session_override(Site::PtySpawn, "/no/such/other", t));
+}
+
+#[test]
+fn an_override_nobody_used_expires() {
+    let t = Instant::now();
+    let mut governor = Governor::default();
+    governor.grant_session_override(t);
+    assert!(
+        !governor.take_session_override(Site::CheckoutProbe, "/a", t + SESSION_OVERRIDE_EXPIRY),
+        "a click with no launch does not linger"
+    );
+    governor.grant_session_override(t);
+    assert!(governor.take_session_override(
+        Site::CheckoutProbe,
+        "/a",
+        t + SESSION_OVERRIDE_EXPIRY - SECOND
+    ));
+}
+
+#[test]
+fn the_session_count_is_scanned_once_for_the_calls_of_one_launch() {
+    let t = Instant::now();
+    let mut cache = None;
+    let scans = std::cell::Cell::new(0);
+    let mut scan = || {
+        scans.set(scans.get() + 1);
+        SessionReading::Count(40 + scans.get())
+    };
+    assert_eq!(
+        read_sessions_cached(&mut cache, t, &mut scan),
+        SessionReading::Count(41)
+    );
+    assert_eq!(
+        read_sessions_cached(&mut cache, t + 2 * SECOND, &mut scan),
+        SessionReading::Count(41),
+        "the second and third admit of a launch reuse the count"
+    );
+    assert_eq!(scans.get(), 1);
+    assert_eq!(
+        read_sessions_cached(&mut cache, t + SESSION_COUNT_TTL, &mut scan),
+        SessionReading::Count(42),
+        "a later launch counts again"
+    );
+}
+
+#[test]
+fn an_unreadable_session_count_is_not_cached() {
+    let t = Instant::now();
+    let mut cache = None;
+    let scans = std::cell::Cell::new(0);
+    let mut scan = || {
+        scans.set(scans.get() + 1);
+        if scans.get() == 1 {
+            SessionReading::Unreadable("no process table".into())
+        } else {
+            SessionReading::Count(3)
+        }
+    };
+    assert!(matches!(
+        read_sessions_cached(&mut cache, t, &mut scan),
+        SessionReading::Unreadable(_)
+    ));
+    assert_eq!(
+        read_sessions_cached(&mut cache, t, &mut scan),
+        SessionReading::Count(3)
+    );
+}
+
+#[test]
+fn the_real_counting_function_counts_every_session_and_reports_a_failed_scan() {
+    assert_eq!(count_sessions(Ok(vec![(); 56])), SessionReading::Count(56));
+    assert_eq!(
+        count_sessions::<()>(Ok(Vec::new())),
+        SessionReading::Count(0)
+    );
+    assert_eq!(
+        count_sessions::<()>(Err("table unreadable".into())),
+        SessionReading::Unreadable("table unreadable".into())
+    );
+}
+
+#[test]
+fn the_session_override_does_not_admit_what_pressure_refuses_and_pressure_overrides_do_not_admit_sessions(
+) {
+    let mut token = true;
+    assert!(
+        launch(&critical_report(), 5, &mut token).is_err(),
+        "pressure still refuses"
+    );
+    assert!(token, "and the override was not spent on it");
+
+    // "Admit anyway" for pressure does not lift the session cap.
+    let mut governor = Governor::default();
+    let (_, t) = feed(&mut governor, Instant::now(), vec![input(Level::Normal); 3]);
+    governor.grant_override(t);
+    let report = governor.report(t);
+    assert!(report.override_remaining_s.is_some());
+    let mut none = false;
+    assert!(launch(&report, 60, &mut none).is_err());
+}
+
+#[test]
+fn an_unreadable_session_count_does_not_refuse_on_count_and_says_so() {
+    let admitted = admit_with_sessions(
+        Site::PtySpawn,
+        "/repo",
+        &clear_report(),
+        &SessionReading::Unreadable("the process table could not be read".into()),
+        &HostLoadSessions::default(),
+        &mut |_, _| false,
+    )
+    .unwrap();
+    let warning = admitted.warning.expect("said");
+    assert!(warning.contains("could not be read"), "{warning}");
+    assert!(warning.contains("not refused on count"), "{warning}");
+    // Pressure is still judged on its own.
+    assert!(admit_with_sessions(
+        Site::PtySpawn,
+        "/repo",
+        &critical_report(),
+        &SessionReading::Unreadable("x".into()),
+        &HostLoadSessions::default(),
+        &mut |_, _| false,
+    )
+    .is_err());
+}
+
+#[test]
+fn a_dead_sensor_still_admits_and_the_session_cap_still_applies() {
+    let mut governor = Governor::default();
+    let lost = Input {
+        state: SensorState::Dead,
+        age_ms: Some(700_000),
+        ..input(Level::Critical)
+    };
+    let (seen, t) = feed(&mut governor, Instant::now(), vec![lost; 3]);
+    assert!(seen.verdict.admit);
+    let report = governor.report(t);
+    let mut none = false;
+    assert!(
+        launch(&report, 10, &mut none).is_ok(),
+        "fail open on the sensor, as before"
+    );
+    assert!(
+        launch(&report, 48, &mut none).is_err(),
+        "the count is read by the process scan, not the sensor"
+    );
+    assert!(
+        launch(&report, 30, &mut none).is_ok(),
+        "no memory reading, so no memory-tier rule"
+    );
+}
+
+#[test]
+fn stored_session_caps_keep_defaults_for_what_is_missing_or_unusable() {
+    let caps = HostLoadSessions::from_stored(serde_json::json!({"refuse_at": 60}));
+    assert_eq!(
+        (caps.warn_at, caps.refuse_at, caps.elevated_refuse_above),
+        (36, 60, 24)
+    );
+    let bad = HostLoadSessions::from_stored(serde_json::json!({"warn_at": "many", "refuse_at": 0}));
+    assert_eq!(bad, HostLoadSessions::default());
+    let crossed =
+        HostLoadSessions::from_stored(serde_json::json!({"warn_at": 90, "refuse_at": 40}));
+    assert!(crossed.warn_at <= crossed.refuse_at, "{crossed:?}");
+}

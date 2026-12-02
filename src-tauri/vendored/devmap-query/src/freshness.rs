@@ -58,65 +58,6 @@ const MAX_CONTENT_CACHE_BYTES: u64 = 64 << 20;
 /// while it is hashed.
 const HASH_CHUNK: usize = 1 << 20;
 
-/// Directory (and file) names that are never part of the indexed inventory.
-/// Transcribed from `repo_mapper._GENERATED_DIR_NAMES`.
-///
-/// Both state directory names are appended by [`is_generated_dir_name`] rather
-/// than listed here, so the set can never drift from
-/// [`devmap_extract::paths::STATE_DIR_NAMES`].
-const GENERATED_DIR_NAMES: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    ".gitnexus",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".mypy_cache",
-    ".tox",
-    ".nox",
-    ".venv",
-    "venv",
-    ".virtualenv",
-    "site-packages",
-    "node_modules",
-    "bower_components",
-    ".pnpm-store",
-    ".yarn",
-    ".next",
-    ".nuxt",
-    ".svelte-kit",
-    ".astro",
-    ".parcel-cache",
-    ".turbo",
-    ".gradle",
-    ".idea",
-    ".vscode-test",
-    ".terraform",
-    "coverage",
-    ".coverage",
-    "htmlcov",
-    ".nyc_output",
-    "__snapshots__",
-    ".cache",
-    ".sass-cache",
-    ".eggs",
-    "vendor",
-    "third_party",
-    "Pods",
-    "DerivedData",
-    "Carthage",
-];
-
-/// Binary / archive / artifact suffixes, from `repo_mapper._GENERATED_SUFFIXES`.
-/// Compared against the lowercased file name, as Python does.
-const GENERATED_SUFFIXES: &[&str] = &[
-    ".tgz", ".whl", ".tar.gz", ".tar.bz2", ".tar.xz", ".zip", ".jar", ".war", ".so", ".dylib",
-    ".dll", ".a", ".o", ".obj", ".lib", ".exe", ".class", ".wasm", ".bin", ".dat", ".db",
-    ".sqlite", ".sqlite3", ".pack", ".idx", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
-    ".bmp", ".tiff", ".pdf", ".mp4", ".mov", ".mp3", ".wav", ".woff", ".woff2", ".ttf", ".eot",
-    ".pyd", ".pyo", ".min.js", ".min.css", ".map",
-];
-
 /// `(include_untracked, max_indexed_files)` — `RepoMapper._inventory_limits`.
 ///
 /// Supplied by the caller rather than read from `.devcouncil/config.yaml`: the
@@ -179,7 +120,11 @@ pub struct FreshnessDigests {
     pub generated_head: Option<String>,
     pub indexed_hash: Option<String>,
     pub content_fingerprint: Option<String>,
-    /// Why the digests are absent, when they are. Empty when they were computed.
+    /// When the inventory exceeded `max_indexed_files`, the uncapped file
+    /// count. Any capped digest is incomplete and must never be read as fresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_capped_from: Option<usize>,
+    /// Why the digests are absent, or why a capped inventory cannot prove freshness.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unavailable_reason: String,
 }
@@ -228,63 +173,16 @@ pub fn git_head_with_program(program: &OsStr, root: &Path) -> String {
     }
 }
 
-/// `RepoMapper._is_runtime_or_generated_file`.
+/// Whether `path` is excluded from the indexable inventory.
 ///
-/// The membership test runs over *every* path segment including the file name,
-/// as Python's `set(normalized.split("/"))` does — a file literally named
-/// `vendor` is excluded, and that is deliberate rather than incidental, because
-/// the two sides have to agree on it.
-/// True for a path segment that names a generated directory.
-///
-/// The state directories are folded in here rather than listed in
-/// [`GENERATED_DIR_NAMES`] so that adding or renaming one is a single edit in
-/// `devmap_extract::paths`. Both names are excluded at once: a repository
-/// mid-migration has both, and fingerprinting either would make the content
-/// digest depend on the size of the store it is meant to describe.
-fn is_generated_dir_name(part: &str) -> bool {
-    GENERATED_DIR_NAMES.contains(&part) || devmap_extract::paths::is_state_dir_name(part)
-}
-
-///
-/// A name discovery refuses to key is excluded too, through the same
-/// [`devmap_extract::repo_relative_key`] the walk uses: on Unix `src/a\b.py` is
-/// one file name that discovery refuses rather than fold onto the real
-/// `src/a/b.py`, so the map never covers it and the inventory must not count
-/// it. Folding it here instead kept it as indexable source under the real
-/// file's spelling.
+/// Delegates directly to `devmap_extract::repo_relative_key` and
+/// `devmap_extract::languages::is_indexable_source` so freshness and discovery
+/// cannot drift on `vendor/`, `tmp`/`temp`, generated suffixes, or state dirs.
 pub fn is_runtime_or_generated_file(path: &str) -> bool {
     let Ok(normalized) = devmap_extract::repo_relative_key(path) else {
         return true;
     };
-    let name = normalized.rsplit('/').next().unwrap_or("");
-    let lower_name = name.to_lowercase();
-
-    if normalized.split('/').any(|part| part == "__pycache__") || normalized.ends_with(".pyc") {
-        return true;
-    }
-    if normalized.split('/').any(is_generated_dir_name) {
-        return true;
-    }
-    // `dist`/`build` are only generated at the top level; a source directory
-    // literally named `build` (e.g. `src/…/graph/build`) must not be dropped,
-    // so these stay prefix checks rather than segment ones.
-    if normalized.starts_with("dist/")
-        || normalized.starts_with("build/")
-        || normalized.starts_with("out/")
-        || normalized.starts_with("target/")
-    {
-        return true;
-    }
-    if GENERATED_SUFFIXES
-        .iter()
-        .any(|suffix| lower_name.ends_with(suffix))
-    {
-        return true;
-    }
-    if name.starts_with("tmp") || name.starts_with("temp") || name.starts_with(".tmp") {
-        return true;
-    }
-    name.ends_with('~')
+    !devmap_extract::languages::is_indexable_source(&normalized)
 }
 
 pub(crate) fn ls_files(
@@ -371,12 +269,16 @@ pub(crate) fn ls_files(
 /// [`NotRepoRelative`]: devmap_extract::CacheVerdict::NotRepoRelative
 fn keep_indexable(
     root: &Path,
+    policy: &devmap_extract::PathPolicy,
     caches: &mut devmap_extract::CacheDirectoryCache,
     paths: Vec<String>,
 ) -> Result<Vec<String>, String> {
     let mut kept = Vec::new();
     for path in paths {
-        if is_runtime_or_generated_file(&path) {
+        let Ok(normalized) = devmap_extract::repo_relative_key(&path) else {
+            continue;
+        };
+        if !policy.evaluate(&normalized).is_indexable() {
             continue;
         }
         match caches.tagged_ancestor(root, &path) {
@@ -431,8 +333,9 @@ pub fn inventory_with_program(program: &OsStr, root: &Path, limits: InventoryLim
     // `open` per *distinct directory* rather than one per path, and it stops at
     // the first tagged prefix — so a cache directory holding 50,000 files is
     // opened once and its contents are never probed at all.
+    let policy = devmap_extract::PathPolicy::for_root(root);
     let mut caches = devmap_extract::CacheDirectoryCache::default();
-    let mut keep = |paths: Vec<String>| keep_indexable(root, &mut caches, paths);
+    let mut keep = |paths: Vec<String>| keep_indexable(root, &policy, &mut caches, paths);
 
     let tracked = match ls_files(program, root, &["--cached"]).and_then(&mut keep) {
         Ok(paths) => paths,
@@ -625,10 +528,22 @@ pub fn content_fingerprint(root: &Path, files: &[String], persist_cache: bool) -
     format!("{CONTENT_SCHEME}:{}", sha1_hex(lines.join("\n").as_bytes()))
 }
 
+/// Content fingerprint computed directly from a persisted generation's stored
+/// `(path, content_hash)` table (`generation_files JOIN paths`).
+pub fn generation_content_fingerprint(file_hashes: &BTreeMap<String, u64>) -> String {
+    let lines: Vec<String> = file_hashes
+        .iter()
+        .map(|(rel, hash)| format!("{rel}\0{hash:016x}"))
+        .collect();
+    format!("{CONTENT_SCHEME}:{}", sha1_hex(lines.join("\n").as_bytes()))
+}
+
 /// All three digests from one snapshot of the tree.
 ///
 /// One snapshot on purpose: a field written by one rule and read by another is
 /// worse than none at all, because it can read fresh when it is not.
+/// A capped inventory records `inventory_capped_from` and a non-empty
+/// `unavailable_reason` so a partial snapshot is never reported as fresh.
 pub fn compute(root: &Path, limits: InventoryLimits, persist_cache: bool) -> FreshnessDigests {
     let inventory = inventory(root, limits);
     match &inventory.source {
@@ -636,12 +551,62 @@ pub fn compute(root: &Path, limits: InventoryLimits, persist_cache: bool) -> Fre
             unavailable_reason: format!("git file inventory unavailable: {reason}"),
             ..Default::default()
         },
-        InventorySource::Git => FreshnessDigests {
-            generated_head: Some(git_head(root)).filter(|head| !head.is_empty()),
-            indexed_hash: Some(files_fingerprint(&inventory.files)),
-            content_fingerprint: Some(content_fingerprint(root, &inventory.files, persist_cache)),
-            unavailable_reason: String::new(),
-        },
+        InventorySource::Git => {
+            let unavailable_reason = inventory
+                .capped_from
+                .map(|total| {
+                    format!(
+                        "inventory capped at {} of {total} files; a partial fingerprint is never fresh",
+                        inventory.files.len()
+                    )
+                })
+                .unwrap_or_default();
+            FreshnessDigests {
+                generated_head: Some(git_head(root)).filter(|head| !head.is_empty()),
+                indexed_hash: Some(files_fingerprint(&inventory.files)),
+                content_fingerprint: Some(content_fingerprint(
+                    root,
+                    &inventory.files,
+                    persist_cache,
+                )),
+                inventory_capped_from: inventory.capped_from,
+                unavailable_reason,
+            }
+        }
+    }
+}
+
+/// Freshness digests derived from the generation's own persisted file table
+/// (`stored path + content_hash`), rather than re-walking git with independent
+/// exclusion rules.
+pub fn compute_from_generation(
+    root: &Path,
+    file_hashes: &BTreeMap<String, u64>,
+    limits: InventoryLimits,
+) -> FreshnessDigests {
+    let max_files = limits.max_indexed_files.max(1);
+    let total = file_hashes.len();
+    let inventory_capped_from = (total > max_files).then_some(total);
+    let kept: BTreeMap<String, u64> = file_hashes
+        .iter()
+        .take(max_files)
+        .map(|(path, hash)| (path.clone(), *hash))
+        .collect();
+    let paths: Vec<String> = kept.keys().cloned().collect();
+    let unavailable_reason = inventory_capped_from
+        .map(|uncapped| {
+            format!(
+                "inventory capped at {} of {uncapped} files; a partial fingerprint is never fresh",
+                paths.len()
+            )
+        })
+        .unwrap_or_default();
+    FreshnessDigests {
+        generated_head: Some(git_head(root)).filter(|head| !head.is_empty()),
+        indexed_hash: Some(files_fingerprint(&paths)),
+        content_fingerprint: Some(generation_content_fingerprint(&kept)),
+        inventory_capped_from,
+        unavailable_reason,
     }
 }
 
@@ -650,7 +615,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generated_paths_are_excluded_the_way_python_excludes_them() {
+    fn generated_paths_delegate_to_discovery_indexability() {
         for path in [
             "src/__pycache__/x.pyc",
             "a/b.pyc",
@@ -659,16 +624,12 @@ mod tests {
             "dist/bundle.js",
             "build/out.o",
             "target/release/devmap",
-            "out/x.ts",
+            "vendor/grammars/cobol/parser.c",
+            "vendor/blob.bin",
             "assets/logo.PNG",
-            "web/app.min.js",
-            "src/tmpfile.py",
-            "src/temp_thing.py",
-            "src/backup.py~",
-            // The file name is a path segment too: `set(split("/"))` in Python
-            // includes it, so a file called `vendor` is excluded.
-            "third_party/x.py",
-            "src/vendor",
+            ".devmap/codeintel/devmap.sqlite",
+            ".devcouncil/repo_map.json",
+            "src/graph/build/x.py",
         ] {
             assert!(
                 is_runtime_or_generated_file(path),
@@ -678,15 +639,56 @@ mod tests {
         for path in [
             "src/devcouncil/indexing/graph/build.py",
             "rust/devmap-query/src/freshness.rs",
-            // `build`/`dist`/`out`/`target` only count at the top level.
-            "src/graph/build/x.py",
-            "pkg/dist/index.ts",
-            "uv.lock",
-            "Cargo.lock",
-            "README.md",
+            "vendor/lib.go",
+            "src/tmpfile.py",
+            "src/temp_thing.py",
         ] {
             assert!(!is_runtime_or_generated_file(path), "{path} must be kept");
         }
+    }
+
+    #[test]
+    fn compute_from_generation_uses_file_table_and_marks_capped_inventory_not_fresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-gen-freshness-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut table = BTreeMap::new();
+        table.insert("src/a.py".to_string(), 101u64);
+        table.insert("vendor/lib.go".to_string(), 202u64);
+
+        let base = compute_from_generation(&dir, &table, InventoryLimits::default());
+        assert_eq!(base.inventory_capped_from, None);
+        assert!(base.unavailable_reason.is_empty());
+
+        let mut modified_vendor = table.clone();
+        modified_vendor.insert("vendor/lib.go".to_string(), 303u64);
+        let moved = compute_from_generation(&dir, &modified_vendor, InventoryLimits::default());
+        assert_eq!(moved.indexed_hash, base.indexed_hash);
+        assert_ne!(moved.content_fingerprint, base.content_fingerprint);
+
+        let capped = compute_from_generation(
+            &dir,
+            &table,
+            InventoryLimits {
+                include_untracked: true,
+                max_indexed_files: 1,
+            },
+        );
+        assert_eq!(capped.inventory_capped_from, Some(2));
+        assert!(
+            capped.unavailable_reason.contains("capped"),
+            "{}",
+            capped.unavailable_reason
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// On Unix `\` is a byte of a name, so `src\a.py` is one file at the root

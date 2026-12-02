@@ -1003,6 +1003,14 @@ impl EpochHandshakeReplayGuard {
     /// [`ProtocolError::ReplayDetected`] before running DH; records fresh hashes
     /// with bounded FIFO eviction.
     pub fn check_and_record(&mut self, host_epoch: u64, msg1: &[u8]) -> Result<()> {
+        self.check(host_epoch, msg1)?;
+        self.record(msg1);
+        Ok(())
+    }
+
+    /// The refusal half of [`Self::check_and_record`]: fails on an epoch mismatch
+    /// or a digest already recorded, and records nothing.
+    pub fn check(&self, host_epoch: u64, msg1: &[u8]) -> Result<()> {
         if host_epoch != self.host_epoch {
             return Err(ProtocolError::InvalidInput(format!(
                 "handshake replay guard epoch mismatch: expected {}, got {host_epoch}",
@@ -1016,6 +1024,17 @@ impl EpochHandshakeReplayGuard {
                 high_water: 0,
             });
         }
+        Ok(())
+    }
+
+    /// Records `msg1` with bounded FIFO eviction. Call it only for a msg1 that
+    /// authenticated: a frame that fails the Noise read must not be recorded, or
+    /// junk frames could evict genuine digests and let a captured msg1 replay.
+    pub fn record(&mut self, msg1: &[u8]) {
+        let digest: [u8; 32] = Sha256::digest(msg1).into();
+        if self.seen.contains(&digest) {
+            return;
+        }
         if self.order.len() >= self.capacity {
             if let Some(evicted) = self.order.pop_front() {
                 self.seen.remove(&evicted);
@@ -1023,7 +1042,6 @@ impl EpochHandshakeReplayGuard {
         }
         self.seen.insert(digest);
         self.order.push_back(digest);
-        Ok(())
     }
 }
 
@@ -1130,6 +1148,11 @@ pub struct NoiseHandshake {
     stream_id: String,
     host_epoch: u64,
     is_initiator: bool,
+    /// Set by the first failed read or write. A failed handshake is never
+    /// resumed: `snow` before 0.10.2 rolls back the symmetric state on a bad
+    /// message but not the cipher key (RUSTSEC-2026-0626), so a state that saw
+    /// a tampered message must not process another one.
+    failed: bool,
 }
 
 impl NoiseHandshake {
@@ -1180,6 +1203,7 @@ impl NoiseHandshake {
             stream_id: stream_id.to_string(),
             host_epoch,
             is_initiator: true,
+            failed: false,
         })
     }
 
@@ -1229,6 +1253,7 @@ impl NoiseHandshake {
             stream_id: stream_id.to_string(),
             host_epoch,
             is_initiator: false,
+            failed: false,
         })
     }
 
@@ -1238,12 +1263,20 @@ impl NoiseHandshake {
     /// Enforces `payload.is_empty()`: Noise `IK` msg1 has weak forward secrecy and is
     /// replayable, so zero application data or secrets may be placed in handshake messages.
     pub fn write_message(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
+        // Refused before the Noise state is touched, so the handshake stays usable.
         if !payload.is_empty() {
             return Err(ProtocolError::InvalidInput(
                 "Noise IK handshake payloads must be empty (send application data only after into_transport)"
                     .to_string(),
             ));
         }
+        self.refuse_after_failure()?;
+        let result = self.write_message_inner();
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn write_message_inner(&mut self) -> Result<Vec<u8>> {
         let mut out = vec![0u8; 256];
         let n = self
             .state
@@ -1256,11 +1289,30 @@ impl NoiseHandshake {
     /// Reads an incoming Noise `IK` handshake message, enforces an empty handshake payload,
     /// and verifies the remote static key pin as soon as it becomes available.
     pub fn read_message(&mut self, message: &[u8]) -> Result<Vec<u8>> {
+        // Refused before the Noise state is touched, so the handshake stays usable.
         if message.len() > 256 {
             return Err(ProtocolError::TooLarge(
                 "Noise IK empty-payload handshake message exceeds 256 bytes".to_string(),
             ));
         }
+        self.refuse_after_failure()?;
+        let result = self.read_message_inner(message);
+        self.failed |= result.is_err();
+        result
+    }
+
+    /// A handshake that has failed once is finished: the caller starts a new
+    /// one (a fresh state and a fresh ephemeral key) instead of retrying.
+    fn refuse_after_failure(&self) -> Result<()> {
+        if self.failed {
+            return Err(ProtocolError::Noise(
+                "this Noise handshake already failed; start a new handshake".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_message_inner(&mut self, message: &[u8]) -> Result<Vec<u8>> {
         let mut out = vec![0u8; message.len()];
         let n = self
             .state
@@ -1292,8 +1344,10 @@ impl NoiseHandshake {
         message: &[u8],
         guard: &mut EpochHandshakeReplayGuard,
     ) -> Result<Vec<u8>> {
-        guard.check_and_record(self.host_epoch, message)?;
-        self.read_message(message)
+        guard.check(self.host_epoch, message)?;
+        let payload = self.read_message(message)?;
+        guard.record(message);
+        Ok(payload)
     }
 
     /// True once both Noise `IK` messages have been exchanged.
@@ -1304,6 +1358,7 @@ impl NoiseHandshake {
     /// Transitions a completed handshake into an authenticated [`TunnelSession`] with
     /// per-direction monotonic send counters and a 1024-bit sliding replay window.
     pub fn into_transport(self) -> Result<TunnelSession> {
+        self.refuse_after_failure()?;
         if !self.state.is_handshake_finished() {
             return Err(ProtocolError::Noise(
                 "cannot enter transport mode before handshake finishes".to_string(),

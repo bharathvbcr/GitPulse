@@ -1,11 +1,95 @@
 /**
- * Wire types for the Agent Coordination Bus and Vespin-modeled Agent Inbox IPC surface.
+ * Wire types for the Agent Coordination Bus, Agent Inbox, Structured Handoffs,
+ * and Claim Transfers IPC surfaces.
  *
  * Checked bidirectionally against Rust serde definitions by `scripts/check-coverage-types.mjs`:
- * - `src-tauri/src/engine/agent_bus.rs`: `AgentLaneClaim`, `AgentBusMessage`, `AgentInboxThread`
- * - `src-tauri/src/commands/worktrees.rs`: `InboxSnapshot`, `InboxMessageReceipt`
+ * - `src-tauri/src/engine/agent_bus.rs`: `AgentLaneClaim`, `AgentBusMessage`, `AgentInboxThread`,
+ *   `PeerCapabilities`, `ReconciledPeer`, `AgentWorkHandoff`, `ClaimTransferResult`
+ * - `src-tauri/src/commands/worktrees.rs`: `InboxSnapshot`, `InboxMessageReceipt`,
+ *   `AgentPeersSnapshot`, `AgentHandoffReceipt`
  * - `src-tauri/src/workbench.rs`: `InboxDecomposeSubtask`, `InboxDecomposeReceipt`
  */
+
+export type HandoffStatus =
+  | "offered"
+  | "accepted"
+  | "declined"
+  | "in_progress"
+  | "blocked"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface PeerCapabilities {
+  supports_idle_wake: boolean;
+  ungated: boolean;
+  gating_label?: string;
+  idle_wake_label?: string;
+  max_continuations?: number;
+}
+
+export interface ReconciledPeer {
+  peer_id: string;
+  provider: string;
+  surface: string;
+  provider_session_id?: string;
+  terminal_session_id?: string;
+  run_id?: string;
+  worktree_path: string;
+  branch?: string;
+  role?: string;
+  turn_state: string;
+  auto_wake: boolean;
+  pid?: number;
+  proc_start_ns?: number;
+  proc_identity?: string;
+  transcript_path?: string;
+  updated_at_ms: number;
+  capabilities?: PeerCapabilities;
+  skills?: string[];
+  status_note?: string;
+  model?: string;
+  availability?: string;
+  current_task_id?: string;
+  current_task_summary?: string;
+  workspace_paths?: string[];
+  artifact_dir?: string;
+  liveness: "live" | "resumable" | "exited" | "unknown" | string;
+  liveness_reason?: string;
+}
+
+export interface AgentWorkHandoff {
+  handoff_id: string;
+  title: string;
+  summary: string;
+  from_peer: string;
+  to_peer: string;
+  status: HandoffStatus;
+  worktree_path?: string;
+  branch?: string;
+  base_commit?: string;
+  head_commit?: string;
+  files: string[];
+  symbols: string[];
+  acceptance: string[];
+  verification_commands: string[];
+  steps?: string[];
+  notes?: string;
+  work_ref?: string;
+  work_oid?: string;
+  task_id?: string;
+  result_summary?: string;
+  closed_by?: "agent_result" | "person" | "agent_transition";
+  verified?: boolean;
+  commits_ahead?: number;
+  transfer_claims: boolean;
+  dirty_files_warning?: string[];
+  created_at_ms: number;
+  updated_at_ms: number;
+  expires_at_ms?: number;
+  thread_key: string;
+  seq: number;
+}
 
 export interface AgentLaneClaim {
   agent_id: string;
@@ -18,7 +102,22 @@ export interface AgentLaneClaim {
   expires_at_ms?: number;
   owner_pid?: number;
   owner_proc_start_ns?: number;
+  owner_proc_identity?: string;
   session_id?: string;
+}
+
+export interface ClaimTransferResult {
+  ok: boolean;
+  from_peer: string;
+  to_peer: string;
+  transferred_files: string[];
+  transferred_symbols: string[];
+  from_worktree?: string;
+  to_worktree?: string;
+  dirty_files_warning: string[];
+  file_claims_updated: number;
+  from_lane_remaining?: AgentLaneClaim;
+  to_lane: AgentLaneClaim;
 }
 
 export interface AgentBusMessage {
@@ -55,7 +154,33 @@ export interface InboxSnapshot {
   repo_path: string;
   threads: AgentInboxThread[];
   lanes: AgentLaneClaim[];
+  /** The default listing: exited, dormant and day-old resumable sessions are counted in `peers_hidden`. */
+  peers?: ReconciledPeer[];
+  peers_hidden?: HiddenPeerCounts;
+  handoffs?: AgentWorkHandoff[];
   total: number;
+}
+
+/** How many peers the default listing left out, by why (Rust `HiddenPeerCounts`). */
+export interface HiddenPeerCounts {
+  exited: number;
+  dormant: number;
+  stale_resumable: number;
+}
+
+export interface AgentPeersSnapshot {
+  ok: boolean;
+  repo_path: string;
+  peers: ReconciledPeer[];
+  peers_hidden?: HiddenPeerCounts;
+  handoffs: AgentWorkHandoff[];
+}
+
+export interface AgentHandoffReceipt {
+  ok: boolean;
+  handoff?: AgentWorkHandoff;
+  handoffs: AgentWorkHandoff[];
+  message?: AgentBusMessage;
 }
 
 export interface InboxMessageReceipt {

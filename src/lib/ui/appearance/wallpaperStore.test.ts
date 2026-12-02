@@ -100,3 +100,57 @@ describe("fitWithin", () => {
     expect(fitWithin(100_000, 1)).toEqual({ width: MAX_WALLPAPER_EDGE, height: 1 });
   });
 });
+
+describe("IndexedDB downgrade safety", () => {
+  it("reports a downgrade-safe message on VersionError without deleting the database", async () => {
+    const { vi } = await import("vitest");
+    const { get } = await import("svelte/store");
+    const restoreWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const restoreIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+    const deleteCalled = vi.fn();
+    try {
+      Object.defineProperty(globalThis, "window", {
+        value: {},
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "indexedDB", {
+        value: {
+          deleteDatabase: deleteCalled,
+          open: () => {
+            const req: Record<string, unknown> = {
+              error: Object.assign(new Error("The requested version (1) is less than the existing version (2)."), {
+                name: "VersionError",
+              }),
+              onerror: null,
+              onsuccess: null,
+              onupgradeneeded: null,
+              onblocked: null,
+            };
+            queueMicrotask(() => {
+              if (typeof req.onerror === "function") (req.onerror as () => void)();
+            });
+            return req;
+          },
+        },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      const mod = await import("./wallpaperStore");
+      await mod.loadWallpaper();
+      const state = get(mod.customWallpaper);
+      expect(state.status).toBe("unavailable");
+      if (state.status === "unavailable") {
+        expect(state.reason).toContain("newer version of Waylode");
+      }
+      expect(deleteCalled).not.toHaveBeenCalled();
+    } finally {
+      if (restoreWindow) Object.defineProperty(globalThis, "window", restoreWindow);
+      else Reflect.deleteProperty(globalThis, "window");
+      if (restoreIdb) Object.defineProperty(globalThis, "indexedDB", restoreIdb);
+      else Reflect.deleteProperty(globalThis, "indexedDB");
+      vi.resetModules();
+    }
+  });
+});

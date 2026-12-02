@@ -515,6 +515,10 @@ pub struct TextRange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiscoverySkipReason {
     NonSource,
+    /// Excluded by index policy (`PathPolicy`), naming the active rule.
+    ExcludedByPolicy {
+        rule: String,
+    },
     Oversized {
         bytes: u64,
         limit: u64,
@@ -548,6 +552,9 @@ impl std::fmt::Display for DiscoverySkipReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DiscoverySkipReason::NonSource => write!(f, "not an indexable source path"),
+            DiscoverySkipReason::ExcludedByPolicy { rule } => {
+                write!(f, "excluded by policy ({rule})")
+            }
             DiscoverySkipReason::Oversized { bytes, limit } => write!(
                 f,
                 "{bytes} bytes exceeds the {limit} byte source ceiling, so extraction \
@@ -595,7 +602,9 @@ impl DiscoverySkipReason {
             // and charged to the dead-code pass only where the file could have
             // held calls. Folding it back into "an ordinary skip" is how a
             // 1.7 MB generated caller vanished with `status` reporting fresh.
-            DiscoverySkipReason::NonSource | DiscoverySkipReason::Oversized { .. } => false,
+            DiscoverySkipReason::NonSource
+            | DiscoverySkipReason::ExcludedByPolicy { .. }
+            | DiscoverySkipReason::Oversized { .. } => false,
             DiscoverySkipReason::NonUtf8Path | DiscoverySkipReason::Unreadable { .. } => true,
             // A refusal, not an ordinary pass-over: unlike a symlink to a file
             // inside the tree — which the walk reaches under its real name
@@ -616,6 +625,14 @@ impl DiscoverySkipReason {
     pub fn over_limit(&self) -> Option<(u64, u64)> {
         match self {
             DiscoverySkipReason::Oversized { bytes, limit } => Some((*bytes, *limit)),
+            _ => None,
+        }
+    }
+
+    /// The policy rule name when discovery skipped this path by policy.
+    pub fn excluded_by_policy(&self) -> Option<&str> {
+        match self {
+            DiscoverySkipReason::ExcludedByPolicy { rule } => Some(rule.as_str()),
             _ => None,
         }
     }
@@ -678,6 +695,14 @@ impl DiscoveryReport {
                 .over_limit()
                 .map(|(bytes, limit)| (path, bytes, limit))
         })
+    }
+
+    /// Paths skipped by index policy, with the active rule name, in discovery
+    /// order.
+    pub fn excluded_by_policy(&self) -> impl Iterator<Item = (&String, &str)> {
+        self.skipped_paths
+            .iter()
+            .filter_map(|(path, reason)| reason.excluded_by_policy().map(|rule| (path, rule)))
     }
 }
 
@@ -748,6 +773,73 @@ pub enum ParseOutcome {
     Skipped {
         reason: String,
     },
+}
+
+impl ParseOutcome {
+    /// Whether this file's symbol list may be missing a declaration the source
+    /// makes: a `Partial` parse with an error region of nonzero width that
+    /// holds a name (a region in `nameless_ranges` cannot, and a zero-width
+    /// `MISSING` token consumed nothing), or an outcome whose symbols were not
+    /// parsed at all (`Failed`, `Fallback`, `Skipped`).
+    ///
+    /// The question a resolver asks before it explains a miss by absence: "no
+    /// symbol carries this name" is evidence only where every declaration was
+    /// read.
+    pub fn may_have_lost_declarations(&self) -> bool {
+        match self {
+            ParseOutcome::Clean => false,
+            ParseOutcome::Partial {
+                error_ranges,
+                nameless_ranges,
+            } => error_ranges
+                .iter()
+                .any(|range| range.end_byte > range.start_byte && !nameless_ranges.contains(range)),
+            ParseOutcome::Failed { .. }
+            | ParseOutcome::Fallback { .. }
+            | ParseOutcome::Skipped { .. } => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod parse_outcome_tests {
+    use super::{ParseOutcome, TextRange};
+
+    fn range(start_byte: usize, end_byte: usize) -> TextRange {
+        TextRange {
+            start_byte,
+            end_byte,
+        }
+    }
+
+    #[test]
+    fn only_a_named_region_or_an_unparsed_file_may_have_lost_a_declaration() {
+        let partial = |errors: Vec<TextRange>, nameless: Vec<TextRange>| ParseOutcome::Partial {
+            error_ranges: errors,
+            nameless_ranges: nameless,
+        };
+        assert!(!ParseOutcome::Clean.may_have_lost_declarations());
+        assert!(
+            !partial(vec![range(4, 4)], vec![]).may_have_lost_declarations(),
+            "a zero-width MISSING token consumed nothing"
+        );
+        assert!(
+            !partial(vec![range(4, 6)], vec![range(4, 6)]).may_have_lost_declarations(),
+            "a region with no identifier character cannot hold a declaration"
+        );
+        assert!(partial(vec![range(4, 6)], vec![]).may_have_lost_declarations());
+        assert!(
+            partial(vec![range(1, 2), range(4, 9)], vec![range(1, 2)]).may_have_lost_declarations(),
+            "one named region is enough"
+        );
+        for unparsed in [
+            ParseOutcome::Failed { reason: "x".into() },
+            ParseOutcome::Fallback { reason: "x".into() },
+            ParseOutcome::Skipped { reason: "x".into() },
+        ] {
+            assert!(unparsed.may_have_lost_declarations(), "{unparsed:?}");
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1224,6 +1316,16 @@ pub struct ExtractedRoute {
     /// `None`, which is the truth about it.
     #[serde(default)]
     pub middleware: Option<Vec<ExtractedMiddleware>>,
+    /// The handler is a function literal written at the registration — Go's
+    /// `mux.HandleFunc("/x", func(w http.ResponseWriter, r *http.Request) {…})`
+    /// — so `handler_name` is empty and there is no symbol of its own to name.
+    /// Its body is the enclosing function's code, the same folding every call
+    /// inside it already gets, so the resolver names that function as the
+    /// handler. `false` for a named handler, for a wrapping call, and for every
+    /// producer that does not set it (`serde(default)` reads an older
+    /// extraction that way).
+    #[serde(default)]
+    pub handler_inline: bool,
 }
 
 /// One piece of middleware a route runs through.
@@ -1772,7 +1874,11 @@ pub struct RustMacroFacts {
 /// meets a lower number must not trust the absence of anything in them. The
 /// comparison is `>=`, so a resolver that meets a *higher* number trusts the
 /// facts as they are: a downgraded binary reads facts newer than it understands.
-pub const RUST_MACRO_FACTS_VERSION: u32 = 1;
+///
+/// v2 adds [`RustScopeFacts::method_impls`], [`RustScopeFacts::cfg_attr_spans`],
+/// and `cfg_spans` coverage for `struct_item` / `enum_item` / `trait_item` /
+/// `type_item`.
+pub const RUST_MACRO_FACTS_VERSION: u32 = 2;
 
 /// The module a Rust `mod` declaration names, read from the declaration's own
 /// text (`ExtractedImport::raw_import`, which for a `mod_item` is the whole item
@@ -1858,6 +1964,42 @@ mod rust_mod_declaration_name_tests {
     }
 }
 
+/// Which kind of block a Rust method is written in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RustImplKind {
+    /// `impl Type { fn f() }`.
+    Inherent,
+    /// `impl Trait for Type { fn f() }`.
+    TraitImpl {
+        /// The trait path as written (`Make`, `crate::m::Make`), generics stripped.
+        trait_path: String,
+    },
+    /// `trait Trait { fn f(); }`, with or without a default body.
+    TraitDecl,
+}
+
+/// One method of an `impl` or `trait` block, for telling inherent methods
+/// apart from trait implementations and trait declarations (`R-inherent`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RustMethodImpl {
+    /// The block's owner aligned with `enclosing_type_name`: the `impl`'s type
+    /// (generics stripped, e.g. `Store` or `m::Store`), the trait's name for a
+    /// `trait` block, or `fn_name.Type` for a function-local type.
+    pub owner: String,
+    pub method_name: String,
+    pub kind: RustImplKind,
+    /// The inline module path (`outer::inner`) holding the block; empty for
+    /// the file module or a function-local block.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub module: String,
+    /// True when an inherent `impl` carries generic type arguments on its self
+    /// type (`impl Foo<u8>`), distinguishing separate specializations from
+    /// plain repeated/cfg blocks (`impl Resolver`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub specialized: bool,
+    pub span: TextRange,
+}
+
 /// Rust facts the symbol table cannot carry. See [`Extraction::rust_scope_facts`].
 ///
 /// The extractor files an inline module's items, and the items of a function
@@ -1879,11 +2021,25 @@ pub struct RustScopeFacts {
     /// attribute: two bodies of one method that both sit in such spans are
     /// alternatives, not two impls.
     pub cfg_spans: Vec<(usize, usize)>,
+    /// Spans of the functions, impl blocks, modules and `use` items carrying
+    /// `#[cfg_attr(..)]` directly above them, kept separate from `cfg_spans`
+    /// so `#[cfg_attr]` does not gate `R-cfg` while macro-rebinding checks
+    /// continue to observe it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cfg_attr_spans: Vec<(usize, usize)>,
     /// The macros invoked in item or statement position and the ones defined.
     /// `None` is "not recorded" (a payload written before they were), which a
     /// reader must treat as unknown, never as "no macros".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macros: Option<RustMacroFacts>,
+    /// Every method written in an `impl` or `trait` block, carrying whether it
+    /// belongs to an inherent impl, a trait impl, or a trait declaration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_impls: Vec<RustMethodImpl>,
+    /// `(call start byte, spent_supers)` for `super::..` call receivers inside
+    /// inline modules whose leading `super`s were absorbed into `self::..`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absorbed_super_sites: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2152,6 +2308,260 @@ pub struct Extraction {
     /// Sorted and deduplicated; empty for every other language.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_dispatch: Vec<DynamicDispatch>,
+    /// Qualified names of C/C++/ObjC/CUDA file-private `static` free functions
+    /// defined in non-header translation units (internal linkage).
+    ///
+    /// Kept separate from `ExtractedSymbol::is_exported` because C-family
+    /// `is_exported` intentionally returns `false` for non-`static` definitions
+    /// in implementation files so dead-code analysis can inspect them. Header
+    /// `static` / `static inline` definitions are excluded because `#include`
+    /// callers legitimately call them across files, and C++ `static` class
+    /// methods (`owner.is_some()`) have external linkage. Sorted and
+    /// deduplicated; empty for every other language.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tu_private_statics: Vec<String>,
+    /// Extracted Java-only semantic facts used by the Java route verdict
+    /// (`docs/devmap/design/cstyle-import-using-lookup-rules.md`, §10.2–§10.3).
+    ///
+    /// Presence of `Some(_)` is also the capability marker proving that
+    /// `TypeQualifier` extraction, scoped type parameters, qualified type
+    /// spellings, constructor type spans, anonymous-subclass heritage, and
+    /// `private` member tracking ran for this Java file. Pre-Track-B payloads
+    /// deserialize as `None` and fail closed on qualified types rather than
+    /// falling through to `SamePackage 1.00`. Empty (`None`) for all other
+    /// languages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_facts: Option<JavaFacts>,
+    /// C++ `using` declarations, `using namespace` directives, and
+    /// `namespace alias = ...` definitions extracted for this file (M2).
+    ///
+    /// Sorted and capped at [`MAX_CPP_USINGS_PER_FILE`]; empty for non-C++
+    /// files and pre-M2 payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpp_usings: Vec<CppUsingFact>,
+    /// C++ `namespace` block spans and canonical paths in this file (M3).
+    ///
+    /// Sorted and capped at [`MAX_CPP_NAMESPACE_SCOPES_PER_FILE`]; empty for
+    /// non-C++ files and pre-M2 payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpp_namespace_scopes: Vec<CppNamespaceScope>,
+    /// Capability marker set to `true` when the C++ `using`/namespace extractor
+    /// completed for this file. Pre-M2 serialized payloads deserialize this as
+    /// `false`, telling the resolver to fail closed (`Unmodelled`) rather than
+    /// assume the file has zero `using` declarations or directives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpp_using_extracted: bool,
+    /// C# `using`, `using static`, `using Alias = ...`, and `global using`
+    /// directives extracted for this file (`ft-b9d21ab4` C# slice).
+    ///
+    /// Sorted and capped at [`MAX_CSHARP_USINGS_PER_FILE`]; empty for non-C#
+    /// files and pre-extraction payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub csharp_usings: Vec<CSharpUsingFact>,
+    /// C# `namespace` (`namespace_declaration` and
+    /// `file_scoped_namespace_declaration`) spans and dotted paths in this file.
+    ///
+    /// Sorted and capped at [`MAX_CSHARP_NAMESPACE_SCOPES_PER_FILE`]; empty for
+    /// non-C# files and pre-extraction payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub csharp_namespace_scopes: Vec<CSharpNamespaceScope>,
+    /// Capability marker set to `true` when the C# `using`/namespace extractor
+    /// completed for this file. Pre-extraction payloads deserialize this as
+    /// `false`, telling the resolver to fail closed (`Unmodelled`) rather than
+    /// assume the file has zero `using` directives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub csharp_using_extracted: bool,
+}
+
+/// Cap on each side-table vector in [`JavaFacts`], matching the per-file
+/// boundedness of the other side tables on [`Extraction`].
+pub const MAX_JAVA_FACTS_PER_FILE: usize = 4096;
+
+/// One segment of a written Java qualified type (`scoped_type_identifier`),
+/// recording the leaf segment's byte span and the normalized dotted spelling
+/// up to and including that segment (stripping generic type arguments and
+/// type-use annotations: `AAClass<String>.BBClass` -> `"AAClass.BBClass"`,
+/// `Range.@Nullable Spans` -> `"Range.Spans"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JavaQualifiedType {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub spelling: String,
+}
+
+/// A Java type parameter bound by an enclosing class, interface, record, enum,
+/// constructor, or method declaration (`scope_start..scope_end`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JavaTypeParam {
+    pub scope_start: usize,
+    pub scope_end: usize,
+    pub name: String,
+}
+
+/// The byte span of the constructed `type` node (strictly before `(`) for a
+/// Java `object_creation_expression`, keyed by the expression's own span.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JavaCtorTypeSpan {
+    pub call_start: usize,
+    pub call_end: usize,
+    pub type_start: usize,
+    pub type_end: usize,
+}
+
+/// An anonymous subclass (`new Base() { ... }`), recording its `class_body`
+/// span and the normalized dotted spelling of its supertype/superinterface.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JavaAnonymousSubclass {
+    pub body_start: usize,
+    pub body_end: usize,
+    pub supertype: String,
+    pub type_start: usize,
+}
+
+/// Additive Java-only side tables collected during tree-sitter extraction.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JavaFacts {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualified_types: Vec<JavaQualifiedType>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_parameters: Vec<JavaTypeParam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constructor_type_spans: Vec<JavaCtorTypeSpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anonymous_subclasses: Vec<JavaAnonymousSubclass>,
+    /// Qualified symbol names of `private` Java members (methods and nested
+    /// types). Separate from `is_exported` (which is `false` for both `private`
+    /// and `protected`), so subclasses inherit `protected` members while never
+    /// inheriting `private` ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_members: Vec<String>,
+    /// Qualified symbol names of `static` methods declared on a Java
+    /// `interface`. Per JLS 8.4.8.2, interface `static` methods are never
+    /// inherited by implementing classes or subinterfaces (unlike `default`
+    /// methods and class `static` methods).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_static_methods: Vec<String>,
+    /// Start byte offsets of bare Java `identifier`s appearing as the `object`
+    /// receiver of a `field_access` or `method_invocation` (`Tag.SelfClose`,
+    /// `Tag.of(...)`), so the resolver can bind static-receiver class names in
+    /// the Type namespace without turning field accesses into ledger rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_receiver_sites: Vec<usize>,
+}
+
+/// Maximum number of C++ `using` / `namespace alias` facts retained per file.
+pub const MAX_CPP_USINGS_PER_FILE: usize = 4_096;
+
+/// Maximum number of C++ `namespace` block scopes retained per file.
+pub const MAX_CPP_NAMESPACE_SCOPES_PER_FILE: usize = 4_096;
+
+/// What kind of C++ `using` or namespace-alias statement a [`CppUsingFact`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CppUsingKind {
+    /// `using ext::trimx;`, `using ::ext::trimx;`, `using ns::a::foo;`
+    Declaration,
+    /// `using namespace ext;`, `using namespace a::b;`
+    Directive,
+    /// `namespace alias = a::b;`, `namespace alias = ::a::b;`
+    NamespaceAlias,
+}
+
+/// One C++ `using` declaration, `using namespace` directive, or
+/// `namespace alias = ...` statement extracted from a C++ translation unit (M2).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CppUsingFact {
+    pub kind: CppUsingKind,
+    /// Byte offset of the statement itself; in non-class scopes lookup only
+    /// sees facts whose `start_byte` precedes the use site.
+    pub start_byte: usize,
+    /// Enclosing lexical scope span (`translation_unit`, namespace body,
+    /// `compound_statement` block, or class body) where this statement applies.
+    pub scope_span: TextRange,
+    /// Enclosing namespace path segments at the site of this statement
+    /// (outermost first; empty at global scope).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enclosing_namespace: Vec<String>,
+    /// Whether the target path starts with `::` (global-qualified).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leading_global: bool,
+    /// Qualified target path segments:
+    /// - `Declaration` (`using a::b::foo;`): `["a", "b", "foo"]`
+    /// - `Directive` (`using namespace a::b;`): `["a", "b"]`
+    /// - `NamespaceAlias` (`namespace x = a::b;`): `["a", "b"]`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_path: Vec<String>,
+    /// Imported bare name for `Declaration` (`"foo"`), alias name for
+    /// `NamespaceAlias` (`"x"`), or `None` for `Directive`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_name: Option<String>,
+    /// True when this `using` sits directly inside a class/struct body
+    /// (`field_declaration_list`, e.g. `using Base::f;`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_class_scope: bool,
+}
+
+/// One C++ `namespace` block's lexical body span and canonical path (M3).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CppNamespaceScope {
+    /// Byte span of the `namespace_definition`'s body (`declaration_list`).
+    pub span: TextRange,
+    /// Full enclosing namespace path segments from outermost to this block
+    /// (e.g. `["a", "b"]`; `"anon"` for an anonymous namespace segment).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
+    /// True when this namespace block (or an ancestor) is anonymous
+    /// (`namespace { ... }`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_anonymous: bool,
+    /// True when this namespace block is declared `inline namespace ...`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_inline: bool,
+}
+
+/// Maximum number of C# `using` directives retained per file.
+pub const MAX_CSHARP_USINGS_PER_FILE: usize = 4_096;
+
+/// Maximum number of C# `namespace` scopes retained per file.
+pub const MAX_CSHARP_NAMESPACE_SCOPES_PER_FILE: usize = 4_096;
+
+/// What kind of C# `using_directive` a [`CSharpUsingFact`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CSharpUsingKind {
+    /// `using Foo.Bar;`
+    Namespace,
+    /// `using Alias = Foo.Bar;` or `using Alias = Foo.Bar.Target;`
+    Alias,
+    /// `using static Foo.Bar.Util;`
+    Static,
+}
+
+/// One C# `using` directive extracted from a C# compilation unit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CSharpUsingFact {
+    pub kind: CSharpUsingKind,
+    /// Enclosing lexical scope span (`compilation_unit` or
+    /// `namespace_declaration` body) where this directive applies.
+    pub scope_span: TextRange,
+    /// Normalized dotted target path (e.g. `"MyNs.Util"`).
+    pub target: String,
+    /// Alias identifier for [`CSharpUsingKind::Alias`], or `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// True when written with the `global` modifier (`global using ...;`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_global: bool,
+}
+
+/// One C# `namespace` (`namespace_declaration` or
+/// `file_scoped_namespace_declaration`) lexical span and dotted path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CSharpNamespaceScope {
+    /// Byte span covered by this namespace declaration.
+    pub span: TextRange,
+    /// Full dotted namespace path from outermost to this block (e.g. `"A.B"`).
+    pub path: String,
 }
 
 /// What a [`JvmDeclFact`] declares. Not the symbol kind: a companion is a fact
@@ -2395,6 +2805,22 @@ pub struct LocalBinding {
 }
 
 impl Extraction {
+    /// The innermost C++ `namespace` block whose body contains `byte`, if any.
+    pub fn cpp_namespace_at(&self, byte: usize) -> Option<&CppNamespaceScope> {
+        self.cpp_namespace_scopes
+            .iter()
+            .filter(|scope| scope.span.start_byte <= byte && byte <= scope.span.end_byte)
+            .min_by_key(|scope| scope.span.end_byte - scope.span.start_byte)
+    }
+
+    /// The innermost C# `namespace` scope containing `byte`, if any.
+    pub fn csharp_namespace_at(&self, byte: usize) -> Option<&CSharpNamespaceScope> {
+        self.csharp_namespace_scopes
+            .iter()
+            .filter(|scope| scope.span.start_byte <= byte && byte <= scope.span.end_byte)
+            .min_by_key(|scope| scope.span.end_byte - scope.span.start_byte)
+    }
+
     /// The implicit-`this` expression of the innermost scope-function lambda
     /// containing `byte`, if any.
     pub fn scope_receiver_at(&self, byte: usize) -> Option<&str> {
@@ -2691,6 +3117,14 @@ pub fn capabilities_of(
 pub fn code_language_of<'a>(language: &'a str, engine: &'a ExtractionEngine) -> &'a str {
     match engine {
         ExtractionEngine::Notebook { kernel_language } => kernel_language,
+        // A `.h` header keeps `language == "c"` so store/cache identity stays
+        // aligned with `detect_language(path)`, while `engine` records `"cpp"`
+        // when the conditional C→C++ re-parse won. Scoped strictly to `"c"` +
+        // `"cpp"` so Metal (`"metal"`/`"cpp"`) and ArkTS (`"arkts"`/`"typescript"`)
+        // keep their own `code_language`.
+        ExtractionEngine::TreeSitter { grammar, .. } if language == "c" && grammar == "cpp" => {
+            "cpp"
+        }
         _ => language,
     }
 }
@@ -2814,6 +3248,27 @@ mod tests {
         assert_eq!(confidence_millis(-1.0), 0, "below 0 clamps to zero");
         assert_eq!(confidence_millis(0.0), 0);
         assert_eq!(confidence_millis(1.0), 1000);
+    }
+
+    #[test]
+    fn pre_m2_extraction_json_defaults_cpp_using_extracted_to_false() {
+        let json = r#"{
+            "file_path": "old.cpp",
+            "language": "cpp",
+            "content_hash": 123,
+            "engine": {"TreeSitter": {"grammar": "cpp", "grammar_version": 14}},
+            "parse_outcome": "Clean",
+            "symbols": [],
+            "imports": [],
+            "calls": [],
+            "exports": [],
+            "references": [],
+            "diagnostics": []
+        }"#;
+        let ext: Extraction = serde_json::from_str(json).expect("pre-M2 json must deserialize");
+        assert!(!ext.cpp_using_extracted);
+        assert!(ext.cpp_usings.is_empty());
+        assert!(ext.cpp_namespace_scopes.is_empty());
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_global_observed, git_text, git_text_network,
-    git_with_stdin, git_with_timeout, is_transient_git_lock_error, resolve_git_common_dir,
-    resolve_git_dir, sandbox_join, validate_repo,
+    git_captured, git_captured_with_stdin, git_global_observed_with_env, git_text,
+    git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
+    resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
 };
 use crate::engine::git_reader::{config_snapshot, config_snapshot_fresh};
 use crate::engine::process::{
@@ -47,10 +47,27 @@ pub(crate) struct RepoMutationGuard<'a> {
     _in_proc: std::sync::MutexGuard<'a, ()>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+const STACKS_SCHEMA_VERSION: u32 = 1;
+
+fn default_stacks_schema_version() -> u32 {
+    STACKS_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StacksFile {
+    #[serde(default = "default_stacks_schema_version")]
+    version: u32,
     #[serde(default)]
     branches: HashMap<String, StackFileEntry>,
+}
+
+impl Default for StacksFile {
+    fn default() -> Self {
+        Self {
+            version: STACKS_SCHEMA_VERSION,
+            branches: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,6 +388,10 @@ pub struct CloneOptions {
     pub depth: Option<u32>,
     /// Also clone and check out every submodule.
     pub recurse_submodules: bool,
+    /// Do not fetch Git LFS objects during the clone (`GIT_LFS_SKIP_SMUDGE=1`):
+    /// files stay as pointer files. For a clone whose content is untrusted and
+    /// only read, such as a mod.
+    pub skip_lfs_smudge: bool,
 }
 
 /// Deepest history a shallow clone may ask for; deeper is a full clone.
@@ -387,6 +408,15 @@ impl CloneOptions {
             }
         }
         Ok(())
+    }
+
+    /// Environment the clone's git child gets beyond the scrubbed default.
+    fn child_env(&self) -> Vec<(&'static str, &'static str)> {
+        if self.skip_lfs_smudge {
+            vec![("GIT_LFS_SKIP_SMUDGE", "1")]
+        } else {
+            Vec::new()
+        }
     }
 
     /// `clone` and its options, up to and including the `--` before the URL.
@@ -776,18 +806,65 @@ fn literal_paths(repo: &Path, files: &[String]) -> Result<Vec<String>, CommandEr
 /// call made. A level that appeared since the caller looked (a neighbour made
 /// it) is not ours: it is neither recorded, so a failure never removes it, nor
 /// an error, as `create_dir_all` also tolerated it.
-fn create_levels(
-    levels: &[&std::path::Path],
+///
+/// The folders are made and the parent is pinned in one walk that never
+/// follows a symlink ([`crate::fs_entry::pin_parent_recording`]), so a level
+/// swapped for a link between the policy check and here is refused instead of
+/// redirecting the move out of the repository. The returned pin keeps that
+/// parent's identity for the rename that follows.
+fn create_destination_parents(
+    to_abs: &std::path::Path,
     created: &mut Vec<std::path::PathBuf>,
-) -> std::io::Result<()> {
-    for dir in levels {
-        match std::fs::create_dir(dir) {
-            Ok(()) => created.push(dir.to_path_buf()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
+) -> std::io::Result<PinnedParents> {
+    #[cfg(unix)]
+    {
+        crate::fs_entry::pin_parent_recording(to_abs, created)
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        crate::fs_entry::pin_parents_recording(to_abs, true, Some(created))
+    }
+}
+
+/// The pinned destination parent: one descriptor on unix, the whole handle
+/// chain on Windows (see [`crate::fs_entry::pin_dir_chain`]).
+#[cfg(unix)]
+type PinnedParents = std::fs::File;
+#[cfg(windows)]
+type PinnedParents = Vec<std::fs::File>;
+
+/// Renames an untracked entry through pinned parents and never replaces an
+/// existing destination: a name that appeared after `move_path`'s existence
+/// check makes this fail instead of being overwritten, and the source parent is
+/// opened without following a link, like the destination's.
+fn rename_untracked_noreplace(
+    from_abs: &std::path::Path,
+    to_abs: &std::path::Path,
+    to_parent: &PinnedParents,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = |path: &std::path::Path| {
+            path.file_name()
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "Missing entry name")
+                })
+                .and_then(|name| Ok(std::ffi::CString::new(name.as_bytes())?))
+        };
+        let from_parent = crate::fs_entry::pin_parent(from_abs, false)?;
+        crate::fs_entry::rename_noreplace_at(
+            &from_parent,
+            &name(from_abs)?,
+            to_parent,
+            &name(to_abs)?,
+        )
+    }
+    #[cfg(windows)]
+    {
+        let _ = to_parent;
+        crate::fs_entry::rename_noreplace(from_abs, to_abs)
+    }
 }
 
 /// What [`GitWriter::move_path`] decided to run, handed to its gate before
@@ -1210,22 +1287,15 @@ impl GitWriter {
         // removes exactly those, and never a folder that was already there.
         let mut created: Vec<std::path::PathBuf> = Vec::new();
         let moved = (|| -> Result<(), CommandError> {
-            if let Some(parent) = to_abs.parent() {
-                let mut missing: Vec<&std::path::Path> = parent
-                    .ancestors()
-                    .take_while(|dir| std::fs::symlink_metadata(dir).is_err())
-                    .collect();
-                missing.reverse();
-                create_levels(&missing, &mut created)
-                    .map_err(|e| format!("Failed to create destination parent: {e}"))?;
-            }
+            let to_parent = create_destination_parents(&to_abs, &mut created)
+                .map_err(|e| format!("Failed to create destination parent: {e}"))?;
             match &plan {
                 MovePlan::Git { argv } => {
                     let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
                     git_text(&repo, &args)?;
                 }
                 MovePlan::Untracked { .. } => {
-                    std::fs::rename(&from_abs, &to_abs)
+                    rename_untracked_noreplace(&from_abs, &to_abs, &to_parent)
                         .map_err(|e| format!("Failed to move {from} to {to}: {e}"))?;
                 }
             }
@@ -2210,65 +2280,117 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ))
     }
 
+    /// Read `<common>/gitpulse/stacks.json`. `waylode_stack_info` reaches this
+    /// for an inert repository, one nobody approved, so the repository's own
+    /// files decide nothing about where the read lands: the `gitpulse`
+    /// directory must be a real directory, not a symlink to somewhere else,
+    /// and the file is opened once, without following a symlink, and
+    /// classified from its own descriptor (no stat-then-open gap).
     fn read_stacks_file(path: &Path) -> Result<StacksFile, CommandError> {
-        use std::io::Read;
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
+        use crate::fs_entry::{read_bounded_nofollow, BoundedRead};
+        if let Some(dir) = path.parent() {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(format!(
+                        "Refusing stack metadata directory {} that is not a real directory",
+                        dir.display()
+                    )
+                    .into());
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(StacksFile::default());
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "Failed to stat stack metadata directory {}: {err}",
+                        dir.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        let buf = match read_bounded_nofollow(path, Self::STACKS_FILE_CAP) {
+            Ok(buf) => buf,
+            Err(BoundedRead::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StacksFile::default());
+            }
+            Err(BoundedRead::NotRegular) => {
+                return Err(format!(
+                    "Refusing non-regular stack metadata file {}",
+                    path.display()
+                )
+                .into());
+            }
+            Err(BoundedRead::TooLarge | BoundedRead::Grew) => {
+                return Err(format!(
+                    "Stack metadata {} exceeds {} byte cap",
+                    path.display(),
+                    Self::STACKS_FILE_CAP
+                )
+                .into());
+            }
+            Err(BoundedRead::Io(err)) => {
+                // On Unix a symlink in the final component fails the
+                // no-follow open (ELOOP); say so rather than "failed to open".
+                #[cfg(unix)]
+                if err.raw_os_error() == Some(libc::ELOOP) {
                     return Err(format!(
                         "Refusing non-regular stack metadata file {}",
                         path.display()
                     )
                     .into());
                 }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(StacksFile::default());
-            }
-            Err(err) => {
                 return Err(
-                    format!("Failed to stat stack metadata {}: {err}", path.display()).into(),
+                    format!("Failed to read stack metadata {}: {err}", path.display()).into(),
                 );
             }
-        }
-        let file = std::fs::File::open(path).map_err(|e| {
-            CommandError::from(format!(
-                "Failed to open stack metadata {}: {e}",
-                path.display()
-            ))
-        })?;
-        let mut buf = Vec::new();
-        file.take((Self::STACKS_FILE_CAP as u64) + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| {
-                CommandError::from(format!(
-                    "Failed to read stack metadata {}: {e}",
-                    path.display()
-                ))
-            })?;
-        if buf.len() > Self::STACKS_FILE_CAP {
-            return Err(format!(
-                "Stack metadata {} exceeds {} byte cap",
-                path.display(),
-                Self::STACKS_FILE_CAP
-            )
-            .into());
-        }
+        };
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(StacksFile::default());
         }
-        serde_json::from_slice(&buf).map_err(|e| {
+        let value: serde_json::Value = serde_json::from_slice(&buf).map_err(|e| {
             CommandError::from(format!(
                 "Failed to parse stack metadata {}: {e}",
                 path.display()
             ))
-        })
+        })?;
+        if let Some(raw_version) = value.get("version") {
+            let Some(version) = raw_version.as_u64() else {
+                return Err(CommandError::from(format!(
+                    "Stack metadata {} has invalid schema version field",
+                    path.display()
+                )));
+            };
+            if version > u64::from(STACKS_SCHEMA_VERSION) {
+                return Err(CommandError::from(format!(
+                    "Stack metadata {} uses schema version {version}, which is newer than this build supports ({STACKS_SCHEMA_VERSION}). Update Waylode before modifying stacks.",
+                    path.display()
+                )));
+            }
+            if version == 0 {
+                return Err(CommandError::from(format!(
+                    "Stack metadata {} has unsupported schema version 0",
+                    path.display()
+                )));
+            }
+        }
+        let mut parsed: StacksFile = serde_json::from_value(value).map_err(|e| {
+            CommandError::from(format!(
+                "Failed to parse stack metadata {}: {e}",
+                path.display()
+            ))
+        })?;
+        parsed.version = STACKS_SCHEMA_VERSION;
+        Ok(parsed)
     }
 
     fn write_stacks_file_atomic(path: &Path, data: &StacksFile) -> Result<(), CommandError> {
         use std::io::Write;
         static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let bytes = serde_json::to_vec_pretty(data)
+        let mut stamped = data.clone();
+        stamped.version = STACKS_SCHEMA_VERSION;
+        let bytes = serde_json::to_vec_pretty(&stamped)
             .map_err(|e| CommandError::from(format!("Failed to serialize stack metadata: {e}")))?;
         if bytes.len() > Self::STACKS_FILE_CAP {
             return Err(
@@ -4156,24 +4278,29 @@ Unset the local override with `git config --local --unset-all user.name` and \
             last: None,
             sink: on_progress,
         };
-        let result = git_global_observed(&args, NETWORK_TIMEOUT, &mut observer)
-            .and_then(|run| {
-                if run.success {
-                    Ok(())
-                } else {
-                    Err(clone_failure(&run).into())
-                }
-            })
-            .and_then(|_| {
-                crate::fs_entry::rename_noreplace(&staging, &clone_path)
-                    .map_err(|error| {
-                        format!(
+        let result = git_global_observed_with_env(
+            &args,
+            NETWORK_TIMEOUT,
+            &mut observer,
+            &options.child_env(),
+        )
+        .and_then(|run| {
+            if run.success {
+                Ok(())
+            } else {
+                Err(clone_failure(&run).into())
+            }
+        })
+        .and_then(|_| {
+            crate::fs_entry::rename_noreplace(&staging, &clone_path)
+                .map_err(|error| {
+                    format!(
                         "Cannot publish clone at {} without replacing an existing entry: {error}",
                         clone_path.display()
                     )
-                    })
-                    .map_err(CommandError::from)
-            });
+                })
+                .map_err(CommandError::from)
+        });
         if let Err(clone_err) = result {
             // This attempt exclusively created staging. Never remove `.git`
             // at the requested destination: another client may own it now.
@@ -4647,7 +4774,7 @@ pub(crate) fn reworded_message(original: &str, new_subject: &str) -> String {
 
 /// Rejects clone URLs whose transport could execute local commands.
 ///
-/// Allowlist: `http(s)://`, `ssh://`, `git://`, `ftp(s)://`, `file://`, plus
+/// Allowlist (`repository_trust::url_shape`): `http(s)://`, `ssh://`, `git://`, `ftp(s)://`, `file://`, plus
 /// bare local paths (absolute or relative) and scp-like `user@host:path`
 /// shorthand. Everything else is refused — notably git's pseudo-transports,
 /// where `<scheme>::<args>` hands the argument string to an arbitrary helper
@@ -4660,27 +4787,21 @@ pub fn validate_clone_url(url: &str) -> Result<(), CommandError> {
     if url.starts_with('-') {
         return Err("Clone URL must not start with '-'".into());
     }
-    const ALLOWED_SCHEMES: [&str; 7] = [
-        "http://", "https://", "ssh://", "git://", "ftps://", "ftp://", "file://",
-    ];
-    let lower = url.to_ascii_lowercase();
-    if ALLOWED_SCHEMES
-        .iter()
-        .any(|scheme| lower.starts_with(scheme))
-    {
-        return Ok(());
+    // The shape comes from the inert-admission allowlist, so a URL this accepts
+    // is one that check would also vouch for: a `scheme://` git has no handler
+    // of its own for runs `git-remote-<scheme>` from PATH, as a `<scheme>::`
+    // pseudo-transport does. Local paths and scp-like syntax are plain.
+    match crate::repository_trust::url_shape(url) {
+        crate::repository_trust::UrlShape::Plain => Ok(()),
+        crate::repository_trust::UrlShape::Helper | crate::repository_trust::UrlShape::Unknown => {
+            let scheme = url.split(':').next().unwrap_or("");
+            Err(format!(
+                "Clone URL uses unsupported transport '{scheme}': use http(s), ssh, git, ftp(s), \
+                 file, or a local path"
+            )
+            .into())
+        }
     }
-    // Any remaining `<scheme>::` pseudo-transport form is rejected wholesale;
-    // plain local paths and scp-like syntax carry no `::` and fall through.
-    if url.contains("::") {
-        let scheme = url.split(':').next().unwrap_or("");
-        return Err(format!(
-            "Clone URL uses unsupported transport '{scheme}': use http(s), ssh, git, ftp(s), \
-             file, or a local path"
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Condenses raw git stderr for user-facing mutation errors: drops the
@@ -5160,6 +5281,8 @@ pub const MAX_OPS: usize = 50;
 /// Snapshot retention window in seconds before automatic expiry pruning (7 days).
 pub const OP_EXPIRY_SECS: u64 = 7 * 24 * 3600;
 const OP_SNAPSHOT_VERSION: u32 = 1;
+/// Ids tried for one snapshot before a ref collision is reported as a failure.
+const OP_SEQ_ATTEMPTS: usize = 16;
 const OP_SNAPSHOT_PARENT_CAP: usize = 64;
 const OP_MAX_LIST_LIMIT: usize = 200;
 
@@ -5956,6 +6079,36 @@ fn op_snapshot_test_failures() -> &'static Mutex<Vec<(PathBuf, String)>> {
     FAILURES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Op refs another process "creates" right after a snapshot listed the existing
+/// ones, so the id it picked is taken by the time it writes its ref.
+#[cfg(test)]
+fn op_snapshot_test_races() -> &'static Mutex<Vec<(PathBuf, u64)>> {
+    static RACES: OnceLock<Mutex<Vec<(PathBuf, u64)>>> = OnceLock::new();
+    RACES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(test)]
+fn plant_racing_op_refs(repo: &Path, oid: &str) {
+    let seqs: Vec<u64> = {
+        let mut guard = op_snapshot_test_races()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut taken = Vec::new();
+        guard.retain(|(p, seq)| {
+            let mine = p == repo;
+            if mine {
+                taken.push(*seq);
+            }
+            !mine
+        });
+        taken
+    };
+    for seq in seqs {
+        let name = format!("{OP_REF_PREFIX}{seq}");
+        git_captured(repo, &["update-ref", &name, oid]).expect("plant racing op ref");
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn inject_next_op_snapshot_failure_for_test(repo_path: &str, reason: &str) {
     let canon = std::fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
@@ -6113,32 +6266,16 @@ impl GitWriter {
         let absent_oid = repo_absent_oid(&repo, head_oid.as_deref(), &live_refs)?;
 
         let existing_tips = list_op_ref_tips(&repo)?;
-        let next_seq = existing_tips
+        let mut next_seq = existing_tips
             .last()
             .map(|(seq, _, _)| seq.saturating_add(1))
             .unwrap_or(1);
-        let op_ref = format!("{OP_REF_PREFIX}{next_seq}");
+        #[cfg(test)]
+        if let Some(oid) = head_oid.as_deref() {
+            plant_racing_op_refs(&repo, oid);
+        }
         let created_at = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
         let redacted_command = crate::ledger::redact::text(command);
-
-        let payload = OpSnapshotPayload {
-            v: OP_SNAPSHOT_VERSION,
-            seq: next_seq,
-            created_at,
-            command: redacted_command.clone(),
-            head_ref: head_ref.clone(),
-            head_oid: head_oid.clone(),
-            stash_oid: stash_oid.clone(),
-            refs: live_refs
-                .iter()
-                .map(|r| OpSnapshotRefRecord {
-                    refname: r.refname.clone(),
-                    oid: r.oid.clone(),
-                })
-                .collect(),
-        };
-        let payload_bytes = serde_json::to_vec(&payload)
-            .map_err(|e| format!("Failed to serialize op snapshot payload: {e}"))?;
 
         let mut all_parents: Vec<String> = Vec::new();
         let mut seen_parents: HashSet<String> = HashSet::new();
@@ -6197,46 +6334,79 @@ impl GitWriter {
             capped
         };
 
-        let mut args: Vec<String> = SNAPSHOT_IDENTITY_ARGS
-            .iter()
-            .map(|a| (*a).to_string())
-            .chain(["commit-tree".to_string(), tree_oid])
-            .collect();
-        for p in &parents {
-            args.push("-p".into());
-            args.push(p.clone());
-        }
-        args.push("-F".into());
-        args.push("-".into());
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let commit_run = git_captured_with_stdin(&repo, &arg_refs, &payload_bytes)?;
-        if !commit_run.success {
-            return Err(format!(
-                "Failed to write op snapshot commit object: {}",
-                String::from_utf8_lossy(&commit_run.stderr).trim()
-            )
-            .into());
-        }
-        let snapshot_oid = String::from_utf8_lossy(&commit_run.stdout)
-            .trim()
-            .to_string();
-        validate_oid(&snapshot_oid)?;
+        let mut attempt = 0;
+        let (op_ref, snapshot_oid) = loop {
+            let op_ref = format!("{OP_REF_PREFIX}{next_seq}");
+            let payload = OpSnapshotPayload {
+                v: OP_SNAPSHOT_VERSION,
+                seq: next_seq,
+                created_at,
+                command: redacted_command.clone(),
+                head_ref: head_ref.clone(),
+                head_oid: head_oid.clone(),
+                stash_oid: stash_oid.clone(),
+                refs: live_refs
+                    .iter()
+                    .map(|r| OpSnapshotRefRecord {
+                        refname: r.refname.clone(),
+                        oid: r.oid.clone(),
+                    })
+                    .collect(),
+            };
+            let payload_bytes = serde_json::to_vec(&payload)
+                .map_err(|e| format!("Failed to serialize op snapshot payload: {e}"))?;
+            let mut args: Vec<String> = SNAPSHOT_IDENTITY_ARGS
+                .iter()
+                .map(|a| (*a).to_string())
+                .chain(["commit-tree".to_string(), tree_oid.clone()])
+                .collect();
+            for p in &parents {
+                args.push("-p".into());
+                args.push(p.clone());
+            }
+            args.push("-F".into());
+            args.push("-".into());
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let commit_run = git_captured_with_stdin(&repo, &arg_refs, &payload_bytes)?;
+            if !commit_run.success {
+                return Err(format!(
+                    "Failed to write op snapshot commit object: {}",
+                    String::from_utf8_lossy(&commit_run.stderr).trim()
+                )
+                .into());
+            }
+            let snapshot_oid = String::from_utf8_lossy(&commit_run.stdout)
+                .trim()
+                .to_string();
+            validate_oid(&snapshot_oid)?;
 
-        // The state was read above. If the asker has stopped waiting, its write
-        // may already have changed the repository, so what was read is not a
-        // pre-op state: leave the commit object unreferenced (git gc collects
-        // it) and write no ref.
-        if deadline_passed() {
-            return Err(OP_DEADLINE_PASSED.into());
-        }
-        let ref_run = git_captured(&repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
-        if !ref_run.success {
-            return Err(format!(
-                "Failed to record snapshot ref {op_ref}: {}",
-                String::from_utf8_lossy(&ref_run.stderr).trim()
-            )
-            .into());
-        }
+            // The state was read above. If the asker has stopped waiting, its write
+            // may already have changed the repository, so what was read is not a
+            // pre-op state: leave the commit object unreferenced (git gc collects
+            // it) and write no ref.
+            if deadline_passed() {
+                return Err(OP_DEADLINE_PASSED.into());
+            }
+            // `absent_oid` makes this a create-only compare-and-swap: it never
+            // overwrites a ref that appeared after the tips were listed (another
+            // process, or a ref the listing could not see). On that collision the
+            // next id is tried, bounded, with the payload rebuilt for the new seq.
+            let ref_run = git_captured(&repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
+            if ref_run.success {
+                break (op_ref, snapshot_oid);
+            }
+            let stderr = String::from_utf8_lossy(&ref_run.stderr).trim().to_string();
+            if !stderr.contains("already exists") || attempt + 1 >= OP_SEQ_ATTEMPTS {
+                return Err(format!("Failed to record snapshot ref {op_ref}: {stderr}").into());
+            }
+            log::warn!("op snapshot ref {op_ref} already exists; retrying with the next id");
+            let listed_next = list_op_ref_tips(&repo)?
+                .last()
+                .map(|(seq, _, _)| seq.saturating_add(1))
+                .unwrap_or(1);
+            next_seq = next_seq.saturating_add(1).max(listed_next);
+            attempt += 1;
+        };
 
         let keep = if max_ops > 0 { Some(next_seq) } else { None };
         // The ref is durable now, so the snapshot exists whatever retention
@@ -7862,6 +8032,29 @@ mod tests {
                 validate_clone_url(evil).is_err(),
                 "{evil:?} must be rejected"
             );
+        }
+    }
+
+    /// `scheme://` for a scheme git has no handler of its own for makes git run
+    /// `git-remote-<scheme>` from PATH. The check is the inert validator's
+    /// allowlist, so a remote this refuses is one that one would also refuse.
+    #[test]
+    fn clone_url_refuses_a_scheme_git_has_no_built_in_handler_for() {
+        for helper in [
+            "gopher://host/repo",
+            "myhelper://anything",
+            "persist://x",
+            "rsync://host/repo.git",
+            "HTTPX://host/repo.git",
+            " -oProxyCommand=evil",
+        ] {
+            assert!(
+                validate_clone_url(helper).is_err(),
+                "{helper:?} must be rejected"
+            );
+        }
+        for plain in ["git+ssh://host/repo.git", "ssh+git://host/repo.git"] {
+            assert!(validate_clone_url(plain).is_ok(), "{plain} must be allowed");
         }
     }
 
@@ -11002,6 +11195,18 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_skips_lfs_smudge_only_when_asked() {
+        assert!(CloneOptions::default().child_env().is_empty());
+        let options = CloneOptions {
+            skip_lfs_smudge: true,
+            ..CloneOptions::default()
+        };
+        assert_eq!(options.child_env(), vec![("GIT_LFS_SKIP_SMUDGE", "1")]);
+        // The option is not part of git's argv: it travels as environment.
+        assert_eq!(options.argv(), CloneOptions::default().argv());
+    }
+
+    #[test]
     fn clone_options_shallow_branch_and_progress() {
         let src = init_repo_with_commit();
         write_commit(&src, "two.txt", "2\n", "two");
@@ -11013,6 +11218,7 @@ mod tests {
             branch: Some("side".into()),
             depth: Some(1),
             recurse_submodules: false,
+            ..CloneOptions::default()
         };
         let mut seen = Vec::new();
         let cloned = GitWriter::clone_repo_with(
@@ -12122,6 +12328,54 @@ mod bound_to_checked_state {
         );
     }
 
+    #[test]
+    fn a_snapshot_whose_next_id_is_taken_meanwhile_lands_on_a_new_id_and_leaves_the_other_ref_alone(
+    ) {
+        let dir = repo_on("main");
+        let p = dir.path();
+        git_in(p, &["config", "user.name", "Ada"]);
+        git_in(p, &["config", "user.email", "ada@gitpulse.dev"]);
+        git_in(p, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(p);
+        std::fs::write(p.join("file.txt"), "one\n").unwrap();
+        git_in(p, &["add", "--", "file.txt"]);
+        git_in(p, &["commit", "-q", "-m", "one"]);
+        let repo_canon = p.canonicalize().unwrap();
+        let repo_str = repo_canon.to_str().unwrap();
+        let head = git_text(p, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Another process takes ids 1 and 2 after this snapshot has listed the
+        // existing refs (none) and chosen 1.
+        for seq in [1, 2] {
+            op_snapshot_test_races()
+                .lock()
+                .unwrap()
+                .push((repo_canon.clone(), seq));
+        }
+        let snap = GitWriter::record_op_snapshot_with_limits(
+            repo_str,
+            "git commit --allow-empty -m raced",
+            None,
+            None,
+            1_700_000_000_000,
+            MAX_OPS,
+            OP_EXPIRY_SECS,
+        )
+        .expect("a taken id is retried, not reported as a failed snapshot");
+        assert_eq!(snap.seq, 3);
+        assert_eq!(snap.op_ref, "refs/gitpulse/ops/3");
+        for taken in ["refs/gitpulse/ops/1", "refs/gitpulse/ops/2"] {
+            assert_eq!(
+                git_text(p, &["rev-parse", taken]).unwrap().trim(),
+                head,
+                "{taken} belongs to the other writer and must be untouched"
+            );
+        }
+    }
+
     /// A repository holding an expired snapshot 1 whose ref cannot be deleted:
     /// a leftover `refs/gitpulse/ops/1.lock` makes `git update-ref -d` fail for
     /// real, the way a concurrent or crashed git does. The next snapshot's
@@ -12729,13 +12983,99 @@ mod move_path_leftovers {
     #[test]
     fn a_level_a_neighbour_created_first_is_not_recorded_as_ours() {
         let dir = repo();
-        let a = dir.path().join("a");
+        // Canonical, as every path `move_path` hands the pinned walk is.
+        let base = dir.path().canonicalize().unwrap();
+        let a = base.join("a");
         let ab = a.join("b");
         std::fs::create_dir(&a).unwrap();
         let mut created = Vec::new();
-        create_levels(&[a.as_path(), ab.as_path()], &mut created).expect("create");
+        create_destination_parents(&ab.join("t.txt"), &mut created).expect("create");
         assert_eq!(created, vec![ab]);
         assert!(a.is_dir());
+    }
+
+    /// An untracked file at `u.txt`, beside the tracked `t.txt` of [`repo`].
+    fn untracked_move(
+        dir: &tempfile::TempDir,
+        from: &str,
+        to: &str,
+        gate: impl FnOnce(&MovePlan) -> Result<(), CommandError>,
+    ) -> Result<MovePlan, CommandError> {
+        GitWriter::move_path(dir.path().to_str().unwrap(), from, to, gate)
+    }
+
+    /// The gate runs after the existence check and before the rename, so a
+    /// destination created inside it is exactly the late arrival the pinned
+    /// no-replace rename must not overwrite (`std::fs::rename` replaced it).
+    #[test]
+    fn an_untracked_move_does_not_overwrite_a_destination_that_appeared_after_the_check() {
+        let dir = repo();
+        std::fs::write(dir.path().join("u.txt"), "mine").unwrap();
+        let late = dir.path().join("late.txt");
+        let late_in_gate = late.clone();
+        let result = untracked_move(&dir, "u.txt", "late.txt", move |plan| {
+            assert!(matches!(plan, MovePlan::Untracked { .. }));
+            std::fs::write(&late_in_gate, "theirs").unwrap();
+            Ok(())
+        });
+        assert!(result.is_err(), "the move replaced a late destination");
+        assert_eq!(std::fs::read_to_string(&late).unwrap(), "theirs");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("u.txt")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_move_refuses_a_destination_folder_swapped_for_a_link_after_the_check() {
+        let dir = repo();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("u.txt"), "mine").unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        let (a, parked, target) = (
+            dir.path().join("a"),
+            dir.path().join("a.parked"),
+            outside.path().to_path_buf(),
+        );
+        let result = untracked_move(&dir, "u.txt", "a/b/u.txt", move |_| {
+            std::fs::rename(&a, &parked).unwrap();
+            std::os::unix::fs::symlink(&target, &a).unwrap();
+            Ok(())
+        });
+        assert!(result.is_err(), "the move followed the swapped link");
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "something was created or moved outside the repository"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("u.txt")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_move_refuses_a_source_folder_swapped_for_a_link_after_the_check() {
+        let dir = repo();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("u.txt"), "outside").unwrap();
+        std::fs::create_dir(dir.path().join("s")).unwrap();
+        std::fs::write(dir.path().join("s/u.txt"), "mine").unwrap();
+        let (s, parked, target) = (
+            dir.path().join("s"),
+            dir.path().join("s.parked"),
+            outside.path().to_path_buf(),
+        );
+        let result = untracked_move(&dir, "s/u.txt", "moved.txt", move |_| {
+            std::fs::rename(&s, &parked).unwrap();
+            std::os::unix::fs::symlink(&target, &s).unwrap();
+            Ok(())
+        });
+        assert!(result.is_err(), "the move followed the swapped source link");
+        assert!(outside.path().join("u.txt").exists());
+        assert!(!dir.path().join("moved.txt").exists());
     }
 
     #[test]
@@ -12743,6 +13083,78 @@ mod move_path_leftovers {
         let dir = repo();
         mv(&dir, "a/b/t.txt", |_| Ok(())).expect("move");
         assert!(dir.path().join("a/b/t.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stacks_file_behind_a_symlinked_directory_or_a_symlink_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(
+            elsewhere.join("stacks.json"),
+            r#"{"branches":{"feat/a":{"parent":"main","base_oid":null}}}"#,
+        )
+        .unwrap();
+        // `<common>/gitpulse` pointing somewhere else: an inert repository
+        // must not steer the read out of its own Git directory.
+        let linked_dir = dir.path().join("gitpulse");
+        std::os::unix::fs::symlink(&elsewhere, &linked_dir).unwrap();
+        let err = GitWriter::read_stacks_file(&linked_dir.join("stacks.json"))
+            .expect_err("a symlinked stacks directory is refused");
+        assert!(err.message().contains("not a real directory"), "{err:?}");
+
+        // The file itself as a symlink stays refused, now by the no-follow open.
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("stacks.json"), real.join("stacks.json"))
+            .unwrap();
+        let err = GitWriter::read_stacks_file(&real.join("stacks.json"))
+            .expect_err("a symlinked stacks file is refused");
+        assert!(err.message().contains("non-regular"), "{err:?}");
+
+        // A missing directory or file is still "no stacks", not an error.
+        let missing = dir.path().join("absent").join("stacks.json");
+        assert!(GitWriter::read_stacks_file(&missing)
+            .unwrap()
+            .branches
+            .is_empty());
+        assert!(GitWriter::read_stacks_file(&real.join("other.json"))
+            .unwrap()
+            .branches
+            .is_empty());
+    }
+
+    #[test]
+    fn stacks_file_reads_legacy_unversioned_stamps_v1_and_refuses_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stacks.json");
+        // Legacy unversioned file (no `version` key).
+        std::fs::write(
+            &path,
+            r#"{"branches":{"feat/a":{"parent":"main","base_oid":null}}}"#,
+        )
+        .unwrap();
+        let loaded = GitWriter::read_stacks_file(&path).unwrap();
+        assert_eq!(loaded.version, STACKS_SCHEMA_VERSION);
+        assert_eq!(loaded.branches["feat/a"].parent, "main");
+
+        // Writing stamps `"version": 1`.
+        GitWriter::write_stacks_file_atomic(&path, &loaded).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["version"], serde_json::json!(STACKS_SCHEMA_VERSION));
+
+        // Newer version 2 is refused without modifying the file.
+        let future = r#"{"version":2,"branches":{"feat/a":{"parent":"main","future_field":true}}}"#;
+        std::fs::write(&path, future).unwrap();
+        let err = GitWriter::read_stacks_file(&path)
+            .expect_err("future stacks.json version must be refused");
+        assert!(
+            err.message().contains("newer than this build supports"),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
     }
 }
 

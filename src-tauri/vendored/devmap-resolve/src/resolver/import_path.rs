@@ -174,32 +174,39 @@ impl Resolver {
                     .then(|| current_file.to_string());
             }
             if clean_spec == "crate" {
+                let roots = self.rust_module_graph.crate_roots_of(current_file);
+                if let Some(first) = roots.into_iter().next() {
+                    if self.file_symbols.contains_key(&first) {
+                        return Some(first);
+                    }
+                }
                 let mut roots = Vec::new();
                 self.consider_crate_root_files(&mut roots, current_file);
                 if let Some(first) = roots.into_iter().next() {
                     return Some(first);
                 }
             }
-            // The parent module *as a file*: `src/deep/leaf.rs` is `deep::leaf`,
-            // so its `super` is `deep`, which lives in `src/deep/mod.rs` or
-            // `src/deep.rs`.
             if clean_spec == "super" {
-                if let Some(declaring) = self.rust_path_modules.get(current_file) {
-                    return Some(declaring.clone());
-                }
-                for module_dir in self
-                    .rust_module_dirs(current_file)
-                    .iter()
-                    .map(|module_dir| Self::parent_dir(module_dir))
-                {
-                    for candidate in [
-                        format!("{module_dir}/mod.rs"),
-                        format!("{module_dir}.rs"),
-                        format!("{module_dir}/lib.rs"),
-                        format!("{module_dir}/main.rs"),
-                    ] {
-                        if self.file_symbols.contains_key(&candidate) {
-                            return Some(candidate);
+                let parents = self.rust_module_graph.parent_files_of(current_file);
+                if parents.len() == 1 {
+                    if self.file_symbols.contains_key(&parents[0]) {
+                        return Some(parents[0].clone());
+                    }
+                } else if parents.is_empty() {
+                    for module_dir in self
+                        .rust_module_dirs(current_file)
+                        .iter()
+                        .map(|module_dir| Self::parent_dir(module_dir))
+                    {
+                        for candidate in [
+                            format!("{module_dir}/mod.rs"),
+                            format!("{module_dir}.rs"),
+                            format!("{module_dir}/lib.rs"),
+                            format!("{module_dir}/main.rs"),
+                        ] {
+                            if self.file_symbols.contains_key(&candidate) {
+                                return Some(candidate);
+                            }
                         }
                     }
                 }
@@ -208,43 +215,43 @@ impl Resolver {
 
         if lang == "rust" && clean_spec.starts_with("crate::") {
             let crate_tail = clean_spec.strip_prefix("crate::")?;
-            // The **crate's** source root, not the repository's. `crate::` is
-            // relative to the crate the file belongs to, and a workspace puts
-            // that at `crates/<name>/src`, so probing a literal `src/…` from
-            // the tree root answered nothing for every workspace member. That
-            // is why this repository produced no `Imports` edge at all for the
-            // hundreds of `use crate::…` lines in its own kernel.
-            let root = self.rust_crate_src_root(current_file);
             let mut parts: Vec<&str> = crate_tail.split("::").collect();
             self.trim_to_indexed_depth(&mut parts);
             while !parts.is_empty() {
+                let mut graph_files: Vec<String> = self
+                    .rust_module_graph
+                    .resolve_crate_path(current_file, &parts)
+                    .into_iter()
+                    .filter(|(file, inline)| {
+                        inline.is_empty() && self.file_symbols.contains_key(file)
+                    })
+                    .map(|(file, _)| file)
+                    .collect();
+                graph_files.sort();
+                graph_files.dedup();
+                if graph_files.len() == 1 {
+                    return Some(graph_files.remove(0));
+                }
                 let rust_path = parts.join("/");
-                let candidates = [
-                    Self::rel_join(&root, &format!("{rust_path}.rs")),
-                    Self::rel_join(&root, &format!("{rust_path}/mod.rs")),
-                ];
-                for cand in &candidates {
-                    if self.file_symbols.contains_key(cand) {
-                        return Some(cand.clone());
+                for root in self.rust_module_graph.crate_src_dirs_of(current_file) {
+                    let candidates = [
+                        Self::rel_join(&root, &format!("{rust_path}.rs")),
+                        Self::rel_join(&root, &format!("{rust_path}/mod.rs")),
+                    ];
+                    for cand in &candidates {
+                        if self.file_symbols.contains_key(cand)
+                            && !self
+                                .rust_module_graph
+                                .is_owned_by_disjoint_crate(current_file, cand)
+                        {
+                            return Some(cand.clone());
+                        }
                     }
                 }
                 parts.pop();
             }
         }
 
-        // Rust 2018 *uniform paths*: `use schema::stamp;` written beside
-        // `pub mod schema;` names this file's own child module, with no `self::`
-        // on it. That is how every crate root in this workspace is written —
-        // `pub use model::*;`, `pub use resolver::Resolver;` — and there was no
-        // arm for it. A bare specifier fell through to the language table,
-        // which carries no Rust rule at all, so it resolved to nothing and the
-        // crate surface was invisible to the re-export chain built above.
-        //
-        // Read as `self::`-relative and accepted only when the candidate is an
-        // indexed file, so an external crate name binds to nothing rather than
-        // to a coincidence: the corpus decides, not the guess. `use serde::…`
-        // probes a sibling `serde.rs`, finds none, and stays unresolved exactly
-        // as before.
         let rust_uniform_path = lang == "rust"
             && !clean_spec.is_empty()
             && !clean_spec.starts_with("crate::")
@@ -266,21 +273,29 @@ impl Resolver {
             }
             let mut parts: Vec<&str> = tail.split("::").collect();
             self.trim_to_indexed_depth(&mut parts);
-            // Both readings of "where does this module keep its children", best
-            // first — see `rust_module_dirs`. Each `super::` walks one directory
-            // up from whichever base is being tried.
-            // A `#[path]` module's first `super` is the file that declares it,
-            // so the walk starts from that file's own child directories.
-            let (walk_from, hops) = match self
-                .rust_path_modules
-                .get(current_file)
-                .filter(|_| hops > 0)
-            {
-                Some(declaring) => (declaring.as_str(), hops - 1),
-                None => (current_file, hops),
-            };
+            if hops > 0 {
+                let mut probe = parts.clone();
+                while !probe.is_empty() {
+                    let mut graph_files: Vec<String> = self
+                        .rust_module_graph
+                        .resolve_rel_path(current_file, hops, &probe)
+                        .into_iter()
+                        .filter(|(file, inline)| {
+                            inline.is_empty() && self.file_symbols.contains_key(file)
+                        })
+                        .map(|(file, _)| file)
+                        .collect();
+                    graph_files.sort();
+                    graph_files.dedup();
+                    if graph_files.len() == 1 {
+                        return Some(graph_files.remove(0));
+                    }
+                    probe.pop();
+                }
+            }
             let bases: Vec<String> = self
-                .rust_module_dirs(walk_from)
+                .rust_module_graph
+                .child_base_dirs(current_file, rust_uniform_path && hops == 0)
                 .into_iter()
                 .map(|mut module_dir| {
                     for _ in 0..hops {
@@ -295,13 +310,6 @@ impl Resolver {
                     let Some(base) = Self::normalize_rel(module_dir, &module_path) else {
                         continue;
                     };
-                    // `base` itself, before the two conventional forms: a
-                    // `#[path = "generated/tables.rs"] mod tables;` reaches this
-                    // rung as `self::generated/tables.rs`, and the extension is
-                    // already on it. Appending `.rs` to a path that has one probes
-                    // `tables.rs.rs` and finds nothing — which is precisely the
-                    // case the attribute exists to declare, so failing it would
-                    // leave the real file reported as imported by nothing.
                     for candidate in [base.clone(), format!("{base}.rs"), format!("{base}/mod.rs")]
                     {
                         if self.file_symbols.contains_key(&candidate) {
@@ -313,18 +321,11 @@ impl Resolver {
             }
         }
 
-        // One Rust crate naming another. Last of the Rust rungs on purpose: a
-        // path that resolves inside this crate is what the author wrote, and
-        // only a specifier no local module answers can be a sibling crate.
-        //
-        // `use devmap_store::schema::CURRENT_SCHEMA_VERSION;` walks the tail
-        // the same way `crate::` does, so a deep path lands on the module that
-        // declares the name; a bare `use devmap_store::X;` lands on the root and
-        // the re-export chain takes it the rest of the way.
         if lang == "rust" {
             let (head, tail) = clean_spec.split_once("::").unwrap_or((clean_spec, ""));
             if let Some(Some(root)) = self.rust_crate_roots.get(head) {
                 let root = root.clone();
+                let lib_file = self.rust_library_file(&root);
                 let mut parts: Vec<&str> = if tail.is_empty() {
                     Vec::new()
                 } else {
@@ -332,6 +333,15 @@ impl Resolver {
                 };
                 self.trim_to_indexed_depth(&mut parts);
                 while !parts.is_empty() {
+                    if let Some((file, _inline)) = self
+                        .rust_module_graph
+                        .resolve_from_crate_root_file(&lib_file, &parts)
+                        .filter(|(file, inline)| {
+                            inline.is_empty() && self.file_symbols.contains_key(file)
+                        })
+                    {
+                        return Some(file);
+                    }
                     let module_path = parts.join("/");
                     for candidate in [
                         Self::rel_join(&root, &format!("{module_path}.rs")),
@@ -343,10 +353,7 @@ impl Resolver {
                     }
                     parts.pop();
                 }
-                for candidate in [
-                    self.rust_library_file(&root),
-                    Self::rel_join(&root, "main.rs"),
-                ] {
+                for candidate in [lib_file, Self::rel_join(&root, "main.rs")] {
                     if self.file_symbols.contains_key(&candidate) {
                         return Some(candidate);
                     }
@@ -392,7 +399,9 @@ impl Resolver {
             // `util.h` mean this rung abstains — which is the same answer the
             // ambiguity ladder gives elsewhere in this resolver, and the reason
             // it can be trusted at all: it never picks a winner.
-            if !crate::importpath::is_relative_specifier(spec) {
+            if !crate::importpath::is_relative_specifier(spec)
+                && crate::importpath::stem_rung_allowed(lang)
+            {
                 for candidate in &candidates {
                     let basename = candidate.rsplit('/').next().unwrap_or(candidate);
                     if let Some(Some(unique)) = self.unique_basename.get(basename) {

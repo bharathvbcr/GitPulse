@@ -64,8 +64,9 @@ native commands.
   all documents refreshed.
 
 - **Durable diagnostics log** (`~/Library/Logs/Waylode/waylode.log` on macOS,
-  with `waylode.log.1` as the previous generation; legacy pre-rename installs
-  wrote `~/Library/Logs/GitPulse/gitpulse.log`). Each is bounded to 1 MiB. The
+  with dated archives `waylode.<UTC time>.log` kept for seven days; legacy
+  pre-rename installs wrote `~/Library/Logs/GitPulse/gitpulse.log`). Each file
+  is bounded to 2 MiB and the directory to 128 MiB. The
   Diagnostics report includes the actual path and any read/write degradation.
   The new performance records contain no command arguments or result bodies.
 
@@ -1909,7 +1910,7 @@ live arms (4,999 rewrites plus 2 = 5,001 calls against the simulated arms'
 5,002). Release build, **min of 5**, six arms interleaved and rotated each
 round.
 
-- manvi: `/Users/bharath/.local/bin/manvi`, v0.1.0, revision
+- manvi: `~/.local/bin/manvi`, v0.1.0, revision
   142fd8f67f2ca470decbd65b8d9387c472258820 (clean). First call (spawn plus
   call) 34.9 ms, excluded from the figures.
 - Host load: load average 19.8 on 18 cores at the start, 12.2 at the end, other
@@ -2203,6 +2204,12 @@ with the git binary and the app's `-c` pairs, so the subcommand is matched as a
 whole word after argv[0]). With the warm-up removed the assertion fails and
 prints both argvs; with it restored the counter is 1.
 
+Update 2026-11-29: merge rendering no longer calls `git_supports`. The
+`-m --first-parent` spelling for git < 2.31 was removed once the git floor
+(`MIN_GIT_VERSION`) reached 2.36, so commit details and patch reads no longer reach
+the `git version` probe. The bench's warm-up stays, because other rows still
+ask `git_supports`.
+
 **New rows.** `graph_spawns` and `churn_spawns` are seeded into the baseline
 with `scripts/bench-compare.mjs --write-baseline` run over a directory holding
 only their two reports, and those two benches spliced into the committed file
@@ -2430,7 +2437,11 @@ Known limits of the apparatus, as built:
 
 1. Set `allowTransparency` in `TerminalSession.svelte` to the decided value
    and build. Copy the bundle with `cp -c` under a different bundle id. Pass
-   `--env HOME=/private/tmp/gpe-bench` on every `open`.
+   `--env HOME=/private/tmp/gpe-bench` on every `open`. Also pass
+   `--env WAYLODE_AGENT_HOME=<your real home>`. The model picker then runs
+   `agy models` there, with your sign-in and login keychain. Under the scratch
+   home, agy saving its token raises macOS's "A keychain cannot be found"
+   dialog. Agent terminals in that copy still inherit the scratch home.
 2. Quit the installed app and every other WebKit host app. Size the window to
    1280×850, and record the display refresh rate.
 3. To find the test app's WebContent pid, run
@@ -3439,3 +3450,57 @@ Without a commit-graph the single walk is 14.8x faster by min (7.89 s to 0.53 s)
 The "Recommendation, not built" above (splice `old-tips..new-tips`) is still not built, and nothing here stitches or patches lanes. What changed is the token: it now also carries a hash of the walk's result (every field of every commit read, the has_more probe row included) and of what anchors the mainline (resolved branch tips, fallback tip, HEAD branch name). A reload whose token is stale only because a ref moved still pays the walk and the four probes on the server, but when the new walk hashes to the token's window the answer is `window_unchanged`: **no row on the wire, no lane solve, no row serialization**, only the current decorations, HEAD, notices and a fresh token. Anything else, a different commit set or order, a replace graft changing a parent inside the window, the default branch moving to another commit, a filter (whose notices come from assembly) or a degraded facet, is a full page as before. Decided from the walk, not from the ref tips, because identical tips can sit on different history (grafts, replace refs, shallow) and a new tip already inside the window can still reorder a topo walk.
 
 Tests (`commands::graph_token`, 300-commit fixture, window 100): a new branch on an in-window commit, a tag, and a ref that moves deep beyond the window each answer `window_unchanged` with no rows, under 1/20 of the full page's bytes, and the next reload is `unchanged`; the refs-only answer for a window of 100 and of 300 differs by under 64 bytes; a new tip commit, a replace graft with unchanged tips, a second parent added inside the window (same commits, different parents), the default branch moving back to an ancestor, a filtered view, a degraded facet and an old 48-character token are full pages; a refs-only answer built while the stamp is unsettled carries no token (never the held one). The frontend counts what it decodes (`graphStore.decodeCounters()`: answers, full, unchanged, refsOnly, rowsDecoded, refsDecoded); the vitest case shows a refs-only answer adds refs and no rows. **Not measured:** the wall time of a reload that ends refs-only on a 100k window (the walk still runs, cold, about as above); the saving is the wire and decode cost (inferred, not measured on a 100k window: the 52.4 MB payload above would become about the size of the ref list; the tests show the answer's bytes do not grow with the window at 100 and 300 rows), not the server walk.
+
+## 2026-11-29: status skip for unchanged worktrees, on a watch's word (ft-b7a499bf AC0/AC1)
+
+What was built (owner decision 2026-11-29: build it, including watches on worktrees no tab watches):
+
+- **One trust owner.** `watcher::skip::PollSkip`, which already decides when the 6 s status poll may skip, now also answers the worktree status cell (`engine::worktree::status_cell`, shared by the listing, insights, collision and `get_status`): a kept read is handed out with no new read when the watch on that worktree saw no event of any kind since the read began. The epoch is taken before the read; the age cap (60 s) counts from the real read; suspect and convicted watches vouch for nothing; two reads at one unchanged epoch whose bytes differ make the watch suspect; a row under an excluded directory widens the watch and is not kept under it. Its decisions are counted on their own `[scan-skip]` line beside `[poll-skip]` in the spawn-gate report.
+- **Opt-in only.** Only the app's answers to agents' insights (`insights::app_facets`) and to the edit hook's collision check (`insights::collision_memo`) consent, through `read_cancel::with_reuse_unchanged`, carried to worker threads by `CallerScope`. A positive is still re-read for real (`without_reuse`), and a worktree answered on a watch's word counts as memory for that rule. Every other caller (the Worktrees panel, the Work view, a read after a write, `get_status`) compares against the real read's start, as before. A vouched read reports its age from the vouch, so the asker's age promise (APP_TTL 2 s) still holds.
+- **Scan watches.** The app keeps up to 32 watches (`watcher::scan_watch`, beside the 32 tab watches) on worktrees those scans read and no tab watches, one registration at a time from one thread, retired after 10 minutes unasked or when a tab watch arrives. macOS only (elsewhere a watch is not recursive). `waylode-mcp`, hooks and headless runs register nothing.
+- **Hardening found on the way.** A re-registration (narrow to whole, a rule reload) now moves the epoch: a wider stream covers directories whose earlier writes no event announced.
+
+Measured (this host, load 7 per core, 44 GB swap, fseventsd delivery visibly stalled for the live watcher tests in the same runs, so read these as orders of magnitude):
+
+| what | value | how |
+|---|---|---|
+| git children one scan watch costs | 1 at start (`ls-files` for its ignore rules), 0 over 5 index writes | `watcher::scan_watch::tests::measure_git_children_one_scan_watch_costs` (ignored; run with `--ignored --nocapture`), one-commit fixture with no excluded directories |
+| git children a status read costs | 0 (in-process gix since 2026-11-07) | section "gix in-process status" above |
+| in-process status per worktree | about 4.3 to 10 ms | same section, 3,000-file fixture |
+
+So the saving is CPU (one gix status walk per quiet worktree per app-served ask), not git processes, and each scan watch costs one git child to start plus a stream, its loop thread and a kqueue thread. Every watch registers the repository's common git directory recursively, so any commit, stage or object write anywhere in the family moves every watch's epoch; the main tab's live counters on 2026-11-29 (`skipped=13,847 read_after_events=9,604`) put the quiet share of 6 s windows at about 59% with about 30 agent sessions active.
+
+**Not measured:** the skip rate and the CPU saved in the running app (needs an installed build: read `[scan-skip]` from the spawn-gate line); fseventsd CPU with the extra streams; a fixture with exclusions in force (where index writes re-check narrowing and do spawn). The post-gix `benches/git_inprocess_reads.rs` profile run was not repeated.
+
+## 2026-11-30: terminal output delivery, `Channel` eval versus fetch (J2): unmeasured
+
+**Nothing is measured for J2.** An earlier version of this section recorded 5.8 us and 29.7 us per frame from a JavaScriptCore micro-benchmark. That script is not in the repository, its history, or the lane scratch directory (`jsc_bench.js` and `jsc_full.js` there are an unrelated loopback-URL and output-hook benchmark, and neither builds a `Uint8Array` literal or calls `eval`), so the figures could not be reproduced and are struck. Nothing below stands on them.
+
+- **What the code does** (verified by reading `src-tauri/framework/tauri/src/ipc/channel.rs`, the local port of `tauri` 2.12.1, the version in `src-tauri/Cargo.lock`): a raw frame under `MAX_RAW_DIRECT_EXECUTE_THRESHOLD` (1024 bytes, line 38) is turned into a JSON number array by `serde_json::to_string` and delivered with `webview.eval(...)` (line 302 to 304, `JavaScriptChannelId::channel_on`; the same raw branch repeats at lines 421 to 427 in `Channel::from_callback_fn`). Larger frames go through the fetch path.
+- **Only external support:** upstream's comment at line 37 of the same file, that a 1024-byte payload runs roughly 30% faster through `eval` than through fetch on macOS. A comment in someone else's source, not our measurement, and no host, frame rate or method is given.
+- **Not measured, by anyone here:** the cost per frame of the `eval` path in WKWebView (including `evaluateJavaScript` dispatch across processes, the likely dominant cost); the fetch alternative end to end; either path at a stated frame rate in the live app.
+
+To decide: measure `eval` against fetch end to end in the live app, at a stated frame rate, with the script committed under `scripts/` and its output under `docs/perf-data/`.
+
+## 2026-11-30: terminal output acknowledgement cost, answered versus one-way (J1): re-measured
+
+The first figures (10.5 us CPU per answered ack, 3.8 us one-way, p50 9.7 us) came from a single ABBA set with no spread. They were re-measured with `terminal::tests::ack_cost` (`#[ignore]`; `cargo test --release --lib -- --ignored --nocapture --test-threads=1 what_an_output_acknowledgement_costs`; that filter matches one test, `1 passed`): a release build, 2,000 acks per block, **null sets** first (the same configuration in both arms of an ABBA set: 2 answered, 2 one-way), then **5 ABBA sets** (answered, one-way, one-way, answered), in one process on one spawned session, which the test closes at the end and checks is gone. Sets are separated by a 3 s pause (`ACKCOST_GAP_MS`): one set takes about 0.1 s, so the run is 29.8 s and the 9 sets span about 25 s of host load. Apple M5 Pro, 18 cpus; the host was busy, load1 15.97 at the start and 13.52 at the end (`uptime` before and after is in the data file; the per-block `load1` is the kernel's 1-minute average, so it is a label for the run, not a per-block reading). Raw output: `docs/perf-data/ack-cost-2026-11-30.txt`.
+
+**Provenance correction.** The previous committed output (893b1b377) was produced with the filter `ack_cost`, which also matches the ignored watcher test `measure_callback_cost_of_ignored_churn_main_versus_stage_1` (`callback_cost` contains `ack_cost`), so its `2 passed ... 102 s` line was mostly that other test; its 28 blocks spanned 0.43 s in total, so its "n = 5" spread was sub-second variation, and the load wording there ("10.8 to 13 during the run", "does not move in a 100 s run") was not supported by its readings (two `uptime` stamps 22 minutes apart). That output is replaced by this one; its figures (answered 11.1 us, one-way 5.5 us) are in git history only.
+
+| per ack, socket leg only, n = 5 sets (null: n = 2 each) | median | min to max |
+|---|---|---|
+| null gap, answered vs answered, CPU | 1.2% | 0.1% to 2.2% |
+| null gap, one-way vs one-way, CPU | 3.2% | 3.0% to 3.4% |
+| answered: CPU | 12.8 us | 11.9 to 20.5 |
+| answered: voluntary context switches | 2.00 | 2.00 to 2.00 |
+| answered: unix syscalls | 4.00 | 4.00 to 4.01 |
+| answered: wall p50 | 10.4 us | 10.3 to 22.8 |
+| one-way: CPU | 5.0 us | 4.9 to 6.8 |
+| one-way: voluntary context switches | 0.09 | 0.07 to 0.11 |
+| one-way: unix syscalls | 2.57 | 2.32 to 2.68 |
+| one-way: wall p50 | 1.35 us | 1.2 to 2.2 |
+
+Reading it: the answered arm is steady except for set 0, the first after the null sets (15.5 and 25.6 us per block); the other four sets are 11.9 to 13.4 us. The one-way blocks are bimodal in time, not in arm order: the ten values sorted are 4.44 to 5.27 us for sets 0 to 2 and 6.15 to 7.08 us for sets 3 and 4, and the one-way null gap (3.0% to 3.4%) is larger than the answered one, so read one-way as "4.4 to 7.1 us, about half the answered cost", not a point value; its wall time is 1 to 2 us because the call returns before the host has finished. Per-block summaries (n = 10 each) are in the data file.
+
+What it supports (inferred products, not measured at those rates): 12.8 us answered at about 60 acks/s is 0.077% of a core. The 2026-10-28 flood (58 to 60 MiB/s) implies about 540 acks/s by the coalescer's bound: 0.69% of a core at the median, **1.45x under the 1% that would justify a wire change, and 1.1% at the slowest set (20.5 us), over it**; that flood rate comes from a Chrome benchmark (60.4 to 58.5 MiB/s), not WKWebView. The conclusion for frame-paced output is unchanged: the wire stays answered. For the flood the margin is thinner than the first run suggested (1.45x, not 1.7x) and one set crossed the line, so that case is undecided, not passed. **Not measured:** the Tauri invoke, the tokio await and the `control_async` pool hop; a WKWebView delivery rate; repeated process runs (the 5 sets share one process and one session, so this is n = 1 process run); a quiet host.

@@ -1,19 +1,37 @@
 {
   "name": "waylode",
   "version": "0.2.0-beta.1",
-  "description": "Waylode control plane for agents: worktrees, collisions, ledger, provenance, in-process code intelligence, and the task board. It never runs git push, and the skills that change the default branch or the remote act only after you approve their plan.",
+  "description": "Waylode control plane and bidirectional A2A bridge for coding agents: worktrees, edit tracking, collision radar, ledger, provenance, in-process code intelligence, multi-agent terminal orchestration, peer messaging, and the task board. It never runs git push, and the skills that change the default branch or the remote act only after you approve their plan.",
   "author": {
-    "name": "Waylode Team"
+    "name": "Waylode Team",
+    "url": "https://gitpulse.vbcr.dev"
   },
+  "homepage": "https://gitpulse.vbcr.dev",
+  "repository": "https://github.com/bharathvbcr/GitPulse",
+  "license": "MIT OR Apache-2.0",
+  "keywords": [
+    "git",
+    "mcp",
+    "worktrees",
+    "code-intelligence",
+    "insights",
+    "a2a",
+    "multi-agent",
+    "antigravity"
+  ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Waylode",
-    "shortDescription": "Inspect Git repositories through Waylode.",
-    "longDescription": "Waylode exposes repository, worktree, collision, ledger, provenance, and code-intelligence tools to Codex, plus the task-board write tools (add, import, complete, merge, delete). It never runs git push, and the skills that change the default branch or the remote act only after you approve their plan.",
+    "shortDescription": "Worktrees, collisions, A2A messaging, code intelligence, and task orchestration through Waylode.",
+    "longDescription": "Waylode exposes repository, worktree, collision radar, A2A peer messaging, multi-agent terminal orchestration, ledger, provenance, and code-intelligence tools to Codex, plus task-board writes (add, import, complete, merge, delete). It never runs git push, and the skills that change the default branch or the remote act only after you approve their plan.",
     "developerName": "Waylode Team",
-    "category": "Productivity",
-    "capabilities": [],
+    "category": "Developer Tools",
+    "capabilities": [
+      "mcp",
+      "skills"
+    ],
     "defaultPrompt": "Inspect this repository with Waylode before making changes."
   },
-  "mcpServers": "./.mcp.json"
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/hooks.json"
 }

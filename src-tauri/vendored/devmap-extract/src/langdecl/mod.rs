@@ -70,9 +70,16 @@ pub(crate) struct Declaration {
     /// emission; keeping the declared kind here means the owner rule lives in
     /// one place rather than in every language module.
     pub declared_kind: SymbolKind,
+    /// Enclosing namespace path (e.g. `a.b` for C++ `namespace a::b`), kept
+    /// distinct from `owner` so free functions inside a namespace stay
+    /// `SymbolKind::Function` rather than being promoted to `SymbolKind::Method`.
+    pub namespace: Option<String>,
     /// The type, protocol, object or extension that owns this declaration.
     pub owner: Option<String>,
     pub name: String,
+    /// Optional qualified-name leaf spelling when it differs from the bare
+    /// `name` (e.g. Objective-C `-run` / `+run` where `name` stays `"run"`).
+    pub qualified_leaf: Option<String>,
 }
 
 impl Declaration {
@@ -89,24 +96,42 @@ impl Declaration {
         let name = name.into();
         (!name.is_empty()).then_some(Self {
             declared_kind,
+            namespace: None,
             owner: owner.filter(|owner| !owner.is_empty()),
             name,
+            qualified_leaf: None,
         })
+    }
+
+    pub(crate) fn with_namespace(mut self, namespace: Option<String>) -> Self {
+        self.namespace = namespace.filter(|ns| !ns.is_empty());
+        self
+    }
+
+    pub(crate) fn with_qualified_leaf(mut self, leaf: impl Into<String>) -> Self {
+        let leaf = leaf.into();
+        self.qualified_leaf = (!leaf.is_empty()).then_some(leaf);
+        self
     }
 
     /// The identity a call must join to.
     pub(crate) fn qualified(&self, file_symbol_name: &str) -> String {
-        match &self.owner {
-            Some(owner) => format!("{file_symbol_name}::{owner}.{}", self.name),
-            None => format!("{file_symbol_name}::{}", self.name),
+        let leaf = self.qualified_leaf.as_deref().unwrap_or(&self.name);
+        match (&self.namespace, &self.owner) {
+            (Some(ns), Some(owner)) => format!("{file_symbol_name}::{ns}.{owner}.{leaf}"),
+            (Some(ns), None) => format!("{file_symbol_name}::{ns}.{leaf}"),
+            (None, Some(owner)) => format!("{file_symbol_name}::{owner}.{leaf}"),
+            (None, None) => format!("{file_symbol_name}::{leaf}"),
         }
     }
 
-    /// The containing symbol: the owning type, or the file.
+    /// The containing symbol: the owning type (with its namespace, if any), or
+    /// the file.
     pub(crate) fn parent_symbol(&self, file_symbol_name: &str) -> String {
-        match &self.owner {
-            Some(owner) => format!("{file_symbol_name}::{owner}"),
-            None => file_symbol_name.to_string(),
+        match (&self.namespace, &self.owner) {
+            (Some(ns), Some(owner)) => format!("{file_symbol_name}::{ns}.{owner}"),
+            (None, Some(owner)) => format!("{file_symbol_name}::{owner}"),
+            (_, None) => file_symbol_name.to_string(),
         }
     }
 

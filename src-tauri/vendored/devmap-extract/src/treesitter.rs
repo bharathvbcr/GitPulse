@@ -75,6 +75,9 @@ pub(crate) use self::scope_locals::*;
 
 mod cfg_copies;
 
+mod java_facts;
+use self::java_facts::*;
+
 #[cfg(test)]
 mod tests;
 

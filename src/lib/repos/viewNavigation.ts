@@ -1,8 +1,11 @@
 import { hasUnstagedChanges } from "../files/fileStatus";
+import { sectionOff, viewDisabled } from "../features/clamp";
+import { disabledFeatures } from "../features/featureStore";
 import { graphStore, type InvokeFn } from "../stores/graphStore";
+import { toastStore } from "../stores/toastStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { historySelectionLabel, sanitizeHistoryList, type HistoryList } from "../views/historyList";
-import { resolveSection } from "../views/viewRegistry";
+import { describeDestination, resolveSection } from "../views/viewRegistry";
 import { createDiffSelection } from "./diffSelection";
 import { sameRepo, type PathIdentityOptions } from "./paths";
 import type { ViewTab } from "./persist";
@@ -29,6 +32,23 @@ export interface ViewNavigationDeps {
     opts?: { summary?: string; pin?: boolean },
   ) => Promise<void>;
   setFleetOpen?: (open: boolean) => void;
+  /** Feature ids turned off in Settings → Features. Defaults to the feature store. */
+  disabledFeatures?: () => readonly string[];
+  /** Tells the user a switch was refused. Defaults to one toast linking to Settings → Features. */
+  refuseDoor?: (destination: string) => void;
+}
+
+/** One notice, with a way to the switch that closed the door. */
+function noticeDoorClosed(destination: string): void {
+  toastStore.action(
+    `${destination} is turned off in Settings → Features.`,
+    "Open Features settings",
+    () => {
+      window.dispatchEvent(
+        new CustomEvent("waylode:open-settings", { detail: { section: "features" } }),
+      );
+    },
+  );
 }
 
 /**
@@ -43,6 +63,28 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   const setFleetOpen =
     deps.setFleetOpen ?? ((open) => interfaceStore.setFleetOpen(open));
 
+  const disabledNow = deps.disabledFeatures ?? disabledFeatures;
+  const refuse = deps.refuseDoor ?? noticeDoorClosed;
+
+  /**
+   * True when `tab` (or `section` of it) is turned off. The caller leaves
+   * state alone and the user is told once; a refused link must never land on
+   * Work without saying why.
+   */
+  function doorClosed(tab: ViewTab, section?: string): boolean {
+    const off = disabledNow();
+    if (viewDisabled(tab, off)) {
+      refuse(describeDestination(tab));
+      return true;
+    }
+    const wanted = section ? resolveSection(tab, section) : null;
+    if (wanted && sectionOff(tab, wanted, off)) {
+      refuse(describeDestination(tab, wanted));
+      return true;
+    }
+    return false;
+  }
+
   const diffSelection = createDiffSelection({
     invoke: invokeFn,
     activeSession: deps.activeSession,
@@ -51,6 +93,11 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   });
 
   function selectFileDiff(filePath: string, isStaged: boolean = false): Promise<void> {
+    // Every caller (the sidebar's file list, the diff pane itself, the refetch
+    // after a mutation, which asks only while History → Diff is shown through
+    // the feature clamp) shows the diff in History; with that door closed a
+    // click would show nothing.
+    if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath, ignoreWhitespace) =>
         invoke<DiffPayload>("cmd_get_file_diff", {
@@ -81,6 +128,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   }
 
   function selectCommitFileDiff(commitId: string, filePath: string): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath) =>
         invoke<DiffPayload>("cmd_get_commit_file_diff", {
@@ -97,6 +145,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   }
 
   function selectRangeDiff(from: string, to: string): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath) =>
         invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
@@ -113,6 +162,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     target: string,
     filePath: string | null,
   ): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath) =>
         invoke<DiffPayload>("cmd_get_compare_diff", {
@@ -134,6 +184,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     repoPath?: string,
     isStaged?: boolean,
   ): Promise<void> {
+    if (doorClosed("history", "diff")) return;
     const session = deps.activeSession();
     const target = repoPath ?? session?.path;
     if (!target) return;
@@ -232,6 +283,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     selectCompareFileDiff: (base: string, target: string, filePath: string) =>
       selectComparison(base, target, filePath),
     setActiveTab: (tab: ViewTab, section?: string) => {
+      if (doorClosed(tab, section)) return;
       deps.bumpOpenEpoch();
       const session = deps.activeSession();
       if (!session) return;
@@ -256,6 +308,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       deps.flushPersist();
     },
     setViewSection: (tab: ViewTab, section: string) => {
+      if (doorClosed(tab, section)) return;
       deps.bumpOpenEpoch();
       const session = deps.activeSession();
       if (!session) return;
@@ -293,6 +346,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       return true;
     },
     inspectCommitInHistory: (commitId: string) => {
+      if (doorClosed("history")) return;
       deps.bumpOpenEpoch();
       const session = deps.activeSession();
       if (!session || !commitId) return;

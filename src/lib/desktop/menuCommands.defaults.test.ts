@@ -80,40 +80,89 @@ describe("Check for Updates from the menu", () => {
     releaseUrl: "https://example.test/releases/tag/v1.1.0",
     checked: true,
     error: null,
+    channel: "stable",
+    arch: "aarch64",
+    installMethod: "macos_app",
+    recommendedAsset: "Waylode_1.1.0_universal.dmg",
+    checksumsUrl: "https://example.test/releases/download/v1.1.0/Waylode_1.1.0_SHA256SUMS.txt",
     ...over,
   });
 
-  it("reports a check that could not run as an error, never as up to date", async () => {
+  it("reports a check that could not run as an error with a Releases page action", async () => {
     const error = vi.spyOn(toastStore, "error").mockImplementation(() => "" as never);
     const success = vi.spyOn(toastStore, "success").mockImplementation(() => "" as never);
-    checkMock.mockResolvedValue(result({ checked: false, updateAvailable: false, error: "offline" }));
+    checkMock.mockResolvedValue(
+      result({
+        checked: false,
+        updateAvailable: false,
+        releaseUrl: "https://example.test/releases",
+        error: "offline",
+      }),
+    );
     await checkUpdatesFromMenu();
+    expect(checkMock).toHaveBeenCalledWith({ manual: true });
     expect(error).toHaveBeenCalledTimes(1);
+    const [, action] = error.mock.calls[0]!;
+    expect(action?.label).toBe("Releases page");
+    action?.onClick();
+    expect(openMock).toHaveBeenCalledWith("https://example.test/releases");
     expect(success).not.toHaveBeenCalled();
   });
 
-  it("offers the release and stops nagging about that version", async () => {
+  it("omits the Releases page action when a failed check carries no releaseUrl", async () => {
+    const error = vi.spyOn(toastStore, "error").mockImplementation(() => "" as never);
+    checkMock.mockResolvedValue(
+      result({ checked: false, updateAvailable: false, releaseUrl: "", error: "offline" }),
+    );
+    await checkUpdatesFromMenu();
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("offline"));
+  });
+
+  it("offers the release, records lastUpdateCheckAt, and dismisses only after View release succeeds", async () => {
     const action = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
     const dismiss = vi.spyOn(interfaceStore, "dismissUpdateVersion");
+    const markChecked = vi.spyOn(interfaceStore, "markUpdateChecked");
     checkMock.mockResolvedValue(result());
     await checkUpdatesFromMenu();
-    expect(dismiss).toHaveBeenCalledWith("1.1.0");
+    expect(markChecked).toHaveBeenCalledTimes(1);
+    expect(dismiss).not.toHaveBeenCalled();
     expect(action).toHaveBeenCalledTimes(1);
     const [, label, onClick, duration] = action.mock.calls[0]!;
     expect(label).toBe("View release");
     expect(duration).toBe(12000);
-    (onClick as () => void)();
+    await (onClick as () => Promise<void | boolean>)();
     expect(openMock).toHaveBeenCalledWith("https://example.test/releases/tag/v1.1.0");
+    expect(dismiss).toHaveBeenCalledWith("1.1.0");
   });
 
-  it("surfaces a failure to open the release page instead of dropping it", async () => {
+  it("surfaces a failure to open the release page, keeps the toast open, and does not dismiss", async () => {
     const action = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
     const error = vi.spyOn(toastStore, "error").mockImplementation(() => "" as never);
+    const dismiss = vi.spyOn(interfaceStore, "dismissUpdateVersion");
     openMock.mockRejectedValueOnce(new Error("no browser"));
     checkMock.mockResolvedValue(result());
     await checkUpdatesFromMenu();
-    (action.mock.calls[0]![2] as () => void)();
-    await vi.waitFor(() => expect(error).toHaveBeenCalled());
+    const outcome = await (action.mock.calls[0]![2] as () => Promise<void | boolean>)();
+    expect(outcome).toBe(false);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(dismiss).not.toHaveBeenCalled();
+  });
+
+  it("skips markUpdateChecked when the release channel changes mid-flight", async () => {
+    const markChecked = vi.spyOn(interfaceStore, "markUpdateChecked");
+    const success = vi.spyOn(toastStore, "success").mockImplementation(() => "" as never);
+    interfaceStore.setIncludeBetaUpdates(false);
+    checkMock.mockImplementationOnce(async () => {
+      interfaceStore.setIncludeBetaUpdates(true);
+      return result({ updateAvailable: false, latestVersion: "1.0.0" });
+    });
+    try {
+      await checkUpdatesFromMenu();
+      expect(markChecked).not.toHaveBeenCalled();
+      expect(success).toHaveBeenCalledTimes(1);
+    } finally {
+      interfaceStore.setIncludeBetaUpdates(false);
+    }
   });
 
   it("says plainly when the build is current", async () => {

@@ -482,8 +482,18 @@ function arMember(name: string, data: Buffer): Buffer {
   const header = Buffer.from(`${name.padEnd(16)}${"0".padEnd(12)}${"0".padEnd(6)}${"0".padEnd(6)}${"100644".padEnd(8)}${String(data.length).padEnd(10)}\`\n`, "latin1");
   return Buffer.concat([header, data, data.length % 2 ? Buffer.from("\n") : Buffer.alloc(0)]);
 }
-const debOf = (dataName: string, data: Buffer) =>
-  Buffer.concat([Buffer.from("!<arch>\n"), arMember("debian-binary", Buffer.from("2.0\n")), arMember("control.tar.gz", gzipSync(tarball())), arMember(dataName, data)]);
+const infoPlist = (
+  version = VERSION,
+  identifier = "dev.vbcr.waylode",
+  bundleVersion = version.split("-")[0],
+) =>
+  Buffer.from(
+    `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n  <key>CFBundleShortVersionString</key>\n  <string>${version}</string>\n  <key>CFBundleVersion</key>\n  <string>${bundleVersion}</string>\n  <key>CFBundleIdentifier</key>\n  <string>${identifier}</string>\n</dict></plist>\n`,
+  );
+const debControl = (version = VERSION, arch = "amd64", pkg = "waylode") =>
+  gzipSync(tarball(tarEntry("./control", Buffer.from(`Package: ${pkg}\nVersion: ${version}\nArchitecture: ${arch}\n`), { mode: 0o644 })));
+const debOf = (dataName: string, data: Buffer, control: Buffer = debControl()) =>
+  Buffer.concat([Buffer.from("!<arch>\n"), arMember("debian-binary", Buffer.from("2.0\n")), arMember("control.tar.gz", control), arMember(dataName, data)]);
 
 type Extracted = Record<string, Buffer | { symlink: string } | { hardlink: string }>;
 
@@ -499,12 +509,20 @@ async function bundles(overrides: Record<string, Buffer | Extracted> = {}, bins 
     const override = overrides[spec.asset];
     if (spec.format === "app-tar") {
       const body = override instanceof Buffer ? override
-        : gzipSync(tarball(...bins.map((bin) => tarEntry(`./Waylode.app/Contents/MacOS/${bin}`, universal()))));
+        : gzipSync(tarball(
+          tarEntry("./Waylode.app/Contents/Info.plist", infoPlist(), { mode: 0o644 }),
+          ...bins.map((bin) => tarEntry(`./Waylode.app/Contents/MacOS/${bin}`, universal())),
+        ));
       writeFileSync(target, body);
     } else if (spec.format === "deb") {
       const machine = spec.arch === "arm64" ? 0xb7 : 0x3e;
+      const debArch = spec.arch === "arm64" ? "arm64" : "amd64";
       const body = override instanceof Buffer ? override
-        : debOf("data.tar.gz", gzipSync(tarball(...bins.map((bin) => tarEntry(`./usr/bin/${bin}`, elf(machine))))));
+        : debOf(
+          "data.tar.gz",
+          gzipSync(tarball(...bins.map((bin) => tarEntry(`./usr/bin/${bin}`, elf(machine))))),
+          debControl(VERSION, debArch),
+        );
       writeFileSync(target, body);
     } else {
       writeFileSync(target, "installer");
@@ -538,7 +556,12 @@ const NSIS = `Waylode_${VERSION}_x64-setup.exe`;
 const NSIS_ARM = `Waylode_${VERSION}_arm64-setup.exe`;
 const macTar = (...entries: Buffer[]) => gzipSync(tarball(...entries));
 const macBin = (bin: string, data = universal(), opts = {}) => tarEntry(`Waylode.app/Contents/MacOS/${bin}`, data, opts);
-const allMacBins = (skip = "") => BINS.filter((bin) => bin !== skip).map((bin) => macBin(bin));
+const macPlist = (version = VERSION, identifier = "dev.vbcr.waylode", bundleVersion = version.split("-")[0]) =>
+  tarEntry("Waylode.app/Contents/Info.plist", infoPlist(version, identifier, bundleVersion), { mode: 0o644 });
+const allMacBins = (skip = "") => [
+  macPlist(),
+  ...BINS.filter((bin) => bin !== skip).map((bin) => macBin(bin)),
+];
 
 describe("7z listing", () => {
   const listing = (...entries: string[]) => `\nListing archive: x\n\n--\nPath = /a/x.msi\nType = Compound\n----------\n${entries.join("\n\n")}\n`;
@@ -766,11 +789,17 @@ describe("bundle contents", () => {
     });
 
     it("fails an amd64 ELF in the arm64 deb, an arm64 ELF in the amd64 deb, and a non-ELF", async () => {
-      const deb = (machine: number, bin = "wayloded") => debOf("data.tar.gz", gzipSync(tarball(
-        ...BINS.filter((name) => name !== bin).map((name) => tarEntry(`./usr/bin/${name}`, elf(machine === 0x3e ? 0xb7 : 0x3e))), tarEntry(`./usr/bin/${bin}`, elf(machine)))));
-      const wrongArm = check(await bundles({ [DEB_ARM]: deb(0x3e) }));
+      const deb = (machine: number, debArch: string, bin = "wayloded") => debOf(
+        "data.tar.gz",
+        gzipSync(tarball(
+          ...BINS.filter((name) => name !== bin).map((name) => tarEntry(`./usr/bin/${name}`, elf(machine === 0x3e ? 0xb7 : 0x3e))),
+          tarEntry(`./usr/bin/${bin}`, elf(machine)),
+        )),
+        debControl(VERSION, debArch),
+      );
+      const wrongArm = check(await bundles({ [DEB_ARM]: deb(0x3e, "arm64") }));
       expect(wrongArm.violations).toEqual([`${DEB_ARM}: wrong-arch: wayloded`]);
-      const wrongX64 = check(await bundles({ [DEB]: deb(0xb7) }));
+      const wrongX64 = check(await bundles({ [DEB]: deb(0xb7, "amd64") }));
       expect(wrongX64.violations).toEqual([`${DEB}: wrong-arch: wayloded`]);
       const notElf = check(await bundles({ [DEB]: debOf("data.tar.gz", gzipSync(tarball(...BINS.map((name) => tarEntry(`./usr/bin/${name}`, name === "wayloded" ? pe(0x8664) : elf(0x3e)))))) }));
       expect(notElf.violations).toEqual([`${DEB}: wrong-arch: wayloded`]);
@@ -875,8 +904,35 @@ describe("bundle contents", () => {
 
     it("walks ar members past odd-length padding", async () => {
       const data = gzipSync(tarball(...BINS.map((bin) => tarEntry(`./usr/bin/${bin}`, elf(0x3e)))));
-      const odd = Buffer.concat([Buffer.from("!<arch>\n"), arMember("debian-binary", Buffer.from("2.0")), arMember("control.tar.gz", Buffer.from("abc")), arMember("data.tar.gz", data)]);
+      const odd = Buffer.concat([Buffer.from("!<arch>\n"), arMember("debian-binary", Buffer.from("2.0")), arMember("control.tar.gz", debControl()), arMember("data.tar.gz", data)]);
       expect(check(await bundles({ [DEB]: odd })).violations).toEqual([]);
+    });
+
+    it("refuses a deb whose control Package, Version, or Architecture disagrees or lacks control", async () => {
+      const data = gzipSync(tarball(...BINS.map((bin) => tarEntry(`./usr/bin/${bin}`, elf(0x3e)))));
+      const wrongMeta = debOf("data.tar.gz", data, debControl("0.0.1", "arm64", "gitpulse"));
+      expect(check(await bundles({ [DEB]: wrongMeta })).violations).toEqual([
+        `${DEB}: deb-package: expected waylode, found gitpulse`,
+        `${DEB}: deb-version: expected ${VERSION}, found 0.0.1`,
+        `${DEB}: deb-arch: expected amd64, found arm64`,
+      ]);
+      const emptyControl = debOf("data.tar.gz", data, gzipSync(tarball()));
+      expect(check(await bundles({ [DEB]: emptyControl })).violations).toEqual([
+        `${DEB}: missing: deb control`,
+      ]);
+    });
+
+    it("refuses an app.tar.gz whose Info.plist version, CFBundleVersion, or bundle identifier disagrees", async () => {
+      const wrongPlist = macTar(macPlist("0.0.1", "com.wrong.id", "9.9.9"), ...BINS.map((bin) => macBin(bin)));
+      expect(check(await bundles({ [MAC]: wrongPlist })).violations).toEqual([
+        `${MAC}: plist-version: expected ${VERSION}, found 0.0.1`,
+        `${MAC}: plist-bundle-version: expected ${VERSION}, found 9.9.9`,
+        `${MAC}: plist-identifier: expected dev.vbcr.waylode, found com.wrong.id`,
+      ]);
+      const noPlist = macTar(...BINS.map((bin) => macBin(bin)));
+      expect(check(await bundles({ [MAC]: noPlist })).violations).toEqual([
+        `${MAC}: missing: Contents/Info.plist`,
+      ]);
     });
   });
 
@@ -1185,7 +1241,13 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
     const appDir = path.join(parent, "Waylode.app");
     mkdirSync(path.join(appDir, "Contents", "MacOS"), { recursive: true });
     mkdirSync(path.join(appDir, "Contents", "Resources", "plugin"), { recursive: true });
-    writeFileSync(path.join(appDir, "Contents", "Info.plist"), "<plist/>");
+    writeFileSync(
+      path.join(appDir, "Contents", "Info.plist"),
+      infoPlist(
+        (JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")) as { version: string }).version,
+        "dev.vbcr.waylode",
+      ),
+    );
     writeFileSync(path.join(appDir, "Contents", "Resources", "plugin", "plugin.json"), '{"name":"waylode"}');
     for (const bin of bins) {
       writeFileSync(path.join(appDir, "Contents", "MacOS", bin), machO(), { mode: 0o755 });
@@ -1203,6 +1265,28 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
 
     const fatApp = makeApp(undefined, BINS, universal);
     expect(inspectAppBundle({ appPath: fatApp, binaries: BINS, universal: true })).toEqual({ ok: true, invalid: false, violations: [] });
+
+    const wrongMeta = makeApp((appDir) => {
+      writeFileSync(path.join(appDir, "Contents", "Info.plist"), infoPlist("9.9.9", "com.legacy.app", "8.8.8"));
+    });
+    expect(
+      inspectAppBundle({ appPath: wrongMeta, binaries: BINS, expectedVersion: "1.2.3-beta.1", expectedIdentifier: "dev.vbcr.waylode" }),
+    ).toEqual({
+      ok: false,
+      invalid: false,
+      violations: [
+        "plist-version: expected 1.2.3-beta.1, found 9.9.9",
+        "plist-bundle-version: expected 1.2.3, found 8.8.8",
+        "plist-identifier: expected dev.vbcr.waylode, found com.legacy.app",
+      ],
+    });
+
+    const betaApp = makeApp((appDir) => {
+      writeFileSync(path.join(appDir, "Contents", "Info.plist"), infoPlist("1.2.3-beta.1", "dev.vbcr.waylode", "1.2.3"));
+    });
+    expect(
+      inspectAppBundle({ appPath: betaApp, binaries: BINS, expectedVersion: "1.2.3-beta.1", expectedIdentifier: "dev.vbcr.waylode" }),
+    ).toEqual({ ok: true, invalid: false, violations: [] });
   });
 
   it("fails on .map files, uppercase .MAP files, symlinked .map entries, .map directories, and sourceMappingURL comments", () => {

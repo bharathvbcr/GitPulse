@@ -6,23 +6,26 @@
 //! profile, a settings file, the log or the webview. The webview can store a
 //! key, delete it and ask whether one is present, and that is all.
 //!
-//! The Keychain is driven through `/usr/bin/security` rather than a binding
-//! crate. The key travels on the tool's stdin (`security -i`), never in its
-//! argv, where any process on the machine could read it from the process
-//! table. `security -i` exits 0 when a command inside it fails (a missing
-//! keychain is reported nowhere), so a save is confirmed by reading the item
-//! back, not by the exit status.
+//! The item is created and read in-process through `Security.framework» (see
+//! [`crate::secitem`]), so its access list trusts Waylode and nothing else. It
+//! is deliberately not made with `/usr/bin/security`: an item made by that tool
+//! trusts it, and any process of the same user, a sandboxed agent lane
+//! included, could run `security find-generic-password -w` and read the key
+//! with no prompt. `/usr/bin/security` is still used for the pre-existing
+//! items under [`LEGACY_SERVICES`], which only it can read without a prompt:
+//! each is read once, copied into the app-owned item, and deleted.
 //!
-//! **At rest.** Every item here (the API key and the `claude setup-token` token)
-//! is a login-Keychain item created by `/usr/bin/security`. Any process
-//! running as the user, a local agent included, can read it with
-//! `security find-generic-password -w` without a prompt while the Keychain is
-//! unlocked. Moving them to an app-only store is an owner decision (it needs a
-//! signed access group and a migration), not made here.
+//! The `claude setup-token` token Waylode hands to agents on the remote hosts
+//! the person opted in (spec 004 T-54) is kept the same way: its own app-owned
+//! item, under its own service and account, so it can never be read as, or
+//! delete, the API key. Secrets read here are wiped from memory when dropped.
 
 use crate::ipc_error::CommandError;
+use crate::secitem::GenericPasswords;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -32,41 +35,58 @@ use crate::engine::process::run_bounded_capped;
 /// the spawned harness must promise to withhold from its own children.
 pub(crate) const CLAUDE_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 
-const SERVICE: &str = "dev.vbcr.waylode.anthropic-api-key";
-/// Pre-rename service names, ordered newest-first. Read as a fallback and moved
-/// to [`SERVICE`] on first use; see [`Keychain::load`].
-const LEGACY_SERVICES: [&str; 2] = [
+/// The app-owned item. Its name differs from every legacy one on purpose: the
+/// item under the previous name was made by `security` and keeps an access
+/// list that trusts it, and an update or an overwrite would keep that list.
+pub(crate) const SERVICE: &str = "dev.vbcr.waylode.anthropic-api-key.app";
+/// Items made by `/usr/bin/security`, ordered newest-first: the pre-in-process
+/// name of the current service, then the pre-rename names. Read as a fallback
+/// and moved to [`SERVICE`] on first use; see [`Keychain::load`].
+const LEGACY_SERVICES: [&str; 3] = [
+    "dev.vbcr.waylode.anthropic-api-key",
     "dev.vbcr.gitpulse.anthropic-api-key",
     "com.gitpulse.desktop.anthropic-api-key",
 ];
-const ACCOUNT: &str = "manvi";
+pub(crate) const ACCOUNT: &str = "manvi";
 
-/// The `claude setup-token` token Waylode hands to agents on the remote hosts
-/// the person opted in (spec 004 T-54). Its own service and account, so it can
-/// never be read as, or delete, the Manvi key above.
-const SETUP_TOKEN_SERVICE: &str = "dev.vbcr.waylode.claude-setup-token";
+/// The app-owned item for the `claude setup-token` token (spec 004 T-54).
+/// Named apart from the item `/usr/bin/security` made for it before, for the
+/// same reason as [`SERVICE`].
+const SETUP_TOKEN_SERVICE: &str = "dev.vbcr.waylode.claude-setup-token.app";
+/// The token's item as `/usr/bin/security` made it: read once, moved to
+/// [`SETUP_TOKEN_SERVICE`], and deleted, like [`LEGACY_SERVICES`].
+const LEGACY_SETUP_TOKEN_SERVICES: [&str; 1] = ["dev.vbcr.waylode.claude-setup-token"];
 const SETUP_TOKEN_ACCOUNT: &str = "remote-hosts";
 /// The variable Claude Code reads that token from.
 pub(crate) const SETUP_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 pub(crate) const MIN_TOKEN_LEN: usize = 20;
 const MAX_TOKEN_LEN: usize = 512;
 
-/// One secret kept in the login Keychain: which account it is under, what it
-/// is called in a message, and what it must look like.
+/// One secret kept in the login Keychain: its app-owned item, the items
+/// `security` made for it before, which account it is under, what it is called
+/// in a message, and what it must look like.
 #[derive(Clone, Copy)]
 struct Item {
+    /// Created, read and deleted in-process; never passed to `security`.
+    service: &'static str,
+    /// Items made by `/usr/bin/security`, newest-first; see [`Keychain::load_item`].
+    legacy: &'static [&'static str],
     account: &'static str,
     what: &'static str,
     validate: fn(&str) -> Result<&str, String>,
 }
 
 const API_KEY: Item = Item {
+    service: SERVICE,
+    legacy: &LEGACY_SERVICES,
     account: ACCOUNT,
     what: "Claude API key",
     validate,
 };
 
 const SETUP_TOKEN: Item = Item {
+    service: SETUP_TOKEN_SERVICE,
+    legacy: &LEGACY_SETUP_TOKEN_SERVICES,
     account: SETUP_TOKEN_ACCOUNT,
     what: "Claude sign-in token",
     validate: validate_setup_token,
@@ -80,6 +100,29 @@ const OUTPUT_CAP: usize = 16 * 1024;
 const MIN_KEY_LEN: usize = 20;
 const MAX_KEY_LEN: usize = 256;
 
+/// Whether this process has declared itself the Waylode app. Only the app's
+/// signed binary may read or write the key: the headless binaries
+/// (`waylode-mcp`, `wayloded`, `waylode-hook`, `waylode-ptyd`) are unsigned
+/// or differently signed, run inside agent lanes, and have no business with it.
+static KEY_OWNER: AtomicBool = AtomicBool::new(false);
+
+/// Why a process that is not the app is refused the key. Names the way out for
+/// a headless caller: the account registry, which needs no Keychain item.
+const NOT_OWNER: &str = "The Claude key saved in Waylode is available only to the Waylode app. \
+Set up ~/.anthropic-accounts, or run this from the app.";
+
+/// Declares this process the Waylode app, the one owner of the Claude key.
+/// Called once, by the app's entry point, and by nothing else (a contract test
+/// holds that), so a process that never reaches it cannot obtain a [`Keychain`].
+pub(crate) fn declare_key_owner() {
+    KEY_OWNER.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`declare_key_owner`] ran in this process.
+pub(crate) fn is_key_owner() -> bool {
+    KEY_OWNER.load(Ordering::SeqCst)
+}
+
 /// Moves the text out of a wiping wrapper without copying it. The caller owns
 /// the returned string (the Manvi credential type is a plain `String`).
 fn into_string(mut secret: Zeroizing<String>) -> String {
@@ -88,8 +131,8 @@ fn into_string(mut secret: Zeroizing<String>) -> String {
 
 /// Checks that `raw` looks like an Anthropic API key and returns it trimmed.
 ///
-/// Strict on purpose. The key is interpolated into a `security -i` command
-/// line, so only characters that cannot split or quote one are accepted, and
+/// Strict on purpose. Only characters that cannot split or quote a command
+/// line are accepted (the key also reaches Manvi through its environment), and
 /// the `sk-ant-` prefix catches a paste of the wrong thing (a workspace id, an
 /// OAuth token) before it is stored and only fails later as a 401.
 pub(crate) fn validate(raw: &str) -> Result<&str, String> {
@@ -113,10 +156,10 @@ pub(crate) fn validate(raw: &str) -> Result<&str, String> {
 
 /// Checks that `raw` can be a `claude setup-token` token and returns it trimmed.
 ///
-/// Only what is needed to keep it from splitting a `security -i` command line,
-/// a shell word or a line on a pipe: letters, digits, `-`, `_` and `.`, between
-/// [`MIN_TOKEN_LEN`] and [`MAX_TOKEN_LEN`] characters. Nothing is assumed of
-/// its prefix or shape, which the provider may change.
+/// Only what is needed to keep it from splitting a shell word or a line on a
+/// pipe: letters, digits, `-`, `_` and `.`, between [`MIN_TOKEN_LEN`] and
+/// [`MAX_TOKEN_LEN`] characters. Nothing is assumed of its prefix or shape,
+/// which the provider may change.
 pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     let token = raw.trim();
     if token.len() < MIN_TOKEN_LEN || token.len() > MAX_TOKEN_LEN {
@@ -133,132 +176,207 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     Ok(token)
 }
 
-/// The login Keychain, as reached through one `security` program.
+/// The program and item store of the login Keychain, or `None` off macOS.
+fn system_backend() -> Option<(PathBuf, Arc<dyn GenericPasswords>)> {
+    #[cfg(target_os = "macos")]
+    {
+        Some((
+            PathBuf::from("/usr/bin/security"),
+            Arc::new(crate::secitem::SecItems),
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// The login Keychain: the app-owned item through an in-process store, and the
+/// legacy items through one `security` program.
 pub(crate) struct Keychain {
     program: PathBuf,
+    items: Arc<dyn GenericPasswords>,
 }
 
 impl Keychain {
-    /// The system's `security`. Keychain storage exists only on macOS; on any
-    /// other platform every operation is refused rather than silently storing
-    /// nothing.
+    /// The system's Keychain, for the Waylode app only: a process that has not
+    /// called [`declare_key_owner`] is refused before anything touches the
+    /// Keychain or spawns `security`. This is the one constructor of a system
+    /// [`Keychain`], so every caller (the spawn path, the status probes, the
+    /// settings commands) is gated here and nowhere else.
     pub(crate) fn system() -> Result<Self, String> {
-        if !cfg!(target_os = "macos") {
-            return Err("Saving a Claude API key needs the macOS Keychain.".into());
+        Self::system_as(is_key_owner(), system_backend)
+    }
+
+    /// [`Self::system`] with the owner decision and the backend passed in, so a
+    /// test can ask as a non-owner or as the owner without the process-wide
+    /// flag. `backend` is not called for a refusal.
+    fn system_as(
+        owner: bool,
+        backend: impl FnOnce() -> Option<(PathBuf, Arc<dyn GenericPasswords>)>,
+    ) -> Result<Self, String> {
+        if !owner {
+            return Err(NOT_OWNER.into());
         }
+        #[cfg(target_os = "macos")]
         if let Some(why) = super::login_keychain::refusal() {
             return Err(format!(
                 "The Claude API key cannot use the login Keychain: {why}"
             ));
         }
-        Ok(Self {
-            program: PathBuf::from("/usr/bin/security"),
-        })
+        // Keychain storage exists only on macOS; on any other platform every
+        // operation is refused rather than silently storing nothing.
+        let (program, items) =
+            backend().ok_or("Saving a Claude API key needs the macOS Keychain.")?;
+        Ok(Self { program, items })
+    }
+
+    /// [`Self::system`] as `owner` would see it, over a fake program and item
+    /// store, so a test never touches the process-wide owner flag.
+    #[cfg(all(test, unix))]
+    pub(crate) fn system_with(
+        owner: bool,
+        program: PathBuf,
+        items: Arc<dyn GenericPasswords>,
+    ) -> Result<Self, String> {
+        Self::system_as(owner, || Some((program, items)))
     }
 
     #[cfg(all(test, unix))]
-    pub(crate) fn at(program: PathBuf) -> Self {
-        Self { program }
+    pub(crate) fn at(program: PathBuf, items: Arc<dyn GenericPasswords>) -> Self {
+        Self { program, items }
     }
 
     /// Stores `raw` (validated first), replacing any key already saved.
     pub(crate) fn save(&self, raw: &str) -> Result<(), CommandError> {
         let key = validate(raw)?;
-        self.store(API_KEY, SERVICE, key)?;
-        // The new item wins over old ones on every read, so leftover old items
-        // are stale, not wrong; they are removed so that Remove cannot be
-        // undone by them. Failing to remove one does not fail the save.
-        self.remove_legacy_items();
+        self.save_item(API_KEY, key)
+    }
+
+    /// Writes `secret` as `item`'s app-owned item, then removes the items
+    /// `security` made for it. The new item wins over old ones on every read,
+    /// so leftover old items are stale, not wrong; they are removed so that
+    /// Remove cannot be undone by them. Failing to remove one does not fail
+    /// the save.
+    fn save_item(&self, item: Item, secret: &str) -> Result<(), CommandError> {
+        self.store(item, secret)?;
+        self.remove_legacy_items(item);
         Ok(())
     }
 
-    fn remove_legacy_items(&self) {
-        for legacy in LEGACY_SERVICES {
-            if let Err(error) = self.remove(API_KEY, legacy) {
-                log::warn!(target: "harness", "the pre-rename Claude API key item ({legacy}) was not removed: {error}", error = error.message());
+    fn remove_legacy_items(&self, item: Item) {
+        for legacy in item.legacy {
+            if let Err(error) = self.remove(item, legacy) {
+                log::warn!(target: "harness", "the earlier {what} item ({legacy}) was not removed: {error}", what = item.what, error = error.message());
             }
         }
     }
 
-    /// Writes `key` under `service` and confirms it by reading it back.
-    fn store(&self, item: Item, service: &str, key: &str) -> Result<(), CommandError> {
-        let account = item.account;
-        // The script holds the secret, so it is wiped when it goes.
-        let script = Zeroizing::new(format!(
-            "add-generic-password -U -s {service} -a {account} -w {key}\n"
-        ));
-        let (ok, _, stderr, _) = self.run_with_code(&["-i"], Some(script.as_bytes()), key)?;
-        if !ok {
-            return Err(format!("The Keychain refused the key: {stderr}").into());
-        }
-        match self.load_service(item, service)? {
-            Some(stored) if stored.as_str() == key => Ok(()),
-            _ => Err("The Keychain did not keep the key: reading it back found a different value or none.".into()),
+    /// Writes `secret` as `item`'s app-owned item and confirms it by reading
+    /// it back. An existing item is deleted and re-added, never updated: an
+    /// update keeps the item's access list, and only an item this app created
+    /// trusts this app alone.
+    fn store(&self, item: Item, secret: &str) -> Result<(), CommandError> {
+        self.items
+            .delete(item.service, item.account)
+            .map_err(|e| format!("The Keychain refused the {}: {e}", item.what))?;
+        self.items
+            .add(item.service, item.account, secret.as_bytes())
+            .map_err(|e| format!("The Keychain refused the {}: {e}", item.what))?;
+        match self.load_service(item, item.service)? {
+            Some(stored) if stored.as_str() == secret => Ok(()),
+            _ => Err(format!(
+                "The Keychain did not keep the {}: reading it back found a different value or none.",
+                item.what
+            )
+            .into()),
         }
     }
 
     /// The saved key, or `None` when there is none. A stored value that is not
     /// a key is an error, not a key: it would only fail later as a 401.
-    ///
-    /// Keys saved before the rename live under `LEGACY_SERVICES` (ordered
-    /// newest-first). The first tier that holds a key is copied to [`SERVICE`],
-    /// and legacy items are deleted only once the copy reads back. Any step of
-    /// that move can fail without losing the key.
     pub(crate) fn load(&self) -> Result<Option<String>, CommandError> {
-        if let Some(key) = self.load_service(API_KEY, SERVICE)? {
-            return Ok(Some(into_string(key)));
+        Ok(self.load_item(API_KEY)?.map(into_string))
+    }
+
+    /// `item`'s secret, or `None` when there is none. The returned value
+    /// wipes itself when dropped.
+    ///
+    /// Secrets made by `security` live under `item.legacy` (ordered
+    /// newest-first). The first tier that holds one is read once, copied to the
+    /// app-owned item, and legacy items are deleted only once the copy reads
+    /// back. Any step of that move can fail without losing the secret.
+    fn load_item(&self, item: Item) -> Result<Option<Zeroizing<String>>, CommandError> {
+        if let Some(secret) = self.load_service(item, item.service)? {
+            return Ok(Some(secret));
         }
-        for legacy in LEGACY_SERVICES {
-            let Some(key) = self.load_service(API_KEY, legacy)? else {
+        for legacy in item.legacy {
+            let Some(secret) = self.load_service(item, legacy)? else {
                 continue;
             };
-            match self.store(API_KEY, SERVICE, &key) {
-                Ok(()) => self.remove_legacy_items(),
+            match self.store(item, &secret) {
+                Ok(()) => self.remove_legacy_items(item),
                 Err(error) => {
-                    log::warn!(target: "harness", "the Claude API key was not moved from {legacy} to its new Keychain item: {error}", error = error.message());
+                    log::warn!(target: "harness", "the {what} was not moved from {legacy} to its new Keychain item: {error}", what = item.what, error = error.message());
                 }
             }
-            return Ok(Some(into_string(key)));
+            return Ok(Some(secret));
         }
         Ok(None)
     }
 
-    /// The secret under `service`. The returned value wipes itself when dropped,
-    /// and so does the child's output it was read from.
+    /// The secret under `service`: the app-owned item in-process, a legacy one
+    /// through `security`. The returned value wipes itself when dropped, and so
+    /// does what it was read from.
     fn load_service(
         &self,
         item: Item,
         service: &str,
     ) -> Result<Option<Zeroizing<String>>, CommandError> {
-        let (ok, stdout, stderr, code) = self.run_with_code(
-            &[
-                "find-generic-password",
-                "-s",
-                service,
-                "-a",
-                item.account,
-                "-w",
-            ],
-            None,
-            "",
-        )?;
-        if code == NOT_FOUND {
-            return Ok(None);
-        }
-        if !ok {
-            return Err(format!(
-                "Could not read the {} from the Keychain: {stderr}",
-                item.what
-            )
-            .into());
-        }
-        let key = (item.validate)(&stdout).map_err(|_| {
+        let stdout =
+            if service == item.service {
+                match self.items.read(service, item.account).map_err(|e| {
+                    format!("Could not read the {} from the Keychain: {e}", item.what)
+                })? {
+                    Some(mut bytes) => {
+                        let text = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
+                        bytes.zeroize();
+                        text
+                    }
+                    None => return Ok(None),
+                }
+            } else {
+                let (ok, stdout, stderr, code) = self.run_with_code(
+                    &[
+                        "find-generic-password",
+                        "-s",
+                        service,
+                        "-a",
+                        item.account,
+                        "-w",
+                    ],
+                    None,
+                    "",
+                )?;
+                if code == NOT_FOUND {
+                    return Ok(None);
+                }
+                if !ok {
+                    return Err(format!(
+                        "Could not read the {} from the Keychain: {stderr}",
+                        item.what
+                    )
+                    .into());
+                }
+                stdout
+            };
+        let secret = (item.validate)(&stdout).map_err(|_| {
             format!(
                 "The Keychain item for the {} does not hold a valid key; save it again.",
                 item.what
             )
         })?;
-        Ok(Some(Zeroizing::new(key.to_string())))
+        Ok(Some(Zeroizing::new(secret.to_string())))
     }
 
     /// Whether a key is saved, without handing it to the caller.
@@ -267,17 +385,21 @@ impl Keychain {
     }
 
     /// Whether the Keychain holds an item for Waylode's Claude key, checked
-    /// from its unencrypted attributes (`find-generic-password` without `-w`)
-    /// so periodic background checks never decrypt the secret into memory or
+    /// from its unencrypted attributes (no secret requested) so periodic
+    /// background checks never decrypt the secret into memory or
     /// trigger a macOS login-Keychain unlock prompt while the screen is locked.
     pub(crate) fn item_exists(&self) -> Result<bool, CommandError> {
-        // Keys not yet moved to the new service still count: the check must
-        // not report a saved key missing just because nothing has read it yet.
-        if self.item_exists_in(API_KEY, SERVICE)? {
+        self.item_exists_for(API_KEY)
+    }
+
+    fn item_exists_for(&self, item: Item) -> Result<bool, CommandError> {
+        // Secrets not yet moved to the app-owned item still count: the check
+        // must not report one missing just because nothing has read it yet.
+        if self.item_exists_in(item, item.service)? {
             return Ok(true);
         }
-        for legacy in LEGACY_SERVICES {
-            if self.item_exists_in(API_KEY, legacy)? {
+        for legacy in item.legacy {
+            if self.item_exists_in(item, legacy)? {
                 return Ok(true);
             }
         }
@@ -285,6 +407,11 @@ impl Keychain {
     }
 
     fn item_exists_in(&self, item: Item, service: &str) -> Result<bool, CommandError> {
+        if service == item.service {
+            return self.items.exists(service, item.account).map_err(|e| {
+                format!("Could not check the {} in the Keychain: {e}", item.what).into()
+            });
+        }
         let (ok, _, stderr, code) = self.run_with_code(
             &["find-generic-password", "-s", service, "-a", item.account],
             None,
@@ -307,9 +434,13 @@ impl Keychain {
     /// new item alone would come back from a legacy one. Removing a key that is
     /// not there succeeds.
     pub(crate) fn delete(&self) -> Result<(), CommandError> {
-        let mut first_err = self.remove(API_KEY, SERVICE).err();
-        for legacy in LEGACY_SERVICES {
-            if let Err(err) = self.remove(API_KEY, legacy) {
+        self.delete_item(API_KEY)
+    }
+
+    fn delete_item(&self, item: Item) -> Result<(), CommandError> {
+        let mut first_err = self.remove(item, item.service).err();
+        for legacy in item.legacy {
+            if let Err(err) = self.remove(item, legacy) {
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
@@ -322,6 +453,11 @@ impl Keychain {
     }
 
     fn remove(&self, item: Item, service: &str) -> Result<(), CommandError> {
+        if service == item.service {
+            return self.items.delete(service, item.account).map_err(|e| {
+                format!("Could not remove the {} from the Keychain: {e}", item.what).into()
+            });
+        }
         let (ok, _, stderr, code) = self.run_with_code(
             &["delete-generic-password", "-s", service, "-a", item.account],
             None,
@@ -342,27 +478,29 @@ impl Keychain {
     /// saved one.
     pub(crate) fn save_setup_token(&self, raw: &str) -> Result<(), CommandError> {
         let token = validate_setup_token(raw)?;
-        self.store(SETUP_TOKEN, SETUP_TOKEN_SERVICE, token)
+        self.save_item(SETUP_TOKEN, token)
     }
 
     /// The saved token, or `None` when there is none.
     pub(crate) fn load_setup_token(&self) -> Result<Option<Zeroizing<String>>, CommandError> {
-        self.load_service(SETUP_TOKEN, SETUP_TOKEN_SERVICE)
+        self.load_item(SETUP_TOKEN)
     }
 
     /// Whether a token is saved, read from the item's attributes: the secret
     /// is not decrypted, so asking costs no Keychain prompt.
     pub(crate) fn setup_token_present(&self) -> Result<bool, CommandError> {
-        self.item_exists_in(SETUP_TOKEN, SETUP_TOKEN_SERVICE)
+        self.item_exists_for(SETUP_TOKEN)
     }
 
-    /// Removes the saved token. Removing one that is not there succeeds.
+    /// Removes the saved token, under every name it was kept. Removing one
+    /// that is not there succeeds.
     pub(crate) fn delete_setup_token(&self) -> Result<(), CommandError> {
-        self.remove(SETUP_TOKEN, SETUP_TOKEN_SERVICE)
+        self.delete_item(SETUP_TOKEN)
     }
 
     /// Runs `security` with a minimal environment and returns its success,
-    /// stdout, stderr (with `secret` scrubbed) and exit status.
+    /// stdout, stderr (with `secret` scrubbed) and exit status. Only the
+    /// legacy items go through it.
     fn run_with_code(
         &self,
         args: &[&str],
@@ -400,35 +538,31 @@ impl Keychain {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::secitem::MemGenericPasswords as MemItems;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering;
 
     const KEY: &str = "sk-ant-api03-Test_key-0123456789abcdef";
 
-    /// A `security` stand-in that keeps one item in a file beside it, with
-    /// the real tool's exit statuses. `-i` reads its command from stdin, as
-    /// the real one does, and like the real one exits 0 whatever happens.
-    fn fake_security(dir: &std::path::Path, drop_writes: bool) -> Keychain {
-        fake_security_with(dir, drop_writes, false)
+    /// A `security` stand-in for the legacy items, with the real tool's exit
+    /// statuses. Any call for the app-owned service is a failure of the test's
+    /// premise: that item must never reach `security`.
+    fn fake_security(dir: &std::path::Path) -> (Keychain, Arc<MemItems>) {
+        fake_security_with(dir, false)
     }
 
-    /// Items are kept per service: `item` for `dev.vbcr.waylode.*`,
+    /// Legacy items are kept per service: `item` for `dev.vbcr.waylode.anthropic-api-key`,
     /// `item-v2` for `dev.vbcr.gitpulse.*`, and `item-v1` for
     /// `com.gitpulse.desktop.*` (which `protect_legacy` refuses to delete).
     fn fake_security_with(
         dir: &std::path::Path,
-        drop_writes: bool,
         protect_legacy: bool,
-    ) -> Keychain {
+    ) -> (Keychain, Arc<MemItems>) {
         let argv = dir.join("argv");
-        let new = dir.join("item");
+        let tier3 = dir.join("item");
         let legacy_v2 = dir.join("item-v2");
         let legacy_v1 = dir.join("item-v1");
         let setup = dir.join("item-setup");
-        let write = if drop_writes {
-            ":".to_string()
-        } else {
-            "printf '%s' \"$key\" > \"$item\"".to_string()
-        };
         let refuse = if protect_legacy {
             r#"[ "$item" = '{legacy_v2}' ] || [ "$item" = '{legacy_v1}' ] && exit 1"#
                 .replace("{legacy_v2}", &legacy_v2.display().to_string())
@@ -441,20 +575,14 @@ mod tests {
 printf '%s\n' "$*" >> '{argv}'
 pick() {{
   case "$1" in
-    dev.vbcr.waylode.claude-setup-token*) item='{setup}' ;;
+    dev.vbcr.waylode.anthropic-api-key) item='{tier3}' ;;
+    dev.vbcr.waylode.claude-setup-token) item='{setup}' ;;
     dev.vbcr.gitpulse*) item='{legacy_v2}' ;;
     com.gitpulse.desktop*) item='{legacy_v1}' ;;
-    *) item='{new}' ;;
+    *) echo "unexpected service $1" >&2; exit 2 ;;
   esac
 }}
 case "$1" in
-  -i)
-    read -r line
-    key=${{line##* -w }}
-    svc=${{line#* -s }}; svc=${{svc%% *}}
-    pick "$svc"
-    {write}
-    exit 0 ;;
   find-generic-password)
     pick "$3"
     [ -f "$item" ] || {{ echo "could not be found" >&2; exit 44; }}
@@ -468,7 +596,7 @@ esac
 exit 2
 "#,
             argv = argv.display(),
-            new = new.display(),
+            tier3 = tier3.display(),
             legacy_v2 = legacy_v2.display(),
             legacy_v1 = legacy_v1.display(),
             setup = setup.display(),
@@ -476,7 +604,23 @@ exit 2
         let program = dir.join("security");
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Keychain::at(program)
+        let mem = Arc::new(MemItems::default());
+        (Keychain::at(program, mem.clone()), mem)
+    }
+
+    fn argv(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("argv")).unwrap_or_default()
+    }
+
+    fn no_secret_flags(argv: &str) {
+        for line in argv.lines() {
+            assert!(
+                !line
+                    .split_whitespace()
+                    .any(|arg| arg == "-w" || arg == "-g"),
+                "must never pass -w or -g: {line}"
+            );
+        }
     }
 
     #[test]
@@ -496,10 +640,31 @@ exit 2
         }
     }
 
+    /// K1: the item must be created by the app itself (in-process), so its
+    /// access list trusts Waylode and not `/usr/bin/security`, which any
+    /// same-user process, a sandboxed agent lane included, can run without a
+    /// prompt.
+    #[test]
+    fn save_never_routes_the_key_through_security_1() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        keychain.save(KEY).unwrap();
+        let argv = argv(dir.path());
+        assert!(
+            !argv
+                .lines()
+                .any(|l| l.split_whitespace().next() == Some("-i")
+                    || l.contains("add-generic-password")),
+            "save must not write through security: {argv}"
+        );
+        assert!(!argv.contains(SERVICE), "{argv}");
+        assert_eq!(mem.get(SERVICE, ACCOUNT).as_deref(), Some(KEY));
+    }
+
     #[test]
     fn save_load_delete_round_trip_and_the_key_never_reaches_argv() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), false);
+        let (keychain, mem) = fake_security(dir.path());
         assert_eq!(keychain.load(), Ok(None));
         assert_eq!(keychain.present(), Ok(false));
         keychain.save(&format!(" {KEY} ")).unwrap();
@@ -507,19 +672,42 @@ exit 2
         assert_eq!(keychain.present(), Ok(true));
         keychain.delete().unwrap();
         assert_eq!(keychain.load(), Ok(None));
+        assert_eq!(mem.get(SERVICE, ACCOUNT), None);
         // Deleting what is not there is not a failure.
         keychain.delete().unwrap();
-        let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
         assert!(
-            !argv.contains(KEY),
-            "the key must travel on stdin, never argv:\n{argv}"
+            !argv(dir.path()).contains(KEY),
+            "the key must never be on argv"
+        );
+    }
+
+    #[test]
+    fn saving_over_an_existing_item_deletes_then_adds_never_updates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        keychain.save(KEY).unwrap();
+        let newer = "sk-ant-api03-Newer_key-0123456789abcdef";
+        keychain.save(newer).unwrap();
+        assert_eq!(mem.get(SERVICE, ACCOUNT).as_deref(), Some(newer));
+        let ops = mem.ops();
+        let second_delete = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.starts_with("delete"))
+            .nth(1)
+            .map(|(i, _)| i)
+            .expect("the second save must delete the old item first");
+        assert!(
+            ops[second_delete + 1].starts_with("add"),
+            "delete must be followed by add: {ops:?}"
         );
     }
 
     #[test]
     fn save_refuses_when_the_keychain_did_not_keep_the_key() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), true);
+        let (keychain, mem) = fake_security(dir.path());
+        mem.drop_add.store(true, Ordering::SeqCst);
         let error = keychain.save(KEY).unwrap_err();
         assert!(
             error.contains("did not keep"),
@@ -528,12 +716,30 @@ exit 2
         );
     }
 
+    #[test]
+    fn save_refuses_when_the_app_item_cannot_be_written_and_leaves_legacy_items() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        std::fs::write(dir.path().join("item"), KEY).unwrap();
+        mem.fail_add.store(true, Ordering::SeqCst);
+        let error = keychain.save(KEY).unwrap_err();
+        assert!(
+            error.contains("refused"),
+            "{error}",
+            error = error.message()
+        );
+        assert!(
+            dir.path().join("item").exists(),
+            "a failed save must not delete legacy items"
+        );
+    }
+
     /// Lib tests run under the hermetic `HOME`, which has no login Keychain:
-    /// asking `security` there puts a "Keychain Not Found" dialog on screen.
+    /// asking there puts a "Keychain Not Found" dialog on screen.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_system_keychain_is_refused_under_a_home_that_is_not_the_accounts() {
-        let error = Keychain::system()
+        let error = Keychain::system_as(true, || panic!("the backend must not be built"))
             .err()
             .expect("the login Keychain must not be asked under a foreign HOME");
         assert!(error.contains("not the account's home"), "{error}");
@@ -542,16 +748,17 @@ exit 2
     #[test]
     fn save_refuses_an_invalid_key_before_running_anything() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), false);
+        let (keychain, mem) = fake_security(dir.path());
         assert!(keychain.save("sk-ant-x -w injected").is_err());
         assert!(!dir.path().join("argv").exists(), "security must not run");
+        assert!(mem.ops().is_empty(), "the item store must not be touched");
     }
 
     #[test]
     fn a_stored_value_that_is_not_a_key_is_an_error_not_a_key() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), false);
-        std::fs::write(dir.path().join("item"), "not-a-key").unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        mem.put(SERVICE, ACCOUNT, "not-a-key");
         let error = keychain.load().unwrap_err();
         assert!(
             error.contains("does not hold a valid key"),
@@ -566,33 +773,27 @@ exit 2
     }
 
     #[test]
-    fn item_exists_checks_metadata_without_passing_password_decrypt_flags() {
+    fn item_exists_checks_metadata_without_reading_the_secret() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), false);
+        let (keychain, mem) = fake_security(dir.path());
         assert_eq!(keychain.item_exists(), Ok(false));
-        std::fs::write(dir.path().join("item"), KEY).unwrap();
+        mem.put(SERVICE, ACCOUNT, KEY);
         assert_eq!(keychain.item_exists(), Ok(true));
-        let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
-        for line in argv.lines() {
-            assert!(
-                !line
-                    .split_whitespace()
-                    .any(|arg| arg == "-w" || arg == "-g"),
-                "item_exists must never pass -w or -g: {line}"
-            );
-        }
-    }
-
-    fn argv(dir: &std::path::Path) -> String {
-        std::fs::read_to_string(dir.join("argv")).unwrap_or_default()
+        assert!(
+            !mem.ops().iter().any(|o| o.starts_with("read")),
+            "item_exists must not read the secret: {:?}",
+            mem.ops()
+        );
+        no_secret_flags(&argv(dir.path()));
     }
 
     #[test]
     fn the_service_is_under_the_vbcr_namespace() {
-        assert_eq!(SERVICE, "dev.vbcr.waylode.anthropic-api-key");
+        assert_eq!(SERVICE, "dev.vbcr.waylode.anthropic-api-key.app");
         assert_eq!(
             LEGACY_SERVICES,
             [
+                "dev.vbcr.waylode.anthropic-api-key",
                 "dev.vbcr.gitpulse.anthropic-api-key",
                 "com.gitpulse.desktop.anthropic-api-key",
             ]
@@ -600,77 +801,87 @@ exit 2
     }
 
     #[test]
-    fn a_key_saved_before_the_rename_is_found_and_moved_to_the_new_service() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), false);
-        std::fs::write(dir.path().join("item-v1"), KEY).unwrap();
-        assert_eq!(keychain.load(), Ok(Some(KEY.to_string())));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("item")).unwrap(),
-            KEY,
-            "the key must now live under the new service"
-        );
-        assert!(
-            !dir.path().join("item-v1").exists(),
-            "the old item goes only after the copy read back"
-        );
-        // Idempotent: the second read is served by the new item alone.
-        let before = argv(dir.path());
-        assert_eq!(keychain.load(), Ok(Some(KEY.to_string())));
-        let after = argv(dir.path());
-        assert!(
-            !after[before.len()..].contains("com.gitpulse.desktop")
-                && !after[before.len()..].contains("dev.vbcr.gitpulse"),
-            "a migrated key must not consult legacy services: {after}"
-        );
-        assert!(
-            !argv(dir.path()).contains(KEY),
-            "the key must stay off argv"
-        );
+    fn a_key_saved_by_security_is_read_once_moved_to_the_app_item_and_deleted() {
+        for tier in ["item", "item-v2", "item-v1"] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (keychain, mem) = fake_security(dir.path());
+            std::fs::write(dir.path().join(tier), KEY).unwrap();
+            assert_eq!(keychain.load(), Ok(Some(KEY.to_string())));
+            assert_eq!(
+                mem.get(SERVICE, ACCOUNT).as_deref(),
+                Some(KEY),
+                "the key must now live in the app-owned item ({tier})"
+            );
+            assert!(
+                !dir.path().join(tier).exists(),
+                "the old item goes only after the copy read back ({tier})"
+            );
+            let reads = argv(dir.path())
+                .lines()
+                .filter(|l| l.starts_with("find-generic-password") && l.contains(" -w"))
+                .count();
+            // One read per legacy tier up to the one that held the key.
+            let expected = ["item", "item-v2", "item-v1"]
+                .iter()
+                .position(|t| *t == tier)
+                .unwrap()
+                + 1;
+            assert_eq!(reads, expected, "legacy must be read once ({tier})");
+            // Idempotent: the second read is served by the app item alone.
+            let before = argv(dir.path());
+            assert_eq!(keychain.load(), Ok(Some(KEY.to_string())));
+            assert_eq!(
+                argv(dir.path()),
+                before,
+                "a migrated key must not consult security"
+            );
+            assert!(
+                !argv(dir.path()).contains(KEY),
+                "the key must stay off argv"
+            );
+        }
     }
 
     #[test]
-    fn three_tier_precedence_prefers_dev_vbcr_gitpulse_over_stale_com_gitpulse_desktop() {
+    fn newest_legacy_tier_wins_over_older_ones() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), false);
+        let (keychain, mem) = fake_security(dir.path());
         let v1_stale = "sk-ant-api03-Stale_v1-0123456789abcdef";
         let v2_fresh = "sk-ant-api03-Fresh_v2-0123456789abcdef";
         std::fs::write(dir.path().join("item-v1"), v1_stale).unwrap();
         std::fs::write(dir.path().join("item-v2"), v2_fresh).unwrap();
 
         assert_eq!(keychain.load(), Ok(Some(v2_fresh.to_string())));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("item")).unwrap(),
-            v2_fresh
-        );
+        assert_eq!(mem.get(SERVICE, ACCOUNT).as_deref(), Some(v2_fresh));
         assert!(!dir.path().join("item-v2").exists());
         assert!(!dir.path().join("item-v1").exists());
     }
 
     #[test]
     fn a_failed_copy_keeps_the_old_item_and_still_returns_the_key() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), true);
-        std::fs::write(dir.path().join("item-v2"), KEY).unwrap();
-        assert_eq!(keychain.load(), Ok(Some(KEY.to_string())));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("item-v2")).unwrap(),
-            KEY,
-            "an unconfirmed copy must never cost the only copy"
-        );
-        assert!(!dir.path().join("item").exists());
+        for (fail_add, drop_add) in [(true, false), (false, true)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (keychain, mem) = fake_security(dir.path());
+            mem.fail_add.store(fail_add, Ordering::SeqCst);
+            mem.drop_add.store(drop_add, Ordering::SeqCst);
+            std::fs::write(dir.path().join("item-v2"), KEY).unwrap();
+            assert_eq!(keychain.load(), Ok(Some(KEY.to_string())));
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("item-v2")).unwrap(),
+                KEY,
+                "an unconfirmed copy must never cost the only copy"
+            );
+            assert_eq!(mem.get(SERVICE, ACCOUNT), None);
+        }
     }
 
     #[test]
     fn a_failed_delete_of_the_old_item_does_not_lose_or_hide_the_key() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security_with(dir.path(), false, true);
+        let (keychain, mem) = fake_security_with(dir.path(), true);
         std::fs::write(dir.path().join("item-v2"), KEY).unwrap();
         assert_eq!(keychain.load(), Ok(Some(KEY.to_string())));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("item")).unwrap(),
-            KEY
-        );
+        assert_eq!(mem.get(SERVICE, ACCOUNT).as_deref(), Some(KEY));
         // The new item answers from now on.
         assert_eq!(keychain.load(), Ok(Some(KEY.to_string())));
     }
@@ -678,55 +889,79 @@ exit 2
     #[test]
     fn the_new_item_wins_over_stale_old_ones() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), false);
+        let (keychain, mem) = fake_security(dir.path());
         let newer = "sk-ant-api03-Newer_key-0123456789abcdef";
         std::fs::write(dir.path().join("item-v1"), KEY).unwrap();
         std::fs::write(dir.path().join("item-v2"), KEY).unwrap();
-        std::fs::write(dir.path().join("item"), newer).unwrap();
+        mem.put(SERVICE, ACCOUNT, newer);
         assert_eq!(keychain.load(), Ok(Some(newer.to_string())));
+        assert!(argv(dir.path()).is_empty(), "security must not be asked");
     }
 
     #[test]
-    fn saving_replaces_old_items_and_deleting_removes_all_three_tiers() {
+    fn saving_replaces_old_items_and_deleting_removes_every_tier() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), false);
-        std::fs::write(dir.path().join("item-v1"), KEY).unwrap();
-        std::fs::write(dir.path().join("item-v2"), KEY).unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        for tier in ["item", "item-v2", "item-v1"] {
+            std::fs::write(dir.path().join(tier), KEY).unwrap();
+        }
         let newer = "sk-ant-api03-Newer_key-0123456789abcdef";
         keychain.save(newer).unwrap();
-        assert!(!dir.path().join("item-v1").exists());
-        assert!(!dir.path().join("item-v2").exists());
+        for tier in ["item", "item-v2", "item-v1"] {
+            assert!(!dir.path().join(tier).exists(), "{tier}");
+        }
         assert_eq!(keychain.load(), Ok(Some(newer.to_string())));
 
-        // A removed key must not come back out of either pre-rename tier.
-        std::fs::write(dir.path().join("item-v1"), KEY).unwrap();
-        std::fs::write(dir.path().join("item-v2"), KEY).unwrap();
+        // A removed key must not come back out of any tier.
+        for tier in ["item", "item-v2", "item-v1"] {
+            std::fs::write(dir.path().join(tier), KEY).unwrap();
+        }
         keychain.delete().unwrap();
-        assert!(!dir.path().join("item-v1").exists());
-        assert!(!dir.path().join("item-v2").exists());
+        for tier in ["item", "item-v2", "item-v1"] {
+            assert!(!dir.path().join(tier).exists(), "{tier}");
+        }
+        assert_eq!(mem.get(SERVICE, ACCOUNT), None);
         assert_eq!(keychain.load(), Ok(None));
         assert_eq!(keychain.present(), Ok(false));
     }
 
     #[test]
     fn item_exists_counts_an_unmigrated_key_without_decrypting_it() {
-        for tier in ["item-v2", "item-v1"] {
+        for tier in ["item", "item-v2", "item-v1"] {
             let dir = tempfile::TempDir::new().unwrap();
-            let keychain = fake_security(dir.path(), false);
+            let (keychain, mem) = fake_security(dir.path());
             assert_eq!(keychain.item_exists(), Ok(false));
             std::fs::write(dir.path().join(tier), KEY).unwrap();
             assert_eq!(keychain.item_exists(), Ok(true));
             assert!(
-                dir.path().join(tier).exists() && !dir.path().join("item").exists(),
+                dir.path().join(tier).exists() && mem.get(SERVICE, ACCOUNT).is_none(),
                 "the metadata check must not migrate, which would need the secret"
             );
-            for line in argv(dir.path()).lines() {
-                assert!(
-                    !line
-                        .split_whitespace()
-                        .any(|arg| arg == "-w" || arg == "-g"),
-                    "{line}"
-                );
+            no_secret_flags(&argv(dir.path()));
+        }
+    }
+
+    /// A process that has not declared itself the Waylode app (every test
+    /// binary, and the headless binaries) is never given the Keychain.
+    #[test]
+    fn a_process_that_is_not_the_app_is_refused_the_system_keychain() {
+        let error = Keychain::system()
+            .err()
+            .expect("a process that never declared itself the app must not get the Keychain");
+        assert!(
+            error.contains("available only to the Waylode app"),
+            "{error}"
+        );
+        assert!(error.contains("~/.anthropic-accounts"), "{error}");
+    }
+
+    fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_sources(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
             }
         }
     }
@@ -760,13 +995,13 @@ exit 2
         loaded.map(|token| token.to_string())
     }
 
-    /// The token lives under its own service and account: saving, reading and
-    /// deleting it never touches the Manvi key, and the other way round. It
-    /// travels on stdin, never argv, like the key.
+    /// The token lives in its own app-owned item, under its own service and
+    /// account: saving, reading and deleting it never touches the Manvi key,
+    /// and the other way round. Like the key, it never reaches `security`.
     #[test]
-    fn the_setup_token_has_its_own_item_and_never_reaches_argv() {
+    fn the_setup_token_has_its_own_app_owned_item_and_never_reaches_security() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), false);
+        let (keychain, mem) = fake_security(dir.path());
         keychain.save(KEY).unwrap();
         assert_eq!(saved_token(&keychain), None, "the key is not the token");
         assert_eq!(keychain.setup_token_present(), Ok(false));
@@ -777,6 +1012,10 @@ exit 2
         assert_eq!(saved_token(&keychain), Some(SETUP_TOKEN_VALUE.to_string()));
         assert_eq!(keychain.setup_token_present(), Ok(true));
         assert_eq!(
+            mem.get(SETUP_TOKEN_SERVICE, SETUP_TOKEN_ACCOUNT).as_deref(),
+            Some(SETUP_TOKEN_VALUE)
+        );
+        assert_eq!(
             keychain.load(),
             Ok(Some(KEY.to_string())),
             "the key is untouched"
@@ -784,6 +1023,7 @@ exit 2
 
         keychain.delete_setup_token().unwrap();
         assert_eq!(saved_token(&keychain), None);
+        assert_eq!(mem.get(SETUP_TOKEN_SERVICE, SETUP_TOKEN_ACCOUNT), None);
         assert_eq!(
             keychain.load(),
             Ok(Some(KEY.to_string())),
@@ -793,18 +1033,22 @@ exit 2
         keychain.delete().unwrap();
         assert_eq!(keychain.load(), Ok(None));
 
-        let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+        let argv = argv(dir.path());
         assert!(
             !argv.contains(SETUP_TOKEN_VALUE),
-            "the token must travel on stdin:\n{argv}"
+            "the token must never be on argv:\n{argv}"
         );
-        assert!(argv.contains("dev.vbcr.waylode.claude-setup-token"));
+        assert!(
+            !argv.contains(SETUP_TOKEN_SERVICE),
+            "the app-owned token item must never reach security:\n{argv}"
+        );
     }
 
     #[test]
     fn a_token_the_keychain_did_not_keep_is_refused_not_pretended() {
         let dir = tempfile::TempDir::new().unwrap();
-        let keychain = fake_security(dir.path(), true);
+        let (keychain, mem) = fake_security(dir.path());
+        mem.drop_add.store(true, Ordering::SeqCst);
         let error = keychain.save_setup_token(SETUP_TOKEN_VALUE).unwrap_err();
         assert!(
             error.message().contains("did not keep"),
@@ -812,5 +1056,121 @@ exit 2
             error.message()
         );
         assert_eq!(saved_token(&keychain), None);
+    }
+
+    /// A token in the item `security` made for it before is moved to the
+    /// app-owned item on first read, and the old item deleted once the copy
+    /// reads back; presence counts it before that.
+    #[test]
+    fn a_token_in_the_security_made_item_is_moved_to_the_app_owned_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        let old = dir.path().join("item-setup");
+        std::fs::write(&old, SETUP_TOKEN_VALUE).unwrap();
+        assert_eq!(keychain.setup_token_present(), Ok(true));
+        assert_eq!(saved_token(&keychain), Some(SETUP_TOKEN_VALUE.to_string()));
+        assert_eq!(
+            mem.get(SETUP_TOKEN_SERVICE, SETUP_TOKEN_ACCOUNT).as_deref(),
+            Some(SETUP_TOKEN_VALUE)
+        );
+        assert!(
+            !old.exists(),
+            "the security-made item is deleted after the move"
+        );
+
+        // Delete removes it under every name, so it cannot come back.
+        std::fs::write(&old, SETUP_TOKEN_VALUE).unwrap();
+        keychain.delete_setup_token().unwrap();
+        assert!(!old.exists());
+        assert_eq!(saved_token(&keychain), None);
+    }
+
+    /// The owner declaration is made by the app entry point and by nothing
+    /// else: not a headless binary, not another module that could call it
+    /// first. The call is spelled in pieces so this file does not match itself.
+    #[test]
+    fn only_the_app_entry_declares_the_key_owner() {
+        let call = ["declare_key_", "owner("].concat();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_sources(&src, &mut files);
+        let mut holders: Vec<String> = files
+            .iter()
+            .filter(|path| path.file_name().is_some_and(|n| n != "claude_key.rs"))
+            .filter(|path| std::fs::read_to_string(path).unwrap().contains(&call))
+            .map(|path| path.strip_prefix(&src).unwrap().display().to_string())
+            .collect();
+        holders.sort();
+        assert_eq!(
+            holders,
+            ["lib.rs"],
+            "only lib.rs's run() may declare the owner"
+        );
+
+        let lib = std::fs::read_to_string(src.join("lib.rs")).unwrap();
+        let run = lib.find("pub fn run()").expect("lib.rs defines run()");
+        let end = lib[run..].find("\n}\n").expect("run() ends") + run;
+        let at = lib.find(&call).unwrap();
+        assert!(
+            run < at && at < end,
+            "the declaration must sit inside run()"
+        );
+    }
+
+    /// A non-owner is refused before the item store or `security` is touched,
+    /// whatever is seeded: the key, every legacy item, all of them stay as they
+    /// were and nothing is asked of either backend.
+    #[test]
+    fn a_non_owner_never_touches_either_backend_or_the_legacy_items() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_, mem) = fake_security(dir.path());
+        let program = dir.path().join("security");
+        mem.put(SERVICE, ACCOUNT, KEY);
+        for tier in ["item", "item-v2", "item-v1"] {
+            std::fs::write(dir.path().join(tier), KEY).unwrap();
+        }
+        let error = Keychain::system_with(false, program.clone(), mem.clone())
+            .err()
+            .expect("a non-owner must be refused");
+        assert!(
+            error.contains("available only to the Waylode app"),
+            "{error}"
+        );
+        assert!(
+            mem.ops().is_empty(),
+            "the item store was asked: {:?}",
+            mem.ops()
+        );
+        assert!(!dir.path().join("argv").exists(), "security was run");
+        for tier in ["item", "item-v2", "item-v1"] {
+            assert!(
+                dir.path().join(tier).exists(),
+                "legacy item {tier} was touched"
+            );
+        }
+        assert_eq!(mem.get(SERVICE, ACCOUNT).as_deref(), Some(KEY));
+
+        // The owner decision is the only thing that differs: asked as the owner
+        // the refusal is not the owner one (on macOS a hermetic HOME refuses it
+        // for its own reason, elsewhere it succeeds).
+        if let Err(error) = Keychain::system_with(true, program, mem) {
+            assert!(!error.contains("only to the Waylode app"), "{error}");
+        }
+    }
+
+    /// Existence and presence checks have no Keychain to run on for a non-owner:
+    /// they fail, they never answer `false`.
+    #[test]
+    fn a_non_owner_present_and_item_exists_are_errors_not_false() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_, mem) = fake_security(dir.path());
+        let program = dir.path().join("security");
+        let ask = |check: fn(&Keychain) -> Result<bool, CommandError>| {
+            Keychain::system_with(false, program.clone(), mem.clone())
+                .and_then(|keychain| check(&keychain).map_err(CommandError::into_message))
+        };
+        assert!(ask(Keychain::present).is_err());
+        assert!(ask(Keychain::item_exists).is_err());
+        assert!(mem.ops().is_empty());
     }
 }

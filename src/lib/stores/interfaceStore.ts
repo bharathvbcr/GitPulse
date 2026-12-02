@@ -13,9 +13,11 @@ import {
   isGraphWidthMode,
   type GraphWidthMode,
 } from "../graph/graphLayout";
-import type { ViewTab } from "../repos/persist";
+import { VIEW_TABS, type ViewTab } from "../repos/persist";
 import { isRefScope, type RefScope } from "../graph/refScope";
-import { sanitizeHiddenViews } from "../views/viewVisibility";
+import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
+import { sanitizeViewOrder } from "../views/viewNav";
+import type { GlobalSurfaceName } from "../features/catalog";
 import { isStatusBarMode, type StatusBarMode } from "../ui/statusBarMode";
 import {
   isDiagnosticsButtonMode,
@@ -409,6 +411,13 @@ export interface InterfacePrefs extends AppearancePrefs {
    * clipboard on mouse/keyboard selection completion. On by default.
    */
   terminalCopyOnSelect: boolean;
+  /**
+   * Shows a prompt box under agent terminals (`AgentComposer`): an ordinary
+   * text field, so dictation and writing tools that edit the focused field
+   * (DevType's voice and proofread actions) work on a prompt before Send
+   * types it into the agent. Off by default.
+   */
+  terminalAgentComposer: boolean;
   terminalLauncher: SessionKind;
   /** Map of dismissed coach mark IDs. */
   seenCoachMarks: Record<string, boolean>;
@@ -472,9 +481,137 @@ export interface InterfacePrefs extends AppearancePrefs {
    * as `auto`, so a preference can never become something Rust has not named.
    */
   preferredEditor: EditorChoice;
+  /** Schema version stamped on every persisted interface-preferences blob. */
+  schemaVersion: number;
+  /**
+   * Cosmetically hidden sections (`"<view>:<section>"`): only the tab is gone.
+   * The palette, the menu and the ⌥ chords still open it. This is NOT a disable
+   * list; turning a section off is Settings → Features (`section:*`), which
+   * Rust owns and which closes every door.
+   */
+  hiddenSections: string[];
+  /** Preferred order of repository view tabs in the header. */
+  viewOrder: ViewTab[];
+  /**
+   * Cosmetically hidden global surface tabs (`"fleet" | "tasks" | "agents"`):
+   * only the header tab is gone, and an open surface keeps its tab. Like
+   * `hiddenViews`, not a disable list: turning a surface off is Settings →
+   * Features (`surface:*`).
+   */
+  hiddenSurfaces: GlobalSurfaceName[];
+  /** Side of the workspace the primary sidebar attaches to. */
+  sidebarSide: SidebarSide;
+  /** Edge of the workspace the terminal dock attaches to when docked. */
+  terminalDockPosition: TerminalDockPosition;
+  /** Focus / Zen mode: hides non-essential window chrome while keeping shortcuts & palette live. */
+  zenMode: boolean;
+  /** Per-widget visibility toggles on the bottom StatusBar. */
+  statusBarWidgets: Record<StatusBarWidgetId, boolean>;
+  /** User keybinding overrides keyed by action id (`action -> chord`). */
+  keymapOverrides: Record<string, string>;
+  /** Active workspace preset/profile id, or null when customized freely. */
+  activeProfileId: string | null;
+  /** User-saved portable workspace profiles (`waylode-profile/1`). */
+  savedProfiles: SavedInterfaceProfile[];
+}
+
+export type SidebarSide = "left" | "right";
+export type TerminalDockPosition = "bottom" | "right";
+export type StatusBarWidgetId =
+  | "language"
+  | "cadence"
+  | "host_load"
+  | "manvi"
+  | "palette"
+  | "shortcuts";
+
+export interface SavedInterfaceProfile {
+  readonly id: string;
+  readonly name: string;
+  readonly schema: "waylode-profile/1";
+  readonly createdAt: number;
+  readonly payload: Record<string, unknown>;
+}
+
+const GLOBAL_SURFACES_SET: ReadonlySet<string> = new Set(["fleet", "tasks", "agents"]);
+const DEFAULT_STATUS_BAR_WIDGETS: Record<StatusBarWidgetId, boolean> = {
+  language: true,
+  cadence: true,
+  host_load: true,
+  manvi: true,
+  palette: true,
+  shortcuts: true,
+};
+
+function sanitizeHiddenSurfaces(value: unknown): GlobalSurfaceName[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<GlobalSurfaceName>();
+  for (const entry of value) {
+    if (typeof entry === "string" && GLOBAL_SURFACES_SET.has(entry)) {
+      seen.add(entry as GlobalSurfaceName);
+    }
+  }
+  return [...seen];
+}
+
+function sanitizeStatusBarWidgets(value: unknown): Record<StatusBarWidgetId, boolean> {
+  if (!value || typeof value !== "object") return { ...DEFAULT_STATUS_BAR_WIDGETS };
+  const record = value as Record<string, unknown>;
+  return {
+    language: bool(record.language, true),
+    cadence: bool(record.cadence, true),
+    host_load: bool(record.host_load, true),
+    manvi: bool(record.manvi, true),
+    palette: bool(record.palette, true),
+    shortcuts: bool(record.shortcuts, true),
+  };
+}
+
+function sanitizeKeymapOverrides(value: unknown): Record<string, string> {
+  if (!value || typeof value !== "object") return {};
+  const result: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof k === "string" && k.length > 0 && k.length <= 80 && typeof v === "string" && v.length <= 64) {
+      result[k] = v;
+      count += 1;
+      if (count >= 128) break;
+    }
+  }
+  return result;
+}
+
+function sanitizeSavedProfiles(value: unknown): SavedInterfaceProfile[] {
+  if (!Array.isArray(value)) return [];
+  const result: SavedInterfaceProfile[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    if (
+      typeof obj.id === "string" &&
+      obj.id.length > 0 &&
+      typeof obj.name === "string" &&
+      obj.name.length > 0 &&
+      obj.payload &&
+      typeof obj.payload === "object"
+    ) {
+      result.push({
+        id: obj.id.slice(0, 64),
+        name: obj.name.slice(0, 80),
+        schema: "waylode-profile/1",
+        createdAt: typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : 0,
+        payload: { ...(obj.payload as Record<string, unknown>) },
+      });
+      if (result.length >= 24) break;
+    }
+  }
+  return result;
 }
 
 const STORAGE_KEY = "gitpulse_interface_prefs";
+
+/** Current persisted schema version for `gitpulse_interface_prefs`. */
+export const INTERFACE_PREFS_SCHEMA_VERSION = 1;
 
 /**
  * Revision of the branch row layout default. Bumped to 1 when the default
@@ -585,6 +722,7 @@ const DEFAULTS: InterfacePrefs = {
   terminalSmoothWheel: true,
   terminalGpu: true,
   terminalCopyOnSelect: true,
+  terminalAgentComposer: false,
   terminalLauncher: "shell",
   seenCoachMarks: {},
   checkForUpdates: false,
@@ -597,7 +735,46 @@ const DEFAULTS: InterfacePrefs = {
   bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
   watchScope: "narrow",
   preferredEditor: DEFAULT_EDITOR_CHOICE,
+  schemaVersion: INTERFACE_PREFS_SCHEMA_VERSION,
+  hiddenSections: [],
+  viewOrder: [...VIEW_TABS],
+  hiddenSurfaces: [],
+  sidebarSide: "left",
+  terminalDockPosition: "bottom",
+  zenMode: false,
+  statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
+  keymapOverrides: {},
+  activeProfileId: null,
+  savedProfiles: [],
 };
+
+const KNOWN_PREF_KEYS = new Set<string>(Object.keys(DEFAULTS));
+/** Retired or migrated keys that must never be resurrected in storage. */
+const RETIRED_PREF_KEYS = new Set<string>([
+  "showWalkthroughButton",
+  "showHeaderActionLabels",
+  "fleetOpen",
+]);
+const UNSAFE_OBJECT_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
+const MAX_PRESERVED_UNKNOWN_KEYS = 64;
+
+/**
+ * Unknown top-level keys from storage (e.g. written by a newer Waylode build)
+ * preserved across downgrade read -> write cycles without polluting typed
+ * `InterfacePrefs` state.
+ */
+let preservedUnknownKeys: Record<string, unknown> = {};
+let preservedSchemaVersion: number = INTERFACE_PREFS_SCHEMA_VERSION;
+
+function sanitizeCoachMarks(value: unknown): Record<string, boolean> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, boolean> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (UNSAFE_OBJECT_KEYS.has(key)) continue;
+    if (typeof entry === "boolean") out[key] = entry;
+  }
+  return out;
+}
 
 /**
  * A copy no caller can use to mutate DEFAULTS. The nested array and record
@@ -608,6 +785,12 @@ function freshDefaults(): InterfacePrefs {
   return {
     ...DEFAULTS,
     hiddenViews: [...DEFAULTS.hiddenViews],
+    hiddenSections: [],
+    viewOrder: [...VIEW_TABS],
+    hiddenSurfaces: [],
+    statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
+    keymapOverrides: {},
+    savedProfiles: [],
     fleetHiddenColumns: [...DEFAULTS.fleetHiddenColumns],
     agentsHiddenColumns: [...DEFAULTS.agentsHiddenColumns],
     taskHiddenColumns: [...DEFAULTS.taskHiddenColumns],
@@ -665,13 +848,43 @@ function readLegacyDensity(): Density {
 }
 
 function readPrefs(): InterfacePrefs {
+  preservedUnknownKeys = {};
+  preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
   if (typeof window === "undefined" || !window.localStorage) return freshDefaults();
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     // No stored preferences yet: a reader who only ever changed the old
     // density setting still has it under its own key.
     if (!raw) return { ...freshDefaults(), density: readLegacyDensity() };
-    const parsed = JSON.parse(raw) as Partial<InterfacePrefs> & { fleetOpen?: unknown };
+    const rawParsed: unknown = JSON.parse(raw);
+    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+      return freshDefaults();
+    }
+    const parsed = rawParsed as Partial<InterfacePrefs> & {
+      fleetOpen?: unknown;
+      [key: string]: unknown;
+    };
+    if (
+      typeof parsed.schemaVersion === "number" &&
+      Number.isInteger(parsed.schemaVersion) &&
+      parsed.schemaVersion >= INTERFACE_PREFS_SCHEMA_VERSION
+    ) {
+      preservedSchemaVersion = parsed.schemaVersion;
+    }
+    let keptUnknown = 0;
+    for (const [key, value] of Object.entries(parsed)) {
+      if (
+        KNOWN_PREF_KEYS.has(key) ||
+        RETIRED_PREF_KEYS.has(key) ||
+        UNSAFE_OBJECT_KEYS.has(key) ||
+        value === undefined
+      ) {
+        continue;
+      }
+      if (keptUnknown >= MAX_PRESERVED_UNKNOWN_KEYS) break;
+      preservedUnknownKeys[key] = value;
+      keptUnknown += 1;
+    }
     return {
       ...sanitizeAppearance({
         ...parsed,
@@ -776,6 +989,7 @@ function readPrefs(): InterfacePrefs {
       terminalSmoothWheel: bool(parsed.terminalSmoothWheel, DEFAULTS.terminalSmoothWheel),
       terminalGpu: bool(parsed.terminalGpu, DEFAULTS.terminalGpu),
       terminalCopyOnSelect: bool(parsed.terminalCopyOnSelect, DEFAULTS.terminalCopyOnSelect),
+      terminalAgentComposer: bool(parsed.terminalAgentComposer, DEFAULTS.terminalAgentComposer),
       terminalLauncher: SESSION_TYPES.find((launcher) => launcher.kind === parsed.terminalLauncher)?.kind ?? "shell",
       // Clamped on read, not just on write: a height persisted by another
       // build (or hand-edited) must not be able to render a dock too small
@@ -789,10 +1003,7 @@ function readPrefs(): InterfacePrefs {
         typeof parsed.commitPaneHeight === "number"
           ? clampPaneHeight(parsed.commitPaneHeight, COMMIT_PANE_BOUNDS)
           : DEFAULTS.commitPaneHeight,
-      seenCoachMarks:
-        parsed.seenCoachMarks && typeof parsed.seenCoachMarks === "object"
-          ? parsed.seenCoachMarks
-          : {},
+      seenCoachMarks: sanitizeCoachMarks(parsed.seenCoachMarks),
       // Anything other than an explicit `true` leaves the check off. A
       // corrupt or partially-written value must never opt a user in.
       checkForUpdates: parsed.checkForUpdates === true,
@@ -825,6 +1036,20 @@ function readPrefs(): InterfacePrefs {
         typeof parsed.dismissedUpdateVersion === "string"
           ? parsed.dismissedUpdateVersion
           : DEFAULTS.dismissedUpdateVersion,
+      schemaVersion: INTERFACE_PREFS_SCHEMA_VERSION,
+      hiddenSections: sanitizeHiddenSections(parsed.hiddenSections),
+      viewOrder: sanitizeViewOrder(parsed.viewOrder),
+      hiddenSurfaces: sanitizeHiddenSurfaces(parsed.hiddenSurfaces),
+      sidebarSide: parsed.sidebarSide === "right" ? "right" : "left",
+      terminalDockPosition: parsed.terminalDockPosition === "right" ? "right" : "bottom",
+      zenMode: parsed.zenMode === true,
+      statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets),
+      keymapOverrides: sanitizeKeymapOverrides(parsed.keymapOverrides),
+      activeProfileId:
+        typeof parsed.activeProfileId === "string" && parsed.activeProfileId.length > 0
+          ? parsed.activeProfileId
+          : null,
+      savedProfiles: sanitizeSavedProfiles(parsed.savedProfiles),
     };
   } catch {
     /* corrupt or unavailable storage falls back to defaults */
@@ -835,7 +1060,12 @@ function readPrefs(): InterfacePrefs {
 function persist(prefs: InterfacePrefs) {
   if (typeof window === "undefined" || !window.localStorage) return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+    const payload = {
+      ...preservedUnknownKeys,
+      ...prefs,
+      schemaVersion: Math.max(INTERFACE_PREFS_SCHEMA_VERSION, preservedSchemaVersion),
+    };
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
     /* ignore quota / private-mode failures */
   }
@@ -857,6 +1087,17 @@ function createInterfaceStore() {
   const { subscribe, set } = writable<InterfacePrefs>(current);
   const pendingSave = createDeferredWrite(() => persist(current), INTERFACE_PERSIST_DELAY_MS);
   flushOnPageHide(() => pendingSave.flush());
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEY || !event.newValue) return;
+      const refreshed = readPrefs();
+      current = refreshed;
+      setSignalledAsksForReader(refreshed.bellAsksForReader);
+      syncBrandLogoStore(refreshed.logoStyle, refreshed.logoPalette);
+      set(refreshed);
+    });
+  }
 
   function commit(next: InterfacePrefs) {
     pendingSave.cancel();
@@ -1137,6 +1378,7 @@ function createInterfaceStore() {
     setTerminalSmoothWheel: (on: boolean) => patch({ terminalSmoothWheel: on }),
     setTerminalGpu: (on: boolean) => patch({ terminalGpu: on }),
     setTerminalCopyOnSelect: (on: boolean) => patch({ terminalCopyOnSelect: on }),
+    setTerminalAgentComposer: (on: boolean) => patch({ terminalAgentComposer: on }),
     setTerminalLauncher: (launcher: SessionKind) => patch({ terminalLauncher: SESSION_TYPES.find((l) => l.kind === launcher)?.kind ?? "shell" }),
     setTerminalDockHeight: (px: number) =>
       patch({ terminalDockHeight: clampTerminalDockHeight(px) }),
@@ -1152,11 +1394,15 @@ function createInterfaceStore() {
       })),
     /**
      * Switches the release check between stable releases only and stable
-     * plus betas. The dismissal is cleared, since it was made about the other
-     * channel's answer.
+     * plus betas. The dismissal and last-check timestamp are cleared, since
+     * both were recorded for the other channel's answer.
      */
     setIncludeBetaUpdates: (enabled: boolean) =>
-      patch({ includeBetaUpdates: enabled, dismissedUpdateVersion: "" }),
+      patch({
+        includeBetaUpdates: enabled,
+        dismissedUpdateVersion: "",
+        lastUpdateCheckAt: 0,
+      }),
     /** Records that an automatic check completed, restarting the throttle. */
     markUpdateChecked: (at: number) => patch({ lastUpdateCheckAt: at }),
     /** Silences the notice for one specific version only. */
@@ -1168,7 +1414,84 @@ function createInterfaceStore() {
     setWatchScope: (scope: WatchScope) => patch({ watchScope: isWatchScope(scope) ? scope : "narrow" }),
     setPreferredEditor: (editor: EditorChoice) =>
       patch({ preferredEditor: normalizeEditorChoice(editor) }),
-    reset: () => commit(freshDefaults()),
+    setSectionHidden: (view: ViewTab, section: string, hidden: boolean) =>
+      patch((prefs) => {
+        const key = `${view}:${section}`;
+        const next = hidden
+          ? sanitizeHiddenSections([...prefs.hiddenSections, key])
+          : prefs.hiddenSections.filter((entry) => entry !== key);
+        return { hiddenSections: next };
+      }),
+    showAllSections: () => patch({ hiddenSections: [] }),
+    setViewOrder: (order: readonly ViewTab[]) => patch({ viewOrder: sanitizeViewOrder(order) }),
+    setSurfaceHidden: (surface: GlobalSurfaceName, hidden: boolean) =>
+      patch((prefs) => {
+        const next = hidden
+          ? sanitizeHiddenSurfaces([...prefs.hiddenSurfaces, surface])
+          : prefs.hiddenSurfaces.filter((entry) => entry !== surface);
+        return { hiddenSurfaces: next };
+      }),
+    setSidebarSide: (sidebarSide: SidebarSide) =>
+      patch({ sidebarSide: sidebarSide === "right" ? "right" : "left" }),
+    setTerminalDockPosition: (terminalDockPosition: TerminalDockPosition) =>
+      patch({ terminalDockPosition: terminalDockPosition === "right" ? "right" : "bottom" }),
+    setZenMode: (zenMode: boolean) => patch({ zenMode }),
+    toggleZenMode: () => patch((prefs) => ({ zenMode: !prefs.zenMode })),
+    setStatusBarWidget: (id: StatusBarWidgetId, shown: boolean) =>
+      patch((prefs) => ({
+        statusBarWidgets: { ...prefs.statusBarWidgets, [id]: shown },
+      })),
+    setKeymapOverride: (actionId: string, chord: string | null) =>
+      patch((prefs) => {
+        const next = { ...prefs.keymapOverrides };
+        if (chord === null || chord === "") {
+          delete next[actionId];
+        } else {
+          next[actionId] = chord;
+        }
+        return { keymapOverrides: next };
+      }),
+    resetKeymapOverrides: () => patch({ keymapOverrides: {} }),
+    setActiveProfile: (activeProfileId: string | null) => patch({ activeProfileId }),
+    saveProfile: (profile: SavedInterfaceProfile) =>
+      patch((prefs) => {
+        const filtered = prefs.savedProfiles.filter((entry) => entry.id !== profile.id);
+        return {
+          savedProfiles: [profile, ...filtered].slice(0, 24),
+          activeProfileId: profile.id,
+        };
+      }),
+    deleteProfile: (id: string) =>
+      patch((prefs) => ({
+        savedProfiles: prefs.savedProfiles.filter((entry) => entry.id !== id),
+        activeProfileId: prefs.activeProfileId === id ? null : prefs.activeProfileId,
+      })),
+    applySettingsPatch: (partial: Partial<InterfacePrefs>) => patch(partial),
+    /** Resets only the keys belonging to a Settings section without touching user libraries. */
+    resetSection: (fields: ReadonlyArray<keyof InterfacePrefs>) =>
+      patch(() => {
+        const defaults = freshDefaults();
+        const next: Partial<InterfacePrefs> = {};
+        for (const field of fields) {
+          (next as Record<string, unknown>)[field as string] = defaults[field];
+        }
+        return next;
+      }),
+    /** User-facing "Restore defaults" in Settings: preserves saved themes, task boards, and profiles. */
+    restoreUserDefaults: () => {
+      const defaults = freshDefaults();
+      commit({
+        ...defaults,
+        savedThemes: [...current.savedThemes],
+        taskBoards: { ...current.taskBoards },
+        savedProfiles: [...current.savedProfiles],
+      });
+    },
+    reset: () => {
+      preservedUnknownKeys = {};
+      preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
+      commit(freshDefaults());
+    },
   };
 }
 

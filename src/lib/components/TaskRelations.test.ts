@@ -4,6 +4,7 @@ import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import TaskRelations from "./TaskRelations.svelte";
 import type { Task, TaskCard } from "../workbench/client";
+import type { TaskReadiness } from "../workbench/readiness";
 import type { AgentInboxThread } from "../agents/inboxTypes";
 
 const relationsSource = readFileSync(new URL("./TaskRelations.svelte", import.meta.url), "utf8");
@@ -187,5 +188,58 @@ describe("TaskRelations Linear-style subtask breakdown & collaboration", () => {
     }).body;
     expect(draft).toContain('data-testid="task-checklist-hint"');
     expect(draft).not.toContain('data-testid="task-breakdown-section"');
+    expect(draft).not.toContain('data-testid="task-readiness"');
+  });
+
+  it("renders DAG readiness states via getTaskReadiness (ready, blocked by tasks, open subtasks)", () => {
+    expect(relationsSource).toContain("getTaskReadiness");
+
+    const ready: TaskReadiness = {
+      id: savedParent.id,
+      ready: true,
+      ready_with_subtasks: true,
+      readiness_reason: "ready",
+      blocked_by: [],
+      blocking: [],
+      open_subtasks: [],
+      open_subtask_count: 0,
+      total_subtask_count: 0,
+    };
+    const readyHtml = render(TaskRelations, {
+      props: { checklist: [], links: [], taskId: savedParent.id, task: savedParent, initialReadiness: ready, onchange: () => {} },
+    }).body;
+    expect(readyHtml).toContain('data-testid="task-readiness"');
+    expect(readyHtml).toContain('data-ready="true"');
+    expect(readyHtml).toContain("No open blockers or subtasks.");
+
+    const blocked: TaskReadiness = {
+      ...ready,
+      ready: false,
+      ready_with_subtasks: false,
+      readiness_reason: "blocked_by_tasks",
+      blocked_by: [{ id: "task-blocker-1", title: "Ship schema 17", status: "in_progress" }],
+    };
+    const blockedHtml = render(TaskRelations, {
+      props: { checklist: [], links: [], taskId: savedParent.id, task: savedParent, initialReadiness: blocked, onchange: () => {} },
+    }).body;
+    expect(blockedHtml).toContain('data-ready="false"');
+    expect(blockedHtml).toContain("Blocked");
+    expect(blockedHtml).toContain("Ship schema 17");
+
+    const waiting: TaskReadiness = {
+      ...ready,
+      ready: true,
+      ready_with_subtasks: false,
+      readiness_reason: "open_subtasks",
+      open_subtasks: [{ id: "sub-2", title: "Support warm multi-turn managed continuations", status: "ready" }],
+      open_subtask_count: 1,
+      total_subtask_count: 2,
+    };
+    const waitingHtml = render(TaskRelations, {
+      props: { checklist: [], links: [], taskId: savedParent.id, task: savedParent, initialReadiness: waiting, onchange: () => {} },
+    }).body;
+    expect(waitingHtml).toContain('data-ready="false"');
+    expect(waitingHtml).toContain("Waiting");
+    expect(waitingHtml).toContain("1 of 2");
   });
 });

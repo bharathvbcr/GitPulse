@@ -104,26 +104,6 @@ export function searchMaviRows(rows: readonly MaviAgentRow[], query: string): Ma
   });
 }
 
-function rowHasBlockingOrDone(row: AgentRow): boolean {
-  if (row.attentionUrgency === "blocking" || row.attentionUrgency === "error") return true;
-  if (row.attention.some((reason) => BLOCKING_REASONS.has(reason) || DONE_OR_NOTICE_REASONS.has(reason))) {
-    return true;
-  }
-  return row.children.some(rowHasBlockingOrDone);
-}
-
-/**
- * True when any visible row (or descendant) has blocking attention or is
- * done/finished/notifying, or any visible Mavi row requires action or review.
- */
-export function hasAttentionOrDone(
-  roots: readonly AgentRow[],
-  maviRows: readonly MaviAgentRow[] = [],
-): boolean {
-  if (roots.some(rowHasBlockingOrDone)) return true;
-  return maviRows.some((row) => row.needsAction || row.status === "review");
-}
-
 function rowAttentionTier(row: AgentRow): 0 | 1 | 2 | null {
   if (row.attentionUrgency === "error" || row.attention.includes("error")) return 0;
   if (row.attentionUrgency === "blocking" || row.attention.some((reason) => BLOCKING_REASONS.has(reason))) return 1;

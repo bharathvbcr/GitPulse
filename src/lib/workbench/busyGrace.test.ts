@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BUSY_GRACE_FAILURES, BUSY_GRACE_MS, createBusyGrace, isBusy } from "./busyGrace";
 import { WorkbenchError } from "./client";
 
@@ -92,5 +92,17 @@ describe("createBusyGrace", () => {
     grace.forget();
     expect(grace.held()).toBeNull();
     expect(grace.failed(busy())).toBe(false);
+  });
+});
+
+describe("createBusyGrace's default clock", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("reads the page's wall clock when a read lands, not the one it was built with", () => {
+    const grace = createBusyGrace();
+    vi.spyOn(Date, "now").mockReturnValue(5_000);
+    grace.succeeded();
+    expect(grace.failed(busy())).toBe(true);
+    expect(grace.held()).toBe(5_000);
   });
 });

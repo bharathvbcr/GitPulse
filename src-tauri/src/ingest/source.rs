@@ -220,10 +220,9 @@ impl TranscriptSource for ClaudeSource {
                 explicit: true,
             }));
         }
-        if let Some(path) = crate::env_compat::var_os_compat(
-            "WAYLODE_TRANSCRIPT_ROOT",
-            "GITPULSE_TRANSCRIPT_ROOT",
-        ) {
+        if let Some(path) =
+            crate::env_compat::var_os_compat("WAYLODE_TRANSCRIPT_ROOT", "GITPULSE_TRANSCRIPT_ROOT")
+        {
             return SourceRoots::one(Some(SourceRoot {
                 path: PathBuf::from(path),
                 explicit: true,

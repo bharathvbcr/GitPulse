@@ -76,24 +76,6 @@ export function verdictOf(event: LedgerEvent): PolicyVerdict | null {
   }
 }
 
-/**
- * True when this row records a gate decision rather than a completed action.
- *
- * A gate row with outcome `ok` means "the gate authorised this", not "this
- * succeeded". Callers that count successful operations must exclude them, and
- * the distinction is carried in the data rather than inferred from the action
- * name.
- */
-export function isGateRow(event: LedgerEvent): boolean {
-  if (!event.detail_json) return false;
-  try {
-    const detail = JSON.parse(event.detail_json) as { phase?: string };
-    return detail.phase === "gate";
-  } catch {
-    return false;
-  }
-}
-
 /** A human-readable target for the journal line. */
 export function labelFor(event: LedgerEvent): string {
   return event.object ?? event.action;

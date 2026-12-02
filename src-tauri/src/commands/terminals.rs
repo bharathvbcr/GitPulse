@@ -101,6 +101,16 @@ pub async fn cmd_terminal_spawn(
                 return Err(CommandError::plain(message));
             }
         };
+        let isolation_policy =
+            crate::commands::effective_isolation_policy().map_err(CommandError::plain)?;
+        let (args, isolation) = crate::workbench::terminal_command::apply_isolation_posture(
+            program.as_deref(),
+            permission_mode.as_deref(),
+            &checkout_for_resume,
+            &isolation_policy,
+            args,
+        )
+        .map_err(CommandError::plain)?;
         let native_id = if is_fork {
             session_id
         } else {
@@ -108,7 +118,7 @@ pub async fn cmd_terminal_spawn(
         };
         // The spawn owner records the session in the ledger; these are the
         // facts only this command knows.
-        let spawned = match crate::terminal::spawn_session_recorded(
+        let spawned = match crate::terminal::spawn_session_recorded_isolated(
             &app,
             &state,
             &repo_path,
@@ -131,6 +141,7 @@ pub async fn cmd_terminal_spawn(
                     .and_then(crate::terminal::session_identity::Launcher::from_name),
                 placement: None,
             },
+            isolation,
         ) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -272,6 +283,97 @@ pub async fn cmd_terminal_deliver_peer(
     crate::terminal::deliver_peer_wake_async(&state, session_id, provider_session_id).await
 }
 
+/// Peer-inbox wakes waiting for an `agy` tab, and the `auto_wake` its peer
+/// record holds. A tab calls this when it mounts or learns its conversation id,
+/// so a wake that arrived while it was unmounted or the window hibernated is not lost.
+#[tauri::command(async)]
+pub async fn cmd_peer_inbox_pending(
+    desktop: State<'_, crate::desktop::DesktopState>,
+    session_id: String,
+    provider_session_id: Option<String>,
+    repo_path: Option<String>,
+) -> Result<crate::desktop::peer_wake::PeerInboxPending, String> {
+    Ok(crate::desktop::peer_wake::inbox_pending(
+        &desktop.peer_wakes,
+        &session_id,
+        provider_session_id.as_deref(),
+        repo_path.as_deref(),
+    ))
+}
+
+/// Stores the pill's Auto-wake choice on the tab's peer record (a person's write).
+#[tauri::command(async)]
+pub async fn cmd_peer_set_auto_wake(
+    repo_path: String,
+    session_id: String,
+    enabled: bool,
+) -> Result<bool, String> {
+    crate::desktop::peer_wake::set_auto_wake(&repo_path, &session_id, enabled)
+}
+
+/// One split group as the terminal panel sends it: backend session ids in pane order.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SplitGroupInput {
+    pub group_id: String,
+    pub members: Vec<String>,
+}
+
+/// Publishes which of this panel's terminal sessions share a split group, so the agents in those
+/// panes can find each other (`waylode_agent_peers split="mine"`, `to_peer: "split:mine"`).
+///
+/// Only sessions this app's terminal host holds, still running, for `repo_path`'s repository are
+/// kept; the rest are dropped and counted, so a page cannot place another app's or another
+/// repository's session in a group. An empty `sessions` withdraws the panel's entry.
+#[tauri::command(async)]
+pub async fn cmd_terminal_publish_split_groups(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    repo_path: String,
+    panel_key: String,
+    sessions: Vec<String>,
+    groups: Vec<SplitGroupInput>,
+) -> Result<serde_json::Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&repo_path))
+        .map_err(CommandError::into_message)?;
+    let listed = crate::terminal::control_async(&state, "terminal_sessions", |state| {
+        crate::terminal::list_sessions(state)
+    })
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        let want = crate::engine::git_cli::resolve_git_common_dir(std::path::Path::new(&repo_path))
+            .map_err(CommandError::into_message)?;
+        let owned = crate::engine::agent_bus::split_groups::owned_sessions(
+            listed
+                .iter()
+                .map(|s| (s.id.as_str(), s.repo.as_str(), s.ending)),
+            &want,
+            &mut |repo| {
+                crate::engine::git_cli::resolve_git_common_dir(std::path::Path::new(repo)).ok()
+            },
+        );
+        let asked = sessions.len();
+        let kept: Vec<String> = sessions.into_iter().filter(|s| owned.contains(s)).collect();
+        let dropped = asked - kept.len();
+        let groups = groups
+            .into_iter()
+            .map(|g| crate::engine::agent_bus::split_groups::SplitGroup {
+                group_id: g.group_id,
+                members: g.members,
+            })
+            .collect();
+        let outcome =
+            crate::engine::agent_bus::split_groups::publish(&repo_path, &panel_key, kept, groups)
+                .map_err(CommandError::into_message)?;
+        Ok(serde_json::json!({
+            "sessions": outcome.sessions,
+            "groups": outcome.groups,
+            "pruned_publishers": outcome.pruned_publishers,
+            "dropped_sessions": dropped,
+        }))
+    })
+    .await
+    .map_err(|e| format!("publishing split groups did not finish: {e}"))?
+}
+
 /// Resizes a live session's PTY to the frontend grid.
 #[tauri::command(async)]
 pub async fn cmd_terminal_resize(
@@ -281,6 +383,42 @@ pub async fn cmd_terminal_resize(
     cols: u16,
 ) -> Result<(), String> {
     crate::terminal::resize_async(&state, session_id, rows, cols).await
+}
+
+/// The grid of a pane, in cells.
+#[derive(serde::Deserialize)]
+pub struct SplitChildGrid {
+    rows: u16,
+    cols: u16,
+}
+
+/// Tells a session the grids its next split children will be shown at, in
+/// spawn order (none: it will show none), so a child spawned beside it starts
+/// at the size it is adopted at instead of being resized by its adoption. A
+/// list, not one grid, because an agent spawns children back to back, faster
+/// than the view lays the first out; each split child takes one entry. The view
+/// reports this whenever the layout changes. It resizes nothing: it is the
+/// app's record of a pane, so it neither takes the geometry lane nor reaches
+/// the terminal host. Answers whether the session is known: `false` means the
+/// report did not land and the view must send it again.
+#[tauri::command(async)]
+pub async fn cmd_terminal_set_split_child_grid(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+    grids: Option<Vec<SplitChildGrid>>,
+    seen_seq: Option<u64>,
+    seen_seqs: Option<Vec<u64>>,
+) -> Result<bool, String> {
+    let grids: Vec<(u16, u16)> = grids
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| (g.rows, g.cols))
+        .collect();
+    // Bounded like the unseen list it is matched against: more cannot name a child the backend still holds.
+    let seen_seqs: Vec<u64> = seen_seqs.unwrap_or_default().into_iter().take(crate::terminal::orchestrate::MAX_SPLIT_GRID_UNSEEN).collect();
+    Ok(state
+        .orchestration()
+        .set_split_child_grids_seen(&session_id, &grids, seen_seq.unwrap_or(0), &seen_seqs))
 }
 
 /// Leaves a session running with no view, for a tab that went away without
@@ -359,6 +497,15 @@ pub async fn cmd_mavi_close_thread_children(
         closed: summary.closed,
         skipped_protected: summary.skipped_protected,
     })
+}
+
+/// This machine's own names for the terminal's OSC 7 host check, read fresh on
+/// every call. The frontend caches them and asks again when a named host
+/// misses, so a network rename of the Mac does not drop a new shell's folder.
+/// `alerts::scan` owns the names; the PTY scanner uses the same ones.
+#[tauri::command]
+pub fn cmd_terminal_local_hostnames() -> Vec<String> {
+    crate::alerts::scan::local_host_names()
 }
 
 /// Terminal hosts left running by an earlier GitPulse version (an older
@@ -503,6 +650,26 @@ pub async fn cmd_terminal_run(
     timeout_secs: Option<u64>,
 ) -> Result<crate::terminal::TerminalRunResult, IpcError> {
     off_thread(move || crate::terminal::run_terminal(&repo_path, &args, timeout_secs)).await
+}
+
+/// Reads repository stack, manifest scripts, live Git state, and code map
+/// status for the proactive dock Console.
+#[tauri::command(async)]
+pub async fn cmd_terminal_console_context(
+    repo_path: String,
+) -> Result<crate::terminal::console_context::ConsoleContext, IpcError> {
+    off_thread(move || crate::terminal::console_context::collect_console_context(&repo_path)).await
+}
+
+/// Evaluates the Manvi command policy for a candidate Console argv without
+/// writing any ledger row. Returns `None` for non-git commands.
+#[tauri::command(async)]
+pub async fn cmd_terminal_policy_preview(
+    repo_path: String,
+    args: Vec<String>,
+) -> Result<Option<crate::harness::PolicyVerdict>, IpcError> {
+    off_thread(move || crate::terminal::console_context::preview_terminal_policy(&repo_path, &args))
+        .await
 }
 
 /// Runs one model-authored health or coverage command through the app's
@@ -694,4 +861,33 @@ pub async fn cmd_terminal_set_title(
         Ok(changed)
     })
     .await
+}
+
+/// Grants an existing user-opened terminal session to a live parent session so
+/// the parent agent can inspect, wait on, or send follow-up tasks to it.
+#[tauri::command]
+pub async fn cmd_terminal_grant_to_parent(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    repo_path: String,
+    session_id: String,
+    parent_session_id: String,
+    alias: Option<String>,
+) -> Result<(), String> {
+    let sessions = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        crate::repository_trust::require(std::path::Path::new(&repo_path))
+            .map_err(|e| e.into_message())?;
+        let canonical_repo = std::fs::canonicalize(&repo_path)
+            .unwrap_or_else(|_| std::path::PathBuf::from(&repo_path))
+            .to_string_lossy()
+            .into_owned();
+        sessions.orchestration().grant_session_to_parent(
+            &session_id,
+            &parent_session_id,
+            &canonical_repo,
+            alias.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

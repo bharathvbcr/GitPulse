@@ -165,6 +165,15 @@ impl Resolver {
                 );
             }
         }
+        // A Rust `self` / `Self` is the type the call is written inside, which
+        // `implicit_receiver_target` reads from the caller's own parent. No
+        // declared-type slot can say otherwise: the file-wide `self@type` holds
+        // whichever method wrote `self: Pin<&mut Self>`, and typing every other
+        // `self` in the file as `Pin` made `indexed_type_lacks_member` refuse
+        // real methods of the enclosing type.
+        if matches!(name, "self" | "Self") && self.family_of_file(file) == Some(LangFamily::Rust) {
+            return None;
+        }
         if let Some(constructed) = self.swift_constructed_receiver(file, name) {
             return Some(constructed);
         }
@@ -617,6 +626,7 @@ impl Resolver {
                 self.rust_signatures
                     .get(&(file.to_string(), caller.to_string()))
             })
+            .filter(|signature| signature.contains('<'))
             .and_then(|signature| parse_header(signature))
         else {
             return Some(ty);

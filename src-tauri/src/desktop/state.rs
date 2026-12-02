@@ -1,7 +1,7 @@
 //! Native presentation only. Repository authorization remains in the guarded Git commands.
 use super::actions::{self, NativeAction};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// The most agents the tray will report as waiting on the reader.
 ///
@@ -128,12 +128,16 @@ pub struct MenuState {
     pub agents_running: u32,
     #[serde(default)]
     pub agents_informational: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub accelerators: BTreeMap<String, String>,
     /// Host memory pressure and the relief supervisor's pauses, fed by the
     /// native poller (`pressure`), never by the renderer: the web view may be
     /// the casualty. Skipped on the wire in both directions, and carried over
     /// from the previous state when the renderer sends a new one.
     #[serde(skip)]
     pub pressure: super::pressure::HostPressure,
+    #[serde(default)]
+    pub awake: Option<super::awake::model::AwakeSummary>,
     pub status: StatusCard,
 }
 
@@ -144,12 +148,15 @@ impl Default for MenuState {
                 actions::OPEN,
                 actions::CLONE,
                 actions::SETTINGS,
+                actions::WALKTHROUGH,
+                actions::PERMISSIONS,
                 actions::SHORTCUTS,
                 actions::DIAGNOSTICS,
                 actions::DOCUMENTATION,
                 actions::RELEASE_NOTES,
                 actions::REPORT_ISSUE,
                 actions::SETUP_TOOLS,
+                actions::SAFE_MODE,
                 actions::ZOOM_IN,
                 actions::ZOOM_OUT,
                 actions::TOGGLE_THEME,
@@ -183,7 +190,9 @@ impl Default for MenuState {
             agent_requests_hidden: 0,
             agents_running: 0,
             agents_informational: 0,
+            accelerators: BTreeMap::new(),
             pressure: super::pressure::HostPressure::default(),
+            awake: None,
             status: StatusCard::default(),
         }
     }
@@ -371,6 +380,18 @@ impl MenuState {
                 return Err("Native menu state contains an invalid agent request".into());
             }
         }
+        if self.accelerators.len() > 64 {
+            return Err("Native menu overrides exceed their entry limit".into());
+        }
+        for (id, accel) in &self.accelerators {
+            if !known(id)
+                || accel.is_empty()
+                || accel.len() > 64
+                || accel.chars().any(char::is_control)
+            {
+                return Err("Native menu accelerator override is invalid".into());
+            }
+        }
         Ok(())
     }
 }
@@ -384,6 +405,8 @@ mod tests {
         let state = MenuState::default();
         state.validate().unwrap();
         assert!(state.enabled(actions::OPEN));
+        assert!(state.enabled(actions::WALKTHROUGH));
+        assert!(state.enabled(actions::PERMISSIONS));
         assert!(!state.enabled(actions::FETCH));
         assert!(!state.enabled(actions::STASH_POP));
         assert!(!state.enabled(actions::OPERATION_ABORT));

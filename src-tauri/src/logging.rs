@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 thread_local! {
@@ -42,7 +42,12 @@ impl Drop for InsideLogger {
     }
 }
 
+pub(crate) mod forward;
 pub(crate) mod performance;
+pub(crate) mod retention;
+
+pub use forward::{ForwardOutcome, FrontendLogEntry};
+pub use retention::{start_log_pruner, LogFileInfo, LogFilesReport, LogPruneSummary};
 
 pub const MAX_LOG_ENTRIES: usize = 1000;
 const TAIL_MAX_LINES: usize = 500;
@@ -60,9 +65,15 @@ const LOG_TRUNCATION_MARKER: &str = " … log entry truncated … ";
 pub const LOG_DIR_ENV: &str = "WAYLODE_LOG_DIR";
 pub const LEGACY_LOG_DIR_ENV: &str = "GITPULSE_LOG_DIR";
 
-/// Size at which the live log rotates to `<stem>.log.1`. Two generations are
-/// kept, so the durable record is bounded at twice this on disk.
-const LOG_FILE_MAX_BYTES: u64 = 1_048_576;
+/// Size at which the live log rotates into a dated archive. Rotation also
+/// happens when the day changes, so a file never mixes two UTC days; how many
+/// archives are kept, and for how long, is [`retention`]'s decision.
+const LOG_FILE_MAX_BYTES: u64 = 2 * 1_048_576;
+
+/// Overrides the level the logger starts at, for every binary:
+/// `error`, `warn`, `info`, `debug` or `trace`.
+pub const LOG_LEVEL_ENV: &str = "WAYLODE_LOG_LEVEL";
+pub const LEGACY_LOG_LEVEL_ENV: &str = "GITPULSE_LOG_LEVEL";
 /// Independent processes can queue behind several short-lived owners during
 /// startup. Give that burst time to drain while retaining a hard I/O admission
 /// ceiling; this does not extend the separate 100 ms stderr mirror budget.
@@ -203,9 +214,11 @@ impl SinkState {
 /// process has a chance to die, and the file outlives it.
 struct FileSink {
     current: PathBuf,
-    previous: PathBuf,
     state: Mutex<SinkState>,
     release_error: Mutex<Option<String>>,
+    /// Epoch seconds. A field rather than a call so rotation, which is decided
+    /// by the calendar, can be tested without waiting for midnight.
+    clock: fn() -> u64,
 }
 
 /// Unlock explicitly: closing one descriptor does not release a file lock
@@ -258,7 +271,6 @@ impl FileSink {
     fn unopened(dir: &Path, stem: &str, marker_owed: bool) -> Self {
         Self {
             current: dir.join(format!("{stem}.log")),
-            previous: dir.join(format!("{stem}.log.1")),
             state: Mutex::new(SinkState {
                 file: None,
                 bytes: 0,
@@ -273,6 +285,7 @@ impl FileSink {
                 inject_write_errors: 0,
             }),
             release_error: Mutex::new(None),
+            clock: now_epoch_secs,
         }
     }
 
@@ -351,6 +364,15 @@ impl FileSink {
                 return;
             }
         }
+        // Decided before the session marker so the marker opens the new day's
+        // file rather than closing the old one. An empty file has nothing to
+        // archive, and a file whose date cannot be read is rotated by size only.
+        if state.bytes > 0 && self.day_changed(&state) {
+            self.rotate(&mut state);
+            if state.retired {
+                return;
+            }
+        }
         if std::mem::take(&mut state.marker_owed) {
             Self::write_locked(
                 &mut state,
@@ -365,6 +387,21 @@ impl FileSink {
             self.rotate(&mut state);
         }
         Self::write_locked(&mut state, &line);
+    }
+
+    /// Whether the live file's last write was on an earlier UTC day than today,
+    /// judged from the descriptor already open under the generation lock.
+    fn day_changed(&self, state: &SinkState) -> bool {
+        let Some(modified) = state
+            .file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        else {
+            return false;
+        };
+        modified.as_secs() / 86_400 < (self.clock)() / 86_400
     }
 
     fn generation_lock(&self) -> Result<GenerationLock<'_>, String> {
@@ -429,11 +466,27 @@ impl FileSink {
         }
     }
 
-    /// Moves the live generation aside and starts a fresh one.
+    /// Moves the live generation into `<stem>.<UTC time>.log` and starts a
+    /// fresh one. The time in the name is the file's own last write, so an
+    /// archive rolled at midnight carries the date its lines are from.
     fn rotate(&self, state: &mut SinkState) {
+        // Read before the descriptor is closed; the clock only stands in when
+        // the file's time cannot be read.
+        let rolled_at = state
+            .file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .or_else(|| fs::symlink_metadata(&self.current).ok())
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or_else(|| (self.clock)(), |elapsed| elapsed.as_secs());
         // Closed before the rename: Windows will not move an open file.
         state.file = None;
-        let reopened = match fs::rename(&self.current, &self.previous) {
+        let stem = stem_of(&self.current);
+        let archive = retention::archive_path(parent_of(&self.current), &stem, rolled_at);
+        let reopened = match archive
+            .and_then(|archive| fs::rename(&self.current, &archive).map_err(|e| e.to_string()))
+        {
             Ok(()) => Self::open_append(parent_of(&self.current), &self.current),
             // Preserve the existing record and stop disk writes. Reopening
             // with truncate could follow a substituted link and destroy a
@@ -479,7 +532,14 @@ impl FileSink {
                 }
             }
         };
-        let previous = read_generation(&self.previous);
+        // The newest archive and the live file: what a size rotation or the
+        // midnight rotation just moved aside is still part of the recent past.
+        let previous_path =
+            retention::newest_archive(parent_of(&self.current), &stem_of(&self.current));
+        let previous = previous_path
+            .as_deref()
+            .map(read_generation)
+            .unwrap_or_default();
         let current = read_generation(&self.current);
         let mut degraded = state.degraded.clone().into_iter().collect::<Vec<_>>();
         // Only the bounded byte snapshot needs exclusion. Redacting hundreds
@@ -493,7 +553,7 @@ impl FileSink {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
         );
-        let previous = read_lines(&self.previous, previous);
+        let previous = read_lines(previous_path.as_deref().unwrap_or(&self.current), previous);
         let current = read_lines(&self.current, current);
         degraded.extend(previous.degraded);
         degraded.extend(current.degraded);
@@ -741,11 +801,18 @@ fn stem_of(path: &Path) -> String {
 }
 
 /// Delimits one process's lines from the ones already in the file.
+///
+/// Names the build and platform that wrote the lines below it, because a log
+/// file read on its own (or sent to a maintainer) otherwise cannot say which
+/// release produced it.
 fn session_marker(stem: &str, kind: &str) -> String {
     format!(
-        "--- {stem} {kind} pid {} at {} ---",
+        "--- {stem} {kind} pid {} at {} (v{}, {} {}) ---",
         std::process::id(),
-        format_utc(now_epoch_secs())
+        format_utc(now_epoch_secs()),
+        crate::updates::CURRENT_VERSION,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
     )
 }
 
@@ -759,28 +826,34 @@ fn exe_stem() -> Option<String> {
 
 /// Where the platform keeps a user's application logs.
 fn default_log_dir() -> Option<PathBuf> {
+    platform_log_dir("Waylode")
+}
+
+/// The directory the transition-era `gitpulse*` binaries still write to.
+/// Pruned by [`retention`] and never created or removed by it.
+fn legacy_log_dir() -> Option<PathBuf> {
+    platform_log_dir("GitPulse")
+}
+
+fn platform_log_dir(brand: &str) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Logs")
-                .join("Waylode")
-        })
+        crate::env_compat::absolute_base(std::env::var_os("HOME"))
+            .map(|home| home.join("Library/Logs").join(brand))
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|base| PathBuf::from(base).join("Waylode").join("logs"))
+        crate::env_compat::absolute_base(std::env::var_os("LOCALAPPDATA"))
+            .map(|base| base.join(brand).join("logs"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-            })
-            .map(|base| base.join("waylode"))
+        crate::env_compat::xdg_base(
+            std::env::var_os("XDG_STATE_HOME"),
+            std::env::var_os("HOME"),
+            ".local/state",
+        )
+        .map(|base| base.join(brand.to_ascii_lowercase()))
     }
 }
 
@@ -813,7 +886,9 @@ static MARK_ON_FIRST_LINE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
 pub(crate) struct RingLogger {
-    max_level: LevelFilter,
+    /// A [`LevelFilter`] as its `usize`, shared with panic-hook clones so the
+    /// runtime switch reaches every handle to this logger.
+    max_level: Arc<AtomicUsize>,
     entries: Entries,
     /// The durable mirror. `None` for a binary that keeps no file, and for
     /// every logger a test builds by hand.
@@ -836,7 +911,7 @@ static LOGGER: OnceLock<RingLogger> = OnceLock::new();
 impl RingLogger {
     pub(crate) fn new(max_level: LevelFilter) -> Self {
         Self {
-            max_level,
+            max_level: Arc::new(AtomicUsize::new(max_level as usize)),
             entries: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES))),
             sink: None,
             stderr_failed: Arc::new(AtomicBool::new(false)),
@@ -844,6 +919,14 @@ impl RingLogger {
             mirror_stderr: false,
             reentrant_drops: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn max_level(&self) -> LevelFilter {
+        level_filter_from(self.max_level.load(Ordering::Relaxed))
+    }
+
+    fn set_max_level(&self, level: LevelFilter) {
+        self.max_level.store(level as usize, Ordering::Relaxed);
     }
 
     fn push(&self, level: Level, line: String) {
@@ -922,7 +1005,7 @@ impl RingLogger {
 
 impl Log for RingLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        metadata.level() <= self.max_level
+        metadata.level() <= self.max_level()
     }
 
     fn log(&self, record: &Record) {
@@ -957,11 +1040,81 @@ fn is_first_party_module(module_path: &str) -> bool {
         .is_some_and(|root| root.starts_with("waylode") || root.starts_with("gitpulse"))
 }
 
-fn configured_level() -> LevelFilter {
+fn level_filter_from(value: usize) -> LevelFilter {
+    match value {
+        0 => LevelFilter::Off,
+        1 => LevelFilter::Error,
+        2 => LevelFilter::Warn,
+        3 => LevelFilter::Info,
+        4 => LevelFilter::Debug,
+        _ => LevelFilter::Trace,
+    }
+}
+
+/// `error`, `warn`, `info`, `debug` or `trace`, in any case. Anything else is
+/// `None`: a misspelt level must not silently become some other level.
+fn parse_level(value: &str) -> Option<LevelFilter> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "error" => Some(LevelFilter::Error),
+        "warn" => Some(LevelFilter::Warn),
+        "info" => Some(LevelFilter::Info),
+        "debug" => Some(LevelFilter::Debug),
+        "trace" => Some(LevelFilter::Trace),
+        _ => None,
+    }
+}
+
+/// What a build records without being asked to record more.
+fn default_level() -> LevelFilter {
     if cfg!(debug_assertions) {
         LevelFilter::Debug
     } else {
         LevelFilter::Info
+    }
+}
+
+/// The level this process starts at: [`LOG_LEVEL_ENV`] (or its legacy name)
+/// when it names a level, otherwise the build's default. Third-party debug and
+/// trace stay dropped at any level (see [`admits_origin`]).
+fn configured_level() -> LevelFilter {
+    crate::env_compat::var_compat(LOG_LEVEL_ENV, LEGACY_LOG_LEVEL_ENV)
+        .as_deref()
+        .and_then(parse_level)
+        .unwrap_or_else(default_level)
+}
+
+/// Whether debug-level lines from this app's own code are being recorded.
+pub fn detailed_logging() -> bool {
+    LOGGER
+        .get()
+        .is_some_and(|logger| logger.max_level() >= LevelFilter::Debug)
+}
+
+/// Turns debug-level recording on or off until the process exits. Off returns
+/// to the level the process started at, not to a hard-coded one, so a process
+/// launched with `WAYLODE_LOG_LEVEL=debug` stays detailed. Returns the state
+/// now in force.
+pub fn set_detailed_logging(enabled: bool) -> bool {
+    let logger = LOGGER.get_or_init(build_logger);
+    let target = detailed_target(enabled, configured_level());
+    logger.set_max_level(target);
+    log::set_max_level(target);
+    logger.write_entry(
+        Level::Info,
+        "logging",
+        &format!(
+            "detailed logging {} (level {target})",
+            if enabled { "on" } else { "off" }
+        ),
+    );
+    detailed_logging()
+}
+
+fn detailed_target(enabled: bool, baseline: LevelFilter) -> LevelFilter {
+    if enabled {
+        baseline.max(LevelFilter::Debug)
+    } else {
+        baseline
     }
 }
 
@@ -978,7 +1131,7 @@ pub fn init() {
     {
         let logger = LOGGER.get_or_init(build_logger);
         if log::set_logger(logger).is_ok() {
-            log::set_max_level(logger.max_level);
+            log::set_max_level(logger.max_level());
         }
     }
     #[cfg(test)]
@@ -1059,7 +1212,7 @@ fn record_poll_skip_into(logger: &RingLogger, line: &str) {
 
 /// Off the GUI thread: the diagnostics view polls this, and a tail read that
 /// waits on a slow disk must not freeze the window.
-#[tauri::command(async)]
+#[cfg_attr(feature = "gui", tauri::command(async))]
 pub fn cmd_diagnostic_log_tail(max_lines: Option<usize>) -> Vec<String> {
     record_poll_skip();
     diagnostic_tail(max_lines.unwrap_or(DEFAULT_TAIL_LINES))
@@ -1068,16 +1221,94 @@ pub fn cmd_diagnostic_log_tail(max_lines: Option<usize>) -> Vec<String> {
 /// On the blocking pool, not the GUI thread a plain `#[tauri::command]` runs
 /// on: the read can wait up to [`GENERATION_LOCK_WAIT`] for the cross-process
 /// lock, then reads and redacts two generations of the durable log.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_diagnostic_persisted_log(max_lines: Option<usize>) -> PersistedLog {
     let max_lines = max_lines.unwrap_or(DEFAULT_TAIL_LINES);
-    tauri::async_runtime::spawn_blocking(move || persisted_log(max_lines))
+    on_blocking_pool(move || persisted_log(max_lines))
         .await
         .unwrap_or_else(|error| PersistedLog {
             path: String::new(),
             lines: Vec::new(),
             degraded: Some(format!("could not read the durable log: {error}")),
         })
+}
+
+/// The directory and stem of this process's durable log, when it keeps one.
+pub(crate) fn sink_location() -> Option<(PathBuf, String)> {
+    let sink = LOGGER.get()?.sink.as_ref()?;
+    Some((
+        parent_of(&sink.current).to_path_buf(),
+        stem_of(&sink.current),
+    ))
+}
+
+/// Why the sink has lost lines, if it has.
+pub(crate) fn sink_degraded() -> Option<String> {
+    let sink = LOGGER.get()?.sink.as_ref()?;
+    sink.state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .degraded
+        .clone()
+}
+
+/// Runs `work` on the blocking pool. Every log-file command below reads or
+/// writes a disk another process may hold a lock on.
+#[cfg(feature = "gui")]
+async fn on_blocking_pool<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The log directory's own account of itself: what is kept, how long, and what
+/// the last prune did.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_diagnostic_log_files() -> LogFilesReport {
+    on_blocking_pool(retention::log_files_report)
+        .await
+        .unwrap_or_else(|error| {
+            LogFilesReport::unavailable(&format!("could not list the log files: {error}"))
+        })
+}
+
+/// The frontend's route into the durable log. Redaction, the ring and the disk
+/// all apply because the lines go through the same logger as the backend's own.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_diagnostic_log_forward(entries: Vec<FrontendLogEntry>) -> ForwardOutcome {
+    let offered = entries.len() as u64;
+    on_blocking_pool(move || forward::forward(entries))
+        .await
+        .unwrap_or(ForwardOutcome {
+            accepted: 0,
+            dropped: offered,
+        })
+}
+
+/// Debug-level recording on or off, until the app restarts.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_diagnostic_set_detailed(enabled: bool) -> bool {
+    on_blocking_pool(move || set_detailed_logging(enabled))
+        .await
+        .unwrap_or_else(|_| detailed_logging())
+}
+
+/// Opens the log directory in the platform file manager.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_diagnostic_reveal_logs(app: tauri::AppHandle) -> Result<(), String> {
+    let (dir, _) = sink_location().ok_or_else(|| {
+        "This process keeps no durable log, so there is no folder to open".to_string()
+    })?;
+    on_blocking_pool(move || crate::desktop::shell::open_owned_directory(&app, &dir))
+        .await
+        .map_err(|error| format!("Could not open the log folder: {error}"))?
 }
 
 pub fn install_panic_hook() {
@@ -1918,8 +2149,15 @@ mod tests {
         sink.write_line("after the rotation");
 
         let current = dir.path().join("gitpulse.log");
-        let previous = dir.path().join("gitpulse.log.1");
-        assert!(previous.exists(), "the full generation must be kept aside");
+        let previous = retention::newest_archive(dir.path(), "gitpulse")
+            .expect("the full generation must be kept aside as a dated archive");
+        assert!(
+            previous
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("gitpulse.20") && name.contains("Z.log")),
+            "{previous:?}"
+        );
         assert!(
             std::fs::metadata(&previous).expect("previous log").len() <= LOG_FILE_MAX_BYTES,
             "the previous generation must also stay bounded"
@@ -1954,10 +2192,20 @@ mod tests {
                 );
             }
         }
-        for name in ["shared.log", "shared.log.1"] {
+        let mut generations = vec![dir.path().join("shared.log")];
+        let archives = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("shared.20"));
+        generations.extend(archives);
+        assert!(
+            generations.len() > 1,
+            "the writers rotated: {generations:?}"
+        );
+        for path in generations {
             assert!(
-                fs::metadata(dir.path().join(name)).unwrap().len() <= LOG_FILE_MAX_BYTES,
-                "independent writers exceeded the shared generation bound"
+                fs::metadata(&path).unwrap().len() <= LOG_FILE_MAX_BYTES,
+                "independent writers exceeded the shared generation bound: {path:?}"
             );
         }
     }
@@ -2237,14 +2485,230 @@ mod tests {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let sink = FileSink::open_in(dir.path(), "gitpulse");
+        use std::os::unix::fs::PermissionsExt;
         let foreign = dir.path().join("foreign");
         fs::write(&foreign, "private sentinel").unwrap();
         fs::remove_file(&sink.current).unwrap();
         symlink(&foreign, &sink.current).unwrap();
-        fs::create_dir(&sink.previous).unwrap();
+        // The rename is refused: a directory that cannot be written to.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
         sink.rotate(&mut sink.state.lock().unwrap());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        if !sink.state.lock().unwrap().retired {
+            return; // privileges that ignore directory modes cannot refuse a rename
+        }
         assert_eq!(fs::read_to_string(foreign).unwrap(), "private sentinel");
         assert!(sink.tail(10).degraded.is_some());
+        assert!(
+            retention::newest_archive(dir.path(), "gitpulse").is_none(),
+            "a refused rotation leaves no archive behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_renames_a_substituted_link_and_never_writes_through_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let sink = FileSink::open_in(dir.path(), "gitpulse");
+        let foreign = dir.path().join("foreign");
+        fs::write(&foreign, "private sentinel").unwrap();
+        fs::remove_file(&sink.current).unwrap();
+        symlink(&foreign, &sink.current).unwrap();
+        sink.rotate(&mut sink.state.lock().unwrap());
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), "private sentinel");
+        let live = fs::symlink_metadata(&sink.current).unwrap();
+        assert!(
+            live.is_file(),
+            "the live path is a fresh regular file again"
+        );
+    }
+
+    // ---- dated rotation -------------------------------------------------
+
+    // 2026-11-28T00:00:05Z, five seconds into the day after the file's last write.
+    fn just_after_midnight() -> u64 {
+        1_795_824_005
+    }
+    // 2026-11-28T12:00:00Z.
+    fn midday() -> u64 {
+        1_795_867_200
+    }
+
+    fn set_modified(path: &Path, epoch_secs: u64) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(epoch_secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_new_utc_day_rotates_the_live_file_into_a_dated_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = FileSink::unopened(dir.path(), "waylode", false);
+        sink.write_line("written yesterday");
+        // 23:59:59 the day before.
+        set_modified(&sink.current, 1_795_823_999);
+        sink.clock = just_after_midnight;
+        sink.write_line("written today");
+
+        // Named for when its lines were written, not for when it was rolled.
+        let archive = dir.path().join("waylode.2026-11-27T235959Z.log");
+        let archived = fs::read_to_string(&archive).expect("yesterday's file was archived by day");
+        assert!(archived.contains("written yesterday"), "{archived}");
+        assert!(!archived.contains("written today"), "{archived}");
+        let live = fs::read_to_string(&sink.current).unwrap();
+        assert!(live.contains("written today"), "{live}");
+        assert!(!live.contains("written yesterday"), "{live}");
+        assert!(
+            live.contains("rotated pid"),
+            "a day rotation announces itself: {live}"
+        );
+    }
+
+    #[test]
+    fn the_same_day_does_not_rotate_and_an_empty_file_is_never_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = FileSink::unopened(dir.path(), "waylode", false);
+        sink.clock = midday;
+        sink.write_line("early");
+        // 01:00 the same day.
+        set_modified(&sink.current, 1_795_827_600);
+        sink.write_line("later");
+        assert!(retention::newest_archive(dir.path(), "waylode").is_none());
+        let live = fs::read_to_string(&sink.current).unwrap();
+        assert!(live.contains("early") && live.contains("later"), "{live}");
+
+        let empty = tempfile::tempdir().unwrap();
+        fs::write(empty.path().join("waylode.log"), "").unwrap();
+        set_modified(&empty.path().join("waylode.log"), 1_000_000);
+        let mut sink = FileSink::unopened(empty.path(), "waylode", false);
+        sink.clock = midday;
+        sink.write_line("first");
+        assert!(retention::newest_archive(empty.path(), "waylode").is_none());
+    }
+
+    #[test]
+    fn two_rotations_in_one_second_keep_both_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = FileSink::unopened(dir.path(), "waylode", false);
+        sink.clock = just_after_midnight;
+        for round in 0..2 {
+            sink.write_line(&format!("round {round}"));
+            set_modified(&sink.current, 1_795_823_999);
+            sink.write_line("trigger");
+        }
+        let archives: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("waylode.2026-"))
+            .collect();
+        assert_eq!(archives.len(), 2, "{archives:?}");
+    }
+
+    #[test]
+    fn the_tail_reads_the_newest_archive_and_the_live_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("waylode.2026-11-20T000000Z.log"),
+            "ancient\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("waylode.2026-11-27T000000Z.log"),
+            "yesterday-a\nyesterday-b\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("waylode-mcp.2026-11-28T000000Z.log"),
+            "foreign\n",
+        )
+        .unwrap();
+        let sink = FileSink::unopened(dir.path(), "waylode", false);
+        sink.write_line("today");
+        let tail = sink.tail(TAIL_MAX_LINES);
+        assert_eq!(
+            tail.lines,
+            ["yesterday-a", "yesterday-b", "today"],
+            "{tail:?}"
+        );
+        assert_eq!(tail.degraded, None);
+    }
+
+    #[test]
+    fn the_session_marker_names_the_build_and_platform() {
+        let marker = session_marker("waylode", "start");
+        assert!(marker.starts_with("--- waylode start pid "), "{marker}");
+        assert!(marker.ends_with(" ---"), "{marker}");
+        let build = format!(
+            "(v{}, {} {})",
+            crate::updates::CURRENT_VERSION,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        assert!(marker.contains(&build), "{marker}");
+    }
+
+    // ---- level ----------------------------------------------------------
+
+    #[test]
+    fn level_names_parse_in_any_case_and_a_misspelling_is_not_a_level() {
+        for (text, level) in [
+            ("error", LevelFilter::Error),
+            ("WARN", LevelFilter::Warn),
+            (" Info ", LevelFilter::Info),
+            ("debug", LevelFilter::Debug),
+            ("TRACE", LevelFilter::Trace),
+        ] {
+            assert_eq!(parse_level(text), Some(level), "{text}");
+        }
+        for bad in ["", "verbose", "warning", "3", "off"] {
+            assert_eq!(parse_level(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_runtime_switch_changes_what_every_clone_admits() {
+        let logger = RingLogger::new(LevelFilter::Info);
+        let clone = logger.clone();
+        let debug = |logger: &RingLogger, module: &'static str| {
+            logger.log(
+                &Record::builder()
+                    .level(Level::Debug)
+                    .target("t")
+                    .module_path_static(Some(module))
+                    .args(format_args!("detail"))
+                    .build(),
+            );
+        };
+        debug(&logger, "waylode_lib::hooks");
+        assert!(logger.snapshot_tail(10).is_empty(), "debug is off at info");
+        clone.set_max_level(detailed_target(true, LevelFilter::Info));
+        debug(&logger, "waylode_lib::hooks");
+        debug(&logger, "ignore::walk");
+        assert_eq!(
+            messages_of(&logger.snapshot_tail(10)),
+            vec!["detail"],
+            "our debug is admitted, a dependency's still is not"
+        );
+        clone.set_max_level(detailed_target(false, LevelFilter::Info));
+        assert_eq!(logger.max_level(), LevelFilter::Info);
+    }
+
+    #[test]
+    fn turning_detail_off_returns_to_the_starting_level_not_a_fixed_one() {
+        assert_eq!(detailed_target(true, LevelFilter::Info), LevelFilter::Debug);
+        assert_eq!(
+            detailed_target(true, LevelFilter::Trace),
+            LevelFilter::Trace
+        );
+        assert_eq!(detailed_target(false, LevelFilter::Warn), LevelFilter::Warn);
+        assert_eq!(
+            detailed_target(false, LevelFilter::Debug),
+            LevelFilter::Debug
+        );
     }
 
     #[test]
@@ -2300,6 +2764,53 @@ mod tests {
                 .unwrap_or_else(|| panic!("{shipped} must keep a durable log"));
             assert_eq!(stem, shipped);
             assert!(!dir.as_os_str().is_empty());
+        }
+    }
+
+    /// A relative `XDG_STATE_HOME` or `HOME` would put the durable log inside
+    /// whichever working tree the process started in.
+    #[test]
+    fn the_default_log_dir_ignores_a_relative_or_empty_base() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let home = tempfile::tempdir().expect("home");
+
+        #[cfg(target_os = "macos")]
+        {
+            for bad in ["", "rel-home"] {
+                let _env = bind_env(&serial).set("HOME", bad);
+                assert_eq!(platform_log_dir("Waylode"), None, "HOME={bad:?}");
+            }
+            let _env = bind_env(&serial).set("HOME", home.path());
+            assert_eq!(
+                platform_log_dir("Waylode"),
+                Some(home.path().join("Library/Logs/Waylode"))
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for bad in ["", "rel-local"] {
+                let _env = bind_env(&serial).set("LOCALAPPDATA", bad);
+                assert_eq!(platform_log_dir("Waylode"), None, "LOCALAPPDATA={bad:?}");
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            {
+                let _env = bind_env(&serial)
+                    .set("XDG_STATE_HOME", ".state")
+                    .set("HOME", home.path());
+                assert_eq!(
+                    platform_log_dir("Waylode"),
+                    Some(home.path().join(".local/state/waylode"))
+                );
+            }
+            for bad in ["", "rel-home"] {
+                let _env = bind_env(&serial)
+                    .set("XDG_STATE_HOME", ".state")
+                    .set("HOME", bad);
+                assert_eq!(platform_log_dir("Waylode"), None, "HOME={bad:?}");
+            }
         }
     }
 

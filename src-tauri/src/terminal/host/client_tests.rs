@@ -198,8 +198,10 @@ fn serve(
                             ending: false,
                             parent_session_id: None,
                             title: None,
+                            name: None,
                             quiet_ms: None,
                             protected: false,
+                            isolation: None,
                         })
                         .collect();
                     serde_json::to_value(sessions)
@@ -669,7 +671,11 @@ fn probing_recovers_and_controls_protocol_5_gitpulse_ptyd_in_legacy_dir() {
         .prefix("ph-primary5")
         .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
         .unwrap();
-    let fake_legacy = FakeHost::start_on(PROTOCOL);
+    // A pre-rename `gitpulse-ptyd` speaks protocol 5, which this build (6)
+    // reaches through the legacy dialect it shares with v4.
+    const GITPULSE_PTYD_PROTOCOL: u32 = 5;
+    const { assert!(PROTOCOL != GITPULSE_PTYD_PROTOCOL) };
+    let fake_legacy = FakeHost::start_on(GITPULSE_PTYD_PROTOCOL);
     let client = HostClient::new(HostConfig {
         dir: primary_dir.path().to_path_buf(),
         binary: None,
@@ -682,20 +688,20 @@ fn probing_recovers_and_controls_protocol_5_gitpulse_ptyd_in_legacy_dir() {
         .probe_other_protocols_in(PROTOCOL, Some(fake_legacy.dir.path()));
     let hosts = client.legacy_hosts();
     assert_eq!(hosts.len(), 1, "{hosts:?}");
-    assert_eq!(hosts[0].protocol, PROTOCOL);
+    assert_eq!(hosts[0].protocol, GITPULSE_PTYD_PROTOCOL);
     assert!(matches!(
         &hosts[0].status,
         LegacyStatus::Listed { sessions, .. } if sessions.len() == 1 && sessions[0].id == "term-live"
     ));
 
     let transcript = client
-        .legacy_transcript(PROTOCOL, "term-live", 1024, true)
+        .legacy_transcript(GITPULSE_PTYD_PROTOCOL, "term-live", 1024, true)
         .unwrap();
     assert!(matches!(
         transcript,
         crate::terminal::TranscriptRead::Found(tail) if tail.data_b64 == "aGk="
     ));
-    client.legacy_kill(PROTOCOL, "term-live").unwrap();
+    client.legacy_kill(GITPULSE_PTYD_PROTOCOL, "term-live").unwrap();
 }
 
 #[test]
@@ -786,4 +792,211 @@ fn legacy_kill_and_transcript_fall_through_when_two_dirs_share_a_protocol() {
     ));
     client.legacy_kill(4, "term-live").unwrap();
     stop1.store(true, Ordering::Release);
+}
+
+#[test]
+fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
+    use crate::terminal::host::legacy::LegacyStatus;
+
+    let legacy_dir = tempfile::Builder::new()
+        .prefix("lg")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let sock_path = legacy_dir.path().join(crate::terminal::host::socket_name(4));
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let saw_wrong_protocol = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    let wrong_srv = saw_wrong_protocol.clone();
+
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            while let Ok(Some((header, _))) = read_frame(&mut reader) {
+                let Ok(Envelope { id, request }) = decode::<Envelope>(&header) else {
+                    break;
+                };
+                match request {
+                    Request::Hello { protocol, .. } => {
+                        if protocol != 4 {
+                            wrong_srv.store(true, Ordering::Release);
+                            let reply = HostFrame::Reply {
+                                id,
+                                ok: None,
+                                error: Some(format!(
+                                    "protocol mismatch: expected 4, got {protocol}"
+                                )),
+                            };
+                            let _ = write_frame(&mut stream, &reply, &[]);
+                            break;
+                        }
+                        let reply = HostFrame::Reply {
+                            id,
+                            ok: Some(
+                                serde_json::to_value(Hello {
+                                    protocol: 4,
+                                    build: "0.1.9-legacy".to_owned(),
+                                    pid: std::process::id(),
+                                    sessions: 1,
+                                })
+                                .unwrap(),
+                            ),
+                            error: None,
+                        };
+                        let _ = write_frame(&mut stream, &reply, &[]);
+                    }
+                    Request::List => {
+                        let reply = HostFrame::Reply {
+                            id,
+                            ok: Some(
+                                serde_json::to_value(vec![TerminalListing {
+                                    id: "legacy-v4-term".to_owned(),
+                                    shell: "/bin/zsh".to_owned(),
+                                    cwd: "/tmp".to_owned(),
+                                    repo: "/tmp".to_owned(),
+                                    launcher: None,
+                                    run_id: None,
+                                    detached: false,
+                                    ending: false,
+                                    parent_session_id: None,
+                                    title: None,
+                                    name: None,
+                                    quiet_ms: None,
+                                    protected: false,
+                                    isolation: None,
+                                }])
+                                .unwrap(),
+                            ),
+                            error: None,
+                        };
+                        let _ = write_frame(&mut stream, &reply, &[]);
+                    }
+                    _ => break,
+                }
+            }
+        }
+    });
+
+    let own_dir = tempfile::Builder::new()
+        .prefix("wn")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let cfg = HostConfig {
+        dir: own_dir.path().to_path_buf(),
+        binary: Some(PathBuf::from("/nonexistent/waylode-ptyd")),
+        idle_exit: None,
+        log_dir: None,
+    };
+    let client = HostClient::new(cfg);
+    let mut reports = Vec::new();
+    client
+        .inner
+        .probe_legacy_dir_for(legacy_dir.path(), PROTOCOL, &mut reports);
+
+    stop.store(true, Ordering::Release);
+    let _ = server.join();
+
+    assert!(
+        !saw_wrong_protocol.load(Ordering::Acquire),
+        "probe_legacy_dir_for must send socket protocol 4, not current PROTOCOL"
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].protocol, 4);
+    let LegacyStatus::Listed { sessions, .. } = &reports[0].status else {
+        panic!("expected Listed status, got {:?}", reports[0].status);
+    };
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, "legacy-v4-term");
+}
+
+/// A host that was granted a `Retire` between this app's accept and its hello
+/// answers the hello with a refusal and exits. That is not this app being
+/// refused: the connection waits for the old host to be gone, starts a fresh
+/// one and introduces itself there, and records no trouble on the way.
+#[test]
+fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
+    let dir = tempfile::Builder::new()
+        .prefix("ph")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let socket = dir.path().join(crate::terminal::host::socket_name(PROTOCOL));
+
+    // The dying host: it takes one connection, refuses its hello as a retiring
+    // host does, then lets go of its socket.
+    let dying = UnixListener::bind(&socket).unwrap();
+    let dying_socket = socket.clone();
+    let gone = std::thread::spawn(move || {
+        let (stream, _) = dying.accept().unwrap();
+        let mut input = BufReader::new(stream.try_clone().unwrap());
+        let (header, _) = read_frame(&mut input).unwrap().unwrap();
+        let Envelope { id, request } = decode::<Envelope>(&header).unwrap();
+        assert!(matches!(request, Request::Hello { .. }));
+        let refusal = HostFrame::Reply {
+            id,
+            ok: None,
+            error: Some(crate::terminal::host::server::RETIRING.to_owned()),
+        };
+        write_frame(&mut &stream, &refusal, &[]).unwrap();
+        drop(input);
+        drop(stream);
+        // The name goes before the listener does, as a real host's exit
+        // leaves it: whoever sees the refusal may bind it the moment it is
+        // free.
+        let _ = std::fs::remove_file(&dying_socket);
+        drop(dying);
+    });
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    // The replacement host takes the one connection this app opens to it.
+    let starter = {
+        let starts = starts.clone();
+        move |config: &HostConfig| {
+            starts.fetch_add(1, Ordering::AcqRel);
+            let listener =
+                UnixListener::bind(config.dir.join(crate::terminal::host::socket_name(PROTOCOL)))
+                    .map_err(|e| e.to_string())?;
+            std::thread::spawn(move || {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+                serve(
+                    PROTOCOL,
+                    stream,
+                    writer,
+                    &AtomicUsize::new(0),
+                    &AtomicBool::new(false),
+                    &AtomicUsize::new(0),
+                    &Mutex::new(Vec::new()),
+                );
+            });
+            Ok(())
+        }
+    };
+    let client = HostClient::for_unit_test_with_shared_state(
+        HostConfig {
+            dir: dir.path().to_path_buf(),
+            binary: None,
+            idle_exit: None,
+            log_dir: None,
+        },
+        Default::default(),
+        Default::default(),
+        starter,
+    );
+    let connected = client.connect();
+    gone.join().unwrap();
+    assert_eq!(connected, Ok(()), "a retiring host's refusal is not fatal");
+    assert_eq!(starts.load(Ordering::Acquire), 1, "one replacement host");
+    assert!(
+        client.trouble().is_empty(),
+        "nothing went wrong that the user should see: {:?}",
+        client.trouble()
+    );
 }

@@ -5,7 +5,11 @@
  * across a quit, resume and adopt, forget, and what counts as seen.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MaviEntry, MaviSummary } from "./types";
+import type { MaviAttachmentDraft, MaviAttachmentInput, MaviEntry, MaviSummary } from "./types";
+import { MAX_SHARED_CONTEXTS as MAX_SHARES } from "./sharedContext";
+
+/** Mirrors `MAX_MAVI_PANES`; the store module is imported fresh per test, so the constant is restated. */
+const MAX_PANES = 4;
 
 type Handler<T> = (value: T) => void;
 
@@ -17,8 +21,11 @@ const host = vi.hoisted(() => {
     replays: new Map<string, { entries: { seq: number; line: string }[] }>(),
     nextId: 0,
     started: [] as unknown[],
-    sent: [] as { id: string; text: string }[],
+    sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
     sendError: null as Error | null,
+    modes: new Map<string, string>(),
+    setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
+    setModeError: null as Error | null,
   };
   return state;
 });
@@ -38,16 +45,27 @@ vi.mock("./client", () => ({
     start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
       host.started.push(request);
       host.nextId += 1;
+      const id = `s${host.nextId}`;
+      host.modes.set(id, request.mode);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(`s${host.nextId}`, { target, conversation_id: request.resume ?? null });
+      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
     }),
-    events: vi.fn(async (id: string) => ({ entries: host.replays.get(id)?.entries ?? [], summary: summary(id) })),
-    send: vi.fn(async (id: string, text: string) => {
+    events: vi.fn(async (id: string) => ({
+      entries: host.replays.get(id)?.entries ?? [],
+      summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
+    })),
+    send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
-      host.sent.push({ id, text });
+      host.sent.push(attachments?.length ? { id, text, attachments } : { id, text });
       return 1;
     }),
     answer: vi.fn(async () => {}),
+    setMode: vi.fn(async (id: string, mode: string, acknowledged = false) => {
+      if (host.setModeError) throw host.setModeError;
+      host.setModes.push({ id, mode, acknowledged });
+      host.modes.set(id, mode);
+      return summary(id, { mode, phase: "idle" });
+    }),
     interrupt: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
   },
@@ -120,6 +138,9 @@ beforeEach(() => {
   host.started = [];
   host.sent = [];
   host.sendError = null;
+  host.modes.clear();
+  host.setModes = [];
+  host.setModeError = null;
 });
 
 afterEach(() => {
@@ -343,5 +364,515 @@ describe("maviStore", () => {
     await maviStore.init();
     expect(maviStore.record("k")?.sessionId).toBe("mavi-9");
     expect(maviStore.summaries["mavi-9"]?.phase).toBe("ready");
+  });
+
+  it("handles draft attachments, fallback thread titles, and send failures on create", async () => {
+    const store = await freshStore();
+    const img: MaviAttachmentDraft = {
+      id: "att-1",
+      path: "/repo/shot.png",
+      relativePath: "shot.png",
+      name: "shot.png",
+      kind: "image",
+      mimeType: "image/png",
+      sizeBytes: 1200,
+      dataBase64: "SHOULD_BE_OMITTED",
+      previewDataUrl: "data:image/png;base64,AAA",
+    };
+
+    const key1 = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "",
+      attachments: [img],
+    });
+    expect(store.record(key1)?.title).toBe("Attached shot.png");
+    expect(host.sent[0]).toEqual({
+      id: "s1",
+      text: "",
+      attachments: [{ path: "/repo/shot.png", name: "shot.png", kind: "image", mimeType: "image/png", sizeBytes: 1200 }],
+    });
+
+    host.sendError = new Error("Agent ended");
+    const key2 = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "",
+      attachments: [img],
+    });
+    expect(store.drafts[key2]).toBeUndefined();
+    expect(store.draftAttachments[key2]).toEqual([img]);
+    expect(store.errors[key2]).toBe("Agent ended");
+
+    store.setDraftAttachments(key2, []);
+    expect(store.draftAttachments[key2]).toBeUndefined();
+  });
+
+  it("queues attachments in lockstep with queues, flushes, restores on failure, returns on end, and cleans up on forget", async () => {
+    const store = await freshStore();
+    const fileA: MaviAttachmentDraft = {
+      id: "a",
+      path: "/repo/a.ts",
+      relativePath: "a.ts",
+      name: "a.ts",
+      kind: "file",
+      mimeType: "text/typescript",
+      sizeBytes: 10,
+    };
+    const fileB: MaviAttachmentDraft = {
+      id: "b",
+      path: null,
+      relativePath: null,
+      name: "paste.png",
+      kind: "image",
+      mimeType: "image/png",
+      sizeBytes: 20,
+      dataBase64: "RAW64",
+    };
+    const fileC: MaviAttachmentDraft = {
+      id: "c",
+      path: "/repo/c.ts",
+      relativePath: "c.ts",
+      name: "c.ts",
+      kind: "file",
+      mimeType: "text/typescript",
+      sizeBytes: 30,
+    };
+
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "start" });
+    host.status!(summary("s1", { phase: "working" }));
+
+    await store.send(key, "first", [fileA]);
+    await store.send(key, "", [fileB]);
+    await store.send(key, "third", [fileC, fileA]);
+    expect(store.queues[key]).toEqual(["first", "", "third"]);
+    expect(store.queuedAttachments[key]).toEqual([[fileA], [fileB], [fileC, fileA]]);
+
+    // Unqueue index 0 removes both text and attachments at index 0.
+    store.unqueue(key, 0);
+    expect(store.queues[key]).toEqual(["", "third"]);
+    expect(store.queuedAttachments[key]).toEqual([[fileB], [fileC, fileA]]);
+
+    // Flush failure restores both queues and queuedAttachments in lockstep.
+    host.sendError = new Error("Still busy");
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
+    await vi.waitFor(() => expect(store.errors[key]).toBe("Still busy"));
+    expect(store.queues[key]).toEqual(["", "third"]);
+    expect(store.queuedAttachments[key]).toEqual([[fileB], [fileC, fileA]]);
+
+    // Flush success joins non-empty texts and merges deduplicated attachments.
+    host.sendError = null;
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 60 }));
+    await vi.waitFor(() => expect(host.sent).toHaveLength(2));
+    expect(host.sent.at(-1)).toEqual({
+      id: "s1",
+      text: "third",
+      attachments: [
+        { path: null, name: "paste.png", kind: "image", mimeType: "image/png", dataBase64: "RAW64", sizeBytes: 20 },
+        { path: "/repo/c.ts", name: "c.ts", kind: "file", mimeType: "text/typescript", sizeBytes: 30 },
+        { path: "/repo/a.ts", name: "a.ts", kind: "file", mimeType: "text/typescript", sizeBytes: 10 },
+      ],
+    });
+    expect(store.queues[key]).toEqual([]);
+    expect(store.queuedAttachments[key]).toEqual([]);
+
+    // Queued attachments when the agent ends merge back into draftAttachments.
+    host.status!(summary("s1", { phase: "working" }));
+    store.setDraftAttachments(key, [fileA]);
+    await store.send(key, "", [fileB]);
+    await store.send(key, "follow up", [fileA, fileC]);
+    host.status!(summary("s1", { phase: "ended", exit_ok: true }));
+    expect(store.queues[key]).toBeUndefined();
+    expect(store.queuedAttachments[key]).toBeUndefined();
+    expect(store.drafts[key]).toBe("follow up");
+    expect(store.draftAttachments[key]).toEqual([fileA, fileB, fileC]);
+
+    store.forget(key);
+    expect(store.draftAttachments[key]).toBeUndefined();
+    expect(store.queuedAttachments[key]).toBeUndefined();
+  });
+
+  it("updates permission mode live on running threads, locally on ended threads, and syncs from mavi-status", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+
+    // Same-mode call is a no-op.
+    await store.setMode(key, "ask");
+    expect(host.setModes).toEqual([]);
+
+    // Live switch to edit and then bypass with explicit acknowledgement.
+    await store.setMode(key, "edit");
+    expect(host.setModes).toEqual([{ id: "s1", mode: "edit", acknowledged: false }]);
+    expect(store.record(key)?.mode).toBe("edit");
+    expect(store.summaries.s1?.mode).toBe("edit");
+
+    await store.setMode(key, "bypass", true);
+    expect(host.setModes.at(-1)).toEqual({ id: "s1", mode: "bypass", acknowledged: true });
+    expect(store.record(key)?.mode).toBe("bypass");
+    expect(JSON.parse(storage.getItem(THREADS_STORAGE_KEY)!)[0].mode).toBe("bypass");
+
+    // Backend rejection leaves record.mode unchanged.
+    host.setModeError = new Error("Rejected by agent");
+    await expect(store.setMode(key, "inspect")).rejects.toThrow("Rejected by agent");
+    expect(store.record(key)?.mode).toBe("bypass");
+    host.setModeError = null;
+
+    // Status update from host syncs summary.mode into record.mode and persists.
+    host.status!(summary("s1", { phase: "idle", mode: "auto_review" }));
+    expect(store.record(key)?.mode).toBe("auto_review");
+    expect(JSON.parse(storage.getItem(THREADS_STORAGE_KEY)!)[0].mode).toBe("auto_review");
+
+    // Ended thread updates record.mode locally without IPC, and resume uses the new mode.
+    host.status!(summary("s1", { phase: "ended", mode: "auto_review", conversation_id: "c-9" }));
+    const callsBeforeEnded = host.setModes.length;
+    await store.setMode(key, "inspect");
+    expect(host.setModes).toHaveLength(callsBeforeEnded);
+    expect(store.record(key)?.mode).toBe("inspect");
+    expect(JSON.parse(storage.getItem(THREADS_STORAGE_KEY)!)[0].mode).toBe("inspect");
+
+    await store.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ mode: "inspect", resume: "c-9" });
+  });
+
+  it("preserves pre-resume mode across ended summaries, ignores stale setMode replies, reconciles mismatched live modes, and normalizes unknown stored modes", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "stale-mode",
+          sessionId: null,
+          title: "Legacy",
+          target: { kind: "local", root: "/repo" },
+          mode: "unknown_legacy_mode",
+          model: null,
+          conversationId: null,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    const store = await freshStore();
+    expect(store.record("stale-mode")?.mode).toBe("ask");
+
+    const { maviClient } = await import("./client");
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+
+    // 1. Late ended summary must NOT overwrite a user's pre-resume mode selection.
+    host.status!(summary("s1", { phase: "ended", mode: "ask", last_activity_ms: 10 }));
+    await store.setMode(key, "edit");
+    expect(store.record(key)?.mode).toBe("edit");
+    host.status!(summary("s1", { phase: "ended", mode: "ask", last_activity_ms: 20 }));
+    expect(store.record(key)?.mode).toBe("edit");
+
+    // Resume into s2 (mode "edit").
+    await store.resume(key);
+    expect(store.record(key)?.sessionId).toBe("s2");
+    expect(store.record(key)?.mode).toBe("edit");
+
+    // 2. Mismatched record.mode vs live summary.mode must NOT short-circuit setMode.
+    store.summaries.s2 = summary("s2", { phase: "idle", mode: "ask", last_activity_ms: 30 });
+    const beforeCalls = host.setModes.length;
+    await store.setMode(key, "edit");
+    expect(host.setModes).toHaveLength(beforeCalls + 1);
+    expect(host.setModes.at(-1)).toEqual({ id: "s2", mode: "edit", acknowledged: false });
+
+    // 3. Stale setMode IPC reply arriving after phase="ended" must NOT resurrect the session or overwrite mode.
+    let resolveStale!: (value: MaviSummary) => void;
+    vi.mocked(maviClient.setMode).mockImplementationOnce(
+      () => new Promise<MaviSummary>((resolve) => { resolveStale = resolve; }),
+    );
+    const inFlight = store.setMode(key, "inspect");
+    host.status!(summary("s2", { phase: "ended", mode: "edit", last_activity_ms: 50 }));
+    await store.setMode(key, "auto_review");
+    expect(store.record(key)?.mode).toBe("auto_review");
+    resolveStale(summary("s2", { phase: "idle", mode: "inspect", last_activity_ms: 40 }));
+    await inFlight;
+    expect(store.summaries.s2?.phase).toBe("ended");
+    expect(store.record(key)?.mode).toBe("auto_review");
+
+    // 4. Stale setMode reply from an old session after resuming into s4 must NOT clobber s4's mode.
+    await store.resume(key);
+    expect(store.record(key)?.sessionId).toBe("s3");
+    let resolveOldSession!: (value: MaviSummary) => void;
+    vi.mocked(maviClient.setMode).mockImplementationOnce(
+      () => new Promise<MaviSummary>((resolve) => { resolveOldSession = resolve; }),
+    );
+    const oldInFlight = store.setMode(key, "inspect");
+    host.status!(summary("s3", { phase: "ended", mode: "auto_review", last_activity_ms: 60 }));
+    await store.setMode(key, "edit");
+    await store.resume(key);
+    expect(store.record(key)?.sessionId).toBe("s4");
+    expect(store.record(key)?.mode).toBe("edit");
+    resolveOldSession(summary("s3", { phase: "idle", mode: "inspect", last_activity_ms: 55 }));
+    await oldInFlight;
+    expect(store.summaries.s3?.phase).toBe("ended");
+    expect(store.record(key)?.sessionId).toBe("s4");
+    expect(store.record(key)?.mode).toBe("edit");
+  });
+
+  it("includes attached filenames in buildClientTranscript for text and attachment-only user turns", async () => {
+    const { buildClientTranscript } = await import("./store.svelte");
+    const { emptyThread } = await import("./reduce");
+    const tl = emptyThread();
+    tl.items.push(
+      {
+        kind: "user",
+        id: "u1",
+        turn: 1,
+        text: "",
+        at: 1,
+        attachments: [{ path: null, name: "clip.png", kind: "image", mimeType: "image/png", sizeBytes: 100 }],
+      },
+      {
+        kind: "user",
+        id: "u2",
+        turn: 2,
+        text: "Check this",
+        at: 2,
+        attachments: [
+          { path: "/repo/a.ts", name: "a.ts", kind: "file", mimeType: "text/typescript", sizeBytes: 20 },
+          { path: "/repo/docs", name: "docs", kind: "directory", mimeType: null, sizeBytes: null },
+        ],
+      },
+    );
+    expect(buildClientTranscript(tl)).toBe(
+      "User: [attached: clip.png]\nUser: Check this [attached: a.ts, docs]",
+    );
+  });
+});
+
+describe("maviStore panes and shared context", () => {
+  const local = { kind: "local" as const, repoPath: "/repo" };
+
+  it("splits into side-by-side panes, keeps a thread in at most one, and caps the count", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    expect(store.panes).toHaveLength(1);
+    expect(store.openKey).toBe(b);
+
+    const second = await store.split(a);
+    expect(store.panes.map((p) => p.key)).toEqual([b, a]);
+    expect(store.focusedPaneId).toBe(second);
+    expect(store.openKey).toBe(a);
+
+    // Opening a thread another pane shows focuses that pane instead of duplicating it.
+    await store.open(b);
+    expect(store.panes.map((p) => p.key)).toEqual([b, a]);
+    expect(store.focusedPaneId).toBe(store.panes[0]!.id);
+    expect(await store.split(a)).toBe(second);
+    expect(store.panes).toHaveLength(2);
+
+    expect(await store.split(null)).not.toBeNull();
+    expect(await store.split(null)).not.toBeNull();
+    expect(store.panes).toHaveLength(MAX_PANES);
+    expect(await store.split(null)).toBeNull();
+    expect(store.panes).toHaveLength(MAX_PANES);
+  });
+
+  it("closes a pane without ending its agent, moving focus to a neighbour, and empties the last instead", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    const right = await store.split(null);
+    store.closePane(right!);
+    expect(store.panes).toHaveLength(1);
+    expect(store.openKey).toBe(a);
+    expect(store.record(a)!.sessionId).toBe("s1");
+
+    store.closePane(store.panes[0]!.id);
+    expect(store.panes).toHaveLength(1);
+    expect(store.openKey).toBeNull();
+    expect(store.record(a)).toBeDefined();
+  });
+
+  it("empties every pane showing a forgotten thread", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    await store.split(null);
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    expect(store.panes.map((p) => p.key)).toEqual([a, b]);
+    store.forget(a);
+    expect(store.panes.map((p) => p.key)).toEqual([null, b]);
+  });
+
+  it("opens a new thread in the pane it was started from, even when focus moves while the agent starts", async () => {
+    const store = await freshStore();
+    const left = store.panes[0]!.id;
+    const right = await store.split(null);
+    store.focusPane(left);
+    const started = store.create({ target: local, mode: "ask", firstMessage: "from the left" });
+    store.focusPane(right!);
+    const key = await started;
+    expect(store.panes.find((p) => p.id === left)!.key).toBe(key);
+    expect(store.panes.find((p) => p.id === right)!.key).toBeNull();
+  });
+
+  it("counts a thread in any pane as seen while the view is on screen", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    await store.split(null);
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    store.setViewing(true);
+    expect(store.openKey).toBe(b);
+    expect(store.isShown(a)).toBe(true);
+    expect(store.isShown(b)).toBe(true);
+    store.setViewing(false);
+    expect(store.isShown(a)).toBe(false);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const before = store.record(a)!.seenAt;
+    vi.setSystemTime(before + 5_000);
+    store.setViewing(true);
+    expect(store.record(a)!.seenAt).toBeGreaterThan(before);
+    vi.useRealTimers();
+  });
+
+  it("keeps the pane layout across a restart and replays the restored threads", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const record = (key: string, sessionId: string) => ({
+      key,
+      sessionId,
+      title: key,
+      target: { kind: "local", root: "/r" },
+      mode: "ask",
+      model: null,
+      conversationId: null,
+      createdAt: 1,
+      lastActivityAt: 1,
+      seenAt: 1,
+      movedToTerminalAt: null,
+    });
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify([record("a", "mavi-1"), record("b", "mavi-2")]));
+    host.live = [summary("mavi-1", { target: { kind: "local", root: "/r" } }), summary("mavi-2", { target: { kind: "local", root: "/r" } })];
+    host.replays.set("mavi-1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "left", turn: 1 }) }] });
+    host.replays.set("mavi-2", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "right", turn: 1 }) }] });
+
+    let store = await freshStore();
+    await store.open("a");
+    await store.split("b");
+    expect(store.panes.map((p) => p.key)).toEqual(["a", "b"]);
+
+    store = await freshStore();
+    expect(store.panes.map((p) => p.key)).toEqual(["a", "b"]);
+    expect(store.openKey).toBe("b");
+    // Both restored panes replay, not only the focused one: live lines reach only loaded timelines.
+    await vi.waitFor(() => expect(store.timelines.a?.items.some((i) => i.kind === "user")).toBe(true));
+    await vi.waitFor(() => expect(store.timelines.b?.items.some((i) => i.kind === "user")).toBe(true));
+  });
+
+  it("restores a forgotten or duplicated thread in the layout as an empty pane", async () => {
+    storage.setItem("gitpulse.mavi.panes", JSON.stringify({ keys: ["gone", "gone", 7], focused: 9 }));
+    const store = await freshStore();
+    expect(store.panes.map((p) => p.key)).toEqual([null, null, null]);
+    expect(store.focusedPaneId).toBe(store.panes[0]!.id);
+  });
+
+  it("shares one thread's conversation into another's next message, and drops it once delivered", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "Map the parser" });
+    host.entries!("s1", [{ seq: 1, line: line({ type: "mavi_user", text: "Map the parser", turn: 1 }) }]);
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+
+    expect(await store.shareContext(b, b)).toEqual({ ok: false, reason: "A thread cannot share context with itself." });
+    expect((await store.shareContext(a, b, "summary")).ok).toBe(false);
+
+    const shared = await store.shareContext(a, b);
+    expect(shared.ok).toBe(true);
+    expect(store.sharedContext[b]).toHaveLength(1);
+    expect(store.sharedContext[b]![0]).toMatchObject({ fromKey: a, fromTitle: "Map the parser", kind: "transcript" });
+    // A second share from the same thread replaces the first.
+    await store.shareContext(a, b);
+    expect(store.sharedContext[b]).toHaveLength(1);
+
+    // Refused: the share stays for the next try.
+    host.sendError = new Error("The agent has ended.");
+    await expect(store.send(b, "Use what the other thread found")).rejects.toThrow("ended");
+    expect(store.sharedContext[b]).toHaveLength(1);
+
+    host.sendError = null;
+    await store.send(b, "Use what the other thread found");
+    const sent = host.sent.at(-1)!;
+    expect(sent.id).toBe("s2");
+    expect(sent.text).toBe(
+      '<shared-context from="Map the parser" kind="transcript">\nUser: Map the parser\n</shared-context>\n\nUse what the other thread found',
+    );
+    expect(store.sharedContext[b]).toBeUndefined();
+  });
+
+  it("holds a share while the message waits in the queue, and sends it with the flushed turn", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    store.record(a)!.workSummary = { text: "Parser mapped; tokenizer is the hot spot.", model: "m", engine: "claude", createdAt: 1 };
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    const shared = await store.shareContext(a, b);
+    expect(shared.ok && shared.context.kind).toBe("summary");
+
+    host.status!(summary("s2", { phase: "working" }));
+    await store.send(b, "Go on");
+    expect(store.queues[b]).toEqual(["Go on"]);
+    expect(store.sharedContext[b]).toHaveLength(1);
+
+    host.status!(summary("s2", { phase: "idle", last_activity_ms: 50 }));
+    await vi.waitFor(() => expect(host.sent.at(-1)!.text).toContain("Go on"));
+    expect(host.sent.at(-1)!.text).toBe(
+      '<shared-context from="a" kind="summary">\nParser mapped; tokenizer is the hot spot.\n</shared-context>\n\nGo on',
+    );
+    expect(store.sharedContext[b]).toBeUndefined();
+  });
+
+  it("refuses a share past the limit and drops a forgotten thread's shares", async () => {
+    const store = await freshStore();
+    const target = await store.create({ target: local, mode: "ask", firstMessage: "target" });
+    const sources: string[] = [];
+    for (let i = 0; i < MAX_SHARES + 1; i++) {
+      const key = await store.create({ target: { kind: "ssh", host: `h${i}`, dir: "~" }, mode: "ask", firstMessage: `s${i}` });
+      store.record(key)!.workSummary = { text: `summary ${i}`, model: "m", engine: "claude", createdAt: 1 };
+      sources.push(key);
+    }
+    for (const key of sources.slice(0, MAX_SHARES)) expect((await store.shareContext(key, target)).ok).toBe(true);
+    const over = await store.shareContext(sources[MAX_SHARES]!, target);
+    expect(over.ok).toBe(false);
+    store.removeSharedContext(target, store.sharedContext[target]![0]!.id);
+    expect(store.sharedContext[target]).toHaveLength(MAX_SHARES - 1);
+    store.forget(target);
+    expect(store.sharedContext[target]).toBeUndefined();
+  });
+
+  it("refuses a share that would push the message past what the host accepts", async () => {
+    const store = await freshStore();
+    const target = await store.create({ target: local, mode: "ask", firstMessage: "target" });
+    // Three-byte characters: each share is clipped at 24k characters, ~72 KiB on the wire.
+    const wide = "漢".repeat(30_000);
+    const keys: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const key = await store.create({ target: { kind: "ssh", host: `w${i}`, dir: "~" }, mode: "ask", firstMessage: `w${i}` });
+      store.record(key)!.workSummary = { text: wide, model: "m", engine: "claude", createdAt: 1 };
+      keys.push(key);
+    }
+    expect((await store.shareContext(keys[0]!, target)).ok).toBe(true);
+    expect((await store.shareContext(keys[1]!, target)).ok).toBe(true);
+    const third = await store.shareContext(keys[2]!, target);
+    expect(third.ok).toBe(false);
+    expect(store.sharedContext[target]).toHaveLength(2);
+  });
+
+  it("names shared context in a transcript instead of nesting it", async () => {
+    const { buildClientTranscript } = await import("./store.svelte");
+    const tl = {
+      items: [
+        {
+          kind: "user",
+          id: "u1",
+          turn: 1,
+          text: '<shared-context from="Other" kind="transcript">\nUser: secret plan\n</shared-context>\n\nCarry on',
+          at: null,
+        },
+      ],
+    } as unknown as Parameters<typeof buildClientTranscript>[0];
+    expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
 });

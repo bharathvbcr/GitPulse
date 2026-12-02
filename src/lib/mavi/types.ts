@@ -40,6 +40,8 @@ export interface MaviSummary {
 export interface MaviEntry {
   readonly seq: number;
   readonly line: string;
+  /** When the host received the line (Unix ms); absent from an older host. */
+  readonly at_ms?: number;
 }
 
 /** `MaviReplay` in src-tauri/src/mavi/mod.rs (`cmd_mavi_events`). */
@@ -107,12 +109,47 @@ export type ToolStatus = "running" | "ok" | "error" | "denied" | "interrupted";
 
 export type ApprovalState = "open" | "allowed" | "denied" | "void";
 
+export type MaviAttachmentKind = "image" | "file" | "directory";
+
+export interface MaviAttachmentInput {
+  readonly path?: string | null;
+  readonly name: string;
+  readonly kind: MaviAttachmentKind;
+  readonly mimeType?: string | null;
+  readonly dataBase64?: string | null;
+  readonly sizeBytes?: number | null;
+}
+
+export interface MaviAttachmentInfo {
+  readonly path: string | null;
+  readonly name: string;
+  readonly kind: MaviAttachmentKind;
+  readonly mimeType: string | null;
+  readonly sizeBytes: number | null;
+  readonly previewDataUrl?: string | null;
+  readonly warning?: string | null;
+}
+
+export interface MaviAttachmentDraft {
+  readonly id: string;
+  readonly path: string | null;
+  readonly relativePath: string | null;
+  readonly name: string;
+  readonly kind: MaviAttachmentKind;
+  readonly mimeType: string | null;
+  readonly sizeBytes: number | null;
+  readonly previewDataUrl?: string | null;
+  readonly dataBase64?: string | null;
+  readonly warning?: string | null;
+}
+
 export interface UserItem {
   readonly kind: "user";
   readonly id: string;
   readonly turn: number;
   text: string;
   at: number | null;
+  attachments?: readonly MaviAttachmentInfo[];
 }
 
 export interface AssistantItem {
@@ -162,6 +199,18 @@ export interface ToolItem {
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;
+  /** When the host received the call (Unix ms); null when unknown (an older host, a transcript turn). */
+  startedAt: number | null;
+}
+
+/** One task Claude Code reports running in the background. */
+export interface BackgroundTask {
+  readonly id: string;
+  readonly description: string;
+  /** `task_type`: `local_bash`, `local_agent`, … */
+  readonly type: string;
+  /** When this thread first saw it listed (host time, Unix ms); null when unknown. */
+  readonly since: number | null;
 }
 
 export interface NoticeItem {
@@ -223,7 +272,10 @@ export interface ThreadState {
   activity: string | null;
   /** Cumulative cost the agent last reported. */
   costUsd: number;
-  backgroundTasks: string[];
+  /** What Claude Code last listed as running in the background (`background_tasks_changed`). */
+  backgroundTasks: BackgroundTask[];
+  /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
+  lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
   stderr: string[];
   ended: string | null;

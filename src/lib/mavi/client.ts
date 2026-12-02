@@ -5,6 +5,8 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type {
+  MaviAttachmentInfo,
+  MaviAttachmentInput,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
@@ -31,6 +33,22 @@ export const MAVI_MODES = [
 
 export type MaviModeId = (typeof MAVI_MODES)[number]["id"];
 
+/**
+ * The only modes a thread running over ssh may use (`SSH_MODES` in
+ * `src-tauri/src/mavi/mod.rs`, which refuses every other one at start and on a
+ * live switch): Waylode's command gate does not run on that host (spec 004 T-06).
+ */
+export const MAVI_SSH_MODES: readonly MaviModeId[] = ["inspect", "ask", "edit"];
+
+/** Shown under a remote thread's mode list, saying why it is shorter. */
+export const MAVI_SSH_MODE_NOTE =
+  "Waylode's command gate does not run on this host, so a remote thread offers Plan only, Ask first and Edit files.";
+
+/** The modes a thread may choose from: all of them on this Mac, three over ssh. */
+export function maviModesFor(remote: boolean): readonly (typeof MAVI_MODES)[number][] {
+  return remote ? MAVI_MODES.filter((m) => MAVI_SSH_MODES.includes(m.id)) : MAVI_MODES;
+}
+
 export interface StartRequest {
   repoPath?: string;
   host?: string;
@@ -47,9 +65,16 @@ export type Probe = MaviProbe;
 
 export const maviClient = {
   start: (request: StartRequest) => invoke<MaviSummary>("cmd_mavi_start", { request }),
-  send: (id: string, text: string) => invoke<number>("cmd_mavi_send", { id, text }),
+  send: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
+    invoke<number>("cmd_mavi_send", attachments?.length ? { id, text, attachments } : { id, text }),
+  pickFiles: (defaultDir?: string | null) =>
+    invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
+  inspectAttachments: (paths: readonly string[]) =>
+    invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
   answer: (id: string, requestId: string, decision: "allow" | "deny", message?: string) =>
     invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
+  setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
+    invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),

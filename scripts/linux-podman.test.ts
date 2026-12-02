@@ -81,6 +81,13 @@ describe("linux-podman harness", () => {
     expect(shellQuote("a'b")).toBe("'a'\\''b'");
   });
 
+  it("requires the private-group live test wherever the container user is not root", () => {
+    const test = buildContainerScript(parseArgs(["rust-test"]), "x11");
+    const guard = test.indexOf('if [ "$(id -u)" != 0 ]; then export WAYLODE_REQUIRE_PRIVATE_GROUP_TEST=1; fi');
+    expect(guard).toBeGreaterThan(-1);
+    expect(guard).toBeLessThan(test.indexOf("cargo nextest run"));
+  });
+
   it("keeps Containerfile.linux-test pinned to Ubuntu 22.04, Bun, nextest, devmap, and manvi versions matching the repo", () => {
     const cf = readFileSync(new URL("../Containerfile.linux-test", import.meta.url), "utf8");
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));

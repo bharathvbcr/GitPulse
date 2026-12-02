@@ -9,6 +9,7 @@
 
 use crate::engine::git_cli::{
     git_text, git_text_with_timeout, resolve_git_common_dir, resolve_git_dir, validate_repo,
+    validate_repo_git_safe,
 };
 use crate::engine::git_writer::is_full_oid;
 use crate::engine::git_writer::validate_oid_or_revision;
@@ -52,6 +53,16 @@ pub fn resolve_worktree_family(
     admit_worktree_pair(repo_path, worktree_path)?.authenticate()
 }
 
+/// [`resolve_worktree_family`] for a reader: it also resolves the family of an
+/// inert repository. What is done with the family is the caller's, and a caller
+/// that does more than read stays on [`resolve_worktree_family`].
+pub fn resolve_worktree_family_git_safe(
+    repo_path: &str,
+    worktree_path: &str,
+) -> Result<WorktreeFamily, CommandError> {
+    admit_worktree_pair_git_safe(repo_path, worktree_path)?.authenticate()
+}
+
 /// A repository/worktree pair admitted from filesystem metadata alone.
 ///
 /// Both paths are trusted checkouts sharing one common Git directory. Nothing
@@ -77,11 +88,27 @@ pub fn admit_worktree_pair(
     repo_path: &str,
     worktree_path: &str,
 ) -> Result<AdmittedPair, CommandError> {
-    let repo = validate_repo(repo_path)?;
+    admit_pair(repo_path, worktree_path, validate_repo)
+}
+
+/// [`admit_worktree_pair`] for a reader: an inert repository is admitted too.
+pub fn admit_worktree_pair_git_safe(
+    repo_path: &str,
+    worktree_path: &str,
+) -> Result<AdmittedPair, CommandError> {
+    admit_pair(repo_path, worktree_path, validate_repo_git_safe)
+}
+
+fn admit_pair(
+    repo_path: &str,
+    worktree_path: &str,
+    admit: fn(&str) -> Result<PathBuf, CommandError>,
+) -> Result<AdmittedPair, CommandError> {
+    let repo = admit(repo_path)?;
     let worktree = if Path::new(worktree_path) == repo {
         repo.clone()
     } else {
-        validate_repo(worktree_path)?
+        admit(worktree_path)?
     };
 
     let repo_common = resolve_git_common_dir(&repo)?;
@@ -1165,6 +1192,13 @@ pub(crate) fn status_age(dir: &Path) -> Option<Duration> {
     status_cell::age(dir)
 }
 
+/// How long ago the kept status of `dir` was really read, ignoring any watch's
+/// word since (which [`status_age`] counts). A read handed out on that word is
+/// still memory to a caller that re-reads every positive before believing it.
+pub(crate) fn status_read_age(dir: &Path) -> Option<Duration> {
+    status_cell::read_age(dir)
+}
+
 /// Cells kept at once, across every worktree of every repository.
 #[cfg(test)]
 pub(crate) const STATUS_CELL_CAP: usize = status_cell::MAX_CELLS;
@@ -1198,6 +1232,19 @@ pub(crate) const STATUS_CELL_CAP: usize = status_cell::MAX_CELLS;
 /// - Bounded: [`MAX_CELLS`] cells, a cell keeps one answer, and an answer past
 ///   [`MAX_KEPT_BYTES`] reaches only the callers waiting on its read.
 /// - Trust is checked before the cell is consulted, as at the spawn.
+///
+/// **Unchanged worktrees.** A caller that consents to it
+/// ([`crate::engine::process::read_cancel::with_reuse_unchanged`]: the app's answers to agents'
+/// insights and to the edit hook's collision check, never a user's refresh or a
+/// read after a write) may be handed a kept read older than its `not_before`
+/// when the live watch on the worktree vouches that nothing at all happened
+/// since that read began (`watcher::vouch`; every rule is `PollSkip`'s). The
+/// epoch is taken before the read starts, so a read an event raced is never
+/// vouched for. A vouched read counts as made at the moment it was vouched for
+/// (`valid_at`, what [`age`] reports); the watch's age cap still counts from
+/// the real read. Callers without consent compare against the real read's
+/// start only. Such a scan also asks for a watch on each worktree it read
+/// (`watcher::scan_watch`), which only the app process keeps.
 mod status_cell {
     use super::{spawn_porcelain, ScanDeadline, DEADLINE_PASSED};
     use crate::engine::process::{
@@ -1206,6 +1253,7 @@ mod status_cell {
         Admission, DEFAULT_TIMEOUT, TIMEOUT_MARKER,
     };
     use crate::ipc_error::CommandError;
+    use crate::watcher::vouch::{voucher_for, Voucher};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, TryLockError};
@@ -1234,11 +1282,36 @@ mod status_cell {
         /// every waiter would hit too.
         deadline_bound: bool,
         result: OnceLock<Result<PorcelainRead, CommandError>>,
+        /// The watch and the epoch this read may be kept under, taken before
+        /// it started; settled by the leader once the bytes are in.
+        vouch: Mutex<Option<(Voucher, u64)>>,
+    }
+
+    /// The read a cell keeps.
+    struct Held {
+        /// `started` is the real read's start.
+        read: PorcelainRead,
+        /// The latest moment the read is known to be the worktree's status:
+        /// its start, or the last time a watch vouched for it since.
+        valid_at: Instant,
+        /// The watch that may vouch for it, and the epoch it was read under.
+        vouch: Option<(Voucher, u64)>,
+    }
+
+    impl Held {
+        /// The kept read as handed to a caller, stamped at `at`.
+        fn served(&self, at: Instant) -> PorcelainRead {
+            PorcelainRead {
+                bytes: Arc::clone(&self.read.bytes),
+                started: at,
+                led: false,
+            }
+        }
     }
 
     #[derive(Default)]
     struct State {
-        held: Option<PorcelainRead>,
+        held: Option<Held>,
         filling: Option<Arc<Fill>>,
     }
 
@@ -1321,7 +1394,17 @@ mod status_cell {
             Arc::clone(&table.cells.get(&key)?.1)
         };
         let state = cell.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.held.as_ref().map(|held| held.started.elapsed())
+        state.held.as_ref().map(|held| held.valid_at.elapsed())
+    }
+
+    pub(super) fn read_age(dir: &Path) -> Option<Duration> {
+        let key = key_for(dir);
+        let cell = {
+            let table = table().lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(&table.cells.get(&key)?.1)
+        };
+        let state = cell.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.held.as_ref().map(|held| held.read.started.elapsed())
     }
 
     /// Whether an error is this caller's or somebody's clock running out, or
@@ -1344,13 +1427,23 @@ mod status_cell {
         deadline: Option<&ScanDeadline>,
         not_before: Instant,
     ) -> Result<PorcelainRead, CommandError> {
-        crate::repository_trust::require(dir)?;
+        // The porcelain status read: one Git process, nothing else.
+        crate::repository_trust::require_git_safe(dir)?;
         let key = key_for(dir);
         let cell = cell_for(&key);
-        let outcome = read_in(&cell, dir, deadline, not_before);
+        let reuse = read_cancel::reuse_unchanged();
+        // Looked up before the cell is locked (it takes the watcher's locks),
+        // and its epoch taken now, before any read this caller may lead: an
+        // earlier epoch only ever vouches for less.
+        let vouch = voucher_for(&key.dir)
+            .and_then(|voucher| voucher.cover(Instant::now()).map(|epoch| (voucher, epoch)));
+        let outcome = read_in(&cell, dir, deadline, not_before, reuse, vouch);
         if outcome.is_err() && !dir.is_dir() {
             // A worktree that was removed leaves no cell behind.
             forget(&key);
+        }
+        if reuse && outcome.is_ok() {
+            crate::watcher::scan_watch::want(&key.dir);
         }
         outcome
     }
@@ -1377,7 +1470,31 @@ mod status_cell {
                 .unwrap_or_else(PoisonError::into_inner);
             match &outcome {
                 Ok(read) if read.bytes.len() <= MAX_KEPT_BYTES => {
-                    state.held = Some(read.clone());
+                    let vouch = self
+                        .fill
+                        .vouch
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    // Two reads under one watch at one epoch must agree; bytes
+                    // that differ are a change no event announced.
+                    if let (Some((voucher, epoch)), Some(previous)) = (&vouch, &state.held) {
+                        if let Some((kept_by, kept_epoch)) = &previous.vouch {
+                            if voucher.same_watch(kept_by) {
+                                voucher.witness(
+                                    *kept_epoch,
+                                    *epoch,
+                                    previous.read.bytes == read.bytes,
+                                    Instant::now(),
+                                );
+                            }
+                        }
+                    }
+                    state.held = Some(Held {
+                        read: read.clone(),
+                        valid_at: read.started,
+                        vouch,
+                    });
                 }
                 // A caller's own clock ran out: nothing was learned about the
                 // worktree, so what is kept stands.
@@ -1411,6 +1528,8 @@ mod status_cell {
         dir: &Path,
         deadline: Option<&ScanDeadline>,
         not_before: Instant,
+        reuse: bool,
+        vouch: Option<(Voucher, u64)>,
     ) -> Result<PorcelainRead, CommandError> {
         let cancel = read_cancel::current();
         let wait_started = Instant::now();
@@ -1419,9 +1538,27 @@ mod status_cell {
             if cancel.as_ref().is_some_and(ReadCancel::is_cancelled) {
                 return Err(read_cancel::cancelled());
             }
-            if let Some(held) = &state.held {
-                if held.started >= not_before {
-                    return Ok(held.clone());
+            if let Some(held) = &mut state.held {
+                // Only a caller that consented is judged by a vouched moment;
+                // every other caller by when the read really began.
+                let known_at = if reuse {
+                    held.valid_at
+                } else {
+                    held.read.started
+                };
+                if known_at >= not_before {
+                    return Ok(held.served(known_at));
+                }
+                if reuse {
+                    if let Some((voucher, epoch)) = &held.vouch {
+                        let now = Instant::now();
+                        if voucher.vouches(*epoch, held.read.started, now) {
+                            held.valid_at = now;
+                            #[cfg(test)]
+                            super::status_reads::record_vouched(dir);
+                            return Ok(held.served(now));
+                        }
+                    }
                 }
             }
             let Some(running) = state.filling.clone() else {
@@ -1429,6 +1566,7 @@ mod status_cell {
                     started: Instant::now(),
                     deadline_bound: deadline.is_some(),
                     result: OnceLock::new(),
+                    vouch: Mutex::new(vouch.clone()),
                 });
                 state.filling = Some(Arc::clone(&fill));
                 break fill;
@@ -1505,6 +1643,17 @@ mod status_cell {
             started: fill.started,
             led: false,
         });
+        // Checked here, outside the cell's lock: a row under a directory the
+        // watch leaves out widens the watch, which re-registers its stream.
+        if let Ok(read) = &outcome {
+            let mut vouch = fill.vouch.lock().unwrap_or_else(PoisonError::into_inner);
+            if vouch
+                .as_ref()
+                .is_some_and(|(voucher, _)| !voucher.may_keep(read.bytes.as_bytes()))
+            {
+                *vouch = None;
+            }
+        }
         settle.finish(outcome.clone());
         outcome.map(|read| PorcelainRead { led: true, ..read })
     }
@@ -1679,6 +1828,30 @@ pub(crate) mod status_reads {
         let guard = log().lock().unwrap_or_else(PoisonError::into_inner);
         guard.get(&key(dir)).cloned().unwrap_or_default()
     }
+
+    fn vouched_log() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static LOG: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        LOG.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// A kept read of `dir` was handed out on a watch's word, with no read.
+    pub(super) fn record_vouched(dir: &Path) {
+        *vouched_log()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key(dir))
+            .or_default() += 1;
+    }
+
+    /// How many kept reads of `dir` were handed out on a watch's word.
+    pub(crate) fn vouched_in(dir: &Path) -> usize {
+        vouched_log()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key(dir))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 /// Test seam: runs a closure just before the status read of chosen worktrees,
@@ -1808,7 +1981,7 @@ pub fn changed_paths_since(
     deadline: Option<&ScanDeadline>,
     not_before: Instant,
 ) -> Result<ChangedPaths, CommandError> {
-    let repo = validate_repo(worktree_path)?;
+    let repo = validate_repo_git_safe(worktree_path)?;
     if !repo.is_dir() {
         return Err(format!("worktree path is not a directory: {}", repo.display()).into());
     }
@@ -1833,7 +2006,7 @@ pub fn changed_paths_only(
     path: &str,
     deadline: Option<&ScanDeadline>,
 ) -> Result<(Vec<String>, bool), CommandError> {
-    let repo = validate_repo(worktree_path)?;
+    let repo = validate_repo_git_safe(worktree_path)?;
     if !repo.is_dir() {
         return Err(format!("worktree path is not a directory: {}", repo.display()).into());
     }
@@ -2565,7 +2738,7 @@ pub fn list_worktrees_scanned(
         return scan_listing(repo_path, depth, Instant::now());
     }
     // Validated before joining, so a refusal is this caller's own answer.
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     let key = FlightKey {
         repo,
         class: crate::engine::process::current_admission(),
@@ -2794,7 +2967,7 @@ fn scan_listing(
     depth: ScanDepth,
     not_before: Instant,
 ) -> Result<Vec<WorktreeInfo>, CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     let pass = ScanPass::asked_at(not_before);
     let parsed: Vec<ParsedWorktree> = read_worktree_entries(&repo)?
         .into_iter()
@@ -5500,6 +5673,11 @@ pub(crate) fn merge_and_teardown_configured(
                 .into(),
         );
     }
+
+    // The lane's branch comes back from HEAD, so it is checked like the target:
+    // it goes into `merge --ff-only` and `branch -d` as an argument, and a
+    // checkout whose HEAD names `-evil` would otherwise be parsed as an option.
+    validate_ref_name(&branch)?;
 
     // No target means the repository's default branch. This action destroys
     // the lane, so the default is read uncached: a memoized answer from before
@@ -8449,6 +8627,54 @@ pub fn merge_worktree_pipeline(
     )
 }
 
+/// Checks whether `branch` is protected by `gitpulse.lockedBranch` or `archive/`.
+/// Returns `Ok(Some(reason))` if locked-in (never delete/remove), `Ok(None)` if
+/// unlocked, or `Err` when locked-in configuration could not be read (fail closed).
+pub fn check_branch_locked_in(repo: &Path, branch: &str) -> Result<Option<String>, CommandError> {
+    let locked = crate::engine::deadbranch::locked_in_refs(repo, &[])?;
+    let full_ref = format!("refs/heads/{branch}");
+    if locked.contains(&full_ref) {
+        return Ok(Some(format!(
+            "branch {branch} is locked-in ({} or archive/), so its worktree and branch were kept",
+            crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
+        )));
+    }
+    Ok(None)
+}
+
+/// Creates a safety backup ref (`refs/gitpulse/backups/<branch>-<ts>`) pointing at
+/// `commit_oid` before a destructive branch deletion (`git branch -D`).
+pub fn create_branch_backup_ref(
+    repo: &Path,
+    branch: &str,
+    commit_oid: &str,
+) -> Result<String, CommandError> {
+    let safe_branch: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = safe_branch.trim_matches(['-', '.']);
+    let label = if trimmed.is_empty() {
+        "branch"
+    } else {
+        trimmed
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup_ref = format!("refs/gitpulse/backups/{label}-{ts}");
+    validate_ref_name(&backup_ref)?;
+    git_text(repo, &["update-ref", &backup_ref, commit_oid])?;
+    Ok(backup_ref)
+}
+
 fn map_pipeline_integrate_error(
     source_branch: &str,
     target: &str,
@@ -8636,63 +8862,101 @@ pub(crate) fn merge_worktree_pipeline_verified(
 
         if current_source_sha == source_sha {
             let mut safe_to_delete_branch = true;
-            if let Some(ref wt_path) = source_wt_path {
-                let still_clean = user_changed_paths(wt_path)
-                    .map(|(dirty, _)| dirty.is_empty())
-                    .unwrap_or(false);
-                if still_clean {
-                    let remove_argv = remove_worktree_argv(wt_path, true);
-                    let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
-                    match crate::harness::guard_command(anchor_str, &remove_refs) {
-                        Ok(_) => {
-                            // The merge is done and stays done. Whatever is
-                            // still working in the lane keeps its worktree
-                            // and its branch; nothing is signalled before an
-                            // agent attributed to the lane has been ruled out.
-                            let hold = agent_hold(anchor_str, wt_path, Some(source_branch), false)
-                                .or_else(|| match reap_then_hold(Path::new(wt_path), false) {
-                                    Ok(reaped) => reaped.hold,
-                                    Err(e) => Some(format!(
-                                        "could not check or reap its processes: {}",
-                                        e.message()
-                                    )),
-                                });
-                            match hold {
-                                Some(reason) => {
-                                    kept_reason = Some(reason);
-                                    safe_to_delete_branch = false;
-                                }
-                                None => match remove_worktree(anchor_str, wt_path, true) {
-                                    Ok(_) => wt_removed = true,
-                                    Err(e) => {
-                                        kept_reason = Some(format!(
-                                            "git could not remove it: {}",
-                                            e.message()
-                                        ));
+            // Match `waylode_worktree_prune`: a locked-in branch (`gitpulse.lockedBranch`
+            // or `archive/`) keeps its worktree and branch; fail closed if unreadable.
+            match check_branch_locked_in(&anchor, source_branch) {
+                Ok(Some(reason)) => {
+                    kept_reason = Some(reason);
+                    safe_to_delete_branch = false;
+                }
+                Err(err) => {
+                    kept_reason = Some(format!(
+                        "could not read locked-in branches, so worktree and branch were kept: {}",
+                        err.message()
+                    ));
+                    safe_to_delete_branch = false;
+                }
+                Ok(None) => {}
+            }
+            if safe_to_delete_branch {
+                if let Some(ref wt_path) = source_wt_path {
+                    let still_clean = user_changed_paths(wt_path)
+                        .map(|(dirty, _)| dirty.is_empty())
+                        .unwrap_or(false);
+                    if still_clean {
+                        let remove_argv = remove_worktree_argv(wt_path, true);
+                        let remove_refs: Vec<&str> =
+                            remove_argv.iter().map(String::as_str).collect();
+                        match crate::harness::guard_command(anchor_str, &remove_refs) {
+                            Ok(_) => {
+                                // The merge is done and stays done. Whatever is
+                                // still working in the lane keeps its worktree
+                                // and its branch; nothing is signalled before an
+                                // agent attributed to the lane has been ruled out.
+                                let hold =
+                                    agent_hold(anchor_str, wt_path, Some(source_branch), false)
+                                        .or_else(|| {
+                                            match reap_then_hold(Path::new(wt_path), false) {
+                                                Ok(reaped) => reaped.hold,
+                                                Err(e) => Some(format!(
+                                                    "could not check or reap its processes: {}",
+                                                    e.message()
+                                                )),
+                                            }
+                                        });
+                                match hold {
+                                    Some(reason) => {
+                                        kept_reason = Some(reason);
                                         safe_to_delete_branch = false;
                                     }
-                                },
+                                    None => match remove_worktree(anchor_str, wt_path, true) {
+                                        Ok(_) => wt_removed = true,
+                                        Err(e) => {
+                                            kept_reason = Some(format!(
+                                                "git could not remove it: {}",
+                                                e.message()
+                                            ));
+                                            safe_to_delete_branch = false;
+                                        }
+                                    },
+                                }
+                            }
+                            Err(e) => {
+                                kept_reason = Some(format!("refused by the command gate: {e}"));
+                                safe_to_delete_branch = false;
                             }
                         }
-                        Err(e) => {
-                            kept_reason = Some(format!("refused by the command gate: {e}"));
-                            safe_to_delete_branch = false;
-                        }
+                    } else {
+                        kept_reason = Some(
+                            "it has uncommitted changes, or its status could not be read"
+                                .to_string(),
+                        );
+                        safe_to_delete_branch = false;
                     }
-                } else {
-                    kept_reason = Some(
-                        "it has uncommitted changes, or its status could not be read".to_string(),
-                    );
-                    safe_to_delete_branch = false;
                 }
             }
             if safe_to_delete_branch {
                 let del_flag = if squash { "-D" } else { "-d" };
-                if crate::harness::guard_command(
-                    anchor_str,
-                    &["git", "branch", del_flag, source_branch],
-                )
-                .is_ok()
+                let backup_ok = if squash {
+                    match create_branch_backup_ref(&anchor, source_branch, &current_source_sha) {
+                        Ok(_) => true,
+                        Err(err) => {
+                            kept_reason = Some(format!(
+                                "could not create safety backup ref before git branch -D, so branch was kept: {}",
+                                err.message()
+                            ));
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if backup_ok
+                    && crate::harness::guard_command(
+                        anchor_str,
+                        &["git", "branch", del_flag, source_branch],
+                    )
+                    .is_ok()
                 {
                     let _ = git_text(&anchor, &["branch", del_flag, source_branch]);
                 }
@@ -9270,6 +9534,7 @@ mod tests {
             updated_at_ms: 0,
             expires_at_ms: None,
             owner_pid: None,
+            owner_proc_identity: None,
             owner_proc_start_ns: None,
             session_id: None,
         }
@@ -11973,6 +12238,34 @@ some-future-field whatever
                 "{control} was left in the primary checkout"
             );
         }
+    }
+
+    /// The target was always validated; the lane's own branch was read back
+    /// from `HEAD` and went into `merge` and `branch -d` unchecked. A
+    /// checkout whose HEAD names `-evil` (no porcelain creates one, but
+    /// `symbolic-ref` does) would have had it parsed as an option.
+    #[test]
+    fn a_lane_branch_shaped_like_an_option_is_refused_before_any_git_runs_on_it() {
+        let (dir, wt) = teardown_fixture(None);
+        let repo = dir.path();
+        crate::test_support::git_in(wt.path(), &["update-ref", "refs/heads/-evil", "HEAD"]);
+        crate::test_support::git_in(wt.path(), &["symbolic-ref", "HEAD", "refs/heads/-evil"]);
+        let before = git_text(repo, &["rev-parse", "main"]).unwrap();
+        let refused = merge_and_teardown_worktree(
+            repo.to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut allow_all,
+        )
+        .unwrap_err();
+        assert!(
+            refused.to_string().contains("Invalid ref name"),
+            "the option-shaped branch was not refused as a ref name: {refused:?}"
+        );
+        assert_eq!(git_text(repo, &["rev-parse", "main"]).unwrap(), before);
+        assert!(wt.path().exists());
     }
 
     #[test]
@@ -18919,6 +19212,161 @@ mod scan_once_tests {
         );
         assert_eq!(spawned(std::slice::from_ref(&dir), "status"), 0);
         assert_eq!(gix_reads(std::slice::from_ref(&dir)), 2);
+    }
+
+    /// `body` with the caller's consent to a vouched read (see `status_cell`).
+    #[cfg(unix)]
+    fn consenting<T>(body: impl FnOnce() -> T) -> T {
+        crate::engine::process::read_cancel::with_reuse_unchanged(body)
+    }
+
+    /// ft-b7a499bf: with consent and a live watch that saw nothing since the
+    /// kept read began, a later ask is answered from it with no read, and
+    /// counts as made when the watch vouched.
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_worktree_is_answered_from_its_kept_read_on_a_watch_s_word() {
+        let (_main, _parent, linked) = repo_with_worktrees(1);
+        let dir = linked[0].clone();
+        let _watch = crate::watcher::vouch::test_seam::arm(&dir);
+        let first = read_status_since(&dir, None, Instant::now()).unwrap();
+        assert!(first.led);
+        let asked = Instant::now();
+        let again = consenting(|| read_status_since(&dir, None, asked)).unwrap();
+        assert!(!again.led, "no read: the watch vouched");
+        assert_eq!(again.bytes, first.bytes);
+        assert!(again.started >= asked, "counts as made when vouched for");
+        assert_eq!(gix_reads(std::slice::from_ref(&dir)), 1);
+        assert_eq!(status_reads::vouched_in(&dir), 1);
+        assert!(status_age(&dir).unwrap() <= asked.elapsed());
+        assert!(
+            status_read_age(&dir).unwrap() > asked.elapsed(),
+            "the real read is older than the vouch"
+        );
+    }
+
+    /// Every way the watch cannot vouch ends in a real read.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_read_is_read_again_whenever_the_watch_cannot_vouch_for_it() {
+        let reuse_read =
+            |dir: &Path| consenting(|| read_status_since(dir, None, Instant::now())).unwrap();
+        let (_main, _parent, linked) = repo_with_worktrees(5);
+
+        // An event since the read began.
+        let dir = &linked[0];
+        let watch = crate::watcher::vouch::test_seam::arm(dir);
+        read_status_since(dir, None, Instant::now()).unwrap();
+        watch.filter.skip().event();
+        assert!(reuse_read(dir).led, "an event since the read");
+
+        // No consent: a vouching watch is never asked.
+        let dir = &linked[1];
+        let _watch = crate::watcher::vouch::test_seam::arm(dir);
+        read_status_since(dir, None, Instant::now()).unwrap();
+        assert!(
+            read_status_since(dir, None, Instant::now()).unwrap().led,
+            "no consent"
+        );
+
+        // No watch at all.
+        let dir = &linked[2];
+        read_status_since(dir, None, Instant::now()).unwrap();
+        assert!(reuse_read(dir).led, "no watch");
+
+        // The watch ended.
+        let dir = &linked[3];
+        let watch = crate::watcher::vouch::test_seam::arm(dir);
+        read_status_since(dir, None, Instant::now()).unwrap();
+        watch.filter.skip().end();
+        assert!(reuse_read(dir).led, "an ended watch");
+
+        // The read reached the age cap.
+        let dir = &linked[4];
+        let watch = crate::watcher::vouch::test_seam::arm(dir);
+        watch
+            .filter
+            .skip()
+            .set_timings(Duration::from_millis(1), Duration::from_secs(3));
+        read_status_since(dir, None, Instant::now()).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(reuse_read(dir).led, "past the age cap");
+
+        for dir in &linked {
+            assert_eq!(status_reads::vouched_in(dir), 0, "{}", dir.display());
+        }
+    }
+
+    /// The epoch is taken before the read starts: an event that lands while it
+    /// runs leaves it unable to vouch, so the next ask reads.
+    #[cfg(unix)]
+    #[test]
+    fn an_event_during_the_read_is_never_vouched_for() {
+        let (_main, _parent, linked) = repo_with_worktrees(1);
+        let dir = linked[0].clone();
+        let watch = crate::watcher::vouch::test_seam::arm(&dir);
+        let filter = Arc::clone(&watch.filter);
+        status_probes::with_probe(
+            std::slice::from_ref(&plain(&dir)),
+            move |_: &Path| filter.skip().event(),
+            || read_status_since(&dir, None, Instant::now()),
+        )
+        .unwrap();
+        let next = consenting(|| read_status_since(&dir, None, Instant::now())).unwrap();
+        assert!(next.led, "the event raced the read");
+        assert_eq!(status_reads::vouched_in(&dir), 0);
+    }
+
+    /// Two reads at one unchanged epoch that disagree are a change no event
+    /// announced: the watch is suspect and vouches for nothing, then convicted.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_that_disagrees_at_an_unchanged_epoch_makes_the_watch_suspect() {
+        let (_main, _parent, linked) = repo_with_worktrees(1);
+        let dir = linked[0].clone();
+        let watch = crate::watcher::vouch::test_seam::arm(&dir);
+        watch
+            .filter
+            .skip()
+            .set_timings(Duration::from_secs(60), Duration::from_millis(1));
+        read_status_since(&dir, None, Instant::now()).unwrap();
+        // The armed watch has no stream: this edit sends no event.
+        std::fs::write(dir.join("unannounced.txt"), "x").unwrap();
+        let real = read_status_since(&dir, None, Instant::now()).unwrap();
+        assert!(real.led);
+        let next = consenting(|| read_status_since(&dir, None, Instant::now())).unwrap();
+        assert!(next.led, "a suspect watch vouches for nothing");
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = consenting(|| read_status_since(&dir, None, Instant::now()));
+        assert!(
+            watch.filter.skip().is_convicted(),
+            "no event came in the grace"
+        );
+        assert_eq!(status_reads::vouched_in(&dir), 0);
+    }
+
+    /// A status row under a directory the stream leaves out proves the
+    /// narrowing wrong: that read is not kept under the watch.
+    #[cfg(unix)]
+    #[test]
+    fn a_row_under_an_excluded_directory_is_never_vouched_for() {
+        let (_main, _parent, linked) = repo_with_worktrees(1);
+        let dir = linked[0].clone();
+        let watch = crate::watcher::vouch::test_seam::arm(&dir);
+        watch.filter.set_excluded(vec!["build".to_string()]);
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("build").join("x.txt"), "x").unwrap();
+        let first = read_status_since(&dir, None, Instant::now()).unwrap();
+        assert!(
+            std::str::from_utf8(first.bytes.as_bytes())
+                .unwrap()
+                .contains("build/"),
+            "{:?}",
+            first.bytes
+        );
+        let next = consenting(|| read_status_since(&dir, None, Instant::now())).unwrap();
+        assert!(next.led);
+        assert_eq!(status_reads::vouched_in(&dir), 0);
     }
 
     /// A failure is not kept: once the worktree is back the next ask reads it.

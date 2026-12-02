@@ -82,3 +82,42 @@ fn without_the_variable_the_standalone_caller_is_still_mcp_pid() {
         super::resolve_orchestrate_context(&repo, None, None).expect("resolve");
     assert_eq!(external, Some(format!("mcp-{}", std::process::id())));
 }
+
+/// The standalone caller key is read from the environment too, so it must be
+/// read in the same locked read as the terminal credentials. Binders that
+/// spin on an invalid key (as the "refused" test above does) must never be
+/// observed by a resolution that runs while the variable is unbound.
+#[test]
+fn the_standalone_caller_is_never_read_from_another_tests_binding() {
+    let (_dir, repo) = trusted_repo();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let binders: Vec<_> = (0..3)
+        .map(|_| {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let serial = env_serial();
+                    let _env = bind_env(&serial).set(ORCHESTRATE_CALLER_ENV, "ext-1234");
+                    drop(_env);
+                    drop(serial);
+                }
+            })
+        })
+        .collect();
+    let mut refused = Vec::new();
+    for _ in 0..20_000 {
+        if let Err(e) = super::resolve_orchestrate_context(&repo, None, None) {
+            refused.push(e);
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    for b in binders {
+        b.join().expect("binder thread");
+    }
+    assert!(
+        refused.is_empty(),
+        "{} of 20000 resolutions read another test's caller binding, first: {:?}",
+        refused.len(),
+        refused.first()
+    );
+}

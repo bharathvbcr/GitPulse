@@ -1,6 +1,28 @@
 # Your first repository
 
-[Documentation index](README.md) · [Installation](INSTALLATION.md) · [Feature reference](FEATURES.md)
+[Documentation index](README.md) · [Onboarding & permissions](ONBOARDING.md) · [Installation](INSTALLATION.md) · [Feature reference](FEATURES.md)
+
+## First-time setup & macOS permissions
+
+Before opening your first repository:
+
+1. **Install in `/Applications` (macOS):** Drag `Waylode.app` out of the DMG into
+   `/Applications` before launching so macOS does not run it under temporary App
+   Translocation (which breaks permission persistence and blocks CLI agent linking).
+   For ad-hoc beta builds you choose to trust, clear quarantine with
+   `xattr -dr com.apple.quarantine /Applications/Waylode.app`.
+2. **Take the 9-step interactive walkthrough:** It opens automatically on first launch
+   and covers repository trust, all 5 views, **Fleet**, **Agents**, the **Terminal Dock**,
+   the shared task board, connecting agents, privacy & permissions, and `⌘K` power tips.
+   Replay or jump to any chapter anytime via **Help → Guided Walkthrough…** or
+   **Settings → Appearance → Guided walkthrough**.
+3. **Review Privacy & Permissions:** Open **Help → Privacy & Permissions…** (or
+   **Settings → Privacy & Permissions**) to check live macOS permission status, System
+   Settings deep links, trusted repositories, and capabilities Waylode does not request
+   (asks for no macOS permissions at launch; no camera, mic, screen recording, or accessibility entitlements; local-first with no analytics dependency added).
+
+See [Onboarding and permissions](ONBOARDING.md) for the full chapter guide and
+macOS TCC / signing details.
 
 ## 1. Open and trust a repository
 
@@ -9,7 +31,17 @@ repository. Read **Trust and Open** before approving it: repository hooks,
 helpers, and project tools can run under your account. Trust is not an OS
 sandbox or a guarantee about the repository's contents.
 
-Canceling the trust prompt does not open the repository. If the OS denies folder
+A repository whose own Git setup names no program to run (no hooks but samples,
+no submodule) opens with no prompt ("Allowed automatically: nothing in its Git setup runs
+code"): Git and the read tools work, the sidebar says so and offers **Trust**,
+and Waylode asks the first time something would run the repository's own code
+(staging, committing, stashing, a terminal, an agent, a script or an install). To trust many
+repositories at once, trust their folder from **Settings → Agents → Trusted
+folders** or the `Trust <parent folder>` choice in the prompt. Revoking a
+repository makes it ask every time until you trust it again.
+
+When a trust prompt is shown at open, canceling it does not open the
+repository. If the OS denies folder
 access, see [Onboarding and permissions](ONBOARDING.md). Repository trust and OS
 permissions are separate decisions. The repository tab's **Revoke repository
 trust** action closes access when you no longer want to trust it; the full scope
@@ -21,16 +53,21 @@ deferred tour or replays a finished one.
 
 ## 2. Find the right view
 
-| Question | Go to |
-| --- | --- |
-| What is in flight or blocked? | **Work → Overview** |
-| What changed in this commit? | **History → Graph**, select a commit, then **Diff** |
-| Where is this code, and who changed it? | **Code → Explorer**, then **Blame** |
-| What do the repository's measurements say? | **Insights → Pulse / Coverage / Health / Storage** |
+| Question | Go to | Shortcut |
+| --- | --- | --- |
+| What is in flight, blocked, or ready to push? | **Work → Overview / Remote / Tasks** | `F10` |
+| How is a coding agent conversation progressing, and what did each turn change? | **Mavi** | `⌥⌘4` / `Ctrl+Shift+4` |
+| Where is this code, and who changed it? | **Code → Explorer** (Search & Blame toggles) · **Map** | `⌥⌘1` / `Ctrl+Shift+1` |
+| What changed in this commit, reflog, or suspect rank? | **History → Graph**, select a commit, then **Diff** | `⌥⌘2` / `Ctrl+Shift+2` |
+| What do the repository's measurements say? | **Insights → Pulse / Coverage / Health / Storage** | `⌥⌘3` / `Ctrl+Shift+3` |
+| How do all my open repositories look together? | **Fleet** | `⌘⇧F` / `Ctrl+Shift+F` |
+| Which live agent sessions, worktrees, and messages are active? | **Agents** | `⌘⇧A` / `Ctrl+Shift+A` |
+| Where do I run interactive shells, agent launches, or localhost previews? | **Terminal Dock** | `⌃\`` / `Ctrl+\`` |
 
 Use `⌘K` / `Ctrl+K` to open the command palette. Search by name, or use its
 [prefix modes](COMMAND_PALETTE.md) for files, commits, branches, and symbols.
-Native **Go** menus also open sections directly.
+Use `⌥1`–`⌥4` (`Alt+1`–`4`) to switch sections inside the active view, or use the
+native **Go** menu to jump to any of the 11 sections directly.
 
 ## 3. Review a change
 
@@ -126,9 +163,11 @@ Manvi card and status pill do the same for Manvi.
   supported Mac builds also offer Apple Intelligence for task drafting and, for
   commit messages, to phrase a subject the app has already classified. With no
   model at all, a commit message is still written from the staged change.
-- **Agents and policy:** set up Manvi from the same wizard (it builds from
-  source, which needs a Go toolchain; no published Manvi release reads this
-  version's task store yet) and configure the provider you intend to use.
+- **Agents and policy:** set up Manvi from **Help → Set Up Optional Tools** (it builds from
+  source or `go install ...@latest`, which needs a Go toolchain; also install DevCouncil's
+  **Analysis suite** preset so `dcstore`, `dcverify`, and `dcgrep` are on `PATH`), then run
+  `manvi use local` (or `manvi use cloud`) and `manvi doctor` to verify readiness. See
+  [Setting up DevCouncil and Manvi](INSTALLATION.md#setting-up-devcouncil-and-manvi).
   Without Manvi, Git actions run unchecked and say so. Explicit agent sessions
   have their own permissions and network behavior.
 

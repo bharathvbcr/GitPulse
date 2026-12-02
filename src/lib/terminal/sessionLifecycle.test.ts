@@ -2,11 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import { createSessionLifecycle, type SessionTransport } from "./sessionLifecycle";
 import { ProtectedSkip } from "./killOrigin";
+import { IpcError } from "../ipc/invoke";
 import { createSessionRegistry } from "./sessionRegistry";
 import type { PtySessionHandlers } from "./ptyBus";
 import { DEFAULT_TERMINAL_SESSIONS } from "./sessionLimit";
 import { CONTEXT_READ_MS, KILL_HARD_MS } from "./inputQueue";
 import { TASK_TERMINAL_STARTING } from "./sessionMessages";
+import type { EffectiveIsolation } from "../isolation/types";
 
 type Slot = ReturnType<ReturnType<typeof createSessionRegistry>["reserve"]>;
 
@@ -41,6 +43,31 @@ describe("the session record", () => {
     });
     await owner.start();
     expect(get(registry)[0]).toMatchObject({ launcher: "claude", label: "Claude" });
+    owner.dispose(); await flush();
+  });
+});
+
+describe("the isolation on the session record", () => {
+  it("is the one the spawn reported, so a dock in another repository can badge it", async () => {
+    const isolation: EffectiveIsolation = {
+      owner: "provider_codex",
+      posture: "contained",
+      runtime: "auto",
+      egress_mode: "open",
+      limits: { memory_mib: 4096, cpus: 2, pids_limit: 512 },
+      degraded_reason: "Network allowlist not enforced: the provider sandbox has no egress proxy port.",
+    };
+    let next: EffectiveIsolation | undefined = isolation;
+    const registry = createSessionRegistry();
+    const { owner, exit } = fixture({ spawn: async () => ({ id: "native-a", shell: "/bin/sh", cwd: "/repo", ...(next ? { isolation: next } : {}) }) }, registry);
+    await owner.start();
+    expect(get(registry)[0]?.isolation).toEqual(isolation);
+    // A restart is a new process; one started without isolation claims none.
+    next = undefined;
+    exit(); await flush();
+    await owner.restart(); await flush();
+    expect(get(registry)[0]).toBeDefined();
+    expect(get(registry)[0]?.isolation).toBeUndefined();
     owner.dispose(); await flush();
   });
 });
@@ -282,6 +309,42 @@ describe("terminal lifecycle races", () => {
     expect(f.owner.write("should not send")).toBe(false);
     f.owner.dispose(); await flush(); expect(f.transport.kill).not.toHaveBeenCalled();
   });
+  it("marks what a taken-over session printed before this view came as replay, and only that", async () => {
+    let handlers: PtySessionHandlers | null = null;
+    const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn() };
+    let pending: string | null = "sess-1";
+    const owner = createSessionLifecycle({
+      key: "tab-r", repoPath: "/repo", label: "Shell", registry: createSessionRegistry(), hooks,
+      adopting: () => pending !== null,
+      transport: {
+        spawn: async () => { pending = null; return { id: "native-r", shell: "/bin/sh", cwd: "/repo" }; },
+        write: async () => {}, resize: async () => {}, kill: async () => {}, detach: async () => true,
+      },
+      // The bus holds the ring's bytes and delivers them as the subscription opens.
+      bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+        subscribe(_id, h) { handlers = h; h.onOutput(new TextEncoder().encode("ring")); return () => {}; } },
+    });
+    await owner.start();
+    expect(hooks.output).toHaveBeenCalledTimes(1);
+    expect(hooks.output).toHaveBeenNthCalledWith(1, new TextEncoder().encode("ring"), "native-r", true);
+    handlers!.onOutput(new TextEncoder().encode("fresh"));
+    expect(hooks.output).toHaveBeenNthCalledWith(2, new TextEncoder().encode("fresh"), "native-r");
+    owner.dispose(); await flush();
+  });
+  it("does not call the early output of a new process replay", async () => {
+    let handlers: PtySessionHandlers | null = null;
+    const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn() };
+    const owner = createSessionLifecycle({
+      key: "tab-n", repoPath: "/repo", label: "Shell", registry: createSessionRegistry(), hooks,
+      transport: { spawn: async () => ({ id: "native-n", shell: "/bin/sh", cwd: "/repo" }), write: async () => {}, resize: async () => {}, kill: async () => {}, detach: async () => true },
+      bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+        subscribe(_id, h) { handlers = h; h.onOutput(new TextEncoder().encode("prompt")); return () => {}; } },
+    });
+    await owner.start();
+    expect(hooks.output).toHaveBeenCalledWith(new TextEncoder().encode("prompt"), "native-n");
+    expect(handlers).not.toBeNull();
+    owner.dispose(); await flush();
+  });
   it("hands the view each message's bytes with the session they belong to", async () => {
     const f = fixture();
     await f.owner.start();
@@ -332,6 +395,33 @@ describe("terminal lifecycle races", () => {
     await f.owner.start(); for (let i = 1; i <= 10000; i++) f.owner.resize(i, i);
     expect(resize).toHaveBeenCalledTimes(1); pending.resolve(); await flush();
     expect(resize).toHaveBeenCalledTimes(2); expect(resize).toHaveBeenLastCalledWith("native-a", 1000, 1000);
+    f.owner.dispose(); await flush();
+  });
+  it("a start that opens the PTY at a grid supersedes a size queued before it had an id", async () => {
+    // A fit queued grid A while no PTY existed; the grid moved to B without a fit and the start
+    // opened the PTY at B. Sending the stale A afterwards left the PTY at A and the emulator at B.
+    let owner: ReturnType<typeof fixture>["owner"] | null = null;
+    const f = fixture({ spawn: async () => { owner?.startedAt(40, 120); return { id: "native-a", shell: "/bin/sh", cwd: "/repo" }; } });
+    owner = f.owner;
+    f.owner.resize(30, 100, "observer");
+    await f.owner.start(); await flush();
+    expect(f.transport.resize).not.toHaveBeenCalled();
+    f.owner.resize(41, 121, "observer"); await flush();
+    expect(f.transport.resize).toHaveBeenCalledTimes(1);
+    expect(f.transport.resize).toHaveBeenLastCalledWith("native-a", 41, 121);
+    f.owner.dispose(); await flush();
+  });
+  it("a size queued while the start is in flight still reaches the PTY", async () => {
+    const pending = deferred<{ id: string; shell: string; cwd: string }>();
+    let owner: ReturnType<typeof fixture>["owner"] | null = null;
+    const f = fixture({ spawn: () => { owner?.startedAt(40, 120); return pending.promise; } });
+    owner = f.owner;
+    const started = f.owner.start(); await flush();
+    f.owner.resize(50, 130, "observer");
+    pending.resolve({ id: "native-a", shell: "/bin/sh", cwd: "/repo" });
+    await started; await flush();
+    expect(f.transport.resize).toHaveBeenCalledTimes(1);
+    expect(f.transport.resize).toHaveBeenLastCalledWith("native-a", 50, 130);
     f.owner.dispose(); await flush();
   });
   it("tells the view that typing is queued behind a slow answer, retracts it, and never fails the session", async () => {
@@ -773,5 +863,41 @@ describe("the route a close came by", () => {
     expect(f.owner.write("still here\n")).toBe(true);
     expect(f.transport.write).toHaveBeenCalledWith("native-a", "still here\n", false);
     f.owner.dispose(); await flush();
+  });
+});
+
+describe("a start the backend refuses because the repository is not trusted", () => {
+  function refusing(error: unknown) {
+    const registry = createSessionRegistry();
+    const transport = { spawn: vi.fn(async () => { throw error; }), write: vi.fn(async () => {}), resize: vi.fn(async () => {}), kill: vi.fn(async () => {}), detach: vi.fn(async () => true) };
+    const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn(), trustRefused: vi.fn() };
+    const owner = createSessionLifecycle({ key: "tab-t", repoPath: "/repo", label: "Shell", registry, transport, hooks,
+      bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }), subscribe: () => () => {} },
+    });
+    return { owner, hooks };
+  }
+
+  it("hands the view the refused checkout by the error's kind, so it can offer the trust prompt", async () => {
+    const { owner, hooks } = refusing(new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: Open /repo in Waylode and trust it", { path: "/repo/checkout" }));
+    await owner.start();
+    expect(hooks.state).toHaveBeenLastCalledWith("error", expect.any(String));
+    expect(hooks.trustRefused).toHaveBeenCalledWith("/repo/checkout");
+    owner.dispose(); await flush();
+  });
+
+  it("names no checkout when the refusal carried none", async () => {
+    const { owner, hooks } = refusing(new IpcError("repository_trust_required", "refused"));
+    await owner.start();
+    expect(hooks.trustRefused).toHaveBeenCalledWith(null);
+    owner.dispose(); await flush();
+  });
+
+  it("does not read the message: another refusal, or the same words in another kind, offers nothing", async () => {
+    for (const error of [new IpcError("unclassified", "REPOSITORY_TRUST_REQUIRED: Open /repo in Waylode and trust it"), new Error("REPOSITORY_TRUST_REQUIRED"), "REPOSITORY_TRUST_REQUIRED"]) {
+      const { owner, hooks } = refusing(error);
+      await owner.start();
+      expect(hooks.trustRefused).not.toHaveBeenCalled();
+      owner.dispose(); await flush();
+    }
   });
 });

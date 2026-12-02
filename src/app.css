@@ -1137,6 +1137,24 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-variable: oklch(0.8 0.1 280);
     --c-syntax-punctuation: oklch(0.76 0.03 265);
 
+    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
+    --gp-ansi-black: rgb(var(--c-surface));
+    --gp-ansi-red: rgb(var(--c-danger));
+    --gp-ansi-green: rgb(var(--c-ok));
+    --gp-ansi-yellow: rgb(var(--c-warn));
+    --gp-ansi-blue: rgb(var(--c-info));
+    --gp-ansi-magenta: var(--c-syntax-keyword);
+    --gp-ansi-cyan: var(--c-syntax-type);
+    --gp-ansi-white: rgb(var(--c-text));
+    --gp-ansi-bright-black: rgb(var(--c-text-muted));
+    --gp-ansi-bright-red: rgb(var(--c-danger));
+    --gp-ansi-bright-green: rgb(var(--c-ok));
+    --gp-ansi-bright-yellow: rgb(var(--c-warn));
+    --gp-ansi-bright-blue: rgb(var(--c-info));
+    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
+    --gp-ansi-bright-cyan: var(--c-syntax-type);
+    --gp-ansi-bright-white: rgb(var(--c-text));
+
     /* Elevation. Soft, layered, low-contrast — bubbles, not boxes. */
     /* The drop alone, for a surface whose top edge joins another (the view
        bar under the title row); --shadow-card adds the top highlight. */
@@ -1207,6 +1225,24 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-regex: oklch(0.48 0.14 345);
     --c-syntax-variable: oklch(0.475 0.15 280);
     --c-syntax-punctuation: oklch(0.45 0.03 265);
+
+    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
+    --gp-ansi-black: rgb(var(--c-surface));
+    --gp-ansi-red: rgb(var(--c-danger));
+    --gp-ansi-green: rgb(var(--c-ok));
+    --gp-ansi-yellow: rgb(var(--c-warn));
+    --gp-ansi-blue: rgb(var(--c-info));
+    --gp-ansi-magenta: var(--c-syntax-keyword);
+    --gp-ansi-cyan: var(--c-syntax-type);
+    --gp-ansi-white: rgb(var(--c-text));
+    --gp-ansi-bright-black: rgb(var(--c-text-muted));
+    --gp-ansi-bright-red: rgb(var(--c-danger));
+    --gp-ansi-bright-green: rgb(var(--c-ok));
+    --gp-ansi-bright-yellow: rgb(var(--c-warn));
+    --gp-ansi-bright-blue: rgb(var(--c-info));
+    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
+    --gp-ansi-bright-cyan: var(--c-syntax-type);
+    --gp-ansi-bright-white: rgb(var(--c-text));
 
     --shadow-card-drop: 0 1px 2px rgb(38 46 76 / 0.06), 0 12px 32px -20px rgb(38 46 76 / 0.25);
     --shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.8), var(--shadow-card-drop);
@@ -2011,7 +2047,7 @@ html.macos
 /*
  * The same arithmetic one rung down, where the author picked the alpha.
  *
- * `bg-background/50` and `/60` are recesses: the base colour thinned against
+ * `bg-background/30` to `/60` are recesses: the base colour thinned against
  * the `--c-surface` panel around them, which opaque is a nine-unit colour step
  * and translucent is half a layer of coverage on top of three others. Measured
  * over a white desktop, the commit-details preview landed at rgb(22, 26, 36)
@@ -2024,7 +2060,12 @@ html.macos
  * fields, where covering what is behind is the entire point.
  */
 html.macos
-  :where([class~="bg-background/50"], [class~="bg-background/60"]):not(
+  :where(
+    [class~="bg-background/30"],
+    [class~="bg-background/40"],
+    [class~="bg-background/50"],
+    [class~="bg-background/60"]
+  ):not(
     [class~="sticky"],
     [class~="absolute"],
     [class~="fixed"]
@@ -2617,7 +2658,7 @@ html[data-fullscreen] .gp-traffic-inset {
     animation: none !important;
   }
 
-  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
     transition: none !important;
   }
 
@@ -2630,7 +2671,7 @@ html[data-motion="reduced"] :is(.gp-view, .gp-overlay, .gp-pop, .gp-dock-motion,
   animation: none !important;
 }
 
-html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
   transition: none !important;
 }
 
@@ -3240,3 +3281,129 @@ html.dark {
   }
 }
 /* ===== END STATUS POPOVER TOKENS ===== */
+
+/* Recovery doors that sit inside a moddable region (the palette and shortcuts
+   buttons, Diagnostics) carry data-waylode-protected. A mod's selectors never
+   match them or their children (the scoper appends a :not() guard), and they
+   own an opaque background and a text colour so a mod cannot hide their label
+   by colouring the region around them to match. */
+[data-waylode-protected="true"] {
+  background-color: rgb(var(--c-surface));
+  color: rgb(var(--c-text));
+  /* Every inheritable property the mod sanitizer allows, set back to the app's
+     own base value (not `initial`, which would be the browser's font).
+     waylodeDom.contract.test.ts fails when the sanitizer allows another. */
+  font-family: var(--font-sans);
+  font-weight: 400;
+  font-style: normal;
+  letter-spacing: normal;
+  line-height: var(--text-xs--line-height);
+  text-shadow: none;
+  caret-color: auto;
+  accent-color: rgb(var(--c-accent));
+}
+[data-waylode-protected="true"].contents {
+  background-color: transparent;
+}
+
+/* OSC 133 command chip (src/lib/terminal/blockChip.ts). The decoration element
+   is xterm's own row-high box, pinned right by inline style on every render; it
+   is transparent and click-through, and only the chip inside takes the pointer.
+   At rest the chip is the status badge; the actions open to its left on hover
+   or keyboard focus. Tones are the theme's ok/danger laid over the surface, so
+   light, dark and reduced transparency all follow the palette. */
+.gp-block-deco {
+  align-items: center;
+  justify-content: flex-end;
+  background: none;
+  user-select: none;
+}
+
+.gp-block-chip {
+  --gp-chip-tone: var(--c-ok);
+  pointer-events: auto;
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  box-sizing: border-box;
+  height: calc(100% - 2px);
+  max-height: 20px;
+  padding: 0 6px;
+  border: 1px solid rgb(var(--gp-chip-tone) / 0.35);
+  border-radius: var(--gp-r-xs);
+  background: color-mix(in srgb, rgb(var(--gp-chip-tone)) 12%, rgb(var(--c-surface)) 88%);
+  color: rgb(var(--gp-chip-tone));
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  line-height: 1;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+
+.gp-block-chip--fail {
+  --gp-chip-tone: var(--c-danger);
+}
+
+.gp-block-chip:hover,
+.gp-block-chip:focus-within {
+  opacity: 1;
+}
+
+.gp-block-chip__badge {
+  flex: none;
+}
+
+.gp-block-chip__actions {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  gap: 3px;
+  max-width: 0;
+  margin-right: 0;
+  overflow: hidden;
+  opacity: 0;
+}
+
+.gp-block-chip:hover .gp-block-chip__actions,
+.gp-block-chip:focus-within .gp-block-chip__actions {
+  max-width: 28em;
+  margin-right: 6px;
+  opacity: 1;
+}
+
+.gp-block-chip__btn {
+  flex: none;
+  padding: 1px 5px;
+  border: 0;
+  border-radius: var(--gp-r-xs);
+  background: rgb(var(--c-text-muted) / 0.16);
+  color: rgb(var(--c-text));
+  font: inherit;
+  cursor: pointer;
+}
+
+.gp-block-chip__btn:hover {
+  background: rgb(var(--c-text-muted) / 0.28);
+}
+
+.gp-block-chip__btn--danger {
+  background: rgb(var(--c-danger) / 0.18);
+  color: rgb(var(--c-danger));
+}
+
+.gp-block-chip__btn:focus-visible {
+  outline: 2px solid rgb(var(--c-accent));
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .gp-block-chip__actions {
+    transition: opacity var(--gp-dur-fast) ease-out;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .gp-block-chip {
+    background: rgb(var(--c-surface));
+    opacity: 1;
+  }
+}

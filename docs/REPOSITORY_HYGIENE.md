@@ -150,11 +150,21 @@ four times, after which the saved interval applies; a run that examined
 everything resets this. The check keeps its own admission class: it is never
 promoted to a user action to get past the governor.
 
-### Reclaim scopes (off by default)
+### Reclaim scopes (two on by default, none used before a preview)
 
-Three settings widen what the scheduled cleaner deletes. Each is off by
-default, and no run — scheduled, in-app or manual — uses any of them until a
-person has previewed the current set with **Inspect saved roots**. The preview
+Four settings widen what the scheduled cleaner deletes. Build caches in idle
+linked worktrees (`worktree_caches`) and agent scratch builds
+(`agent_scratch_builds`) are on by default; the per-directory uncommitted-work
+veto and stale-worktree removal are off. On or off, no run — scheduled, in-app,
+manual, headless or steward-driven — uses any of them until a person has
+previewed the current set with **Inspect saved roots**. A new install therefore
+shows the scopes on with the "inspect first" notice, and removes nothing until
+that preview. A state file written before the default changed (policy version 1)
+reads a scope field it omitted at the new default (on) in the saved policy,
+while a field its recorded preview omitted reads as off, so an old preview never
+approves a scope it did not show: the install shows both scopes ticked and
+removes nothing until a person inspects again. A version 1 file that wrote
+every field explicitly keeps its approval. The preview
 is recorded in `hygiene/state.json` only by that command, never from the saved
 policy, and any change to the set clears it, so turning a scope off and on
 again needs a fresh preview. Changing the roots or the exclusions clears it
@@ -305,13 +315,17 @@ worktrees exceed it. It is never enforced at creation, where measuring it would
 walk every worktree.
 
 New policy fields are written to `state.json` only once they differ from their
-defaults, so a file this build writes with defaults stays readable by an older
-build. Once a scope or the clone budget is changed, an older build refuses the
-file as invalid and stops cleaning until this build is installed again. That
-includes turning on the agent scratch scope (its fields are then written), the
-preview timestamp that scope keeps, and a bring-forward still within its
-3-hour gap (the stamp is dropped afterwards): enabling the new scope makes the
-state unreadable to builds from before it existed.
+defaults. This build writes policy version 2, and an older build (version 1)
+refuses a version 2 file ("newer than this build supports") and stops cleaning
+until this build is installed again: the two scope defaults flipped from off to
+on, and an older reader would otherwise misread what an omitted field means.
+Version 2 reads a version 1 file, pins the omitted fields of its recorded preview
+off (its saved scopes take the new defaults), and writes it back as version 2 on
+the next save. When the Waylode profile has no `hygiene/state.json` and the
+pre-rename `GitPulse` profile has a valid one, it is copied once into the Waylode
+profile (the old file is left in place); an invalid or newer one is
+skipped. Nothing is adopted while `WAYLODE_TOOL_CONFIG` is set. A scope turned off is written explicitly
+(`false`) so it reads back off.
 
 The newest 20 runs retain exact target paths, before/after logical bytes, skips,
 errors and partial outcomes. An item is journaled before mutation; failed journal
@@ -354,9 +368,11 @@ It does not cover project build output. See the [Cargo configuration reference](
 
 A home-wide `cargo sweep -r` cron job obscures the scope and can contend with
 active work. A single `CARGO_TARGET_DIR` also mixes final binaries from different
-projects and invalidation contexts. Prefer per-project targets. Teams needing
-cross-project compiler reuse can evaluate a compiler cache separately; Waylode
-does not install one or rewrite shell/Cargo configuration. Cargo's newer
+projects and invalidation contexts. Give each concurrent lane its own target
+directory (`<repo>/.gitpulse/scratch/target-<label>`, `CARGO_INCREMENTAL=0` for
+throwaway builds) and remove it when the lane ends; never point two concurrent
+lanes at one target. Waylode does not install a compiler cache, set
+`RUSTC_WRAPPER`, or rewrite shell/Cargo configuration. Cargo's newer
 `build.build-dir` can separate intermediates from final artifacts, but any
 shared-directory policy must use distinct workspace paths and explicit retention.
 See [Cargo build cache](https://doc.rust-lang.org/cargo/reference/build-cache.html).

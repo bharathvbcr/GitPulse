@@ -1,5 +1,7 @@
 import { clamp01 } from "../motion/easing";
 import { getBranchColor } from "./Palette";
+import type { Appearance } from "../ui/color/derive";
+import type { Density } from "../ui/appearance/density";
 import { authorColor, authorIdentity } from "../authors/authorIdentity";
 import {
   buildIncomingEdgeIndex,
@@ -60,16 +62,6 @@ export interface GraphRenderConfig {
  * discs over a light theme.
  */
 export interface GraphTheme {
-  /**
-   * The colour behind the graph, or `null` when the surface is transparent
-   * and the page shows through it.
-   *
-   * One field used to serve two jobs that are only the same job on an opaque
-   * canvas: the colour to paint the surface, and the colour to punch a cutout
-   * with. Over a translucent surface there is no colour that equals "what is
-   * behind", so a colour-matched disc stops being a hole and becomes a dark
-   * blob. `null` routes the cutouts through a real erase instead.
-   */
   background: string | null;
   /** Thin outline that separates a node from its own lane. */
   nodeStroke: string;
@@ -79,6 +71,10 @@ export interface GraphTheme {
   head: string;
   /** Hover feedback and de-emphasised marks. */
   muted: string;
+  /** Appearance for contrast-tuned branch lane palette. */
+  appearance?: Appearance;
+  /** Resolved UI font stack from `--font-sans` / `--gp-font-ui`. */
+  fontFamily?: string;
 }
 
 export type DensityMode = "spacious" | "compact";
@@ -111,6 +107,20 @@ export const DENSITY_CONFIGS: Record<DensityMode, GraphRenderConfig> = {
   },
 };
 
+/** Full 3-step graph geometry matching `Density` (`compact` / `comfortable` / `spacious`). */
+export const GRAPH_DENSITY_CONFIGS: Record<Density, GraphRenderConfig> = {
+  compact: DENSITY_CONFIGS.compact,
+  comfortable: DENSITY_CONFIGS.spacious,
+  spacious: {
+    rowHeight: 42,
+    laneWidth: 34,
+    nodeRadius: 5.5,
+    mergeNodeRadius: 7,
+    lineWidth: 2.5,
+    originX: 22,
+  },
+};
+
 export const DEFAULT_CONFIG: GraphRenderConfig = DENSITY_CONFIGS.spacious;
 
 const OPAQUE_FALLBACK_BACKGROUND = "#0d1117";
@@ -136,11 +146,14 @@ export function themeFromCss(element?: Element | null): GraphTheme {
   if (typeof window === "undefined" || typeof getComputedStyle !== "function") {
     return { ...DEFAULT_THEME };
   }
-  const styles = getComputedStyle(element ?? document.documentElement);
+  const root = element ?? document.documentElement;
+  const styles = getComputedStyle(root);
   const read = (name: string, fallback: string) => {
     const value = styles.getPropertyValue(name).trim();
     return value.length > 0 ? value : fallback;
   };
+  const appearance: Appearance = root.classList?.contains("light") ? "light" : "dark";
+  const fontFamily = read("--gp-font-ui", read("--font-sans", "ui-sans-serif, system-ui, -apple-system, sans-serif"));
   return {
     // `transparent` is how the stylesheet says "the page shows through here",
     // which is the macOS glass case; every other value is a real colour.
@@ -149,6 +162,8 @@ export function themeFromCss(element?: Element | null): GraphTheme {
     selection: read("--accent-color", DEFAULT_THEME.selection),
     head: read("--text-primary", DEFAULT_THEME.head),
     muted: read("--text-muted", DEFAULT_THEME.muted),
+    appearance,
+    fontFamily,
   };
 }
 
@@ -482,13 +497,14 @@ export class GraphRenderer {
     return { ...this.config };
   }
 
-  public setConfig(config: Partial<GraphRenderConfig>): void {
-    this.config = { ...this.config, ...config };
-  }
-
   public setDensity(mode: DensityMode): void {
     this.config = { ...this.config, ...DENSITY_CONFIGS[mode] };
     this.avatarStyle = AVATAR_STYLES[mode];
+  }
+
+  public setGlobalDensity(density: Density): void {
+    this.config = { ...this.config, ...GRAPH_DENSITY_CONFIGS[density] };
+    this.avatarStyle = density === "compact" ? AVATAR_STYLES.compact : AVATAR_STYLES.spacious;
   }
 
   /** The avatar metrics matching the current density (exposed for hit-testing parity). */
@@ -779,8 +795,9 @@ export class GraphRenderer {
         scratchOpenRuns.delete(lane);
       }
 
+      const appearance = theme.appearance ?? "dark";
       for (const run of scratchRuns) {
-        ctx.strokeStyle = getBranchColor(run.colorIndex);
+        ctx.strokeStyle = getBranchColor(run.colorIndex, appearance);
         ctx.beginPath();
         ctx.moveTo(run.x, run.yTop);
         ctx.lineTo(run.x, run.yBottom);
@@ -823,7 +840,7 @@ export class GraphRenderer {
             continue;
           }
 
-          ctx.strokeStyle = getBranchColor(conn.color_index);
+          ctx.strokeStyle = getBranchColor(conn.color_index, theme.appearance ?? "dark");
           ctx.beginPath();
           this.strokeConnector(
             ctx,
@@ -847,7 +864,7 @@ export class GraphRenderer {
       const isHovered = options.hoveredCommitId === row.id;
       if (options.emphasisOnly && !isSelected && !isHead && !isHovered) continue;
       const x = this.getLaneX(row.lane);
-      const color = getBranchColor(row.color_index);
+      const color = getBranchColor(row.color_index, theme.appearance ?? "dark");
       const r = row.is_merge ? mergeNodeRadius : nodeRadius;
       const hoverStrength = clamp01(options.hoverStrength ?? 1);
       const selectionStrength = clamp01(options.selectionStrength ?? 1);
@@ -1046,7 +1063,8 @@ export class GraphRenderer {
 
       if (radius >= 5 && identity.initials) {
         ctx.fillStyle = "#ffffff";
-        ctx.font = `700 ${fontPx}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+        const family = theme.fontFamily ?? "ui-sans-serif, system-ui, -apple-system, sans-serif";
+        ctx.font = `700 ${fontPx}px ${family}`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(identity.initials, x, y + fontPx * 0.05);
@@ -1216,8 +1234,9 @@ export class GraphRenderer {
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
 
+      const appearance = theme.appearance ?? "dark";
       for (const e of edges) {
-        ctx.strokeStyle = getBranchColor(e.colorIndex);
+        ctx.strokeStyle = getBranchColor(e.colorIndex, appearance);
         ctx.beginPath();
         this.strokeConnector(
           ctx,
@@ -1257,7 +1276,7 @@ export class GraphRenderer {
         if (y < -rowHeight || y > viewHeight + rowHeight) continue;
         const r = row.is_merge ? mergeNodeRadius : nodeRadius;
         this.paintNodeCutout(ctx, x, y, r, theme);
-        this.paintNodeBodyAndMarks(ctx, row, x, y, getBranchColor(row.color_index), theme);
+        this.paintNodeBodyAndMarks(ctx, row, x, y, getBranchColor(row.color_index, appearance), theme);
       }
     } finally {
       ctx.restore();

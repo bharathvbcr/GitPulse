@@ -1139,3 +1139,29 @@ fn the_launcher_falls_back_only_on_75_and_passes_every_other_answer_through() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("older than this plugin"));
 }
+
+/// The untrusted note says how to trust the repository in this build: the
+/// `waylode-mcp trust` command on a host with no app, the app on a desktop.
+#[test]
+fn the_untrusted_note_says_how_to_trust_in_this_build() {
+    let root = std::path::Path::new("/srv/checkout");
+    let headless = untrusted_note(true, root);
+    assert!(headless.contains("is not trusted in Waylode"), "{headless}");
+    assert!(
+        headless.contains(
+            "The person who owns this host can run `waylode-mcp trust /srv/checkout` in their \
+             own terminal (an agent must not run it)"
+        ),
+        "{headless}"
+    );
+    assert!(
+        !headless.contains("yourself") && !headless.contains("--yes"),
+        "{headless}"
+    );
+    assert!(!headless.contains("GitPulse"), "{headless}");
+    let desktop = untrusted_note(false, root);
+    assert!(
+        desktop.contains("Open /srv/checkout in Waylode and trust it to have them"),
+        "{desktop}"
+    );
+}

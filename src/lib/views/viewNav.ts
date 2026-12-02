@@ -1,4 +1,4 @@
-import { VIEW_TABS, type ViewTab } from "../repos/persist";
+import { isViewTab, VIEW_TABS, type ViewTab } from "../repos/persist";
 import { REGISTERED_VIEWS } from "./viewRegistry";
 
 export interface ViewNavItem {
@@ -25,6 +25,55 @@ export const VIEW_NAV: readonly ViewNavItem[] = REGISTERED_VIEWS.map((view) => (
 
 export function viewNavTabs(items: readonly ViewNavItem[] = VIEW_NAV): ViewTab[] {
   return items.map((item) => item.id);
+}
+
+/**
+ * Sanitizes a user-preferred header order: keeps valid unique ViewTab ids and
+ * appends any remaining tabs in canonical registry order so every view stays
+ * representable even after upgrades.
+ */
+export function sanitizeViewOrder(value: unknown): ViewTab[] {
+  const ordered: ViewTab[] = [];
+  const seen = new Set<ViewTab>();
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      if (isViewTab(entry) && !seen.has(entry)) {
+        seen.add(entry);
+        ordered.push(entry);
+      }
+    }
+  }
+  for (const tab of VIEW_TABS) {
+    if (!seen.has(tab)) {
+      seen.add(tab);
+      ordered.push(tab);
+    }
+  }
+  return ordered;
+}
+
+/** Orders `items` according to `order`, appending unmentioned items in input order. */
+export function orderedViewNav(
+  order?: readonly ViewTab[],
+  items: readonly ViewNavItem[] = VIEW_NAV,
+): ViewNavItem[] {
+  if (!order || order.length === 0) return [...items];
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const result: ViewNavItem[] = [];
+  const placed = new Set<ViewTab>();
+  for (const id of order) {
+    const item = byId.get(id);
+    if (item && !placed.has(id)) {
+      placed.add(id);
+      result.push(item);
+    }
+  }
+  for (const item of items) {
+    if (!placed.has(item.id)) {
+      result.push(item);
+    }
+  }
+  return result;
 }
 
 /** True when the header lists every registered view exactly once. */

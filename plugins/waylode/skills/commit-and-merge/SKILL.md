@@ -1,6 +1,7 @@
 ---
 name: commit-and-merge
-description: Commit the finished work in a repository's worktrees and merge the verified branches into its default branch, while keeping every locked-in branch in place. Locked-in means a locked worktree, a branch a live agent holds, a protected or archive name, or the repository's own list (git config gitpulse.lockedBranch, such as labs/**). A locked-in branch may be merged once it verifies, but is never deleted, rewritten or committed into. Use when asked to "commit and merge the branches", "merge everything into main", "land the lanes", or "merge but keep my locked branches". It never pushes and never deletes a remote branch.
+description: Commit finished worktree changes by path, verify branches against the repository gate, and land them into the default branch via LandQueue while preserving locked-in branches. Never pushes, never deletes remote or locked-in branches, and never commits into live sessions.
+argument-hint: "[--branch <name> | --dry-run]"
 license: MIT
 compatibility: git 2.43+ (merge-tree --write-tree, merge-file --object-id), waylode-mcp on PATH, a repository trusted in Waylode, and the repository's own gate toolchain.
 metadata:
@@ -19,7 +20,7 @@ Commit what is finished, verify it, and merge it into the default branch. Locked
 - remove a worktree lock it did not create;
 - kill a process.
 
-The `waylode:wrap-up` skill runs this procedure as one of its steps. The `waylode:merge-prs` skill covers pull requests on the remote.
+The `waylode:wrap-up` skill runs this procedure as one of its steps. The `waylode:merge-prs` skill covers pull requests on the remote. The `waylode:worktrees` skill covers standalone branch, checkpoint, and stack operations.
 
 Pass the absolute `repo_path` on every `waylode_*` and `devmap_*` call.
 
@@ -48,7 +49,7 @@ Otherwise ask.
 **The full gate.** Take the first of these that names one, and say which source you used:
 1. `gitpulse.gate`.
 2. The repository's own instructions (`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`) naming the command that must pass before merging.
-3. A local CI script: package.json `ci:local`, `ci` or `verify`; a Makefile or justfile `ci`, `verify` or `check` target; `./verify.sh`.
+3. A local CI script: `package.json` `ci:local`, `ci` or `verify`; a `Makefile` or `justfile` `ci`, `verify` or `check` target; `./verify.sh`.
 4. The steps the CI workflow runs for the default branch.
 
 If none, or more than one, fits, ask the owner. Never invent a gate. Running the tests you guess are relevant is not running the gate.
@@ -105,17 +106,34 @@ A branch is **locked-in** when any of these is true:
 
 ## Before you start
 
-1. **Orient.** Call `waylode_insights` and `waylode_sessions`. Check each facet's `ok`: a facet that could not scan has not come back clean.
-2. **Cross-process serialization.** Waylode's Rust engine (`waylode_worktree_merge`, `waylode-worktree merge`, and `LandQueue`) automatically serializes ref and checkout mutations across processes via a kernel-released `flock` at `"$(git rev-parse --path-format=absolute --git-common-dir)/gitpulse/mutation.lock"`, and coordinates hot-file conflict resolution via sorted-path SQLite WAL FIFO tickets (`<common>/gitpulse/land_tickets.sqlite`).
-   - **When a calling skill** (`waylode:wrap-up`, `waylode:merge-prs`) coordinates a multi-step external gate run, keep its outer coordinator lock if used; otherwise do **not** create a manual `mkdir .../merge-train.lock` directory just to invoke `waylode_worktree_merge` or `LandQueue` (directory locks leak on `SIGKILL`, whereas `mutation.lock` auto-releases on crash).
-   - **Look for an integrator operating outside Waylode's engine:**
+1. **Orient.** Call `waylode_insights`, `waylode_sessions`, `waylode_worktree_radar`, and `waylode_land_proposals` (`action: "list"`). Check each facet's `ok`: a facet that could not scan has not come back clean.
+2. **Two-layer integration locking.**
+   - **Layer 1 — Engine mutation lock (automatic):** Waylode's Rust engine (`waylode_worktree_merge` and `waylode_worktree_merge_batch`) automatically serializes ref and checkout mutations across processes via a kernel-released `flock` at `"$(git rev-parse --path-format=absolute --git-common-dir)/gitpulse/mutation.lock"`, and coordinates hot-file conflicts via sorted-path SQLite WAL FIFO tickets (`<common>/gitpulse/land_tickets.sqlite`). Never create a directory lock just to make a single `waylode_worktree_merge` call.
+   - **Layer 2 — Coordinator run lock (multi-step gate/merge runs):** Multi-step workflows (`waylode:commit-and-merge`, `waylode:merge-train`, `waylode:merge-prs`, `waylode:wrap-up`) serialize the integration worktree and gate runs using an atomic lock directory at:
+     ```sh
+     COMMON="$(git rev-parse --path-format=absolute --git-common-dir)"
+     LOCK_DIR="$COMMON/gitpulse/coordinator.lock"
+     ```
+     - **If a calling skill already holds `coordinator.lock`** (for example, `waylode:wrap-up` calling `commit-and-merge`, `merge-train`, or `merge-prs`), skip acquiring it and do **not** remove it on exit — the caller owns its lifetime.
+     - **Otherwise acquire it atomically:**
+       ```sh
+       mkdir -p "$COMMON/gitpulse"
+       if mkdir "$LOCK_DIR" 2>/dev/null; then
+         printf 'pid=%s\nskill=commit-and-merge\nstarted=%s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$LOCK_DIR/owner"
+       fi
+       ```
+     - **If `mkdir` fails:** read `"$LOCK_DIR/owner"`.
+       - If the recorded `pid` is alive (`kill -0 <pid>` succeeds) or matches a live peer in `waylode_agent_peers`, message that integrator (`waylode_agent_send`) and stop until they finish.
+       - If `kill -0 <pid>` fails (or a legacy `merge-train.lock` directory is present with a dead PID), report the stale lock to the owner; never delete a lock you did not create without the owner's yes.
+     - **Always release your own lock on every exit path** (`rm -f "$LOCK_DIR/owner" && rmdir "$LOCK_DIR"`).
+   - **Look for an integrator operating outside the lock:**
      - entries in the default branch's reflog from the last few hours that this session did not make;
      - an integration branch (`train/*`, `integrat*`) whose tip moved in the last hour;
      - peers that `waylode_agent_peers` (or, in Claude Code, `ListAgents`) name as integrating.
 
      Message each one (`waylode_agent_send`) and agree on one integrator before doing anything.
-3. **Check host load and disk.** Follow the `waylode:load` skill. Free disk must be at least `gitpulse.gateDiskGb`.
-4. **Resolve.** Settle the default branch, the gate and the locked-in list, as above.
+3. **Check host load and disk.** Follow the `waylode:load` skill (`waylode_host_load`). Free disk must be at least `gitpulse.gateDiskGb`.
+4. **Resolve.** Settle the default branch, the gate, and the locked-in list, as above. Also run `waylode_stack_info` so stacked branches are ordered bottom-up.
 
 ## 1. Inventory
 
@@ -124,8 +142,10 @@ For every local branch and every worktree, record:
 - the age of its tip;
 - its uncommitted file count;
 - its locked-in reasons;
-- the status of any card that names it;
-- whether its tip has landed: `waylode_landed` with `commit: <tip>` and `base: <default>`. That check also recognises squash and rebase merges.
+- the status of any card that names it (`waylode_list_tasks`);
+- stack parent/children from `waylode_stack_info`;
+- pending land proposals from `waylode_land_proposals` (`action: "list"`);
+- whether its tip has landed: `waylode_landed` with `commit: <tip>` and `base: <default>` (recognises squash and rebase merges).
 
 Put each branch in the **first** class that fits:
 
@@ -135,7 +155,7 @@ Put each branch in the **first** class that fits:
 | unstarted | 0 ahead, and no commit was ever made on it: `git reflog show refs/heads/<branch>` has exactly one entry, its creation. Count the entries rather than reading the message: a branch made with `git update-ref` has an empty one. If there is no reflog at all, it is unknown: keep it. A lane that has not begun is never landed and never pruned. |
 | landed | `waylode_landed` says `landed: true`, and the branch did carry commits of its own. Nothing to merge. |
 | candidate | Ahead and not deferred. |
-| deferred | A live holder is still working, it conflicts, or it touches files a sibling lane holds (`waylode_collision_risk`). Record the reason. |
+| deferred | A live holder is still working, it is `blocked` or `needs_input`, it conflicts (`waylode_merge_conflicts`), or it touches files a sibling lane holds (`waylode_collision_risk`). Record the reason. |
 
 ## 2. Commit
 
@@ -145,14 +165,15 @@ Put each branch in the **first** class that fits:
 - none of its changed files was modified in the last 15 minutes. A session the tools cannot see may still be writing.
 
 **Everywhere else:**
-- For a worktree a session holds, ask that session to commit (`waylode_agent_send` or `waylode_worktree_send_message`) and wait for its reply. Never commit for it.
+- For a worktree a live session holds, ask that session to commit (`waylode_agent_send` or `waylode_worktree_send_message`) and wait for its reply. Never commit for it.
+- For a dirty worktree whose session stopped mid-turn or is blocked, inspect `waylode_turn_checkpoints` to see the last checkpointed state, report the dirty files to the owner, and keep the branch deferred until the owner decides.
 - For a worktree with recent changes and no visible holder, ask the owner.
 - The default branch's own checkout: never commit there. The owner may name files to commit there, and then you commit only those, by path.
 
 **In each worktree you commit in:**
 1. Read `git status --porcelain=v1 -z` and the diff. Group the changes by concern: one coherent concern per commit.
-2. Stage by path only: `git add -- <paths>`.
-   - Never `git add -A`, `git add .` or `git add -u`. A worktree can carry another session's files.
+2. Commit by explicit path using `waylode_worktree_commit` (`worktree_path`, `paths: [...]`, `message`, `allow_secrets: false`) — or `git add -- <paths>` + `git commit`.
+   - Never pass `stage_all: true` (`git add -A`, `git add .`, or `git add -u`) on a worktree that may carry another session's or untracked files.
    - Never stage `.env*`, keys, credentials, or build output. Leave untracked files that look generated or secret where they are, and list them in the report.
 3. Run the repository's quick checks for what changed (format, type check, the touched tests) before committing.
 4. Write the message in the repository's own style (read `git log`): what changed and why.
@@ -161,69 +182,64 @@ Put each branch in the **first** class that fits:
 ## 3. Plan, then get one yes
 
 Show a table with one row per branch:
-- branch;
+- branch (and stack parent if stacked);
 - ahead and behind;
 - class;
 - locked-in reasons;
 - the pinned commit (the tip sha now);
+- any pending land proposal (`waylode_land_proposals`);
 - the proposed order.
 
 Order the candidates:
-- a branch that contains another goes after it;
+- a branch that contains or stacks on another goes after its parent (`waylode_stack_info`);
 - otherwise the smallest and cleanest go first.
 
 Locked-in candidates get their own group. Wait for the owner's yes, and take the plan as they edit it. Nothing merges without it.
 
 ## 4. Verify
 
-- **Pre-check every merge** against what the integration branch holds now: `git merge-tree --write-tree --name-only --messages HEAD <sha>`. On a conflict, leave that branch out and record why. Never resolve conflicts in a branch you don't own.
+- **Pre-check conflicts:** Run `waylode_merge_conflicts` across the candidate branches against the default branch, and confirm sequentially against what the integration branch holds now via `git merge-tree --write-tree --name-only --messages HEAD <sha>`. On a conflict, leave that branch out and record why. Never resolve conflicts in a branch you don't own.
+- **Check provenance:** Call `waylode_provenance` on the candidate commits/paths to confirm who authored what and whether any file carries unexpected cross-lane attribution.
 - **Gate the candidates:**
-  - **Two or more:** run them through the `waylode:merge-train` skill with this batch. You already hold its lock, so skip its lock step.
+  - **Two or more:** run them through the `waylode:merge-train` skill with this batch. You already hold `coordinator.lock`, so `merge-train` skips acquiring/releasing it.
   - **One:** in the integration worktree, merge the pinned commit onto the default branch's tip with `git merge --no-ff --no-edit <sha>`. Then run the full gate there and compare it with a base run of the default branch, using merge-train's compare and confirm steps.
-- **Review each candidate's diff** (`<merge-base>..<sha>`) with the strongest model the host has. In Claude Code that is an `Agent` with `model: "opus"`. Give the reviewer the brief, the branch's card if it has one, and `devmap_impact` on the symbols the diff changes. Ask for correctness bugs, regressions, and tests that would not fail without the change.
-- **Record the verified result:** the commit, and its tree from `git rev-parse <commit>^{tree}`. Waylode's verification gate and `LandQueue` compare `^{tree}` equality (and verified lands best-effort advance `refs/gitpulse/green/<default>` monotonically via CAS).
-- **A branch that regresses** or fails review is not merged. Report its failing tests or findings. This skill never deletes it; `waylode:wrap-up` decides that.
+- **Review each candidate's diff** (`<merge-base>..<sha>`) with the strongest model the host has (in Claude Code, an `Agent` with `model: "opus"`; on other hosts, the strongest review model or subagent). Give the reviewer the brief, `waylode_provenance`, the branch's card if it has one, and `devmap_impact` on the symbols the diff changes. Ask for correctness bugs, regressions, and tests that would not fail without the change.
+- **Record the verified result:** the commit, its tree (`git rev-parse <commit>^{tree}`), and any land proposal decision via `waylode_land_proposals` (`action: "decide"` with `candidate_tree_oid` and `verified_tree_oid`). Waylode's verification gate and `LandQueue` compare `^{tree}` equality and best-effort advance `refs/gitpulse/green/<default>` monotonically via CAS.
+- **A branch that regresses** or fails review is not merged. Report its failing tests or findings (and `action: "drop"` its stale proposal if one existed). This skill never deletes the branch; `waylode:wrap-up` decides that.
 
 ## 5. Land
 
-1. **Primary path — Rust `LandQueue` & `merge_tree::land` (`waylode_worktree_merge` / `waylode-worktree merge`):**
-   - Prefer Waylode's Rust landing engine over manual plumbing. It handles:
-     - **Batched single-quarantine landing (`LandQueue`):** coalesces concurrent lands (`10ms` window, AIMD sizing) into one `ObjectQuarantine` + one `git pack-objects` migration + one atomic CAS `update-ref`, isolating conflicting lanes without losing clean lanes (`CompleteEarly` safety proof, `split_dependents`, and sequential solo fallback on hook rejection).
-     - **Idempotent land identity (`land_identities`):** persists `(target_ref, source_oid) -> landed_oid` in `.devcouncil/ledger.sqlite` with `revertOf` (including revert-of-revert) awareness so retried lands return `AlreadyLanded` cleanly.
-     - **Cross-process `mutation.lock` & disjoint-dirty advancement:** under `<common>/gitpulse/mutation.lock` (`flock`), `merge_tree::land` moves `refs/heads/<default>` by CAS and advances every checkout holding `<default>` via `git read-tree -m -u` — allowing strictly disjoint uncommitted/staged/untracked edits to remain untouched while failing closed on all 5 data-loss guards (APFS case-folding, `symlink_metadata == NotFound` for added/type-changed paths including gitignored files, `160000` gitlink refusal, untruncated dirty scan, per-holder `repo_op`/`index.lock` checks, and `pre_cached_digest` CAS rollback).
-     - **Verified green pointer:** when verified in pooled CoW scratch (`<common>/gitpulse/verify-scratch/`), best-effort advances `refs/gitpulse/green/<default>` without failing an already-landed merge.
-2. **If `waylode_worktree_merge` is unavailable or `refs/heads/<default>` moved since the verified run:**
+Choose the Waylode landing tool matching your batch size — both default to preserving worktrees (`remove_worktree(s): false`) and refuse to delete locked or `archive/**` branches while saving backup refs under `refs/gitpulse/backups/<branch>-<ts>`:
+
+1. **Multi-branch batch (2+ candidates) — `waylode_worktree_merge_batch` (`LandQueue`):**
+   - Pass `lanes: [{ branch, worktree_path?, source_oid: <pinned sha>, squash: false, commit_message?, hot_files?, verify_in_scratch? }]`, `target_branch: <default>`, and `remove_worktrees: false`. `verify_in_scratch: true` only checks the candidate out in a scratch worktree; it runs no command, so the landing is not verified and `refs/gitpulse/green/<target>` is not advanced (read each lane's `green_ref_note`, which also names a cold-scratch fallback). Verify with your own gate run first.
+   - `LandQueue` coalesces the batch into one `ObjectQuarantine` + one `git pack-objects` migration + one atomic CAS `update-ref`, isolating conflicting lanes without losing clean lanes (`CompleteEarly` safety proof, `split_dependents`, and sequential solo fallback on hook rejection).
+   - Inspect `landed_count`, `failed_count`, and per-lane `outcomes` (`landed`, `already_landed`, `conflict`, `held`, `failed`).
+2. **Single branch — `waylode_worktree_merge`:**
+   - Pass `branch`, `target_branch: <default>`, `squash: false`, and `remove_worktree: false` (keeps the worktree and branch intact until Step 6 verifies and backs up).
+   - Guards `gitpulse.lockedBranch` and `archive/**` automatically and writes a backup ref (`refs/gitpulse/backups/<branch>-<ts>`) before any destructive ref move.
+   - Both tools serialize under `<common>/gitpulse/mutation.lock` (`flock`), record `land_identities` (`(target_ref, source_oid) -> landed_oid`, `revertOf`-aware) in `.devcouncil/ledger.sqlite`, and advance checkouts holding `<default>` via `git read-tree -m -u` while preserving strictly disjoint uncommitted edits and failing closed on all 5 data-loss guards (APFS case-folding, existing/ignored destination paths, `160000` gitlinks, untruncated dirty scan, per-holder `index.lock`/repo-op checks, and `pre_cached_digest` rollback).
+3. **Restack remaining stacked children (optional, non-locked only):**
+   - If a lower branch in a stack landed and an unmerged, non-locked child branch was stacked on it (`waylode_stack_info`), ask the owner before calling `waylode_stack_restack` (`branch`, `onto: <default>`, `fork_point: <old parent tip>`) so the upper branch replays cleanly onto the new default tip without rewriting locked branches.
+4. **If `waylode_worktree_merge` / `waylode_worktree_merge_batch` is unavailable or `refs/heads/<default>` moved since verification:**
    - Re-verify if `git rev-parse <new>^{tree}` differs from the verified tree.
-   - If landing manually without `LandQueue`:
+   - Manual fallback without `LandQueue`:
      - **Checked out nowhere:** `git update-ref refs/heads/<default> <new> <old>`.
      - **Checked out in a clean or strictly disjoint-dirty worktree:** `git merge --ff-only <new>` in that worktree.
-3. **If git or `merge_tree::land` refuses** because dirty files overlap the landing (`HeldReason::CheckoutDirty`), stop. Show the owner the overlapping paths and whose session holds them. Land only after the holder commits, or after the owner explicitly approves an emergency manual three-way landing.
+5. **If git or `merge_tree::land` refuses** because dirty files overlap the landing (`HeldReason::CheckoutDirty`), stop. Show the owner the overlapping paths and whose session holds them. Land only after the holder commits, or after the owner explicitly approves an emergency manual three-way landing.
 
-   **Emergency / Manual Fallback Only — Three-way landing (`git merge-file`):** Use this manual procedure *only* as an emergency fallback when `waylode_worktree_merge` / `LandQueue` refuses an overlapping dirty file and the owner explicitly approves merging their uncommitted edit in place. Run it in the checkout that has the default branch, with `<old>` as its current tip. Give git every path with `--literal-pathspecs`, so a name like `docs/[x].md` cannot also match `docs/x.md`.
-   1. **List both sides.** The dirty paths: `git status --porcelain=v1 -z -uall --no-renames`, which includes untracked files. The landed paths: `git diff --no-renames --raw -z <old> <new>`, which also gives each path's old and new mode.
-   2. **Refuse** unless every overlap is a regular file that both sides modified and nothing staged. Refuse if:
-      - an overlapping path has staged changes (`git diff --cached --no-renames --name-only -z`);
-      - the landing adds, deletes or changes the type or mode of an overlapping path;
-      - either side of an overlap is a symlink or a submodule (mode `120000` or `160000`);
-      - a path the landing adds already exists on disk as a file, a directory or a symlink, even an ignored or dangling one (`test -e <path> || test -L <path>`);
-      - a dirty path and a landed path differ but one is a directory prefix of the other (`foo` and `foo/bar`).
-   3. **Save every dirty file** as a blob with `git hash-object -w -- <path>`, and keep the list. It proves later that nothing else changed, and it is what you restore from.
-   4. **Merge each overlapping file** into a temporary file. Never merge in place, because a conflict writes markers into the holder's file:
-      ```sh
-      git merge-file -p --object-id <saved blob> <old>:<path> <new>:<path> > <tmp>
-      ```
-      A non-zero exit is a conflict: delete the temp files and stop.
-   5. **Check, then write.** Each overlapping file must still hash to its saved blob. Then copy each temp file into it with `cat <tmp> > <path>`, which keeps the file's mode, and delete the temp file.
-   6. **Write the other landed paths** with `git --literal-pathspecs restore --source=<new> --worktree -- <paths>`. It creates added files, removes deleted ones, and sets modes and symlinks, none of which `git show` does.
-   7. **Move the ref last,** with the compare-and-swap. If it fails, someone else moved the branch. Put every file back and stop:
-      - the merged files with `git cat-file blob <saved blob> > <path>`;
-      - the paths the landing added, which `<old>` does not have, with `git --literal-pathspecs clean -f -- <paths>` (`restore` refuses a path missing from its source, and then restores nothing);
-      - the rest with `git --literal-pathspecs restore --source=<old> --worktree -- <paths>`.
-   8. **Line up the index** with `git --literal-pathspecs reset -q -- <every landed path>`. Otherwise the holder's next commit would revert the landing.
-   9. **Prove it.** Every dirty file outside the landing still hashes to its saved blob, and `git status` lists only the holder's own changes.
+   **Emergency / Manual Fallback Only — Three-way landing (`git merge-file`):** Use *only* when `waylode_worktree_merge` / `LandQueue` refuses an overlapping dirty file and the owner explicitly approves merging uncommitted edits in place. Run in the `<default>` checkout from tip `<old>`, passing `--literal-pathspecs` everywhere:
+   1. List dirty paths (`git status --porcelain=v1 -z -uall --no-renames`) and landed paths (`git diff --no-renames --raw -z <old> <new>`).
+   2. Refuse unless every overlap is a regular file modified on both sides with nothing staged (`git diff --cached --no-renames --name-only -z`), no type/mode/symlink/submodule (`120000`/`160000`) change, no existing/ignored file at a newly added path (`test -e <path> || test -L <path>`), and no file/directory prefix collision.
+   3. Save every dirty file as a blob (`git hash-object -w -- <path>`).
+   4. Merge each overlap into a temp file (never in place): `git merge-file -p --object-id <saved blob> <old>:<path> <new>:<path> > <tmp>`. Non-zero exit = conflict: delete temps and stop.
+   5. Re-verify each overlapping file still hashes to its saved blob, write `cat <tmp> > <path>` (preserving mode), and remove `<tmp>`.
+   6. Write remaining landed paths via `git --literal-pathspecs restore --source=<new> --worktree -- <paths>`.
+   7. Move the ref last by CAS (`git update-ref refs/heads/<default> <new> <old>`). If CAS fails, restore merged files from saved blobs, clean newly added paths (`git --literal-pathspecs clean -f -- <added>`), restore the rest from `<old>`, and stop.
+   8. Align the index (`git --literal-pathspecs reset -q -- <landed paths>`) and verify every untouched dirty file still matches its saved blob.
 
-   This is the one place this skill moves a ref that another worktree has checked out. It needs the owner's yes every time.
-4. **Never push.** Say that the default branch moved locally, and by how many commits.
+   This requires the owner's explicit yes every time.
+6. **Never push.** Say that the default branch moved locally, and by how many commits.
 
 ## 6. Tidy what this run merged
 
@@ -243,10 +259,11 @@ Locked-in branches stay, merged or not.
 Write `commit-and-merge-<stamp>.md` to `"$(git rev-parse --path-format=absolute --git-common-dir)/gitpulse/reports/"`. Never write it into a tracked path of the main checkout. It holds:
 - the commits made, with their worktrees;
 - the plan as approved;
-- what merged, with the default branch's old and new tip;
+- what merged (and whether via `waylode_worktree_merge_batch` or `waylode_worktree_merge`), with the default branch's old and new tip;
+- any stacked branches restacked via `waylode_stack_restack`;
 - what was deferred or left out, and why;
 - the locked-in branches, each with its reason;
 - the backups and deletions;
 - each check that was not run, and why.
 
-Then remove the lock, and tell the owner the same in a few lines.
+Release `coordinator.lock` (unless a calling skill holds it), and tell the owner the same in a few lines.

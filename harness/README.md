@@ -560,6 +560,14 @@ so padding cannot pass for content; under 2.5px hidden it skips as undecidable.
 A failing storm prints its seed. Replay it on the dev server with
 `/harness/scroll-cue.html?seed=<n>&ops=<n>`.
 
+## Agent prompt box
+
+`bun run test:browser -- --harness agent-composer` mounts `AgentComposer` with a
+recording session and drives it by key: Return and ⌘Return send, Shift/Option+
+Return keep the newline, Return during input-method composition sends nothing,
+Escape leaves, a blank prompt is refused, a refused send keeps the text, a
+half-delivered one clears it, a send in flight is not repeated, an edit made
+meanwhile survives, and forty lines scroll inside the box without growing it.
 
 ## `appearance.html` — Settings -> Appearance against the real stylesheet
 

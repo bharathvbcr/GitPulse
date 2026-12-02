@@ -1,8 +1,9 @@
 ---
 name: insights
-description: Read Waylode repository insights over MCP — worktrees, agent sessions, uncommitted changes, overlapping dirty files, ledger verdicts, and code-graph availability. Use when an agent needs a honest snapshot of a checkout before editing, when multiple worktrees or coding agents are in flight, or when the user asks what is happening in a Waylode-managed repo.
+description: Read Waylode repository insights over MCP — worktrees, live agent sessions, uncommitted changes, collision radar, ledger verdicts, code intelligence, and MCP prompts. Use before editing a checkout, when parallel agents are in flight, or when asked what is happening in a Waylode-managed repo.
+argument-hint: "[status | sessions | collisions | changes]"
 license: MIT
-compatibility: Requires the waylode-mcp binary on PATH and an absolute git repository path.
+compatibility: Requires waylode-mcp on PATH and an absolute git repository path.
 metadata:
   mcp-protocol: "2026-07-28"
   agent-plugins: "1.0.0"
@@ -10,85 +11,129 @@ metadata:
 
 # Waylode insights
 
-Waylode's MCP read tools (`waylode_insights`, `waylode_sessions`, `waylode_status`, `waylode_ledger_events`, `waylode_worktree_inbox`, `waylode_worktree_radar`, and the rest of the `readOnlyHint: true` set) never touch git or task state: they create and migrate nothing. Writes on the server are restricted to five task-board tools (`waylode_add_task`, `waylode_import_tasks`, `waylode_complete_task`, `waylode_delete_task`, `waylode_merge_tasks`) and nine repository-trust-gated worktree lifecycle and coordination tools (`waylode_worktree_create`, `waylode_worktree_switch`, `waylode_worktree_isolate`, `waylode_worktree_overlay_sync`, `waylode_worktree_claim`, `waylode_worktree_release`, `waylode_worktree_send_message`, `waylode_worktree_merge`, `waylode_worktree_prune`), with git mutations additionally gated through `harness::guard_command`.
+Waylode's `waylode-mcp` server exposes **86 canonical tools** (**74 `waylode_*`** + **12 `devmap_*`**) and **4 MCP Prompts** (**46** read-only tools with `readOnlyHint: true`, and **40** mutating tools — **33** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 12 embedded `devmap_*` tools and expose only the **74 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
 
-It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process DevMap). Policy and agent hosting go through **Manvi**, not this server.
+Read-only tools never touch git or task state: they create and migrate nothing. All mutating and destructive tools except the host-wide `waylode_awake_session` require the repository to be **trusted** in Waylode, and git mutations additionally run through `harness::guard_command`. `waylode_awake_session` has no repository to trust; instead it is refused until the person turns on the `awake` tool family (`"mcp": {"awake": true}` in `tools.json`), which starts off. Read-only tools also answer a repository that is *inert* (its own Git setup runs no program), except the agent-to-agent reads (`waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`) and the task board's reads (`waylode_list_tasks`, `waylode_get_task`), which need trust. A trust refusal (`REPOSITORY_TRUST_REQUIRED` or `untrusted_repository`) is the person's step: relay its text, do not retry, and never run `waylode-mcp trust` yourself. Destructive tools (`waylode_delete_task`, `waylode_merge_tasks`, `waylode_worktree_prune`, `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_checkpoint_restore`, `waylode_session_teardown`) are marked `destructiveHint: true`.
+
+It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process DevMap). Policy and managed agent hosting go through **Manvi**, not this server.
 
 ## Before you edit
 
-1. Call `waylode_insights` with the absolute `repo_path`.
+1. Call `waylode_insights` with the absolute `repo_path` (or invoke the `waylode_preflight` / `waylode_session_brief` MCP prompt).
 2. Read every facet's `ok` / `error` / `available` field. An empty list with `ok: false` means the check did not run — not that the repository is clean.
-3. If `collisions.overlapping_files > 0`, or `collisions.unscanned_worktrees > 0`, or `collisions.shared_worktree_files > 0`, call `waylode_collision_risk` and `waylode_change_context` for the worktree you are about to touch.
+3. If `collisions.overlapping_files > 0`, `collisions.unscanned_worktrees > 0`, or `collisions.shared_worktree_files > 0`, call `waylode_collision_risk` and `waylode_change_context` for the worktree you are about to touch.
 4. Prefer `waylode_change_context` over guessing the branch, dirty files, or parked merge/rebase of a worktree.
 
-## Tool map
+## Complete tool and prompt map
+
+### Repository insights, collisions, and history (read-only)
 
 | Tool | When |
 | --- | --- |
-| `waylode_insights` | First look at a repo |
-| `waylode_sessions` | Who is running here, which session is me (`is_caller`), `run_id`, and live `state` (`working`/`blocked`/`done`/`idle`/`unknown`) without spawning git |
-| `waylode_change_context` | About to edit one worktree |
-| `waylode_collision_risk` | Parallel agents or several worktrees |
-| `waylode_active_changes` | Need the file list, not just counts |
-| `waylode_merge_conflicts` | Whether the worktrees' committed work would merge, pair by pair (`clean`, `conflict` with paths, `unknown` with a reason; detached worktrees included). Read-only: the merge runs in an object quarantine deleted afterwards. `ok: false` with `truncated` above 64 pairs: the counts are a floor |
-| `waylode_status` | Narrower status (ledger + worktrees + codeintel) |
+| `waylode_insights` | First look at a repo: worktrees, agents, collisions, ledger, and code-graph health |
+| `waylode_sessions` | Live sessions (`is_caller`, `run_id`, `tree`, `task_id`, `state`: `working`/`blocked`/`done`/`idle`/`unknown`, `state_source`, `state_age_s`) without spawning git |
+| `waylode_change_context` | Inspect one worktree's branch, dirty files, and parked merge/rebase before editing |
+| `waylode_collision_risk` | Overlapping dirty files across worktrees and shared checkouts (`path` for single-file pre-edit checks) |
+| `waylode_active_changes` | Detailed uncommitted file list across worktrees |
+| `waylode_merge_conflicts` | Pairwise ODB-quarantined conflict matrix (`clean`, `conflict` with paths, `unknown`; `truncated` above 64 pairs) |
+| `waylode_status` | Narrower status snapshot (ledger + worktrees + codeintel) |
 | `waylode_ledger_events` | Policy verdicts and recorded mutations |
-| `waylode_turn_checkpoints` | This worktree's turn checkpoints (files at each agent turn boundary, when the person enabled `turn_checkpoints`): the list, or with `id` a bounded patch. A checkpoint with `omissions.untracked_omitted` above 0 is partial. Read-only; nothing is restored |
-| `waylode_task_view` | DevCouncil tasks and leases, when a store exists |
-| `waylode_codeintel_*` | Symbol search, impact, dependencies, trace, dead symbols |
-| `devmap_*` (12 tools: `status`, `search`, `dependencies`, `impact`, `trace`, `neighbors`, `dead_symbols`, `clones`, `preview`, `explore`, `affected_tests`, `ask_evidence`) | The same code graph under DevMap's own tool names, for parity with the standalone `devmap mcp` server; pass `repo_path` on every call |
-| `waylode_worktree_inbox`, `waylode_worktree_radar` | Read-only (`readOnlyHint: true`) parallel-agent coordination: read direct/broadcast lane messages since `since_seq`, or run the 3-layer collision radar (file/symbol claims + 1-hop CSR call-graph neighbor hazards + quarantined `git merge-tree`) |
-| `waylode_worktree_create`, `waylode_worktree_switch`, `waylode_worktree_isolate`, `waylode_worktree_overlay_sync`, `waylode_worktree_claim`, `waylode_worktree_release`, `waylode_worktree_send_message`, `waylode_worktree_merge`, `waylode_worktree_prune` | Repository-trust- and harness-gated worktree lifecycle, zero-copy DevMap delta overlay compilation, `<git-common-dir>/gitpulse/lanes/` claim/message coordination, ODB-quarantined merge, and 6-point-verified worktree pruning |
-| `waylode_add_task`, `waylode_import_tasks`, `waylode_complete_task`, `waylode_merge_tasks`, `waylode_delete_task` | Repository-trust-gated task-board writes (see the `waylode:tasks` skill) |
-| `waylode_browser_open` | Show the person a local dev server's page: asks the running Waylode (macOS) to open a Browser session on a loopback URL (`localhost`, `127.0.0.0/8`, `[::1]`) in a trusted repository's terminal dock, reusing and reloading a session already on that address. Brings Waylode and the repository forward. Opens only — it cannot read, drive or close the page. Fails when Waylode is not running or predates browser sessions |
-| `waylode_terminal_spawn`, `waylode_terminal_exec`, `waylode_terminal_wait`, `waylode_terminal_read`, `waylode_terminal_send`, `waylode_terminal_close`, `waylode_terminal_list`, `waylode_terminal_open_file` | Scoped child terminal orchestration and right-hand split-pane file preview inside a running Waylode window (macOS), using `WAYLODE_TERMINAL_SESSION` + `WAYLODE_SESSION_TOKEN` inside a Waylode PTY or caller-scoped standalone identity (plus opt-in read-only repository shell inspection via `allow_agent_shell_reads`; see the `waylode:terminal` skill) |
-| `waylode_provenance` | Verification freshness for a commit, and where it sits relative to the base (`landed_on_base`, `ahead`, `behind`). `verified` is true only for a note recording a pass of the whole suite, and `confidence` is null whenever it is false: no note, or a note recording a failure, an affected-tests-only pass (`passed-affected`) or an unrecognised verdict (read `verification.verdict` for which); a verification does not survive a rewrite |
-| `waylode_landed` | Whether a commit's work reached a base, and how (`ff`, `merge`, `squash`, `rebase`, `tree`). `false` only when absence is provable, otherwise null with a `reason` code; `reverted` from a revert commit by ancestry; `landed_at` from the base branch's reflog. Refuses in a partial clone. Writes nothing (the content check runs in a quarantined object directory) |
+| `waylode_provenance` | Verification freshness for a commit (`verified`, `confidence`, `verification.verdict`, `landed_on_base`, `ahead`, `behind`) |
+| `waylode_landed` | Whether a commit reached a base (`ff`, `merge`, `squash`, `rebase`, `tree`, `reverted`, `landed_at`) |
+| `waylode_turn_checkpoints` | Read-only list of per-turn worktree snapshots or bounded patch by `id` |
+| `waylode_host_load` | Host load tier, binding resource, `defer_background`, `recommended_max_workers`, and governor relief state (see `waylode:load`) |
+| `waylode_awake_status` | Host-wide Keep Awake state (macOS): session, lid/battery/thermal readings, sudoers and LaunchAgent backstop readiness, waiting audio outputs, throttled browsers; `repo_path` optional and ignored |
+| `waylode_campaign_audit` | Multi-lane campaign health, convergence, and stalled-lane audit (see `waylode:worktrees`) |
+
+### Code intelligence (`waylode_codeintel_*` & embedded `devmap_*`)
+
+| Tool | When |
+| --- | --- |
+| `waylode_codeintel_search`, `waylode_codeintel_impact`, `waylode_codeintel_dependencies`, `waylode_codeintel_trace`, `waylode_codeintel_dead_symbols`, `waylode_codeintel_suspects`, `waylode_codeintel_blast` | In-process DevMap symbol search, callers/impact, dependencies, shortest call trace, dead symbols, regression suspects, and change-set blast radius |
+| `devmap_status`, `devmap_search`, `devmap_dependencies`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_clones`, `devmap_preview`, `devmap_explore`, `devmap_affected_tests`, `devmap_ask_evidence` | Embedded DevMap parity (12 tools: suppressed when `WAYLODE_MCP_NO_DEVMAP=1` is set alongside standalone `devmap mcp`) |
+
+### Worktrees, stacks, commits, landing, and checkpoints (see `waylode:worktrees`, `waylode:collisions`, `waylode:commit-and-merge`)
+
+| Tool | Kind | Purpose |
+| --- | --- | --- |
+| `waylode_worktree_radar`, `waylode_worktree_inbox`, `waylode_stack_info` | read | 3-layer collision radar, lane bus reader (`next_since_seq`), and branch stack topology |
+| `waylode_worktree_create`, `waylode_worktree_switch`, `waylode_worktree_isolate`, `waylode_worktree_overlay_sync`, `waylode_worktree_commit`, `waylode_stack_restack`, `waylode_land_proposals` | write | Create/switch/isolate worktrees, sync DevMap overlays, scoped secret-gated commits, ODB stack restack, and conflict land proposals |
+| `waylode_worktree_claim`, `waylode_worktree_release`, `waylode_worktree_send_message` | write | Pre-edit file/symbol lane claims, release, and lane bus notices |
+| `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_worktree_prune`, `waylode_checkpoint_restore` | destructive | Single-branch guarded merge, batched `LandQueue` merge, 6-point verified prune, and checkpoint/op-snapshot restore |
+
+### A2A peer messaging and structured inbox (see `waylode:a2a`)
+
+| Tool | Kind | Purpose |
+| --- | --- | --- |
+| `waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`, `waylode_inbox_read` | read | Discover peers (with a `discovery` report plus `skill` and `provider` filters), non-destructive inbox peek (`acked: false`), per-message delivery receipts read from `lanes/receipts.json` (mailbox state, readers, expiry notices), and read structured inbox `threads`, `lanes`, `peers`, and `handoffs` |
+| `waylode_agent_register`, `waylode_agent_send`, `waylode_agent_inbox`, `waylode_agent_wait`, `waylode_agent_handoff`, `waylode_agent_result`, `waylode_claim_transfer`, `waylode_agent_deregister`, `waylode_inbox_post`, `waylode_inbox_answer`, `waylode_inbox_withdraw` | write | Peer registration, direct/multi-peer/broadcast (`to_peer: "all"`) A2A messaging, ack drain, bounded `<=45s` waits, one structured work handoff tool (`waylode_agent_handoff`, an `action` lifecycle over one durable record) with verified results (`waylode_agent_result`), atomic claim transfers, deregister, and structured asks |
+
+### Task board, parallel kickoff, terminals, and browser (see `waylode:tasks`, `waylode:parallel-tasks`, `waylode:terminal`, `waylode:wrap-up`)
+
+| Tool | Kind | Purpose |
+| --- | --- | --- |
+| `waylode_list_tasks`, `waylode_get_task`, `waylode_task_view` | read | Board cards, canonical briefs, and unified board + `.devcouncil/state.sqlite` lease/evidence view |
+| `waylode_add_task`, `waylode_import_tasks`, `waylode_complete_task` | write | File, bulk-import, and evidence-gated completion of board cards |
+| `waylode_delete_task`, `waylode_merge_tasks` | destructive | Soft-delete or fold duplicate cards with recorded reason |
+| `waylode_kickoff_agent` | write | Provision isolated worktree (`isolate_worktree: true`) and launch a terminal or Manvi managed run (`permission_mode` default `"edit"`) for a task |
+| `waylode_terminal_spawn`, `waylode_terminal_exec`, `waylode_terminal_wait`, `waylode_terminal_read`, `waylode_terminal_send`, `waylode_terminal_close`, `waylode_terminal_list`, `waylode_terminal_open_file` | write/read | Option A scoped child terminal/agent orchestration and split-pane file preview |
+| `waylode_session_teardown` | destructive | Safely wind down single or idle repo sessions, stop managed runs, deregister peers, and release lanes (`dry_run: true` first) |
+| `waylode_browser_open` | write | Open/reload a loopback URL (`localhost`, `127.0.0.0/8`, `[::1]`) in Waylode's Browser pane (macOS) |
+| `waylode_awake_session` | write | Start, extend, or end the running app's host-wide Keep Awake session (`action`: `start`/`extend`/`end`, optional `duration_secs`, `auto_agents`, `screen_awake`) over its single-instance mailbox; macOS only, refused when Waylode is not running or while the `awake` tool family is off (the default), and not repository-scoped |
+
+### MCP Prompts (user-invocable templates)
+
+| Prompt | Arguments | Embedded facets |
+| --- | --- | --- |
+| `waylode_preflight` | `repo_path` | `context`, `collisions`, `elsewhere` — run before the first edit of a session |
+| `waylode_collision_triage` | `repo_path` | `collisions` — triage overlapping dirty files across worktrees and shared checkouts |
+| `waylode_handoff` | `repo_path` | `context`, `changes` — summarize a worktree's in-flight state for the next agent or human |
+| `waylode_session_brief` | `repo_path` | `insights` — full repository snapshot with unavailable facets called out explicitly |
 
 ## Host load
 
-The SessionStart brief that `waylode_insights` accompanies carries a `host load:` line read from the host-load snapshot (tier, what is binding, Claude and Codex sessions launched and observed). It is not a `waylode_insights` facet. Before a heavy build or test, and whenever a command is refused for load, follow the `waylode:load` skill.
+Call `waylode_host_load` (or read the SessionStart brief's `host load:` line) before heavy builds or parallel agent launches. When a read returns `deferred: true` with `retry_after_ms`, or a command is refused for load, follow `waylode:load`.
 
 ## When the MCP tools are not available
 
-The MCP connection can be missing (the server is not loaded in this session, the plugin is not visible to the host) or dead (the host dropped it mid-session). The same tools then answer from the shell, through the same `waylode-mcp` binary, one request per command (legacy `gitpulse_*` tool names and `gitpulse://` URIs also resolve as aliases):
+If the MCP connection is missing or dropped, the same `waylode-mcp` binary answers one-shot commands from the shell (legacy `gitpulse_*` tool names and `gitpulse://` URIs also resolve):
 
 ```sh
-waylode-mcp tools                      # the catalog, one line each, read or write
-waylode-mcp describe waylode_insights  # one tool's description and input schema
+waylode-mcp tools                             # catalog, one line each, read or write
+waylode-mcp describe waylode_insights         # description and input schema
 waylode-mcp call waylode_insights repo_path=/abs/repo
 waylode-mcp call waylode_collision_risk repo_path=/abs/repo path=src/lib.rs --compact
-waylode-mcp read waylode://server/manifest # lists the resources and their URI templates
-waylode-mcp read waylode://status/abs/repo  # a facet: its name, then the absolute repo path
+waylode-mcp call waylode_agent_send --write repo_path=/abs/repo from_peer=claude:coord to_peers='["codex-1","agy-1"]' body='Ready'
+printf '{"repo_path":"/abs/repo","from_peer":"claude:coord","to_peers":["codex-1"],"body":"Ready"}\n' | waylode-mcp call waylode_agent_send --write --json -
+waylode-mcp read waylode://server/manifest    # resources and URI templates
+waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, threads, handoffs, radar, blast
+# Also: waylode://peers{+repo_path}, waylode://threads{+repo_path}, waylode://handoffs{+repo_path},
+#       waylode://radar{+repo_path}, waylode://blast{+repo_path}
 ```
 
-`call` runs the server's own request path in-process: the same schema check, result budget, repository trust and policy gates. `key=value` is typed by the tool's schema (a string property takes the text as it is; integers, booleans, arrays and objects take JSON), and `--json '<object>'`, `--json -` (stdin) or `--json @file` passes the whole argument object. A tool that is not `readOnlyHint: true` runs only with `--write`. Pass `repo_path` explicitly as a literal absolute path (never `$PWD` or a relative path): a shell's working directory is not necessarily the worktree you mean. Terminal tools (`waylode_terminal_*`) act for the Waylode terminal the shell runs in; see the `waylode:terminal` skill for what works outside one.
-
-Stdout carries only the JSON answer; warnings go to stderr. A `call` or `read` waits at most `--timeout-ms` (by default 60000 for a read, the server's own per-request budget, and 600000 for a write, since a write stopped midway is left half done), then stops the tool, takes its git children down and exits 4. The exit status keeps the honesty rules below:
+`call` runs the server's own in-process validation, trust, and policy gates. Non-read-only tools require `--write`. Pass `repo_path` explicitly as a literal absolute path (never `$PWD`), pass array arguments as JSON-quoted values (e.g. `to_peers='[...]'`), or pass a full JSON object via `--json -` on stdin.
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | The tool answered and no part of the answer carries an incompleteness flag (still read each facet) |
-| `1` | The tool reported an error, including an argument its schema refused, or it panicked |
-| `2` | The command line was wrong: unknown command, tool, option, key or resource, or a write without `--write` |
-| `3` | The answer says it is incomplete: `ok: false`, `<facet>_ok: false`, `available: false` (DevMap could not look, e.g. an untrusted repository), a non-empty `error` string, `deferred: true`, `truncated: true`, `deadline_expired: true` or a non-empty `walk_incomplete` on any object in it (`worktrees.ok`, `agents.live.ok`), the result budget cut it, or a resource was cut at its size cap (`text/plain`). Inside an array, only the cut markers count, never a row's own `ok: false`, `available: false` or `error`, which are data. The partial answer is still printed and stderr names where; read its `error` fields |
-| `4` | No answer within `--timeout-ms`. Nothing is printed; a write's outcome is unknown, so read the state back before retrying |
+| `0` | Tool answered with no incompleteness flag (still inspect each facet) |
+| `1` | Tool error, schema refusal, or panic |
+| `2` | Bad CLI usage or mutating tool called without `--write` |
+| `3` | Incomplete answer (`ok: false`, `<facet>_ok: false`, `available: false`, non-empty `error`, `deferred: true`, `truncated: true`, `deadline_expired: true`, `walk_incomplete`, or size cut). Partial JSON is still printed; read its error fields |
+| `4` | Timed out (`--timeout-ms`, default 60s read / 600s write). Outcome of a write is unknown — read state back before retrying |
 
-**Large repositories and `waylode_worktree_create`.** A one-shot `--write` create builds the new lane's DevMap index inline, and that build may run for up to 900 s (`BUILD_DEADLINE`, `devmap/cli.rs`), longer than the 600 s a write waits by default; `--timeout-ms` cannot be raised past 600000. On a large repository the call can therefore exit 4 while the worktree already exists, its outcome unknown. Do not retry the create: read the state back (`waylode_worktree_radar`, `git worktree list`) and, if the lane is there, run `waylode-worktree create` or `isolate` directly, which has no 600 s limit and reports the refresh outcome (`devmap_refresh.kind`: built, fresh, deferred, cooled_down, busy or failed; exit 3, "done but incomplete", when the worktree was made but its index may be stale; exit 1 means no worktree was made).
+**Large repositories and `waylode_worktree_create`:** a one-shot `--write` create may hit the 600s CLI timeout while an inline DevMap build (`BUILD_DEADLINE = 900s`) finishes. Do not blindly retry — inspect `git worktree list` and `waylode_worktree_radar`, then run `waylode_worktree_overlay_sync` or `devmap build --manifest` inside the created worktree if its index still needs refresh.
 
-This replaces a missing transport, not a loaded host: a read deferred under load is deferred from the shell too.
+**Permissions:** never broadly allowlist `waylode-mcp call` or `Bash(waylode-mcp:*)` — `--write` turns destructive MCP tools into Bash commands. Leave `--write` calls to prompt.
 
-**Permissions.** Over MCP the host asks for approval per tool, so a destructive tool (`waylode_worktree_prune`, `waylode_worktree_merge`, `waylode_delete_task`) is approved on its own. Through `waylode-mcp call --write` it is an ordinary Bash command, judged by the host's Bash permission rules. `--write` is a guard against accidents, not a security boundary. So do not allowlist `waylode-mcp call` (or `Bash(waylode-mcp:*)`) broadly: that approves every write tool at once. Allow the read form narrowly if at all, and leave `--write` calls to prompt.
+**Which binary runs:** check `command -v waylode-mcp` and `waylode-mcp --version`. If an older copy shadows `~/.cargo/bin` or `~/.local/bin`, run `bun run mcp:doctor` to inspect every host and binary.
 
-**Which binary runs.** `waylode-mcp` on `PATH` is the first one found, not necessarily the newest install: `/Applications/Waylode.app`'s copy can come before `~/.cargo/bin`, so `bun run mcp:install` alone may not change what the shell runs. Check `command -v waylode-mcp` and `waylode-mcp --version` (a `commands:` line lists the one-shot commands it supports); when the app's copy is the one found and is stale, rebuild or reinstall the app.
-
-## Honesty rules this server already enforces
+## Honesty rules enforced by the server
 
 - Unscanned worktrees are counted, never implied clean.
 - A missing code graph is `available: false` with a reason, not an empty hit list.
 - Agent worktrees are recognised from `/.<agent>/worktrees/` layout, never from a branch name.
-- `agents.ok: false` is "the worktree listing failed", not "no agents"; `agents.truncated: true` means the counts came from a capped sample, so `agents.sessions` is a floor and a kind whose worktrees all fall past the cap is absent from `agents.kinds` rather than undercounted.
-- An agent worktree is a *checkout*, not a running process: `agents.kinds` counts the sessions a repository has on disk and cannot tell a running one from one abandoned mid-change. `agents.live` can: it lists the running agent sessions per worktree (discovered via the host process scan across Claude Code, Codex, Antigravity, DevCouncil, and Manvi, enriched with Claude Code's session registry). On platforms without a process scan, any kind that keeps no readable registry is reported with `ok: false` and an error, so a zero there means "could not count", not "none".
-- `waylode_sessions` spawns no `git` and reports each attributed session's `is_caller`, `run_id`, `tree`, `task_id`, `state`, `state_source` (`hub` | `registry` | `none` | `unknown`), and `state_age_s`, bounded by `(cap, total, returned, truncated)` (caller first). When the desktop app is not running, `app_state.ok` is `false` with a reason and the tool still answers from the process scan and Claude registry; Codex sessions with no hub entry report `state: "unknown"` (never `"idle"`), and sessions with no registry or hub entry report `state_source: "none"`.
+- `agents.ok: false` means the listing failed; `agents.truncated: true` means counts are a floor.
+- `agents.live` lists live processes across Claude Code, Codex, Antigravity, DevCouncil, and Manvi; any kind with `ok: false` is unknown, not zero.
+- `waylode_sessions` spawns no git and reports `is_caller`, `run_id`, `tree`, `task_id`, `state`, `state_source`, and `state_age_s` (bounded by `cap`, `total`, `returned`, `truncated`).
 
-Pass `repo_path` as an absolute filesystem path on every call. The protocol is MCP `2026-07-28`: include `_meta.io.modelcontextprotocol/protocolVersion` and `clientCapabilities` on each request. Legacy `initialize` still works for older clients.
+Pass `repo_path` as an absolute filesystem path on every call. Protocol: MCP `2026-07-28`.

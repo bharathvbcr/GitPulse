@@ -34,7 +34,8 @@ use crate::engine::git_cli::{
 use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
-    verify_in_scratch, HeldReason, IntegrateFailure,
+    verify_in_scratch_with_free_space, CandidateVerifier, HeldReason, IntegrateFailure,
+    ScratchReport,
 };
 use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, ObjectQuarantine, QuarantineError,
@@ -107,8 +108,12 @@ pub struct LandRequest {
     pub hot_files: Vec<String>,
     /// When `true`, acquire a branch-wide FIFO ticket (`\x00branch_wide`).
     pub branch_wide_ticket: bool,
-    /// When `true`, verify the landed candidate in pooled scratch before CAS
-    /// and advance `refs/gitpulse/green/<target_branch>` best-effort.
+    /// When `true`, check the landed candidate out in pooled scratch before CAS
+    /// and run the scratch verifier against it (`run_ci_local_verifier` by
+    /// default), failing closed: a candidate the verifier rejects, or a repo
+    /// with no CI steps to run, does not land. A passing candidate advances
+    /// `refs/gitpulse/green/<target_branch>`; the result's `green_ref_note`
+    /// names any cold-scratch fallback.
     pub verify_in_scratch: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
@@ -161,6 +166,10 @@ pub struct LandOutcome {
     pub checkout_advanced: bool,
     pub checkout_note: Option<String>,
     pub green_ref_note: Option<String>,
+    /// Set when this landing would be refused once landing fails closed: no
+    /// verification command ran for it (`<code>: <reason>`). Phase A records
+    /// it and refuses nothing.
+    pub would_refuse: Option<String>,
     pub telemetry: LandTelemetry,
 }
 
@@ -223,7 +232,7 @@ impl std::fmt::Display for LandError {
 impl std::error::Error for LandError {}
 
 /// Context passed to an optional pre-CAS batch update hook/gate.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct BatchUpdateContext<'a> {
     pub repo: &'a Path,
     pub target_branch: &'a str,
@@ -234,7 +243,7 @@ pub(crate) struct BatchUpdateContext<'a> {
 }
 
 /// Verdict returned by an optional pre-CAS batch update hook/gate.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BatchUpdateDecision {
     Allow,
@@ -759,7 +768,11 @@ impl LandQueueRegistry {
             }
             drop(attempt.quarantine);
 
+            // verify_in_scratch runs the scratch verifier (CI:local by default)
+            // against the candidate and fails closed; only a candidate the
+            // verifier passed is a verified tip. Any cold fallback is reported.
             let mut verified_tip: Option<String> = None;
+            let mut scratch_note: Option<String> = None;
             let any_verify = attempt
                 .members
                 .iter()
@@ -768,28 +781,34 @@ impl LandQueueRegistry {
                 let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
                 let mut verifier =
                     |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
-                if let Err(failure) =
-                    verify_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
+                match verify_candidate_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
                 {
-                    drop(ticket_guard);
-                    let err = map_integrate_failure(failure);
-                    let next = split_dependents_on_failure(
-                        &remaining,
-                        &attempt.members,
-                        &attempt.steps,
-                        &finalized_set,
-                        &batch,
-                        &tip,
-                        err,
-                        quarantine_runs,
-                        cas_attempts,
-                        batch_size,
-                        &mut final_outcomes,
-                    );
-                    remaining = next;
-                    continue;
+                    Ok(report) => {
+                        if report.verified {
+                            verified_tip = Some(attempt.cur_tip.clone());
+                        }
+                        scratch_note = scratch_report_note(report);
+                    }
+                    Err(failure) => {
+                        drop(ticket_guard);
+                        let err = map_integrate_failure(failure);
+                        let next = split_dependents_on_failure(
+                            &remaining,
+                            &attempt.members,
+                            &attempt.steps,
+                            &finalized_set,
+                            &batch,
+                            &tip,
+                            err,
+                            quarantine_runs,
+                            cas_attempts,
+                            batch_size,
+                            &mut final_outcomes,
+                        );
+                        remaining = next;
+                        continue;
+                    }
                 }
-                verified_tip = Some(attempt.cur_tip.clone());
             }
 
             cas_attempts += 1;
@@ -830,7 +849,17 @@ impl LandQueueRegistry {
                         if let Ok(ref mut ok) = res {
                             ok.checkout_advanced = checkout_advanced;
                             ok.checkout_note = checkout_note.clone();
-                            ok.green_ref_note = green_ref_note.clone();
+                            ok.green_ref_note = if batch[orig_idx].req.verify_in_scratch {
+                                join_notes(green_ref_note.clone(), scratch_note.clone())
+                            } else {
+                                green_ref_note.clone()
+                            };
+                            flag_unverified(
+                                &repo,
+                                ok,
+                                verified_tip.is_some(),
+                                attempt.cur_tip != tip,
+                            );
                         }
                         final_outcomes[orig_idx] = Some(res);
                     }
@@ -1008,13 +1037,22 @@ impl LandQueueRegistry {
             drop(attempt.quarantine);
 
             let mut verified_tip = None;
+            let mut scratch_note = None;
             if req.verify_in_scratch {
                 let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
                 let mut verifier =
                     |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
-                verify_in_scratch(&req.repo, &attempt.cur_tip, &mut verifier, &mut gate)
-                    .map_err(map_integrate_failure)?;
-                verified_tip = Some(attempt.cur_tip.clone());
+                let report = verify_candidate_in_scratch(
+                    &req.repo,
+                    &attempt.cur_tip,
+                    &mut verifier,
+                    &mut gate,
+                )
+                .map_err(map_integrate_failure)?;
+                if report.verified {
+                    verified_tip = Some(attempt.cur_tip.clone());
+                }
+                scratch_note = scratch_report_note(report);
             }
 
             *cas_attempts += 1;
@@ -1051,7 +1089,13 @@ impl LandQueueRegistry {
                     if let Ok(ref mut ok) = res {
                         ok.checkout_advanced = checkout_advanced;
                         ok.checkout_note = checkout_note;
-                        ok.green_ref_note = green_ref_note;
+                        ok.green_ref_note = join_notes(green_ref_note, scratch_note);
+                        flag_unverified(
+                            &req.repo,
+                            ok,
+                            verified_tip.is_some(),
+                            attempt.cur_tip != tip,
+                        );
                     }
                     return res;
                 }
@@ -1379,6 +1423,8 @@ impl LandQueueRegistry {
             expected_tip,
             candidate_tip,
             &touch,
+            // Only a candidate the scratch verifier passed (or one whose tree
+            // matches it) is a verified landing that advances the green ref.
             is_verified,
             &mut gate,
         ) {
@@ -1461,6 +1507,7 @@ impl StepResult {
                 checkout_advanced: false,
                 checkout_note: None,
                 green_ref_note: None,
+                would_refuse: None,
                 telemetry,
             }),
             Self::AlreadyLanded {
@@ -1477,6 +1524,7 @@ impl StepResult {
                 checkout_advanced: false,
                 checkout_note: None,
                 green_ref_note: None,
+                would_refuse: None,
                 telemetry,
             }),
             Self::Conflict {
@@ -1562,6 +1610,98 @@ fn split_dependents_on_failure(
         }
     }
     dependents
+}
+
+/// Checks the candidate out in scratch and runs `verifier` against it. A
+/// failing verifier is an error (nothing lands); the report says whether the
+/// verifier ran and passed, and carries any cold fallback.
+fn verify_candidate_in_scratch(
+    repo: &Path,
+    candidate: &str,
+    verifier: &mut CandidateVerifier<'_>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<ScratchReport, IntegrateFailure> {
+    verify_in_scratch_with_free_space(
+        repo,
+        candidate,
+        Some(verifier),
+        gate,
+        crate::sysload::free_bytes,
+    )
+}
+
+/// What a scratch check adds to a landing's `green_ref_note`: any cold-scratch
+/// fallback, `None` for a candidate checked in the pooled scratch worktree.
+/// [`verify_candidate_in_scratch`] always hands a verifier over, so a report
+/// that came back `Ok` is one the verifier passed: a candidate the verifier
+/// rejects, or that it cannot check (no CI steps to run), is an error and does
+/// not land, so there is no checked-out-but-unverified landing to describe.
+fn scratch_report_note(report: ScratchReport) -> Option<String> {
+    report
+        .fallback
+        .map(crate::engine::merge_tree::ScratchFallback::note)
+}
+
+/// Why a landing would be refused once landing fails closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WouldRefuse {
+    code: &'static str,
+    reason: &'static str,
+}
+
+/// `None` only for a landing a verification command passed (the scratch
+/// verifier, when `verify_in_scratch` was requested). A landing that asked for
+/// verification and was not verified never gets here: verify_in_scratch fails
+/// closed, so the only unverified landing is one that did not ask.
+fn would_refuse_reason(verified: bool) -> Option<WouldRefuse> {
+    if verified {
+        return None;
+    }
+    Some(WouldRefuse {
+        code: "not_verified",
+        reason: "no verification ran: verify_in_scratch was not requested",
+    })
+}
+
+/// A landing that asked for no verification, really moved the target and so
+/// ran none says so in its result, in the log and in the ledger; it is still
+/// allowed. A landing that asked for `verify_in_scratch` is refused unless the
+/// scratch verifier passed it, and one it passed (`verified`) is not flagged.
+fn flag_unverified(repo: &Path, landed: &mut LandOutcome, verified: bool, moved: bool) {
+    // Nothing to verify when nothing landed: an already-landed lane, or a
+    // candidate that is the target's own tip.
+    if landed.already_landed || !moved {
+        return;
+    }
+    let Some(why) = would_refuse_reason(verified) else {
+        return;
+    };
+    landed.would_refuse = Some(format!("{}: {}", why.code, why.reason));
+    log::warn!(
+        target: "land_queue",
+        "landed {} on {} without verification; it would be refused under fail-closed landing ({}: {})",
+        landed.branch,
+        landed.target_branch,
+        why.code,
+        why.reason
+    );
+    crate::ledger::record_land_would_refuse(
+        &repo.to_string_lossy(),
+        &landed.target_branch,
+        &landed.branch,
+        &landed.source_oid,
+        &landed.landed_oid,
+        why.code,
+        why.reason,
+        crate::ledger::ids::now_millis(),
+    );
+}
+
+fn join_notes(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    }
 }
 
 enum PublishOutcome {
@@ -2462,7 +2602,7 @@ impl LandTicketStore {
             message: e.into_message(),
         })?;
         let dir = common.join("gitpulse");
-        ensure_private_dir(&dir).map_err(|e| LandError::Failed {
+        crate::fs_entry::ensure_private_dir(&dir).map_err(|e| LandError::Failed {
             message: format!("failed creating {}: {e}", dir.display()),
         })?;
         Ok(Self {
@@ -2733,12 +2873,61 @@ fn acquire_single_ticket(
     Ok(Some(guard))
 }
 
-fn open_tickets_db(db_path: &Path) -> Result<Connection, LandError> {
+const TICKETS_SCHEMA_VERSION: i64 = 1;
+
+fn validate_tickets_db_paths(db_path: &Path) -> Result<(), LandError> {
     if let Some(parent) = db_path.parent() {
-        ensure_private_dir(parent).map_err(|e| LandError::Failed {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(LandError::Failed {
+                    message: format!(
+                        "refusing symlinked or non-directory land_tickets state dir {}",
+                        parent.display()
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(LandError::Failed {
+                    message: format!("failed to stat {}: {err}", parent.display()),
+                });
+            }
+        }
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let candidate = PathBuf::from(os);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(LandError::Failed {
+                    message: format!(
+                        "refusing symlinked or non-regular land_tickets file {}",
+                        candidate.display()
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(LandError::Failed {
+                    message: format!("failed to stat {}: {err}", candidate.display()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_tickets_db(db_path: &Path) -> Result<Connection, LandError> {
+    validate_tickets_db_paths(db_path)?;
+    if let Some(parent) = db_path.parent() {
+        crate::fs_entry::ensure_private_dir(parent).map_err(|e| LandError::Failed {
             message: format!("failed creating {}: {e}", parent.display()),
         })?;
     }
+    validate_tickets_db_paths(db_path)?;
     let conn = Connection::open(db_path).map_err(|e| LandError::Failed {
         message: format!("failed opening {}: {e}", db_path.display()),
     })?;
@@ -2746,6 +2935,19 @@ fn open_tickets_db(db_path: &Path) -> Result<Connection, LandError> {
         .map_err(|e| LandError::Failed {
             message: format!("land_tickets busy_timeout: {e}"),
         })?;
+    let stamped: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| LandError::Failed {
+            message: format!("land_tickets user_version pragma: {e}"),
+        })?;
+    if stamped > TICKETS_SCHEMA_VERSION {
+        return Err(LandError::Failed {
+            message: format!(
+                "{} uses land_tickets schema version {stamped}, which is newer than this build supports ({TICKETS_SCHEMA_VERSION}). Update Waylode before landing.",
+                db_path.display()
+            ),
+        });
+    }
     enter_wal(&conn, LEDGER_WAL_PATIENCE).map_err(|e| LandError::Failed {
         message: format!("land_tickets WAL setup: {e}"),
     })?;
@@ -2753,10 +2955,36 @@ fn open_tickets_db(db_path: &Path) -> Result<Connection, LandError> {
         .map_err(|e| LandError::Failed {
             message: format!("land_tickets synchronous pragma: {e}"),
         })?;
-    conn.execute_batch(TICKETS_SCHEMA)
-        .map_err(|e| LandError::Failed {
-            message: format!("land_tickets schema: {e}"),
+    if stamped < TICKETS_SCHEMA_VERSION {
+        let tx = begin_immediate(&conn)?;
+        let locked_version: i64 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|e| LandError::Failed {
+                message: format!("land_tickets user_version pragma: {e}"),
+            })?;
+        if locked_version > TICKETS_SCHEMA_VERSION {
+            return Err(LandError::Failed {
+                message: format!(
+                    "{} uses land_tickets schema version {locked_version}, which is newer than this build supports ({TICKETS_SCHEMA_VERSION}). Update Waylode before landing.",
+                    db_path.display()
+                ),
+            });
+        }
+        if locked_version < TICKETS_SCHEMA_VERSION {
+            tx.execute_batch(TICKETS_SCHEMA)
+                .map_err(|e| LandError::Failed {
+                    message: format!("land_tickets schema: {e}"),
+                })?;
+            tx.pragma_update(None, "user_version", TICKETS_SCHEMA_VERSION)
+                .map_err(|e| LandError::Failed {
+                    message: format!("land_tickets stamp user_version: {e}"),
+                })?;
+        }
+        tx.commit().map_err(|e| LandError::Failed {
+            message: format!("land_tickets schema commit: {e}"),
         })?;
+    }
+    validate_tickets_db_paths(db_path)?;
     Ok(conn)
 }
 
@@ -2863,23 +3091,6 @@ fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
 }
 
 fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, LandError> {
@@ -3104,6 +3315,163 @@ mod tests {
         let oid = git(repo, &["rev-parse", "HEAD"]);
         git(repo, &["checkout", "-q", "main"]);
         oid
+    }
+
+    /// `verify_in_scratch` in a repository with no verification command to run
+    /// is refused, not landed unverified: the target and the green ref stay
+    /// where they were, the error says verification failed, and nothing is
+    /// recorded as a landing that would be refused (nothing landed).
+    #[test]
+    fn verify_in_scratch_with_no_command_is_refused_not_landed_unverified() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "lane-v", "v.txt", "v\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let mut req = LandRequest::new(repo.to_path_buf(), "lane-v", "main", oid);
+        req.verify_in_scratch = true;
+        let err = registry
+            .submit(req)
+            .expect_err("a candidate nothing could verify does not land");
+
+        let LandError::Failed { message } = &err else {
+            panic!("expected a verification failure, got {err:?}");
+        };
+        assert!(message.contains("failed verification"), "{message}");
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        let green = git_captured(
+            repo,
+            &["show-ref", "--verify", "-q", "refs/gitpulse/green/main"],
+        )
+        .expect("run show-ref");
+        assert!(
+            !green.success,
+            "a refused candidate must not advance refs/gitpulse/green/main"
+        );
+        assert!(would_refuse_events(repo).is_empty());
+    }
+
+    fn would_refuse_events(repo: &Path) -> Vec<String> {
+        let events = crate::ledger::query_readonly_page(
+            &repo.to_string_lossy(),
+            &crate::ledger::EventQuery {
+                descending: true,
+                limit: 50,
+                ..Default::default()
+            },
+            64 * 1024,
+        )
+        .expect("query ledger")
+        // No landing flagged means no ledger row, and possibly no ledger.
+        .map_or_else(Vec::new, |page| page.events);
+        events
+            .iter()
+            .filter(|row| row.action == "land.would_refuse")
+            .map(|row| row.detail_json.clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// Fail-closed landing: a landing that asked for verification and that the
+    /// verifier rejects is refused. It does not land with a "would be
+    /// refused" flag, it writes no `land.would_refuse` row, and the error
+    /// carries the verifier's own reason. The same lane with a verifier that
+    /// passes it lands verified: green ref advanced, nothing flagged.
+    #[test]
+    fn a_landing_the_verifier_rejects_is_refused_and_not_flagged_as_would_refuse() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "lane-w", "w.txt", "w\n", &base);
+        let allow: BatchUpdateGate = Arc::new(|_| BatchUpdateDecision::Allow);
+
+        let rejecting: ScratchVerifier =
+            Arc::new(|_, candidate| Err(format!("ci:local rejected {candidate}")));
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
+            LandQueueConfig::default(),
+            Arc::clone(&allow),
+            rejecting,
+        ));
+        let mut req = LandRequest::new(repo.to_path_buf(), "lane-w", "main", oid.clone());
+        req.verify_in_scratch = true;
+        let err = registry
+            .submit(req)
+            .expect_err("a candidate the verifier rejects does not land");
+        let LandError::Failed { message } = &err else {
+            panic!("expected a verification failure, got {err:?}");
+        };
+        assert!(message.contains("ci:local rejected"), "{message}");
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        assert!(
+            would_refuse_events(repo).is_empty(),
+            "a refused landing landed nothing, so it records no would-refuse row"
+        );
+
+        let passing: ScratchVerifier = Arc::new(|_, _| Ok(()));
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
+            LandQueueConfig::default(),
+            allow,
+            passing,
+        ));
+        let mut req = LandRequest::new(repo.to_path_buf(), "lane-w", "main", oid);
+        req.verify_in_scratch = true;
+        let outcome = registry.submit(req).expect("a verified candidate lands");
+        assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        assert_eq!(outcome.would_refuse, None, "{outcome:?}");
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            outcome.landed_oid
+        );
+        assert!(would_refuse_events(repo).is_empty());
+    }
+
+    #[test]
+    fn a_landing_that_asked_for_no_verification_would_also_be_refused() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "lane-n", "n.txt", "n\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let outcome = registry
+            .submit(LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid))
+            .expect("lands");
+        let reason = outcome.would_refuse.expect("no verification ran");
+        assert!(reason.starts_with("not_verified:"), "{reason}");
+        assert_eq!(would_refuse_events(repo).len(), 1);
+    }
+
+    /// A landing that moved nothing (the branch is the target's tip) has
+    /// nothing to verify, so it is not flagged.
+    #[test]
+    fn a_landing_that_moved_nothing_is_not_flagged() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        git(repo, &["branch", "lane-same", &base]);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let outcome = registry
+            .submit(LandRequest::new(
+                repo.to_path_buf(),
+                "lane-same",
+                "main",
+                base.clone(),
+            ))
+            .expect("a no-op landing succeeds");
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base,
+            "nothing moved"
+        );
+        assert_eq!(outcome.would_refuse, None, "{outcome:?}");
+        assert!(would_refuse_events(repo).is_empty());
+    }
+
+    #[test]
+    fn a_verified_landing_would_not_be_refused() {
+        assert_eq!(would_refuse_reason(true), None);
+        assert!(would_refuse_reason(false).is_some_and(|r| r.code == "not_verified"));
     }
 
     /// Required Test 1:
@@ -4091,5 +4459,63 @@ mod tests {
         let green =
             git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]).unwrap();
         assert!(!green.success);
+    }
+
+    #[test]
+    fn tickets_db_migrates_legacy_v0_stamps_v1_and_refuses_newer_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("gitpulse").join("land_tickets.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        // Simulate legacy unversioned DB (user_version == 0 with existing table).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(TICKETS_SCHEMA).unwrap();
+            let v: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 0);
+        }
+        // Opening upgrades in-place to TICKETS_SCHEMA_VERSION (1).
+        {
+            let conn = open_tickets_db(&db_path).unwrap();
+            let v: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, TICKETS_SCHEMA_VERSION);
+        }
+        // Reopening is idempotent.
+        {
+            let conn = open_tickets_db(&db_path).unwrap();
+            let v: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, TICKETS_SCHEMA_VERSION);
+            // Bump to future version 2.
+            conn.pragma_update(None, "user_version", TICKETS_SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let err = open_tickets_db(&db_path).expect_err("newer user_version must be refused");
+        assert!(
+            err.to_string().contains("newer than this build supports"),
+            "{err:?}"
+        );
+        // Verify version was not modified by the refused open.
+        let conn = Connection::open(&db_path).unwrap();
+        let still: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(still, TICKETS_SCHEMA_VERSION + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tickets_db_refuses_symlinked_database_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.sqlite");
+        std::fs::write(&real, b"").unwrap();
+        let link = dir.path().join("land_tickets.sqlite");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
+        assert!(err.to_string().contains("symlink"), "{err:?}");
     }
 }

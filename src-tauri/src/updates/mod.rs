@@ -1,6 +1,6 @@
-//! Opt-in release check for GitPulse itself.
+//! Opt-in release check for Waylode itself.
 //!
-//! This module answers one question — "is there a newer published GitPulse
+//! This module answers one question — "is there a newer published Waylode
 //! than the one running?" — and it answers it without adding a dependency and
 //! without an HTTP client. Candidates come from `git ls-remote --tags` against
 //! the project's own public repository, which works for three reasons:
@@ -9,10 +9,10 @@
 //!     new tool to install and no new attack surface;
 //!   * the tag namespace of a public repo is readable anonymously, so the
 //!     check needs no `gh` CLI, no token, and no API rate-limit budget;
-//!   * [`crate::engine::git_cli`] already hardens every `git` invocation
-//!     (terminal prompts disabled, credential helpers non-interactive,
-//!     ambient `GIT_*` configuration stripped, output and wall-clock bounded),
-//!     so this check inherits that instead of re-earning it.
+//!   * the `git ls-remote` child is spawned outside any repository with user
+//!     and system git configs disabled (`GIT_CONFIG_GLOBAL` -> null device,
+//!     `GIT_CONFIG_NOSYSTEM=1`, `credential.helper` and `http.extraHeader`
+//!     blanked), while preserving standard proxy/TLS environment variables.
 //!
 //! A tag is only a candidate. It is announced once its release is *published*,
 //! confirmed by one bounded `HEAD` of the release's checksum asset
@@ -30,10 +30,12 @@
 //! returns `checked: false` with an `error`, never `update_available: false`.
 //! An unreachable server must not be able to render as "you are up to date".
 
-use crate::engine::git_cli::git_global_with_timeout;
+use crate::engine::process;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// Upstream repository, taken from `Cargo.toml`'s `repository` field so the
 /// URL cannot drift from the package metadata.
@@ -52,11 +54,22 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// twenty seconds has failed as far as the user is concerned.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Wall-clock ceiling for a single published-release HTTP HEAD probe.
+const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Shared wall-clock ceiling across `git ls-remote` plus every release HEAD
+/// probe in one update check. Prevents slow/tarpitted probes from stacking
+/// into a multi-minute hang on a single check.
+const CHECK_TOTAL_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Capture ceiling for `git ls-remote --tags --refs` output (2 MiB).
+const LS_REMOTE_OUTPUT_CAP: usize = 2 * 1024 * 1024;
+
 /// Upper bound on ref lines parsed from one listing.
 ///
-/// `git_cli` already caps the raw byte stream, but that cap is sized for git
-/// data, not for this. A repository that somehow published a hundred thousand
-/// tags should make this check give up loudly rather than spend the time.
+/// `git` output is already byte-capped, but that cap is sized for git data,
+/// not for this. A repository that somehow published a hundred thousand tags
+/// should make this check give up loudly rather than spend the time.
 const MAX_TAG_LINES: usize = 5_000;
 
 /// Outcome of one update check, shaped for direct rendering.
@@ -79,10 +92,29 @@ pub struct UpdateCheck {
     pub checked: bool,
     /// Why the check could not run, when `checked` is false.
     pub error: Option<String>,
+    /// Channel checked (`"stable"` or `"beta"`).
+    pub channel: String,
+    /// Host CPU architecture (`std::env::consts::ARCH`).
+    pub arch: String,
+    /// Detected installation method (`"macos_app"`, `"macos_translocated"`,
+    /// `"linux_appimage"`, `"linux_deb"`, `"linux_rpm"`, `"windows_installer"`,
+    /// `"dev_build"`, or `"unknown"`).
+    pub install_method: String,
+    /// Exact release asset filename recommended for this host & install method
+    /// when `update_available` is true, matching `scripts/check-release-assets.mjs`.
+    pub recommended_asset: Option<String>,
+    /// Direct URL to the release's `Waylode_<version>_SHA256SUMS.txt` file
+    /// when `update_available` is true.
+    pub checksums_url: Option<String>,
 }
 
 impl UpdateCheck {
+    #[cfg(test)]
     pub(crate) fn failed(error: String) -> Self {
+        Self::failed_on(Channel::Stable, error)
+    }
+
+    pub(crate) fn failed_on(channel: Channel, error: String) -> Self {
         Self {
             current_version: CURRENT_VERSION.to_string(),
             latest_version: String::new(),
@@ -90,8 +122,159 @@ impl UpdateCheck {
             release_url: releases_url(),
             checked: false,
             error: Some(error),
+            channel: channel.label().to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            install_method: detect_install_method().to_string(),
+            recommended_asset: None,
+            checksums_url: None,
         }
     }
+}
+
+/// Pure classifier for the running installation method, separated from live
+/// process/filesystem queries so every host layout is unit-testable.
+pub fn classify_install_method(
+    os: &str,
+    exe: Option<&Path>,
+    appimage_env: bool,
+    debug_build: bool,
+    has_dpkg_package: bool,
+    has_dpkg_db: bool,
+    has_rpm_db: bool,
+) -> &'static str {
+    let looks_like_cargo_target = exe.is_some_and(|p| {
+        let s = p.to_string_lossy();
+        s.contains("/target/debug/")
+            || s.contains("/target/release/")
+            || s.contains("\\target\\debug\\")
+            || s.contains("\\target\\release\\")
+    });
+
+    match os {
+        "macos" => {
+            if let Some(path) = exe {
+                if crate::desktop::launch_agent::is_translocated(path) {
+                    return "macos_translocated";
+                }
+                #[cfg(feature = "gui")]
+                if crate::desktop::permissions::app_bundle_root(path).is_some() {
+                    return "macos_app";
+                }
+            }
+            if debug_build || looks_like_cargo_target {
+                "dev_build"
+            } else {
+                "unknown"
+            }
+        }
+        "linux" => {
+            if appimage_env {
+                return "linux_appimage";
+            }
+            if debug_build || looks_like_cargo_target {
+                return "dev_build";
+            }
+            let system_path = exe.is_some_and(|p| {
+                let s = p.to_string_lossy();
+                s.starts_with("/usr/") || s.starts_with("/opt/")
+            });
+            if system_path {
+                if has_dpkg_package {
+                    return "linux_deb";
+                }
+                if has_rpm_db && !has_dpkg_db {
+                    return "linux_rpm";
+                }
+                if has_dpkg_db {
+                    return "linux_deb";
+                }
+            }
+            "unknown"
+        }
+        "windows" => {
+            if debug_build || looks_like_cargo_target {
+                "dev_build"
+            } else if exe.is_some() {
+                "windows_installer"
+            } else {
+                "unknown"
+            }
+        }
+        _ => "unknown",
+    }
+}
+
+/// Detects how the running Waylode executable was installed on this host.
+/// Read-only and subprocess-free.
+pub fn detect_install_method() -> &'static str {
+    let exe = std::env::current_exe().ok();
+    let appimage_env = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty());
+    let has_dpkg_package = Path::new("/var/lib/dpkg/info/waylode.list").exists();
+    let has_dpkg_db = Path::new("/var/lib/dpkg/status").exists();
+    let has_rpm_db =
+        Path::new("/var/lib/rpm").exists() || Path::new("/usr/lib/sysimage/rpm").exists();
+    classify_install_method(
+        std::env::consts::OS,
+        exe.as_deref(),
+        appimage_env,
+        cfg!(debug_assertions),
+        has_dpkg_package,
+        has_dpkg_db,
+        has_rpm_db,
+    )
+}
+
+/// Exact release asset filename matching `scripts/check-release-assets.mjs`
+/// for `(version, os, arch, install_method)`, or `None` when no installer
+/// asset applies (e.g. a dev build, an unsupported arch, or a beta `.rpm`
+/// which the release workflow omits because RPM forbids `-` in versions).
+pub fn recommended_asset_for(
+    version: Version,
+    os: &str,
+    arch: &str,
+    install_method: &str,
+) -> Option<String> {
+    if install_method == "dev_build" {
+        return None;
+    }
+    match (os, arch, install_method) {
+        ("macos", _, _) => Some(format!("Waylode_{version}_universal.dmg")),
+        ("linux", "x86_64", "linux_appimage") => {
+            Some(format!("Waylode_{version}_amd64.AppImage"))
+        }
+        ("linux", "x86_64", "linux_rpm") => {
+            if version.is_beta() {
+                None
+            } else {
+                Some(format!("Waylode-{version}-1.x86_64.rpm"))
+            }
+        }
+        ("linux", "x86_64", _) => Some(format!("Waylode_{version}_amd64.deb")),
+        ("linux", "aarch64", "linux_appimage") => {
+            Some(format!("Waylode_{version}_aarch64.AppImage"))
+        }
+        ("linux", "aarch64", "linux_rpm") => {
+            if version.is_beta() {
+                None
+            } else {
+                Some(format!("Waylode-{version}-1.aarch64.rpm"))
+            }
+        }
+        ("linux", "aarch64", _) => Some(format!("Waylode_{version}_arm64.deb")),
+        ("windows", "x86_64", _) => Some(format!("Waylode_{version}_x64-setup.exe")),
+        ("windows", "aarch64", _) => Some(format!("Waylode_{version}_arm64-setup.exe")),
+        _ => None,
+    }
+}
+
+/// Direct download URL for a release's SHA-256 checksums file.
+pub fn release_checksums_url(tag: &str, version: Version) -> String {
+    format!(
+        "{}/releases/download/{}/{}",
+        REPOSITORY_URL.trim_end_matches(".git"),
+        crate::github::percent_encode_tag(tag),
+        release_marker_asset(version)
+    )
 }
 
 /// Landing page listing every published release.
@@ -391,14 +574,29 @@ pub fn release_marker_asset(version: Version) -> String {
 /// minutes after the tag lands, may fail, and publishes only when green, so
 /// announcing every tag told every user about builds nobody could install (and
 /// a mistaken `v9.0.0` stayed announced until someone deleted it).
-fn release_is_published(tag: &str, version: Version) -> Result<bool, CommandError> {
-    let url = format!(
-        "{}/releases/download/{}/{}",
-        REPOSITORY_URL.trim_end_matches(".git"),
-        crate::github::percent_encode_tag(tag),
-        release_marker_asset(version)
-    );
-    crate::tool_install::release::http_head_ok(&url)
+fn release_is_published_with_timeout(
+    tag: &str,
+    version: Version,
+    timeout: Duration,
+) -> Result<bool, CommandError> {
+    let url = release_checksums_url(tag, version);
+    crate::tool_install::release::http_head_ok_with_timeout(&url, timeout)
+}
+
+/// Runs a probe against a shared wall-clock deadline so stacked probes cannot
+/// outlive [`CHECK_TOTAL_TIMEOUT`].
+fn probe_with_deadline(
+    deadline: Instant,
+    now: Instant,
+    tag: &str,
+    version: Version,
+    probe: &dyn Fn(&str, Version, Duration) -> Result<bool, CommandError>,
+) -> Result<bool, CommandError> {
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return Err("update check deadline exceeded before confirming published releases".into());
+    }
+    probe(tag, version, remaining.min(HTTP_PROBE_TIMEOUT))
 }
 
 /// Builds the [`UpdateCheck`] for a known-good tag listing.
@@ -437,7 +635,8 @@ pub fn evaluate_on(
 }
 
 /// The answer for a tag whose release is confirmed published.
-fn announce(current_version: &str, tag: &str, version: Version) -> UpdateCheck {
+fn announce(channel: Channel, current_version: &str, tag: &str, version: Version) -> UpdateCheck {
+    let install_method = detect_install_method();
     UpdateCheck {
         current_version: current_version.to_string(),
         latest_version: version.to_string(),
@@ -445,6 +644,16 @@ fn announce(current_version: &str, tag: &str, version: Version) -> UpdateCheck {
         release_url: release_tag_url(tag),
         checked: true,
         error: None,
+        channel: channel.label().to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        install_method: install_method.to_string(),
+        recommended_asset: recommended_asset_for(
+            version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            install_method,
+        ),
+        checksums_url: Some(release_checksums_url(tag, version)),
     }
 }
 
@@ -471,14 +680,18 @@ fn evaluate_detailed(
     let Some(current) = parse_version(current_version) else {
         // Unreachable via CURRENT_VERSION (Cargo would reject a non-semver
         // package version), but this function is also the tested entry point.
-        return plain(UpdateCheck::failed(format!(
-            "the running version '{current_version}' is not a MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-beta.N version"
-        )));
+        return plain(UpdateCheck::failed_on(
+            channel,
+            format!(
+                "the running version '{current_version}' is not a MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-beta.N version"
+            ),
+        ));
     };
     let tags = match release_tags(ls_remote_output, channel) {
         Ok(found) => found,
-        Err(error) => return plain(UpdateCheck::failed(error)),
+        Err(error) => return plain(UpdateCheck::failed_on(channel, error)),
     };
+    let install_method = detect_install_method();
     let up_to_date = |latest: Version| UpdateCheck {
         current_version: current_version.to_string(),
         latest_version: latest.to_string(),
@@ -486,6 +699,11 @@ fn evaluate_detailed(
         release_url: releases_url(),
         checked: true,
         error: None,
+        channel: channel.label().to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        install_method: install_method.to_string(),
+        recommended_asset: None,
+        checksums_url: None,
     };
     let Some((_, newest)) = tags.first() else {
         // Only betas published so far is an answer for the stable channel,
@@ -497,7 +715,8 @@ fn evaluate_detailed(
         {
             return plain(up_to_date(current));
         }
-        return plain(UpdateCheck::failed(
+        return plain(UpdateCheck::failed_on(
+            channel,
             "the repository published no release tag to compare against".into(),
         ));
     };
@@ -511,14 +730,17 @@ fn evaluate_detailed(
     for (tag, version) in newer.iter().copied().take(MAX_RELEASE_PROBES) {
         match published(tag, *version) {
             Ok(true) => {
-                return plain(announce(current_version, tag, *version));
+                return plain(announce(channel, current_version, tag, *version));
             }
             Ok(false) => {}
             Err(error) => {
-                return plain(UpdateCheck::failed(format!(
-                    "could not confirm that {tag} is a published release: {error}",
-                    error = error.message()
-                )))
+                return plain(UpdateCheck::failed_on(
+                    channel,
+                    format!(
+                        "could not confirm that {tag} is a published release: {error}",
+                        error = error.message()
+                    ),
+                ))
             }
         }
     }
@@ -527,10 +749,13 @@ fn evaluate_detailed(
         // Fails closed: a published release may sit behind the unpublished
         // tags that used the budget, so "up to date" is not known.
         return Evaluation {
-            check: UpdateCheck::failed(format!(
-                "{unverified} newer {} went unverified after {MAX_RELEASE_PROBES} unpublished tags; see the releases page",
-                if unverified == 1 { "tag" } else { "tags" }
-            )),
+            check: UpdateCheck::failed_on(
+                channel,
+                format!(
+                    "{unverified} newer {} went unverified after {MAX_RELEASE_PROBES} unpublished tags; see the releases page",
+                    if unverified == 1 { "tag" } else { "tags" }
+                ),
+            ),
             budget_exhausted: true,
         };
     }
@@ -565,30 +790,49 @@ struct FailClosedRecord {
 /// channel is part of it because one listing answers the two channels
 /// differently.
 ///
+/// Enforces [`MAX_TAG_LINES`] before allocating or sorting so an oversized
+/// remote listing fails closed immediately instead of consuming unbounded
+/// memory or CPU.
+///
 /// FNV-1a over the sorted `sha\ttag` lines: dependency-free and stable across
 /// Rust versions, which `DefaultHasher` does not promise for a value written
 /// to disk.
-fn tip_fingerprint(ls_remote_output: &str, current_version: &str, channel: Channel) -> String {
+fn tip_fingerprint(
+    ls_remote_output: &str,
+    current_version: &str,
+    channel: Channel,
+) -> Result<String, String> {
     let current = parse_version(current_version);
-    let mut lines: Vec<&str> = ls_remote_output
-        .lines()
-        .map(str::trim)
-        .filter(|line| {
-            let Some((_, refname)) = line.split_once('\t') else {
-                return false;
-            };
-            let Some(tag) = refname.trim().strip_prefix("refs/tags/") else {
-                return false;
-            };
-            let tag = tag.trim_suffix("^{}");
-            match (parse_release_tag(tag), current) {
-                (Some(version), _) if !channel.admits(version) => false,
-                (Some(version), Some(current)) => version > current,
-                (Some(_), None) => true,
-                _ => false,
-            }
-        })
-        .collect();
+    let mut lines: Vec<&str> = Vec::new();
+    let mut seen: usize = 0;
+    for raw in ls_remote_output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        seen += 1;
+        if seen > MAX_TAG_LINES {
+            return Err(format!(
+                "remote advertised more than {MAX_TAG_LINES} tags; refusing to parse an unbounded listing"
+            ));
+        }
+        let Some((_, refname)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(tag) = refname.trim().strip_prefix("refs/tags/") else {
+            continue;
+        };
+        let tag = tag.trim_suffix("^{}");
+        let admit = match (parse_release_tag(tag), current) {
+            (Some(version), _) if !channel.admits(version) => false,
+            (Some(version), Some(current)) => version > current,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if admit {
+            lines.push(line);
+        }
+    }
     lines.sort_unstable();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let seed = format!("channel={}", channel.label());
@@ -598,7 +842,7 @@ fn tip_fingerprint(ls_remote_output: &str, current_version: &str, channel: Chann
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-    format!("{hash:016x}")
+    Ok(format!("{hash:016x}"))
 }
 
 /// Where the fail-closed record lives, when the platform cache directory
@@ -618,6 +862,10 @@ fn now_unix() -> u64 {
 /// toward probing, never toward a stale answer.
 fn read_record(path: &std::path::Path) -> Option<FailClosedRecord> {
     use std::io::Read;
+    // Never follow symlinks or block on FIFOs/special files at the cache path.
+    if !std::fs::symlink_metadata(path).ok()?.file_type().is_file() {
+        return None;
+    }
     let mut text = String::new();
     // One byte past the cap tells "exactly the cap" from "more than the cap".
     std::fs::File::open(path)
@@ -677,38 +925,70 @@ pub fn evaluate_with_backoff_on(
     record_path: Option<&std::path::Path>,
     now: u64,
 ) -> UpdateCheck {
-    let tip = tip_fingerprint(ls_remote_output, current_version, channel);
-    if let Some(record) = record_path.and_then(read_record) {
-        // `recorded_at > now` is a clock that moved backwards: not evidence of
-        // recency, so it probes.
-        let fresh =
-            record.recorded_at <= now && now - record.recorded_at < FAIL_CLOSED_BACKOFF_SECS;
-        if fresh && record.version == current_version && record.tip == tip {
-            // The tag list cannot show a release that finishes uploading
-            // under an unchanged tag, so one probe of the newest newer tag
-            // stands in for the five: published ends the back-off, an error
-            // fails the check without touching the record, and unpublished
-            // replays the recorded failure.
-            let newest = parse_version(current_version).and_then(|current| {
-                release_tags(ls_remote_output, channel)
-                    .ok()?
-                    .into_iter()
-                    .find(|(_, version)| *version > current)
-            });
-            if let Some((tag, version)) = newest {
-                match published(&tag, version) {
-                    Ok(true) => {
-                        if let Some(path) = record_path {
-                            clear_record(path);
+    evaluate_with_backoff_mode(
+        channel,
+        current_version,
+        ls_remote_output,
+        published,
+        record_path,
+        now,
+        false,
+    )
+}
+
+/// [`evaluate_with_backoff_on`] with an explicit `manual` flag. When `manual`
+/// is true (e.g. "Check now" or menu action), the 24h fail-closed backoff
+/// cache is bypassed so the check runs a fresh bounded probe pass and updates
+/// or clears the cache record.
+pub fn evaluate_with_backoff_mode(
+    channel: Channel,
+    current_version: &str,
+    ls_remote_output: &str,
+    published: &dyn Fn(&str, Version) -> Result<bool, CommandError>,
+    record_path: Option<&std::path::Path>,
+    now: u64,
+    manual: bool,
+) -> UpdateCheck {
+    let tip = match tip_fingerprint(ls_remote_output, current_version, channel) {
+        Ok(tip) => tip,
+        Err(error) => return UpdateCheck::failed_on(channel, error),
+    };
+    if !manual {
+        if let Some(record) = record_path.and_then(read_record) {
+            // `recorded_at > now` is a clock that moved backwards: not evidence of
+            // recency, so it probes.
+            let fresh =
+                record.recorded_at <= now && now - record.recorded_at < FAIL_CLOSED_BACKOFF_SECS;
+            if fresh && record.version == current_version && record.tip == tip {
+                // The tag list cannot show a release that finishes uploading
+                // under an unchanged tag, so one probe of the newest newer tag
+                // stands in for the five: published ends the back-off, an error
+                // fails the check without touching the record, and unpublished
+                // replays the recorded failure.
+                let newest = parse_version(current_version).and_then(|current| {
+                    release_tags(ls_remote_output, channel)
+                        .ok()?
+                        .into_iter()
+                        .find(|(_, version)| *version > current)
+                });
+                if let Some((tag, version)) = newest {
+                    match published(&tag, version) {
+                        Ok(true) => {
+                            if let Some(path) = record_path {
+                                clear_record(path);
+                            }
+                            return announce(channel, current_version, &tag, version);
                         }
-                        return announce(current_version, &tag, version);
-                    }
-                    Ok(false) => return UpdateCheck::failed(record.error),
-                    Err(error) => {
-                        return UpdateCheck::failed(format!(
-                            "could not confirm that {tag} is a published release: {error}",
-                            error = error.message()
-                        ))
+                        Ok(false) => return UpdateCheck::failed_on(channel, record.error),
+                        Err(error) => {
+                            return UpdateCheck::failed_on(
+                                channel,
+                                format!(
+                                    "could not confirm that {tag} is a published release: {error}",
+                                    error = error.message()
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -751,7 +1031,7 @@ fn clear_record(path: &std::path::Path) {
 
 /// The one `ls-remote` per launch: the listing text, or why it failed.
 type LsRemote = dyn Fn() -> Result<String, String>;
-/// Whether a tag's release is published (see [`release_is_published`]).
+/// Whether a tag's release is published (see [`release_is_published_with_timeout`]).
 type PublishedProbe = dyn Fn(&str, Version) -> Result<bool, CommandError>;
 
 /// Everything [`run_check`] needs from the outside world. Production fills it
@@ -765,20 +1045,35 @@ struct CheckEnv {
     published: Box<PublishedProbe>,
     record_path: Option<std::path::PathBuf>,
     now: u64,
+    manual: bool,
 }
 
 impl CheckEnv {
     /// The real version, probe, record path and clock around `ls_remote`.
-    /// The network request itself is spelled out in [`check_for_update`], where
-    /// scripts/update-privacy-contract.test.ts reads it.
-    fn production(channel: Channel, ls_remote: Box<LsRemote>) -> Self {
+    /// The network request itself is spelled out in [`check_for_update_with_options`],
+    /// where `scripts/update-privacy-contract.test.ts` reads it.
+    fn production(
+        channel: Channel,
+        manual: bool,
+        deadline: Instant,
+        ls_remote: Box<LsRemote>,
+    ) -> Self {
         Self {
             channel,
             current_version: CURRENT_VERSION.to_string(),
             ls_remote,
-            published: Box::new(release_is_published),
+            published: Box::new(move |tag, version| {
+                probe_with_deadline(
+                    deadline,
+                    Instant::now(),
+                    tag,
+                    version,
+                    &release_is_published_with_timeout,
+                )
+            }),
             record_path: record_path(),
             now: now_unix(),
+            manual,
         }
     }
 }
@@ -786,16 +1081,110 @@ impl CheckEnv {
 /// One launch's check: a single `ls-remote`, then the back-off evaluation.
 fn run_check(env: &CheckEnv) -> UpdateCheck {
     match (env.ls_remote)() {
-        Ok(listing) => evaluate_with_backoff_on(
+        Ok(listing) => evaluate_with_backoff_mode(
             env.channel,
             &env.current_version,
             &listing,
             &*env.published,
             env.record_path.as_deref(),
             env.now,
+            env.manual,
         ),
-        Err(error) => UpdateCheck::failed(error),
+        Err(error) => UpdateCheck::failed_on(env.channel, error),
     }
+}
+
+/// Resolves the `git` binary without invoking the macOS `xcrun` stub when a
+/// real `git` is available.
+fn resolve_git_binary() -> Result<std::path::PathBuf, String> {
+    let git = std::path::PathBuf::from(
+        process::find_external_tool("git").ok_or_else(|| "git is not installed".to_string())?,
+    );
+    #[cfg(target_os = "macos")]
+    let git = {
+        let real_dirs: Vec<std::path::PathBuf> = process::REAL_GIT_DIRS
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        process::past_xcrun_git_shim(git, &real_dirs, &process::developer_dirs())
+    };
+    Ok(git)
+}
+
+/// Builds an isolated, repo-less `git` command that never reads `~/.gitconfig`,
+/// `/etc/gitconfig`, or any enclosing `.git/config` above `cwd`, and explicitly
+/// clears `credential.helper`, `http.extraHeader`, `SSH_ASKPASS`, and
+/// `GIT_HTTP_USER_AGENT`, while keeping standard proxy/TLS environment
+/// variables intact.
+fn build_isolated_git_command(git: &Path) -> Command {
+    build_isolated_git_command_in(git, &std::env::temp_dir())
+}
+
+fn build_isolated_git_command_in(git: &Path, cwd: &Path) -> Command {
+    #[cfg(windows)]
+    const NULL_DEVICE: &str = "NUL";
+    #[cfg(not(windows))]
+    const NULL_DEVICE: &str = "/dev/null";
+
+    // Built by the process seam (resolved program, pinned git environment,
+    // null stdin, piped output); only the isolation is added here.
+    let mut cmd = process::build_capture_command(
+        &git.to_string_lossy(),
+        &[],
+        Some(cwd),
+        &[],
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .as_deref(),
+    );
+    cmd.env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "credential.helper")
+        .env("GIT_CONFIG_VALUE_0", "")
+        .env("GIT_CONFIG_KEY_1", "http.extraHeader")
+        .env("GIT_CONFIG_VALUE_1", "")
+        .env_remove("SSH_ASKPASS")
+        .env_remove("GIT_HTTP_USER_AGENT");
+    // Stop git from walking upward into a parent repository's `.git/config`
+    // if `TMPDIR` sits inside a git working tree.
+    if let Some(parent) = cwd.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    cmd
+}
+
+/// Runs `git ls-remote --tags --refs` against `url` in complete config and
+/// repository isolation, bounded by `timeout` and [`LS_REMOTE_OUTPUT_CAP`].
+fn run_isolated_ls_remote(url: &str, timeout: Duration) -> Result<String, String> {
+    if timeout.is_zero() {
+        return Err("update check deadline exceeded before listing remote tags".into());
+    }
+    let git = resolve_git_binary()?;
+    let mut cmd = build_isolated_git_command(&git);
+    cmd.args(["ls-remote", "--tags", "--refs", url]);
+    let run = process::run_bounded_capped(
+        cmd,
+        "git ls-remote",
+        timeout,
+        None,
+        LS_REMOTE_OUTPUT_CAP,
+    )
+    .map_err(|e| e.into_message())?;
+    let run = run
+        .require_complete("git ls-remote")
+        .map_err(|e| e.into_message())?;
+    if !run.success {
+        let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("git ls-remote failed (exit {})", run.status_code)
+        } else {
+            stderr
+        });
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
 }
 
 /// Runs the check against the upstream repository.
@@ -804,19 +1193,24 @@ fn run_check(env: &CheckEnv) -> UpdateCheck {
 /// the returned value with `checked: false`, because the caller's job is to
 /// display an outcome, not to decide what a transport error means.
 ///
-/// Exactly one `git ls-remote` per call; the HTTP probes behind it are
-/// subject to the fail-closed back-off of [`evaluate_with_backoff`].
+/// Exactly one isolated `git ls-remote` per call; the HTTP probes behind it
+/// share [`CHECK_TOTAL_TIMEOUT`] and are subject to the fail-closed back-off
+/// of [`evaluate_with_backoff`] unless `manual` is true.
 /// `channel` decides which of the listed releases may be announced.
 pub fn check_for_update(channel: Channel) -> UpdateCheck {
+    check_for_update_with_options(channel, false)
+}
+
+/// [`check_for_update`] with an explicit `manual` flag (true for "Check now").
+pub fn check_for_update_with_options(channel: Channel, manual: bool) -> UpdateCheck {
+    let deadline = Instant::now() + CHECK_TOTAL_TIMEOUT;
     run_check(&CheckEnv::production(
         channel,
-        Box::new(|| {
-            git_global_with_timeout(
-                &["ls-remote", "--tags", "--refs", REPOSITORY_URL],
-                CHECK_TIMEOUT,
-            )
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .map_err(|error| error.into_message())
+        manual,
+        deadline,
+        Box::new(move || {
+            let budget = CHECK_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+            run_isolated_ls_remote(REPOSITORY_URL, budget)
         }),
     ))
 }
@@ -824,6 +1218,7 @@ pub fn check_for_update(channel: Channel) -> UpdateCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
 
     fn line(tag: &str) -> String {
         format!("0123456789abcdef0123456789abcdef01234567\trefs/tags/{tag}\n")
@@ -1538,6 +1933,7 @@ mod tests {
             published: Box::new(|_, _| Ok(false)),
             record_path: Some(path.to_path_buf()),
             now,
+            manual: false,
         }
     }
 
@@ -1581,7 +1977,12 @@ mod tests {
     #[test]
     fn the_production_env_uses_the_real_version_record_path_clock_and_one_ls_remote() {
         let before = now_unix();
-        let env = CheckEnv::production(Channel::Stable, Box::new(|| Ok("listing".to_string())));
+        let env = CheckEnv::production(
+            Channel::Stable,
+            false,
+            Instant::now() + CHECK_TOTAL_TIMEOUT,
+            Box::new(|| Ok("listing".to_string())),
+        );
         let after = now_unix();
         assert_eq!(env.current_version, CURRENT_VERSION);
         assert_eq!(env.record_path, record_path());
@@ -1605,12 +2006,12 @@ mod tests {
         let a = format!("{}{}", exhausted_listing("1"), line("v1.0.0"));
         let b = format!("{}{}", exhausted_listing("1"), line("v1.1.0"));
         assert_eq!(
-            tip_fingerprint(&a, "1.4.0", Channel::Stable),
-            tip_fingerprint(&b, "1.4.0", Channel::Stable)
+            tip_fingerprint(&a, "1.4.0", Channel::Stable).unwrap(),
+            tip_fingerprint(&b, "1.4.0", Channel::Stable).unwrap()
         );
         assert_ne!(
-            tip_fingerprint(&exhausted_listing("1"), "1.4.0", Channel::Stable),
-            tip_fingerprint(&exhausted_listing("2"), "1.4.0", Channel::Stable)
+            tip_fingerprint(&exhausted_listing("1"), "1.4.0", Channel::Stable).unwrap(),
+            tip_fingerprint(&exhausted_listing("2"), "1.4.0", Channel::Stable).unwrap()
         );
     }
 
@@ -1761,18 +2162,18 @@ mod tests {
     fn the_remembered_answer_is_kept_apart_per_channel() {
         let listing = exhausted_listing("1");
         assert_ne!(
-            tip_fingerprint(&listing, "1.4.0", Channel::Stable),
-            tip_fingerprint(&listing, "1.4.0", Channel::Beta)
+            tip_fingerprint(&listing, "1.4.0", Channel::Stable).unwrap(),
+            tip_fingerprint(&listing, "1.4.0", Channel::Beta).unwrap()
         );
         // A beta newer than the build moves only the beta channel's tip.
         let with_beta = format!("{listing}{}", line("v1.9.0-beta.1"));
         assert_eq!(
-            tip_fingerprint(&listing, "1.4.0", Channel::Stable),
-            tip_fingerprint(&with_beta, "1.4.0", Channel::Stable)
+            tip_fingerprint(&listing, "1.4.0", Channel::Stable).unwrap(),
+            tip_fingerprint(&with_beta, "1.4.0", Channel::Stable).unwrap()
         );
         assert_ne!(
-            tip_fingerprint(&listing, "1.4.0", Channel::Beta),
-            tip_fingerprint(&with_beta, "1.4.0", Channel::Beta)
+            tip_fingerprint(&listing, "1.4.0", Channel::Beta).unwrap(),
+            tip_fingerprint(&with_beta, "1.4.0", Channel::Beta).unwrap()
         );
     }
 
@@ -1781,5 +2182,313 @@ mod tests {
         assert_eq!(Channel::from_include_betas(false), Channel::Stable);
         assert_eq!(Channel::from_include_betas(true), Channel::Beta);
         assert_eq!(Channel::default(), Channel::Stable);
+    }
+
+    #[test]
+    fn tip_fingerprint_and_backoff_enforce_max_tag_lines_before_probing() {
+        let mut huge = String::new();
+        for i in 0..=MAX_TAG_LINES {
+            huge.push_str(&format!(
+                "0123456789abcdef0123456789abcdef01234567\trefs/tags/v2.0.{i}\n"
+            ));
+        }
+        let err = tip_fingerprint(&huge, "1.4.0", Channel::Stable)
+            .expect_err("oversized listing must fail closed");
+        assert!(err.contains(&MAX_TAG_LINES.to_string()), "{err}");
+
+        let (_dir, path) = record_file();
+        let result = evaluate_with_backoff_on(
+            Channel::Stable,
+            "1.4.0",
+            &huge,
+            &|_, _| panic!("oversized listing must fail before probing"),
+            Some(&path),
+            T0,
+        );
+        assert!(!result.checked, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains(&MAX_TAG_LINES.to_string())),
+            "{result:?}"
+        );
+        assert!(!path.exists(), "oversized refusal must not write a record");
+    }
+
+    #[test]
+    fn manual_check_bypasses_the_24h_fail_closed_backoff_cache() {
+        let (_dir, path) = record_file();
+        let listing = exhausted_listing("1");
+        let (first, first_probes) = launch("1.4.0", &listing, &path, T0);
+        assert_eq!(first_probes, MAX_RELEASE_PROBES);
+        assert!(!first.checked);
+        assert!(path.exists());
+
+        // Inside the 24h window, an automatic check only probes the newest tag.
+        let (_, auto_probes) = launch("1.4.0", &listing, &path, T0 + 60);
+        assert_eq!(auto_probes, 1);
+
+        // A manual check bypasses the cache and probes the full bounded set,
+        // discovering a release that finished publishing behind an unpublished tip.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let manual = evaluate_with_backoff_mode(
+            Channel::Stable,
+            "1.4.0",
+            &listing,
+            &|tag, _| {
+                asked.borrow_mut().push(tag.to_string());
+                Ok(tag == "v1.6.3")
+            },
+            Some(&path),
+            T0 + 60,
+            true,
+        );
+        assert!(manual.checked && manual.update_available, "{manual:?}");
+        assert_eq!(manual.latest_version, "1.6.3");
+        assert!(
+            asked.borrow().len() > 1,
+            "manual check must walk past the newest tag: {:?}",
+            asked.borrow()
+        );
+        assert!(!path.exists(), "manual recovery clears the backoff record");
+    }
+
+    #[test]
+    fn isolated_git_command_ignores_user_gitconfig_credentials_and_url_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let gitconfig = dir.path().join(".gitconfig");
+        std::fs::write(
+            &gitconfig,
+            "[url \"https://hijacked.invalid/\"]\n\tinsteadOf = https://github.com/\n[credential]\n\thelper = !echo leaked-secret\n[http]\n\textraHeader = Authorization: Bearer secret-token\n",
+        )
+        .unwrap();
+
+        let git = resolve_git_binary().expect("git must be installed in test env");
+        let mut cmd = build_isolated_git_command(&git);
+        // Point HOME at our poisoned directory; GIT_CONFIG_GLOBAL +
+        // GIT_CONFIG_NOSYSTEM + GIT_CONFIG_COUNT must still override it.
+        cmd.env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(["config", "--list", "--show-origin"]);
+        let out = cmd.output_locked().expect("git config --list must run");
+        assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("hijacked.invalid"),
+            "user url.*.insteadOf leaked into isolated git: {text}"
+        );
+        assert!(
+            !text.contains("leaked-secret"),
+            "user credential.helper leaked into isolated git: {text}"
+        );
+        assert!(
+            !text.contains("secret-token"),
+            "user http.extraHeader leaked into isolated git: {text}"
+        );
+        assert!(
+            text.contains("credential.helper="),
+            "expected blanked credential.helper in config: {text}"
+        );
+        assert!(
+            text.contains("http.extraheader="),
+            "expected blanked http.extraHeader in config: {text}"
+        );
+    }
+
+    #[test]
+    fn probe_with_deadline_enforces_shared_wall_clock_ceiling() {
+        let now = Instant::now();
+        let expired = probe_with_deadline(now, now, "v1.5.0", parse_version("1.5.0").unwrap(), &|_, _, _| {
+            panic!("expired deadline must fail without running probe")
+        });
+        assert!(expired.is_err());
+
+        let seen = std::cell::Cell::new(Duration::ZERO);
+        let ok = probe_with_deadline(
+            now + Duration::from_secs(6),
+            now,
+            "v1.5.0",
+            parse_version("1.5.0").unwrap(),
+            &|_, _, timeout| {
+                seen.set(timeout);
+                Ok(true)
+            },
+        );
+        assert!(ok.unwrap());
+        assert_eq!(seen.get(), Duration::from_secs(6));
+    }
+
+    #[test]
+    fn install_method_and_recommended_asset_cover_release_matrix() {
+        let stable = parse_version("1.5.0").unwrap();
+        let beta_v = parse_version("1.6.0-beta.2").unwrap();
+
+        assert_eq!(
+            classify_install_method(
+                "macos",
+                Some(Path::new("/Applications/Waylode.app/Contents/MacOS/waylode")),
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            "macos_app"
+        );
+        assert_eq!(
+            classify_install_method(
+                "macos",
+                Some(Path::new(
+                    "/private/var/folders/xx/AppTranslocation/ABC/d/Waylode.app/Contents/MacOS/waylode"
+                )),
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            "macos_translocated"
+        );
+        assert_eq!(
+            classify_install_method("linux", Some(Path::new("/tmp/.mount/waylode")), true, false, false, false, false),
+            "linux_appimage"
+        );
+        assert_eq!(
+            classify_install_method("linux", Some(Path::new("/usr/bin/waylode")), false, false, true, true, false),
+            "linux_deb"
+        );
+        assert_eq!(
+            classify_install_method("linux", Some(Path::new("/usr/bin/waylode")), false, false, false, false, true),
+            "linux_rpm"
+        );
+        assert_eq!(
+            classify_install_method("windows", Some(Path::new(r"C:\Program Files\Waylode\waylode.exe")), false, false, false, false, false),
+            "windows_installer"
+        );
+        assert_eq!(
+            classify_install_method("macos", Some(Path::new("/repo/src-tauri/target/debug/waylode")), false, true, false, false, false),
+            "dev_build"
+        );
+
+        assert_eq!(
+            recommended_asset_for(stable, "macos", "aarch64", "macos_app").as_deref(),
+            Some("Waylode_1.5.0_universal.dmg")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "x86_64", "linux_deb").as_deref(),
+            Some("Waylode_1.5.0_amd64.deb")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "aarch64", "linux_deb").as_deref(),
+            Some("Waylode_1.5.0_arm64.deb")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "x86_64", "linux_appimage").as_deref(),
+            Some("Waylode_1.5.0_amd64.AppImage")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "aarch64", "linux_appimage").as_deref(),
+            Some("Waylode_1.5.0_aarch64.AppImage")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "x86_64", "linux_rpm").as_deref(),
+            Some("Waylode-1.5.0-1.x86_64.rpm")
+        );
+        assert_eq!(
+            recommended_asset_for(beta_v, "linux", "x86_64", "linux_rpm"),
+            None,
+            "beta releases omit .rpm packages"
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "windows", "x86_64", "windows_installer").as_deref(),
+            Some("Waylode_1.5.0_x64-setup.exe")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "windows", "aarch64", "windows_installer").as_deref(),
+            Some("Waylode_1.5.0_arm64-setup.exe")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "macos", "aarch64", "dev_build"),
+            None
+        );
+    }
+
+    #[test]
+    fn isolated_git_command_does_not_discover_parent_repo_git_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = resolve_git_binary().expect("git must be installed in test env");
+        // Initialize a real parent repo with a poisoned `.git/config`, then run
+        // the isolated git command from a subdirectory inside it (simulating
+        // TMPDIR pointing inside a git working tree).
+        let init = Command::new(&git)
+            .current_dir(dir.path())
+            .args(["init", "-q"])
+            .status_locked()
+            .expect("git init");
+        assert!(init.success());
+        std::fs::write(
+            dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n[url \"https://parent-hijack.invalid/\"]\n\tinsteadOf = https://github.com/\n",
+        )
+        .unwrap();
+        let sub = dir.path().join("tmp-sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut cmd = build_isolated_git_command_in(&git, &sub);
+        cmd.args(["config", "--list", "--show-origin"]);
+        let out = cmd.output_locked().expect("git config --list must run");
+        assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("parent-hijack.invalid"),
+            "parent .git/config leaked across GIT_CEILING_DIRECTORIES: {text}"
+        );
+    }
+
+    #[test]
+    fn tip_fingerprint_skips_blank_lines_like_release_tags() {
+        let mut listing = String::new();
+        for i in 0..MAX_TAG_LINES {
+            listing.push_str(&format!(
+                "0123456789abcdef0123456789abcdef01234567\trefs/tags/v2.0.{i}\n\n"
+            ));
+        }
+        assert!(
+            tip_fingerprint(&listing, "1.4.0", Channel::Stable).is_ok(),
+            "blank lines must not count against MAX_TAG_LINES"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_record_refuses_symlinks() {
+        let (_dir, target) = record_file();
+        let listing = exhausted_listing("1");
+        launch("1.4.0", &listing, &target, T0);
+        assert!(read_record(&target).is_some());
+        let link = target.with_extension("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            read_record(&link).is_none(),
+            "read_record must ignore symlinks at the cache path"
+        );
+    }
+
+    #[test]
+    fn update_check_carries_channel_and_checksums_url_when_available() {
+        let output = format!("{}{}", line("v1.2.0"), line("v1.3.0-beta.1"));
+        let available = evaluate_on(Channel::Beta, "1.2.0", &output, &|_, _| Ok(true));
+        assert_eq!(available.channel, "beta");
+        assert!(available.update_available);
+        assert_eq!(
+            available.checksums_url.as_deref(),
+            Some(release_checksums_url("v1.3.0-beta.1", parse_version("1.3.0-beta.1").unwrap()).as_str())
+        );
+
+        let stable = evaluate_on(Channel::Stable, "1.2.0", &output, &|_, _| Ok(true));
+        assert_eq!(stable.channel, "stable");
+        assert!(!stable.update_available);
+        assert_eq!(stable.checksums_url, None);
     }
 }

@@ -244,17 +244,19 @@ export function checkMsiVersion(version, tauriConfPath) {
 }
 
 /**
- * Read the `[package]` section's `version` from a Cargo manifest.
+ * Read a string key (`name` or `version`) from the `[package]` section of a Cargo manifest.
  *
- * Scoped to that section on purpose: a naive `version = "..."` scan would
+ * Scoped to `[package]` on purpose: a naive `version = "..."` scan would
  * happily return a dependency's version and report agreement that does not
  * exist. Returns null when the section or key is absent.
  *
  * @param {string} source raw Cargo.toml contents
+ * @param {"name" | "version"} key
  */
-export function parseCargoTomlVersion(source) {
+function parseCargoPackageField(source, key) {
   const lines = source.split(/\r?\n/);
   let inPackage = false;
+  const matcher = new RegExp(`^${key}\\s*=\\s*"([^"]*)"`);
   for (const rawLine of lines) {
     const line = rawLine.replace(/#.*$/, "").trim();
     if (/^\[[^\]]+\]$/.test(line)) {
@@ -262,10 +264,28 @@ export function parseCargoTomlVersion(source) {
       continue;
     }
     if (!inPackage) continue;
-    const match = /^version\s*=\s*"([^"]*)"/.exec(line);
+    const match = matcher.exec(line);
     if (match) return match[1];
   }
   return null;
+}
+
+/**
+ * Read the `[package]` section's `version` from a Cargo manifest.
+ *
+ * @param {string} source raw Cargo.toml contents
+ */
+export function parseCargoTomlVersion(source) {
+  return parseCargoPackageField(source, "version");
+}
+
+/**
+ * Read the `[package]` section's `name` from a Cargo manifest.
+ *
+ * @param {string} source raw Cargo.toml contents
+ */
+export function parseCargoTomlName(source) {
+  return parseCargoPackageField(source, "name");
 }
 
 /**
@@ -336,6 +356,125 @@ export function discoverCrateLocks(root) {
 }
 
 /**
+ * Crates under `crates/` that ship beside the app and report its version but
+ * do not depend on the app crate, so their lock never records it and the
+ * lock-based discovery cannot see them. Named here instead.
+ */
+export const APP_VERSIONED_CRATES = Object.freeze(["waylode-gate-proxy"]);
+
+/**
+ * Whether a `crates/<name>/` crate must track the app version: its lock
+ * records the app crate, or its manifest names one of APP_VERSIONED_CRATES.
+ *
+ * @param {string} lockText
+ * @param {string | null} manifestText `null` when the crate has no manifest
+ * @returns {boolean}
+ */
+export function crateFollowsAppVersion(lockText, manifestText) {
+  if (parseCargoLockVersion(lockText, CRATE_NAME) !== null) return true;
+  if (manifestText === null) return false;
+  const name = parseCargoTomlName(manifestText);
+  return name !== null && APP_VERSIONED_CRATES.includes(name);
+}
+
+/**
+ * Every `src-tauri/crates/<name>/Cargo.toml`, in a stable order.
+ *
+ * @param {string} root
+ * @returns {string[]} absolute Cargo.toml paths
+ */
+export function discoverInternalCrateManifests(root) {
+  /** @type {string[]} */
+  const manifests = [];
+  const dir = path.join(root, "src-tauri", "crates");
+  if (isDirectory(dir)) {
+    for (const name of readdirSync(dir).sort()) {
+      const manifest = path.join(dir, name, "Cargo.toml");
+      if (existsSync(manifest)) manifests.push(manifest);
+    }
+  }
+  return manifests;
+}
+
+/**
+ * Root marketplace manifests that may optionally carry a version field.
+ * Checked when present and carrying a version so they can never drift silently.
+ */
+export const MARKETPLACE_MANIFESTS = Object.freeze([
+  path.join(".claude-plugin", "marketplace.json"),
+  path.join(".agents", "plugins", "marketplace.json"),
+]);
+
+/**
+ * Verify internal crates under `src-tauri/crates/<name>/` agree with their own
+ * lockfile (if present) and with every repo lockfile that records them
+ * (`src-tauri/Cargo.lock`, `crates/<name>/Cargo.lock`). These crates may carry
+ * their own independent version (e.g. `waylode-protocol` at `0.1.0`), so they
+ * are checked for internal lock consistency rather than forced to the app version.
+ *
+ * @param {ReturnType<typeof defaultSources>} sources
+ * @returns {string[]} violations
+ */
+export function checkInternalCrateLocks(sources) {
+  /** @type {string[]} */
+  const violations = [];
+  const manifests = discoverInternalCrateManifests(sources.root);
+  if (manifests.length === 0) return violations;
+
+  /** @type {Array<{ label: string, text: string }>} */
+  const sharedLocks = [];
+  for (const lock of [sources.cargoLockPath, ...discoverCrateLocks(sources.root)]) {
+    if (!existsSync(lock)) continue;
+    try {
+      const label = path.relative(sources.root, lock).split(path.sep).join("/") || path.basename(lock);
+      sharedLocks.push({ label, text: readFileSync(lock, "utf8") });
+    } catch {
+      // Unreadable lockfiles are already surfaced by collectVersions.
+    }
+  }
+
+  for (const manifest of manifests) {
+    const rel = path.relative(sources.root, manifest).split(path.sep).join("/");
+    let text;
+    try {
+      text = readFileSync(manifest, "utf8");
+    } catch (err) {
+      violations.push(`unreadable: ${rel} (${/** @type {Error} */ (err).message})`);
+      continue;
+    }
+    const crateName = parseCargoTomlName(text);
+    const crateVersion = parseCargoTomlVersion(text);
+    if (!crateName || !crateVersion) {
+      violations.push(`unreadable: ${rel} yielded no [package] name/version`);
+      continue;
+    }
+    const ownLock = path.join(path.dirname(manifest), "Cargo.lock");
+    if (existsSync(ownLock)) {
+      const ownRel = path.relative(sources.root, ownLock).split(path.sep).join("/");
+      try {
+        const locked = parseCargoLockVersion(readFileSync(ownLock, "utf8"), crateName);
+        if (locked !== crateVersion) {
+          violations.push(
+            `internal crate lock drift: ${ownRel} (${crateName}) = ${JSON.stringify(locked)} but ${rel} = ${JSON.stringify(crateVersion)}`,
+          );
+        }
+      } catch (err) {
+        violations.push(`unreadable: ${ownRel} (${/** @type {Error} */ (err).message})`);
+      }
+    }
+    for (const shared of sharedLocks) {
+      const locked = parseCargoLockVersion(shared.text, crateName);
+      if (locked !== null && locked !== crateVersion) {
+        violations.push(
+          `internal crate lock drift: ${shared.label} (${crateName}) = ${JSON.stringify(locked)} but ${rel} = ${JSON.stringify(crateVersion)}`,
+        );
+      }
+    }
+  }
+  return violations;
+}
+
+/**
  * The per-client manifest names inside one package directory.
  *
  * `plugin.json` is required — it is the manifest every client falls back to,
@@ -401,7 +540,11 @@ export function collectVersions(sources) {
   );
   // A crate under crates/ that depends on the app by path records the app's
   // version in its own lock, and `--locked` refuses to build it once that
-  // copy lags. A lock with no entry for the app crate is not a version source.
+  // copy lags. Its own `[package]` version and lock entry must also track the
+  // app version so companion CLIs (e.g. `waylode-worktree`, `waylode-rustc`)
+  // do not report a stale pre-reset release version. A lock with no entry for
+  // the app crate is not a version source unless its manifest names a crate in
+  // APP_VERSIONED_CRATES (e.g. `waylode-gate-proxy`, which never depends on it).
   for (const lock of discoverCrateLocks(sources.root)) {
     const rel = path.relative(sources.root, lock).split(path.sep).join("/");
     let text;
@@ -411,8 +554,66 @@ export function collectVersions(sources) {
       found.push({ label: `${rel} (${CRATE_NAME})`, file: lock, version: null, error: /** @type {Error} */ (err).message });
       continue;
     }
-    if (parseCargoLockVersion(text, CRATE_NAME) === null) continue;
-    add(`${rel} (${CRATE_NAME})`, lock, () => parseCargoLockVersion(text, CRATE_NAME));
+    const manifest = path.join(path.dirname(lock), "Cargo.toml");
+    let manifestSource = null;
+    try {
+      manifestSource = existsSync(manifest) ? readFileSync(manifest, "utf8") : null;
+    } catch (err) {
+      // Whether this crate tracks the app version cannot be told, so the
+      // unreadable manifest is itself a failing source, never a skipped crate.
+      const manifestRel = path.relative(sources.root, manifest).split(path.sep).join("/");
+      found.push({ label: manifestRel, file: manifest, version: null, error: /** @type {Error} */ (err).message });
+      continue;
+    }
+    if (!crateFollowsAppVersion(text, manifestSource)) continue;
+    if (parseCargoLockVersion(text, CRATE_NAME) !== null) {
+      add(`${rel} (${CRATE_NAME})`, lock, () => parseCargoLockVersion(text, CRATE_NAME));
+    }
+
+    if (existsSync(manifest)) {
+      const manifestRel = path.relative(sources.root, manifest).split(path.sep).join("/");
+      let manifestText = "";
+      /** @type {string | null} */
+      let crateName = null;
+      add(manifestRel, manifest, () => {
+        manifestText = readFileSync(manifest, "utf8");
+        crateName = parseCargoTomlName(manifestText);
+        return parseCargoTomlVersion(manifestText);
+      });
+      if (crateName && crateName !== CRATE_NAME) {
+        const companionName = crateName;
+        add(`${rel} (${companionName})`, lock, () => parseCargoLockVersion(text, companionName));
+      }
+    }
+  }
+  // Root marketplace manifests do not require a version field today, but if
+  // one is present (top-level, metadata.version, or per-plugin entry) it must
+  // match so a published marketplace cannot advertise a stale version.
+  for (const relPath of MARKETPLACE_MANIFESTS) {
+    const file = path.join(sources.root, relPath);
+    if (!existsSync(file)) continue;
+    const labelBase = relPath.split(path.sep).join("/");
+    try {
+      const doc = /** @type {{ version?: unknown, metadata?: { version?: unknown }, plugins?: unknown }} */ (readJson(file));
+      if (typeof doc.version === "string") {
+        found.push({ label: `${labelBase} (version)`, file, version: doc.version });
+      }
+      if (doc.metadata && typeof doc.metadata === "object" && typeof doc.metadata.version === "string") {
+        found.push({ label: `${labelBase} (metadata.version)`, file, version: doc.metadata.version });
+      }
+      if (Array.isArray(doc.plugins)) {
+        for (const entry of doc.plugins) {
+          if (!entry || typeof entry !== "object") continue;
+          const plugin = /** @type {{ name?: unknown, version?: unknown }} */ (entry);
+          if (typeof plugin.version === "string") {
+            const name = typeof plugin.name === "string" ? plugin.name : "plugin";
+            found.push({ label: `${labelBase} (${name})`, file, version: plugin.version });
+          }
+        }
+      }
+    } catch (err) {
+      found.push({ label: labelBase, file, version: null, error: /** @type {Error} */ (err).message });
+    }
   }
   // Plugin manifests are separate files for separate clients, so each is read
   // on its own; a shared reader would hide one lagging the others.
@@ -473,10 +674,19 @@ export function runVersionCheck({ sources, tag }) {
     }
   }
 
-  if (distinct.length === 1 && typeof distinct[0] === "string") {
-    violations.push(...checkMsiVersion(distinct[0], sources.tauriConfPath));
-    violations.push(...checkBundleTargets(distinct[0], sources.tauriConfPath));
+  const tauriEntry = readable.find((entry) => entry.label === "src-tauri/tauri.conf.json");
+  const msiTargetVersion =
+    distinct.length === 1 && typeof distinct[0] === "string"
+      ? distinct[0]
+      : typeof tauriEntry?.version === "string"
+        ? tauriEntry.version
+        : null;
+  if (msiTargetVersion !== null) {
+    violations.push(...checkMsiVersion(msiTargetVersion, sources.tauriConfPath));
+    violations.push(...checkBundleTargets(msiTargetVersion, sources.tauriConfPath));
   }
+
+  violations.push(...checkInternalCrateLocks(sources));
 
   /** @type {string | null} */
   let tagVersion = null;

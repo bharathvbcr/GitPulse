@@ -651,6 +651,181 @@ fn caller_settings_at(args: &[String]) -> Option<usize> {
     args[..end].iter().position(|arg| arg == "--settings")
 }
 
+/// Inserts `(key, value)` into an existing `--settings` JSON flag inside `args`,
+/// or inserts a new `--settings` pair before `--` (or `--prompt-interactive`) if absent.
+///
+/// Fails closed if `--settings=...` is used, if multiple `--settings` flags appear before
+/// `--`, or if `--settings` was provided as a non-JSON path/invalid JSON so a Contained
+/// Claude Code launch never silently proceeds without sandbox/permission rules.
+fn merge_settings_value_into_args(
+    args: &mut Vec<String>,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let head = &args[..end];
+    if head.iter().any(|arg| arg.starts_with("--settings=")) {
+        return Err(
+            "cannot apply Contained Claude Code sandbox: caller --settings=<value> form is unsupported; pass a single JSON object via --settings"
+                .to_owned(),
+        );
+    }
+    let settings_indices: Vec<usize> = head
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, arg)| (arg == "--settings").then_some(idx))
+        .collect();
+    if settings_indices.len() > 1 {
+        return Err(
+            "cannot apply Contained Claude Code sandbox: multiple --settings flags are not permitted"
+                .to_owned(),
+        );
+    }
+    if let Some(&at) = settings_indices.first() {
+        let Some(raw) = args.get(at + 1) else {
+            return Err(
+                "cannot apply Contained Claude Code sandbox: --settings flag is missing a value"
+                    .to_owned(),
+            );
+        };
+        let mut obj = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
+            .map_err(|_| {
+                "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object rather than a file path or invalid JSON"
+                    .to_owned()
+            })?;
+        obj.insert(key.to_owned(), value);
+        args[at + 1] = serde_json::Value::Object(obj).to_string();
+        return Ok(());
+    }
+
+    let mut obj = serde_json::Map::new();
+    obj.insert(key.to_owned(), value);
+    let insert_at = args
+        .iter()
+        .position(|arg| arg == "--" || arg == "--prompt-interactive")
+        .unwrap_or(0);
+    args.insert(insert_at, "--settings".to_owned());
+    args.insert(insert_at + 1, serde_json::Value::Object(obj).to_string());
+    Ok(())
+}
+
+fn home_dir_best_effort() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+}
+
+/// Builds an [`crate::isolation::policy::IsolationSpawnSpec`] for `Container` posture.
+pub(crate) fn build_container_spawn_spec(
+    provider: Option<&str>,
+    repo_root: &Path,
+    policy: &crate::isolation::policy::IsolationPolicy,
+) -> crate::isolation::policy::IsolationSpawnSpec {
+    use crate::isolation::policy::{
+        ContainerRuntimeKind, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
+    };
+    use crate::isolation::provider_sandbox::{
+        detect_git_common_dir_best_effort, normalize_provider_name,
+    };
+
+    let git_common_dir = detect_git_common_dir_best_effort(repo_root)
+        .map(|p| p.to_string_lossy().into_owned());
+    let owner = if cfg!(target_os = "macos")
+        && matches!(policy.runtime, ContainerRuntimeKind::AppleContainer)
+    {
+        SandboxOwner::AppleMicrovm
+    } else {
+        SandboxOwner::OciContainer
+    };
+    let limits = crate::sysload::container_lane_memory_budget(&policy.limits, 1);
+    let norm_provider = provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| normalize_provider_name(Some(p)));
+
+    IsolationSpawnSpec {
+        posture: IsolationPosture::Container,
+        owner,
+        runtime: policy.runtime,
+        egress: policy.egress.clone(),
+        limits,
+        repo_root: Some(repo_root.to_string_lossy().into_owned()),
+        git_common_dir,
+        deny_read: policy.deny_read.clone(),
+        deny_write: policy.deny_write.clone(),
+        allow_write: policy.writable_roots.clone(),
+        claude_settings_json: None,
+        devcontainer_path: None,
+        lane_id: None,
+        provider: norm_provider,
+        egress_proxy_addr: None,
+        degraded_reason: None,
+    }
+}
+
+/// Applies Waylode's configured isolation posture (`Native` / `Contained` / `Container`)
+/// onto already-built launcher arguments without double-sandboxing providers.
+pub(crate) fn apply_isolation_posture(
+    provider: Option<&str>,
+    permission_mode: Option<&str>,
+    repo_root: &Path,
+    policy: &crate::isolation::policy::IsolationPolicy,
+    args: Option<Vec<String>>,
+) -> Result<(Option<Vec<String>>, Option<crate::isolation::policy::IsolationSpawnSpec>), String> {
+    use crate::isolation::policy::IsolationPosture;
+    use crate::isolation::provider_sandbox::{
+        detect_git_common_dir_best_effort, reject_bypass_args, resolve_contained_strategy,
+    };
+
+    match policy.posture {
+        IsolationPosture::Native => Ok((args, None)),
+        IsolationPosture::Container => {
+            if let Some(ref raw_args) = args {
+                reject_bypass_args(raw_args)?;
+            }
+            Ok((args, Some(build_container_spawn_spec(provider, repo_root, policy))))
+        }
+        IsolationPosture::Contained => {
+            if let Some(ref raw_args) = args {
+                reject_bypass_args(raw_args)?;
+            }
+            let git_common_dir = detect_git_common_dir_best_effort(repo_root);
+            let home_dir = home_dir_best_effort();
+            let strategy = resolve_contained_strategy(
+                provider,
+                permission_mode,
+                repo_root,
+                git_common_dir.as_deref(),
+                policy,
+                home_dir.as_deref(),
+            )?;
+
+            let mut updated = args.unwrap_or_default();
+            let claude_entries = strategy.claude_settings_entries();
+            if !claude_entries.is_empty() {
+                for (key, value) in claude_entries {
+                    merge_settings_value_into_args(&mut updated, key, value)?;
+                }
+            } else if !strategy.extra_args.is_empty() {
+                let insert_at = updated
+                    .iter()
+                    .position(|arg| arg == "--" || arg == "--prompt-interactive")
+                    .unwrap_or(0);
+                for (offset, flag) in strategy.extra_args.into_iter().enumerate() {
+                    updated.insert(insert_at + offset, flag);
+                }
+            }
+
+            let out_args = if updated.is_empty() {
+                None
+            } else {
+                Some(updated)
+            };
+            Ok((out_args, Some(strategy.spawn_spec)))
+        }
+    }
+}
+
 /// Folds the launch's `--settings` object into one the caller already passed.
 ///
 /// `--settings` takes one value, so two occurrences would drop the first —
@@ -932,6 +1107,34 @@ fn is_shell_program(program: Option<&str>) -> bool {
         name,
         "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "pwsh" | "cmd"
     )
+}
+
+/// The argv that hands `text` to `launcher`'s CLI as its opening prompt.
+///
+/// The one owner of how a prompt is passed, because the text is data from an
+/// MCP caller and a bare argv element is parsed as an option when it starts
+/// with `-` (`--add-dir=/x`, `-c key=value`). Claude Code and Grok (clap)
+/// take `--` before the prompt; Antigravity takes it as the value of
+/// `--prompt-interactive`. Codex (clap, one positional PROMPT beside an optional
+/// subcommand) also takes `--`, and needs it for every prompt: without it a
+/// prompt such as `resume` or `exec` is read as a subcommand, not as text.
+/// Manvi's CLI reads its first argument as a subcommand and its terminal face
+/// (`manvi tui`) takes no opening prompt, so no prompt can reach it safely and
+/// any is refused. For a CLI we have not confirmed ends options at `--` the
+/// prompt cannot be protected, so an option-shaped one is refused.
+pub(crate) fn prompt_args(launcher: &str, text: &str) -> Result<Vec<String>, String> {
+    match launcher {
+        "claude" | "grok" | "codex" => Ok(vec!["--".to_owned(), text.to_owned()]),
+        "manvi" => Err(
+            "manvi takes no opening prompt: launch it without one and type the prompt in its terminal"
+                .to_owned(),
+        ),
+        "agy" => Ok(vec!["--prompt-interactive".to_owned(), text.to_owned()]),
+        _ if text.trim_start().starts_with('-') => Err(format!(
+            "{launcher} prompt must not start with '-': it would be read as a command-line option"
+        )),
+        _ => Ok(vec![text.to_owned()]),
+    }
 }
 
 /// Refuses raw session/resume flags in caller-supplied `args` (`--resume`,
@@ -1412,6 +1615,50 @@ pub(crate) fn apply_permission_mode(
     Ok(Some(expanded))
 }
 
+/// Validates a permission mode update for a running Claude Code control stream
+/// against the shared policy table and returns the wire mode value Claude Code
+/// accepts for `control_request` `set_permission_mode`.
+///
+/// Enforces the same `(mode == BYPASS_MODE) == acknowledged` symmetry as
+/// [`apply_permission_mode`], and normalizes the CLI flag `"manual"` to the
+/// canonical control-wire mode `"default"`.
+pub(crate) fn claude_control_permission_mode(
+    mode: &str,
+    acknowledged: bool,
+) -> Result<&'static str, String> {
+    let mode = mode.trim();
+    if mode.is_empty() {
+        return Err("Unsupported provider permission mode.".into());
+    }
+    if (mode == BYPASS_MODE) != acknowledged {
+        return Err(if acknowledged {
+            "Only bypass takes an acknowledgment.".into()
+        } else {
+            "Bypass requires acknowledgment for this attempt.".to_owned()
+        });
+    }
+    let (flags, _) = policy("claude", mode).map_err(|error| error.message)?;
+    match flags.as_slice() {
+        ["--permission-mode", "manual"] => Ok("default"),
+        ["--permission-mode", wire_mode] => Ok(*wire_mode),
+        _ => Err("Unsupported provider permission mode.".into()),
+    }
+}
+
+/// Maps a Claude Code wire or `system/status` `permissionMode` value back to
+/// Mavi's canonical permission mode id. Returns `None` for unrecognized values.
+pub(crate) fn mavi_mode_from_claude_wire(wire_mode: &str) -> Option<&'static str> {
+    match wire_mode.trim() {
+        "plan" => Some("inspect"),
+        "default" | "manual" => Some("ask"),
+        "acceptEdits" => Some("edit"),
+        "auto" => Some("auto_review"),
+        "dontAsk" => Some("preapproved"),
+        "bypassPermissions" => Some("bypass"),
+        _ => None,
+    }
+}
+
 fn policy(provider: &str, mode: &str) -> Result<(Vec<&'static str>, bool), WorkbenchError> {
     let flags = match (provider, mode) {
         ("codex", "inspect") => vec!["--sandbox", "read-only", "--ask-for-approval", "never"],
@@ -1550,13 +1797,18 @@ pub(super) fn arguments(
         COMPLETION
     };
     let skill = |name: &str| super::agy_plugin::skill_reference(provider, name);
+    let (a2a, parallel_tasks, worktrees) = (
+        skill("a2a"),
+        skill("parallel-tasks"),
+        skill("worktrees"),
+    );
     let (terminal, load, merge_train) = (skill("terminal"), skill("load"), skill("merge-train"));
     let (commit_and_merge, merge_prs, wrap_up) = (
         skill("commit-and-merge"),
         skill("merge-prs"),
         skill("wrap-up"),
     );
-    args.push(format!("Read the UTF-8 task brief at {quoted}. It opens with how to work in this repository (its own instructions, Waylode, DevMap and DevCouncil, and the verification rules), then the user's saved task and repository references. In this Waylode terminal, the {terminal} skill covers spawning and orchestrating child terminals or split file panes, the {load} skill covers checking host load before a heavy build or test and what a refusal for load means, and the {merge_train} skill covers verifying several finished branches together with one full gate run. When the user asks you to land work, the {commit_and_merge} skill commits and merges finished branches while keeping locked-in ones, the {merge_prs} skill merges pull requests, and the {wrap_up} skill winds agents down and lands everything; run those three only on the user's request. {scope} Do not publish changes (push, merge, release) on the user's behalf."));
+    args.push(format!("Read the UTF-8 task brief at {quoted}. It opens with how to work in this repository (its own instructions, Waylode, DevMap and DevCouncil, and the verification rules), then the user's saved task and repository references. In this Waylode terminal, the {a2a} skill covers peer discovery, messaging, and handoffs across Claude Code and Antigravity sessions, the {parallel_tasks} skill covers splitting multi-lane task launches, the {worktrees} skill covers worktree lifecycle, the {terminal} skill covers spawning and orchestrating child terminals or split file panes, the {load} skill covers checking host load before a heavy build or test and what a refusal for load means, and the {merge_train} skill covers verifying several finished branches together with one full gate run. When the user asks you to land work, the {commit_and_merge} skill commits and merges finished branches while keeping locked-in ones, the {merge_prs} skill merges pull requests, and the {wrap_up} skill winds agents down and lands everything; run those three only on the user's request. {scope} Do not publish changes (push, merge, release) on the user's behalf."));
     if args.iter().any(|a| a.len() > 16 * 1024 || a.contains('\0')) {
         return Err(error(
             "invalid_input",
@@ -1569,8 +1821,8 @@ pub(super) fn arguments(
 #[cfg(test)]
 mod permission_default_tests {
     use super::{
-        apply_permission_mode, permission_launchers, policy, validate_permission_default,
-        BYPASS_MODE, PERMISSION_MODES,
+        apply_permission_mode, claude_control_permission_mode, mavi_mode_from_claude_wire,
+        permission_launchers, policy, validate_permission_default, BYPASS_MODE, PERMISSION_MODES,
     };
 
     fn args(items: &[&str]) -> Option<Vec<String>> {
@@ -1712,6 +1964,64 @@ mod permission_default_tests {
                 .is_none(),
             "a plain shell gained arguments it never asked for"
         );
+    }
+
+    #[test]
+    fn claude_control_mode_maps_all_six_modes_and_enforces_bypass_ack() {
+        let cases = [
+            ("inspect", false, "plan"),
+            ("ask", false, "default"),
+            ("edit", false, "acceptEdits"),
+            ("auto_review", false, "auto"),
+            ("preapproved", false, "dontAsk"),
+            ("bypass", true, "bypassPermissions"),
+            (" ask ", false, "default"),
+        ];
+        for (mode, ack, expected) in cases {
+            assert_eq!(
+                claude_control_permission_mode(mode, ack).unwrap(),
+                expected,
+                "{mode} (ack={ack})"
+            );
+        }
+        assert!(
+            claude_control_permission_mode("bypass", false).is_err(),
+            "bypass without ack must fail"
+        );
+        for mode in PERMISSION_MODES.iter().filter(|m| **m != BYPASS_MODE) {
+            assert!(
+                claude_control_permission_mode(mode, true).is_err(),
+                "{mode} with ack must fail"
+            );
+        }
+        for bogus in ["", "  ", "yolo", "default", "manual", "BYPASS"] {
+            assert!(
+                claude_control_permission_mode(bogus, false).is_err(),
+                "{bogus:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn mavi_mode_from_claude_wire_round_trips_all_six_modes_and_manual_alias() {
+        for mode in PERMISSION_MODES {
+            let ack = mode == BYPASS_MODE;
+            let wire = claude_control_permission_mode(mode, ack).unwrap();
+            assert_eq!(
+                mavi_mode_from_claude_wire(wire),
+                Some(mode),
+                "round-trip failed for {mode} -> {wire}"
+            );
+        }
+        assert_eq!(mavi_mode_from_claude_wire("manual"), Some("ask"));
+        assert_eq!(mavi_mode_from_claude_wire(" default "), Some("ask"));
+        for unknown in ["", "  ", "yolo", "ask", "bypass", "PLAN", "accept_edits"] {
+            assert_eq!(
+                mavi_mode_from_claude_wire(unknown),
+                None,
+                "{unknown:?} must return None"
+            );
+        }
     }
 
     /// The chooser's list is derived, so this pins what it derives *to* — a
@@ -2577,6 +2887,9 @@ mod tests {
                 ("waylode:", "waylode-")
             };
             for skill in [
+                "a2a",
+                "parallel-tasks",
+                "worktrees",
                 "terminal",
                 "load",
                 "merge-train",
@@ -3584,6 +3897,41 @@ mod launch_choice_tests {
 }
 
 #[cfg(test)]
+mod prompt_args_tests {
+    use super::prompt_args;
+
+    /// Before: codex got the bare text, so `-c x=y` was a config override and
+    /// `resume` / `exec` selected a subcommand instead of being the prompt.
+    #[test]
+    fn codex_gets_every_prompt_behind_the_option_terminator() {
+        for text in ["fix the build", "-c x=y", "--model=evil", "resume", "exec"] {
+            assert_eq!(
+                prompt_args("codex", text).unwrap(),
+                ["--", text],
+                "codex prompt {text:?}"
+            );
+        }
+    }
+
+    /// Before: manvi got the bare text as argv[1], which its CLI reads as a
+    /// subcommand ("unknown command"), so every prompt launch failed inside it.
+    #[test]
+    fn manvi_refuses_any_prompt() {
+        for text in ["fix the build", "-c x=y", "tui"] {
+            let err = prompt_args("manvi", text).unwrap_err();
+            assert!(err.contains("manvi takes no opening prompt"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_launcher_refuses_an_option_shaped_prompt_only() {
+        let err = prompt_args("other", "  --add-dir=/x").unwrap_err();
+        assert!(err.contains("must not start with '-'"), "{err}");
+        assert_eq!(prompt_args("other", "plain").unwrap(), ["plain"]);
+    }
+}
+
+#[cfg(test)]
 mod hook_launch_tests {
     use super::{launch_flags, with_launch_flags, LaunchOptions};
     use serde_json::Value;
@@ -3965,5 +4313,135 @@ mod hook_launch_tests {
         assert!(super::super::claude_hook::for_launch("agy")
             .binary()
             .is_none());
+    }
+
+    #[test]
+    fn contained_posture_merges_claude_sandbox_without_duplicate_settings_and_avoids_double_sandbox() {
+        use crate::isolation::policy::{IsolationPolicy, IsolationPosture, SandboxOwner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let initial = Some(vec![
+            "--settings".to_owned(),
+            r#"{"model":"claude-sonnet-4-6"}"#.to_owned(),
+            "--".to_owned(),
+            "hello".to_owned(),
+        ]);
+        let (args, spec) = super::apply_isolation_posture(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &policy,
+            initial,
+        )
+        .unwrap();
+        let args = args.unwrap();
+        let settings_count = args.iter().filter(|a| a.as_str() == "--settings").count();
+        assert_eq!(settings_count, 1, "must merge into existing --settings");
+        let parsed: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(parsed["model"], "claude-sonnet-4-6");
+        assert_eq!(parsed["sandbox"]["enabled"], true);
+        assert_eq!(
+            parsed["permissions"]["disableBypassPermissionsMode"],
+            "disable"
+        );
+        let spec = spec.unwrap();
+        assert_eq!(spec.owner, SandboxOwner::ProviderClaude);
+        assert!(!spec.owner.is_waylode_os_sandbox());
+
+        // Non-object --settings path, --settings=path, and duplicate --settings MUST fail closed under Contained posture (#13).
+        assert!(super::apply_isolation_posture(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &policy,
+            Some(vec![
+                "--settings".to_owned(),
+                "/tmp/user-settings.json".to_owned()
+            ]),
+        )
+        .is_err());
+        assert!(super::apply_isolation_posture(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &policy,
+            Some(vec!["--settings=/tmp/user-settings.json".to_owned()]),
+        )
+        .is_err());
+        assert!(super::apply_isolation_posture(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &policy,
+            Some(vec![
+                "--settings".to_owned(),
+                "{}".to_owned(),
+                "--settings".to_owned(),
+                "/tmp/override.json".to_owned(),
+            ]),
+        )
+        .is_err());
+
+        // Raw bypass flags MUST be refused under Contained and Container (#20).
+        assert!(super::apply_isolation_posture(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &policy,
+            Some(vec!["--dangerously-skip-permissions".to_owned()]),
+        )
+        .is_err());
+        let container_policy = IsolationPolicy {
+            posture: IsolationPosture::Container,
+            ..Default::default()
+        };
+        assert!(super::apply_isolation_posture(
+            Some("codex"),
+            None,
+            dir.path(),
+            &container_policy,
+            Some(vec!["--yolo".to_owned()]),
+        )
+        .is_err());
+
+        let (codex_args, codex_spec) = super::apply_isolation_posture(
+            Some("codex"),
+            None,
+            dir.path(),
+            &policy,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            codex_args.unwrap(),
+            vec!["--sandbox".to_owned(), "workspace-write".to_owned()]
+        );
+        assert_eq!(codex_spec.unwrap().owner, SandboxOwner::ProviderCodex);
+
+        assert!(super::apply_isolation_posture(
+            Some("claude"),
+            Some("bypass"),
+            dir.path(),
+            &policy,
+            None,
+        )
+        .is_err());
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let (_grok_args, grok_spec) = super::apply_isolation_posture(
+                Some("grok"),
+                Some("edit"),
+                dir.path(),
+                &policy,
+                None,
+            )
+            .unwrap();
+            assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
+        }
     }
 }

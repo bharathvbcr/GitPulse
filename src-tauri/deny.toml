@@ -33,6 +33,32 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant merged into zbus 6; upstream tauri plugins require zbus 5" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names merged into zbus 6; upstream tauri plugins require zbus 5" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive merged into zbus 6; upstream tauri plugins require zbus 5" },
+  # Wrong scalar multiplication in curve25519-dalek's AVX-512 backend
+  # (published 2026-11-29). Neither copy in this graph compiles that backend:
+  # 5.0.0 (ed25519-dalek 3, x25519-dalek 3) selects it only under
+  # `--cfg curve25519_dalek_backend="avx512"` or the avx512ifma+avx512vl target
+  # features, and nothing here sets RUSTFLAGS, target-cpu or that cfg; 4.1.3
+  # (under snow 0.10) compiles it only on a nightly compiler, and release builds
+  # use stable. snow also uses only x-only X25519, which the advisory exempts.
+  # The only fix, 5.1.0, is inside the 3-day publish cooldown and does not reach
+  # snow's 4.1.3. Revisit by 2026-12-06: `cargo update -p curve25519-dalek@5.0.0`
+  # and drop this entry once snow moves off 4.x.
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not compiled (stable toolchain, no avx512 cfg or target features); fix 5.1.0 is in the publish cooldown and 4.1.3 under snow has no fix" },
+  # snow's HandshakeState rolls back its symmetric state on a bad message but
+  # not the cipher key. waylode-protocol's NoiseHandshake marks itself failed on
+  # the first read or write error and refuses every later message, so no
+  # handshake state ever processes a message after a failure (test:
+  # kat_a_failed_handshake_state_refuses_every_later_message). The fix, snow
+  # 0.10.2, was published 2026-12-01 and is inside the 3-day publish cooldown.
+  # Revisit by 2026-12-04: `cargo update -p snow --precise 0.10.2` and drop this.
+  { id = "RUSTSEC-2026-0626", reason = "a failed NoiseHandshake is never reused (it refuses after the first error); fix 0.10.2 is in the publish cooldown" },
+  # bincode 1.3.3 is unmaintained (no vulnerability). It reaches this graph only
+  # through syntect, whose `parsing` feature always enables its dump loader; the
+  # only bytes it decodes are syntect's own syntax set compiled into the binary
+  # (SyntaxSet::load_defaults_newlines in src/syntax/mod.rs), never a file or
+  # network input. syntect is trimmed to default-syntaxes + regex-fancy, which
+  # already drops yaml-rust. Revisit when syntect ships a release off bincode 1.
+  { id = "RUSTSEC-2025-0141", reason = "bincode reached only via syntect's built-in syntax dump, decoded from bytes compiled into the binary; no external input" },
 ]
 
 [licenses]

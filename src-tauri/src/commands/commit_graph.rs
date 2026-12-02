@@ -1030,16 +1030,3 @@ pub(super) fn stack_hierarchy(
         walk_incomplete: cut_short && unresolved_branches > 0,
     })
 }
-
-#[tauri::command(async)]
-pub fn cmd_get_bezier_connector(
-    from_lane: u32,
-    from_row: usize,
-    to_lane: u32,
-    to_row: usize,
-    color_index: u32,
-    is_merge: bool,
-) -> CubicBezierCurve {
-    let calc = BezierGeometryCalculator::new(26.0, 36.0, 20.0, 18.0);
-    calc.calculate_connector(from_lane, from_row, to_lane, to_row, color_index, is_merge)
-}

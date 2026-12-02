@@ -615,9 +615,19 @@ fn real_ssh_the_mac_sign_in_reaches_only_the_agent_on_a_remote_host() {
     // One batch call, with `stdin` when given.
     let ssh = |remote: &str, stdin: Option<&[u8]>| {
         let argv = super::ssh::batch_argv(&env, &alias, remote).unwrap();
-        let run = super::ssh::run(&env, &argv, stdin, Duration::from_secs(60), super::ssh::MAX_OUTPUT)
-            .unwrap();
-        println!("$ {remote}\n  -> {} {:?}", run.status, String::from_utf8_lossy(&run.stdout));
+        let run = super::ssh::run(
+            &env,
+            &argv,
+            stdin,
+            Duration::from_secs(60),
+            super::ssh::MAX_OUTPUT,
+        )
+        .unwrap();
+        println!(
+            "$ {remote}\n  -> {} {:?}",
+            run.status,
+            String::from_utf8_lossy(&run.stdout)
+        );
         run
     };
     let sh = |script: &str| {
@@ -641,7 +651,11 @@ fn real_ssh_the_mac_sign_in_reaches_only_the_agent_on_a_remote_host() {
 
     let home = String::from_utf8(sh("printf %s \"$HOME\"").stdout).unwrap();
     assert!(home.starts_with('/'), "{home}");
-    assert_eq!(sh("command -v tmux >/dev/null").status, 0, "tmux is on the host");
+    assert_eq!(
+        sh("command -v tmux >/dev/null").status,
+        0,
+        "tmux is on the host"
+    );
     let session_home = format!("{home}/p7-test/home");
     // The fake agent: says whether it was given the token, never what it is.
     let agent = format!(
@@ -739,12 +753,18 @@ fn real_ssh_the_mac_sign_in_reaches_only_the_agent_on_a_remote_host() {
         "the tmux server's own environment"
     );
     assert_eq!(
-        sh(&format!("grep -rlF 'test-token-not-real' '{home}/p7-test' | wc -l")).stdout,
+        sh(&format!(
+            "grep -rlF 'test-token-not-real' '{home}/p7-test' | wc -l"
+        ))
+        .stdout,
         b"0\n",
         "a file on the host holds the token"
     );
     assert_ne!(
-        sh(&format!("[ -e '{session_home}/.waylode-runner/sessions/{SID}/token.pipe' ]")).status,
+        sh(&format!(
+            "[ -e '{session_home}/.waylode-runner/sessions/{SID}/token.pipe' ]"
+        ))
+        .status,
         0,
         "the pipe was removed once it was read"
     );

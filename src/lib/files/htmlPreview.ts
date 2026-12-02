@@ -52,10 +52,14 @@ export const HTML_MODE_TTL_MS = 30_000;
 /**
  * Defense-in-depth CSP injected inside the sandboxed `srcdoc` document.
  * Scripts, plugins, frames, form submissions, and arbitrary network fetches
- * are blocked; inline/inlined styles and local/HTTPS images remain permitted.
+ * are blocked; inline/inlined styles and local (data:/blob:) images remain
+ * permitted. Remote images are deliberately NOT allowed: a repository HTML file
+ * must not phone home (tracking pixel, IP leak) just by being previewed. img-src
+ * also governs srcset, <picture>, CSS url(), poster and SVG <image>, so dropping
+ * https: here blocks every remote fetch class without rewriting markup.
  */
 export const HTML_PREVIEW_SANDBOX_CSP =
-  "default-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob: https:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none';";
+  "default-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none';";
 
 /** Container width threshold for side-by-side vs stacked Split mode. */
 export const HTML_SPLIT_HORIZONTAL_MIN_WIDTH = 620;
@@ -215,23 +219,6 @@ export function matchHtmlViewMode(
   return { mode: request.mode, nonce: request.nonce };
 }
 
-/** Consumes the pending mode request if it matches `(repo, path)` and has not expired. */
-export function consumeHtmlViewMode(
-  repo: string | null | undefined,
-  path: string,
-  now: number = Date.now(),
-): HtmlViewMode | null {
-  const current = get(pendingMode);
-  if (!current) return null;
-  if (now - current.at > HTML_MODE_TTL_MS) {
-    pendingMode.set(null);
-    return null;
-  }
-  if (!peekHtmlViewModeMatch(current, repo, path, now)) return null;
-  pendingMode.set(null);
-  return current.mode;
-}
-
 /**
  * Clears the pending mode request when it targets `(repo, path)`.
  * Called when the user explicitly selects a mode button or a line-reveal
@@ -333,14 +320,26 @@ export interface InlinedAssetResult {
 const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const EXTERNAL_URL_RE = /^(?:https?:|\/\/)/i;
 
+const BASIC_ENTITY_VALUES: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  "#39": "'",
+  apos: "'",
+  nbsp: " ",
+};
+
+/**
+ * Decodes the basic named entities exactly once, in a single left-to-right pass.
+ * Sequential per-entity replaces would decode `&amp;lt;` twice (to `<`); here it
+ * decodes to the literal text `&lt;`, so the later `escapeAttrValue` escapes once.
+ */
 function decodeBasicEntities(text: string): string {
-  return text
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&nbsp;/gi, " ");
+  return text.replace(
+    /&(amp|lt|gt|quot|#39|apos|nbsp);/gi,
+    (_match, name: string) => BASIC_ENTITY_VALUES[name.toLowerCase()],
+  );
 }
 
 function escapeAttrValue(value: string): string {

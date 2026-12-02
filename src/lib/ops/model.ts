@@ -121,37 +121,61 @@ export function formatReleaseDate(isoString: string): string {
   }
 }
 
-export function summarizeReleases(releases: ReleaseInfo[], truncated = false): string {
-  const count = releases.length;
-  if (count === 0) return "No releases";
-  const suffix = truncated ? " (capped)" : "";
-  return `${count} release${count === 1 ? "" : "s"}${suffix}`;
-}
-
 const STABLE_RELEASE = /^v(\d+)\.(\d+)\.(\d+)$/;
+const BETA_RELEASE = /^v(\d+)\.(\d+)\.(\d+)-beta\.([1-9]\d*)$/;
 
-/** Suggests one patch past the highest stable vMAJOR.MINOR.PATCH tag. */
+/**
+ * Suggests one patch past the highest stable `vMAJOR.MINOR.PATCH` tag.
+ * When a repository has published only `-beta.N` tags so far (no stable tag
+ * yet), suggests the next beta `vMAJOR.MINOR.PATCH-beta.(N+1)` instead of
+ * regressing to `v0.0.1`.
+ */
 export function releaseTagSuggestion(tags: string[]): string {
   let best: [number, number, number] | null = null;
+  let bestBeta: [number, number, number, number] | null = null;
   for (const tag of tags) {
     const match = STABLE_RELEASE.exec(tag);
-    if (!match) continue;
-    const candidate: [number, number, number] = [
-      Number(match[1]),
-      Number(match[2]),
-      Number(match[3]),
-    ];
-    if (
-      !best ||
-      candidate[0] > best[0] ||
-      (candidate[0] === best[0] && candidate[1] > best[1]) ||
-      (candidate[0] === best[0] && candidate[1] === best[1] && candidate[2] > best[2])
-    ) {
-      best = candidate;
+    if (match) {
+      const candidate: [number, number, number] = [
+        Number(match[1]),
+        Number(match[2]),
+        Number(match[3]),
+      ];
+      if (
+        !best ||
+        candidate[0] > best[0] ||
+        (candidate[0] === best[0] && candidate[1] > best[1]) ||
+        (candidate[0] === best[0] && candidate[1] === best[1] && candidate[2] > best[2])
+      ) {
+        best = candidate;
+      }
+      continue;
+    }
+    const betaMatch = BETA_RELEASE.exec(tag);
+    if (betaMatch) {
+      const candidate: [number, number, number, number] = [
+        Number(betaMatch[1]),
+        Number(betaMatch[2]),
+        Number(betaMatch[3]),
+        Number(betaMatch[4]),
+      ];
+      if (
+        !bestBeta ||
+        candidate[0] > bestBeta[0] ||
+        (candidate[0] === bestBeta[0] && candidate[1] > bestBeta[1]) ||
+        (candidate[0] === bestBeta[0] && candidate[1] === bestBeta[1] && candidate[2] > bestBeta[2]) ||
+        (candidate[0] === bestBeta[0] &&
+          candidate[1] === bestBeta[1] &&
+          candidate[2] === bestBeta[2] &&
+          candidate[3] > bestBeta[3])
+      ) {
+        bestBeta = candidate;
+      }
     }
   }
-  if (!best) return "v0.0.1";
-  return `v${best[0]}.${best[1]}.${best[2] + 1}`;
+  if (best) return `v${best[0]}.${best[1]}.${best[2] + 1}`;
+  if (bestBeta) return `v${bestBeta[0]}.${bestBeta[1]}.${bestBeta[2]}-beta.${bestBeta[3] + 1}`;
+  return "v0.0.1";
 }
 
 export function summarizeCommitReview(report: CommitReviewReport): string {

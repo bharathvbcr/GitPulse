@@ -94,16 +94,34 @@
     withPersistedLogSection,
   } from "../diagnostics/report";
   import { unreadablePersistedLog, type PersistedLog } from "../diagnostics/types";
+  import {
+    readLogFiles,
+    revealLogFolder,
+    setDetailedLogging,
+    type LogFilesReport,
+  } from "../diagnostics/logFiles";
+  import {
+    buildIssueReport,
+    formatLogBytes,
+    logFilesNotices,
+    retentionLabel,
+    scrubHomeDir,
+  } from "../diagnostics/logReport";
+  import { hostPlatformNow } from "../stores/platformStore";
   import Checkbox from "./Checkbox.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
-  import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check } from "@lucide/svelte";
+  import Toggle from "./Toggle.svelte";
+  import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug } from "@lucide/svelte";
 
   let {
     isOpen = false,
     onClose,
+    onReportIssue,
   }: {
     isOpen?: boolean;
     onClose?: () => void;
+    /** Opens the project's new-issue page; the report itself goes on the clipboard. */
+    onReportIssue?: () => void;
   } = $props();
 
   const FILTERS: Array<{ value: SeverityFilter; label: string }> = [
@@ -197,7 +215,7 @@
   function daemonNoticeFor(status: DaemonStatus): string | null {
     if (status.error) return `The attribution daemon couldn't be checked: ${redactDiagnosticText(String(status.error))}`;
     if (!status.running || !status.mismatch) return null;
-    return `A wayloded from another version (${redactDiagnosticText(String(status.version ?? "unknown"))}, this app is ${redactDiagnosticText(String(status.app_version))}) is running${status.pid ? ` as pid ${status.pid}` : ""}. Restart it so it writes with this version's rules.`;
+    return `A wayloded daemon from another version (${redactDiagnosticText(String(status.version ?? "unknown"))}, this app is ${redactDiagnosticText(String(status.app_version))}) is running${status.pid ? ` as pid ${status.pid}` : ""}. Restart it so it writes with this version's rules.`;
   }
 
   async function loadBackendContext(generation: number): Promise<void> {
@@ -277,6 +295,13 @@
       copying = null;
       copiedGroupKey = null;
       copyFailedGroupKey = null;
+      logsOpen = false;
+      logFiles = null;
+      logFilesError = null;
+      logFilesLoading = false;
+      logFilesGeneration += 1;
+      logNote = null;
+      logBusy = null;
       return;
     }
     void beginBackendLoad();
@@ -377,6 +402,14 @@
       return;
     }
 
+    const ok = await copyText(assembleReport());
+    copying = null;
+    if (!isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)) return;
+    flashCopyOutcome("report", ok);
+  }
+
+  /** The full report from what is loaded now: frontend ring, backend tails, durable tail. */
+  function assembleReport(): string {
     let report = withBackendLogSection(formatDiagnosticReport($diagnostics, new Date(), APP_VERSION, $diagnosticHealth), backendLines);
     if (memoryReadError) {
       report = [
@@ -386,14 +419,140 @@
         `  ! couldn't be read: ${memoryReadError}`,
       ].join("\n");
     }
-    report = withPersistedLogSection(
+    return withPersistedLogSection(
       report,
       persistedLog ?? unreadablePersistedLog("backend diagnostics have not loaded"),
     );
-    const ok = await copyText(report);
-    copying = null;
-    if (!isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)) return;
-    flashCopyOutcome("report", ok);
+  }
+
+  // ── Log files ────────────────────────────────────────────────────────────
+  // Loaded only when the disclosure is opened: most people never need the
+  // folder, and the section must not add commands to every opening.
+  let logsOpen = $state(false);
+  let logFiles = $state<LogFilesReport | null>(null);
+  let logFilesError = $state<string | null>(null);
+  let logFilesLoading = $state(false);
+  let logFilesGeneration = 0;
+  let logNote = $state<{ ok: boolean; text: string } | null>(null);
+  let logBusy = $state<"reveal" | "path" | "recent" | "detailed" | "report" | null>(null);
+
+  async function loadLogFiles(): Promise<void> {
+    const generation = ++logFilesGeneration;
+    logFilesLoading = true;
+    logFilesError = null;
+    try {
+      const report = await readLogFiles();
+      if (generation !== logFilesGeneration) return;
+      logFiles = report;
+    } catch (error) {
+      if (generation !== logFilesGeneration) return;
+      logFilesError = formatDiagnosticFailure(error);
+    } finally {
+      if (generation === logFilesGeneration) logFilesLoading = false;
+    }
+  }
+
+  function onLogsToggle(event: Event) {
+    logsOpen = (event.currentTarget as HTMLDetailsElement).open;
+    if (logsOpen && !logFiles && !logFilesLoading) void loadLogFiles();
+  }
+
+  function say(ok: boolean, text: string) {
+    logNote = { ok, text };
+  }
+
+  async function openLogFolder() {
+    if (logBusy) return;
+    logBusy = "reveal";
+    logNote = null;
+    try {
+      await revealLogFolder();
+    } catch (error) {
+      say(false, `Couldn't open the logs folder: ${formatDiagnosticFailure(error)}`);
+    } finally {
+      logBusy = null;
+    }
+  }
+
+  async function copyFolderPath() {
+    if (logBusy || !logFiles?.dir) return;
+    logBusy = "path";
+    logNote = null;
+    const ok = await copyText(logFiles.dir);
+    logBusy = null;
+    say(ok, ok ? "Folder path copied." : "Couldn't copy the folder path.");
+  }
+
+  async function copyRecentLog() {
+    if (logBusy) return;
+    const lines = persistedLog?.lines ?? [];
+    if (lines.length === 0) {
+      say(false, persistedLog ? "There are no recent log lines to copy." : "The recent log has not loaded yet.");
+      return;
+    }
+    logBusy = "recent";
+    logNote = null;
+    const ok = await copyText(scrubHomeDir(lines.join("\n"), logFiles?.home_dir ?? ""));
+    logBusy = null;
+    say(ok, ok ? `Copied the last ${lines.length} log lines.` : "Couldn't copy the recent log.");
+  }
+
+  async function changeDetailed(next: boolean) {
+    if (logBusy || !logFiles) return;
+    logBusy = "detailed";
+    logNote = null;
+    try {
+      const enabled = await setDetailedLogging(next);
+      if (logFiles) logFiles = { ...logFiles, detailed: enabled };
+    } catch (error) {
+      say(false, `Couldn't change detailed logging: ${formatDiagnosticFailure(error)}`);
+    } finally {
+      logBusy = null;
+    }
+  }
+
+  async function reportIssue() {
+    if (logBusy) return;
+    logBusy = "report";
+    logNote = null;
+    try {
+      if (backendLoad) await backendLoad;
+      else if (backendStatus === "idle" || backendStatus === "loading") await beginBackendLoad();
+      const generation = backendLoadGeneration;
+      let logs = logFiles;
+      let logsError = logFilesError;
+      if (!logs) {
+        try {
+          logs = await readLogFiles();
+          logFiles = logs;
+          logFilesError = null;
+        } catch (error) {
+          logsError = formatDiagnosticFailure(error);
+        }
+      }
+      if (!isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)) return;
+      const text = buildIssueReport({
+        report: assembleReport(),
+        version: APP_VERSION,
+        os: hostPlatformNow().os,
+        userAgent: typeof navigator === "undefined" ? "" : navigator.userAgent,
+        logs,
+        logsError,
+        generatedAt: new Date(),
+      });
+      // The report goes on the clipboard, never into the URL: it can be long
+      // and it is the person's to review before it is public.
+      if (!(await copyText(text))) {
+        say(false, "Couldn't copy the report, so the issue page was not opened. Use Copy report instead.");
+        return;
+      }
+      say(true, "Report copied — paste it into the issue.");
+      onReportIssue?.();
+    } catch (error) {
+      say(false, `Couldn't prepare the report: ${formatDiagnosticFailure(error)}`);
+    } finally {
+      logBusy = null;
+    }
   }
 </script>
 
@@ -420,6 +579,7 @@
         <div class="flex items-center gap-2 text-sm font-semibold text-textPrimary shrink-0">
           <Activity size={16} class="text-accent" />
           <span>Diagnostics</span>
+          <span class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal" data-app-version>v{APP_VERSION}</span>
         </div>
         <div class="gp-segmented" role="group" aria-label="Filter by severity">
           {#each FILTERS as option (option.value)}
@@ -662,6 +822,78 @@
             {/if}
           </div>
         {/each}
+
+        <details
+          class="rounded-xl border border-edge bg-background px-3 py-2"
+          open={logsOpen}
+          ontoggle={onLogsToggle}
+          data-log-files
+        >
+          <summary class="cursor-pointer text-meta font-medium text-textPrimary">Log files</summary>
+          <div class="pt-2 space-y-2">
+            {#if logFilesLoading && !logFiles}
+              <p class="text-meta text-textMuted" role="status">Reading the log folder…</p>
+            {/if}
+            {#if logFilesError}
+              <p class="text-meta text-warn wrap-break-word" role="alert">Couldn't read the log folder: {logFilesError}</p>
+              <button type="button" class="gp-btn px-2!" data-size="sm" onclick={() => void loadLogFiles()} disabled={logFilesLoading}>Try again</button>
+            {/if}
+            {#if logFiles}
+              <p class="text-meta text-textMuted">
+                Waylode keeps its own log on disk so a problem can be looked into after the fact. {retentionLabel(logFiles)}
+              </p>
+              <dl class="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-meta">
+                <dt class="text-textMuted">Folder</dt>
+                <dd class="font-mono text-micro break-all select-text">{logFiles.dir_display || "none"}</dd>
+                <dt class="text-textMuted">Size</dt>
+                <dd>{formatLogBytes(logFiles.total_bytes)} in {logFiles.files.length} {logFiles.files.length === 1 ? "file" : "files"}</dd>
+                {#if logFiles.oldest_retained_utc}
+                  <dt class="text-textMuted">Oldest kept</dt>
+                  <dd class="font-mono text-micro">{logFiles.oldest_retained_utc}</dd>
+                {/if}
+              </dl>
+              {#each logFilesNotices(logFiles) as notice (notice.text)}
+                <p class="text-meta wrap-break-word {notice.tone === 'warn' ? 'text-warn' : 'text-textMuted'}">{notice.text}</p>
+              {/each}
+              <Toggle
+                label="Detailed logging until restart"
+                description="Records debug-level detail until Waylode restarts. Turn it on to reproduce a problem, then report it."
+                checked={logFiles.detailed}
+                disabled={logBusy !== null}
+                onchange={(next) => void changeDetailed(next)}
+              />
+            {/if}
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" class="gp-btn" data-size="sm" onclick={() => void openLogFolder()} disabled={logBusy !== null}>
+                <FolderOpen size={13} />
+                <span>Open logs folder</span>
+              </button>
+              <button type="button" class="gp-btn" data-size="sm" onclick={() => void copyFolderPath()} disabled={logBusy !== null || !logFiles?.dir}>
+                <Copy size={13} />
+                <span>Copy folder path</span>
+              </button>
+              <button type="button" class="gp-btn" data-size="sm" onclick={() => void copyRecentLog()} disabled={logBusy !== null}>
+                <ClipboardCopy size={13} />
+                <span>Copy recent log</span>
+              </button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-variant="primary"
+                onclick={() => void reportIssue()}
+                disabled={logBusy !== null}
+                title="Copies a report to the clipboard, then opens the issue page to paste it into"
+              >
+                <Bug size={13} />
+                <span>Report an issue</span>
+              </button>
+            </div>
+            {#if logNote}
+              <p class="text-meta wrap-break-word {logNote.ok ? 'text-ok' : 'text-warn'}" role="status" aria-live="polite">{logNote.text}</p>
+            {/if}
+          </div>
+        </details>
       </div>
 
       {#snippet copyButtonContent(target: CopyTarget, idleLabel: string)}

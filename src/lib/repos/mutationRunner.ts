@@ -1,9 +1,28 @@
 import { writable } from "svelte/store";
 import { harnessStore, type PolicyVerdict } from "../stores/harnessStore";
 import { describeError } from "../ui/copy/describeFailure";
+import { IpcError, readIpcError } from "../ipc/invoke";
 import { isSectionOnScreen } from "../views/viewRegistry";
+import { clampSession } from "../features/clamp";
+import { disabledFeatures } from "../features/featureStore";
+import type { ViewTab } from "./persist";
 import type { HydrationFacet } from "./hydration";
+import { isCaseInsensitiveFs, sameRepo } from "./paths";
 import type { MutationOutcome, MutationTarget, RepoSession } from "./storeTypes";
+
+/**
+ * Whether History → Diff is what the person sees. The stored session keeps a
+ * turned-off view or section (so turning it back on restores it), so it is
+ * read through the same clamp the published state goes through.
+ */
+export function diffPaneShown(
+  activeTab: ViewTab,
+  viewSections: Readonly<Record<string, string>>,
+  disabled: readonly string[],
+): boolean {
+  const shown = clampSession(activeTab, viewSections, disabled);
+  return isSectionOnScreen(shown.activeTab, shown.viewSections, "history", "diff");
+}
 
 /** The refusal a mutation returns when its captured target no longer names the repository. */
 export const REPOSITORY_CHANGED =
@@ -73,7 +92,17 @@ export interface MutationRunnerDeps {
   selectFileDiff(filePath: string, isStaged: boolean): Promise<void>;
   markEchoSuccess(path: string): void;
   replayDroppedEchoes(path: string, refreshed: boolean): void;
+  /**
+   * Asks the person to trust `path` (`repoStore.trustRepo`): resolves to the
+   * trusted path, or null when they declined. Absent means a refusal is never
+   * turned into a question, which is for tests of the runner itself.
+   */
+  requestTrust?(path: string): Promise<string | null>;
 }
+
+/** What a refused mutation says when the person would not trust the repository: nothing ran. */
+export const MUTATION_NOT_TRUSTED =
+  "This repository is not trusted for that, so nothing was run. Git and Waylode's read tools work here; changing it needs your approval.";
 
 /**
  * Owns per-repository mutation queuing, active mutation tracking for the quit
@@ -107,6 +136,34 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
       if (entry.path === path) return true;
     }
     return false;
+  }
+
+  /**
+   * Runs `action`, and when the backend refused it because the repository is
+   * not trusted (kind `repository_trust_required`, never its text) asks the
+   * person to trust it and runs the action once more. A repository that opened
+   * as inert reads fine and refuses the writes that run its code (stage, stash,
+   * commit); the refusal names the app the person is already in, so the way
+   * forward has to be the prompt itself. A decline keeps the refusal's kind and
+   * says that nothing ran; it does not mark the tab as blocked, because the
+   * tab's reads still work.
+   */
+  async function runWithTrust(path: string, action: (path: string) => Promise<unknown>): Promise<unknown> {
+    try {
+      return await action(path);
+    } catch (first: unknown) {
+      const refusal = readIpcError(first);
+      if (refusal?.kind !== "repository_trust_required" || !deps.requestTrust) throw first;
+      const named = refusal.detail && typeof refusal.detail === "object" ? (refusal.detail as { path?: unknown }).path : undefined;
+      // The refusal's path is asked about only when it belongs to the acting
+      // tab (the tab's own checkout or a folder inside it); a refusal about
+      // another repository never raises a prompt for it from this tab's action.
+      const options = { caseInsensitive: isCaseInsensitiveFs() };
+      const belongs = typeof named === "string" && named !== "" && (sameRepo(named, path, options) || named.startsWith(`${path.replace(/[\\/]+$/, "")}/`));
+      const trusted = await deps.requestTrust(belongs ? (named as string) : path);
+      if (trusted === null) throw new IpcError("repository_trust_required", MUTATION_NOT_TRUSTED, refusal.detail);
+      return await action(path);
+    }
   }
 
   const pathQueues = new Map<string, Promise<void>>();
@@ -172,7 +229,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
           surfaced: false,
         };
       }
-      const result = await action(path);
+      const result = await runWithTrust(path, action);
       succeeded = true;
       const policy = recordPolicyVerdict(result, path);
       harnessStore.recordAction({
@@ -196,7 +253,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
           still.selectionKind === "file" &&
           still.selectedFilePath &&
           !still.selectedCommitId &&
-          isSectionOnScreen(still.activeTab, still.viewSections, "history", "diff")
+          diffPaneShown(still.activeTab, still.viewSections, disabledFeatures())
         ) {
           void deps.selectFileDiff(still.selectedFilePath, still.selectedIsStaged);
         }

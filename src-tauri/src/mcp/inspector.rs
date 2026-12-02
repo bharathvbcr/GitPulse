@@ -4,7 +4,9 @@
 //! ring buffer with timestamp, tool name, repo path, latency_ms, payload_bytes,
 //! ok/error status, and `deadline_expired` / `walk_incomplete` / `truncated` flags.
 
+#[cfg(feature = "gui")]
 use crate::commands::off_thread;
+#[cfg(feature = "gui")]
 use crate::ipc_error::IpcError;
 use crate::ledger::ids;
 use serde::{Deserialize, Serialize};
@@ -389,6 +391,7 @@ pub fn record_failed_call(
 }
 
 /// Returns recent `waylode-mcp` tool invocations from the live ring buffer.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mcp_inspector_recent(
     tool_filter: Option<String>,

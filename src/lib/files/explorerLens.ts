@@ -48,11 +48,6 @@ export function showExplorerRail(rail: ExplorerRail): void {
   state.update((s) => ({ ...s, rail, searchFocusPending: rail === "search" }));
 }
 
-/** Search when the tree is up, the tree when Search is. */
-export function toggleExplorerSearch(): void {
-  showExplorerRail(get(state).rail === "search" ? "files" : "search");
-}
-
 /** True once per request to search: the caller should focus its box. */
 export function consumeSearchFocus(): boolean {
   if (!get(state).searchFocusPending) return false;

@@ -306,15 +306,39 @@ pub(super) fn network_probes() -> usize {
 /// the final response's status, after every redirect.
 const HEAD_STATUS_PREFIX: &str = "gitpulse-http-status:";
 
+/// Default timeout for a single HTTP HEAD probe.
+const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum number of HTTPS redirects curl will follow on a HEAD or download.
+const MAX_CURL_REDIRS: &str = "5";
+
+/// Maximum seconds curl may spend establishing a connection before failing.
+const MAX_CURL_CONNECT_SECS: u64 = 10;
+
 /// No `-f`: with it a 404 exits with a code (56 on a HEAD to GitHub, measured
 /// 2026-10-17) that does not tell "the asset is not there" from "the server
 /// could not be asked". The status is read from `-w` instead.
+///
+/// `-q` MUST be the very first argument: curl ignores `~/.curlrc` only when
+/// `-q` is passed first, preventing ambient user config from injecting auth
+/// headers, proxies or protocol overrides into anonymous release probes.
+#[cfg(test)]
 fn curl_head_args(url: &str) -> Vec<String> {
-    let mut args: Vec<String> = ["-sI", "-L"].map(String::from).into();
+    curl_head_args_with_timeout(url, DEFAULT_HEAD_TIMEOUT)
+}
+
+fn curl_head_args_with_timeout(url: &str, timeout: Duration) -> Vec<String> {
+    let max_secs = timeout.as_secs().max(1);
+    let connect_secs = max_secs.min(MAX_CURL_CONNECT_SECS);
+    let mut args: Vec<String> = ["-q", "-sI", "-L"].map(String::from).into();
     args.extend(CURL_HTTPS_ONLY.map(String::from));
     args.extend([
+        "--max-redirs".to_string(),
+        MAX_CURL_REDIRS.to_string(),
+        "--connect-timeout".to_string(),
+        connect_secs.to_string(),
         "--max-time".to_string(),
-        "15".to_string(),
+        max_secs.to_string(),
         "-w".to_string(),
         format!("\n{HEAD_STATUS_PREFIX}%{{http_code}}\n"),
         url.to_string(),
@@ -347,9 +371,13 @@ fn head_verdict(success: bool, stdout: &[u8]) -> Result<bool, String> {
 }
 
 fn curl_download_args(url: &str, dest: &Path) -> Vec<String> {
-    let mut args: Vec<String> = ["-fsSL", "-L"].map(String::from).into();
+    let mut args: Vec<String> = ["-q", "-fsSL", "-L"].map(String::from).into();
     args.extend(CURL_HTTPS_ONLY.map(String::from));
     args.extend([
+        "--max-redirs".to_string(),
+        MAX_CURL_REDIRS.to_string(),
+        "--connect-timeout".to_string(),
+        MAX_CURL_CONNECT_SECS.to_string(),
         "--max-time".to_string(),
         DOWNLOAD_DEADLINE.as_secs().to_string(),
         "--max-filesize".to_string(),
@@ -362,14 +390,23 @@ fn curl_download_args(url: &str, dest: &Path) -> Vec<String> {
 }
 
 pub(crate) fn http_head_ok(url: &str) -> Result<bool, CommandError> {
+    http_head_ok_with_timeout(url, DEFAULT_HEAD_TIMEOUT)
+}
+
+pub(crate) fn http_head_ok_with_timeout(url: &str, timeout: Duration) -> Result<bool, CommandError> {
+    if timeout.is_zero() {
+        return Err("HTTP HEAD deadline exhausted before probe could start".into());
+    }
     #[cfg(test)]
     NETWORK_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let curl =
         process::find_external_tool("curl").ok_or_else(|| "curl is not installed".to_string())?;
     let mut cmd = Command::new(&curl);
-    cmd.args(curl_head_args(url));
-    let run =
-        process::run_bounded_capped(cmd, "curl head", Duration::from_secs(20), None, 64 * 1024)?;
+    cmd.args(curl_head_args_with_timeout(url, timeout));
+    let run = process::run_bounded_capped(cmd, "curl head", timeout, None, 64 * 1024)?;
+    // Refuse truncated header output loudly: if the response exceeded the
+    // 64 KiB capture cap, the `-w` status trailer may have been cut off.
+    let run = run.require_complete("curl head")?;
     head_verdict(run.success, &run.stdout)
         .map_err(|e| format!("{e} (curl exit {})", run.status_code))
         .map_err(CommandError::from)
@@ -583,21 +620,32 @@ fn unpack_asset(
 }
 
 fn find_named_file(root: &Path, name: &str) -> Result<PathBuf, String> {
-    fn walk(dir: &Path, name: &str, out: &mut Option<PathBuf>) -> std::io::Result<()> {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
+    // The archive is attacker-shaped until proven otherwise, so the walk never
+    // follows a link: a symlinked directory could lead out of the extraction
+    // root, and a symlinked binary would copy whatever it points at.
+    fn walk(dir: &Path, name: &str, out: &mut Option<PathBuf>) -> Result<(), String> {
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
-            if path.is_dir() {
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let named = path.file_name().and_then(|s| s.to_str()) == Some(name);
+            if kind.is_symlink() {
+                if named {
+                    return Err(format!("archive entry {name} is a symlink"));
+                }
+            } else if kind.is_dir() {
                 walk(&path, name, out)?;
-            } else if path.file_name().and_then(|s| s.to_str()) == Some(name) {
+            } else if named {
                 *out = Some(path);
+            }
+            if out.is_some() {
                 return Ok(());
             }
         }
         Ok(())
     }
     let mut found = None;
-    walk(root, name, &mut found).map_err(|e| e.to_string())?;
+    walk(root, name, &mut found)?;
     found.ok_or_else(|| format!("archive did not contain {name}"))
 }
 
@@ -678,6 +726,43 @@ pub fn install_bytes_with_checksum(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn find_named_file_never_follows_a_symlinked_directory_or_returns_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::TempDir::new().unwrap();
+        fs::write(outside.path().join("devmap"), b"outside").unwrap();
+
+        // A directory link that leads out of the extraction root.
+        let via_dir = tempfile::TempDir::new().unwrap();
+        symlink(outside.path(), via_dir.path().join("link")).unwrap();
+        assert!(
+            super::find_named_file(via_dir.path(), "devmap").is_err(),
+            "a binary reachable only through a symlinked directory must not be found"
+        );
+
+        // The binary itself being a link to a file outside the root.
+        let via_file = tempfile::TempDir::new().unwrap();
+        symlink(
+            outside.path().join("devmap"),
+            via_file.path().join("devmap"),
+        )
+        .unwrap();
+        assert!(
+            super::find_named_file(via_file.path(), "devmap").is_err(),
+            "a symlinked binary must be refused"
+        );
+
+        // A real file in a real subdirectory is still found.
+        let honest = tempfile::TempDir::new().unwrap();
+        fs::create_dir(honest.path().join("pkg")).unwrap();
+        fs::write(honest.path().join("pkg/devmap"), b"ok").unwrap();
+        assert_eq!(
+            super::find_named_file(honest.path(), "devmap").unwrap(),
+            honest.path().join("pkg/devmap")
+        );
+    }
+
     #[test]
     fn audit_digest_requires_complete_hex_output() {
         for (digest, incomplete) in [
@@ -864,6 +949,8 @@ mod tests {
             curl_head_args("https://example.com/a"),
             curl_download_args("https://example.com/a", Path::new("/tmp/a")),
         ] {
+            // `-q` must be first so curl skips `~/.curlrc`.
+            assert_eq!(args.first().map(String::as_str), Some("-q"), "{args:?}");
             let at = args.iter().position(|a| a == "--proto").expect("--proto");
             assert_eq!(args[at + 1], "=https");
             let at = args
@@ -871,7 +958,37 @@ mod tests {
                 .position(|a| a == "--proto-redir")
                 .expect("--proto-redir");
             assert_eq!(args[at + 1], "=https");
+            let at = args
+                .iter()
+                .position(|a| a == "--max-redirs")
+                .expect("--max-redirs");
+            assert_eq!(args[at + 1], MAX_CURL_REDIRS);
+            assert!(
+                args.iter().any(|a| a == "--connect-timeout"),
+                "expected --connect-timeout in {args:?}"
+            );
         }
+    }
+
+    #[test]
+    fn head_probe_respects_custom_timeout_and_refuses_zero_budget() {
+        let short = curl_head_args_with_timeout("https://example.com/a", Duration::from_secs(4));
+        let max_at = short
+            .iter()
+            .position(|a| a == "--max-time")
+            .expect("--max-time");
+        assert_eq!(short[max_at + 1], "4");
+        let conn_at = short
+            .iter()
+            .position(|a| a == "--connect-timeout")
+            .expect("--connect-timeout");
+        assert_eq!(short[conn_at + 1], "4");
+
+        let before = network_probes();
+        let err = http_head_ok_with_timeout("https://example.com/a", Duration::ZERO)
+            .expect_err("zero budget must fail without probing");
+        assert!(err.message().contains("deadline"), "{}", err.message());
+        assert_eq!(network_probes(), before);
     }
 
     /// The download used to hand `run_bounded_capped` the 256 MiB asset cap as

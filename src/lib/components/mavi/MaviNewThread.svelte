@@ -11,23 +11,29 @@
     Check,
     ChevronDown,
     CircleCheck,
-    Eye,
     Laptop,
     LoaderCircle,
-    Pencil,
+    Paperclip,
     RefreshCw,
     RotateCcw,
     Server,
-    ShieldAlert,
-    ShieldCheck,
-    ShieldQuestion,
     Slash,
-    Sparkles,
     TriangleAlert,
   } from "@lucide/svelte";
-  import { MAVI_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
+  import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
+  import {
+    MAX_MAVI_ATTACHMENTS,
+    attachmentDraftFromInfo,
+    extractClipboardImageFiles,
+    fallbackTitleForAttachments,
+    formatAttachmentsForPlainPrompt,
+    mergeAttachments,
+    planPathAttachments,
+    readBrowserFiles,
+  } from "../../mavi/attachments";
+  import type { MaviAttachmentDraft } from "../../mavi/types";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
@@ -39,6 +45,8 @@
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
+  import { isTauri } from "../../platform";
+  import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
@@ -59,6 +67,8 @@
   import { hostPlatform } from "../../stores/platformStore";
   import Checkbox from "../Checkbox.svelte";
   import LauncherIcon from "../LauncherIcon.svelte";
+  import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
+  import MaviModePicker from "./MaviModePicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
 
   let {
@@ -69,6 +79,8 @@
     preferWorktree = false,
     initialAgent,
     initialModel,
+    initialAttachments,
+    dropActive = false,
   }: {
     onStarted: (key: string) => void;
     onCancel?: () => void;
@@ -78,6 +90,8 @@
     preferWorktree?: boolean;
     initialAgent?: "claude" | "agy";
     initialModel?: string;
+    initialAttachments?: readonly MaviAttachmentDraft[];
+    dropActive?: boolean;
   } = $props();
 
   const uid = $props.id();
@@ -87,15 +101,6 @@
     "Find and fix failing tests",
     "Review uncommitted changes",
   ] as const;
-
-  const MODE_ICONS: Record<MaviModeId, typeof Eye> = {
-    inspect: Eye,
-    ask: ShieldQuestion,
-    edit: Pencil,
-    auto_review: Sparkles,
-    preapproved: ShieldCheck,
-    bypass: ShieldAlert,
-  };
 
   function seededMode(): MaviModeId {
     try {
@@ -133,20 +138,35 @@
   let probing = $state(false);
   let mode = $state<MaviModeId>(seededMode());
   let acknowledged = $state(false);
+  // A remote thread offers only the remote modes (spec 004 T-06): moving to
+  // ssh with an unattended mode chosen falls back to Ask first, and drops a
+  // bypass acknowledgement given for this Mac.
+  // The mode picker offers only the remote modes while `where` is ssh, so the
+  // one way to hold a refused mode over ssh is this move.
+  function chooseSsh() {
+    where = "ssh";
+    if (!MAVI_SSH_MODES.includes(mode)) {
+      mode = "ask";
+      acknowledged = false;
+    }
+  }
   let model = $state(
     untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
   );
   let applyAgyModelAsDefault = $state(true);
   let message = $state(untrack(() => prefill));
+  let attachments = $state<MaviAttachmentDraft[]>(untrack(() => [...(initialAttachments ?? [])]));
   let caret = $state(untrack(() => prefill.length));
   let promptEl: HTMLTextAreaElement | undefined = $state();
+  let fileInputEl: HTMLInputElement | undefined = $state();
+  let dragDepth = 0;
+  let localDragOver = $state(false);
 
   // Toolbar popovers (one open at a time)
-  type ToolbarPopover = "agent" | "target" | "mode" | null;
+  type ToolbarPopover = "agent" | "target" | null;
   let openPopover = $state<ToolbarPopover>(null);
   let agentTriggerEl: HTMLButtonElement | undefined = $state();
   let targetTriggerEl: HTMLButtonElement | undefined = $state();
-  let modeTriggerEl: HTMLButtonElement | undefined = $state();
 
   function popoverConfig(kind: Exclude<ToolbarPopover, null>, anchorEl: HTMLElement | undefined): PopoverOptions {
     return {
@@ -313,17 +333,18 @@
     }
   });
 
-  let modeInfo = $derived(MAVI_MODES.find((m) => m.id === mode)!);
-  let ModeIcon = $derived(MODE_ICONS[mode]);
   let defaultForAgent = $derived(agent === "claude" ? defaultClaudeModel : defaultAgyModel);
   let modelOverridden = $derived(model.trim() !== defaultForAgent);
   let agyModelDiffersFromDefault = $derived(agent === "agy" && model.trim() !== defaultAgyModel);
+  let agyHasInMemoryImage = $derived(
+    agent === "agy" && attachments.some((a) => a.kind === "image" && !a.path),
+  );
   let sendKeyLabel = $derived(
     maviPrefs.sendKey === "enter" ? "↵" : shortcutTextLabel("⌘↵", $hostPlatform.os),
   );
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
   let ready = $derived(
-    message.trim().length > 0 &&
+    (message.trim().length > 0 || attachments.length > 0) &&
       (agent === "agy"
         ? !!$currentRepoPath
         : (mode !== "bypass" || acknowledged) &&
@@ -365,6 +386,11 @@
       onOpenCustomize?.();
       return;
     }
+    if (cmd.id === "attach") {
+      await applyReplacement("");
+      void pickFiles();
+      return;
+    }
     if (cmd.id === "worktree") {
       await applyReplacement("");
       if (busyHere) {
@@ -388,7 +414,10 @@
     agentChosen = true;
     agent = opt.agent;
     model = opt.model ?? (opt.agent === "claude" ? defaultClaudeModel : defaultAgyModel);
-    if (opt.agent === "agy") where = "local";
+    if (opt.agent === "agy") {
+      where = "local";
+      acknowledged = false;
+    }
     await applyReplacement("");
   }
 
@@ -423,7 +452,10 @@
     agentChosen = true;
     agent = nextAgent;
     model = nextAgent === "claude" ? defaultClaudeModel : defaultAgyModel;
-    if (nextAgent === "agy") where = "local";
+    if (nextAgent === "agy") {
+      where = "local";
+      acknowledged = false;
+    }
   }
 
   async function check() {
@@ -456,6 +488,137 @@
     });
   }
 
+  function mergeIncomingAttachments(incoming: readonly MaviAttachmentDraft[], preSkipped = 0) {
+    if (incoming.length === 0) {
+      if (preSkipped > 0) {
+        toastStore.warning(`Attached up to ${MAX_MAVI_ATTACHMENTS} files (${preSkipped} skipped).`);
+      }
+      return;
+    }
+    const { items, dropped } = mergeAttachments(attachments, incoming);
+    attachments = items;
+    const totalSkipped = preSkipped + dropped;
+    if (totalSkipped > 0) {
+      toastStore.warning(`Attached up to ${MAX_MAVI_ATTACHMENTS} files (${totalSkipped} skipped).`);
+    }
+  }
+
+  export async function attachPaths(paths: readonly string[]): Promise<void> {
+    if (paths.length === 0) return;
+    const { toInspect, skipped } = planPathAttachments(attachments, paths);
+    if (toInspect.length === 0) {
+      if (skipped > 0) {
+        toastStore.warning(`Attached up to ${MAX_MAVI_ATTACHMENTS} files (${skipped} skipped).`);
+      }
+      return;
+    }
+    try {
+      const inspected = await maviClient.inspectAttachments(toInspect);
+      mergeIncomingAttachments(
+        inspected.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)),
+        skipped,
+      );
+    } catch (e) {
+      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  export async function attachFiles(files: FileList | readonly File[]): Promise<void> {
+    try {
+      const drafts = await readBrowserFiles(files);
+      mergeIncomingAttachments(drafts);
+    } catch (e) {
+      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async function pickFiles() {
+    if (isTauri()) {
+      try {
+        const picked = await maviClient.pickFiles($currentRepoPath);
+        if (picked.length === 0) return;
+        mergeIncomingAttachments(picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)));
+      } catch (e) {
+        toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } else {
+      fileInputEl?.click();
+    }
+  }
+
+  function handleFileInputChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    if (input.files && input.files.length > 0) {
+      void attachFiles(input.files);
+    }
+    input.value = "";
+  }
+
+  function removeAttachment(id: string) {
+    attachments = attachments.filter((a) => a.id !== id);
+  }
+
+  function hasAcceptedDrag(event: DragEvent): boolean {
+    if (terminalDropZones.currentInAppDrag()) return true;
+    const types = event.dataTransfer?.types;
+    if (!types) return false;
+    return types.includes("application/x-waylode-filepath") || types.includes("Files");
+  }
+
+  function handleDragEnter(event: DragEvent) {
+    if (!hasAcceptedDrag(event)) return;
+    event.preventDefault();
+    dragDepth += 1;
+    localDragOver = true;
+  }
+
+  function handleDragOver(event: DragEvent) {
+    if (!hasAcceptedDrag(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    localDragOver = true;
+  }
+
+  function resetDrag() {
+    dragDepth = 0;
+    localDragOver = false;
+  }
+
+  function handleDragLeave() {
+    if (!localDragOver && dragDepth === 0) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) localDragOver = false;
+  }
+
+  function handleDrop(event: DragEvent) {
+    const inApp = terminalDropZones.currentInAppDrag();
+    const transferred = event.dataTransfer?.getData("application/x-waylode-filepath")?.trim();
+    const files = event.dataTransfer?.files;
+    const paths = inApp?.paths ?? (transferred ? [transferred] : []);
+    const hasFiles = Boolean(files && files.length > 0);
+    if (paths.length === 0 && !hasFiles) {
+      dragDepth = 0;
+      localDragOver = false;
+      return;
+    }
+    event.preventDefault();
+    dragDepth = 0;
+    localDragOver = false;
+    if (paths.length > 0) {
+      terminalDropZones.endInAppDrag();
+      void attachPaths(paths);
+    } else if (files && files.length > 0) {
+      void attachFiles(files);
+    }
+  }
+
+  function handlePaste(event: ClipboardEvent) {
+    const images = extractClipboardImageFiles(event.clipboardData);
+    if (images.length === 0) return;
+    event.preventDefault();
+    void attachFiles(images);
+  }
+
   async function start() {
     if (!ready || starting) return;
     starting = true;
@@ -474,10 +637,12 @@
           await repoStore.trustRepo(repoPath);
           await repoStore.openRepo(repoPath, { activate: true });
         }
-        const opened = terminalLaunchRequests.request(repoPath, "agy", finalMessage);
+        const launchPrompt = formatAttachmentsForPlainPrompt(finalMessage, attachments, repoPath);
+        const opened = terminalLaunchRequests.request(repoPath, "agy", launchPrompt);
         repoStore.setTerminalOpen(true);
         await opened;
         message = "";
+        attachments = [];
         caret = 0;
         onCancel?.();
         return;
@@ -497,6 +662,7 @@
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
         firstMessage: finalMessage,
+        attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
       onStarted(key);
     } catch (e) {
@@ -508,7 +674,7 @@
 
   /** Creates the sibling worktree; its path, or null after saying why not. */
   async function createWorktree(repo: string): Promise<string | null> {
-    const plan = planWorktree(repo, slugFromMessage(message));
+    const plan = planWorktree(repo, slugFromMessage(message || fallbackTitleForAttachments(attachments)));
     if (!plan) {
       error = "Couldn't work out where to put a sibling worktree for this repository.";
       return null;
@@ -584,6 +750,8 @@
   }
 </script>
 
+<svelte:window ondragend={resetDrag} ondrop={resetDrag} onblur={resetDrag} />
+
 <form
   class="mavi-start-shell w-full flex flex-col items-center gap-3.5"
   onsubmit={(e) => {
@@ -592,7 +760,16 @@
   }}
   aria-label="New Mavi thread"
 >
-  <div class="mavi-hero gp-card relative w-full rounded-2xl">
+  <!-- Justified: HTML5 drag-and-drop dropzone on the new-thread composer card; interactive controls sit inside. -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="mavi-hero gp-card relative w-full rounded-2xl"
+    class:mavi-hero-drop={dropActive || localDragOver}
+    ondragenter={handleDragEnter}
+    ondragover={handleDragOver}
+    ondragleave={handleDragLeave}
+    ondrop={handleDrop}
+  >
     <MaviTriggerMenu
       trigger={activeTrigger}
       placement="below"
@@ -609,6 +786,28 @@
       onClose={() => (triggerSuppressed = true)}
     />
 
+    {#if localDragOver && !dropActive}
+      <div class="mavi-drop-cue text-micro text-accent font-medium mb-2" aria-hidden="true">
+        Drop files to attach
+      </div>
+    {/if}
+
+    {#if attachments.length > 0}
+      <div class="pb-2.5">
+        <MaviAttachmentBar {attachments} root={$currentRepoPath} onRemove={removeAttachment} />
+      </div>
+    {/if}
+
+    <input
+      bind:this={fileInputEl}
+      type="file"
+      multiple
+      class="hidden"
+      aria-hidden="true"
+      tabindex="-1"
+      onchange={handleFileInputChange}
+    />
+
     <textarea
       bind:this={promptEl}
       bind:value={message}
@@ -623,6 +822,7 @@
       onclick={syncCaret}
       onkeyup={syncCaret}
       onselect={syncCaret}
+      onpaste={handlePaste}
       onblur={() => (triggerSuppressed = true)}
       onkeydown={onKeydown}
     ></textarea>
@@ -828,7 +1028,7 @@
                     aria-pressed={where === "ssh"}
                     disabled={agent === "agy"}
                     title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : "Run on an SSH host"}
-                    onclick={() => (where = "ssh")}
+                    onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
                     <span>SSH host</span>
@@ -862,69 +1062,33 @@
 
         <!-- Mode pill (Claude Code native threads) -->
         {#if agent === "claude"}
-          <div class="relative" data-mavi-start-pop={`${uid}-mode`}>
-            <button
-              type="button"
-              bind:this={modeTriggerEl}
-              class="gp-chip cursor-pointer px-2.5 py-1 text-xs gap-1.5"
-              data-tone={mode === "bypass" ? "danger" : "neutral"}
-              aria-expanded={openPopover === "mode"}
-              aria-haspopup="dialog"
-              title={modeInfo.hint}
-              data-testid="mavi-start-mode-pill"
-              onclick={() => togglePopover("mode")}
-            >
-              <ModeIcon size={12} class={mode === "bypass" ? "text-danger" : "text-textMuted"} aria-hidden="true" />
-              <span class={mode === "bypass" ? "text-danger font-medium" : "text-textPrimary"}>{modeInfo.label}</span>
-              <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
-            </button>
-
-            {#if openPopover === "mode"}
-              <div
-                use:portal={"body"}
-                use:popover={popoverConfig("mode", modeTriggerEl)}
-                in:popupEnter
-                out:popoverExit
-                data-mavi-start-pop={`${uid}-mode`}
-                class="mavi-start-popover fixed gp-menu w-80"
-                style:z-index={LAYERS.MENU}
-                role="dialog"
-                aria-label="Permission mode"
-              >
-                <div class="p-1.5 flex flex-col gap-0.5">
-                  {#each MAVI_MODES as m (m.id)}
-                    {@const Icon = MODE_ICONS[m.id]}
-                    <button
-                      type="button"
-                      class="gp-menu-item items-start py-2"
-                      class:bg-surfaceHover={mode === m.id}
-                      onclick={() => {
-                        mode = m.id;
-                        openPopover = null;
-                      }}
-                    >
-                      <Icon
-                        size={13}
-                        class="mt-0.5 shrink-0 {m.id === 'bypass' ? 'text-danger' : mode === m.id ? 'text-accent' : 'text-textMuted'}"
-                        aria-hidden="true"
-                      />
-                      <span class="min-w-0 flex-1 flex flex-col gap-0.5">
-                        <span class="text-xs font-medium {m.id === 'bypass' ? 'text-danger' : 'text-textPrimary'}">{m.label}</span>
-                        <span class="text-micro text-textMuted leading-snug">{m.hint}</span>
-                      </span>
-                      {#if mode === m.id}
-                        <Check size={12} class="mt-0.5 text-accent shrink-0" aria-hidden="true" />
-                      {/if}
-                    </button>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-          </div>
+          <MaviModePicker
+            {mode}
+            place="below"
+            requireBypassAck={false}
+            remote={where === "ssh"}
+            testId="mavi-start-mode-pill"
+            onSelect={(next) => {
+              openPopover = null;
+              if (next !== mode) acknowledged = false;
+              mode = next;
+            }}
+          />
         {/if}
       </div>
 
       <div class="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          aria-label="Attach files"
+          title="Attach files (/attach)"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => void pickFiles()}
+        >
+          <Paperclip size={12} aria-hidden="true" />
+        </button>
         <button
           type="button"
           class="gp-icon-btn"
@@ -979,6 +1143,11 @@
 
   {#if where === "ssh" && agent === "claude"}
     <div class="mavi-ssh w-full flex flex-col gap-2.5 px-1">
+      {#if attachments.some((a) => a.kind !== "image")}
+        <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
+          Local file paths cannot be read directly on the remote SSH host; inline images still work.
+        </p>
+      {/if}
       <div class="mavi-ssh-fields grid gap-2.5">
         <label class="grid gap-1 min-w-0">
           <span class="gp-label">Host</span>
@@ -1019,6 +1188,11 @@
 
   {#if agent === "agy"}
     <div class="w-full flex flex-col items-center gap-2">
+      {#if agyHasInMemoryImage}
+        <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
+          Clipboard images without a file path can't be sent directly to Antigravity; save the image to a file first.
+        </p>
+      {/if}
       <p class="text-meta text-textMuted flex items-center gap-1.5">
         <LauncherIcon kind="agy" size={12} />
         <span>Starts an Antigravity session in the terminal dock</span>
@@ -1082,6 +1256,11 @@
   }
   .mavi-hero {
     padding: 14px 16px 12px;
+    transition: border-color var(--gp-dur-fast) var(--gp-ease-effect);
+  }
+  .mavi-hero-drop {
+    border-color: rgb(var(--c-accent) / 0.65);
+    background: rgb(var(--c-accent) / 0.06);
   }
   .mavi-hero-input {
     display: block;

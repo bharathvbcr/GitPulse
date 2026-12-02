@@ -4,8 +4,8 @@
 # .github/workflows/ci.yml (read from there, never copied into this file).
 #
 # DevMap is the only Waylode tool this can provide on Linux. `waylode-mcp`
-# (legacy `gitpulse-mcp`) has no published Linux binary and refuses untrusted
-# repositories, so it is NOT installed here.
+# (legacy `gitpulse-mcp`) has no published Linux build, so it is NOT installed
+# here; docs/CLOUD_SESSIONS.md describes building the headless one from source.
 #
 # Default exit status is 0 even when DevMap could not be installed (or anything
 # else went wrong), because a setup script that exits non-zero blocks the whole
@@ -40,7 +40,7 @@ for arg in "$@"; do
   esac
 done
 
-NO_MCP="waylode-mcp (legacy gitpulse-mcp): not available on Linux (no Linux build; desktop-only trust grant) - not installed by this script"
+NO_MCP="waylode-mcp (legacy gitpulse-mcp): no published Linux build; not installed by this script (a headless build from source is in docs/CLOUD_SESSIONS.md)"
 
 # Last-line outcome. Never prints AVAILABLE for anything that was not verified.
 unavailable() {

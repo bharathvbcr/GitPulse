@@ -30,6 +30,12 @@ export type HerdrAgentState = HerdrState;
 export interface AgentOscStatus {
   state: HerdrAgentState | "clear";
   detail: string | null;
+  /**
+   * Whether a local agent CLI held the tab's foreground when the status was
+   * read (spec 004 [T-41]). `false`: anything else could have written it (a
+   * shell that has `ssh`ed away, a local script). Absent: not yet decided.
+   */
+  local?: boolean;
 }
 
 export interface CommandBlockSnapshot {
@@ -63,9 +69,22 @@ function windowsDriveOf(path: string): string | null {
 
 /**
  * Decodes an `OSC 7` working-directory payload (`file://host/path` or `/path`)
- * into a clean absolute path, or `null` when malformed or containing control bytes.
+ * into a clean absolute path, or `null` when malformed, containing control
+ * bytes, or naming a host that is not this machine.
+ *
+ * `localHostnames` is this machine's own names when the caller knows them. A
+ * `file://` host is then local only when it is empty, `localhost`, or one of
+ * those names (compared case-insensitively): a remote shell reports its own
+ * hostname, so its cwd must never be read as a local path.
+ *
+ * `null` (the default) means the caller does not know this machine's name.
+ * Waylode's own shell integration reports `file://$HOST/...`, so refusing every
+ * named host there would stop local tabs following their folder; the host is
+ * not checked, and `resolveOsc7Subdir` still confines the result to the tab's
+ * repository. The terminal passes the names from `localHostnames` once the
+ * backend has answered, and asks again when a named host misses.
  */
-export function parseOsc7Path(payload: string): string | null {
+export function parseOsc7Path(payload: string, localHostnames: readonly string[] | null = null): string | null {
   if (!payload || payload.length > 4096) return null;
   const trimmed = payload.trim();
   if (!trimmed) return null;
@@ -75,6 +94,10 @@ export function parseOsc7Path(payload: string): string | null {
     const rest = trimmed.slice("file://".length);
     const slash = rest.indexOf("/");
     if (slash < 0) return null;
+    const host = rest.slice(0, slash).toLowerCase();
+    if (localHostnames && host && host !== "localhost" && !localHostnames.some((name) => name.toLowerCase() === host)) {
+      return null;
+    }
     encodedPath = rest.slice(slash);
   } else if (!trimmed.startsWith("/") && !windowsDriveOf(trimmed)) {
     return null;
@@ -308,6 +331,54 @@ export function extractLoopbackServerUrl(chunk: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Cheap byte-level pre-gate for `extractLoopbackServerUrl`: does the chunk
+ * hold a `://` at all? A loopback URL cannot be found without one, and almost
+ * no output has one (0 hits in 40 MiB of recorded agent output), so the
+ * decode, the escape strip and the regex are skipped for nearly every chunk.
+ * An escape sequence that itself splits the `://` is not seen here; the port
+ * radar finds such a server instead.
+ */
+export function chunkMayHoldUrlScheme(bytes: Uint8Array): boolean {
+  const last = bytes.length - 2;
+  let at = bytes.indexOf(0x3a);
+  while (at >= 0 && at < last) {
+    if (bytes[at + 1] === 0x2f && bytes[at + 2] === 0x2f) return true;
+    at = bytes.indexOf(0x3a, at + 1);
+  }
+  return false;
+}
+
+/** Chunks larger than this are never scanned for a URL (bulk output, not a banner). */
+export const SERVER_URL_SCAN_MAX_BYTES = 16_384;
+
+export interface ServerUrlScanGate {
+  /** The host can open a browser session at all. */
+  browserSessions: boolean;
+  /** The pane is on screen; a pane nobody is looking at is not scanned. */
+  onscreen: boolean;
+  /** Already found: nothing more to look for. */
+  devServerUrl: string | null;
+}
+
+/**
+ * Looks for a loopback server URL in one output chunk, or returns null
+ * without decoding it. The decoder is used non-streaming, so skipped chunks
+ * leave no half-decoded sequence behind to be spliced onto a later one (a
+ * multi-byte character cut at the chunk edge becomes U+FFFD, which no URL
+ * contains).
+ */
+export function scanChunkForServerUrl(
+  bytes: Uint8Array,
+  gate: ServerUrlScanGate,
+  decoder: TextDecoder,
+): string | null {
+  if (!gate.browserSessions || !gate.onscreen || gate.devServerUrl) return null;
+  if (bytes.length === 0 || bytes.length > SERVER_URL_SCAN_MAX_BYTES) return null;
+  if (!chunkMayHoldUrlScheme(bytes)) return null;
+  return extractLoopbackServerUrl(decoder.decode(bytes));
 }
 
 interface InternalBlock {

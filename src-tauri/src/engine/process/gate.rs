@@ -623,6 +623,20 @@ fn pressure_refusal(class: Admission) -> Option<Refusal> {
     )
 }
 
+/// The advisory a spawn result carries when the host is shedding any class:
+/// the gate's own verdict (`pressure_refusal`), so the notice and the refusals
+/// cannot disagree. `None` when neither class would be refused.
+pub(crate) fn load_warning() -> Option<String> {
+    let refusal = pressure_refusal(Admission::Background)
+        .or_else(|| pressure_refusal(Admission::Reactive))?;
+    Some(match refusal {
+        Refusal::Pressure {
+            cause: Some(cause), ..
+        } => format!("host under elevated load ({cause:?})"),
+        _ => "host under elevated load".to_string(),
+    })
+}
+
 /// Why a background spawn made now, under the disk remedy's relief, would be
 /// refused for pressure (the end of a sentence), or `None` when it would not.
 /// For a caller that must decide before it starts work: it asks the gate's own
@@ -1918,10 +1932,11 @@ impl SpawnGate {
         );
         log::warn!(
             target: "spawn_gate",
-            "{} | {refused_by} | {} | {}",
+            "{} | {refused_by} | {} | {} | {}",
             format_gate_report(counters, sharing),
             top(),
-            crate::watcher::skip::summary()
+            crate::watcher::skip::summary(),
+            crate::watcher::skip::scan_summary()
         );
     }
 

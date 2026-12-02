@@ -93,7 +93,8 @@ export const MENU_ACTION_IDS: readonly string[] = [
   "rename-branch", "operation-continue", "operation-abort", "operation-skip",
   "copy-repo-path", "copy-branch", "copy-commit", "reveal-repo", "open-remote",
   "open", "clone", "settings", "shortcuts", "diagnostics", "documentation",
-  "release-notes", "report-issue", "setup-tools", "zoom-in", "zoom-out",
+  "release-notes", "report-issue", "setup-tools", "safe-mode", "walkthrough", "permissions",
+  "zoom-in", "zoom-out",
   "reset-zoom", "refresh", "toggle-theme", "theme-system", "theme-light",
   "theme-dark", "tab-work", "tab-history", "tab-code", "tab-insights", "tab-mavi", "fleet", "agents",
   "terminal-dock", "fetch", "pull", "push", "stash", "stash-pop",
@@ -250,6 +251,15 @@ export function menuStateProblem(state: MenuState): string | null {
       return "Native menu state contains an invalid agent request";
     }
     requestIds.add(req.id);
+  }
+  const accelerators = Object.entries(state.accelerators ?? {});
+  if (accelerators.length > 64) {
+    return "Native menu overrides exceed their entry limit";
+  }
+  for (const [id, accel] of accelerators) {
+    if (!isKnownAction(id) || !accel || byteLength(accel) > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(accel)) {
+      return "Native menu accelerator override is invalid";
+    }
   }
   return null;
 }
@@ -436,6 +446,12 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
       state.trayTitle === null
         ? null
         : Array.from(state.trayTitle).slice(0, MENU_LIMITS.trayTitleChars).join(""),
+    accelerators: Object.fromEntries(
+      Object.entries(state.accelerators ?? {})
+        .filter(([id, accel]) => isKnownAction(id) && typeof accel === "string" && accel.length > 0)
+        .slice(0, 64)
+        .map(([id, accel]) => [id, clampText(accel.replace(/[\u0000-\u001f\u007f-\u009f]/g, "") || "Cmd+K", 64)]),
+    ),
     status: {
       ...card,
       repository: clampText(card.repository, MENU_LIMITS.text),

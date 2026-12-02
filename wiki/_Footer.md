@@ -1,1 +1,1 @@
-Waylode is MIT-licensed · [Source](https://github.com/bharathvbcr/GitPulse) · [Releases](https://github.com/bharathvbcr/GitPulse/releases) · [Security advisories](https://github.com/bharathvbcr/GitPulse/security) · [Website](https://gitpulse.vbcr.dev/)
+Waylode is dual-licensed (`MIT OR Apache-2.0`) · [Source](https://github.com/bharathvbcr/GitPulse) · [Releases](https://github.com/bharathvbcr/GitPulse/releases) · [Security advisories](https://github.com/bharathvbcr/GitPulse/security) · [Website](https://waylode.vbcr.dev/)

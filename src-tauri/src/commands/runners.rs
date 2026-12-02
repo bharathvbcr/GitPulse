@@ -5,8 +5,8 @@ use crate::runner::bundle::SnapshotReview;
 use crate::runner::provision::ProvisionRequest;
 use crate::runner::service::RunnerService;
 use crate::runner::types::{
-    ApprovalList, ApprovalView, ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView,
-    StopOutcome, TeardownOutcome,
+    ApprovalList, ApprovalView, ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted,
+    RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
 };
 use crate::terminal::{OutputChannel, TerminalSessions, TerminalSpawned};
 
@@ -101,9 +101,7 @@ pub async fn cmd_runner_probe(runner_id: String) -> Result<RunnerProbe, IpcError
 /// The approvals of one runner, or of all of them, after ending those whose host
 /// is no longer the approved one. Needs no confirmation: it only reads.
 #[tauri::command(async)]
-pub async fn cmd_runner_approval_list(
-    runner_id: Option<String>,
-) -> Result<ApprovalList, IpcError> {
+pub async fn cmd_runner_approval_list(runner_id: Option<String>) -> Result<ApprovalList, IpcError> {
     off_thread(move || {
         RunnerService::global()
             .approval_list(runner_id.as_deref())

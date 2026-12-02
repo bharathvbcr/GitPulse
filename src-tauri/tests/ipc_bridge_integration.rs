@@ -17,6 +17,13 @@ use tauri::webview::InvokeRequest;
 use tauri::{ipc::CallbackFn, WebviewWindowBuilder};
 use waylode_lib::procguard::LockedSpawn;
 
+/// Test-local command not granted in `capabilities/default.json` so the ACL
+/// refusal test still exercises the production capability manifest.
+#[tauri::command]
+fn test_ungranted_command() -> &'static str {
+    "denied"
+}
+
 /// A mock app exposing the commands under test, wired the way lib.rs wires
 /// them so dispatch and (de)serialization are the real implementations.
 fn webview_labeled(label: &str) -> tauri::WebviewWindow<tauri::test::MockRuntime> {
@@ -36,7 +43,7 @@ fn webview_labeled(label: &str) -> tauri::WebviewWindow<tauri::test::MockRuntime
         // from the crate that defined it, which an external test crate cannot
         // see by bare name.
         .invoke_handler(tauri::generate_handler![
-            waylode_lib::commands::cmd_compute_word_diff,
+            test_ungranted_command,
             waylode_lib::commands::cmd_list_branches,
             waylode_lib::commands::cmd_get_status,
             waylode_lib::commands::cmd_stage_file,
@@ -135,17 +142,13 @@ fn a_command_reachable_from_the_frontend_round_trips_through_the_bridge() {
     assert_eq!(result["truncated"], json!(false), "got: {result}");
 }
 
-/// The app manifest makes capabilities binding for the app's own commands: a
+/// The app manifest makes capabilities binding for registered commands: a
 /// command that is registered but that no capability names is refused before
-/// it runs. `cmd_compute_word_diff` is such a command (nothing in the
-/// frontend calls it).
+/// it runs.
 #[test]
 fn a_registered_command_no_capability_grants_is_refused_by_the_acl() {
-    let error = invoke(
-        "cmd_compute_word_diff",
-        json!({ "oldLine": "the quick brown fox", "newLine": "the slow brown fox" }),
-    )
-    .expect_err("an ungranted command must not run");
+    let error = invoke("test_ungranted_command", json!({}))
+        .expect_err("an ungranted command must not run");
     assert!(error.to_string().contains("not allowed"), "{error}");
 }
 
@@ -1033,7 +1036,8 @@ fn an_optional_numeric_argument_is_honoured_and_bounded() {
 #[test]
 fn global_cleaner_state_crosses_ipc_without_an_open_repository() {
     let state = invoke("cmd_cleaner_state", json!({})).unwrap();
-    assert_eq!(state["config"]["version"], 1);
+    // Cleaner policy version 2: the default reclaim scopes changed.
+    assert_eq!(state["config"]["version"], 2);
     assert!(state["config"]["roots"].is_array());
     assert!(state["history"].is_array());
     assert!(state["background_supported"].is_boolean());

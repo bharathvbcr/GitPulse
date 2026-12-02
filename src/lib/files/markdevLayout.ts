@@ -15,7 +15,6 @@ export const MARKDEV_OUTLINE_RAIL_MIN_WIDTH =
   MARKDEV_OUTLINE_FOOTPRINT + MARKDEV_MIN_CONTENT_BESIDE_OUTLINE;
 
 export const MARKDEV_SPLIT_HORIZONTAL_MIN_WIDTH = 620;
-export const MARKDEV_SPLIT_MIN_PANE_WIDTH = 260;
 
 /**
  * Narrowest viewer that keeps the Rendered / Split / Raw switcher in the one

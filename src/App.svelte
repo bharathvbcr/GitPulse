@@ -16,6 +16,8 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
+  import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
+  import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
   import { preflightProblem } from "./lib/repos/gitPreflight";
@@ -41,9 +43,9 @@
   } from "./lib/desktop/nativeShell";
   import { gitActionCount, waitForGitIdle } from "./lib/desktop/exitGuard";
   import { nativeMenuState } from "./lib/desktop/menuStateStore";
-  import { blockedWhilePrompting, canDispatchMenuEvent } from "./lib/desktop/menuState";
+  import { blockedWhilePrompting, canDispatchMenuEvent, createMenuPickGuard } from "./lib/desktop/menuState";
   import { createMenuSync } from "./lib/desktop/menuSync";
-  import { createMenuCommands, checkUpdatesFromMenu } from "./lib/desktop/menuCommands";
+  import { createLazyMenuCommands } from "./lib/desktop/menuCommandsLazy";
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
   import Logo from "./lib/components/Logo.svelte";
   import HarnessBadge from "./lib/components/HarnessBadge.svelte";
@@ -61,10 +63,11 @@
   import { activeSectionFor } from "./lib/views/viewRegistry";
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
+  import { featureStore } from "./lib/features/featureStore";
+  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
-  import InterruptedAgentsNotice from "./lib/components/InterruptedAgentsNotice.svelte";
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
@@ -72,6 +75,11 @@
   import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
   import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
+  // The mods store (and the palette-action table it brings) is not needed for
+  // first paint: it loads after mount, and again on demand for the Help menu.
+  const loadModsBoot = () => import("./lib/mods/boot");
+  import { modsFailureMessage } from "./lib/mods/failure";
+  const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
     dismissFirstRun,
@@ -89,11 +97,12 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
   import Skeleton from "./lib/components/Skeleton.svelte";
   import { clearWakeSkeletonHint, idleStage } from "./lib/runtime/idleShedder";
+  import { createAdaptiveTimer } from "./lib/runtime/adaptiveTimer";
   import {
     startIdleShedder,
     stopIdleShedder,
@@ -169,7 +178,9 @@
   } from "./lib/boot/bootSequence";
   import { createListenerTracker } from "./lib/dom/listenerTracker";
   import {
+    REPOSITORY_URL,
     checkForAppUpdate,
+    createRecheckGate,
     describeUpdateCheck,
     maybeNotifyUpdate,
   } from "./lib/updates/updateCheck";
@@ -188,9 +199,9 @@
   import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
+  import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
+  import { showMaviSession } from "./lib/mavi/navigate";
   import { openTaskForRun } from "./lib/workbench/taskOpen";
-  import { quitRisks } from "./lib/terminal/quitGuard";
-  import { maviQuitRisks } from "./lib/mavi/quit";
   import { maviStore } from "./lib/mavi/store.svelte";
   import { nextNeedsYouThread } from "./lib/mavi/triageJump";
   import { showMaviThread } from "./lib/mavi/navigate";
@@ -202,8 +213,9 @@
     stepMaviThreadKey,
   } from "./lib/stores/keymapStore";
   import { focusModeStore } from "./lib/stores/focusModeStore";
+  import { runRegisteredAction } from "./lib/palette/actionRegistry";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
-  import { decideQuitManagedRuns, decideQuitTerminals, readTerminalBackend, type QuitTerminals } from "./lib/terminal/quitChoice";
+  import type { QuitTerminals } from "./lib/terminal/quitChoice";
   import { listAllLiveRuns } from "./lib/workbench/client";
   import {
     hasUnsavedEditorDrafts,
@@ -214,6 +226,7 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
+  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -221,8 +234,17 @@
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
+  let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
+
+  // The one route to a page of the project's GitHub site: the Help menu and the
+  // Diagnostics modal's "Report an issue" both come through here.
+  const openHelpPage = (path: string) => {
+    void openExternal(`${REPOSITORY_URL}/${path}`).catch((error) => {
+      toastStore.error(`Couldn't open help. ${formatError(error)}`);
+    });
+  };
   let isBranchCleanupOpen = $state(false);
 
   // One latch per overlay: false until the first open, true forever after.
@@ -250,6 +272,15 @@
     paletteMounted = true;
     paletteOpenSignal += 1;
   }
+
+  /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
+  async function openSettingsSection(section: SettingsSectionId) {
+    requestedSettingsSection = section;
+    isSettingsModalOpen = true;
+    await loadSettingsModal();
+    await tick();
+    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
+  }
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
     if (isCloneModalOpen) cloneMounted = true;
@@ -276,12 +307,12 @@
   // used to open the dock over every other repository the user switched to,
   // and — because hosting a panel starts a shell — spawn a process in each.
   const terminalDockOpen = $derived($repoStore.terminalOpen);
-  let terminalDockExpanded = $state(false);
-  // An expanded dock takes the whole column. The view keeps its box (no
+  // An expanded dock takes the whole column (`terminal/dockExpansion.ts`, so
+  // the sidebar's Graph view can shrink it to show what a pick opened). The view keeps its box (no
   // display:none, which would replay the .gp-view entrance fade on restore and
   // hand every measuring child a zero width), but nothing in it may paint over
   // the terminal or take focus behind it.
-  const viewCoveredByTerminal = $derived(terminalDockOpen && terminalDockExpanded);
+  const viewCoveredByTerminal = $derived(terminalDockOpen && $terminalDockExpanded);
 
   // The Manvi pill lives in the status bar while that bar is on screen: on the
   // repository surface, with the bar not hidden by its setting. Everywhere else
@@ -303,6 +334,13 @@
   );
   let fleetMounted = $state(false);
   let tasksMounted = $state(false);
+  // A surface turned off in Settings → Features cannot stay the one on screen.
+  $effect(() => {
+    const surface = $interfaceStore.globalSurface;
+    if (surface !== "repository" && surfaceDisabled(surface, $featureStore.disabled)) {
+      interfaceStore.setGlobalSurface("repository");
+    }
+  });
   let agentsMounted = $state(false);
   let fleetShed = $state(false);
   let tasksShed = $state(false);
@@ -476,6 +514,16 @@
     focusPageSearch();
   }
 
+  const loadQuitCode = () =>
+    Promise.all([import("./lib/terminal/quitChoice"), import("./lib/terminal/quitGuard"), import("./lib/mavi/quit")]).then(
+      ([choice, guard, mavi]) => ({
+        decideQuitManagedRuns: choice.decideQuitManagedRuns,
+        decideQuitTerminals: choice.decideQuitTerminals,
+        readTerminalBackend: choice.readTerminalBackend,
+        quitRisks: guard.quitRisks,
+        maviQuitRisks: mavi.maviQuitRisks,
+      }),
+    );
   let exitRequestPending = false;
   let exitApproved = false;
 
@@ -495,15 +543,28 @@
     // request, so this answers nothing and must not cancel the first.
     if (exitRequestPending) return;
     exitRequestPending = true;
+    // The quit questions are only needed once a quit is asked for, so their code
+    // is its own chunk rather than part of startup. A chunk that will not load
+    // cancels the quit and says why: a quit that skipped its questions could end
+    // a running agent unasked.
+    let quitCode: Awaited<ReturnType<typeof loadQuitCode>>;
+    try {
+      quitCode = await loadQuitCode();
+    } catch (error) {
+      diagnostics.error("desktop:quit-guard", error);
+      toastStore.error(`Couldn't check what quitting would end, so Waylode stays open. ${formatErrorRaw(error)}`);
+      cancelNativeExitRequest();
+      return;
+    }
     // A managed Codex or Claude run does not outlive this app with either
     // terminal backend unless a hosted Manvi holds it (Settings → Agents, and
     // an installed Manvi that can): otherwise the exit closes the sidecar and
     // the sidecar cancels its runs. So that question is asked before the
     // terminals', unconditionally; with a hosted Manvi it is the leave/stop one.
-    const managedRuns = await decideQuitManagedRuns({
+    const managedRuns = await quitCode.decideQuitManagedRuns({
       ask: askConfirm,
       askHosted: askChoice,
-      hosted: async () => (await readTerminalBackend()).managed?.hosted === true,
+      hosted: async () => (await quitCode.readTerminalBackend()).managed?.hosted === true,
       listRuns: listAllLiveRuns,
       displayName,
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
@@ -513,18 +574,18 @@
     // running asks whether to leave them or stop them. In-process, quitting
     // ends every PTY, and an agent's work in progress with it; every other way
     // an agent's tab goes away leaves it running, so that quit asks too.
-    const decision = await decideQuitTerminals({
+    const decision = await quitCode.decideQuitTerminals({
       ask: askChoice,
       displayName,
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
     if ("cancelled" in decision) { cancelNativeExitRequest(); return; }
     const terminals: QuitTerminals | undefined = decision.backend === "host" ? decision.terminals : undefined;
-    const terminalAgents = decision.backend === "host" ? [] : await quitRisks(get(terminalSessions), {
+    const terminalAgents = decision.backend === "host" ? [] : await quitCode.quitRisks(get(terminalSessions), {
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
     // Mavi agents end with the app whatever the terminal backend keeps.
-    const maviAgents = maviQuitRisks(
+    const maviAgents = quitCode.maviQuitRisks(
       maviStore.records,
       (record) => maviStore.summaryOf(record),
       (record) => maviStore.queues[record.key]?.length ?? 0,
@@ -754,6 +815,18 @@
     };
     window.addEventListener("gitpulse:settings", openSettings);
     track(() => window.removeEventListener("gitpulse:settings", openSettings));
+
+    const openSettingsWithSection = (event: Event) => {
+      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
+      if (typeof section !== "string" || section.length === 0) return;
+      const typed = section as SettingsSectionId;
+      requestedSettingsSection = typed;
+      if (!isSettingsModalOpen) {
+        void openSettingsSection(typed);
+      }
+    };
+    window.addEventListener("waylode:open-settings", openSettingsWithSection);
+    track(() => window.removeEventListener("waylode:open-settings", openSettingsWithSection));
     window.addEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog);
     track(() => window.removeEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog));
     // The view bar's search runs the palette inline, outside this component:
@@ -869,11 +942,14 @@
         case "code.goto_definition":
           if (dispatchKeymapSurfaceAction(action)) return true;
           return fromLeader;
+        // These three go through the action registry, the owner of their
+        // spec 005 gates: a leader stroke must not open a surface or the dock
+        // that Settings turned off or hid.
         case "agents.open":
-          interfaceStore.setAgentsOpen(true);
+          runRegisteredAction("surface.agents", get(featureStore).disabled);
           return true;
         case "fleet.open":
-          interfaceStore.setFleetOpen(true);
+          runRegisteredAction("surface.fleet", get(featureStore).disabled);
           return true;
         case "palette.open":
           openCommandPalette();
@@ -885,7 +961,7 @@
           isSettingsModalOpen = true;
           return true;
         case "terminal.dock":
-          if ($repoStore.currentPath) repoStore.toggleTerminal();
+          if ($repoStore.currentPath) runRegisteredAction("dock.toggle", get(featureStore).disabled);
           return true;
         case "zoom.in":
           interfaceStore.zoomIn();
@@ -901,12 +977,37 @@
       }
     };
 
+    /**
+     * Actions the app keymap (`resolveKeymap`: Settings overrides, feature
+     * gates) answers. `keymapStore` also binds chords for them by default; the
+     * global handler leaves those to the app keymap so there is one owner per
+     * chord. A leader stroke still dispatches them through `dispatchKeyAction`.
+     */
+    const APP_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
+      "palette.open",
+      "shortcuts.open",
+      "settings.open",
+      "terminal.dock",
+      "agents.open",
+      "fleet.open",
+      "zoom.in",
+      "zoom.out",
+      "zoom.reset",
+    ]);
+
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
       const isInput =
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
         (e.target as HTMLElement | null)?.isContentEditable;
+      const os = get(hostPlatform).os;
+      const disabledFeatures = get(featureStore).disabled;
+      const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
+        if (!b.allowInInput && isInput) return false;
+        if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
+        return eventMatchesBinding(e, b, os);
+      });
 
       if (!isInput && keymapStore.getState().leaderActive) {
         e.preventDefault();
@@ -954,60 +1055,98 @@
         appBracketPrefix = null;
       }
 
-      if (!isInput) {
-        const keymapHit = keymapStore.resolve(e, "global", macos);
-        if (keymapHit?.kind === "unbound") {
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
-        if (keymapHit?.kind === "action") {
-          if (keymapHit.action === "palette.open" && paletteMounted) {
-            // Let mounted CommandPalette handle its own toggle.
-          } else if (dispatchKeyAction(keymapHit.action)) {
+      // A chord the reader unbound in the Keybindings editor stays unbound
+      // even where the app keymap below has a default for it.
+      const keymapHit = isInput ? null : keymapStore.resolve(e, "global", macos);
+      if (keymapHit?.kind === "unbound") {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+
+      if (matched) {
+        switch (matched.id) {
+          case "zoom.in":
+          case "zoom.out":
+          case "zoom.reset":
             e.preventDefault();
+            if (matched.id === "zoom.in") interfaceStore.zoomIn();
+            else if (matched.id === "zoom.out") interfaceStore.zoomOut();
+            else interfaceStore.resetZoom();
             return;
+          case "palette.open":
+            if (!paletteMounted) {
+              e.preventDefault();
+              openCommandPalette();
+              return;
+            }
+            break;
+          case "shortcuts.open":
+          case "settings.open":
+            e.preventDefault();
+            if (matched.id === "shortcuts.open") isShortcutsOpen = true;
+            else isSettingsModalOpen = true;
+            return;
+          case "dock.toggle":
+            if ($repoStore.currentPath) {
+              e.preventDefault();
+              repoStore.toggleTerminal();
+              return;
+            }
+            break;
+          case "zen.toggle":
+            e.preventDefault();
+            interfaceStore.toggleZenMode();
+            return;
+          case "surface.fleet":
+            e.preventDefault();
+            interfaceStore.toggleFleet();
+            return;
+          case "surface.agents":
+            e.preventDefault();
+            interfaceStore.setAgentsOpen(true);
+            return;
+          case "view.work":
+          case "view.code":
+          case "view.history":
+          case "view.insights":
+          case "view.mavi": {
+            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
+            if ($repoStore.currentPath && !viewDisabled(tab, disabledFeatures)) {
+              e.preventDefault();
+              interfaceStore.setGlobalSurface("repository");
+              repoStore.setActiveTab(tab);
+              return;
+            }
+            break;
           }
+          case "search.find":
+            if (
+              !isImeComposition(e) &&
+              fieldOwnsFindChord({
+                hasRepository: Boolean($repoStore.currentPath),
+                defaultPrevented: e.defaultPrevented,
+              })
+            ) {
+              e.preventDefault();
+              focusPageSearch();
+              return;
+            }
+            break;
         }
       }
 
-      if ((e.metaKey || e.ctrlKey) && (e.key === "=" || e.key === "+")) {
-        e.preventDefault();
-        interfaceStore.zoomIn();
-        return;
+      if (keymapHit?.kind === "action") {
+        if (APP_KEYMAP_ACTIONS.has(keymapHit.action)) {
+          // `resolveKeymap` above owns these chords (Settings overrides and
+          // feature gates, palette toggle included); answering them here too
+          // would bypass a hidden feature or a rebinding.
+        } else if (dispatchKeyAction(keymapHit.action)) {
+          e.preventDefault();
+          return;
+        }
       }
-      if ((e.metaKey || e.ctrlKey) && e.key === "-") {
-        e.preventDefault();
-        interfaceStore.zoomOut();
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === "0") {
-        e.preventDefault();
-        interfaceStore.resetZoom();
-        return;
-      }
-      // ⌘K before the palette has ever been opened: its own listener does not
-      // exist yet, so App answers this one press and the palette takes over.
-      // Once mounted it owns the chord, including toggling closed again.
-      if (!paletteMounted && (e.metaKey || e.ctrlKey) && e.key === "k") {
-        e.preventDefault();
-        openCommandPalette();
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === "/") {
-        e.preventDefault();
-        isShortcutsOpen = true;
-        return;
-      }
-      // ⌃` toggles the terminal dock, the chord every terminal-hosting editor
-      // uses. Deliberately Control on macOS too: ⌘` is the OS window cycler.
-      // Guarded on an open repository because the dock lives inside the
-      // repository pane and has no shell to attach to without one.
-      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`" && $repoStore.currentPath) {
-        e.preventDefault();
-        repoStore.toggleTerminal();
-        return;
-      }
+
       if (
         isCommitSearchChord(e) &&
         !isImeComposition(e) &&
@@ -1020,10 +1159,7 @@
         focusPageSearch();
         return;
       }
-      // ⌥1…⌥n selects a section of the ACTIVE view. The consolidation left
-      // fourteen sections reachable only by mouse or by typing a palette
-      // phrase; this restores a chord for each without spending more ⌘ digits.
-      // Matched on `code` because ⌥1 on a Mac produces "¡".
+      // ⌥1…⌥n selects a section of the ACTIVE view. Matched on `code` because ⌥1 on a Mac produces "¡".
       if (!isInput && $repoStore.currentPath) {
         const section = sectionForChord($repoStore.activeTab, {
           alt: e.altKey,
@@ -1031,7 +1167,7 @@
           meta: e.metaKey,
           shift: e.shiftKey,
           code: e.code,
-        });
+        }, $featureStore.disabled);
         if (section) {
           e.preventDefault();
           interfaceStore.setGlobalSurface("repository");
@@ -1056,13 +1192,13 @@
       (error) => diagnostics.warn("boot:window-state", error),
     );
 
-    const openHelpPage = (path: string) => {
-      void openExternal(`https://github.com/bharathvbcr/GitPulse/${path}`).catch((error) => {
-        toastStore.error(`Couldn't open help. ${formatError(error)}`);
-      });
-    };
-
     if (isTauri()) {
+      loadModsBoot()
+        .then((boot) => boot.startMods(track, reportMods))
+        .catch((error) => {
+          diagnostics.warn("boot:mods", error);
+          reportMods(modsFailureMessage("start", error));
+        });
       let notified = false;
       const sync = createMenuSync(
         (state) => invoke<void>("cmd_set_menu_state", { presentation: state }),
@@ -1081,6 +1217,8 @@
     async function focusAgentRequest(id: string) {
       if (id.startsWith("term:")) {
         const sessionId = id.slice("term:".length);
+        // A Mavi thread asking for the reader is listed by its agent session.
+        if (await showMaviSession(sessionId)) return;
         const record = sessionByNativeId(get(terminalSessions), sessionId);
         if (record) {
           const outcome = await focusTerminalSession(record);
@@ -1122,8 +1260,16 @@
     }
 
     const shellHandlers: NativeShellHandlers = {
-      ...createMenuCommands(),
-      checkUpdates: () => void checkUpdatesFromMenu(),
+      // A first pick waits for its chunk; the pick is only run if the workspace
+      // is still the one it was made on and no quit has been asked for since.
+      ...createLazyMenuCommands(
+        undefined,
+        createMenuPickGuard({
+          readRepo: () => get(repoStore),
+          quitRequested: () => exitRequestPending,
+          promptOpen: isPromptOpen,
+        }),
+      ),
       canDispatch: (event) =>
         !exitRequestPending &&
         !(isPromptOpen() && blockedWhilePrompting(event.id)) &&
@@ -1160,6 +1306,15 @@
       releaseNotes: () => openHelpPage("releases"),
       reportIssue: () => openHelpPage("issues/new/choose"),
       setupTools: openToolsSetup,
+      enterSafeMode: () =>
+        void loadModsBoot()
+          .then((boot) => boot.enterSafeMode(reportMods))
+          .catch((error) => reportMods(modsFailureMessage("enter Safe Mode", error))),
+      openWalkthrough: () => {
+        isSettingsModalOpen = false;
+        window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"));
+      },
+      openPermissions: () => void openSettingsSection("permissions"),
       zoomIn: () => interfaceStore.zoomIn(),
       zoomOut: () => interfaceStore.zoomOut(),
       resetZoom: () => interfaceStore.resetZoom(),
@@ -1280,6 +1435,16 @@
       (err) => diagnostics.warn("boot:ledger-appended", err),
     );
 
+    // The tray, the status popover and a refused quit ask for the Keep Awake
+    // section natively; route them through the one section-opening path so an
+    // already-open modal switches too.
+    const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
+      void openSettingsSection(isSettingsSectionId(event.payload) ? event.payload : "awake");
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:awake-open-settings", err),
+    );
+
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
     if (isTauri()) {
@@ -1291,6 +1456,7 @@
         devmapListenReady,
         repoGoneListenReady,
         ledgerListenReady,
+        awakeOpenSettingsListenReady,
         tick(),
       ])
         .then(() => {
@@ -1311,12 +1477,25 @@
     // GitHub Dependabot / code scanning at repository open. Detached from
     // boot the same way as the release check: a slow `gh api` must not delay
     // workspace restore. Preference off means no request at all.
+    //
+    // The scan belongs to Insights → Health, so it also needs that section on
+    // (Settings → Features). It waits for Rust's answer so a stale last-known
+    // copy cannot start a request the user turned off.
+    void featureStore.load();
+    const githubScanWanted = () => {
+      const features = get(featureStore);
+      return (
+        get(interfaceStore).autoScanGithubAlerts &&
+        (features.loaded || features.error !== null) &&
+        !sectionDisabled("insights", "health", features.disabled)
+      );
+    };
     let githubScanPath = "";
     const notifiedGithub = new Map<string, string>();
     const scanGithubAlerts = (path: string) => {
       void maybeNotifyGithubAlerts({
         repoPath: path,
-        enabled: get(interfaceStore).autoScanGithubAlerts,
+        enabled: githubScanWanted(),
         load: loadGithubAlerts,
         notified: notifiedGithub,
         notify: (_snapshot, message) => {
@@ -1342,48 +1521,99 @@
     );
     // Turning the setting on for a repository that is already open has to
     // scan too: repoStore will not fire again until the path changes.
-    let githubAlertsEnabled = get(interfaceStore).autoScanGithubAlerts;
-    track(
-      interfaceStore.subscribe((prefs) => {
-        const enabled = prefs.autoScanGithubAlerts;
-        const turnedOn = enabled && !githubAlertsEnabled;
-        githubAlertsEnabled = enabled;
-        if (!turnedOn) return;
-        const path = get(repoStore).currentPath;
-        if (path) scanGithubAlerts(path);
-      }),
-    );
+    let githubAlertsEnabled = githubScanWanted();
+    const reconsiderGithubScan = () => {
+      const enabled = githubScanWanted();
+      const turnedOn = enabled && !githubAlertsEnabled;
+      githubAlertsEnabled = enabled;
+      if (!turnedOn) return;
+      const path = get(repoStore).currentPath;
+      if (path) scanGithubAlerts(path);
+    };
+    track(interfaceStore.subscribe(reconsiderGithubScan));
+    track(featureStore.subscribe(reconsiderGithubScan));
 
     // Opt-in release check. `maybeNotifyUpdate` makes no request at all while
     // the preference is off, so the default build never contacts the network
     // about itself. Detached from the boot sequence deliberately: a slow or
     // unreachable remote must not delay the workspace restoring.
-    void maybeNotifyUpdate({
-      prefs: {
-        checkForUpdates: $interfaceStore.checkForUpdates,
-        lastUpdateCheckAt: $interfaceStore.lastUpdateCheckAt,
-        dismissedUpdateVersion: $interfaceStore.dismissedUpdateVersion,
-      },
-      now: Date.now(),
-      check: () => checkForAppUpdate(),
-      markChecked: (at) => interfaceStore.markUpdateChecked(at),
-      notify: (result) => {
-        toastStore.action(
-          describeUpdateCheck(result).message,
-          "View release",
-          () => {
-            // Dismiss this version whether or not the browser hand-off
-            // works; the user has seen and acted on the notice.
-            interfaceStore.dismissUpdateVersion(result.latestVersion);
-            void openExternal(result.releaseUrl).catch((err) =>
-              diagnostics.warn("update:open", err),
-            );
-          },
-          12000,
-        );
-      },
-      onError: (message) => diagnostics.warn("update:check", message),
-    });
+    const runBackgroundUpdateCheck = (bypassThrottle = false) => {
+      if (listeners.disposed) return;
+      const prefs = get(interfaceStore);
+      const expectedChannel = prefs.includeBetaUpdates ? "beta" : "stable";
+      const stillValid = () => {
+        if (listeners.disposed) return false;
+        const current = get(interfaceStore);
+        const currentChannel = current.includeBetaUpdates ? "beta" : "stable";
+        return current.checkForUpdates && currentChannel === expectedChannel;
+      };
+      void maybeNotifyUpdate({
+        prefs: {
+          checkForUpdates: prefs.checkForUpdates,
+          lastUpdateCheckAt: bypassThrottle ? 0 : prefs.lastUpdateCheckAt,
+          dismissedUpdateVersion: prefs.dismissedUpdateVersion,
+        },
+        now: Date.now(),
+        check: () => checkForAppUpdate(),
+        markChecked: (at) => {
+          if (stillValid()) interfaceStore.markUpdateChecked(at);
+        },
+        notify: (result) => {
+          if (!stillValid()) return;
+          toastStore.action(
+            describeUpdateCheck(result).message,
+            "View release",
+            async () => {
+              try {
+                await openExternal(result.releaseUrl);
+                // Dismiss only after the browser hand-off actually succeeds.
+                if (!listeners.disposed) {
+                  interfaceStore.dismissUpdateVersion(result.latestVersion);
+                }
+              } catch (err) {
+                diagnostics.warn("update:open", err);
+                toastStore.error(`Couldn't open release page. ${formatError(err)}`);
+                return false;
+              }
+            },
+            12000,
+          );
+        },
+        onError: (message) => {
+          if (!listeners.disposed) diagnostics.warn("update:check", message);
+        },
+      });
+    };
+
+    runBackgroundUpdateCheck();
+
+    let prevCheckForUpdates = $interfaceStore.checkForUpdates;
+    let prevIncludeBetaUpdates = $interfaceStore.includeBetaUpdates;
+    track(
+      interfaceStore.subscribe((prefs) => {
+        const turnedOn = prefs.checkForUpdates && !prevCheckForUpdates;
+        const channelChanged =
+          prefs.checkForUpdates && prefs.includeBetaUpdates !== prevIncludeBetaUpdates;
+        prevCheckForUpdates = prefs.checkForUpdates;
+        prevIncludeBetaUpdates = prefs.includeBetaUpdates;
+        if (turnedOn || channelChanged) {
+          runBackgroundUpdateCheck(channelChanged);
+        }
+      }),
+    );
+
+    // The adaptive timer stops while the window is in the background (hidden or
+    // merely unfocused, see isBackgroundDocument) and ticks once on return, but its cadence is capped at CADENCE_CEILING_MS, so an hourly
+    // period is kept here: a tick runs the check only once an hour has passed
+    // since the last one (a failed check does not burn the 24 h throttle, so
+    // without this an offline machine would retry every tick).
+    const updateRecheckDue = createRecheckGate(Date.now);
+    track(
+      createAdaptiveTimer(() => {
+        if (listeners.disposed || !updateRecheckDue()) return;
+        runBackgroundUpdateCheck();
+      }, 60_000),
+    );
 
     return () => {
       listeners.dispose();
@@ -1541,6 +1771,9 @@
          lives on the row inside it: the tiers (1100, 1280, 1440, 1600) are then
          the window's own width, as HEADER_SPEC section 4 states them. -->
     <header
+    data-waylode-moddable="true"
+    data-waylode-region="titlebar"
+    class:hidden={$interfaceStore.zenMode}
     class="@container gp-glass gp-repo-tabs relative bg-background shrink-0 select-none min-w-0 {macos
       ? 'h-12'
       : 'h-10'}"
@@ -1561,9 +1794,12 @@
     <RepoTabBar onOpen={() => void repoStore.pickAndOpenRepo()} onClone={openCloneDialog} />
 
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
-    <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full">
-      {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
-        <HarnessBadge variant="compact" />
+    <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
+      <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
+      {#if !elementHidden("manvi", $featureStore.disabled)}
+        {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
+          <HarnessBadge variant="compact" />
+        {/if}
       {/if}
       <!-- "When recorded" hides this only while the log is genuinely empty,
            errors and warnings alike; the palette opens Diagnostics either way. -->
@@ -1572,6 +1808,7 @@
         onclick={() => (isDiagnosticsOpen = true)}
         title="Diagnostics — errors, warnings and crash logs"
         aria-label="Open Diagnostics"
+        data-waylode-protected="true"
         class="gp-icon-btn relative"
       >
         <Bug size={14} />
@@ -1592,14 +1829,27 @@
   <!-- Row 2 (HEADER_SPEC section 3): the lenses on the selected repository.
        Not rendered on the welcome screen. Under a global surface it stays
        mounted, inert, so the workspace never jumps. -->
-  {#if $repoStore.currentPath}
-    <ViewBar {conflictedCount} />
+  {#if !$interfaceStore.zenMode}
+    {#if $repoStore.currentPath}
+      <ViewBar {conflictedCount} />
+    {/if}
+  {/if}
+  {#if $interfaceStore.zenMode}
+    <button
+      type="button"
+      class="gp-chip fixed top-2 right-3 cursor-pointer"
+      style:z-index={LAYERS.TOOLTIP}
+      onclick={() => interfaceStore.setZenMode(false)}
+      title="Exit Zen mode"
+    >
+      Exit Zen
+    </button>
   {/if}
   </svelte:boundary>
 
   <!-- Global Toast Notification Queue -->
   <ToastContainer />
-  <InterruptedAgentsNotice />
+  <LazyMount load={loadInterruptedAgentsNotice} name="The interrupted-agents notice" />
   <NativeNotificationBridge />
   <SessionNotificationBridge />
   <MaviBridge />
@@ -1659,12 +1909,24 @@
       </div>
     </div>
   {:else}
-      <div class="flex-1 flex overflow-hidden relative">
-        <svelte:boundary failed={sidebarFailed} onerror={(error) => paneCrashes.report("sidebar", error)}>
-          <Sidebar />
-        </svelte:boundary>
+      <div
+        class="flex-1 flex overflow-hidden relative {$interfaceStore.sidebarSide === 'right' ? 'flex-row-reverse' : ''}"
+        data-waylode-sidebar-side={$interfaceStore.sidebarSide}
+      >
+        {#if !$interfaceStore.zenMode}
+          <svelte:boundary failed={sidebarFailed} onerror={(error) => paneCrashes.report("sidebar", error)}>
+            <Sidebar />
+          </svelte:boundary>
+        {/if}
         <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("workspace", error)}>
-          <main id={VIEW_PANE_ID} class="gp-workspace flex-1 flex flex-col min-w-0 bg-background gp-pane">
+          <main
+            id={VIEW_PANE_ID}
+            data-waylode-moddable="true"
+            data-waylode-region="workspace"
+            data-waylode-view={$repoStore.activeTab}
+            data-waylode-section={$repoStore.viewSections[$repoStore.activeTab] ?? ""}
+            class="gp-workspace flex-1 flex {$interfaceStore.terminalDockPosition === 'right' ? 'flex-row' : 'flex-col'} min-w-0 bg-background gp-pane"
+          >
             <!-- No {#key activeTab} and no {#key currentPath}: keying here
                  destroyed and rebuilt the entire pane on every view switch
                  (and, for currentPath, on every repository switch) and
@@ -1672,7 +1934,7 @@
                  per tab. The {#if} chain alone swaps panes; state lives in
                  stores. The per-repository leaves are keyed where they live,
                  inside ViewSectionPanel. -->
-            <div class="gp-view flex-1 flex flex-col min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
+            <div class="gp-view flex-1 flex flex-col min-w-0 min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
               {#if $repoStore.activeTab === "work"}
                 <WorkspaceView
                   loadConflict={loadConflictEditor}
@@ -1714,7 +1976,7 @@
                  unmount the PTY. -->
             <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("terminal", error)}>
               <TerminalDock
-                bind:expanded={terminalDockExpanded}
+                bind:expanded={() => $terminalDockExpanded, (next) => terminalDockExpanded.set(next)}
                 open={terminalDockOpen}
                 onClose={() => repoStore.setTerminalOpen(false)}
                 load={loadTerminalPanel}
@@ -1725,9 +1987,11 @@
       </div>
 
       <!-- Bottom Ambient Status Bar -->
+      {#if !$interfaceStore.zenMode}
       <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("status", error)}>
       <StatusBar onOpenShortcuts={() => (isShortcutsOpen = true)} bind:shown={statusBarShown} />
       </svelte:boundary>
+      {/if}
 
     <!-- First-run coach mark onboarding tip -->
     <CoachMark
@@ -1743,19 +2007,18 @@
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"
       >
-        <div class="text-xs font-semibold text-textPrimary mb-1">Optional tools</div>
+        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
         <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Set up the code map (Code → Map) and
-          Manvi (policy) when you want them — Waylode works without either.
-          Connect Claude Code or Codex to Waylode's MCP server too.
+          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
         </p>
-        <div class="flex items-center gap-2">
+        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
+        <div class="flex items-center gap-2 mt-2">
           <button
             type="button"
             class="gp-btn text-meta px-2 py-0.5"
             onclick={() => openSetupWizard("devmap", "explain")}
           >
-            Set up
+            Install DevCouncil &amp; Manvi
           </button>
           <button
             type="button"
@@ -1783,16 +2046,26 @@
     onSettings={() => (isSettingsModalOpen = true)} onTools={() => openSetupWizard("devmap", "explain")}
     onTasks={() => interfaceStore.setTasksOpen(true)}
     onView={(view) => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab(view); }}
+    onFleet={() => interfaceStore.setFleetOpen(true)}
+    onAgents={() => interfaceStore.setAgentsOpen(true)}
+    onToggleTerminal={() => { if ($repoStore.currentPath) repoStore.toggleTerminal(); }}
+    onPalette={openCommandPalette}
+    onShortcuts={() => (isShortcutsOpen = true)}
+    onPermissions={() => void openSettingsSection("permissions")}
+    onAgentSettings={() => void openSettingsSection("agents")}
     repositoryPath={$repoStore.currentPath} activeView={$repoStore.activeTab}
     repositoryVisible={$interfaceStore.globalSurface === "repository"}
-    tasksOpen={$interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen} />
+    tasksOpen={$interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen}
+    {fleetOpen}
+    agentsOpen={$interfaceStore.globalSurface === "agents"}
+    terminalOpen={terminalDockOpen} />
   {#if setupWizardMounted}
     <LazyMount load={loadSetupWizard} name="The setup wizard" />
   {/if}
 
-  {#if tasksMounted}
+  {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("tasks", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "tasks"}>
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "tasks"} data-waylode-moddable="true" data-waylode-region="surface-tasks">
         {#if tasksShed}
           <Skeleton variant="pane-shell" />
         {:else}
@@ -1802,11 +2075,11 @@
     </svelte:boundary>
   {/if}
 
-  {#if fleetMounted}
+  {#if fleetMounted && !surfaceDisabled("fleet", $featureStore.disabled)}
     <!-- Workspace-scoped, so it survives repository switches; hidden rather
          than unmounted for the same reason the terminal is. -->
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("fleet", error)}>
-      <div class="flex-1 flex flex-col min-h-0" class:hidden={!fleetOpen}>
+      <div class="flex-1 flex flex-col min-h-0" class:hidden={!fleetOpen} data-waylode-moddable="true" data-waylode-region="surface-fleet">
         {#if fleetShed}
           <Skeleton variant="pane-shell" />
         {:else}
@@ -1816,9 +2089,9 @@
     </svelte:boundary>
   {/if}
 
-  {#if agentsMounted}
+  {#if agentsMounted && !surfaceDisabled("agents", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("agents", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "agents"}>
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "agents"} data-waylode-moddable="true" data-waylode-region="surface-agents">
         {#if agentsShed}
           <Skeleton variant="pane-shell" />
         {:else}
@@ -1843,7 +2116,7 @@
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
     {/if}
     {#if settingsMounted}
-      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, onClose: () => (isSettingsModalOpen = false) }} />
+      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
     {/if}
     {#if shortcutsMounted}
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
@@ -1857,12 +2130,14 @@
     <LeaderHud />
     <Tooltip />
   </svelte:boundary>
-  <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
-    <PromptModal />
-  </svelte:boundary>
+  <div data-waylode-protected="true" class="contents">
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
+      <PromptModal />
+    </svelte:boundary>
+  </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
-      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false) }} />
+      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
     {/if}
   </svelte:boundary>
   <Splash />

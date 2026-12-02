@@ -45,6 +45,7 @@
     splitCriteriaIntoSubtasks,
   } from "../workbench/intake";
   import type { OpenTabRef } from "../workbench/openMembership";
+  import { getTaskReadiness, type TaskReadiness } from "../workbench/readiness";
   import { requestTaskOpen } from "../workbench/taskOpen";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
@@ -60,6 +61,7 @@
     repositoryPath = "",
     initialSubtasks,
     initialInboxThreads,
+    initialReadiness,
     criteriaUnsaved = false,
     disabled = false,
     onchange,
@@ -75,6 +77,7 @@
     repositoryPath?: string;
     initialSubtasks?: TaskCard[];
     initialInboxThreads?: AgentInboxThread[];
+    initialReadiness?: TaskReadiness | null;
     /** The sheet holds criteria edits that are not saved; Split reads only saved ones. */
     criteriaUnsaved?: boolean;
     disabled?: boolean;
@@ -112,6 +115,9 @@
   // Task-linked Agent Inbox threads
   let linkedThreads = $state<AgentInboxThread[]>(
     untrack(() => (initialInboxThreads ? [...initialInboxThreads] : []))
+  );
+  let readiness = $state<TaskReadiness | null>(
+    untrack(() => (initialReadiness !== undefined ? initialReadiness : null))
   );
   let threadReplyText = $state<Record<string, string>>({});
   let askTargetAgent = $state<KickoffProvider>("claude");
@@ -198,6 +204,41 @@
       linkedThreads = await loadLinkedTaskThreads(repo, id);
     } catch {
       // Best-effort read when coordination bus is empty or uninitialized.
+    }
+  }
+
+  let loadedReadinessKey = "";
+  let readinessRequestId = 0;
+  $effect(() => {
+    if (initialReadiness !== undefined) {
+      readiness = initialReadiness;
+      return;
+    }
+    const id = taskId ?? "";
+    const revision = task?.revision ?? 0;
+    const subtaskCount = childSubtasks.length;
+    const nextKey = `${id}\0${revision}\0${subtaskCount}`;
+    if (!id) {
+      readiness = null;
+      loadedReadinessKey = "";
+      return;
+    }
+    if (nextKey === loadedReadinessKey) return;
+    loadedReadinessKey = nextKey;
+    void refreshReadiness(id);
+  });
+
+  async function refreshReadiness(id: string) {
+    const req = ++readinessRequestId;
+    try {
+      const result = await getTaskReadiness(id);
+      if (req === readinessRequestId && taskId === id) {
+        readiness = result;
+      }
+    } catch {
+      if (req === readinessRequestId && taskId === id) {
+        readiness = null;
+      }
     }
   }
 
@@ -488,6 +529,38 @@
       <span class="gp-label">Linked tasks</span>
       {#if links.length}<span class="count">{links.length}</span>{/if}
     </div>
+    {#if taskId && readiness}
+      <div class="readiness-row" data-testid="task-readiness" data-ready={String(readiness.ready && readiness.ready_with_subtasks)}>
+        {#if readiness.ready && readiness.ready_with_subtasks}
+          <span class="gp-chip" data-tone="ok">Ready</span>
+          <span class="hint">No open blockers or subtasks.</span>
+        {:else if !readiness.ready}
+          <span class="gp-chip" data-tone="danger">Blocked</span>
+          {#if readiness.blocked_by.length}
+            <span class="hint">
+              Blocked by
+              {#each readiness.blocked_by as blocker, i (blocker.id)}
+                {#if i > 0}, {/if}<button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="inline"
+                  onclick={() => requestTaskOpen(blocker.id)}
+                >{blocker.title || blocker.id}</button>
+              {/each}
+            </span>
+          {:else}
+            <span class="hint">Blocked by another task.</span>
+          {/if}
+        {:else}
+          <span class="gp-chip" data-tone="warn">Waiting</span>
+          <span class="hint">
+            {readiness.open_subtask_count} of {readiness.total_subtask_count}
+            {readiness.total_subtask_count === 1 ? "subtask" : "subtasks"} open.
+          </span>
+        {/if}
+      </div>
+    {/if}
     {#if links.length}
       <ul data-testid="task-links">
         {#each links as entry_, index (`${entry_.kind}:${entry_.item_id}`)}
@@ -794,4 +867,5 @@
   .add input{flex:1}
   .add button,.add select{flex-shrink:0}
   .results .pick{cursor:pointer;text-align:left;width:100%}
+  .readiness-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:4px 0}
 </style>

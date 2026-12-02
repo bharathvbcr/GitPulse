@@ -17,15 +17,15 @@
 //!
 //! `#include "lib/util.h"` names a file. `import com.foo.Bar` names
 //! `com/foo/Bar.java` by a rule the Java language specification fixes. `using
-//! System;` names neither — a C# namespace spans files and a file may declare
-//! many — so C# stays declined. `import Foundation` names a *module*, and that
-//! is extracted: a Swift module is the same shape as a Go package (one
-//! unqualified namespace spanning every file in a target), so the specifier
-//! maps to the module rather than to a file. Same-module files still need no
-//! import of each other; they are wired by calls, the way same-package Java
-//! files are. The decline that remains — C#, VB.NET, COBOL, SQL — is pinned by
-//! `tests/language_capabilities.rs` so it stays a decision rather than becoming
-//! an oversight.
+//! System;` and `using static MyNs.Util;` name C# namespaces/types extracted
+//! alongside C# `namespace` scopes (`csharp.rs`, routed by `csharp_using.rs`).
+//! `import Foundation` names a *module*, and that is extracted: a Swift module
+//! is the same shape as a Go package (one unqualified namespace spanning every
+//! file in a target), so the specifier maps to the module rather than to a
+//! file. Same-module files still need no import of each other; they are wired
+//! by calls, the way same-package Java files are. The decline that remains —
+//! VB.NET, COBOL, SQL — is pinned by `tests/language_capabilities.rs` so it
+//! stays a decision rather than becoming an oversight.
 //!
 //! Each language lives in its own module, mirroring `langcalls`, which is the
 //! shape this repository already chose for exactly this problem: `treesitter.rs`
@@ -37,6 +37,7 @@ use tree_sitter::Node;
 
 pub(crate) mod cfamily;
 pub(crate) mod cfml;
+pub(crate) mod csharp;
 pub(crate) mod dart;
 pub(crate) mod erlang;
 pub(crate) mod hcl;
@@ -101,6 +102,7 @@ fn extractor_for(lang: &str) -> Option<ImportExtractor> {
         // grammar, ObjC included, so one module serves all four keys. Metal
         // borrows the `cpp` grammar and arrives here as `cpp`.
         "c" | "cpp" | "objc" | "cuda" => cfamily::extract_include,
+        "csharp" => csharp::extract_using,
         "dart" => dart::extract_import,
         "cfml" => cfml::extract_template_attribute,
         "erlang" => erlang::extract_include,
@@ -156,8 +158,8 @@ pub fn extracts_imports(lang: &str) -> bool {
 /// *it* — so an arm added without an entry, or an entry without an arm, fails
 /// the build.
 pub const IMPORT_EXTRACTION_LANGUAGES: &[&str] = &[
-    "c", "cfml", "cpp", "cuda", "dart", "erlang", "hcl", "java", "kotlin", "lua", "luau", "nix",
-    "objc", "pascal", "php", "r", "ruby", "rust", "scala", "shell", "solidity", "swift",
+    "c", "cfml", "cpp", "csharp", "cuda", "dart", "erlang", "hcl", "java", "kotlin", "lua", "luau",
+    "nix", "objc", "pascal", "php", "r", "ruby", "rust", "scala", "shell", "solidity", "swift",
 ];
 
 /// A quoted specifier with its quotes removed, or `None` when the node is not a

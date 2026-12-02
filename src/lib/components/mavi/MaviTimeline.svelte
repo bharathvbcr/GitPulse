@@ -24,12 +24,14 @@
     TriangleAlert,
   } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
+  import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviToolGroup from "./MaviToolGroup.svelte";
   import MaviApproval from "./MaviApproval.svelte";
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
   import MaviQuestion from "./MaviQuestion.svelte";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
   import { toRows } from "../../mavi/rows";
+  import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
   import {
     JUMP_TIMEOUT_MS,
@@ -66,6 +68,7 @@
     onAnswer,
     onShowTurn,
     onOpenFile,
+    onOpenAttachment,
     onRegenerateSummary,
     onDismissSummary,
   }: {
@@ -84,6 +87,7 @@
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
+    onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
   } = $props();
@@ -335,6 +339,7 @@
               <MaviApproval
                 tool={row.tool}
                 {root}
+                bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
                 onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
               />
             {/if}
@@ -342,11 +347,36 @@
         {:else if row.kind === "question"}
           <div class="mavi-row"><MaviQuestion tool={row.tool} /></div>
         {:else if row.item.kind === "user"}
+          {@const parts = splitSharedContext(row.item.text)}
+          {#snippet sharedFrom()}
+            {#each parts.contexts as context, i (i)}
+              <details class="mavi-user-shared text-meta">
+                <summary class="cursor-pointer text-textMuted">Shared {sharedContextLabel(context.kind)} from “{context.fromTitle}”</summary>
+                <pre class="whitespace-pre-wrap select-text text-micro text-textMuted">{context.text}</pre>
+              </details>
+            {/each}
+          {/snippet}
           {#if messageStyle === "editorial"}
-            <div class="mavi-row mavi-user-editorial {textClass} text-textPrimary whitespace-pre-wrap select-text">{row.item.text}</div>
+            <div class="mavi-row mavi-user-editorial flex flex-col gap-2 {textClass} text-textPrimary">
+              {#if row.item.attachments?.length}
+                <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
+              {/if}
+              {@render sharedFrom()}
+              {#if parts.body}
+                <div class="whitespace-pre-wrap select-text">{parts.body}</div>
+              {/if}
+            </div>
           {:else}
             <div class="mavi-row mavi-user-row">
-              <div class="mavi-user {textClass} text-textPrimary whitespace-pre-wrap select-text">{row.item.text}</div>
+              <div class="mavi-user flex flex-col gap-2 {textClass} text-textPrimary">
+                {#if row.item.attachments?.length}
+                  <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
+                {/if}
+                {@render sharedFrom()}
+                {#if parts.body}
+                  <div class="whitespace-pre-wrap select-text">{parts.body}</div>
+                {/if}
+              </div>
             </div>
           {/if}
         {:else if row.item.kind === "assistant"}
@@ -540,5 +570,13 @@
     bottom: 12px;
     left: 50%;
     transform: translateX(-50%);
+  }
+  .mavi-user-shared summary {
+    list-style-position: inside;
+  }
+  .mavi-user-shared pre {
+    max-height: 14rem;
+    overflow-y: auto;
+    margin: 4px 0 0;
   }
 </style>

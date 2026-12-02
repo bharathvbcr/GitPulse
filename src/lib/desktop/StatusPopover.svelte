@@ -7,6 +7,7 @@
   import { formatAge } from "../storage/format";
   import type { MenuState } from "./menuState";
   import { formatFetchAge, statusDetailRows, statusInsights, statusKeyAction, statusShortcuts } from "./menuState";
+  import { formatRemainingSecs } from "../awake/format";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   let { snapshot, error = null, pending = false, material = "opaque", onaction }: {
     snapshot: MenuState | null; error?: string | null; pending?: boolean;
@@ -28,6 +29,17 @@
   const agentsWaitingCount = $derived(Math.max(snapshot?.agentsWaiting ?? 0, requests.length));
   const agentsRunning = $derived(snapshot?.agentsRunning ?? 0);
   const agentsInformational = $derived(snapshot?.agentsInformational ?? 0);
+  const awake = $derived(snapshot?.awake ?? null);
+  const awakeRemaining = $derived(
+    awake?.active
+      ? (awake.trayCountdown ??
+          (awake.remainingSecs != null
+            ? formatRemainingSecs(awake.remainingSecs)
+            : awake.expiresAtUnixMs != null
+              ? formatRemainingSecs(Math.max(0, Math.floor((awake.expiresAtUnixMs - clock) / 1000)))
+              : "Active"))
+      : null,
+  );
   const hasErrorRequest = $derived(requests.some((req) => req.urgency === "error"));
   const MAX_DATE_MS = 8.64e15;
   function safeIsoDatetime(atMs: number | null): string | undefined {
@@ -304,6 +316,73 @@
             <ArrowUpRight size={12} />
           </button>
         {/if}
+        {#if awake?.supported}
+          <section class="awake-card" aria-label="Keep Awake" data-testid="status-awake-card">
+            <div class="awake-head">
+              <span class="awake-title">
+                <Moon size={12} />
+                <span>Keep Awake</span>
+                {#if awake.active}
+                  <span class="gp-chip" data-tone="ok" data-size="inline">{awakeRemaining}</span>
+                {:else}
+                  <span class="gp-chip" data-tone="neutral" data-size="inline">Off</span>
+                {/if}
+              </span>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="awake-open-settings"
+                disabled={pending}
+                onclick={() => act("awake:open-settings")}
+              >Settings</button>
+            </div>
+            {#if awake.active}
+              <div class="awake-meta">
+                <span>{awake.mode?.kind === "autoAgents" ? "Auto (agents)" : "Timed"}</span>
+                <span>· {awake.lidClosedArmed ? "Lid-closed armed" : "Lid-open only"}</span>
+                {#if awake.batteryPct !== null}<span>· {awake.batteryPct}%</span>{/if}
+                {#if awake.thermalState && awake.thermalState !== "nominal"}<span>· {awake.thermalState}</span>{/if}
+              </div>
+              {#if awake.warning}
+                <p class="awake-warning" role="status">{awake.warning}</p>
+              {/if}
+              <div class="awake-actions">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="awake-extend-1800"
+                  disabled={pending}
+                  onclick={() => act("awake:extend:1800")}
+                >+30m</button>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="awake-end"
+                  disabled={pending}
+                  onclick={() => act("awake:end")}
+                >End</button>
+              </div>
+            {:else}
+              <div class="awake-meta">
+                <span>{awake.lidClosedArmed ? "Lid-closed ready" : "Unprivileged (lid-open only)"}</span>
+                {#if awake.batteryPct !== null}<span>· {awake.batteryPct}%</span>{/if}
+              </div>
+              {#if awake.warning}
+                <p class="awake-warning" role="status">{awake.warning}</p>
+              {/if}
+              <div class="awake-actions">
+                <button type="button" class="gp-btn" data-size="sm" data-testid="awake-start-1800" disabled={pending} onclick={() => act("awake:start:1800")}>30m</button>
+                <button type="button" class="gp-btn" data-size="sm" data-testid="awake-start-3600" disabled={pending} onclick={() => act("awake:start:3600")}>1h</button>
+                <button type="button" class="gp-btn" data-size="sm" data-testid="awake-start-7200" disabled={pending} onclick={() => act("awake:start:7200")}>2h</button>
+                <button type="button" class="gp-btn" data-size="sm" data-testid="awake-start-14400" disabled={pending} onclick={() => act("awake:start:14400")}>4h</button>
+                <button type="button" class="gp-btn" data-size="sm" data-testid="awake-start-auto" disabled={pending} onclick={() => act("awake:start-auto")}>Auto</button>
+              </div>
+            {/if}
+          </section>
+        {/if}
         {#if !hasRepo}
           <div class="empty"><div class="empty-mark"><GitBranch size={29} strokeWidth={1.5} /></div>
             <h1>Your work, at a glance</h1><p>Open a repository to see what needs attention.</p>
@@ -559,8 +638,8 @@
       inset 0 -1px 0 var(--glass-shade-bottom);
   }
   /* Inner surfaces thin so they read as glass cards inside the panel. */
-  .status-shell[data-material="native"] :is(.metric, .repositories, .gp-chip:not([data-tone]), .mark, .gp-btn:not([data-variant]), .request-row, .agent-strip),
-  .status-shell[data-material="preview"] :is(.metric, .repositories, .gp-chip:not([data-tone]), .mark, .gp-btn:not([data-variant]), .request-row, .agent-strip) {
+  .status-shell[data-material="native"] :is(.metric, .repositories, .gp-chip:not([data-tone]), .mark, .gp-btn:not([data-variant]), .request-row, .agent-strip, .awake-card),
+  .status-shell[data-material="preview"] :is(.metric, .repositories, .gp-chip:not([data-tone]), .mark, .gp-btn:not([data-variant]), .request-row, .agent-strip, .awake-card) {
     border-color:var(--glass-edge);
     background:var(--surface);
   }
@@ -589,7 +668,7 @@
   @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
     .status-shell[data-material] { --bg:rgb(var(--base)); --surface:rgb(var(--card-base)); --muted:var(--solid-muted); background-image:none; }
     .status-shell[data-material] .panel { -webkit-backdrop-filter:none; backdrop-filter:none; background-image:none; box-shadow:none; }
-    .status-shell[data-material] :is(.metric, .repositories, .gp-chip:not([data-tone]), .mark, .gp-btn:not([data-variant]), .request-row, .agent-strip) { background:var(--surface); border-color:var(--line); }
+    .status-shell[data-material] :is(.metric, .repositories, .gp-chip:not([data-tone]), .mark, .gp-btn:not([data-variant]), .request-row, .agent-strip, .awake-card) { background:var(--surface); border-color:var(--line); }
   }
   /* WKWebView does not implement prefers-reduced-transparency, so the query above
      never fires for the macOS Reduce Transparency setting. The native bridge
@@ -641,6 +720,12 @@
   .agent-strip { display:flex; align-items:center; gap:8px; width:100%; padding:8px 10px; margin:0 0 14px; border:1px solid var(--line); background:var(--surface); border-radius:var(--gp-r-md); text-align:left; font-size:var(--text-micro); color:rgb(var(--muted)); transition:background var(--gp-dur-fast),border-color var(--gp-dur-fast); }
   .status-shell .agent-strip:hover:not(:disabled) { border-color:rgb(var(--blue)); background:var(--soft); color:rgb(var(--text)); }
   .agent-strip-text { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .awake-card { display:flex; flex-direction:column; gap:6px; padding:9px 10px; margin:0 0 14px; border:1px solid var(--line); background:var(--surface); border-radius:var(--gp-r-md); }
+  .awake-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .awake-title { display:flex; align-items:center; gap:6px; font-weight:600; font-size:var(--text-xs); color:rgb(var(--text)); min-width:0; }
+  .awake-meta { display:flex; flex-wrap:wrap; gap:4px; font-size:var(--text-micro); color:rgb(var(--muted)); }
+  .awake-warning { margin:0; font-size:var(--text-micro); color:rgb(var(--amber)); }
+  .awake-actions { display:flex; flex-wrap:wrap; gap:4px; }
   .status-heading { display:flex; align-items:center; gap:7px; margin:0 0 16px; }
   h1 { font-size:var(--text-xs); font-weight:500; margin:0; letter-spacing:-.1px; }
   .status-dot { width:6px; height:6px; border-radius:50%; background:rgb(var(--muted)); flex-shrink:0; }

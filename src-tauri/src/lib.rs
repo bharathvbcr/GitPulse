@@ -1,3 +1,6 @@
+// The headless build (`--no-default-features`) compiles the whole library but not the
+// desktop shell that calls much of it, so a lot is unreachable there by design.
+#![cfg_attr(not(feature = "gui"), allow(dead_code, unused_imports))]
 #[cfg(test)]
 mod adv_b2073_tests;
 // Unix only: it writes `#!/bin/sh` wrappers and sets `PermissionsExt` modes.
@@ -15,15 +18,21 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub mod agent_env;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;
 pub mod codeintel;
+#[cfg(feature = "gui")]
 pub mod commands;
 pub(crate) mod coverage_toolchain;
 pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
+#[cfg(feature = "gui")]
+pub mod desktop;
+#[cfg(not(feature = "gui"))]
+#[path = "desktop_headless.rs"]
 pub mod desktop;
 pub mod devmap;
 pub mod diff;
@@ -37,31 +46,49 @@ pub mod grants;
 pub mod graph;
 pub mod harness;
 pub mod hooks;
+#[cfg(feature = "gui")]
 pub mod host_platform;
+// Both builds: `ledger::transcript_fts` checkpoints its WAL through
+// `trim_sqlite_connection`. The hibernate pass itself is `gui`-only.
 pub mod idle_trim;
 pub mod ingest;
 pub mod insights;
 pub mod ipc_error;
+pub mod isolation;
 pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
 pub mod limits;
+pub mod listeners;
 #[cfg(unix)]
 pub mod local_socket;
 pub mod logging;
 pub mod lru_map;
 pub mod markdown;
+#[cfg(feature = "gui")]
 pub mod mavi;
 pub mod mcp;
+// Declarative mods are a desktop customization surface: the watcher emits to the
+// Tauri webview, and every caller is the desktop shell. Headless builds have no
+// Tauri in the graph (spec 004 T-25).
+#[cfg(feature = "gui")]
+pub mod mods;
+#[cfg(feature = "gui")]
 pub mod native_rendering;
 pub mod ndjson;
 pub mod ops;
 pub mod output;
 mod pools;
+// Linux only: the group-of-one rule it exercises is applied there only, and it
+// reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
+#[cfg(all(test, unix))]
+mod private_group_live_tests;
 pub mod procguard;
 pub mod remote;
 pub mod repository_trust;
+pub(crate) mod rt;
 pub mod runner;
+pub(crate) mod secitem;
 pub mod secrets;
 pub mod singleflight;
 pub mod stack;
@@ -78,6 +105,11 @@ pub(crate) mod test_support;
 pub mod tool_capability;
 pub mod tool_config;
 pub mod tool_install;
+// The CLI grant path exists only where there is no desktop to grant: the
+// headless build ships it, and the desktop build compiles it for its tests
+// alone, so the shipped app carries no second way to grant trust.
+#[cfg(any(test, not(feature = "gui")))]
+pub mod trust_cli;
 pub mod updates;
 pub mod watcher;
 pub(crate) mod win_private;
@@ -85,14 +117,21 @@ pub mod workbench;
 pub mod workspace;
 pub mod workspace_registry;
 
+#[cfg(feature = "gui")]
 use commands::*;
+#[cfg(feature = "gui")]
 use desktop::shell::{cmd_open_worktree_path, cmd_reveal_worktree_path};
+#[cfg(feature = "gui")]
 use desktop::{
     cmd_exit_app, cmd_exit_request_answer, cmd_idle_memory_status, cmd_main_hibernate,
     cmd_main_ready, cmd_resolve_git_root, cmd_set_exit_guard_ready, cmd_set_recent_menu,
     cmd_take_pending_open, cmd_webview_idle_hint,
 };
-use logging::{cmd_diagnostic_log_tail, cmd_diagnostic_persisted_log};
+#[cfg(feature = "gui")]
+use logging::{
+    cmd_diagnostic_log_files, cmd_diagnostic_log_forward, cmd_diagnostic_log_tail,
+    cmd_diagnostic_persisted_log, cmd_diagnostic_reveal_logs, cmd_diagnostic_set_detailed,
+};
 
 /// The application's Tauri context, generated once.
 ///
@@ -101,6 +140,7 @@ use logging::{cmd_diagnostic_log_tail, cmd_diagnostic_persisted_log};
 /// bridge tests made the linker warn about a duplicate `__EMBED_INFO_PLIST`
 /// symbol. Generating it here lets the tests build a webview with the app's
 /// real capabilities from the same source `run` uses.
+#[cfg(feature = "gui")]
 pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
@@ -108,6 +148,7 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
 /// Starts the app's host-load sampler, emitting each tick's pulse as
 /// `host-load-pulse`. A platform with no sensor, or no config directory,
 /// logs why and runs without one; Health then reports the sensor dead.
+#[cfg(feature = "gui")]
 fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Emitter as _;
     let Some(dir) = tool_config::default_config_dir() else {
@@ -138,6 +179,7 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 /// (`sysload::lease::bin_dir`), pointing at the `waylode-hook` beside this
 /// executable. A failure is logged and shown by Health ("not gated"); the
 /// builds then run unleased, never blocked.
+#[cfg(feature = "gui")]
 #[cfg(unix)]
 fn install_lease_links() {
     let Some(config) = tool_config::default_config_dir() else {
@@ -162,11 +204,25 @@ fn install_lease_links() {
         log::warn!(target: "leases", "cannot locate waylode-hook; build leases have no links");
         return;
     };
+    if desktop::launch_agent::is_ephemeral_mount(&hook) {
+        let kind = if desktop::launch_agent::is_appimage_mount(&hook) {
+            "a Linux AppImage temporary mount; install a package (.deb/.rpm) or standalone binaries for persistent build lease links"
+        } else {
+            "a macOS App Translocation path; move Waylode.app into /Applications and reopen it"
+        };
+        log::warn!(
+            target: "leases",
+            "skipping build lease links: {} runs from {kind}",
+            hook.display()
+        );
+        return;
+    }
     if let Err(error) = sysload::lease::ensure_links(&config, &hook) {
         log::warn!(target: "leases", "build lease links not installed: {error}");
     }
 }
 
+#[cfg(feature = "gui")]
 fn prompt_blocked_profile_migration(reason: &str) -> bool {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
     let message = format!(
@@ -184,7 +240,7 @@ fn prompt_blocked_profile_migration(reason: &str) -> bool {
     matches!(result, MessageDialogResult::Ok | MessageDialogResult::Yes)
         || matches!(result, MessageDialogResult::Custom(ref label) if label == "Retry")
 }
-
+#[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // First: tauri builds its default async runtime on the first use of any
@@ -193,12 +249,19 @@ pub fn run() {
     // Only the app keeps branch churn on disk; agent servers, hooks and test
     // processes, which never reach `run()`, keep it in memory.
     engine::churn_store::persist_in_this_process();
+    // The app alone owns the saved Claude API key: the headless binaries and
+    // test processes never reach `run()`, so `Keychain::system()` refuses them.
+    harness::claude_key::declare_key_owner();
     logging::init();
+    // The app is one of the two processes that prune the log directory.
+    #[cfg(not(test))]
+    logging::start_log_pruner();
     for note in pool_notes.into_iter().flatten() {
         log::warn!(target: "setup", "{note}");
     }
     #[cfg(not(test))]
     logging::install_panic_hook();
+
     // Before anything else is built. LaunchServices starts a second copy of
     // Waylode whenever it prefers another bundle of the same identifier —
     // which is what a banner click does once the running copy's bundle was
@@ -266,6 +329,7 @@ pub fn run() {
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
+        .manage(mods::ModsState::load_default())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -301,24 +365,19 @@ pub fn run() {
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }
-            // Once, off this thread. Dual-read still finds a record this has
-            // not renamed yet, so a failed migration does not block startup.
-            // MCP and wayloded do not run this path and stay read-only.
-            if let Err(error) = supervisor::spawn_once(
-                "repository-trust-migrate",
-                "trust migration",
-                || match repository_trust::persistent_root() {
-                    Ok(root) => {
-                        if let Err(error) = repository_trust::migrate_store(&root) {
-                            log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
-                        }
+            // Run synchronously after single-instance ownership is established
+            // and before hooks/MCP/terminals open, so filename migration never
+            // races live readers or revocations. Dual-read still finds any
+            // record past the cap, so a failure never blocks startup.
+            match repository_trust::persistent_root() {
+                Ok(root) => {
+                    if let Err(error) = repository_trust::migrate_store(&root) {
+                        log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
                     }
-                    Err(error) => {
-                        log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
-                    }
-                })
-            {
-                log::warn!(target: "trust", "repository trust migration did not start: {error}");
+                }
+                Err(error) => {
+                    log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
+                }
             }
             // The cleaner and launch-at-login agents each record one fixed
             // executable path, rewritten only on a Settings save. Compare them
@@ -457,11 +516,20 @@ pub fn run() {
             }
             {
                 use tauri::Manager as _;
+                let awake = desktop::awake::init_and_start(app.handle());
+                app.manage(awake);
+            }
+            {
+                use tauri::Manager as _;
                 harness::steward::install(
                     app.handle(),
                     app.state::<workbench::WorkbenchState>().inner().clone(),
                     app.state::<watcher::WatcherState>().inner().clone(),
                 );
+                // The tab watches, and watches the app keeps on the worktrees
+                // its insights and collision answers read, may vouch that a
+                // worktree is unchanged so its status is not read again.
+                watcher::scan_watch::install(app.state::<watcher::WatcherState>().inner());
             }
             // Off the setup path: making the links runs the hook beside this
             // executable to ask whether it is a lease wrapper, bounded at two
@@ -474,6 +542,19 @@ pub fn run() {
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
             workbench::agy_plugin::apply_from_settings();
+            if !mods::is_safe_mode() {
+                if let Ok(root) = mods::mods_root_dir() {
+                    if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
+                        use tauri::Manager as _;
+                        let mods_state = app.state::<mods::ModsState>();
+                        let mut guard = mods_state
+                            .watcher
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *guard = Some(w);
+                    }
+                }
+            }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(error) = storage::hygiene::global::start_scheduler() {
@@ -563,8 +644,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             mavi::cmd_mavi_start,
             mavi::cmd_mavi_send,
+            mavi::cmd_mavi_pick_files,
+            mavi::cmd_mavi_inspect_attachments,
             mavi::cmd_mavi_answer,
             mavi::cmd_mavi_interrupt,
+            mavi::cmd_mavi_set_mode,
             mavi::cmd_mavi_stop,
             mavi::cmd_mavi_list,
             mavi::cmd_mavi_events,
@@ -612,7 +696,6 @@ pub fn run() {
             cmd_get_file_blob,
             cmd_write_file_content,
             cmd_create_file,
-            cmd_compute_word_diff,
             cmd_syntax_highlight,
             cmd_stage_file,
             cmd_change_index,
@@ -638,8 +721,6 @@ pub fn run() {
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,
             cmd_detect_language,
-            cmd_count_loc,
-            cmd_parse_conventional_commit,
             cmd_get_file_blame,
             cmd_list_repo_files,
             cmd_resolve_path_target,
@@ -647,7 +728,6 @@ pub fn run() {
             cmd_get_folder_file_blob,
             cmd_rebase_interactive,
             cmd_get_stack_hierarchy,
-            cmd_get_bezier_connector,
             cmd_list_tags,
             cmd_get_reflog,
             cmd_list_turn_checkpoints,
@@ -739,6 +819,11 @@ pub fn run() {
             cmd_repository_trust,
             cmd_grant_repository_trust,
             cmd_revoke_repository_trust,
+            repository_trust::cmd_list_trusted_repositories,
+            cmd_inspect_trusted_folder,
+            cmd_grant_trusted_folder,
+            cmd_list_trusted_folders,
+            cmd_revoke_trusted_folder,
             cmd_adopt_ledger,
             cmd_list_worktrees,
             cmd_add_worktree,
@@ -755,8 +840,12 @@ pub fn run() {
             cmd_worktree_ai_summary,
             cmd_inbox_read,
             cmd_inbox_post,
+            cmd_inbox_answer,
             cmd_worktree_send_message,
             cmd_inbox_withdraw,
+            cmd_agent_peers,
+            cmd_agent_handoff,
+            cmd_claim_transfer,
             cmd_create_tag,
             cmd_delete_tag,
             cmd_publish_release,
@@ -767,7 +856,6 @@ pub fn run() {
             cmd_claude_key_status,
             cmd_claude_key_save,
             cmd_claude_key_delete,
-            cmd_policy_check_command,
             cmd_policy_dry_run,
             cmd_create_capability_grant,
             cmd_revoke_capability_grant,
@@ -790,11 +878,15 @@ pub fn run() {
             cmd_terminal_spawn,
             cmd_terminal_write,
             cmd_terminal_deliver_peer,
+            cmd_peer_inbox_pending,
+            cmd_peer_set_auto_wake,
             cmd_terminal_ack,
             cmd_terminal_save_clipboard_image,
             cmd_terminal_clipboard_files,
             cmd_terminal_read_agent_artifact,
             cmd_terminal_resize,
+            cmd_terminal_set_split_child_grid,
+            cmd_terminal_publish_split_groups,
             cmd_terminal_kill,
             cmd_mavi_close_thread_children,
             cmd_terminal_incidents,
@@ -806,19 +898,25 @@ pub fn run() {
             cmd_terminal_session_ledger_dismiss,
             cmd_terminal_session_ledger_reopen_check,
             cmd_terminal_set_title,
+            cmd_terminal_grant_to_parent,
             cmd_terminal_backend,
             cmd_terminal_context,
             cmd_terminal_listening_ports,
+            cmd_terminal_local_hostnames,
             cmd_terminal_sessions,
             cmd_terminal_transcript,
             cmd_terminal_attach,
             cmd_terminal_detach,
             cmd_terminal_run,
+            cmd_terminal_console_context,
+            cmd_terminal_policy_preview,
             cmd_manvi_run_action,
             cmd_take_pending_open,
             cmd_set_recent_menu,
             desktop::cmd_set_menu_state,
             desktop::accessibility::cmd_get_accessibility_display,
+            desktop::permissions::cmd_system_permissions_status,
+            desktop::permissions::cmd_open_system_settings_pane,
             desktop::popover::cmd_get_status_state,
             desktop::popover::cmd_status_action,
             desktop::popover::cmd_resize_status,
@@ -838,6 +936,10 @@ pub fn run() {
             cmd_idle_memory_settings_save,
             cmd_diagnostic_log_tail,
             cmd_diagnostic_persisted_log,
+            cmd_diagnostic_log_files,
+            cmd_diagnostic_log_forward,
+            cmd_diagnostic_set_detailed,
+            cmd_diagnostic_reveal_logs,
             cmd_ledger_tail,
             cmd_ledger_status,
             cmd_task_view,
@@ -853,16 +955,9 @@ pub fn run() {
             cmd_codeintel_status,
             cmd_codeintel_search,
             cmd_codeintel_symbols_for_file,
-            cmd_codeintel_impact,
             cmd_codeintel_dead_symbols,
             cmd_codeintel_suspects,
-            cmd_codeintel_dependencies,
-            cmd_codeintel_trace,
             cmd_codeintel_neighbors,
-            cmd_codeintel_explore,
-            cmd_codeintel_affected_tests,
-            cmd_codeintel_clones,
-            cmd_codeintel_impact_layered,
             cmd_codeintel_impact_layered_many,
             cmd_codeintel_impact_at_rung,
             cmd_codeintel_cancel,
@@ -870,13 +965,10 @@ pub fn run() {
             cmd_devmap_refresh,
             cmd_devmap_maybe_refresh,
             cmd_devmap_status,
-            cmd_devmap_preview,
             cmd_devmap_preview_many,
             cmd_devmap_repo_map,
             cmd_devmap_viz,
             cmd_devmap_map_preview,
-            cmd_workspace_register,
-            cmd_workspace_unregister,
             cmd_workspace_list,
             cmd_workspace_sync,
             cmd_devcouncil_init,
@@ -935,6 +1027,8 @@ pub fn run() {
             cmd_attempt_review,
             cmd_attempt_review_record,
             cmd_review_gate_save,
+            cmd_features,
+            cmd_features_save,
             cmd_verify_status_enabled,
             cmd_verify_status_save,
             cmd_verify_status_post,
@@ -944,6 +1038,14 @@ pub fn run() {
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
             cmd_check_app_update,
+            cmd_mods_list,
+            cmd_mods_install,
+            cmd_mods_set_enabled,
+            cmd_mods_uninstall,
+            cmd_mods_approve_consent,
+            cmd_mods_safe_mode,
+            cmd_config_export,
+            cmd_config_import,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
             // Wave-2 Primary endpoints activated in Wave-3 (22)
@@ -988,6 +1090,25 @@ pub fn run() {
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
             desktop::diagnostics::cmd_export_diagnostics_bundle,
+            cmd_isolation_probe_backends,
+            cmd_isolation_audit_devcontainer,
+            cmd_isolation_get_policy,
+            cmd_isolation_set_policy,
+            cmd_isolation_enforce_floor,
+            cmd_isolation_reconcile_lanes,
+            cmd_isolation_egress_log,
+            desktop::awake::commands::cmd_awake_status,
+            desktop::awake::commands::cmd_awake_start,
+            desktop::awake::commands::cmd_awake_extend,
+            desktop::awake::commands::cmd_awake_end,
+            desktop::awake::commands::cmd_awake_settings_get,
+            desktop::awake::commands::cmd_awake_settings_save,
+            desktop::awake::commands::cmd_awake_setup_commands,
+            desktop::awake::commands::cmd_awake_relaunch_browser,
+            desktop::awake::commands::cmd_awake_dismiss_audio_device,
+            desktop::awake::commands::cmd_awake_hotspot_secret_save,
+            desktop::awake::commands::cmd_awake_hotspot_secret_delete,
+            desktop::awake::commands::cmd_awake_running_apps,
         ])
         .build(context())
         .expect("error while building Waylode")

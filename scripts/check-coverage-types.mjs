@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 148 contracts over
- * 388 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 162 contracts over
+ * 428 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -114,6 +114,10 @@ export const CONTRACTS = Object.freeze([
   { label: "stale-worktrees", rustPath: rust("storage", "stale_worktrees.rs"), tsPath: ts("storage", "staleWorktreeTypes.ts"), structs: ["StaleWorktree", "StaleWorktreeReport"] },
   { label: "hygiene", rustPath: rust("storage", "hygiene", "mod.rs"), tsPath: ts("storage", "hygiene", "types.ts"), structs: ["CacheEntry", "CacheInventory", "HygienePlan", "HygieneOutcome"] },
   { label: "workbench", rustPath: rust("workbench.rs"), tsPath: ts("workbench", "client.ts"), structs: ["WorkbenchError"] },
+  // Installed mods (`cmd_mods_*`): the Mods pane and the consent card read the
+  // content hash, size and preview, and a renamed field would make a mod look
+  // approved when it is not.
+  { label: "mods", rustPath: rust("mods", "registry.rs"), tsPath: ts("mods", "types.ts"), structs: ["ModsSnapshot", "InstalledModView"] },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },
   { label: "coverage", rustPath: DEFAULT_RUST_SOURCE, tsPath: DEFAULT_TS_SOURCE, structs: CHECKED_STRUCTS },
@@ -254,6 +258,10 @@ export const CONTRACTS = Object.freeze([
   { label: "word-diff", rustPath: rust("diff", "word_diff.rs"), tsPath: ts("diff", "wordDiff.ts"), structs: ["IntraLineDiff"] },
   { label: "conflict", rustPath: rust("diff", "conflict.rs"), tsPath: ts("diff", "conflict.ts"), structs: ["ConflictDocument", "ConflictChunk"] },
   { label: "conflict-session", rustPath: rust("diff", "conflict_session.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ConflictSnapshot", "ConflictStage", "ConflictSaveRequest", "ConflictSaveOutcome"] },
+  // The trusted-folder settings pane. `refused` and `live` are what keep a
+  // folder that cannot be trusted, or one that was replaced, from reading as
+  // approved; a rename on either side would read as `undefined`.
+  { label: "trusted-folder", rustPath: rust("repository_trust", "folder.rs"), tsPath: ts("repos", "trustedFolders.ts"), structs: ["FolderPreview", "FolderListing", "FolderList"] },
   { label: "storage", rustPath: rust("storage", "mod.rs"), tsPath: ts("storage", "types.ts"), structs: ["StorageReport", "ScanStats"] },
   // The commit-graph census inside StorageReport. `unknown` and the nullable
   // facts are what keep "could not check" from rendering as "missing".
@@ -339,6 +347,7 @@ export const CONTRACTS = Object.freeze([
   // Events are a second wire surface: emitted payloads, not command returns.
   { label: "repo-events", rustPath: rust("watcher", "mod.rs"), tsPath: ts("repos", "events.ts"), structs: ["RepoChangedPayload", "RepoChange"] },
   { label: "native-menu-state", rustPath: rust("desktop", "state.rs"), tsPath: ts("desktop", "menuState.ts"), structs: ["MenuState", "MenuLabel", "MenuRepository", "StatusCard", "MenuAgentRequest"] },
+  { label: "awake", rustPath: rust("desktop", "awake", "model.rs"), tsPath: ts("awake", "types.ts"), structs: ["AwakeConfig", "WaitingAudioDevice", "RunningAppInfo", "ThrottledBrowserInfo", "SudoersSetupInfo", "AwakeSummary", "AwakeSnapshot"] },
   { label: "accessibility-display", rustPath: rust("desktop", "accessibility.rs"), tsPath: ts("ui", "transparencyPreference.ts"), structs: ["AccessibilityDisplay"] },
   { label: "native-events", rustPath: rust("desktop", "mod.rs"), tsPath: ts("desktop", "nativeActions.ts"), structs: ["NativeEvent"] },
   { label: "codeintel", rustPath: rust("codeintel", "mod.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["CodeintelSymbolHit", "CodeintelEdge", "CodeintelDeadSymbol", "CodeintelResponse", "CodeintelStatus"] },
@@ -356,13 +365,19 @@ export const CONTRACTS = Object.freeze([
   // The durable log's self-report. `degraded` is the field that must not
   // drift: drop it and an incomplete log renders as a complete one.
   { label: "diagnostics", rustPath: rust("logging.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["PersistedLog"] },
+  // The log directory's account of itself. `capped_short` and `degraded` are the
+  // fields that must not drift: drop either and a record cut short by the size
+  // cap, or a prune that could not run, reads as a full seven days.
+  { label: "log-files", rustPath: rust("logging", "retention.rs"), tsPath: ts("diagnostics", "logFiles.ts"), structs: ["LogFileInfo", "LogPruneSummary", "LogFilesReport"] },
+  { label: "log-forward", rustPath: rust("logging", "forward.rs"), tsPath: ts("diagnostics", "logFiles.ts"), structs: ["ForwardOutcome"] },
   // A degraded subsystem and a mismatched daemon are only ever shown, so a
   // dropped field would silently stop saying so.
   { label: "degraded-subsystems", rustPath: rust("supervisor.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["Degraded"] },
   { label: "daemon-status", rustPath: rust("daemon_lock.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["DaemonStatus"] },
   // Agent Inbox & Coordination Bus IPC contracts.
-  { label: "agent-bus", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["AgentLaneClaim", "AgentBusMessage", "AgentInboxThread"] },
-  { label: "agent-inbox-ipc", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxSnapshot", "InboxMessageReceipt"] },
+  { label: "agent-bus", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["AgentLaneClaim", "AgentBusMessage", "AgentInboxThread", "PeerCapabilities", "ReconciledPeer", "AgentWorkHandoff", "ClaimTransferResult"] },
+  { label: "agent-inbox-ipc", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxSnapshot", "InboxMessageReceipt", "AgentPeersSnapshot", "AgentHandoffReceipt"] },
+  { label: "agent-peer-listing", rustPath: rust("mcp", "a2a.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["HiddenPeerCounts"] },
   { label: "agent-inbox-decompose", rustPath: rust("workbench.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxDecomposeSubtask", "InboxDecomposeReceipt"] },
   { label: "browser", rustPath: rust("browser", "mod.rs"), tsPath: ts("browser", "browserSession.ts"), structs: ["BrowserSnapshotPreview", "BrowserElementRect", "BrowserElementPick"] },
   // The browser pane's empty state offers these servers and the run script's preview
@@ -386,6 +401,14 @@ export const CONTRACTS = Object.freeze([
   { label: "conflict-proposal-request", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalFileResolutionInput", "BuildProposalTreeInput"] },
   { label: "conflict-file-key", rustPath: rust("engine", "land_proposals.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ConflictFileKey"] },
   { label: "non-standard-ref-inventory", rustPath: rust("ops.rs"), tsPath: ts("ops", "model.ts"), structs: ["NonStandardRefSample", "NonStandardRefNamespaceSummary", "NonStandardRefInventory"] },
+  { label: "system-permissions", rustPath: rust("desktop", "permissions.rs"), tsPath: ts("desktop", "permissions.ts"), structs: ["AppBundleTrustInfo", "SystemPermissionEntry", "NeverRequestedPermission", "SystemPermissionsSnapshot"] },
+  { label: "trusted-repositories", rustPath: rust("repository_trust.rs"), tsPath: ts("desktop", "permissions.ts"), structs: ["TrustedRepositoryEntry"] },
+  { label: "isolation-commands", rustPath: rust("isolation", "effective.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EnforcedIsolationPolicy"] },
+  { label: "isolation-policy", rustPath: rust("isolation", "policy.rs"), tsPath: ts("isolation", "types.ts"), structs: ["CredentialBinding", "EgressPolicy", "ResourceLimits", "IsolationPolicy", "EnterprisePostureFloor", "FloorViolation"] },
+  { label: "isolation-backend", rustPath: rust("isolation", "backend.rs"), tsPath: ts("isolation", "types.ts"), structs: ["BackendProbe"] },
+  { label: "isolation-devcontainer", rustPath: rust("isolation", "devcontainer.rs"), tsPath: ts("isolation", "types.ts"), structs: ["DevcontainerFinding", "DevcontainerAudit"] },
+  { label: "isolation-reconcile", rustPath: rust("isolation", "reconcile.rs"), tsPath: ts("isolation", "types.ts"), structs: ["ReconcileReport"] },
+  { label: "isolation-egress", rustPath: rust("isolation", "egress_proxy.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EgressAuditEntry"] },
 ]);
 
 /**
@@ -514,6 +537,9 @@ function normalizeRustType(type) {
   const map = /^(?:BTreeMap|HashMap|IndexMap)<String,(.*)>$/.exec(stripTypePath(compact));
   if (map) return `Record<string,${normalizeRustType(map[1])}>`;
   if (compact === "String" || compact === "&str" || compact === "str") return "string";
+  // serde writes a path as a JSON string (and refuses one that is not UTF-8),
+  // so `PathBuf` meets TypeScript's `string`.
+  if (stripTypePath(compact) === "PathBuf") return "string";
   if (compact === "bool") return "boolean";
   if (/^(?:u|i)(?:8|16|32|64|128|size)$/.test(compact) || /^(?:f32|f64)$/.test(compact)) {
     return "number";

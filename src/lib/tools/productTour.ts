@@ -1,7 +1,19 @@
 import { writable } from "svelte/store";
 
 // Product learning is independent of optional CLI installation and its config.
-export const TOUR_STEPS = ["welcome", "repository", "views", "tasks", "permissions", "ready"] as const;
+export const TOUR_STEPS = [
+  "welcome",
+  "repository",
+  "views",
+  "workspace",
+  "tasks",
+  "agents-setup",
+  "permissions",
+  "tips",
+  "ready",
+] as const;
+export type TourStepId = (typeof TOUR_STEPS)[number];
+
 const STORAGE_KEY = "gitpulse.product-tour.v1";
 type TourStatus = "active" | "deferred" | "completed";
 interface Progress { version: 1; step: number; status: TourStatus }
@@ -58,6 +70,12 @@ export function createProductTour(storage: () => TourStorage) {
     },
     next() { move(1); },
     back() { move(-1); },
+    goTo(stepIndex: number) {
+      if (!state.open || !Number.isFinite(stepIndex)) return;
+      const step = Math.max(0, Math.min(TOUR_STEPS.length - 1, Math.trunc(stepIndex)));
+      publish({ step });
+      save({ version: 1, step, status: "active" });
+    },
     dismiss() {
       if (!save({ version: 1, step: state.step, status: "deferred" })) return false;
       publish({ open: false });

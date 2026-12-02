@@ -93,12 +93,14 @@ describe("filterSlashCommands", () => {
     expect(startPageIds).toContain("worktree");
     expect(startPageIds).toContain("customize");
     expect(startPageIds).toContain("clear");
+    expect(startPageIds).toContain("attach");
     expect(startPageIds).toContain("explain");
     expect(startPageIds).toContain("diff");
     expect(startPageIds).toContain("fix");
     expect(startPageIds).toContain("refactor");
 
     const idleThreadIds = filterSlashCommands("", { inThread: true, working: false }).map((c) => c.id);
+    expect(idleThreadIds).toContain("attach");
     expect(idleThreadIds).toContain("new");
     expect(idleThreadIds).toContain("changes");
     expect(idleThreadIds).toContain("terminal");
@@ -145,6 +147,13 @@ describe("filterSlashCommands", () => {
       kind: "action",
       label: "Toggle worktree",
       requiresStartPage: true,
+    });
+    expect(byIdStart.get("attach")).toMatchObject({
+      id: "attach",
+      command: "/attach",
+      kind: "action",
+      label: "Attach files",
+      description: "Pick files or images to attach to this message",
     });
 
     const threadItems = filterSlashCommands("", { inThread: true, working: false });

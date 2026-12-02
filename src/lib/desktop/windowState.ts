@@ -164,6 +164,16 @@ export function writeWindowState(
     const next = shouldPersist(rect)
       ? rect
       : { ...(readWindowState(storage) ?? rect), maximized: rect.maximized };
+    if (
+      !isFiniteNumber(next.x) ||
+      !isFiniteNumber(next.y) ||
+      !isFiniteNumber(next.width) ||
+      !isFiniteNumber(next.height) ||
+      next.width < MIN_WINDOW_WIDTH ||
+      next.height < MIN_WINDOW_HEIGHT
+    ) {
+      return;
+    }
     storage.setItem(STORAGE_KEY, JSON.stringify(next));
   } catch {
     /* a full or unavailable store must never break window handling */

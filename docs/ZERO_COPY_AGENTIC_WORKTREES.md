@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Feature reference](FEATURES.md) · [Architecture](ARCHITECTURE.md)
 
-This document records the systems research, failure-mode analysis, and architectural design behind Waylode's zero-copy branching, sparse worktree provisioning, parallel DevMap delta overlays, content-addressed `waylode-rustc` build cache, and multi-agent coordination bus.
+This document records the systems research, failure-mode analysis, and architectural design behind Waylode's zero-copy branching, sparse worktree provisioning, parallel DevMap `StackedStore` delta overlays, content-addressed `waylode-rustc` build cache, and multi-agent coordination bus.
 
 ---
 
@@ -19,7 +19,7 @@ Running multiple autonomous coding agents in parallel against one repository str
 | **GitButler Virtual Branches** | Multiple virtual lanes multiplexed inside a single working directory | Single working tree | Single shared index | Single `target/` directory | Disjoint hunk assignment in one tree | Breaks down when two parallel agents edit the same file or run incompatible build/test processes simultaneously |
 | **Dagger `container-use` & Worktrunk** | Ephemeral container checkouts (`container-use`) or branch-addressed Git worktrees with CoW cache copy (`Worktrunk`) | Container layer or full Git worktree |Copied or rebuilt per lane | Whole-directory `target/` reflink when unlocked | Post-hoc merge / PR review | When an active build holds `.cargo-lock`, whole-directory `target/` cloning must skip the build directory |
 | **`sccache` (`RUSTC_WRAPPER`)** | Content-addressed compiler wrapper hashing `rustc -vV`, flags, and pre-processed/source inputs | N/A (compiler layer) | N/A | Shared `.rlib` / `.rmeta` object cache across directories | N/A | Copies bytes into `--out-dir` rather than APFS/FICLONE CoW reflinking; external daemon setup required |
-| **Waylode Zero-Copy Engine** | Carried-churn branching + DevMap-guided `--cone` sparse checkouts + `<512 B` DevMap base pointers + Blake3/CAS AST overlays + `waylode-rustc` CoW cache + `<git-common-dir>` lane bus | Only transitive `--cone` directories materialized on disk | Shared anchor `devmap.sqlite` + mmap `.csr` + per-lane `overlay.json` & `RoaringBitmap` dirty CSR mask | Whole-`target/` CoW clone when idle **plus** lock-free per-crate `waylode-rustc` CoW cache when `.cargo-lock` is held | Pre-edit file/symbol claims + bounded message ring + 3-layer CSR/ODB collision radar | Zero server infrastructure, zero FUSE kernel extensions, 100% compatible with standard Git remotes |
+| **Waylode Zero-Copy Engine** | Carried-churn branching + DevMap-guided `--cone` sparse checkouts + `StackedStore` DevMap leases (`stack_lease.json` + sealed `0444` `base.sqlite`) + lazy Tree-sitter `delta.sqlite` overlays + `waylode-rustc` CoW cache + `<git-common-dir>` lane bus | Only transitive `--cone` directories materialized on disk | Shared sealed `0444` `base.sqlite` + mmap `.csr` under `<git-common-dir>/devmap/bases/` + per-lane `stack_lease.json`, lazy `delta.sqlite`, and `RoaringBitmap` dirty CSR mask | Whole-`target/` CoW clone when idle **plus** lock-free per-crate `waylode-rustc` CoW cache when `.cargo-lock` is held | Pre-edit file/symbol claims + bounded message ring + 3-layer CSR/ODB collision radar | Zero server infrastructure, zero FUSE kernel extensions, 100% compatible with standard Git remotes |
 
 ---
 
@@ -42,22 +42,22 @@ Running multiple autonomous coding agents in parallel against one repository str
 
 ```mermaid
 flowchart TB
-    subgraph Shared["Shared Git & Anchor Substrates (Single Copy on Disk)"]
+    subgraph Shared["Shared Git & DevMap Substrates (Single Copy on Disk)"]
         ODB["<code>&lt;git-common-dir&gt;/objects</code><br/>Shared Git ODB"]
-        AnchorDB["<code>&lt;anchor&gt;/.devmap/codeintel/</code><br/>Read-only <code>devmap.sqlite</code> + mmap <code>.csr</code> + <code>cas/ast/</code>"]
+        AnchorDB["<code>&lt;git-common-dir&gt;/devmap/bases/gen-&lt;G&gt;-&lt;head12&gt;-&lt;src8&gt;/</code><br/>Sealed (<code>0444</code>) <code>base.sqlite</code> + mmap <code>base.sqlite.csr</code>"]
         BuildCache["<code>&lt;git-common-dir&gt;/gitpulse/build-cache/</code><br/>Blake3 <code>direct/</code> manifests + CoW <code>blobs/</code>"]
         AgentBus["<code>&lt;git-common-dir&gt;/gitpulse/lanes/</code><br/>Atomic <code>claims.json</code> + <code>messages.json</code> ring"]
     end
 
     subgraph LaneA["Agent Worktree Lane A (Sparse Cone)"]
         ConeA["<code>git sparse-checkout --cone</code><br/>DevMap 1-hop dependency closure"]
-        RefA["<code>base_store_ref.json</code> (&lt;512 B)<br/>+ <code>overlay.json</code> (RoaringBitmap CSR mask)"]
+        RefA["<code>stack_lease.json</code><br/>+ lazy Tree-sitter <code>delta.sqlite</code>"]
         RustcA["<code>RUSTC_WRAPPER=waylode-rustc</code><br/>Stage 1 direct + Stage 2 <code>.d</code> verify + CoW reflink"]
     end
 
     subgraph LaneB["Agent Worktree Lane B (Sparse Cone)"]
         ConeB["<code>git sparse-checkout --cone</code><br/>DevMap 1-hop dependency closure"]
-        RefB["<code>base_store_ref.json</code> (&lt;512 B)<br/>+ <code>overlay.json</code> (RoaringBitmap CSR mask)"]
+        RefB["<code>stack_lease.json</code><br/>+ lazy Tree-sitter <code>delta.sqlite</code>"]
         RustcB["<code>RUSTC_WRAPPER=waylode-rustc</code><br/>Stage 1 direct + Stage 2 <code>.d</code> verify + CoW reflink"]
     end
 
@@ -82,38 +82,36 @@ flowchart TB
   2. `add_sparse_worktree_zero_copy` runs `git worktree add --no-checkout`, enables `extensions.worktreeConfig`, configures `git sparse-checkout set --cone <dirs...>`, and checks out only root files plus the expanded cone directories.
   3. Ignored dependency caches (`node_modules`, `.venv`, nested package caches) are cloned selectively inside materialized cone directories using `clonefile(2)` on macOS APFS or `FICLONE` on Linux Btrfs/XFS, running in parallel (`std::thread::scope`) with zero-copy DevMap provisioning.
 
-### Pillar 3: `<512 B` Zero-Copy DevMap Base Pointers & Blake3/CAS Delta Overlays
-- **Owner**: [`worktree_overlay.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/codeintel/worktree_overlay.rs#L1-L125) (`provision_worktree_devmap_zero_copy`, `sync_worktree_overlay`, `load_zero_copy_base_ref`, `load_worktree_overlay`).
+### Pillar 3: Stacked Zero-Copy DevMap Leases (`StackedStore`) & Tree-Sitter `delta.sqlite` Overlays
+- **Owner**: [`worktree_overlay.rs`](../src-tauri/src/codeintel/worktree_overlay.rs#L1-L180) (`provision_worktree_devmap_stacked` / `provision_worktree_devmap_zero_copy`, `sync_worktree_overlay`, `open_verified_stacked_store`, `load_worktree_overlay`, `refuse_legacy_base_store_ref`).
 - **Data Sharing Architecture Across Parallel Worktrees**:
 
 ```mermaid
 flowchart LR
-    subgraph AnchorCheckout["Anchor Repository Checkout"]
-        AnchorSQLite[("devmap.sqlite: Base Generation")]
-        AnchorCSR["devmap.sqlite.csr: mmap CSR Graph"]
-        AnchorCAS["cas/ast/: Blake3 AST Blobs"]
+    subgraph CommonBases["Shared &lt;git-common-dir&gt;/devmap/bases/ Snapshot"]
+        BaseSQLite[("base.sqlite (0444): Sealed Base Generation")]
+        BaseCSR["base.sqlite.csr: mmap CSR Graph"]
         AnchorTarget["target/ and node_modules/: Build Caches"]
     end
 
     subgraph AgentWorktree["Agent Worktree Lane"]
-        BaseRef["codeintel/base_store_ref.json: Under 512 B Pointer"]
-        Overlay["codeintel/overlay.json: RoaringBitmap Dirty Nodes"]
+        StackLease["stack_lease.json: Verified Lease"]
+        DeltaSQLite[("delta.sqlite: Lazy Tree-Sitter Overlay + Tombstones")]
         CoWTarget["target/ and node_modules/: CoW Cloned Directory"]
     end
 
-    BaseRef -.->|"Zero-copy pointer"| AnchorSQLite
-    BaseRef -.->|"Zero-copy pointer"| AnchorCSR
-    BaseRef -.->|"Zero-copy pointer"| AnchorCAS
-    Overlay -->|"Overlaid onto"| AnchorCSR
+    StackLease -.->|"Zero-copy lease"| BaseSQLite
+    StackLease -.->|"Zero-copy lease"| BaseCSR
+    DeltaSQLite -->|"Stacked over"| BaseSQLite
     AnchorTarget ===>|"APFS clonefile(2) / FICLONE"| CoWTarget
 ```
 
 - **Mechanism**:
-  - Instead of copying `devmap.sqlite` into every worktree (which violates SQLite inode locks and `pending_state.repo_root` ownership), `provision_worktree_devmap_zero_copy` writes a `<512 B` atomic JSON pointer ([`ZeroCopyBaseRef`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/codeintel/worktree_overlay.rs#L64-L73) at `codeintel/base_store_ref.json`) referencing the anchor repository's read-only `devmap.sqlite`, mmap `.csr` edge index, and content-addressed `cas/ast/` store, pinned to `anchor_generation_id` and `anchor_head_sha`.
-  - When an agent modifies, adds, or deletes files in its worktree, `sync_worktree_overlay` diffs the lane against `anchor_head_sha` (including untracked files), stores Blake3-addressed symbol AST blobs under `<anchor>/.devmap/codeintel/cas/ast/<2-hex>/<blake3>.ast`, computes a `RoaringBitmap` of invalidated CSR node IDs (`dirty_nodes`), and atomically writes `overlay.json`. Unchanged files consume zero per-worktree graph storage.
-  - Dependency build caches are cloned using filesystem Copy-on-Write ([`cow_clone.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/cow_clone.rs#L1-L60)), sharing physical disk blocks across worktrees with bounds enforced by `CowCaps` (`MAX_COW_DEPTH = 64`, `MAX_COW_ENTRIES = 1,000,000`, `MAX_COW_BYTES = 8 GiB`).
-  - **Limit (measured 2026-11-06, [§7](#7-measured-what-a-new-agent-lane-gets-from-devmap)):** the pointer is read only by Waylode's in-process readers. The `devmap` binary that agents query (CLI and `devmap mcp`) does not read `base_store_ref.json`: in a pointer-only lane `devmap status` answers `query_ready: false`, and DevMap's SessionStart hook starts a cold `devmap build` there, which lands a full ~289 MB store beside the pointer. For agent lanes, the CoW-cloned store (`provision_worktree_devmap`, `DevmapMode::Copy`) is the seamless mode.
-  - Active agent processes (Claude Code, Codex, Antigravity) are tracked via host load process scanning ([`live_sessions.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/insights/live_sessions.rs#L1-L50)), and overlapping file edits are classified by joining uncommitted diff intervals against DevMap symbol spans ([`entity_collision.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/insights/entity_collision.rs#L1-L40)).
+  - Instead of copying `devmap.sqlite` into every worktree (which violates SQLite inode locks and `pending_state.repo_root` ownership), `provision_worktree_devmap_stacked` (aliased by `provision_worktree_devmap_zero_copy`) delegates to DevMap's canonical **`StackedStore`**: it writes `stack_lease.json` pointing to a sealed (`0444`) `base.sqlite` snapshot and mmap `base.sqlite.csr` under `<common_git_dir>/devmap/bases/gen-<G>-<head12>-<src8>/`, pinned to `generation_id`, `head_sha`, and `source_repo_root`.
+  - When an agent modifies, adds, or deletes files in its worktree, `sync_worktree_overlay` diffs the lane against the lease's base `HEAD` (including untracked files, bounded by `MAX_OVERLAY_FILE_BYTES = 8 MiB` and `MAX_OVERLAY_DIRTY_FILES = 10_000`), extracts Tree-sitter declarations and call edges with Blake3 content hashes and tombstones into a lazy per-worktree `delta.sqlite`, and preserves a strict zero write-on-read invariant (read paths never create or mutate `delta.sqlite`, `stack_lease.json`, or `base.sqlite`). Unchanged files consume zero per-worktree graph storage.
+  - Dependency build caches are cloned using filesystem Copy-on-Write ([`cow_clone.rs`](../src-tauri/src/engine/cow_clone.rs#L1-L60)), sharing physical disk blocks across worktrees with bounds enforced by `CowCaps` (`MAX_COW_DEPTH = 64`, `MAX_COW_ENTRIES = 1,000,000`, `MAX_COW_BYTES = 8 GiB`).
+  - **Retirement of legacy pointers (post-2026-11-06):** The earlier `<512 B` `base_store_ref.json` pointer, `overlay.json`, and `CasAstStore` sidecars (measured in [§7](#7-measured-what-a-new-agent-lane-gets-from-devmap) when the `devmap` CLI could not read `base_store_ref.json`) are retired and actively refused by `refuse_legacy_base_store_ref`, which directs callers to `devmap seed --stacked --from <main>`. Canonical `StackedStore` is shared by both Waylode's in-process `devmap-query` reader and DevMap itself, while CoW-cloned stores (`provision_worktree_devmap`, `DevmapMode::Copy`) remain available for standalone worktree isolation.
+  - Active agent processes (Claude Code, Codex, Antigravity) are tracked via host load process scanning ([`live_sessions.rs`](../src-tauri/src/insights/live_sessions.rs#L1-L50)), and overlapping file edits are classified by joining uncommitted diff intervals against DevMap symbol spans ([`entity_collision.rs`](../src-tauri/src/insights/entity_collision.rs#L1-L40)).
 
 ### Pillar 4: Two-Stage Zero-Copy Compiler Wrapper (`waylode-rustc` & `waylode-worktree build`)
 - **Owners**: [`../crates/waylode-worktree/src/build_cache.rs`](../crates/waylode-worktree/src/build_cache.rs), [`../crates/waylode-worktree/src/bin/waylode-rustc.rs`](../crates/waylode-worktree/src/bin/waylode-rustc.rs), [`../crates/waylode-worktree/src/main.rs`](../crates/waylode-worktree/src/main.rs).
@@ -124,7 +122,7 @@ flowchart LR
   3. **Zero-Copy Materialization & Pipelined Stderr Rewriting**: Verified hits clone cached artifacts from `<git-common-dir>/gitpulse/build-cache/blobs/<2-hex>/<blake3>` into a process-unique sibling path via `reflink_copy_file` (`clonefile` / `FICLONE`) and atomically `rename(2)` into Cargo's `--out-dir`. Both the emitted `.d` dep-info file and `rustc`'s JSON `"$message_type": "artifact"` lines on stderr are path-rewritten across canonical and symlinked checkout paths so Cargo's pipelined compilation remains coherent.
 
 ### Pillar 5: Multi-Agent Coordination Bus & 3-Layer Collision Radar (CLI + MCP)
-- **Owners**: [`agent_bus.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L1-L142), [`mod.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/mcp/mod.rs), [`main.rs`](file:///Users/bharath/Code/devtools/GitPulse/crates/waylode-worktree/src/main.rs#L1-L135).
+- **Owners**: [`agent_bus.rs`](../src-tauri/src/engine/agent_bus.rs#L1-L142), [`mod.rs`](../src-tauri/src/mcp/mod.rs), [`main.rs`](../crates/waylode-worktree/src/main.rs#L1-L135).
 - **Decoupled Common State**: Coordination state lives exclusively under `<git-common-dir>/gitpulse/lanes/` and never inside working trees or Git references, ensuring parallel agent actions do not taint working directories or Git status.
 - **Concurrency & File Locking Model**:
   - Inter-process synchronization uses advisory `libc::flock` on `.bus.lock` with exponential backoff (1–25 ms) and a 10-second timeout (`BUS_LOCK_TIMEOUT`).
@@ -159,13 +157,13 @@ sequenceDiagram
 ```
 
 - **Pre-Edit Intent Claim Registry (`claims.json`)**:
-  - Tracks active agent lanes via [`AgentLaneClaim`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L46-L56) (`agent_id`, `branch`, `worktree_path`, `sparse_cone`, `claimed_files`, `claimed_symbols`, and `updated_at_ms`).
+  - Tracks active agent lanes via [`AgentLaneClaim`](../src-tauri/src/engine/agent_bus.rs#L46-L56) (`agent_id`, `branch`, `worktree_path`, `sparse_cone`, `claimed_files`, `claimed_symbols`, and `updated_at_ms`).
   - Bounded to `MAX_ACTIVE_LANES = 64` lanes and `MAX_CLAIMED_ITEMS = 128` files/symbols per lane.
   - Lanes are registered via `register_or_update_lane` (CLI `waylode-worktree claim`) and released via `release_lane` or during worktree merge/prune teardown so lane slots never leak.
 - **Monotonic Coordination Message Ring (`messages.json`)**:
-  - Implements a bounded ring buffer via [`AgentBusMessage`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L63-L80) (`seq`, `from_agent`, `to_agent`, `kind`, `body`, `branch`, `created_at_ms`).
+  - Implements a bounded ring buffer via [`AgentBusMessage`](../src-tauri/src/engine/agent_bus.rs#L63-L80) (`seq`, `from_agent`, `to_agent`, `kind`, `body`, `branch`, `created_at_ms`).
   - Capped at `MAX_BUS_MESSAGES = 256` messages with a maximum body length of `MAX_MESSAGE_BODY_BYTES = 16 KiB`.
-  - Supports targeted point-to-point delivery as well as broadcast messages (`to_agent: None`). Agents poll via cursor pagination (`since_seq`), receiving an [`AgentInboxPage`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L82-L89) with `latest_seq` and `dropped_before_seq`.
+  - Supports targeted point-to-point delivery as well as broadcast messages (`to_agent: None`). Agents poll via cursor pagination (`since_seq`), receiving an [`AgentInboxPage`](../src-tauri/src/engine/agent_bus.rs#L82-L89) with `latest_seq` and `dropped_before_seq`.
 - **Three-Layer Collision Radar (`scan_parallel_agent_radar`)**:
 
 ```mermaid
@@ -178,7 +176,7 @@ flowchart TD
         L1Check -->|"No"| L2["Layer 2: Semantic CSR 1-Hop Graph Radar"]
     end
 
-    subgraph Layer2["Layer 2: Semantic CSR Call Graph (<db>.csr + overlay.json)"]
+    subgraph Layer2["Layer 2: Semantic CSR Call Graph (base.sqlite.csr + delta.sqlite)"]
         L2 --> L2Dirty["Collect dirty node IDs into RoaringBitmap per worktree"]
         L2Dirty --> L2Overlap{"Direct node overlap between Lane A & B?"}
         L2Overlap -->|"Yes"| L2Same["Flag SemanticLaneConflict (relation: same_csr_node)"]
@@ -195,8 +193,8 @@ flowchart TD
     end
 ```
 
-  - **Layer 1 — Pre-Edit Intent Claims**: Scans `claims.json` for path-prefix overlaps and shared symbol names before edits occur ([`compute_claim_conflicts`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L600-L636)).
-  - **Layer 2 — 1-Hop CSR Semantic Call-Graph Collisions**: Loads `RoaringBitmap` dirty node sets from each worktree's `overlay.json` and evaluates them against the zero-copy mmap [`CsrGraphReader`](file:///Users/bharath/Code/devtools/DevCouncil/rust/devmap-store/src/csr/graph.rs#L126-L140) ([`compute_semantic_conflicts`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L638-L693)). Flags both direct symbol mutations (`same_csr_node`) and caller/callee cross-file editing hazards (`caller_callee_1hop`).
+  - **Layer 1 — Pre-Edit Intent Claims**: Scans `claims.json` for path-prefix overlaps and shared symbol names before edits occur ([`compute_claim_conflicts`](../src-tauri/src/engine/agent_bus.rs#L600-L636)).
+  - **Layer 2 — 1-Hop CSR Semantic Call-Graph Collisions**: Collects dirty node IDs into a `RoaringBitmap` from each worktree's `StackedStore` (`delta.sqlite` + uncommitted edits, opened read-only without mutating disk) and evaluates them against the zero-copy mmap [`CsrGraphReader`](https://github.com/bharathvbcr/DevCouncil/blob/main/rust/devmap-store/src/csr/graph.rs#L126-L140) ([`compute_semantic_conflicts`](../src-tauri/src/engine/agent_bus.rs#L638-L693)). Flags both direct symbol mutations (`same_csr_node`) and caller/callee cross-file editing hazards (`caller_callee_1hop`).
   - **Layer 3 — ODB-Quarantined Pairwise Merge-Tree**: Runs non-destructive `git merge-tree --write-tree` in an isolated scratch object quarantine directory across active worktree branches to detect committed textual merge conflicts before merging.
 
 ---
@@ -206,7 +204,7 @@ flowchart TD
 ### Standalone Binaries (`crates/waylode-worktree`)
 
 ```bash
-# 1. Create a DevMap-guided sparse worktree with a <512B zero-copy DevMap pointer and register an agent lane
+# 1. Create a DevMap-guided sparse worktree with a StackedStore lease (stack_lease.json -> sealed base.sqlite) and register an agent lane
 waylode-worktree create \
   --repo /path/to/repo \
   --branch agent/auth-refactor \
@@ -215,7 +213,7 @@ waylode-worktree create \
   --agent claude-auth \
   --json
 
-# 2. Compile uncommitted changes into overlay.json + Blake3 CAS ASTs + RoaringBitmap CSR mask
+# 2. Extract uncommitted changes into lazy Tree-sitter delta.sqlite + RoaringBitmap CSR dirty nodes
 waylode-worktree compile-overlay --worktree /path/to/worktree --json
 
 # 3. Coordinate intent, handoffs, and 3-layer collision radar across parallel agents
@@ -244,9 +242,9 @@ CARGO_INCREMENTAL=0 RUSTC_WRAPPER=waylode-rustc cargo check --workspace
 | `create` | Create a full, `--zero-copy`, or DevMap-expanded `--sparse` `--cone` worktree and optionally register an agent lane | `--repo`, `--branch`, `--base`, `--target`, `--sparse <p1,p2>`, `--zero-copy`, `--no-cache`, `--exec <cmd>`, `--agent <id>` |
 | `switch` | Resolve an existing worktree path for a branch, or create one on demand | `--repo`, `--branch`, `--create`, `--base` |
 | `isolate` | Provision CoW dependency caches and zero-copy or CoW DevMap state into an existing worktree | `--repo`, `--worktree`, `--zero-copy`, `--include-venv` |
-| `compile-overlay` | Diff a worktree against `anchor_head_sha` and emit `overlay.json`, Blake3 CAS ASTs, and `RoaringBitmap` CSR dirty nodes | `--worktree` |
+| `compile-overlay` | Diff a worktree against the lease's base `HEAD` and extract Tree-sitter declarations, tombstones, and `RoaringBitmap` CSR dirty nodes into `delta.sqlite` | `--worktree` |
 | `expand-cone` | Expand repo-relative file or directory paths across 1-hop DevMap `file_deps` into `--cone` directories | `--repo`, `--paths <p1,p2>` |
-| `status` | Report linked worktrees, zero-copy vs local DevMap state, active `overlay.json` counts, and registered agent lanes | `--repo` |
+| `status` | Report linked worktrees, stacked (`stack_lease.json`) vs local DevMap state, active `delta.sqlite` overlay counts, and registered agent lanes | `--repo` |
 | `claim` | Atomically register or update an agent lane's file and symbol intent claims and return immediate overlaps | `--repo`, `--agent`, `--branch`, `--worktree`, `--sparse`, `--files`, `--symbols` |
 | `release` | Remove a completed agent lane's active claim record from `claims.json` | `--repo`, `--agent` |
 | `msg-send` | Append a direct or broadcast coordination message (up to 16 KiB) to `messages.json` | `--repo`, `--from`, `--to`, `--kind`, `--body`, `--branch` |
@@ -267,7 +265,7 @@ All 11 worktree tools also accept legacy `gitpulse_worktree_*` names (`WAYLODE_M
 | `waylode_worktree_create` | Create full, `--zero-copy`, or DevMap-expanded sparse worktrees | Repository trust + harness gate |
 | `waylode_worktree_switch` | Locate an existing branch worktree (or create when requested) | Repository trust + harness gate on create |
 | `waylode_worktree_isolate` | Provision CoW caches and DevMap state into an existing worktree | Repository trust + harness gate |
-| `waylode_worktree_overlay_sync` | Compile dirty/untracked files into `overlay.json` + CAS ASTs + CSR dirty bitmap | Repository trust + canonical containment |
+| `waylode_worktree_overlay_sync` | Extract dirty/untracked files via Tree-sitter into `StackedStore` `delta.sqlite` + tombstones + CSR dirty bitmap | Repository trust + canonical containment |
 | `waylode_worktree_claim` | Atomically register/update file & symbol intent claims and return immediate conflicts | Repository trust + `.bus.lock` serialization |
 | `waylode_worktree_release` | Release an agent lane's active claim record on completion | Repository trust + `.bus.lock` serialization |
 | `waylode_worktree_send_message` | Post direct or broadcast coordination messages to `messages.json` | Repository trust + 16 KiB payload cap |
@@ -280,15 +278,15 @@ All 11 worktree tools also accept legacy `gitpulse_worktree_*` names (`WAYLODE_M
 
 ## 5. Desktop UI & Frontend Store Integration
 
-- **Worktrees Panel (`WorktreesPanel.svelte`)**: Exposes checkboxes for **Copy-on-Write dependency caches** (`node_modules`, `target`) and **Seed DevMap index** (`seedDevmap`, on by default: a CoW-cloned store, then built for the worktree, §7), with the **Zero-copy DevMap pointer** opt-in (`zeroCopyDevmap`, off by default; only Waylode reads it), plus a **Sparse cone paths** field that passes repo-relative directories or files to `cmd_add_worktree` (`add_worktree_configured`). When `sparsePaths` are supplied, the backend runs `add_sparse_worktree_zero_copy` and returns the DevMap-expanded cone alongside CoW cache and `.gitpulse/hooks.toml` execution reports.
-- **Map & Health Status Honesty (`OpenedRepoStore::Stacked`)**: In-process DevMap readers (`src-tauri/src/codeintel/mod.rs` and `src-tauri/src/codeintel/worktree_overlay.rs`) recognize stacked/zero-copy base references when a linked worktree has no local `devmap.sqlite`, verify that the worktree and anchor share the exact canonical `<git-common-dir>` (`evaluate_zero_copy_status`), and open the anchor's read-only SQLite snapshot without copying it while preserving explicit `stale` freshness reasons whenever `HEAD`, `overlay.json`, or dirty files diverge from `anchor_head_sha`.
+- **Worktrees Panel (`WorktreesPanel.svelte`)**: Exposes checkboxes for **Copy-on-Write dependency caches** (`node_modules`, `target`) and **Seed DevMap index** (`seedDevmap`, on by default: a CoW-cloned store, then built for the worktree, §7), with the **Zero-copy DevMap pointer** opt-in (`zeroCopyDevmap`, off by default; provisions a `StackedStore` `stack_lease.json` + sealed `base.sqlite` + lazy `delta.sqlite`), plus a **Sparse cone paths** field that passes repo-relative directories or files to `cmd_add_worktree` (`add_worktree_configured`). When `sparsePaths` are supplied, the backend runs `add_sparse_worktree_zero_copy` and returns the DevMap-expanded cone alongside CoW cache and `.gitpulse/hooks.toml` execution reports.
+- **Map & Health Status Honesty (`OpenedRepoStore::Stacked`)**: In-process DevMap readers (`src-tauri/src/codeintel/mod.rs` and `src-tauri/src/codeintel/worktree_overlay.rs`) open canonical `StackedStore` leases (`open_verified_stacked_store`, strictly zero write-on-read) when a linked worktree has no local `devmap.sqlite`, verify that the worktree and `source_repo_root` share the exact canonical `<git-common-dir>` (`resolve_git_common_dir` + `same_registered_repo`), refuse retired `base_store_ref.json` files (`refuse_legacy_base_store_ref`), and open the sealed `0444` `base.sqlite` snapshot and lazy `delta.sqlite` while preserving explicit `stale` freshness reasons (`evaluate_zero_copy_status`) whenever `HEAD`, `delta.sqlite`, or dirty files diverge from the lease's `head_sha`.
 - **Single-Facet Branch Refresh (`repoStore.ts`)**: `createBranch`, `renameBranch`, and `deleteBranch` call `hydrateFacet(path, "branches")` rather than reloading unrelated status, commit-graph, or stash facets. `withCarriedChurn` carries verified `ahead`/`behind`/`insertions`/`deletions` across matching commit tips (including unshadowed remote-tracking tips), and `sessionBook.statsDrained` short-circuits progressive `fetchBranchStats` sweeps once all eligible branches are verified against the current default base.
 
 ---
 
 ## 6. Security, Concurrency & Fail-Closed Boundaries
 
-- **Cross-Repo Pointer Verification**: Both `load_zero_copy_base_ref` and `OpenedRepoStore::open` verify via `resolve_git_common_dir` that `anchor_repo_root` belongs to the same Git repository family as the linked worktree and contains no `..` traversal components; crafted `base_store_ref.json` files pointing at unrelated repositories or arbitrary SQLite files are refused.
+- **Cross-Repo Lease & Legacy Pointer Verification**: Both `open_verified_stacked_store` (`resolve_stack_lease_donor`) and `OpenedRepoStore::open` verify via `resolve_git_common_dir` and `same_registered_repo` that `source_repo_root` belongs to the same Git repository family as the linked worktree and contains no `..` traversal components; crafted `stack_lease.json` files pointing at unrelated repositories or arbitrary SQLite files are refused, and retired `base_store_ref.json` files fail closed via `refuse_legacy_base_store_ref`.
 - **Managed Task-Lane Directory Reservation**: `refuse_gitpulse_lane_target` rejects manual, CLI, and MCP worktree targets inside `<repo>/.gitpulse/worktrees/` so user or external agent checkouts cannot collide with Waylode's managed task-attempt lanes.
 - **Path-Traversal & Payload Bounds on the Agent Bus**: `sanitize_claim_paths` rejects absolute paths, `..` segments, and NUL bytes. Advisory `flock(2)` on `<git-common-dir>/gitpulse/lanes/.bus.lock` serializes concurrent readers and writers across processes, enforcing hard caps of 64 active lanes, 128 claimed files/symbols per lane, 256 retained messages, 16 KiB per message body, and a 64 KiB MCP wire ceiling on `waylode_worktree_radar` (which sets `truncated: true` rather than exceeding the frame limit).
 - **Bounded Compiler Wrapper Inputs & Sound `OUT_DIR` Reuse**: `waylode-rustc` (legacy alias `gitpulse-rustc`) refuses `@<rspfile>` response files larger than 8 MiB or nested deeper than four levels, skips caching whenever `-C incremental` or `build_script_build` is active, and strips comments and string literals (`has_compile_only_out_dir_tokens`) before exempting `# env-dep:OUT_DIR` so crates embedding `env!("OUT_DIR")` at runtime never reuse another worktree's path.
@@ -412,7 +410,7 @@ Each option is judged on the five things a new agent worktree needs:
 | # | Option | Create | Isolate | Lazy | Store per worktree | Share with main | Evidence | Verdict |
 |---|---|---|---|---|---|---|---|---|
 | 1 | Cold `devmap build` per worktree (before) | 7.6 s, 38 CPU-s; 41 s each with 8 at once | Full | None | 366 MB | None | Measured | Replaced |
-| 2 | Zero-copy pointer (`base_store_ref.json`) | Instant for Waylode; never for the `devmap` agents run | Reads the anchor | Total | under 1 KB, plus a cold build the hook adds anyway | Read-only anchor | Measured: `query_ready:false`, cold build lands beside it | Opt-in only. Redundant once 4 lands |
+| 2 | Zero-copy pointer (`base_store_ref.json` — **retired `2026-11-06` format that motivated `StackedStore`**) | Instant for Waylode; never for the `devmap` agents run | Reads the anchor | Total | under 1 KB, plus a cold build the hook adds anyway | Read-only anchor | Measured (`2026-11-06`): `query_ready:false`, cold build lands beside it | **Retired & refused** (`refuse_legacy_base_store_ref`); superseded by canonical `StackedStore` (`stack_lease.json` + sealed `0444` `base.sqlite` + lazy `delta.sqlite`) |
 | 3 | **CoW-clone the store, rebind, refresh** (shipped in Waylode) | ~1.2 s seeder (debug), then ~2.5 s own build | Own inode, `nlink` 1, own `repo_root` | Block-level CoW: only written pages diverge | 7–20 MB, then ~29 MiB of pages + ~72 MB of JSON (71 MB `code_graph.json` + 0.9 MB `repo_map.json`) after a 20-file build | APFS blocks with main until written | Measured | **Shipped** for lanes, panel, MCP, CLI |
 | 4 | **`devmap build --seed-from`** in DevCouncil's hook | 0.27–0.38 s for a clean seed (release) | As 3 | As 3 | As 3; one ~440–510 MB figure unexplained (§7) | As 3 | Measured by its agent; tests re-run on macOS and on Linux (copy fallback) | **Built**: DevCouncil branch, owner to land |
 | 5 | **Block-stable manifest rewrite**: `code_graph.json` written by clone-and-patch (stage a CoW clone of the old file, rewrite only the 4 KiB blocks that differ, read back, rename), with JSON-whitespace padding so unchanged records keep their offsets | Build ~4.7 s against ~4.5 s (agent-measured) | Unchanged: atomic rename kept | Block-level: only changed blocks are written | 20-file edit: **93 of 18,956 blocks** (0.49%) against 14,689 of 17,511 (84%); **~0.45 MiB** physical against ~68 MiB (n=3, isolated APFS image); file +8.3% | Patched file keeps sharing blocks with the one it was cloned from | Agent-measured. I re-ran its CLI block test (1/1) and layout tests (12/12). JSON value unchanged; consumers in DevCouncil, Waylode and Manvi checked (see below). End to end with the installed `devmap`: a hook-seeded lane after 20 edits differs from main's graph in **113 of 18,957 blocks (0.60%)**, n=3 | **Landed and installed** (DevCouncil `c03c1a84`, then `fc5bb329`) |

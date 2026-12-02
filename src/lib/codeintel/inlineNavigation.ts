@@ -1,5 +1,4 @@
 import {
-  exploreSymbol,
   getNeighbors,
   searchSymbols,
   symbolsForFile,
@@ -162,8 +161,8 @@ function rankDefinitionMatch(
 }
 
 /**
- * Resolves Go-to-Definition for `symbolName` via DevMap `cmd_codeintel_explore`
- * and `cmd_codeintel_search` (for line numbers).
+ * Resolves Go-to-Definition for `symbolName` via DevMap `cmd_codeintel_search`,
+ * refining a hit that carries no start line through the file's symbol list.
  */
 export async function resolveSymbolDefinition(
   repoPath: string,
@@ -173,10 +172,7 @@ export async function resolveSymbolDefinition(
   const query = symbolName.trim();
   if (!repoPath || !query) return null;
 
-  const [searchRes, exploreRes] = await Promise.all([
-    searchSymbols(repoPath, query).catch(() => null),
-    exploreSymbol(repoPath, query, undefined, 8).catch(() => null),
-  ]);
+  const searchRes = await searchSymbols(repoPath, query).catch(() => null);
 
   const candidates: Array<ResolvedDefinition & { score: number }> = [];
 
@@ -198,33 +194,11 @@ export async function resolveSymbolDefinition(
     }
   }
 
-  if (exploreRes?.available) {
-    for (const def of exploreRes.definitions.items) {
-      const alreadyHasLine = candidates.some(
-        (c) => c.filePath === def.file_path && symbolTail(c.symbolName) === symbolTail(def.symbol_name),
-      );
-      if (alreadyHasLine) continue;
-      if (
-        def.symbol_name === query ||
-        symbolTail(def.symbol_name) === query ||
-        def.symbol_name.toLowerCase() === query.toLowerCase()
-      ) {
-        candidates.push({
-          symbolName: def.symbol_name,
-          filePath: def.file_path,
-          line: 1,
-          kind: def.kind,
-          score: rankDefinitionMatch(def.symbol_name, def.file_path, query, currentFilePath),
-        });
-      }
-    }
-  }
-
   if (candidates.length === 0) return null;
   candidates.sort((a, b) => b.score - a.score);
   const best = candidates[0];
 
-  // If the best hit came from explore without a line number, resolve via file symbols.
+  // A search hit with no start line takes its line from the file's symbols.
   if (best.line <= 1) {
     try {
       const fileSyms = await symbolsForFile(repoPath, best.filePath, "HEAD");

@@ -406,6 +406,30 @@ describe("Sidebar change lists", () => {
     expect(source).toContain("setSidebarExplorerDocked(");
   });
 
+  it("offers the commit graph as a third view: tab, rail button, a lazy chunk mounted only while shown", () => {
+    expect(source).toContain('data-testid="sidebar-rail-graph"');
+    expect(source).toContain('onclick={() => selectRailView("graph")}');
+    expect(source).toContain("GitGraph");
+    // Its own chunk (the canvas renderer and the hover card's Markdown are
+    // not in the entry), and not mounted behind a hidden tab, where it would
+    // page history and read provenance for rows nobody is looking at.
+    expect(source).toContain('const loadSidebarGraph = () => import("./SidebarGraphPane.svelte")');
+    expect(source).not.toContain('from "./SidebarGraphPane.svelte"');
+    expect(source).not.toContain('from "./CommitGraphRail.svelte"');
+    expect(source).toMatch(/\{#if sidebarView === "graph"\}\s*<LazyView load=\{loadSidebarGraph\}/);
+    // The panel itself always exists, so the tab's aria-controls resolves.
+    expect(source).toContain('id={panelId("sidebar-view", "graph")}');
+    const paneSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "SidebarGraphPane.svelte"),
+      "utf8",
+    );
+    // The Diff view's History graph, not a second implementation, under its
+    // own row ids and freshness consumer so the two columns never collide.
+    expect(paneSource).toContain("<CommitGraphRail");
+    expect(paneSource).toContain('idPrefix="sidebar-graph"');
+    expect(paneSource).toContain('consumer="sidebar-graph"');
+  });
+
   it("draws the Git | Explorer switcher as tabs whose panels exist for them to point at", () => {
     expect(source).toContain('import SidebarViewSwitch from "./SidebarViewSwitch.svelte"');
     expect(source).toContain("<SidebarViewSwitch view={sidebarView} onSelect={selectSidebarView} />");

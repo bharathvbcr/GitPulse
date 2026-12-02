@@ -1,5 +1,7 @@
-import { listen } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { writable } from "svelte/store";
 import { isTauri } from "../platform";
+import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import type { EventListen } from "./ptyBus";
 
 /** Emitted by `instance::Request::AgentSessionMeta` when `SessionStart` reports session metadata. */
@@ -19,7 +21,12 @@ export interface TerminalChildSpawnedPayload {
   shell: string;
   launcher: string;
   title: string | null;
+  /** Omitted by the host when the child has no alias, never `null`. */
+  name?: string;
+  labels?: Record<string, string>;
   split: boolean;
+  /** Which of its parent's split-grid entries this child took; the view sends the highest it has laid out with its next grid report. */
+  split_grid_seq?: number;
 }
 
 /** Emitted when a live agent session requests opening a repository file in a split pane. */
@@ -88,6 +95,14 @@ function validChildSpawned(raw: unknown): TerminalChildSpawnedPayload | null {
   ) {
     return null;
   }
+  let labels: Record<string, string> | undefined;
+  if (r.labels && typeof r.labels === "object" && !Array.isArray(r.labels)) {
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(r.labels as Record<string, unknown>)) {
+      if (typeof v === "string") clean[k] = v;
+    }
+    if (Object.keys(clean).length > 0) labels = clean;
+  }
   return {
     id: r.id,
     parent_session_id: r.parent_session_id,
@@ -96,7 +111,12 @@ function validChildSpawned(raw: unknown): TerminalChildSpawnedPayload | null {
     shell: typeof r.shell === "string" ? r.shell : "",
     launcher: typeof r.launcher === "string" && r.launcher ? r.launcher : "shell",
     title: typeof r.title === "string" && r.title.length > 0 ? r.title : null,
+    ...(typeof r.name === "string" && r.name ? { name: r.name } : {}),
+    ...(labels ? { labels } : {}),
     split: Boolean(r.split),
+    ...(typeof r.split_grid_seq === "number" && Number.isSafeInteger(r.split_grid_seq) && r.split_grid_seq > 0
+      ? { split_grid_seq: r.split_grid_seq }
+      : {}),
   };
 }
 
@@ -327,3 +347,54 @@ export function createAgentEventBus(listenFn: EventListen) {
 export const agentEvents = createAgentEventBus((event, handler) =>
   isTauri() ? listen(event, handler) : Promise.resolve(() => {}),
 );
+
+const MAX_PENDING_CHILD_SPAWNS = 32;
+
+/**
+ * Boot-level queue of `terminal-child-spawned` events received before a repo's
+ * `TerminalPanel` has mounted, consumed once when that panel mounts.
+ */
+export const pendingChildSpawns = writable<TerminalChildSpawnedPayload[]>([]);
+
+export function consumePendingChildSpawns(
+  repoPath: string,
+  options: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() },
+): TerminalChildSpawnedPayload[] {
+  let matched: TerminalChildSpawnedPayload[] = [];
+  pendingChildSpawns.update((list) => {
+    const keep: TerminalChildSpawnedPayload[] = [];
+    for (const item of list) {
+      if (sameRepo(item.repo_path, repoPath, options)) matched.push(item);
+      else keep.push(item);
+    }
+    return keep;
+  });
+  return matched;
+}
+
+export function resetPendingChildSpawnsForTests(): void {
+  pendingChildSpawns.set([]);
+}
+
+/** Subscribes at boot so child spawns occurring before dock mount are buffered. */
+export async function installChildSpawnListener(
+  listenFn: EventListen = (event, handler) => (isTauri() ? listen(event, handler) : Promise.resolve(() => {})),
+): Promise<UnlistenFn> {
+  const unSpawn = await listenFn<unknown>("terminal-child-spawned", (event) => {
+    const parsed = validChildSpawned(event.payload);
+    if (!parsed) return;
+    pendingChildSpawns.update((list) => {
+      const next = [...list.filter((item) => item.id !== parsed.id), parsed];
+      return next.slice(-MAX_PENDING_CHILD_SPAWNS);
+    });
+  });
+  const unClose = await listenFn<unknown>("terminal-child-closed", (event) => {
+    const parsed = validChildClosed(event.payload);
+    if (!parsed) return;
+    pendingChildSpawns.update((list) => list.filter((item) => item.id !== parsed.id));
+  });
+  return () => {
+    unSpawn();
+    unClose();
+  };
+}

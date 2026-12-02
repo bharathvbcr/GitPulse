@@ -10,8 +10,12 @@ struct FakeRunner {
     calls: RefCell<Vec<Call>>,
     /// Answers `get` calls: (agent program, server_name, success, output).
     get: RefCell<Vec<(String, String, bool, String)>>,
-    /// Answers `claude plugin list --json`: (success, output). No plugins by default.
+    /// Answers `<program> mcp list` calls: (agent program, success, output).
+    mcp_list: RefCell<Vec<(String, bool, String)>>,
+    /// Answers `claude plugin list --json` / `agy plugin list --json`: (success, output).
     plugins: RefCell<(bool, String)>,
+    /// Answers `agy plugin validate ...`: (success, output).
+    validate: RefCell<(bool, String)>,
     add_ok: bool,
     remove_ok: bool,
 }
@@ -25,7 +29,9 @@ impl FakeRunner {
                     .map(|(p, s, o)| (p.to_string(), SERVER_NAME.to_string(), s, o.to_string()))
                     .collect(),
             ),
+            mcp_list: RefCell::new(Vec::new()),
             plugins: RefCell::new((true, "[]".to_string())),
+            validate: RefCell::new((true, r#"{"findings":[]}"#.to_string())),
             add_ok: true,
             remove_ok: true,
         }
@@ -39,8 +45,18 @@ impl FakeRunner {
         ));
         self
     }
+    fn with_mcp_list(self, program: &str, success: bool, output: &str) -> Self {
+        self.mcp_list
+            .borrow_mut()
+            .push((program.to_string(), success, output.to_string()));
+        self
+    }
     fn with_plugins(self, success: bool, output: &str) -> Self {
         *self.plugins.borrow_mut() = (success, output.to_string());
+        self
+    }
+    fn with_validate(self, success: bool, output: &str) -> Self {
+        *self.validate.borrow_mut() = (success, output.to_string());
         self
     }
     fn adds(&self) -> Vec<Call> {
@@ -67,8 +83,25 @@ impl CliRunner for FakeRunner {
             .borrow_mut()
             .push((program.to_string(), args.to_vec()));
         if args.first().map(String::as_str) == Some("plugin") {
+            if args.get(1).map(String::as_str) == Some("validate") {
+                let (success, output) = self.validate.borrow().clone();
+                return Ok(CliRun { success, output });
+            }
             let (success, output) = self.plugins.borrow().clone();
             return Ok(CliRun { success, output });
+        }
+        if args.get(1).map(String::as_str) == Some("list") {
+            let answers = self.mcp_list.borrow();
+            if let Some((_, success, output)) = answers.iter().find(|(p, _, _)| p == program) {
+                return Ok(CliRun {
+                    success: *success,
+                    output: output.clone(),
+                });
+            }
+            return Ok(CliRun {
+                success: true,
+                output: "NAME  TYPE  STATUS  COMMAND/URL\n".to_string(),
+            });
         }
         if args.get(1).map(String::as_str) == Some("get") {
             let server_name = args.get(2).map(String::as_str).unwrap_or(SERVER_NAME);
@@ -119,6 +152,13 @@ struct Fixture {
     bundle: PathBuf,
 }
 
+#[allow(dead_code)]
+impl Fixture {
+    fn new() -> Self {
+        fixture()
+    }
+}
+
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -142,6 +182,7 @@ fn env<'a>(
 ) -> ConnectEnv<'a> {
     ConnectEnv {
         home: fx.home.clone(),
+        antigravity_home: None,
         cargo_bin: fx.home.join(".cargo/bin"),
         mcp: Ok(fx.bundle.join("waylode-mcp")),
         hook: Ok(fx.bundle.join("waylode-hook")),
@@ -151,7 +192,7 @@ fn env<'a>(
 }
 
 fn both(name: &str) -> Option<String> {
-    Some(format!("/fake/bin/{name}"))
+    matches!(name, "claude" | "codex").then(|| format!("/fake/bin/{name}"))
 }
 
 fn none(_: &str) -> Option<String> {
@@ -662,11 +703,9 @@ fn a_link_pointing_elsewhere_shows_the_command_that_repoints_it() {
     let fx = fixture();
     let bin = fx.home.join(".local/bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(
-        "/Volumes/Waylode/Waylode.app/Contents/MacOS/waylode-hook",
-        bin.join("waylode-hook"),
-    )
-    .unwrap();
+    let foreign = fx.home.join("custom-hook-wrapper");
+    std::fs::write(&foreign, b"#!/bin/sh\n").unwrap();
+    std::os::unix::fs::symlink(&foreign, bin.join("waylode-hook")).unwrap();
     let runner = FakeRunner::new(vec![]);
     let plan = build_plan(&env(&fx, &runner, &none));
     let hook = action(&plan, "link:waylode-hook");
@@ -680,6 +719,45 @@ fn a_link_pointing_elsewhere_shows_the_command_that_repoints_it() {
         )]
     );
     assert!(action(&plan, "link:waylode-mcp").commands.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn repoints_dangling_and_stale_waylode_or_gitpulse_symlinks_atomically() {
+    let fx = fixture();
+    let bin = fx.home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+
+    // 1. Dangling DMG symlink (moved/unmounted app volume).
+    std::os::unix::fs::symlink(
+        "/Volumes/Waylode/Waylode.app/Contents/MacOS/waylode-hook",
+        bin.join("waylode-hook"),
+    )
+    .unwrap();
+
+    // 2. Live symlink pointing to an older GitPulse.app binary.
+    let old_bundle = fx.home.join("OldGitPulse.app/Contents/MacOS");
+    std::fs::create_dir_all(&old_bundle).unwrap();
+    let old_mcp = old_bundle.join("gitpulse-mcp");
+    std::fs::write(&old_mcp, b"#!/bin/sh\n").unwrap();
+    std::os::unix::fs::symlink(&old_mcp, bin.join("waylode-mcp")).unwrap();
+
+    let runner = FakeRunner::new(vec![]);
+    let plan = build_plan(&env(&fx, &runner, &none));
+    assert_eq!(action(&plan, "link:waylode-hook").state, ConnectActionState::Todo);
+    assert_eq!(action(&plan, "link:waylode-mcp").state, ConnectActionState::Todo);
+
+    let outcome = apply(&env(&fx, &runner, &none));
+    assert!(outcome.results.iter().all(|r| r.ok), "{:?}", outcome.results);
+    assert_eq!(
+        std::fs::read_link(bin.join("waylode-hook")).unwrap(),
+        fx.bundle.join("waylode-hook")
+    );
+    assert_eq!(
+        std::fs::read_link(bin.join("waylode-mcp")).unwrap(),
+        fx.bundle.join("waylode-mcp")
+    );
+    assert!(!outcome.plan.has_work());
 }
 
 #[test]
@@ -777,8 +855,11 @@ fn build_plan_uses_shared_host_preflight_seam_once() {
         Some(format!("/fake/bin/{name}"))
     };
     let plan = build_plan(&env(&fx, &runner, &find));
-    assert_eq!(*probes.borrow(), vec!["claude", "cursor", "codex"]);
-    assert_eq!(plan.agents_found, vec!["claude", "codex"]);
+    assert_eq!(*probes.borrow(), vec!["claude", "cursor", "codex", "agy"]);
+    assert_eq!(
+        plan.agents_found,
+        vec!["claude", "codex", "antigravity", "cursor"]
+    );
     assert_eq!(
         plan.agent_commands
             .iter()
@@ -793,6 +874,15 @@ fn build_plan_uses_shared_host_preflight_seam_once() {
                 IntegrationHost::Codex.as_str(),
                 IntegrationHost::Codex.label()
             ),
+            (
+                IntegrationHost::Antigravity.as_str(),
+                IntegrationHost::Antigravity.label()
+            ),
+            (
+                IntegrationHost::Cursor.as_str(),
+                IntegrationHost::Cursor.label()
+            ),
+            ("opencode", "OpenCode"),
         ]
     );
 }
@@ -862,5 +952,369 @@ fn coinstalled_devmap_mcp_auto_injects_waylode_mcp_no_devmap_env() {
         shell_quote("bad;id$(rm)"),
         "'bad;id$(rm)'",
         "shell_quote must single-quote shell metacharacters"
+    );
+}
+
+#[test]
+fn legacy_gitpulse_plugin_is_flagged_for_migration_instead_of_done() {
+    let fx = fixture();
+    let legacy_only = r#"[{"id":"gitpulse@gitpulse","version":"0.9.0","scope":"user","enabled":true,
+        "mcpServers":{"gitpulse":{"type":"stdio","command":"gitpulse-mcp","args":[]}}}]"#;
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)])
+        .with_plugins(true, legacy_only);
+    let out = apply(&env(&fx, &runner, &only_claude));
+    let reg = action(&out.plan, "register:claude");
+    assert_eq!(reg.state, ConnectActionState::Blocked, "{}", reg.detail);
+    assert!(reg.detail.contains("Migration needed"), "{}", reg.detail);
+    assert!(reg.detail.contains("gitpulse@gitpulse"), "{}", reg.detail);
+    assert!(
+        reg.commands
+            .iter()
+            .any(|c| c == "claude plugin uninstall gitpulse@gitpulse"),
+        "{:?}",
+        reg.commands
+    );
+    assert!(
+        reg.commands
+            .iter()
+            .any(|c| c == "claude plugin install waylode@waylode"),
+        "{:?}",
+        reg.commands
+    );
+    assert!(runner.adds().is_empty());
+
+    // Legacy plugin alongside modern waylode@waylode also stays Blocked until removed.
+    let both_plugins = r#"[
+        {"id":"waylode@waylode","version":"1.4.0","scope":"user","enabled":true,
+         "mcpServers":{"waylode":{"type":"stdio","command":"waylode-mcp","args":[]}}},
+        {"id":"gitpulse@gitpulse","version":"0.9.0","scope":"user","enabled":true,
+         "mcpServers":{"gitpulse":{"type":"stdio","command":"gitpulse-mcp","args":[]}}}
+    ]"#;
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)])
+        .with_plugins(true, both_plugins);
+    let plan = build_plan(&env(&fx, &runner, &only_claude));
+    let reg = action(&plan, "register:claude");
+    assert_eq!(reg.state, ConnectActionState::Blocked, "{}", reg.detail);
+    assert_eq!(reg.commands, ["claude plugin uninstall gitpulse@gitpulse"]);
+}
+
+#[test]
+fn multi_host_commands_align_with_devmap_integrate_and_native_agy_contracts() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![]);
+    let plan = build_plan(&env(&fx, &runner, &none));
+    for host in ["cursor", "opencode"] {
+        let entry = plan
+            .agent_commands
+            .iter()
+            .find(|c| c.agent == host)
+            .unwrap_or_else(|| panic!("missing agent command for {host}"));
+        assert!(
+            entry.add.contains(&format!(
+                "devmap integrate {host} --servers-only --scope user --servers-stdin"
+            )) && !entry.add.contains("--dry-run") && !entry.add.contains("--apply"),
+            "{host}: {}",
+            entry.add
+        );
+        assert!(
+            entry.verify.contains(&format!(
+                "devmap integrate {host} --servers-only --scope user --servers-stdin --dry-run"
+            )),
+            "{host}: {}",
+            entry.verify
+        );
+        assert!(entry.add.contains(r#""name":"waylode""#), "{}", entry.add);
+    }
+    let agy = plan
+        .agent_commands
+        .iter()
+        .find(|c| c.agent == "antigravity")
+        .expect("missing agent command for antigravity");
+    assert!(
+        agy.add.starts_with("agy mcp add waylode -- "),
+        "{}",
+        agy.add
+    );
+    assert_eq!(agy.verify, "agy mcp list");
+}
+
+fn only_agy(n: &str) -> Option<String> {
+    (n == "agy").then(|| "/fake/bin/agy".to_string())
+}
+
+#[test]
+fn antigravity_cli_registers_verifies_and_cleans_legacy_gitpulse() {
+    let fx = fixture();
+    let mcp = fx.bundle.join("waylode-mcp").to_string_lossy().into_owned();
+    let runner = FakeRunner::new(vec![]).with_mcp_list(
+        "/fake/bin/agy",
+        true,
+        "NAME      TYPE   STATUS   COMMAND/URL\ngitpulse  stdio  enabled  /old/gitpulse-mcp\n",
+    );
+    let out = apply(&env(&fx, &runner, &only_agy));
+    assert_eq!(out.plan.agents_found, vec!["antigravity"]);
+    assert_eq!(
+        runner.adds(),
+        vec![(
+            "/fake/bin/agy".to_string(),
+            vec!["mcp".into(), "add".into(), "waylode".into(), "--".into(), mcp]
+        )]
+    );
+    assert_eq!(
+        runner.removes(),
+        vec![(
+            "/fake/bin/agy".to_string(),
+            vec!["mcp".into(), "remove".into(), "gitpulse".into()]
+        )]
+    );
+    assert!(out
+        .results
+        .iter()
+        .all(|r| r.ok), "{:?}", out.results);
+}
+
+#[test]
+fn antigravity_plugin_validated_with_agy_cli_marks_done_and_detects_duplicates_and_failures() {
+    let fx = fixture();
+    let plugin_dir = fx.home.join(".gemini/config/plugins/waylode");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.json"), r#"{"name":"waylode"}"#).unwrap();
+    std::fs::write(
+        plugin_dir.join("mcp.json"),
+        r#"{"mcpServers":{"waylode":{"type":"stdio","command":"./bin/waylode-mcp"}}}"#,
+    )
+    .unwrap();
+    let agy_plugins = serde_json::json!([{
+        "name": "waylode",
+        "enabled": true,
+        "path": plugin_dir.to_string_lossy(),
+        "mcpServers": ["waylode"]
+    }])
+    .to_string();
+
+    let runner = FakeRunner::new(vec![]).with_plugins(true, &agy_plugins);
+    let out = apply(&env(&fx, &runner, &only_agy));
+    let reg = action(&out.plan, "register:antigravity");
+    assert_eq!(reg.state, ConnectActionState::Done, "{}", reg.detail);
+    assert!(runner.adds().is_empty(), "plugin provides server");
+    assert!(runner
+        .calls
+        .borrow()
+        .iter()
+        .any(|(p, a)| p == "/fake/bin/agy" && a.get(1).map(String::as_str) == Some("validate")));
+
+    // Strict validation failure blocks instead of registering a second server.
+    let bad_runner = FakeRunner::new(vec![])
+        .with_plugins(true, &agy_plugins)
+        .with_validate(false, r#"{"findings":[{"severity":"error","message":"bad hook"}]}"#);
+    let bad_plan = build_plan(&env(&fx, &bad_runner, &only_agy));
+    let bad_reg = action(&bad_plan, "register:antigravity");
+    assert_eq!(bad_reg.state, ConnectActionState::Blocked);
+    assert!(bad_reg.detail.contains("bad hook"), "{}", bad_reg.detail);
+    assert!(bad_reg.commands[0].contains("agy plugin validate"));
+
+    // Both plugin and mcp_config.json `waylode` entry -> Blocked duplicate.
+    std::fs::write(
+        fx.home.join(".gemini/config/mcp_config.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "waylode": { "command": fx.bundle.join("waylode-mcp").to_string_lossy() }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let dup_runner = FakeRunner::new(vec![]).with_plugins(true, &agy_plugins);
+    let dup_plan = build_plan(&env(&fx, &dup_runner, &only_agy));
+    let dup_reg = action(&dup_plan, "register:antigravity");
+    assert_eq!(dup_reg.state, ConnectActionState::Blocked);
+    assert!(dup_reg.detail.contains("two `waylode` servers"), "{}", dup_reg.detail);
+    assert_eq!(dup_reg.commands, ["agy mcp remove waylode"]);
+}
+
+#[test]
+fn antigravity_honors_antigravity_home_cleans_legacy_plugin_and_supports_ide_only_mcp_config() {
+    let fx = fixture();
+    let agy_home = fx.home.join("custom/.gemini/antigravity");
+    let cfg_dir = fx.home.join("custom/.gemini/config");
+    let legacy_plugin = cfg_dir.join("plugins/gitpulse");
+    std::fs::create_dir_all(&legacy_plugin).unwrap();
+    std::fs::write(legacy_plugin.join(".gitpulse-managed"), "managed_by=gitpulse\n").unwrap();
+    std::fs::write(
+        cfg_dir.join("mcp_config.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "other": { "command": "/usr/local/bin/other" },
+                "gitpulse": { "command": "/old/gitpulse-mcp" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let runner = FakeRunner::new(vec![]);
+    let mut e = env(&fx, &runner, &none);
+    e.antigravity_home = Some(agy_home);
+
+    let plan = build_plan(&e);
+    assert_eq!(plan.agents_found, vec!["antigravity"]);
+    assert_eq!(
+        action(&plan, "register:antigravity").state,
+        ConnectActionState::Todo
+    );
+    assert_eq!(
+        action(&plan, "cleanup-legacy:antigravity").state,
+        ConnectActionState::Todo
+    );
+    assert_eq!(
+        action(&plan, "cleanup-legacy:antigravity-plugin").state,
+        ConnectActionState::Todo
+    );
+
+    let out = apply(&e);
+    assert!(out.results.iter().all(|r| r.ok), "{:?}", out.results);
+    assert!(!legacy_plugin.exists(), "legacy .gitpulse-managed plugin removed");
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("mcp_config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        saved["mcpServers"]["waylode"]["command"],
+        fx.bundle.join("waylode-mcp").to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        saved["mcpServers"]["other"]["command"],
+        "/usr/local/bin/other"
+    );
+    assert!(saved["mcpServers"].get("gitpulse").is_none());
+    assert_eq!(
+        action(&out.plan, "register:antigravity").state,
+        ConnectActionState::Done
+    );
+}
+
+#[test]
+fn cursor_registers_in_mcp_json_cleans_legacy_and_detects_local_plugin() {
+    let fx = fixture();
+    let cursor_dir = fx.home.join(".cursor");
+    std::fs::create_dir_all(&cursor_dir).unwrap();
+    std::fs::write(
+        cursor_dir.join("mcp.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "devmap": { "type": "stdio", "command": "/usr/local/bin/devmap", "args": ["mcp"] },
+                "gitpulse": { "type": "stdio", "command": "/old/gitpulse-mcp" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let runner = FakeRunner::new(vec![]);
+    let out = apply(&env(&fx, &runner, &none));
+    assert_eq!(out.plan.agents_found, vec!["cursor"]);
+    assert!(out.results.iter().all(|r| r.ok), "{:?}", out.results);
+    assert_eq!(
+        action(&out.plan, "register:cursor").state,
+        ConnectActionState::Done
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cursor_dir.join("mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        saved["mcpServers"]["waylode"]["command"],
+        fx.bundle.join("waylode-mcp").to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        saved["mcpServers"]["devmap"]["command"],
+        "/usr/local/bin/devmap"
+    );
+    assert!(saved["mcpServers"].get("gitpulse").is_none());
+
+    // Local Cursor plugin (.cursor-plugin/plugin.json + .mcp.json) alongside mcp.json -> Blocked duplicate.
+    let local_plugin = cursor_dir.join("plugins/local/waylode");
+    std::fs::create_dir_all(local_plugin.join(".cursor-plugin")).unwrap();
+    std::fs::write(
+        local_plugin.join(".cursor-plugin/plugin.json"),
+        r#"{"name":"waylode","displayName":"Waylode"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        local_plugin.join(".mcp.json"),
+        r#"{"mcpServers":{"waylode":{"type":"stdio","command":"waylode-mcp"}}}"#,
+    )
+    .unwrap();
+    let dup_plan = build_plan(&env(&fx, &runner, &none));
+    assert_eq!(
+        action(&dup_plan, "register:cursor").state,
+        ConnectActionState::Blocked
+    );
+
+    // Removing mcp.json entry leaves local plugin as Done.
+    std::fs::write(cursor_dir.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    let plugin_only_plan = build_plan(&env(&fx, &runner, &none));
+    let reg = action(&plugin_only_plan, "register:cursor");
+    assert_eq!(reg.state, ConnectActionState::Done, "{}", reg.detail);
+    assert!(reg.detail.contains("local Cursor"), "{}", reg.detail);
+}
+
+#[test]
+fn appimage_ephemeral_mount_is_refused_in_connect_plan() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![]);
+    let none = |_name: &str| None;
+    let mut e = env(&fx, &runner, &none);
+    e.mcp = Ok(PathBuf::from("/tmp/.mount_WaylodAbC123/usr/bin/waylode-mcp"));
+    e.hook = Ok(PathBuf::from("/tmp/.mount_WaylodAbC123/usr/bin/waylode-hook"));
+
+    let plan = build_plan(&e);
+    assert!(!plan.available);
+    assert!(plan.actions.is_empty());
+    assert!(plan.reason.contains("AppImage"), "{}", plan.reason);
+}
+
+#[cfg(unix)]
+#[test]
+fn foreign_dangling_symlink_is_blocked_and_apply_link_rechecks_target() {
+    let fx = fixture();
+    let bin_dir = fx.home.join(".local/bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    // A dangling symlink pointing to an unrelated external path must NOT be repointed.
+    let foreign_link = bin_dir.join("waylode-mcp");
+    std::os::unix::fs::symlink("/Volumes/ExternalDrive/custom-tool", &foreign_link).unwrap();
+
+    let runner = FakeRunner::new(vec![]);
+    let none = |_name: &str| None;
+    let plan = build_plan(&env(&fx, &runner, &none));
+    assert_eq!(
+        action(&plan, "link:waylode-mcp").state,
+        ConnectActionState::Blocked
+    );
+
+    // Direct call to `apply_link` also refuses replacing a foreign symlink (TOCTOU guard).
+    let err = apply_link(&foreign_link, &fx.bundle.join("waylode-mcp")).unwrap_err();
+    assert!(err.contains("foreign symlink"), "{err}");
+    assert_eq!(
+        std::fs::read_link(&foreign_link).unwrap(),
+        PathBuf::from("/Volumes/ExternalDrive/custom-tool")
+    );
+
+    // A dangling symlink pointing into an old Waylode/GitPulse bundle IS repointable.
+    let stale_waylode = bin_dir.join("waylode-hook");
+    std::os::unix::fs::symlink(
+        "/Applications/GitPulse.app/Contents/MacOS/gitpulse-hook",
+        &stale_waylode,
+    )
+    .unwrap();
+    let plan2 = build_plan(&env(&fx, &runner, &none));
+    assert_eq!(
+        action(&plan2, "link:waylode-hook").state,
+        ConnectActionState::Todo
+    );
+    apply_link(&stale_waylode, &fx.bundle.join("waylode-hook")).unwrap();
+    assert_eq!(
+        std::fs::read_link(&stale_waylode).unwrap(),
+        fx.bundle.join("waylode-hook")
     );
 }

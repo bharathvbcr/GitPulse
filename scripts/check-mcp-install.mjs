@@ -61,7 +61,7 @@
  *   --json             machine-readable result
  */
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { accessSync, constants, existsSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -90,12 +90,13 @@ export const HOOK_BIN = "waylode-hook";
 
 /** Where the shipped hook manifests live, relative to the repo root. */
 const HOOKS_MANIFEST = path.join("plugins", "waylode", "hooks", "hooks.json");
-const AGY_HOOKS_MANIFEST = path.join("plugins", "waylode-agy", "hooks.json");
+const AGY_HOOKS_MANIFEST = path.join("plugins", "waylode", "hooks.json");
 
 /** Handshake budget. An unresponsive server must fail, never hang a release. */
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_BYTES = 1_048_576;
 const MANIFEST_URI = "waylode://server/manifest";
+const LEGACY_MANIFEST_URI = "gitpulse://server/manifest";
 
 /**
  * Resolve `name` against PATH without shelling out to `which`, so the answer
@@ -198,9 +199,10 @@ function unidentified(error) {
  *
  * @param {string} stdout
  * @param {number} id
+ * @param {boolean} [acceptLegacyUri]
  * @returns {ManifestIdentity | null}
  */
-export function parseServerManifest(stdout, id) {
+export function parseServerManifest(stdout, id, acceptLegacyUri = false) {
   for (const line of stdout.split(/\r?\n/)) {
     /** @type {unknown} */
     let message;
@@ -211,8 +213,9 @@ export function parseServerManifest(stdout, id) {
       return unidentified("server did not return its manifest resource");
     }
     const content = message.result.contents[0];
-    if (!isRecord(content) || content.uri !== MANIFEST_URI
-        || content.mimeType !== "application/json" || typeof content.text !== "string") {
+    const validUri = isRecord(content)
+      && (content.uri === MANIFEST_URI || (acceptLegacyUri && content.uri === LEGACY_MANIFEST_URI));
+    if (!validUri || content.mimeType !== "application/json" || typeof content.text !== "string") {
       return unidentified("server manifest is missing or truncated");
     }
     /** @type {unknown} */
@@ -245,10 +248,12 @@ export function parseServerManifest(stdout, id) {
  * gains required fields.
  *
  * @param {string} binPath
- * @param {number} timeoutMs
+ * @param {number} [timeoutMs]
+ * @param {{ allowLegacyManifestUri?: boolean }} [opts]
  * @returns {Promise<{ version: string | null } & ManifestIdentity>}
  */
-export function probeServer(binPath, timeoutMs = DEFAULT_TIMEOUT_MS) {
+export function probeServer(binPath, timeoutMs = DEFAULT_TIMEOUT_MS, opts = {}) {
+  const allowLegacyManifestUri = opts.allowLegacyManifestUri === true;
   return new Promise((resolve) => {
     /** @type {import("node:child_process").ChildProcessWithoutNullStreams} */
     let child;
@@ -263,6 +268,7 @@ export function probeServer(binPath, timeoutMs = DEFAULT_TIMEOUT_MS) {
     /** @type {string | null} */
     let version = null;
     let requestedManifest = false;
+    let requestedLegacyManifest = false;
     let settled = false;
     const finish = (/** @type {{ version: string | null } & ManifestIdentity} */ outcome) => {
       if (settled) return;
@@ -293,8 +299,19 @@ export function probeServer(binPath, timeoutMs = DEFAULT_TIMEOUT_MS) {
         child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
         child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: MANIFEST_URI } })}\n`);
       }
-      const manifest = requestedManifest ? parseServerManifest(stdout, 2) : null;
-      if (manifest !== null) finish({ version, ...manifest });
+      const manifest = requestedManifest ? parseServerManifest(stdout, 2, allowLegacyManifestUri) : null;
+      if (manifest !== null) {
+        if (manifest.error !== null && allowLegacyManifestUri && !requestedLegacyManifest) {
+          requestedLegacyManifest = true;
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: LEGACY_MANIFEST_URI } })}\n`);
+        } else if (!requestedLegacyManifest) {
+          finish({ version, ...manifest });
+        }
+      }
+      if (requestedLegacyManifest) {
+        const legacy = parseServerManifest(stdout, 3, true);
+        if (legacy !== null) finish({ version, ...legacy });
+      }
     });
     child.on("close", () => {
       finish({ version, storeSchema: null, dcStoreSchema: null, workbenchSchema: null, extractSchema: null, leaseSchema: null, error: version === null
@@ -438,7 +455,9 @@ export function declaredHookSubcommands(root = REPO_ROOT) {
         const handlers = Array.isArray(item.hooks) ? item.hooks : [item];
         for (const handler of handlers) {
           if (!isRecord(handler) || typeof handler.command !== "string") continue;
-          const [bin, subcommand] = bareHookCommand(handler.command).split(/\s+/);
+          const tokens = bareHookCommand(handler.command).split(/\s+/);
+          const bin = tokens[0];
+          const subcommand = tokens.slice(1).find((token) => !token.startsWith("--"));
           if (bin !== HOOK_BIN || !subcommand) continue;
           found.add(subcommand);
         }
@@ -604,7 +623,7 @@ export async function probeHook(binPath, timeoutMs = DEFAULT_TIMEOUT_MS) {
  * connection is missing. Pinned to `CLI_COMMANDS` in
  * `src-tauri/src/bin/gitpulse-mcp.rs` by a contract test.
  */
-export const SERVER_COMMANDS = ["call", "describe", "read", "tools"];
+export const SERVER_COMMANDS = ["call", "describe", "read", "tools", "trust"];
 
 /**
  * Ask the server which one-shot commands it answers, from the `commands:` line
@@ -885,10 +904,16 @@ export function readRepoHooks(root = REPO_ROOT) {
 /**
  * Where the app keeps its per-user state (`tool_config::default_config_dir`).
  *
- * @param {{ home?: string, platform?: string, xdg?: string | undefined }} [env]
+ * @param {{ home?: string, platform?: string, xdg?: string | undefined, appData?: string | undefined }} [env]
  */
-export function appConfigDir({ home = homedir(), platform = process.platform, xdg = process.env.XDG_CONFIG_HOME } = {}) {
+export function appConfigDir({
+  home = homedir(),
+  platform = process.platform,
+  xdg = process.env.XDG_CONFIG_HOME,
+  appData = process.env.APPDATA,
+} = {}) {
   if (platform === "darwin") return path.join(home, "Library", "Application Support", "Waylode");
+  if (platform === "win32") return path.join(appData || path.join(home, "AppData", "Roaming"), "Waylode");
   return path.join(xdg || path.join(home, ".config"), "waylode");
 }
 
@@ -989,8 +1014,233 @@ export function probeLease(binDir, { shell = process.env.SHELL || "/bin/zsh", ti
   return { binDir, linkTarget, servesLease, targetIdentity, resolved: out, error: null };
 }
 
+/* ── multi-host & legacy profile audit ───────────────────────────────────── */
+
+/** Legacy Claude plugin id from pre-rename GitPulse installs. */
+export const LEGACY_PLUGIN_ID = "gitpulse@gitpulse";
+
 /**
- * @param {{ binPath: string | null, version: string | null, storeSchema: number | null, expected: string, expectedSchema: number, commands?: string[] | null, status: string, violations: string[], hook?: { binPath: string | null, version: string | null, subcommands: string[] | null, declared: string[], status: string, violations: string[] }, provenance?: { status: string, violations: string[], treeDigest: string, treeFileCount: number, installedAt: string | null }, pluginCache?: { status: string, violations: string[], installPaths: string[] }, lease?: { status: string, detail: string, resolved: string | null, ok: boolean } }} result
+ * Safely parse a JSON file, returning `null` if absent or unreadable.
+ * @param {string} file
+ * @returns {Record<string, unknown> | null}
+ */
+function tryReadJson(file) {
+  if (!existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Discover Claude Code configuration directories on this host: explicit
+ * `--claude-dir` / `$CLAUDE_CONFIG_DIR`, default `~/.claude`, known secondary
+ * profiles such as `~/.claude-chandra`, and any sibling `~/.claude-*` directory
+ * that holds `plugins/` or `settings.json`.
+ *
+ * @param {{ home?: string, claudeDir?: string, env?: NodeJS.ProcessEnv }} [opts]
+ * @returns {string[]}
+ */
+export function discoverClaudeProfileDirs({ home = homedir(), claudeDir, env = process.env } = {}) {
+  /** @type {Set<string>} */
+  const dirs = new Set();
+  if (claudeDir) dirs.add(path.resolve(claudeDir));
+  if (env.CLAUDE_CONFIG_DIR && env.CLAUDE_CONFIG_DIR.length > 0) {
+    dirs.add(path.resolve(env.CLAUDE_CONFIG_DIR));
+  }
+  dirs.add(path.resolve(home, ".claude"));
+  const chandra = path.resolve(home, ".claude-chandra");
+  if (existsSync(chandra)) dirs.add(chandra);
+  try {
+    for (const entry of readdirSync(home)) {
+      if (!entry.startsWith(".claude-")) continue;
+      const full = path.resolve(home, entry);
+      if (existsSync(path.join(full, "plugins")) || existsSync(path.join(full, "settings.json"))) {
+        dirs.add(full);
+      }
+    }
+  } catch {
+    // unreadable home dir: keep explicit/default entries
+  }
+  return [...dirs].filter((dir) => existsSync(dir)).sort();
+}
+
+/**
+ * Read-only audit across Claude profiles (`~/.claude`, `~/.claude-chandra`,
+ * `$CLAUDE_CONFIG_DIR`), Antigravity (`~/.gemini/config/`), Cursor
+ * (`~/.cursor/`), Codex (`~/.codex/`), and OpenCode (`~/.config/opencode/`)
+ * for legacy `gitpulse@gitpulse` plugins, retired `waylode-agy` bundles, or
+ * stale `gitpulse` / `gitpulse-mcp` MCP server entries.
+ *
+ * @param {{ home?: string, claudeDir?: string, env?: NodeJS.ProcessEnv }} [opts]
+ * @returns {{ status: "ok" | "migration_needed", findings: Array<{ host: string, path: string, issue: string, remediation: string }>, scanned: string[] }}
+ */
+export function auditHostRegistrations({ home = homedir(), claudeDir, env = process.env } = {}) {
+  /** @type {Array<{ host: string, path: string, issue: string, remediation: string }>} */
+  const findings = [];
+  /** @type {string[]} */
+  const scanned = [];
+
+  const hasLegacyServer = (/** @type {unknown} */ servers) => {
+    if (!isRecord(servers)) return false;
+    if ("gitpulse" in servers) return true;
+    return Object.values(servers).some((entry) => {
+      if (!isRecord(entry)) return false;
+      const cmd = typeof entry.command === "string"
+        ? entry.command
+        : Array.isArray(entry.command) && typeof entry.command[0] === "string"
+          ? entry.command[0]
+          : "";
+      return /(?:^|[\\/])gitpulse-mcp(?:\.exe)?$/.test(cmd);
+    });
+  };
+
+  // 1. Claude Code profiles
+  for (const profileDir of discoverClaudeProfileDirs({ home, claudeDir, env })) {
+    scanned.push(`claude:${profileDir}`);
+    const installedPath = path.join(profileDir, "plugins", "installed_plugins.json");
+    const installed = tryReadJson(installedPath);
+    if (installed && isRecord(installed.plugins) && LEGACY_PLUGIN_ID in installed.plugins) {
+      findings.push({
+        host: "claude",
+        path: installedPath,
+        issue: `legacy plugin ${LEGACY_PLUGIN_ID} is still installed in ${profileDir}`,
+        remediation: `CLAUDE_CONFIG_DIR=${profileDir} claude plugin uninstall ${LEGACY_PLUGIN_ID} && CLAUDE_CONFIG_DIR=${profileDir} claude plugin install ${PLUGIN_ID}`,
+      });
+    }
+    const settingsPath = path.join(profileDir, "settings.json");
+    const settings = tryReadJson(settingsPath);
+    if (settings && isRecord(settings.enabledPlugins) && settings.enabledPlugins[LEGACY_PLUGIN_ID] === true) {
+      findings.push({
+        host: "claude",
+        path: settingsPath,
+        issue: `legacy plugin ${LEGACY_PLUGIN_ID} is enabled in ${settingsPath}`,
+        remediation: `CLAUDE_CONFIG_DIR=${profileDir} claude plugin uninstall ${LEGACY_PLUGIN_ID}`,
+      });
+    }
+    const profileMcpPath = path.join(profileDir, ".claude.json");
+    const profileMcp = tryReadJson(profileMcpPath);
+    if (profileMcp && hasLegacyServer(profileMcp.mcpServers)) {
+      findings.push({
+        host: "claude",
+        path: profileMcpPath,
+        issue: `legacy gitpulse MCP server entry found in ${profileMcpPath}`,
+        remediation: `CLAUDE_CONFIG_DIR=${profileDir} claude mcp remove gitpulse -s user`,
+      });
+    }
+  }
+  const homeClaudeJson = path.join(home, ".claude.json");
+  if (existsSync(homeClaudeJson)) {
+    scanned.push(`claude:${homeClaudeJson}`);
+    const doc = tryReadJson(homeClaudeJson);
+    if (doc && hasLegacyServer(doc.mcpServers)) {
+      findings.push({
+        host: "claude",
+        path: homeClaudeJson,
+        issue: `legacy gitpulse MCP server entry found in ${homeClaudeJson}`,
+        remediation: "claude mcp remove gitpulse -s user",
+      });
+    }
+  }
+
+  // 2. Antigravity (~/.gemini/config/plugins & mcp_config.json)
+  const agyPluginsDir = path.join(home, ".gemini", "config", "plugins");
+  for (const retired of ["gitpulse", "waylode-agy"]) {
+    const retiredDir = path.join(agyPluginsDir, retired);
+    if (existsSync(retiredDir)) {
+      scanned.push(`antigravity:${retiredDir}`);
+      findings.push({
+        host: "antigravity",
+        path: retiredDir,
+        issue: `retired Antigravity plugin directory ${retiredDir} is still present (unified bundle lives at ~/.gemini/config/plugins/waylode)`,
+        remediation: `remove ${retiredDir} after migrating to ~/.gemini/config/plugins/waylode`,
+      });
+    }
+  }
+  const agyMcpPath = path.join(home, ".gemini", "config", "mcp_config.json");
+  if (existsSync(agyMcpPath)) {
+    scanned.push(`antigravity:${agyMcpPath}`);
+    const doc = tryReadJson(agyMcpPath);
+    if (doc && hasLegacyServer(doc.mcpServers)) {
+      findings.push({
+        host: "antigravity",
+        path: agyMcpPath,
+        issue: `legacy gitpulse MCP server entry found in ${agyMcpPath}`,
+        remediation: `run \`devmap integrate antigravity --remove --servers-only --scope user --servers-stdin --only-path ${agyMcpPath}\` for gitpulse and register waylode`,
+      });
+    }
+  }
+
+  // 3. Cursor (~/.cursor/mcp.json & ~/.cursor/plugins)
+  const cursorMcpPath = path.join(home, ".cursor", "mcp.json");
+  if (existsSync(cursorMcpPath)) {
+    scanned.push(`cursor:${cursorMcpPath}`);
+    const doc = tryReadJson(cursorMcpPath);
+    if (doc && hasLegacyServer(doc.mcpServers)) {
+      findings.push({
+        host: "cursor",
+        path: cursorMcpPath,
+        issue: `legacy gitpulse MCP server entry found in ${cursorMcpPath}`,
+        remediation: "replace gitpulse entry with waylode (`waylode-mcp`) via `devmap integrate cursor --servers-only --scope user --servers-stdin`",
+      });
+    }
+  }
+  const cursorLegacyPlugin = path.join(home, ".cursor", "plugins", "gitpulse");
+  if (existsSync(cursorLegacyPlugin)) {
+    scanned.push(`cursor:${cursorLegacyPlugin}`);
+    findings.push({
+      host: "cursor",
+      path: cursorLegacyPlugin,
+      issue: `legacy Cursor plugin directory ${cursorLegacyPlugin} is still installed`,
+      remediation: `uninstall legacy gitpulse Cursor plugin and install plugins/waylode`,
+    });
+  }
+
+  // 4. Codex (~/.codex/config.toml)
+  const codexConfigPath = path.join(home, ".codex", "config.toml");
+  if (existsSync(codexConfigPath)) {
+    scanned.push(`codex:${codexConfigPath}`);
+    try {
+      const toml = readFileSync(codexConfigPath, "utf8");
+      if (/^\s*\[mcp_servers\.gitpulse\]/m.test(toml) || /gitpulse-mcp\b/.test(toml)) {
+        findings.push({
+          host: "codex",
+          path: codexConfigPath,
+          issue: `legacy gitpulse MCP entry found in ${codexConfigPath}`,
+          remediation: "codex mcp remove gitpulse && codex mcp add waylode -- waylode-mcp",
+        });
+      }
+    } catch {
+      // unreadable config
+    }
+  }
+
+  // 5. OpenCode (~/.config/opencode/opencode.json)
+  const opencodePath = path.join(home, ".config", "opencode", "opencode.json");
+  if (existsSync(opencodePath)) {
+    scanned.push(`opencode:${opencodePath}`);
+    const doc = tryReadJson(opencodePath);
+    if (doc && (hasLegacyServer(doc.mcp) || hasLegacyServer(doc.mcpServers))) {
+      findings.push({
+        host: "opencode",
+        path: opencodePath,
+        issue: `legacy gitpulse MCP entry found in ${opencodePath}`,
+        remediation: "migrate gitpulse entry to waylode via `devmap integrate opencode --servers-only --scope user --servers-stdin`",
+      });
+    }
+  }
+
+  return {
+    status: findings.length === 0 ? "ok" : "migration_needed",
+    findings,
+    scanned,
+  };
+}
+
+/**
+ * @param {{ binPath: string | null, version: string | null, storeSchema: number | null, expected: string, expectedSchema: number, commands?: string[] | null, status: string, violations: string[], hook?: { binPath: string | null, version: string | null, subcommands: string[] | null, declared: string[], status: string, violations: string[] }, provenance?: { status: string, violations: string[], treeDigest: string, treeFileCount: number, installedAt: string | null }, pluginCache?: { status: string, violations: string[], installPaths: string[] }, lease?: { status: string, detail: string, resolved: string | null, ok: boolean }, hosts?: { status: string, findings: Array<{ host: string, path: string, issue: string, remediation: string }>, scanned: string[] } }} result
  */
 export function formatReport(result) {
   const lines = ["MCP install doctor", ""];
@@ -1042,6 +1292,19 @@ export function formatReport(result) {
     lines.push("", "  build leases", "");
     lines.push(`  ${"lease: ".trim().padEnd(26)} : ${lease.status === "gated" ? "gated" : lease.status === "shadowed" ? `shadowed by ${lease.resolved}` : lease.status}`);
     lines.push(`  ${"detail".padEnd(26)} : ${lease.detail}`);
+  }
+  const hosts = result.hosts;
+  if (hosts) {
+    lines.push("", "  multi-host registrations", "");
+    lines.push(`  ${"profiles/configs scanned".padEnd(26)} : ${hosts.scanned.length}`);
+    lines.push(`  ${"legacy migration status".padEnd(26)} : ${hosts.status}`);
+    if (hosts.findings.length > 0) {
+      lines.push("", "  legacy migration findings:");
+      for (const f of hosts.findings) {
+        lines.push(`    - [${f.host}] ${f.issue}`);
+        lines.push(`      remediation: ${f.remediation}`);
+      }
+    }
   }
   // Each half gets its own verdict line. Collapsing them into one would let a
   // healthy server report a clean pass over silently disabled hooks, which is
@@ -1228,6 +1491,8 @@ export async function main(argv = process.argv.slice(2)) {
       ok: leaseVerdict.status === "gated" || leaseVerdict.status === "absent",
     };
 
+    const hosts = auditHostRegistrations({ claudeDir: opts.claudeDir });
+
     const result = {
       binPath, version: probe.version, storeSchema: probe.storeSchema, expected, expectedSchema,
       commands: commandProbe.commands,
@@ -1239,7 +1504,8 @@ export async function main(argv = process.argv.slice(2)) {
       provenance,
       pluginCache,
       lease,
-      ok: status === "ok" && hook.ok && provenance.ok && pluginCache.ok && lease.ok,
+      hosts,
+      ok: status === "ok" && hook.ok && provenance.ok && pluginCache.ok && lease.ok && hosts.status === "ok",
     };
     if (opts.json) console.log(JSON.stringify(result, null, 2));
     else console.log(formatReport(result));

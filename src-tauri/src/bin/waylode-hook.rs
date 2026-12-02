@@ -540,6 +540,18 @@ fn parse_term_cli_with(
             let mut split = None;
             let mut rows = None;
             let mut cols = None;
+            let mut model = None;
+            let mut mode = None;
+            let mut settings = None;
+            let mut resume_conversation_id = None;
+            let mut resume_row_id = None;
+            let mut name = None;
+            let mut labels: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            let mut outlive_parent = None;
+            let mut isolate_worktree = None;
+            let mut worktree_branch = None;
+            let mut pool_id = None;
             while let Some(raw) = iter.next() {
                 let (flag, inline) = split_flag(raw);
                 match flag {
@@ -555,6 +567,39 @@ fn parse_term_cli_with(
                     "--command" => command = Some(next_flag_value(flag, inline, &mut iter)?),
                     "--prompt" => prompt = Some(next_flag_value(flag, inline, &mut iter)?),
                     "--title" => title = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--model" => model = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--mode" => mode = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--settings" => settings = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--resume-conversation-id" => {
+                        resume_conversation_id = Some(next_flag_value(flag, inline, &mut iter)?)
+                    }
+                    "--resume-row-id" => {
+                        resume_row_id = Some(next_flag_value(flag, inline, &mut iter)?)
+                    }
+                    "--name" => name = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--label" => {
+                        let kv = next_flag_value(flag, inline, &mut iter)?;
+                        let (k, v) = kv.split_once('=').ok_or_else(|| {
+                            format!("--label expects KEY=VALUE, got {kv:?}")
+                        })?;
+                        labels.insert(k.trim().to_owned(), v.trim().to_owned());
+                    }
+                    "--outlive-parent" => {
+                        if inline.is_some() {
+                            return Err("--outlive-parent takes no value".into());
+                        }
+                        outlive_parent = Some(true);
+                    }
+                    "--isolate-worktree" => {
+                        if inline.is_some() {
+                            return Err("--isolate-worktree takes no value".into());
+                        }
+                        isolate_worktree = Some(true);
+                    }
+                    "--worktree-branch" => {
+                        worktree_branch = Some(next_flag_value(flag, inline, &mut iter)?)
+                    }
+                    "--pool-id" => pool_id = Some(next_flag_value(flag, inline, &mut iter)?),
                     "--split" => {
                         if inline.is_some() {
                             return Err("--split takes no value (use --split or --no-split)".into());
@@ -584,6 +629,11 @@ fn parse_term_cli_with(
             }
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_common(repo_override, sid_override, tok_override)?;
+            let has_agent = model.is_some()
+                || mode.is_some()
+                || settings.is_some()
+                || resume_conversation_id.is_some()
+                || resume_row_id.is_some();
             OrchestrateCall::Spawn {
                 repo_path,
                 caller_session_id,
@@ -597,7 +647,19 @@ fn parse_term_cli_with(
                 split,
                 rows,
                 cols,
-                agent: None,
+                agent: has_agent.then_some(waylode_lib::terminal::orchestrate::AgentLaunchOptions {
+                    model,
+                    mode,
+                    settings,
+                    resume_conversation_id,
+                    resume_row_id,
+                }),
+                name,
+                labels: (!labels.is_empty()).then_some(labels),
+                outlive_parent,
+                isolate_worktree,
+                worktree_branch,
+                pool_id,
             }
         }
         "exec" => {
@@ -738,6 +800,7 @@ fn parse_term_cli_with(
         }
         "list" => {
             let mut include_repo_shells = None;
+            let mut label = None;
             while let Some(raw) = iter.next() {
                 let (flag, inline) = split_flag(raw);
                 match flag {
@@ -748,6 +811,7 @@ fn parse_term_cli_with(
                     "--caller-token" => {
                         tok_override = Some(next_flag_value(flag, inline, &mut iter)?)
                     }
+                    "--label" => label = Some(next_flag_value(flag, inline, &mut iter)?),
                     "--include-repo-shells" => {
                         if inline.is_some() {
                             return Err("--include-repo-shells takes no value".into());
@@ -769,10 +833,15 @@ fn parse_term_cli_with(
                 caller_token,
                 external_caller_id,
                 include_repo_shells,
+                label,
             }
         }
         "wait" => {
             let mut child_session_id: Option<String> = None;
+            let mut child_session_ids: Option<Vec<String>> = None;
+            let mut mode = None;
+            let mut wait_for_ready = None;
+            let mut quiesce_ms = None;
             let mut timeout_ms = None;
             let mut pattern = None;
             let mut wait_for_idle = None;
@@ -788,6 +857,27 @@ fn parse_term_cli_with(
                         tok_override = Some(next_flag_value(flag, inline, &mut iter)?)
                     }
                     "--child" => child_session_id = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--ids" => {
+                        let raw_ids = next_flag_value(flag, inline, &mut iter)?;
+                        let ids: Vec<String> = raw_ids
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        child_session_ids = Some(ids);
+                    }
+                    "--mode" => mode = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--wait-for-ready" => {
+                        if inline.is_some() {
+                            return Err("--wait-for-ready takes no value".into());
+                        }
+                        wait_for_ready = Some(true);
+                    }
+                    "--quiesce-ms" => {
+                        let v = next_flag_value(flag, inline, &mut iter)?;
+                        quiesce_ms = Some(parse_u64_flag(flag, &v)?);
+                    }
                     "--timeout-ms" => {
                         let v = next_flag_value(flag, inline, &mut iter)?;
                         timeout_ms = Some(parse_u64_flag(flag, &v)?);
@@ -819,9 +909,12 @@ fn parse_term_cli_with(
                     }
                 }
             }
-            let child_session_id = child_session_id.ok_or_else(|| {
-                "`waylode-hook term wait` requires --child <session-id>".to_string()
-            })?;
+            if child_session_id.is_none() && child_session_ids.is_none() {
+                return Err(
+                    "`waylode-hook term wait` requires --child <session-id> or --ids <id1,id2>"
+                        .to_string(),
+                );
+            }
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_common(repo_override, sid_override, tok_override)?;
             OrchestrateCall::Wait {
@@ -830,6 +923,10 @@ fn parse_term_cli_with(
                 caller_token,
                 external_caller_id,
                 child_session_id,
+                child_session_ids,
+                mode,
+                wait_for_ready,
+                quiesce_ms,
                 timeout_ms,
                 pattern,
                 wait_for_idle,
@@ -899,6 +996,10 @@ fn parse_term_cli_with(
             let mut child_session_id: Option<String> = None;
             let mut input: Option<String> = None;
             let mut append_newline = None;
+            let mut submit = None;
+            let mut key = None;
+            let mut if_idle = None;
+            let mut allow_raw_multiline = None;
             while let Some(raw) = iter.next() {
                 let (flag, inline) = split_flag(raw);
                 match flag {
@@ -911,6 +1012,31 @@ fn parse_term_cli_with(
                     }
                     "--child" => child_session_id = Some(next_flag_value(flag, inline, &mut iter)?),
                     "--input" => input = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--key" => key = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--submit" => {
+                        if inline.is_some() {
+                            return Err("--submit takes no value".into());
+                        }
+                        submit = Some(true);
+                    }
+                    "--no-submit" => {
+                        if inline.is_some() {
+                            return Err("--no-submit takes no value".into());
+                        }
+                        submit = Some(false);
+                    }
+                    "--if-idle" => {
+                        if inline.is_some() {
+                            return Err("--if-idle takes no value".into());
+                        }
+                        if_idle = Some(true);
+                    }
+                    "--allow-raw-multiline" => {
+                        if inline.is_some() {
+                            return Err("--allow-raw-multiline takes no value".into());
+                        }
+                        allow_raw_multiline = Some(true);
+                    }
                     "--newline" => {
                         if inline.is_some() {
                             return Err("--newline takes no value".into());
@@ -936,8 +1062,9 @@ fn parse_term_cli_with(
             let child_session_id = child_session_id.ok_or_else(|| {
                 "`waylode-hook term send` requires --child <session-id>".to_string()
             })?;
-            let input = input
-                .ok_or_else(|| "`waylode-hook term send` requires --input <text>".to_string())?;
+            if input.is_none() && key.is_none() {
+                return Err("`waylode-hook term send` requires --input <text> or --key <name>".into());
+            }
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_common(repo_override, sid_override, tok_override)?;
             OrchestrateCall::Send {
@@ -946,8 +1073,12 @@ fn parse_term_cli_with(
                 caller_token,
                 external_caller_id,
                 child_session_id,
-                input,
+                input: input.unwrap_or_default(),
                 append_newline,
+                submit,
+                key,
+                if_idle,
+                allow_raw_multiline,
             }
         }
         "close" => {
@@ -986,9 +1117,47 @@ fn parse_term_cli_with(
                 child_session_id,
             }
         }
+        "adopt-pool" => {
+            let mut pool_id: Option<String> = None;
+            let mut pool_token: Option<String> = None;
+            while let Some(raw) = iter.next() {
+                let (flag, inline) = split_flag(raw);
+                match flag {
+                    "--repo" => repo_override = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--caller-session" => {
+                        sid_override = Some(next_flag_value(flag, inline, &mut iter)?)
+                    }
+                    "--caller-token" => {
+                        tok_override = Some(next_flag_value(flag, inline, &mut iter)?)
+                    }
+                    "--pool-id" => pool_id = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--pool-token" => pool_token = Some(next_flag_value(flag, inline, &mut iter)?),
+                    _ => {
+                        return Err(format!(
+                            "unknown option {raw:?} for `waylode-hook term adopt-pool`"
+                        ))
+                    }
+                }
+            }
+            let pool_id = pool_id
+                .ok_or_else(|| "`waylode-hook term adopt-pool` requires --pool-id".to_string())?;
+            let pool_token = pool_token.ok_or_else(|| {
+                "`waylode-hook term adopt-pool` requires --pool-token".to_string()
+            })?;
+            let (repo_path, caller_session_id, caller_token, external_caller_id) =
+                resolve_common(repo_override, sid_override, tok_override)?;
+            OrchestrateCall::AdoptPool {
+                repo_path,
+                caller_session_id,
+                caller_token,
+                external_caller_id,
+                pool_id,
+                pool_token,
+            }
+        }
         other => {
             return Err(format!(
-                "unknown `waylode-hook term` command {other:?}; expected spawn, exec, open-file, list, wait, read, send, or close"
+                "unknown `waylode-hook term` command {other:?}; expected spawn, exec, open-file, list, wait, read, send, close, or adopt-pool"
             ));
         }
     };
@@ -1007,7 +1176,8 @@ fn call_repo_path(call: &waylode_lib::terminal::orchestrate::OrchestrateCall) ->
         | OrchestrateCall::Wait { repo_path, .. }
         | OrchestrateCall::Read { repo_path, .. }
         | OrchestrateCall::Send { repo_path, .. }
-        | OrchestrateCall::Close { repo_path, .. } => repo_path,
+        | OrchestrateCall::Close { repo_path, .. }
+        | OrchestrateCall::AdoptPool { repo_path, .. } => repo_path,
     }
 }
 
@@ -1223,6 +1393,12 @@ mod tests {
                 rows: Some(36),
                 cols: Some(120),
                 agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
             })
         );
 
@@ -1267,6 +1443,7 @@ mod tests {
                 caller_token: Some(SAMPLE_TOKEN.into()),
                 external_caller_id: None,
                 include_repo_shells: Some(true),
+                label: None,
             })
         );
 
@@ -1292,7 +1469,11 @@ mod tests {
                 caller_session_id: Some("term-100-1".into()),
                 caller_token: Some(SAMPLE_TOKEN.into()),
                 external_caller_id: None,
-                child_session_id: "term-100-2".into(),
+                child_session_id: Some("term-100-2".into()),
+                child_session_ids: None,
+                mode: None,
+                wait_for_ready: None,
+                quiesce_ms: None,
                 timeout_ms: Some(5000),
                 pattern: Some("Listening on".into()),
                 wait_for_idle: Some(false),
@@ -1390,6 +1571,10 @@ mod tests {
                 child_session_id: "term-100-2".into(),
                 input: "echo ok".into(),
                 append_newline: Some(false),
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
             })
         );
 

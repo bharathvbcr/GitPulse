@@ -2,6 +2,8 @@
   import { onMount, untrack } from "svelte";
   import { repoStore, type OpenRepoTab } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { featureStore } from "../features/featureStore";
+  import { surfaceDisabled } from "../features/clamp";
   import { isCaseInsensitiveFs, displayName, identityKey, isPathAmong } from "../repos/paths";
   import { portal } from "../dom/portal";
   import { bindHorizontalWheel } from "../dom/overflowHint";
@@ -58,7 +60,7 @@
     type StackHeaderItem,
     type TabItem,
   } from "../repos/tabGroups";
-  import { activationStops, jumpDigitFor, planDrop, unitForTab, unitIds, type StripUnit } from "../repos/stripNav";
+  import { activationStops, jumpDigitFor, planDrop, unitForTab, unitGroup, unitIds, type StripUnit } from "../repos/stripNav";
   import { checkoutName } from "../repos/repoFamily";
   import { expandedStacks, lastUsedCheckouts, setStackExpanded } from "../repos/stackState";
   import {
@@ -256,7 +258,16 @@
         ? `, ${info.collapsedInactiveCount} inactive collapsed`
         : "";
     const color = info.color ? `, ${TAB_COLOR_LABEL[info.color]}` : "";
-    return `Group ${info.label}, ${count}${collapsed}${color}`;
+    return `Group ${info.label}, ${count}${collapsed}${pinnedShownNote(info, ", ")}${color}`;
+  }
+
+  /**
+   * A collapse never hides a pinned tab, so a collapsed header with tabs still
+   * drawn after it says why they are there.
+   */
+  function pinnedShownNote(info: GroupHeaderItem, lead: string): string {
+    const collapsing = info.isCollapsed || info.collapsedInactiveCount > 0;
+    return collapsing && info.pinnedCount > 0 ? `${lead}${info.pinnedCount} pinned shown` : "";
   }
 
   function groupTitle(info: GroupHeaderItem): string {
@@ -269,7 +280,7 @@
         ? ` · ${info.terminalCount} active shell${info.terminalCount === 1 ? "" : "s"}`
         : "";
     const action = info.isCollapsed || info.collapsedInactiveCount > 0 ? "expand" : "collapse";
-    return `Group: ${info.label} (${info.tabCount} ${info.tabCount === 1 ? 'repository' : 'repositories'}${inactiveNote}${shellsNote})\nClick to ${action} · Right-click for options · F2 to rename · Delete to close`;
+    return `Group: ${info.label} (${info.tabCount} ${info.tabCount === 1 ? 'repository' : 'repositories'}${inactiveNote}${shellsNote}${pinnedShownNote(info, " · ")})\nClick to ${action} · Right-click for options · F2 to rename · Delete to close`;
   }
 
   function onGroupHeadClick(info: GroupHeaderItem) {
@@ -807,7 +818,9 @@
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
     if (dragFrom === null) return;
-    if (isCollapsed) {
+    // A unit already in this group (a pinned tab drawn after its collapsed
+    // head) is being reordered, not moved in: leave the collapse alone.
+    if (isCollapsed && unitGroup(tabLayout, dragFrom) !== group) {
       if (dragHoverGroup !== group) {
         if (dragHoverGroupTimer) clearTimeout(dragHoverGroupTimer);
         dragHoverGroup = group;
@@ -831,7 +844,7 @@
   function onGroupDrop(e: DragEvent, group: string) {
     e.preventDefault();
     e.stopPropagation();
-    if (dragFrom !== null) {
+    if (dragFrom !== null && unitGroup(tabLayout, dragFrom) !== group) {
       // A folded stack carries every checkout in it into the group.
       const ids = unitIds(tabLayout, dragFrom);
       for (const id of ids) repoStore.setTabGroup(id, group);
@@ -1371,7 +1384,7 @@
         aria-label={groupAriaLabel(info)}
         title={groupTitle(info)}
         data-group-head={info.group}
-        tabindex={info.isCollapsed && info.hasActiveTab ? 0 : -1}
+        tabindex={info.isCollapsed && info.hidesActiveTab ? 0 : -1}
         onclick={() => onGroupHeadClick(info)}
         oncontextmenu={(e) => onGroupContext(e, info.group)}
         onkeydown={(e) => onGroupKeydown(e, info)}
@@ -1668,6 +1681,7 @@
           size={15}
           priority={info.hasActiveTab}
           stacked
+          pinned={stackMembers(info).some((member) => member.pinned)}
           error={!!current.error}
         />
         <span class="whitespace-nowrap font-medium">{info.label}</span>
@@ -1754,6 +1768,7 @@
     >
       <!-- Fleet, Agents and Tasks are peers of a repository tab, not of a
            view: one surface for the whole workspace, not another repository. -->
+      {#if !surfaceDisabled("fleet", $featureStore.disabled) && (fleetOpen || !$interfaceStore.hiddenSurfaces.includes("fleet"))}
       {@render surfaceTab({
         id: "fleet",
         open: fleetOpen,
@@ -1762,7 +1777,10 @@
         icon: LayoutGrid,
         onselect: () => interfaceStore.toggleFleet(),
         onclose: () => interfaceStore.setFleetOpen(false),
+        tour: "fleet",
       })}
+      {/if}
+      {#if !surfaceDisabled("agents", $featureStore.disabled) && (agentsOpen || !$interfaceStore.hiddenSurfaces.includes("agents"))}
       {@render surfaceTab({
         id: "agents",
         open: agentsOpen,
@@ -1774,7 +1792,10 @@
         count: liveAgents,
         countTitle: `${plural(liveAgents, "live agent terminal", "live agent terminals")} this window started`,
         countNoun: "running",
+        tour: "agents",
       })}
+      {/if}
+      {#if !surfaceDisabled("tasks", $featureStore.disabled) && (tasksOpen || !$interfaceStore.hiddenSurfaces.includes("tasks"))}
       {@render surfaceTab({
         id: "tasks",
         open: tasksOpen,
@@ -1788,6 +1809,7 @@
         countNoun: "open",
         tour: "tasks",
       })}
+      {/if}
     {#if !hideTabStrip}
       <div class="gp-separator m-0! h-3.5! w-0.5! shrink-0 bg-textMuted/35!" aria-hidden="true"></div>
       <div class="relative min-w-0 max-w-full shrink self-stretch">
@@ -2051,7 +2073,7 @@
       <p class="mt-1.5 text-textMuted">{PARKED_TITLE}</p>
     {/if}
     <p class="mt-1.5 text-micro text-textMuted">
-      Drag to reorder · P to {cardTab.pinned ? "unpin" : "pin"} · {shortcutTextLabel("⌃⇧←/→", $hostPlatform.os)} to move{jumpDigit !== null ? ` · ${shortcutTextLabel(`⌘${jumpDigit}`, $hostPlatform.os)} to jump here` : ""}
+      Drag to reorder · P to {cardTab.pinned ? "unpin" : "pin"}{cardTab.group ? " (pinned tabs stay shown when the group collapses)" : ""} · {shortcutTextLabel("⌃⇧←/→", $hostPlatform.os)} to move{jumpDigit !== null ? ` · ${shortcutTextLabel(`⌘${jumpDigit}`, $hostPlatform.os)} to jump here` : ""}
     </p>
   </div>
 {/if}
@@ -2141,7 +2163,7 @@
           onnew={() => { const id = tab.id; closeMenu(); void promptNewGroup(id); }}
         />
       {:else}
-      <button role="menuitem" class="gp-menu-item" onclick={() => { repoStore.pinTab(tab.id, !tab.pinned); closeMenu(); }}>
+      <button role="menuitem" class="gp-menu-item" title="A pinned tab stays on the strip when its group collapses" onclick={() => { repoStore.pinTab(tab.id, !tab.pinned); closeMenu(); }}>
         {#if tab.pinned}<PinOff size={12} class="shrink-0 text-textMuted" />{:else}<Pin size={12} class="shrink-0 text-textMuted" />{/if}
         <span>{tab.pinned ? "Unpin" : "Pin"} tab</span>
       </button>

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AgentInboxThread, InboxDecomposeReceipt, InboxMessageReceipt, InboxSnapshot } from "./inboxTypes";
+import type { AgentInboxThread, InboxDecomposeReceipt, InboxMessageReceipt, InboxSnapshot, ReconciledPeer } from "./inboxTypes";
 import { WorkbenchError, type Repository, type Task, type TaskCard, type TaskRun } from "../workbench/client";
 import {
   batchResolveThreadsWithNote,
@@ -15,10 +15,13 @@ import {
   matchesTaskThread,
   parseMobileKickoffDirective,
   parseMobileTaskBreakdown,
+  hiddenPeerTotal,
+  partitionPeersByLiveness,
   postTaskAgentAsk,
   replyToTaskThread,
   selectVisibleThreads,
   toggleThreadSelection,
+  visibleSelectionState,
 } from "./collaboration";
 
 function makeThread(key: string, status: AgentInboxThread["status"], body = "Ask body", from = "claude-worker"): AgentInboxThread {
@@ -867,3 +870,64 @@ describe("Agent collaboration & batch inbox triage", () => {
   });
 });
 
+
+function makePeer(peer_id: string, liveness: string, updated_at_ms: number): ReconciledPeer {
+  return {
+    peer_id,
+    provider: "claude",
+    surface: "cli",
+    worktree_path: "/repo",
+    turn_state: "idle",
+    auto_wake: false,
+    updated_at_ms,
+    liveness,
+  };
+}
+
+describe("partitionPeersByLiveness", () => {
+  it("counts only peers the backend reconciled as live as live", () => {
+    const peers = [
+      makePeer("a", "live", 10),
+      makePeer("b", "resumable", 50),
+      makePeer("c", "exited", 40),
+      makePeer("d", "live", 30),
+      makePeer("e", "unknown", 20),
+      makePeer("f", "dormant", 60),
+    ];
+    const { live, notLive } = partitionPeersByLiveness(peers);
+    expect(live.map((p) => p.peer_id)).toEqual(["d", "a"]);
+    expect(notLive.map((p) => p.peer_id)).toEqual(["f", "b", "c", "e"]);
+    expect(live.length + notLive.length).toBe(peers.length);
+  });
+
+  it("returns empty groups for no peers and does not mutate its input", () => {
+    expect(partitionPeersByLiveness([])).toEqual({ live: [], notLive: [] });
+    const peers = [makePeer("x", "exited", 1), makePeer("y", "live", 2)];
+    const before = peers.map((p) => p.peer_id);
+    partitionPeersByLiveness(peers);
+    expect(peers.map((p) => p.peer_id)).toEqual(before);
+  });
+});
+
+describe("visibleSelectionState", () => {
+  const visible = [makeThread("t1", "open"), makeThread("t2", "open"), makeThread("t3", "answered")];
+
+  it("is none, some or all of the visible threads", () => {
+    expect(visibleSelectionState(visible, new Set())).toBe("none");
+    expect(visibleSelectionState(visible, new Set(["t2"]))).toBe("some");
+    expect(visibleSelectionState(visible, new Set(["t1", "t2", "t3"]))).toBe("all");
+  });
+
+  it("ignores selected keys that are filtered out of view", () => {
+    expect(visibleSelectionState(visible, new Set(["hidden"]))).toBe("none");
+    expect(visibleSelectionState(visible, new Set(["t1", "t2", "t3", "hidden"]))).toBe("all");
+    expect(visibleSelectionState([], new Set(["t1"]))).toBe("none");
+  });
+});
+
+describe("hiddenPeerTotal", () => {
+  it("sums every reason and is 0 when the backend did not say", () => {
+    expect(hiddenPeerTotal(undefined)).toBe(0);
+    expect(hiddenPeerTotal({ exited: 43, dormant: 2, stale_resumable: 152 })).toBe(197);
+  });
+});

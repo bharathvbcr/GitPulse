@@ -4,6 +4,9 @@
 use std::io;
 use std::path::Path;
 
+#[cfg(unix)]
+mod private_group;
+
 /// Strips an ASCII `suffix` from the end of `text`, comparing ASCII
 /// case-insensitively, and returns what is left.
 ///
@@ -200,7 +203,10 @@ pub(crate) struct PinnedDir {
     /// established.
     ///
     /// Mode bits are the same signal Git's own `safe.directory` ownership
-    /// check uses. It does not model POSIX/NFSv4 ACLs: an ACL granting another
+    /// check uses, with one addition: on Linux, group write counts as private
+    /// when the group is this user's own and nobody else can be in it (see
+    /// `private_group`), so the 775 directories a `umask 002` host makes are
+    /// not refused. It does not model POSIX/NFSv4 ACLs: an ACL granting another
     /// user write on an ancestor would not show up here, so this answers
     /// "provably private", never "provably shared".
     pub(crate) exclusive: bool,
@@ -318,6 +324,38 @@ fn held_by_a_trusted_owner(metadata: &std::fs::Metadata) -> bool {
     owner == unsafe { libc::geteuid() } || owner == 0
 }
 
+/// Whether nobody but this user can write `entry`: no other-write bit, and a
+/// group-write bit only when the entry's group is a proven user-private group
+/// ([`private_group`], the T-57 rule). Owner is the caller's question. One
+/// predicate for every "is this ours alone" decision (inert admission, trusted
+/// folders, the holder test below), so they cannot drift apart.
+#[cfg(unix)]
+pub(crate) fn writable_by_this_user_only(entry: &std::fs::Metadata) -> bool {
+    writable_by_this_user_only_with(entry, private_group::is_private)
+}
+
+/// Whether `gid` is a group only this user can be in (the T-57 verdict), for
+/// callers outside this module that state the group question themselves.
+#[cfg(unix)]
+pub(crate) fn user_private_group(gid: u32) -> bool {
+    private_group::is_private(gid)
+}
+
+/// [`writable_by_this_user_only`] with the group verdict supplied, so a test can
+/// state a group on a host whose groups cannot be arranged.
+#[cfg(unix)]
+pub(crate) fn writable_by_this_user_only_with(
+    entry: &std::fs::Metadata,
+    group_holds_only_this_user: impl FnOnce(u32) -> bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match entry.mode() & 0o022 {
+        0 => true,
+        0o020 => group_holds_only_this_user(entry.gid()),
+        _ => false,
+    }
+}
+
 /// Is `entry` beyond the reach of every principal but this user and root?
 ///
 /// Answers the question the name asks, in the direction the name asks it:
@@ -328,13 +366,29 @@ fn held_by_a_trusted_owner(metadata: &std::fs::Metadata) -> bool {
 /// entry's own owner or root may rename it. That carve-out is what keeps a
 /// world-writable `/tmp` or `/Users/Shared` usable: without it every checkout
 /// under one would read as shared and be refused a terminal.
+///
+/// Group write alone does not cost privacy when the holder's group is one only
+/// this user can be in: a `umask 002` host gives every directory mode 775 and
+/// every user a group of their own, and refusing that would refuse every
+/// checkout under the home directory. Other write always does.
 #[cfg(unix)]
 fn holder_keeps_entry_private(holder: &std::fs::Metadata, entry: &std::fs::Metadata) -> bool {
+    holder_keeps_entry_private_with(holder, entry, private_group::is_private)
+}
+
+/// [`holder_keeps_entry_private`] with the group verdict supplied, so the
+/// decision can be tested on a host whose groups cannot be arranged.
+#[cfg(unix)]
+fn holder_keeps_entry_private_with(
+    holder: &std::fs::Metadata,
+    entry: &std::fs::Metadata,
+    group_holds_only_this_user: impl FnOnce(u32) -> bool,
+) -> bool {
     use std::os::unix::fs::MetadataExt;
     if !held_by_a_trusted_owner(holder) {
         return false;
     }
-    if holder.mode() & 0o022 == 0 {
+    if writable_by_this_user_only_with(holder, group_holds_only_this_user) {
         return true;
     }
     holder.mode() & 0o1000 != 0 && held_by_a_trusted_owner(entry)
@@ -831,6 +885,152 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<(std::fs::File, u64),
     Ok((file, meta.len()))
 }
 
+/// Open an existing file for reading, non-blocking, refusing a symlink at ANY
+/// component of the absolute `path` — the leaf and every directory above it.
+///
+/// [`open_regular_nofollow`] guards only the leaf: the directories above it are
+/// resolved by name, so one swapped for a link after the caller validated the
+/// path would redirect the read outside the tree. Here the parent chain is
+/// pinned with a no-follow descriptor walk ([`pin_parent`]) and the leaf is
+/// opened with `openat(O_NOFOLLOW)` relative to it. The handle can still be any
+/// kind of file; the caller rechecks it with `fstat`.
+pub(crate) fn open_nofollow_pinned(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        let parent = pin_parent(path, false)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing entry name"))?;
+        let name = CString::new(name.as_bytes())?;
+        // SAFETY: live pinned directory descriptor and a NUL-terminated
+        // single component.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful openat returned a newly owned descriptor.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // The handles keep every ancestor pinned (no `FILE_SHARE_DELETE`) and
+        // reject reparse points for as long as they are held.
+        let _pins = pin_parents(path, false)?;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0020_0000 | 0x0200_0000)
+            .open(path)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod private_dir_tests {
+    use super::{ensure_private_dir, precreate_private_file};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The mode bits are set by the code, not left to the umask: a directory a
+    /// permissive build made is tightened, and new levels are born `0700`.
+    #[test]
+    fn makes_every_new_level_private_and_tightens_a_loose_leaf() {
+        let root = tempfile::tempdir().unwrap();
+        let loose = root.path().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&loose).unwrap();
+        assert_eq!(mode(&loose), 0o700);
+
+        let deep = root.path().join("a/b/c");
+        ensure_private_dir(&deep).unwrap();
+        for level in ["a", "a/b", "a/b/c"] {
+            assert_eq!(mode(&root.path().join(level)), 0o700, "{level}");
+        }
+        ensure_private_dir(&deep).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_symlinked_leaf_and_leaves_its_target_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(outside.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+        assert_eq!(mode(outside.path()), 0o755);
+    }
+
+    #[test]
+    fn refuses_a_file_where_the_directory_belongs() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        assert!(ensure_private_dir(&file).is_err());
+    }
+
+    #[test]
+    fn precreates_a_private_file_tightens_an_existing_one_and_refuses_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let fresh = root.path().join("fresh.sqlite");
+        precreate_private_file(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+
+        let loose = root.path().join("loose.sqlite");
+        std::fs::write(&loose, "keep").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+        precreate_private_file(&loose).unwrap();
+        assert_eq!(mode(&loose), 0o600);
+        assert_eq!(std::fs::read_to_string(&loose).unwrap(), "keep");
+
+        let outside = root.path().join("outside");
+        std::fs::write(&outside, "o").unwrap();
+        let link = root.path().join("link.sqlite");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(precreate_private_file(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "o");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pinned_open_tests {
+    use super::open_nofollow_pinned;
+    use std::io::Read;
+
+    #[test]
+    fn opens_a_plain_file_and_refuses_a_link_at_the_leaf_or_in_a_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("f.txt"), "outside").unwrap();
+        std::fs::create_dir(base.join("a")).unwrap();
+        std::fs::write(base.join("a/f.txt"), "inside").unwrap();
+        let mut text = String::new();
+        open_nofollow_pinned(&base.join("a/f.txt"))
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "inside");
+
+        std::os::unix::fs::symlink(outside.path().join("f.txt"), base.join("leaf")).unwrap();
+        assert!(open_nofollow_pinned(&base.join("leaf")).is_err());
+
+        std::os::unix::fs::symlink(outside.path(), base.join("dir")).unwrap();
+        assert!(open_nofollow_pinned(&base.join("dir/f.txt")).is_err());
+    }
+}
+
 #[cfg(test)]
 mod bounded_read_tests {
     use super::{read_bounded_nofollow, BoundedRead};
@@ -888,6 +1088,80 @@ mod bounded_read_tests {
 #[cfg(test)]
 mod tests {
     use super::rename_noreplace;
+
+    /// Group write is private exactly when the group verdict says so, other
+    /// write never is, and a holder with no group or other write is decided
+    /// without asking about its group at all.
+    #[cfg(unix)]
+    #[test]
+    fn group_write_is_private_only_when_the_group_holds_this_user_alone() {
+        use std::cell::Cell;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = tempfile::tempdir().unwrap();
+        let holder = base.path().join("holder");
+        let entry = holder.join("entry");
+        std::fs::create_dir_all(&entry).unwrap();
+        let decide = |mode: u32, alone: bool| {
+            std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(mode)).unwrap();
+            let holder_meta = std::fs::metadata(&holder).unwrap();
+            let entry_meta = std::fs::metadata(&entry).unwrap();
+            let asked = Cell::new(None);
+            let private =
+                super::holder_keeps_entry_private_with(&holder_meta, &entry_meta, |gid| {
+                    asked.set(Some(gid));
+                    alone
+                });
+            (private, asked.get())
+        };
+        let gid = std::fs::metadata(&holder).unwrap().gid();
+
+        assert_eq!(decide(0o775, true), (true, Some(gid)));
+        assert_eq!(decide(0o770, true), (true, Some(gid)));
+        assert_eq!(decide(0o775, false), (false, Some(gid)));
+        assert_eq!(
+            decide(0o777, true),
+            (false, None),
+            "other write is never private"
+        );
+        assert_eq!(decide(0o757, true), (false, None));
+        assert_eq!(
+            decide(0o755, false),
+            (true, None),
+            "no group lookup for a 755 holder"
+        );
+        assert_eq!(
+            decide(0o1777, false),
+            (true, None),
+            "the sticky carve-out is unchanged"
+        );
+        std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Off Linux the group-of-one rule cannot be proved, so it never applies.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn the_group_of_one_rule_never_applies_off_linux() {
+        use std::os::unix::fs::MetadataExt;
+        let home = tempfile::tempdir().unwrap();
+        let gid = std::fs::metadata(home.path()).unwrap().gid();
+        assert!(!super::private_group::is_private(gid));
+        // SAFETY: `getegid` reads this process's own credentials and cannot fail.
+        assert!(!super::private_group::is_private(unsafe {
+            libc::getegid()
+        }));
+    }
+
+    /// The real lookup, where it runs: the root group has root as a member by
+    /// its own primary group, so it is never this (non-root) user's alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_root_group_is_never_held_by_this_user_alone() {
+        // SAFETY: `geteuid` reads this process's own credentials and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        assert!(!super::private_group::is_private(0));
+    }
 
     #[cfg(windows)]
     #[test]
@@ -1005,6 +1279,98 @@ pub(crate) fn open_private_record(path: &Path) -> Result<std::fs::File, String> 
         .map_err(|e| format!("could not open {}: {e}", path.display()))?;
     verify_private_owner(&file, path)?;
     Ok(file)
+}
+
+/// Makes `dir` (and what is missing above it, each level `0700`) and leaves it
+/// a real directory this user owns, mode `0700`.
+///
+/// The one owner of "a private per-user directory". The leaf is opened with
+/// `O_NOFOLLOW | O_DIRECTORY` and inspected and tightened through that
+/// descriptor, so a symlink planted there is refused rather than followed and
+/// a directory another user made is refused rather than adopted. A loose mode
+/// left by an older build, or by an umask, is repaired (the error is
+/// propagated, never discarded). Ancestors that already exist are not touched.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(dir)
+            .map_err(|e| {
+                format!(
+                    "{} is not a plain directory (a symlink is refused): {e}",
+                    dir.display()
+                )
+            })?;
+        let meta = handle
+            .metadata()
+            .map_err(|e| format!("could not inspect {}: {e}", dir.display()))?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if meta.uid() != me {
+            return Err(format!(
+                "{} is owned by uid {}, not this user (uid {me})",
+                dir.display(),
+                meta.uid()
+            ));
+        }
+        if meta.mode() & 0o777 != 0o700 {
+            handle
+                .set_permissions(std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("could not make {} private: {e}", dir.display()))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))
+    }
+}
+
+/// Creates `path` empty with mode `0600` when it is absent, and tightens one
+/// that exists, so a SQLite database opened next (and the `-wal` / `-shm`
+/// files SQLite derives from its mode) is never born with the umask's mode.
+/// Never truncates, never follows a symlink at `path`, refuses anything that
+/// is not a regular file this user owns.
+pub(crate) fn precreate_private_file(path: &Path) -> Result<(), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("could not create {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != me {
+            return Err(format!(
+                "{} is not a regular file owned by this user",
+                path.display()
+            ));
+        }
+        if meta.mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("could not make {} private: {e}", path.display()))?;
+        }
+    }
+    drop(file);
+    Ok(())
 }
 
 /// Opens an existing record [`open_private_record`] wrote, read-only, with the

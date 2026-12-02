@@ -74,6 +74,8 @@
         isActive: session.isActive,
         splitSlot: session.splitSlot,
         attention: session.attention ?? activityAttentionLabel(liveAct),
+        parentSessionId: session.parentSessionId ?? null,
+        childAlias: session.childAlias ?? null,
       };
     }),
   );

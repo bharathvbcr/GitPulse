@@ -28,10 +28,10 @@ fn realistic(tag: &str, i: usize, ts: u64) -> FileClaim {
         session_id: Some(format!("0b6c7f3e-1d2a-4c5b-9e8f-{:012}", i % 7)),
         run_id: None,
         path: format!("src-tauri/src/insights/{tag}_{i:05}.rs"),
-        worktree: "/Users/bharath/Code/devtools/GitPulse/.gitpulse/worktrees/b1106w9-claims".into(),
+        worktree: "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/b1106w9-claims".into(),
         ts_ms: ts,
         cwd: Some(
-            "/Users/bharath/Code/devtools/GitPulse/.gitpulse/worktrees/b1106w9-claims".into(),
+            "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/b1106w9-claims".into(),
         ),
     }
 }

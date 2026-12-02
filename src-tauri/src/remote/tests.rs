@@ -472,6 +472,71 @@ fn mobile_seal_outer(
     }
 }
 
+/// A frame whose stream_id carries no parseable host_epoch used to skip the
+/// epoch-binding check; it is refused before any decrypt.
+#[test]
+fn a_frame_without_a_parseable_host_epoch_is_refused() {
+    let now = now_secs();
+    let (_, _, _, mob_x_secret, mob_cert, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_x_secret = [0x99u8; 32];
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 42);
+    let stream_id = host_mgr.stream_id();
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+    let mut init_hs =
+        NoiseHandshake::new_initiator_pinned(&mob_x_secret, &host_x_pub, &stream_id, 42).unwrap();
+    let msg1 = init_hs.write_message(&[]).unwrap();
+    let msg2 = host_mgr
+        .accept_mobile(&host_x_secret, &mob_cert, &rev_cache, &msg1, now)
+        .unwrap();
+    let _ = init_hs.read_message(&msg2).unwrap();
+    let mut mob_session = init_hs.into_transport().unwrap();
+
+    let event = ControlPlaneEvent::Ping { ts_ms: 1 };
+    for bad in ["no-colon-at-all", "host-mac-1:not-a-number", "host-mac-1:"] {
+        let mut frame =
+            mobile_seal_outer(&mut mob_session, &stream_id, FrameClass::Control, &event);
+        frame.stream_id = bad.to_string();
+        assert!(
+            matches!(
+                host_mgr.open_from_mobile(&frame, &rev_cache),
+                Err(ProtocolError::BindingMismatch(_))
+            ),
+            "{bad} must be refused"
+        );
+    }
+    let good = mobile_seal_outer(&mut mob_session, &stream_id, FrameClass::Control, &event);
+    assert_eq!(host_mgr.open_from_mobile(&good, &rev_cache).unwrap(), event);
+}
+
+/// The org policy signature is checked strictly: a small-order pinned key with
+/// the all-zero signature passes non-strict Ed25519 for every message.
+#[test]
+fn an_org_policy_bundle_signed_by_a_weak_key_is_refused() {
+    let now = now_secs();
+    let org_sk = SigningKey::from_bytes(&[0x77; 32]);
+    let mut bundle = OrgPolicyBundle::sign(
+        &org_sk,
+        "acme-corp",
+        Some("wss://relay.acme.internal".into()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 86_400,
+        "org-key-2026",
+    );
+    // R = the identity point, S = 0.
+    let mut sig = [0u8; 64];
+    sig[0] = 1;
+    bundle.sig_ed25519_b64 = base64::engine::general_purpose::STANDARD.encode(sig);
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let weak = ed25519_dalek::VerifyingKey::from_bytes(&identity).expect("identity point");
+    assert!(
+        bundle.verify(&weak, now).is_err(),
+        "a small-order key must not verify a bundle"
+    );
+}
+
 #[test]
 fn noise_ik_roundtrip_sliding_window_replay_rejection_and_backoff_bounds() {
     let now = now_secs();
@@ -1651,4 +1716,178 @@ fn probe_keychain_status_matches_platform_trust_anchor_availability() {
         !matches!(status, KeychainStatus::Unavailable { ref reason } if reason.contains("empty")),
         "unexpected empty access group error: {status:?}"
     );
+}
+
+#[test]
+fn remote_config_reads_legacy_unversioned_and_refuses_future_version_and_oversized_and_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join(crate::remote::config::REMOTE_CONFIG_FILE);
+
+    // Legacy unversioned file defaults to version 1.
+    std::fs::write(&cfg_path, r#"{"tier":"pro","remote_control_enabled":true}"#).unwrap();
+    let loaded = RemoteControlConfig::load_from_dir(dir.path()).unwrap();
+    assert_eq!(
+        loaded.version,
+        crate::remote::config::REMOTE_CONFIG_SCHEMA_VERSION
+    );
+    assert_eq!(loaded.tier, Tier::Pro);
+
+    // Future schema version 2 is refused with actionable error.
+    std::fs::write(
+        &cfg_path,
+        r#"{"version":2,"tier":"pro","future_policy":"strict"}"#,
+    )
+    .unwrap();
+    let err = RemoteControlConfig::load_from_dir(dir.path())
+        .expect_err("future remote-control.json version must be refused");
+    assert!(err.contains("newer than this build supports"), "{err}");
+
+    // Oversized (> 1 MiB) is refused.
+    let big = format!(
+        r#"{{"version":1,"relay_url":"{}"}}"#,
+        "a".repeat(1024 * 1024 + 64)
+    );
+    std::fs::write(&cfg_path, big).unwrap();
+    let big_err = RemoteControlConfig::load_from_dir(dir.path())
+        .expect_err("oversized remote-control.json must be refused");
+    assert!(big_err.contains("exceeds"), "{big_err}");
+
+    #[cfg(unix)]
+    {
+        let sym_dir = tempfile::tempdir().unwrap();
+        let target = sym_dir.path().join("target.json");
+        std::fs::write(&target, r#"{"version":1}"#).unwrap();
+        std::os::unix::fs::symlink(
+            &target,
+            sym_dir
+                .path()
+                .join(crate::remote::config::REMOTE_CONFIG_FILE),
+        )
+        .unwrap();
+        let sym_err = RemoteControlConfig::load_from_dir(sym_dir.path())
+            .expect_err("symlinked remote-control.json must be refused");
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+    }
+}
+
+/// Spec 004 T-26: the relay's `wss://` stack is rustls with the `ring` provider and the OS
+/// root store, and `native-tls` (Security.framework / OpenSSL) is out of the dependency graph.
+#[test]
+fn relay_tls_stack_is_rustls() {
+    // The lockfile is the resolved dependency graph for every target: a `native-tls` package
+    // means some crate still brings the platform TLS stack in.
+    let lock = include_str!("../../Cargo.lock");
+    assert!(
+        !lock.contains("name = \"native-tls\"\n"),
+        "Cargo.lock still resolves native-tls; the relay client must use rustls"
+    );
+    assert!(
+        lock.contains("name = \"rustls\"\n"),
+        "Cargo.lock does not resolve rustls"
+    );
+}
+
+/// The config the relay builds from the OS roots is ring's. A host with no CA bundle (a bare
+/// Linux image without `ca-certificates`) fails here, loudly, rather than passing without
+/// having checked the provider: macOS, Windows and CI images always have roots.
+#[test]
+fn relay_tls_client_config_uses_ring_and_the_os_roots() {
+    let config = super::tunnel::relay_tls_client_config()
+        .unwrap_or_else(|e| panic!("this host has no OS root certificates to test with: {e}"));
+    let ring = rustls::crypto::ring::default_provider();
+    assert_eq!(
+        config.crypto_provider().cipher_suites,
+        ring.cipher_suites,
+        "relay client must use the ring crypto provider"
+    );
+    assert_eq!(
+        config.crypto_provider().kx_groups.len(),
+        ring.kx_groups.len(),
+        "relay client must use ring's key exchange groups"
+    );
+}
+
+/// An empty or unparsable root set is a refusal, never an empty trust store that would fail
+/// every handshake later. Host-independent: the roots are supplied.
+#[test]
+fn relay_tls_refuses_when_there_are_no_usable_roots() {
+    let none = super::tunnel::relay_tls_config_from_roots(Vec::new(), "[]")
+        .expect_err("no roots must be refused");
+    assert!(none.contains("OS trust store"), "{none}");
+    let garbage = vec![rustls::pki_types::CertificateDer::from(vec![
+        0x30, 0x03, 0x01, 0x02, 0x03,
+    ])];
+    let bad = super::tunnel::relay_tls_config_from_roots(garbage, "[]")
+        .expect_err("an unparsable root must be refused");
+    assert!(bad.contains("OS trust store"), "{bad}");
+}
+
+/// The relay connects through the verified config and nothing weakens it. Reverting the
+/// connect to plain `connect_async` or adding a custom verifier changes this file's text.
+#[test]
+fn relay_connect_passes_the_verified_connector_and_never_disables_verification() {
+    let src = include_str!("tunnel.rs");
+    let code: String = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code.contains(".dangerous()"),
+        "tunnel.rs disables certificate verification"
+    );
+    assert!(
+        !code.contains("danger_accept"),
+        "tunnel.rs disables certificate verification"
+    );
+    assert!(
+        !code.contains("connect_async("),
+        "tunnel.rs connects without the relay's TLS config"
+    );
+    assert!(
+        code.contains("tokio_tungstenite::Connector::Rustls(cfg)"),
+        "the relay connector is not built from relay_tls_client_config()"
+    );
+    let connect = code
+        .split("connect_async_tls_with_config(")
+        .nth(1)
+        .and_then(|rest| rest.split(".await").next())
+        .expect("the relay connect call");
+    assert!(
+        connect.contains("Some(connector)"),
+        "the connect call does not pass the connector: {connect}"
+    );
+}
+
+/// A symlink planted at the temp name must not receive the approval state, and
+/// what is written is private. (`std::fs::write` followed the link and left the
+/// umask's mode.)
+#[cfg(unix)]
+#[test]
+fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("state dir");
+    let outside = tempfile::tempdir().expect("outside");
+    let victim = outside.path().join("victim");
+    std::fs::write(&victim, "precious").unwrap();
+    let tmp = dir.path().join(format!(
+        "{}.tmp.{}",
+        super::config::REMOTE_APPROVAL_STATE_FILE,
+        std::process::id()
+    ));
+    std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state = super::tunnel::RemoteApprovalState::ReleasedToNative {
+        reason: "test".into(),
+        updated_at_ms: 1,
+    };
+    let target = super::tunnel::write_remote_approval_state(dir.path(), &state).expect("write");
+
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+    assert_eq!(read_remote_approval_state(dir.path()).unwrap(), state);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&target), 0o600);
+    assert_eq!(mode(dir.path()), 0o700);
+    assert!(!tmp.exists(), "the temp name is gone after the rename");
 }

@@ -10,6 +10,8 @@ import { BudgetExhausted, bundleSpecs, createBudget, declaredBinaryNames, expect
 import { extractNotes } from "./release-notes.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
 /** @typedef {(program: string, args: string[], input?: string) => {status: number | null, stdout: string, failed: boolean}} Runner */
 /** Every `gh` and `git` call a stage makes through `runCommand` is killed after this long. */
 export const COMMAND_TIMEOUT_MS = 60_000;
@@ -826,7 +828,8 @@ export function runReleaseStage(options, run = runCommand) {
       const shaMismatch = /^[a-f0-9]{7,40}$/i.test(commitish) &&
         ![commit, tagIdentity.object, tagIdentity.peeled].some(pin => pin === commitish.toLowerCase() || pin.startsWith(commitish.toLowerCase()));
       const untagged = typeof release.tag_name === "string" && /^untagged-[0-9a-f]+$/i.test(release.tag_name);
-      if (untagged || shaMismatch) {
+      const nameMismatch = release.name !== `Waylode ${tag}`;
+      if (untagged || shaMismatch || nameMismatch) {
         release = record(api(`releases/${release.id}`, "PATCH", { tag_name: tag, target_commitish: commit, name: `Waylode ${tag}` }));
       }
     }
@@ -911,8 +914,11 @@ export function runReleaseStage(options, run = runCommand) {
     checkTag();
     coverage = checkBundleContents(release);
     checkDraft(record(api(`releases/${releaseId}`)));
-    checkDraft(record(api(`releases/${releaseId}`, "PATCH", { tag_name: tag, body: notes })));
+    checkDraft(record(api(`releases/${releaseId}`, "PATCH", { tag_name: tag, name: `Waylode ${tag}`, body: notes })));
     const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
+    if (confirmed.name !== `Waylode ${tag}`) {
+      throw new Error(`Release name round trip differs from Waylode ${tag} (got ${String(confirmed.name)})`);
+    }
     /** @param {unknown} [text] */
     const normalizeNotes = (text) => (typeof text === "string" ? text : "").replace(/\r\n/g, "\n").trim();
     if (confirmed.body !== notes && normalizeNotes(confirmed.body) !== normalizeNotes(notes)) {
@@ -963,7 +969,7 @@ export function resolveReleaseContext(env = process.env, run = runCommand) {
       tag = preferred.tag;
     } else {
       try {
-        const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+        const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
         if (pkg.version) tag = `v${pkg.version}`;
       } catch {
         // An unreadable package.json leaves the tag empty rather than guessed;
@@ -987,13 +993,13 @@ export function main(argv = process.argv.slice(2)) {
     const {repo, commit, tag} = resolveReleaseContext();
     let notes;
     if (argv[0] === "finalize") {
-      const section = extractNotes(readFileSync("CHANGELOG.md", "utf8"), tag);
+      const section = extractNotes(readFileSync(path.join(REPO_ROOT, "CHANGELOG.md"), "utf8"), tag);
       if (!section.found) throw new Error("Changelog has no notes for release tag");
       notes = section.body;
     }
     let binaries;
     if (argv[0] === "finalize") {
-      binaries = declaredBinaryNames(readFileSync(path.join("src-tauri", "Cargo.toml"), "utf8"));
+      binaries = declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8"));
     }
     let sboms;
     if (argv[0] === "attest") {

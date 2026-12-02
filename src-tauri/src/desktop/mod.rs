@@ -1,5 +1,6 @@
 pub mod accessibility;
 pub mod actions;
+pub mod awake;
 pub mod confirm;
 pub mod diagnostics;
 pub mod editor;
@@ -12,6 +13,8 @@ pub mod instance;
 pub mod launch;
 pub mod launch_agent;
 mod menu;
+pub mod peer_wake;
+pub mod permissions;
 pub mod popover;
 pub mod pressure;
 pub mod shell;
@@ -57,6 +60,7 @@ pub struct DesktopState {
     tray_glyph: Mutex<Option<GlyphVariant>>,
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
+    pub peer_wakes: peer_wake::PeerWakeQueue,
 }
 
 #[derive(Clone, Serialize)]
@@ -537,7 +541,9 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
         | instance::Request::TerminalOrchestrate { .. }
         | instance::Request::AgentDeliver { .. }
         | instance::Request::RecordGitOp { .. }
-        | instance::Request::RecordTurnCheckpoint { .. } => {}
+        | instance::Request::RecordTurnCheckpoint { .. }
+        | instance::Request::AwakeStatus { .. }
+        | instance::Request::AwakeSession { .. } => {}
         // An agent's `gitpulse_browser_open`. The window opens the repository
         // and its dock's browser tab (`browseRequests.ts`); the request was
         // validated (absolute repository, loopback URL) before it got here.
@@ -583,6 +589,52 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
                     artifact_dir: artifact_dir.clone(),
                 },
             );
+            let repo_path = sessions
+                .session_ledger()
+                .brief(&terminal_id)
+                .map(|b| b.repo_path)
+                .or_else(|| {
+                    crate::terminal::list_sessions(sessions.inner())
+                        .ok()
+                        .and_then(|list| {
+                            list.into_iter()
+                                .find(|s| s.id == terminal_id)
+                                .map(|s| s.repo)
+                        })
+                });
+            if let Some(repo) = repo_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty() && crate::repository_trust::require(Path::new(r)).is_ok())
+            {
+                let provider_sid =
+                    crate::workbench::terminal_command::is_canonical_uuid(&conversation_id)
+                        .then(|| conversation_id.to_ascii_lowercase());
+                let _ = crate::engine::agent_bus::upsert_peer_with_meta(
+                    repo,
+                    crate::engine::agent_bus::PeerRichUpsert {
+                        base: crate::engine::agent_bus::PeerUpsert {
+                            peer_id: None,
+                            provider: agent.clone(),
+                            surface: "terminal".to_string(),
+                            provider_session_id: provider_sid,
+                            terminal_session_id: Some(terminal_id.clone()),
+                            run_id: None,
+                            worktree_path: String::new(),
+                            branch: None,
+                            role: None,
+                            turn_state: None,
+                            auto_wake: None,
+                            pid: None,
+                            proc_identity: None,
+                            proc_start_ns: None,
+                            transcript_path: None,
+                        },
+                        artifact_dir: artifact_dir.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
             sessions.session_ledger().emit_view(&handle);
             let payload = crate::terminal::TerminalAgentMetaPayload {
                 id: terminal_id,
@@ -678,6 +730,12 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     crate::repository_trust::require(Path::new(repo)).map_err(|e| e.message().to_string())?;
 
     if let Some(mode) = spawn.as_deref() {
+        let permission_mode = peer_id.strip_prefix("kickoff:").filter(|m| {
+            matches!(
+                *m,
+                "edit" | "auto_review" | "preapproved" | "ask" | "inspect"
+            )
+        });
         return serve_kickoff_spawn(
             app,
             repo,
@@ -687,6 +745,70 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             branch.as_deref(),
             prompt.as_deref(),
             task_id.as_deref(),
+            permission_mode,
+        );
+    }
+
+    if peer_id == "teardown:managed" {
+        let run_id = task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("managed teardown requires run_id")?;
+        let wb = app
+            .try_state::<crate::workbench::WorkbenchState>()
+            .map(|s| s.inner().clone())
+            .ok_or("workbench state is unavailable")?;
+        wb.request(
+            "runs.stop_managed",
+            &serde_json::json!({ "id": run_id }).to_string(),
+        )
+        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "run_id": run_id,
+            "stopped": true,
+        }));
+    }
+
+    if matches!(
+        peer_id.as_str(),
+        "teardown:terminal" | "teardown:terminal:force"
+    ) {
+        let target_sid = task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("terminal teardown requires terminal_session_id")?;
+        let force_busy = peer_id.ends_with(":force");
+        let terminals = app
+            .try_state::<crate::terminal::TerminalSessions>()
+            .ok_or("terminal sessions state is unavailable")?;
+        let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(app.clone());
+        return crate::terminal::orchestrate::close_repo_session(
+            terminals.inner(),
+            &ui,
+            repo,
+            target_sid,
+            branch.as_deref(),
+            force_busy,
+        );
+    }
+
+    if peer_id.starts_with("teardown:idle") {
+        let force_busy = peer_id.contains(":force");
+        let dry_run = peer_id.contains(":dry");
+        let terminals = app
+            .try_state::<crate::terminal::TerminalSessions>()
+            .ok_or("terminal sessions state is unavailable")?;
+        let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(app.clone());
+        return crate::terminal::orchestrate::teardown_idle_repo_sessions(
+            terminals.inner(),
+            &ui,
+            repo,
+            branch.as_deref(),
+            force_busy,
+            dry_run,
         );
     }
 
@@ -715,11 +837,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     }
 
     if peer.liveness != "live" {
-        let outcome = if peer.liveness == "resumable" {
-            "requires_resume"
-        } else {
-            "queued_for_hook_boundary"
-        };
+        let outcome = crate::mcp::a2a::deposit_outcome_for_liveness(&peer.liveness);
         return Ok(serde_json::json!({
             "ok": true,
             "delivery_outcome": outcome,
@@ -734,16 +852,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
                 .map(|s| s.inner().clone()),
             msg.as_ref(),
         ) {
-            let formatted = crate::hooks::deliver::format_peer_xml(
-                msg_id,
-                &m.from_agent,
-                "peer",
-                m.branch.as_deref().unwrap_or(""),
-                m.thread_key.as_deref().unwrap_or(""),
-                m.hop.unwrap_or(1),
-                m.max_hops.unwrap_or(6),
-                &m.body,
-            );
+            let formatted = managed_peer_xml(msg_id, m, &peer.record.peer_id);
             let req_id: String = msg_id
                 .chars()
                 .map(|c| {
@@ -771,7 +880,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
                 },
             );
             if let Ok(Ok(ans)) = rx.recv_timeout(std::time::Duration::from_millis(2800)) {
-                if ans["state"] == "delivered" {
+                let state = ans["state"].as_str().unwrap_or_default();
+                if matches!(state, "delivered" | "queued") {
                     let _ = crate::engine::agent_bus::ack_messages(
                         repo,
                         &peer.record.peer_id,
@@ -783,9 +893,14 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
                     ) {
                         let _ = mb.mark_claimed_by_id(sid, msg_id, std::time::SystemTime::now());
                     }
+                    let outcome = if state == "queued" {
+                        "queued_for_next_turn"
+                    } else {
+                        "woken_immediately"
+                    };
                     return Ok(serde_json::json!({
                         "ok": true,
-                        "delivery_outcome": "woken_immediately",
+                        "delivery_outcome": outcome,
                         "channel": "managed",
                     }));
                 }
@@ -801,30 +916,23 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     if peer.record.provider == "agy" && peer.record.turn_state != "working" {
         if let Some(tid) = peer.record.terminal_session_id.as_deref() {
             let main_live = !should_queue_for_main(app) && app.get_webview_window("main").is_some();
-            let agy_foreground = main_live
-                && app
-                    .try_state::<crate::terminal::TerminalSessions>()
-                    .and_then(|ts| crate::terminal::session_context(ts.inner(), tid).ok())
-                    .is_some_and(|ctx| {
-                        crate::terminal::is_agy_foreground_process(ctx.process.as_deref())
-                    });
+            // The PTY lives in this process, so its foreground is known even
+            // while the window is hibernated.
+            let agy_foreground = app
+                .try_state::<crate::terminal::TerminalSessions>()
+                .and_then(|ts| crate::terminal::session_context(ts.inner(), tid).ok())
+                .is_some_and(|ctx| {
+                    crate::terminal::is_agy_foreground_process(ctx.process.as_deref())
+                });
             if agy_foreground {
-                let _ = app.emit(
-                    PEER_INBOX_EVENT,
-                    serde_json::json!({
-                        "session_id": peer.record.terminal_session_id,
-                        "provider_session_id": peer.record.provider_session_id,
-                        "peer_id": peer.record.peer_id,
-                        "from_peer": msg.as_ref().map(|m| m.from_agent.as_str()),
-                        "msg_id": msg_id,
-                        "repo": repo,
-                    }),
+                let outcome = schedule_agy_banner_wake(
+                    app,
+                    &peer.record,
+                    msg.as_ref().map(|m| m.from_agent.as_str()),
+                    msg_id,
+                    repo,
+                    main_live,
                 );
-                let outcome = if peer.record.auto_wake && peer.record.turn_state == "idle" {
-                    "woken_immediately"
-                } else {
-                    "awaiting_banner_confirm"
-                };
                 return Ok(serde_json::json!({
                     "ok": true,
                     "delivery_outcome": outcome,
@@ -845,6 +953,50 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
                     "delivery_outcome": "woken_immediately",
                     "channel": "mailbox",
                 }));
+            }
+            if peer.record.turn_state != "working" {
+                if let Some(tid) = peer.record.terminal_session_id.as_deref() {
+                    let main_live =
+                        !should_queue_for_main(app) && app.get_webview_window("main").is_some();
+                    let claude_live = main_live
+                        && app
+                            .try_state::<crate::terminal::TerminalSessions>()
+                            .and_then(|ts| crate::terminal::session_context(ts.inner(), tid).ok())
+                            .is_some_and(|ctx| {
+                                !matches!(
+                                    ctx.process.as_deref(),
+                                    None | Some(
+                                        "zsh"
+                                            | "bash"
+                                            | "sh"
+                                            | "fish"
+                                            | "dash"
+                                            | "csh"
+                                            | "tcsh"
+                                            | "ksh"
+                                    )
+                                )
+                            });
+                    if claude_live {
+                        let _ = app.emit(
+                            PEER_INBOX_EVENT,
+                            serde_json::json!({
+                                "session_id": peer.record.terminal_session_id,
+                                "provider_session_id": peer.record.provider_session_id,
+                                "peer_id": peer.record.peer_id,
+                                "from_peer": msg.as_ref().map(|m| m.from_agent.as_str()),
+                                "msg_id": msg_id,
+                                "repo": repo,
+                                "waiter_expired": true,
+                            }),
+                        );
+                        return Ok(serde_json::json!({
+                            "ok": true,
+                            "delivery_outcome": "awaiting_banner_confirm",
+                            "channel": "banner",
+                        }));
+                    }
+                }
             }
         }
     }
@@ -867,6 +1019,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
     branch: Option<&str>,
     prompt: Option<&str>,
     task_id: Option<&str>,
+    permission_mode: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let chosen_provider = provider.unwrap_or("claude");
     if !matches!(chosen_provider, "claude" | "agy" | "codex") {
@@ -880,16 +1033,20 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 .ok_or("terminal kickoff spawn requires a non-empty prompt")?;
             let payload = serde_json::json!({
                 "repo": repo,
+                "worktree_path": repo,
                 "provider": chosen_provider,
                 "branch": branch,
                 "prompt": prompt_text,
+                "permission_mode": permission_mode,
                 "auto_wake": true,
             });
             let main_was_live = !should_queue_for_main(app);
             let outcome = if main_was_live {
                 app.emit(AGENT_KICKOFF_EVENT, payload)
                     .map_err(|e| format!("could not emit kickoff request: {e}"))?;
-                "woken_immediately"
+                // The tab that spawns the terminal answers this event later, and
+                // may still queue or refuse it; nothing has launched yet.
+                "spawn_requested"
             } else {
                 if let Some(desktop) = app.try_state::<DesktopState>() {
                     desktop
@@ -910,6 +1067,9 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "ok": true,
                 "spawn": "terminal",
                 "provider": chosen_provider,
+                "worktree_path": repo,
+                "branch": branch,
+                "permission_mode": permission_mode,
                 "auto_wake": true,
                 "delivery_outcome": outcome,
             }))
@@ -923,26 +1083,21 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 .try_state::<crate::workbench::WorkbenchState>()
                 .map(|s| s.inner().clone())
                 .ok_or("workbench state is unavailable")?;
-            let task = wb
-                .request("items.get", &serde_json::json!({ "id": tid }).to_string())
+            let (resolved_task_id, source_revision, repo_id, repo_revision) = wb
+                .resolve_task_for_kickoff(repo, tid)
                 .map_err(|e| format!("{}: {}", e.code, e.message))?;
-            let source_revision = task["item"]["revision"]
-                .as_u64()
-                .ok_or("task item has no revision")?;
-            let repo_id = task["item"]["primary_repository_id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or("task item has no primary_repository_id")?
-                .to_string();
-            let repo_row = wb
-                .request(
-                    "repositories.get",
-                    &serde_json::json!({ "id": repo_id }).to_string(),
-                )
-                .map_err(|e| format!("{}: {}", e.code, e.message))?;
-            let repo_revision = repo_row["item"]["revision"]
-                .as_u64()
-                .ok_or("repository has no revision")?;
+            let chosen_permission = permission_mode.unwrap_or("edit");
+            // If `repo` is already an isolated linked worktree provisioned for `branch`,
+            // run directly inside it; otherwise ask `runs.prepare_managed` to provision a
+            // fresh isolated worktree (`worktree: true`) so managed workers never mutate main.
+            let repo_path_ref = Path::new(repo);
+            let already_linked_wt = match (
+                crate::engine::git_cli::resolve_git_dir(repo_path_ref),
+                crate::engine::git_cli::resolve_git_common_dir(repo_path_ref),
+            ) {
+                (Ok(gd), Ok(cd)) => gd != cd,
+                _ => false,
+            };
             let clean_req: String = request_id
                 .chars()
                 .map(|c| {
@@ -958,17 +1113,28 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
             let prepare_body = serde_json::json!({
                 "id": run_id,
                 "request_id": format!("prep_{clean_req}"),
-                "task_id": tid,
+                "task_id": resolved_task_id,
                 "source_revision": source_revision,
                 "repository_id": repo_id,
                 "repository_revision": repo_revision,
                 "provider": chosen_provider,
-                "permission_mode": "inspect",
+                "permission_mode": chosen_permission,
                 "repo_path": repo,
+                "worktree": !already_linked_wt,
             });
-            wb.request("runs.prepare_managed", &prepare_body.to_string())
+            let prepared = wb
+                .request("runs.prepare_managed", &prepare_body.to_string())
                 .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            let effective_cwd = prepared["item"]["cwd"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(repo)
+                .to_string();
             let launch_id = run_id.clone();
+            let kickoff_prompt = prompt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             crate::supervisor::spawn_one_of_many(
                 "agent-kickoff-managed",
                 "agent-kickoff",
@@ -985,6 +1151,16 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                             err.code,
                             err.message
                         );
+                        return;
+                    }
+                    // If explicit kickoff instructions were supplied beyond the saved brief,
+                    // queue them as a follow-up turn via `queue_if_busy: true` so the worker
+                    // sees the exact branch/handoff guidance even if the card brief was terse.
+                    if let Some(note) = kickoff_prompt {
+                        let req_id = format!("kickoff_ctx_{launch_id}");
+                        let _ = crate::workbench::managed_run::deliver_peer_follow_up(
+                            &wb, &launch_id, &req_id, &note,
+                        );
                     }
                 },
             )
@@ -993,12 +1169,37 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "ok": true,
                 "spawn": "managed",
                 "provider": chosen_provider,
+                "permission_mode": chosen_permission,
+                "branch": branch,
+                "worktree_path": effective_cwd,
                 "run_id": run_id,
-                "delivery_outcome": "woken_immediately",
+                // `runs.launch_managed` runs on the worker thread started above and
+                // only logs a failure, so the run has not started when this returns.
+                "delivery_outcome": "launch_scheduled",
             }))
         }
         other => Err(format!("unsupported spawn surface '{other}'")),
     }
+}
+
+/// The peer-message envelope a managed run receives. The recipient's own peer id rides along as
+/// `to`, as it does for hook deliveries, so the run replies as itself instead of guessing.
+fn managed_peer_xml(
+    msg_id: &str,
+    m: &crate::engine::agent_bus::AgentBusMessage,
+    to_peer: &str,
+) -> String {
+    crate::hooks::deliver::format_peer_xml_to(
+        msg_id,
+        &m.from_agent,
+        "peer",
+        m.branch.as_deref().unwrap_or(""),
+        m.thread_key.as_deref().unwrap_or(""),
+        m.hop.unwrap_or(1),
+        m.max_hops.unwrap_or(6),
+        Some(to_peer),
+        &m.body,
+    )
 }
 
 /// What a launch that found this app already running is asking for.
@@ -1033,6 +1234,40 @@ pub fn is_main_ready<R: Runtime>(app: &AppHandle<R>) -> bool {
         && app.try_state::<DesktopState>().is_some_and(|desktop| {
             desktop.hibernation.is_main_ready() && !desktop.hibernation.is_hibernated_or_absent()
         })
+}
+
+/// Records a wake for a hosted `agy` tab, posts the macOS banner, and tells a
+/// mounted tab now. Nothing has been written to the PTY when this returns: the
+/// tab's pill (or its auto-wake) does that later, so the outcome says the wake
+/// is scheduled, or queued while the window is hibernated.
+#[cfg(target_os = "macos")]
+fn schedule_agy_banner_wake<R: Runtime>(
+    app: &AppHandle<R>,
+    peer: &crate::engine::agent_bus::PeerRecord,
+    from_peer: Option<&str>,
+    msg_id: &str,
+    repo: &str,
+    main_live: bool,
+) -> &'static str {
+    let wake = peer_wake::PeerWake {
+        session_id: peer.terminal_session_id.clone(),
+        provider_session_id: peer.provider_session_id.clone(),
+        peer_id: peer.peer_id.clone(),
+        from_peer: from_peer.map(str::to_owned),
+        msg_id: msg_id.to_owned(),
+        repo: repo.to_owned(),
+    };
+    if let Some(desktop) = app.try_state::<DesktopState>() {
+        desktop.peer_wakes.push(wake.clone());
+    }
+    if let Some(notice) = peer_wake::wake_notice(&wake) {
+        crate::alerts::offer(notice);
+    }
+    if !main_live {
+        return "queued_for_main_wake";
+    }
+    let _ = app.emit(PEER_INBOX_EVENT, &wake);
+    peer_wake::banner_delivery_outcome(peer.auto_wake, &peer.turn_state)
 }
 
 fn should_queue_for_main<R: Runtime>(app: &AppHandle<R>) -> bool {
@@ -1304,10 +1539,11 @@ pub fn menu_state<R: Runtime>(app: &AppHandle<R>) -> MenuState {
 pub fn set_menu_state<R: Runtime>(app: &AppHandle<R>, next: MenuState) -> Result<(), String> {
     next.validate()?;
     let previous = menu_state(app);
-    // The renderer does not know the host's pressure, so its state never
-    // carries it: keep what the native poller last set.
+    // The renderer does not know the host's pressure or native Keep Awake
+    // status, so its state never carries them: keep what the native pollers set.
     let next = MenuState {
         pressure: previous.pressure,
+        awake: previous.awake.clone(),
         ..next
     };
     let rebuild_menu = previous
@@ -1359,6 +1595,30 @@ pub fn set_host_pressure<R: Runtime>(
         .lock()
         .map_err(|error| error.to_string())? = next;
     Ok(())
+}
+
+/// Records the active Keep Awake summary for the status item and popover,
+/// redrawing the tray or updating the open popover whenever it changes.
+pub fn set_awake_summary<R: Runtime>(
+    app: &AppHandle<R>,
+    awake: Option<awake::model::AwakeSummary>,
+) -> Result<(), String> {
+    let previous = menu_state(app);
+    if previous.awake == awake {
+        return Ok(());
+    }
+    let next = MenuState {
+        awake,
+        ..previous.clone()
+    };
+    if tray::needs_apply(&previous, &next) {
+        tray::apply(app, &next)?;
+    }
+    *app.state::<DesktopState>()
+        .menu_state
+        .lock()
+        .map_err(|error| error.to_string())? = next.clone();
+    popover::publish(app, &next)
 }
 
 /// Runs `update`, turning a panic into the error the caller is waiting for.
@@ -1661,6 +1921,30 @@ pub fn cmd_exit_request_answer(app: AppHandle, answer: exit::ExitAnswer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_managed_delivery_names_the_recipient_peer() {
+        let m = crate::engine::agent_bus::AgentBusMessage {
+            seq: 1,
+            from_agent: "claude:sender".into(),
+            to_agent: Some("managed:run_1".into()),
+            kind: "ask".into(),
+            body: "hello".into(),
+            branch: Some("main".into()),
+            created_at_ms: 1,
+            thread_key: None,
+            msg_id: Some("m-1".into()),
+            read_by: vec![],
+            hop: Some(1),
+            max_hops: Some(6),
+        };
+        let xml = managed_peer_xml("m-1", &m, "managed:run_1");
+        assert!(xml.contains(" to=\"managed:run_1\""), "{xml}");
+        assert!(
+            xml.contains("from_peer=\"managed:run_1\" and in_reply_to=\"m-1\""),
+            "{xml}"
+        );
+    }
 
     #[test]
     fn navigation_is_limited_to_the_app_origin() {
@@ -2134,6 +2418,7 @@ mod tests {
                 turn_state: Some("idle".into()),
                 auto_wake: Some(true),
                 pid: Some(my_pid),
+                proc_identity: None,
                 proc_start_ns: Some(my_birth),
                 transcript_path: None,
             },
@@ -2157,6 +2442,7 @@ mod tests {
                 turn_state: Some("idle".into()),
                 auto_wake: Some(true),
                 pid: Some(my_pid),
+                proc_identity: None,
                 proc_start_ns: Some(my_birth),
                 transcript_path: None,
             },
@@ -2283,6 +2569,7 @@ mod tests {
             Some("main"),
             Some("inspect"),
             None,
+            None,
         )
         .expect("serve_kickoff_spawn");
         assert_eq!(ans["delivery_outcome"], "queued_for_main_wake");
@@ -2292,5 +2579,243 @@ mod tests {
             drained.as_slice(),
             [hibernate::PendingMainEvent::AgentKickoff(_)]
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn agy_record(auto_wake: bool, turn_state: &str) -> crate::engine::agent_bus::PeerRecord {
+        crate::engine::agent_bus::PeerRecord {
+            peer_id: "agy:wake-test".into(),
+            provider: "agy".into(),
+            surface: "terminal".into(),
+            provider_session_id: Some("99999999-9999-4999-8999-999999999911".into()),
+            terminal_session_id: Some("term-wake-1".into()),
+            run_id: None,
+            worktree_path: "/r".into(),
+            branch: None,
+            role: None,
+            turn_state: turn_state.into(),
+            auto_wake,
+            pid: None,
+            proc_identity: None,
+            proc_start_ns: None,
+            transcript_path: None,
+            updated_at_ms: 0,
+            model: None,
+            skills: Vec::new(),
+            status_note: None,
+            capabilities: None,
+            availability: None,
+            current_task_id: None,
+            current_task_summary: None,
+            workspace_paths: Vec::new(),
+            artifact_dir: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_live_window_gets_a_scheduled_wake_never_a_claimed_immediate_one() {
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let idle_auto = schedule_agy_banner_wake(
+            app.handle(),
+            &agy_record(true, "idle"),
+            Some("claude:sender"),
+            "msg-live",
+            "/r",
+            true,
+        );
+        assert_eq!(idle_auto, "wake_scheduled");
+        let desktop = app.state::<DesktopState>();
+        let held = desktop
+            .peer_wakes
+            .pending_for("term-wake-1", None, |_| true);
+        assert_eq!(
+            held.len(),
+            1,
+            "the wake is kept until the mailbox claims it"
+        );
+        assert_eq!(held[0].from_peer.as_deref(), Some("claude:sender"));
+        let manual = schedule_agy_banner_wake(
+            app.handle(),
+            &agy_record(false, "idle"),
+            None,
+            "msg-manual",
+            "/r",
+            true,
+        );
+        assert_eq!(manual, "awaiting_banner_confirm");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_hibernated_window_keeps_the_wake_for_the_tab_to_pull() {
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let outcome = schedule_agy_banner_wake(
+            app.handle(),
+            &agy_record(true, "idle"),
+            Some("claude:sender"),
+            "msg-asleep",
+            "/r",
+            false,
+        );
+        assert_eq!(outcome, "queued_for_main_wake");
+        let desktop = app.state::<DesktopState>();
+        assert_eq!(
+            desktop
+                .peer_wakes
+                .pending_for("term-wake-1", None, |_| true)
+                .len(),
+            1
+        );
+        assert_eq!(
+            desktop.hibernation.pending_len(),
+            0,
+            "one store holds the wake, not two"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn serve_kickoff_spawn_reports_a_request_not_a_start_when_main_is_live() {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+        let repo = repo_dir.path().to_str().unwrap().to_string();
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let _main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let desktop = app.state::<DesktopState>();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
+        desktop.hibernation.set_main_ready(true);
+
+        let ans = serve_kickoff_spawn(
+            app.handle(),
+            &repo,
+            "req-live",
+            "terminal",
+            Some("claude"),
+            Some("main"),
+            Some("inspect"),
+            None,
+            None,
+        )
+        .expect("serve_kickoff_spawn");
+        assert_eq!(
+            ans["delivery_outcome"], "spawn_requested",
+            "the tab that spawns the terminal has not answered yet: {ans}"
+        );
+        assert_eq!(desktop.hibernation.pending_len(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn serve_agent_deliver_emits_banner_fallback_when_hosted_claude_waiter_expired() {
+        use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};
+        let serial = crate::test_support::env::env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path().join(".config"));
+
+        let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+        let repo = repo_dir.path().to_str().unwrap().to_string();
+        crate::test_support::trust_repo(repo_dir.path());
+
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .manage(crate::terminal::TerminalSessions::default())
+            .build(crate::context())
+            .unwrap();
+        let _main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let desktop = app.state::<DesktopState>();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
+        desktop.hibernation.set_main_ready(true);
+
+        let terminals = app.state::<crate::terminal::TerminalSessions>();
+        let spawned = crate::terminal::spawn_session_in(
+            app.handle(),
+            terminals.inner(),
+            &repo,
+            None,
+            24,
+            80,
+            Some("/bin/sleep".into()),
+            Some(vec!["30".into()]),
+            None,
+            crate::terminal::OutputSink::events(app.handle()),
+        )
+        .unwrap();
+
+        let claude_sid = "88888888-8888-4888-8888-888888888801";
+        let peer = crate::engine::agent_bus::upsert_peer(
+            &repo,
+            crate::engine::agent_bus::PeerUpsert {
+                peer_id: None,
+                provider: "claude".into(),
+                surface: "terminal".into(),
+                provider_session_id: Some(claude_sid.into()),
+                terminal_session_id: Some(spawned.id.clone()),
+                run_id: None,
+                worktree_path: repo.clone(),
+                branch: Some("main".into()),
+                role: Some("claude-pty".into()),
+                turn_state: Some("idle".into()),
+                auto_wake: Some(false),
+                pid: Some(std::process::id()),
+                proc_identity: None,
+                proc_start_ns: crate::workbench::process_birth::started_unix_nanos(
+                    std::process::id(),
+                ),
+                transcript_path: None,
+            },
+        )
+        .unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&captured);
+        let _listener = app.listen_any(PEER_INBOX_EVENT, move |ev| {
+            sink.lock().unwrap().push(ev.payload().to_string());
+        });
+
+        let req = instance::Request::AgentDeliver {
+            id: "req-expired-waiter".into(),
+            repo: repo.clone(),
+            peer_id: peer.peer_id.clone(),
+            msg_id: "msg-expired-1".into(),
+            spawn: None,
+            provider: None,
+            branch: None,
+            prompt: None,
+            task_id: None,
+        };
+        let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
+        assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");
+        assert_eq!(ans["channel"], "banner", "{ans}");
+        let payloads = captured.lock().unwrap();
+        assert_eq!(payloads.len(), 1, "{payloads:?}");
+        let parsed: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+        assert_eq!(parsed["waiter_expired"], true);
+        assert_eq!(parsed["session_id"], spawned.id);
+
+        let _ = crate::terminal::kill_session(
+            terminals.inner(),
+            &spawned.id,
+            crate::terminal::KillOrigin::Unspecified,
+        );
     }
 }

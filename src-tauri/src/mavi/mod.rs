@@ -25,6 +25,7 @@
 //! make every "what this turn changed" answer a mix of both. A second thread
 //! for the same worktree is refused until the first ends; use a worktree.
 
+pub(crate) mod alerts;
 pub mod codex;
 pub mod history;
 pub mod session;
@@ -32,6 +33,8 @@ pub mod ssh;
 pub mod summary;
 pub(crate) mod wire;
 pub(crate) mod worktree;
+
+pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
 
 use crate::commands::off_thread;
 use crate::ipc_error::{CommandError, IpcError};
@@ -52,7 +55,15 @@ const MAX_LIVE: usize = 12;
 const MAX_KEPT: usize = 48;
 
 /// The arguments that put Claude Code in Mavi's structured mode.
-const CLAUDE_STRUCTURED: [&str; 9] = [
+///
+/// `--allow-dangerously-skip-permissions` only enables switching into
+/// `bypassPermissions` at runtime via `control_request` `set_permission_mode`;
+/// the session still starts in whatever `--permission-mode` `apply_permission_mode`
+/// prepends (default `manual`), and Mavi never forwards `updatedPermissions`.
+/// The flag that lets a running Claude Code be switched into bypass.
+const ALLOW_BYPASS_SWITCH: &str = "--allow-dangerously-skip-permissions";
+
+const CLAUDE_STRUCTURED: [&str; 10] = [
     "-p",
     "--input-format",
     "stream-json",
@@ -60,6 +71,7 @@ const CLAUDE_STRUCTURED: [&str; 9] = [
     "stream-json",
     "--verbose",
     "--include-partial-messages",
+    "--allow-dangerously-skip-permissions",
     "--permission-prompt-tool",
     "stdio",
 ];
@@ -170,14 +182,79 @@ fn owner_key_for(request: &StartRequest) -> Option<String> {
         .and_then(crate::terminal::orchestrate::mavi_owner_key)
 }
 
+/// The only permission modes a thread running over ssh may use. Waylode's
+/// command gate does not run on an ssh host, so the modes that let the agent
+/// act without a person approving each step (`auto_review`, `preapproved`,
+/// `bypass`) are refused there (spec 004 D5, [T-06]). An allow list, so a mode
+/// added to the policy table later is refused remotely until it is listed
+/// here. The page offers the same list (`MAVI_SSH_MODES` in
+/// `src/lib/mavi/client.ts`).
+pub(crate) const SSH_MODES: [&str; 3] = ["inspect", "ask", "edit"];
+
+/// Why a remote thread refuses a mode, in the words the spec names.
+pub(crate) const SSH_UNGATED_REFUSAL: &str =
+    "Waylode's command gate does not run on this host, so a remote thread runs only as Plan only, Ask first or Edit files.";
+
+/// Refuses every mode but [`SSH_MODES`] for a thread that runs over ssh,
+/// whatever the acknowledgement says: consent to bypass on this Mac is not
+/// consent to an unwatched agent on another machine.
+fn refuse_unattended_remote(mode: &str) -> Result<(), String> {
+    if SSH_MODES.contains(&mode.trim()) {
+        return Ok(());
+    }
+    Err(SSH_UNGATED_REFUSAL.into())
+}
+
+/// [`refuse_unattended_remote`] for a running thread: a local thread may use
+/// any mode the policy table accepts, a remote one only [`SSH_MODES`].
+fn check_mode_for(target: &MaviTarget, mode: &str) -> Result<(), String> {
+    match target {
+        MaviTarget::Local { .. } => Ok(()),
+        MaviTarget::Ssh { .. } => refuse_unattended_remote(mode),
+    }
+}
+
+/// The agent's arguments for re-establishing a dropped ssh thread. The mode is
+/// the one the thread is in now, not the one it started in: a live
+/// `set_mode` may have tightened it (edit to inspect, say), and a transport
+/// drop is not the person choosing the looser start mode again. The remote
+/// refusal runs again here, so a reconnect can never carry a mode an ssh
+/// thread may not use.
+fn reconnect_args(
+    base: &StartRequest,
+    observed_conv_id: Option<&str>,
+    current_mode: &str,
+) -> Result<Vec<String>, String> {
+    let mut req = base.clone();
+    if let Some(id) = observed_conv_id {
+        req.resume = Some(id.to_owned());
+    }
+    req.mode = current_mode.to_owned();
+    refuse_unattended_remote(&req.mode)?;
+    claude_args(&req)
+}
+
 fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
+    let mode = request.mode.trim();
+    if mode.is_empty() {
+        return Err("Unsupported provider permission mode.".into());
+    }
     // An unanswered question is not consent, and a terminal agent waiting on
     // the person must be named to them: said to the agent up front.
     let mut args: Vec<String> = vec![
         "--append-system-prompt".to_owned(),
         wire::AGENT_GUIDANCE.to_owned(),
     ];
-    args.extend(CLAUDE_STRUCTURED.iter().map(|s| (*s).to_owned()));
+    // A remote agent never gets the switch that lets a live control request
+    // move it into bypass: the mode refusal is Waylode's, this is the agent's
+    // own second wall (spec 004 [T-06]).
+    let remote = request.host.is_some();
+    args.extend(
+        CLAUDE_STRUCTURED
+            .iter()
+            .filter(|flag| !(remote && **flag == ALLOW_BYPASS_SWITCH))
+            .map(|s| (*s).to_owned()),
+    );
     if let Some(id) = request
         .resume
         .as_deref()
@@ -203,7 +280,7 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
     }
     let expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
-        Some(&request.mode),
+        Some(mode),
         request.acknowledged,
         Some(args),
     )?;
@@ -238,11 +315,7 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     }
     // A GitPulse started from inside an agent session must not make the
     // child believe it is nested in that session.
-    for name in [
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_SSE_PORT",
-    ] {
+    for name in crate::agent_env::CLAUDE_CODE_ENV {
         command.env_remove(name);
     }
     // Nor may a Waylode started from one of its own terminals hand the agent
@@ -260,6 +333,15 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     ] {
         command.env_remove(name);
     }
+    command
+}
+
+/// The command that runs a remote agent: [`command_for`], then the
+/// environment cleared to what ssh needs ([`ssh::confine_env`]), last, so no
+/// variable set or kept before it reaches the host through `SendEnv`.
+fn ssh_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
+    let mut command = command_for(program, path);
+    ssh::confine_env(&mut command);
     command
 }
 
@@ -286,6 +368,9 @@ fn start(
         return Err(CommandError::plain(
             "Codex and ACP Mavi threads currently run only in a local worktree.",
         ));
+    }
+    if request.host.is_some() {
+        refuse_unattended_remote(&request.mode)?;
     }
     let claude_command_args = if request.backend == MaviBackend::Claude {
         Some(claude_args(&request)?)
@@ -329,7 +414,7 @@ fn start(
                 ));
             }
             let (program, path) = resolve("ssh")?;
-            let mut command = command_for(&program, path);
+            let mut command = ssh_command(&program, path);
             command.args(ssh::ssh_args(
                 host,
                 &ssh::remote_command(&dir, "claude", args),
@@ -419,6 +504,7 @@ fn start(
         session::now_ms(),
         state.counter.fetch_add(1, Ordering::Relaxed)
     );
+    let mode = request.mode.trim().to_owned();
     let model = request.model.clone().filter(|m| !m.trim().is_empty());
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
@@ -437,20 +523,18 @@ fn start(
                     let dir = dir.clone();
                     let base_request = request.clone();
                     let _ = args;
-                    let factory: session::ReconnectFactory = Arc::new(move |observed_conv_id| {
-                        let mut req = base_request.clone();
-                        if let Some(id) = observed_conv_id {
-                            req.resume = Some(id.to_owned());
-                        }
-                        let args = claude_args(&req)?;
-                        let (program, path) = resolve("ssh")?;
-                        let mut command = command_for(&program, path);
-                        command.args(ssh::ssh_args(
-                            &host,
-                            &ssh::remote_command(&dir, "claude", &args),
-                        ));
-                        Ok(command)
-                    });
+                    let factory: session::ReconnectFactory =
+                        Arc::new(move |observed_conv_id, current_mode| {
+                            let args =
+                                reconnect_args(&base_request, observed_conv_id, current_mode)?;
+                            let (program, path) = resolve("ssh")?;
+                            let mut command = ssh_command(&program, path);
+                            command.args(ssh::ssh_args(
+                                &host,
+                                &ssh::remote_command(&dir, "claude", &args),
+                            ));
+                            Ok(command)
+                        });
                     Some(session::ReconnectPolicy {
                         delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
                         factory,
@@ -460,7 +544,7 @@ fn start(
             Session::spawn_with_reconnect(
                 id.clone(),
                 target,
-                request.mode.clone(),
+                mode,
                 model,
                 command,
                 emit,
@@ -470,7 +554,7 @@ fn start(
         }
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
-                codex::codex_policy_for_mode(&request.mode, request.acknowledged)?;
+                codex::codex_policy_for_mode(&mode, request.acknowledged)?;
             let (program, _) = resolve("codex")?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
@@ -483,7 +567,7 @@ fn start(
             Session::spawn_codex(
                 id.clone(),
                 target,
-                request.mode.clone(),
+                mode,
                 model,
                 cfg,
                 emit,
@@ -517,7 +601,7 @@ fn start(
             Session::spawn_acp(
                 id.clone(),
                 target,
-                request.mode.clone(),
+                mode,
                 model,
                 cfg,
                 cwd,
@@ -607,9 +691,48 @@ pub async fn cmd_mavi_send(
     state: tauri::State<'_, MaviState>,
     id: String,
     text: String,
+    attachments: Option<Vec<MaviAttachmentInput>>,
 ) -> Result<u64, IpcError> {
     let state = state.inner().clone();
-    off_thread(move || Ok(state.get(&id)?.send(&text)?)).await
+    let attachments = attachments.unwrap_or_default();
+    off_thread(move || Ok(state.get(&id)?.send_with_attachments(&text, &attachments)?)).await
+}
+
+/// Opens the native multi-file picker and inspects the selected files/folders.
+#[tauri::command(async)]
+pub async fn cmd_mavi_pick_files(
+    default_dir: Option<String>,
+) -> Result<Vec<MaviAttachmentInfo>, IpcError> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title("Attach files");
+    if let Some(dir) = default_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !dir.chars().any(char::is_control) {
+            let path = Path::new(dir);
+            if path.is_dir() {
+                dialog = dialog.set_directory(path);
+            }
+        }
+    }
+    let Some(handles) = dialog.pick_files().await else {
+        return Ok(Vec::new());
+    };
+    let paths: Vec<String> = handles
+        .into_iter()
+        .map(|h| h.path().to_string_lossy().into_owned())
+        .collect();
+    off_thread(move || Ok(wire::inspect_attachment_paths(paths)?)).await
+}
+
+/// Inspects local paths and returns attachment metadata (with bounded base64
+/// preview data URLs for valid images <= 5 MiB).
+#[tauri::command(async)]
+pub async fn cmd_mavi_inspect_attachments(
+    paths: Vec<String>,
+) -> Result<Vec<MaviAttachmentInfo>, IpcError> {
+    off_thread(move || Ok(wire::inspect_attachment_paths(paths)?)).await
 }
 
 /// Answers one permission request with `allow` or `deny`.
@@ -646,6 +769,28 @@ pub async fn cmd_mavi_interrupt(
 ) -> Result<(), IpcError> {
     let state = state.inner().clone();
     off_thread(move || Ok(state.get(&id)?.interrupt()?)).await
+}
+
+/// Changes a running thread's permission mode live over the control stream.
+#[tauri::command(async)]
+pub async fn cmd_mavi_set_mode(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    mode: String,
+    acknowledged: Option<bool>,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let trimmed = mode.trim().to_owned();
+        let session = state.get(&id)?;
+        check_mode_for(&session.target, &trimmed)?;
+        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
+            &trimmed,
+            acknowledged.unwrap_or(false),
+        )?;
+        Ok(session.set_mode(trimmed, wire_mode)?)
+    })
+    .await
 }
 
 /// Ends a thread's agent.
@@ -739,12 +884,13 @@ pub async fn cmd_mavi_file_diff(
                 let args = ssh::ssh_args(host, &ssh::remote_diff_command(dir, &path));
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let _ = env_path;
-                let (ok, bytes, truncated) = worktree::run_capped(
+                let (ok, bytes, truncated) = worktree::run_capped_with(
                     &program,
                     &refs,
                     None,
                     Duration::from_secs(30),
                     worktree::MAX_DIFF_BYTES,
+                    ssh::confine_env,
                 )?;
                 if !ok && bytes.is_empty() {
                     return Err(CommandError::plain(
@@ -887,6 +1033,7 @@ mod tests {
     fn the_mode_comes_from_the_shared_policy_table() {
         let args = claude_args(&request("ask", false)).unwrap();
         assert_eq!(&args[..2], ["--permission-mode", "manual"]);
+        assert!(args.iter().any(|a| a == "--allow-dangerously-skip-permissions"));
         assert!(args.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
         assert!(
             claude_args(&request("bypass", false)).is_err(),
@@ -897,6 +1044,132 @@ mod tests {
             "only bypass takes one"
         );
         assert!(claude_args(&request("yolo", false)).is_err());
+        assert!(claude_args(&request("", false)).is_err());
+        assert!(claude_args(&request("   ", false)).is_err());
+        let trimmed = claude_args(&request(" ask ", false)).unwrap();
+        assert_eq!(&trimmed[..2], ["--permission-mode", "manual"]);
+    }
+
+    #[test]
+    fn a_reconnect_runs_in_the_threads_current_mode_not_its_start_mode() {
+        let mut start = request("edit", false);
+        start.host = Some("devbox".into());
+        start.dir = Some("/srv/app".into());
+        let start_args = claude_args(&start).unwrap();
+        let mut tightened = start.clone();
+        tightened.mode = "inspect".into();
+        let inspect_args = claude_args(&tightened).unwrap();
+        assert_ne!(
+            start_args, inspect_args,
+            "the two modes must differ on the command line for this test to mean anything"
+        );
+        // The person moved the thread from edit to inspect; the ssh link then
+        // dropped. The relaunched agent runs in inspect, not edit.
+        assert_eq!(
+            reconnect_args(&start, None, "inspect").unwrap(),
+            inspect_args
+        );
+        // The observed conversation is resumed in the current mode.
+        let conv = "0d235a3d-03cf-44a9-ad04-effb59321456";
+        let resumed = reconnect_args(&start, Some(conv), "inspect").unwrap();
+        assert!(resumed.iter().any(|a| a == conv), "{resumed:?}");
+        let flag = |args: &[String]| {
+            let at = args.iter().position(|a| a == "--permission-mode").unwrap();
+            args[at + 1].clone()
+        };
+        assert_eq!(flag(&resumed), flag(&inspect_args));
+        // A mode an ssh thread may not use is refused on reconnect too.
+        for mode in ["bypass", "auto_review", "preapproved"] {
+            assert_eq!(
+                reconnect_args(&start, None, mode).unwrap_err(),
+                SSH_UNGATED_REFUSAL,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_remote_agent_command_carries_only_the_kept_environment() {
+        let command = ssh_command("ssh", Some("/usr/bin:/bin".into()));
+        let envs: Vec<_> = command.get_envs().collect();
+        // Cleared last: no removal from command_for survives as an entry, and
+        // every value left is one ssh needs.
+        for (name, value) in &envs {
+            assert!(
+                value.is_some(),
+                "{name:?} is a leftover removal, so the clear did not run last"
+            );
+            let name = name.to_string_lossy();
+            assert!(
+                ssh::kept_env_names().any(|kept| kept == name),
+                "{name} reaches the ssh child"
+            );
+        }
+        assert!(envs
+            .iter()
+            .any(|(name, value)| *name == "PATH"
+                && value.map(|v| v == "/usr/bin:/bin") == Some(true)));
+    }
+
+    #[test]
+    fn mavi_ssh_refuses_unattended_modes() {
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+        for mode in [
+            "auto_review",
+            "preapproved",
+            "bypass",
+            " bypass ",
+            "yolo",
+            "",
+        ] {
+            for acknowledged in [false, true] {
+                let mut req = request(mode, acknowledged);
+                req.host = Some("devbox".into());
+                req.dir = Some("~/repo".into());
+                let err = start(&state, req, emit.clone()).expect_err(mode);
+                assert_eq!(
+                    err.message(),
+                    SSH_UNGATED_REFUSAL,
+                    "{mode:?} ack={acknowledged}"
+                );
+            }
+        }
+        // Refused before anything was claimed or spawned.
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+        // A running remote thread cannot switch into one either; a local one can.
+        let ssh = MaviTarget::Ssh {
+            host: "devbox".into(),
+            dir: "~/repo".into(),
+        };
+        let local = MaviTarget::Local { root: "/r".into() };
+        for mode in ["auto_review", "preapproved", "bypass"] {
+            assert_eq!(
+                check_mode_for(&ssh, mode),
+                Err(SSH_UNGATED_REFUSAL.to_owned())
+            );
+            assert_eq!(check_mode_for(&local, mode), Ok(()));
+        }
+        // Every mode the shared policy table knows is either one of the three
+        // remote modes or refused remotely: a new mode is refused until listed.
+        for mode in crate::workbench::terminal_command::PERMISSION_MODES {
+            let remote = check_mode_for(&ssh, mode).is_ok();
+            assert_eq!(remote, ["inspect", "ask", "edit"].contains(&mode), "{mode}");
+        }
+        // This Mac keeps every mode, bypass still behind its acknowledgement.
+        assert!(claude_args(&request("bypass", true)).is_ok());
+        assert!(claude_args(&request("preapproved", false)).is_ok());
+        // A remote agent is not given the switch into bypass; a local one is.
+        let mut remote = request("ask", false);
+        remote.host = Some("devbox".into());
+        let remote_args = claude_args(&remote).unwrap();
+        assert!(!remote_args.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+        assert!(remote_args.iter().any(|a| a == "--permission-prompt-tool"));
+        assert!(claude_args(&request("ask", false))
+            .unwrap()
+            .iter()
+            .any(|a| a == ALLOW_BYPASS_SWITCH));
     }
 
     #[test]
@@ -919,5 +1192,64 @@ mod tests {
         assert_eq!(relative_to(root, "/r/app/src/a.rs"), "src/a.rs");
         assert_eq!(relative_to(root, "src/a.rs"), "src/a.rs");
         assert_eq!(relative_to(root, "/elsewhere/x"), "/elsewhere/x");
+    }
+
+    #[test]
+    fn attachment_types_use_camel_case_and_reject_unknown_fields() {
+        let parsed: MaviAttachmentInput = serde_json::from_value(serde_json::json!({
+            "path": "/repo/shot.png",
+            "name": "shot.png",
+            "kind": "image",
+            "mimeType": "image/png",
+            "sizeBytes": 42
+        }))
+        .expect("camelCase attachment input parses");
+        assert_eq!(parsed.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(parsed.size_bytes, Some(42));
+        assert_eq!(parsed.data_base64, None);
+
+        let unknown = serde_json::from_value::<MaviAttachmentInput>(serde_json::json!({
+            "name": "a.txt",
+            "kind": "file",
+            "unexpected": true
+        }));
+        assert!(unknown.is_err(), "deny_unknown_fields rejects extra keys");
+
+        let info = MaviAttachmentInfo {
+            path: Some("/repo/a.txt".into()),
+            name: "a.txt".into(),
+            kind: "file".into(),
+            mime_type: Some("text/plain".into()),
+            size_bytes: Some(12),
+            preview_data_url: None,
+            warning: None,
+        };
+        let serialized = serde_json::to_value(&info).unwrap();
+        assert_eq!(serialized["mimeType"], "text/plain");
+        assert_eq!(serialized["sizeBytes"], 12);
+        assert!(serialized.get("previewDataUrl").is_none());
+        assert!(serialized.get("warning").is_none());
+    }
+
+    #[test]
+    fn inspect_attachments_round_trips_real_files_and_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hello.md");
+        let sub = dir.path().join("nested");
+        std::fs::write(&file, "# hi\n").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+
+        let infos = wire::inspect_attachment_paths(vec![
+            file.to_string_lossy().into_owned(),
+            sub.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].kind, "file");
+        assert_eq!(infos[0].name, "hello.md");
+        assert_eq!(infos[0].mime_type.as_deref(), Some("text/markdown"));
+        assert_eq!(infos[0].size_bytes, Some(5));
+        assert_eq!(infos[1].kind, "directory");
+        assert_eq!(infos[1].name, "nested");
     }
 }

@@ -36,6 +36,10 @@ const EB_WEBVIEW: &str = "EBWebView";
 const ORIGIN_DATA: &str = "Default";
 const SALT: &str = "salt";
 const WINDOWS_LOCKFILE: &str = "Lockfile";
+const IDENTITY_MIGRATED_MARKER: &str = ".identity-migrated";
+/// Root files a Linux WebKitGTK store (or a sibling process) writes that are not
+/// origin data: their presence in the target must not read as "already in use".
+/// The migration marker is one of them (it lives in the data store's root).
 const LINUX_IGNORE_ROOT_FILES: &[&str] = &[
     SALT,
     "lock",
@@ -45,6 +49,7 @@ const LINUX_IGNORE_ROOT_FILES: &[&str] = &[
     "SingletonLock",
     "SingletonCookie",
     "SingletonSocket",
+    IDENTITY_MIGRATED_MARKER,
 ];
 
 /// A WebView data store is a few levels deep; refuse anything deeper rather
@@ -69,6 +74,7 @@ struct StoreTarget<'a> {
     path: PathBuf,
     origin_subpath: Option<&'a str>,
     ignore_root_files: &'a [&'a str],
+    marker_path: PathBuf,
 }
 
 pub fn webkit_data(home: &Path, identifier: &str) -> PathBuf {
@@ -210,6 +216,26 @@ fn copy_tree(from: &Path, to: &Path, depth: usize, files: &mut usize) -> io::Res
     Ok(())
 }
 
+fn backup_path_for(to: &Path) -> io::Result<PathBuf> {
+    let parent = to
+        .parent()
+        .ok_or_else(|| io::Error::other("no WebView storage parent directory"))?;
+    let name = to
+        .file_name()
+        .ok_or_else(|| io::Error::other("no WebView storage directory name"))?;
+    Ok(parent.join(format!("{}.pre-migrate-backup", name.to_string_lossy())))
+}
+
+/// Recovers an interrupted swap if `to` is missing but `{to}.pre-migrate-backup`
+/// was left behind by a crash between moving `to` aside and renaming staging.
+fn recover_interrupted_swap(to: &Path) -> io::Result<()> {
+    let backup = backup_path_for(to)?;
+    if !to.exists() && backup.exists() {
+        fs::rename(&backup, to)?;
+    }
+    Ok(())
+}
+
 fn copy_store_atomically(from: &Path, to: &Path) -> io::Result<usize> {
     let parent = to
         .parent()
@@ -219,6 +245,7 @@ fn copy_store_atomically(from: &Path, to: &Path) -> io::Result<usize> {
         .ok_or_else(|| io::Error::other("no WebView storage directory name"))?;
     fs::create_dir_all(parent)?;
     let staging = parent.join(format!("{}.migrating", name.to_string_lossy()));
+    let backup = backup_path_for(to)?;
     match fs::remove_dir_all(&staging) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -229,15 +256,31 @@ fn copy_store_atomically(from: &Path, to: &Path) -> io::Result<usize> {
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
-    match fs::remove_dir_all(to) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
+    let had_existing = to.exists();
+    if had_existing {
+        match fs::remove_dir_all(&backup) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(error);
+            }
+        }
+        if let Err(error) = fs::rename(to, &backup) {
             let _ = fs::remove_dir_all(&staging);
             return Err(error);
         }
     }
-    fs::rename(&staging, to)?;
+    if let Err(error) = fs::rename(&staging, to) {
+        if had_existing {
+            let _ = fs::rename(&backup, to);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup);
+    }
     Ok(files)
 }
 
@@ -249,6 +292,10 @@ fn migrate_ordered_stores<'a>(
 ) -> io::Result<Outcome> {
     let target_stores = build_stores(target);
     for store in &target_stores {
+        recover_interrupted_swap(&store.path)?;
+        if store.marker_path.exists() {
+            return Ok(Outcome::NewStoreInUse);
+        }
         if holds_origin_data(&store.path, store.origin_subpath, store.ignore_root_files)? {
             return Ok(Outcome::NewStoreInUse);
         }
@@ -283,6 +330,15 @@ fn migrate_ordered_stores<'a>(
                 total_files += copy_store_atomically(&src.path, &dst.path)?;
             }
         }
+        if let Some(primary) = target_stores.first() {
+            if let Some(parent) = primary.marker_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = devmap_query::write_atomic(
+                &primary.marker_path,
+                format!("source={source}\ntarget={target}\n").as_bytes(),
+            );
+        }
         return Ok(Outcome::Copied {
             files: total_files,
             source: source.to_string(),
@@ -297,10 +353,17 @@ pub fn migrate_macos_stores(home: &Path, sources: &[&str], target: &str) -> io::
         sources,
         target,
         |id| {
+            let path = webkit_data(home, id);
+            let marker_path = home
+                .join("Library")
+                .join("WebKit")
+                .join(id)
+                .join(IDENTITY_MIGRATED_MARKER);
             vec![StoreTarget {
-                path: webkit_data(home, id),
+                path,
                 origin_subpath: Some(ORIGIN_DATA),
                 ignore_root_files: &[SALT],
+                marker_path,
             }]
         },
         |_, _| Ok(None),
@@ -316,10 +379,13 @@ pub fn migrate_windows_stores(
         sources,
         target,
         |id| {
+            let path = windows_webview_data(local_app_data, id);
+            let marker_path = local_app_data.join(id).join(IDENTITY_MIGRATED_MARKER);
             vec![StoreTarget {
-                path: windows_webview_data(local_app_data, id),
+                path,
                 origin_subpath: None,
                 ignore_root_files: &[WINDOWS_LOCKFILE],
+                marker_path,
             }]
         },
         |id, stores| {
@@ -345,16 +411,20 @@ pub fn migrate_linux_stores(
         sources,
         target,
         |id| {
+            let data = linux_data_dir(xdg_data_home, id);
+            let marker_path = data.join(IDENTITY_MIGRATED_MARKER);
             vec![
                 StoreTarget {
-                    path: linux_data_dir(xdg_data_home, id),
+                    path: data,
                     origin_subpath: None,
                     ignore_root_files: LINUX_IGNORE_ROOT_FILES,
+                    marker_path: marker_path.clone(),
                 },
                 StoreTarget {
                     path: linux_cache_dir(xdg_cache_home, id),
                     origin_subpath: None,
                     ignore_root_files: LINUX_IGNORE_ROOT_FILES,
+                    marker_path,
                 },
             ]
         },
@@ -382,14 +452,11 @@ fn migrate_for_bundle(
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn resolve_xdg_dir(env_name: &str, fallback_suffix: &str) -> Option<PathBuf> {
-    std::env::var_os(env_name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(fallback_suffix))
-        })
+    crate::env_compat::xdg_base(
+        std::env::var_os(env_name),
+        std::env::var_os("HOME"),
+        fallback_suffix,
+    )
 }
 
 fn log_outcome(outcome: io::Result<Outcome>, target: &str) {
@@ -491,7 +558,10 @@ fn run_with_legacy_config_dir(
 ///
 /// On macOS, unbundled binaries (`cargo run`, tests) report `None` from
 /// `NSBundle::mainBundle().bundleIdentifier()` and do not inherit. On Windows
-/// and Linux, Tauri resolves WebView storage directly from `config_identifier`.
+/// and Linux, debug builds (`cargo run` / `tauri dev`) also skip inheriting
+/// production WebView data; release builds resolve directly from
+/// `config_identifier`.
+#[cfg(feature = "gui")]
 pub fn run_pre_webview(config_identifier: &str) {
     #[cfg(target_os = "macos")]
     let own = {
@@ -500,7 +570,12 @@ pub fn run_pre_webview(config_identifier: &str) {
             .bundleIdentifier()
             .map(|identifier| identifier.to_string())
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), debug_assertions))]
+    let own: Option<String> = {
+        let _ = config_identifier;
+        None
+    };
+    #[cfg(all(not(target_os = "macos"), not(debug_assertions)))]
     let own = Some(config_identifier.to_string());
 
     run_with_legacy_config_dir(
@@ -930,5 +1005,59 @@ mod tests {
             .is_some_and(|msg| msg.contains("instance.lock")));
         drop(held);
         assert_eq!(check_legacy_instance_lock(Some(dir.path())), None);
+    }
+
+    #[test]
+    fn migrated_marker_prevents_resurrecting_legacy_data_after_user_clears_webview() {
+        let home = tempfile::tempdir().unwrap();
+        seed_macos_store(home.path(), OLD_V2, "old");
+
+        assert!(matches!(
+            migrate_macos_stores(home.path(), &LEGACY_IDENTIFIERS, NEW).unwrap(),
+            Outcome::Copied { .. }
+        ));
+        let marker = home
+            .path()
+            .join("Library/WebKit")
+            .join(NEW)
+            .join(IDENTITY_MIGRATED_MARKER);
+        assert!(marker.is_file());
+
+        // Simulate user clearing WebsiteData completely.
+        fs::remove_dir_all(webkit_data(home.path(), NEW)).unwrap();
+        assert_eq!(
+            migrate_macos_stores(home.path(), &LEGACY_IDENTIFIERS, NEW).unwrap(),
+            Outcome::NewStoreInUse
+        );
+        assert!(!webkit_data(home.path(), NEW).exists());
+    }
+
+    #[test]
+    fn recovers_pre_migrate_backup_after_interrupted_swap() {
+        let home = tempfile::tempdir().unwrap();
+        seed_macos_store(home.path(), OLD_V2, "old");
+        let backup = home
+            .path()
+            .join("Library/WebKit")
+            .join(NEW)
+            .join("WebsiteData.pre-migrate-backup");
+        write(
+            &backup.join("Default/h1/h1/LocalStorage/localstorage.sqlite3"),
+            "recovered-new",
+        );
+
+        assert_eq!(
+            migrate_macos_stores(home.path(), &LEGACY_IDENTIFIERS, NEW).unwrap(),
+            Outcome::NewStoreInUse
+        );
+        assert_eq!(
+            fs::read_to_string(
+                webkit_data(home.path(), NEW)
+                    .join("Default/h1/h1/LocalStorage/localstorage.sqlite3")
+            )
+            .unwrap(),
+            "recovered-new"
+        );
+        assert!(!backup.exists());
     }
 }

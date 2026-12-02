@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -6,6 +6,20 @@ import { appVersion } from "./app-version.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN = path.join(ROOT, "plugins", "waylode");
+const EXPECTED_SKILLS = [
+  "a2a",
+  "collisions",
+  "commit-and-merge",
+  "insights",
+  "load",
+  "merge-prs",
+  "merge-train",
+  "parallel-tasks",
+  "tasks",
+  "terminal",
+  "worktrees",
+  "wrap-up",
+];
 
 function readJson(file: string): Record<string, unknown> {
   return JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
@@ -30,7 +44,7 @@ describe("native Codex plugin package", () => {
     expect(manifest.mcpServers).toBe("./.mcp.json");
   });
 
-  it("declares one portable stdio server and exposes the shared skills", () => {
+  it("declares one portable stdio server and exposes all 12 shared skills", () => {
     const mcp = readJson(path.join(PLUGIN, ".mcp.json"));
     expect(mcp).toEqual({
       mcpServers: {
@@ -40,11 +54,43 @@ describe("native Codex plugin package", () => {
         },
       },
     });
-    expect(existsSync(path.join(PLUGIN, "skills", "insights", "SKILL.md"))).toBe(true);
-    expect(existsSync(path.join(PLUGIN, "skills", "collisions", "SKILL.md"))).toBe(true);
-    expect(existsSync(path.join(PLUGIN, "skills", "tasks", "SKILL.md"))).toBe(true);
-    expect(existsSync(path.join(PLUGIN, "skills", "terminal", "SKILL.md"))).toBe(true);
-    expect(existsSync(path.join(PLUGIN, "skills", "load", "SKILL.md"))).toBe(true);
+    const skillsDir = path.join(PLUGIN, "skills");
+    const actualSkills = readdirSync(skillsDir)
+      .filter((name) => statSync(path.join(skillsDir, name)).isDirectory())
+      .sort();
+    expect(actualSkills).toEqual(EXPECTED_SKILLS);
+    for (const skill of EXPECTED_SKILLS) {
+      const skillPath = path.join(skillsDir, skill, "SKILL.md");
+      expect(existsSync(skillPath), `${skill}/SKILL.md exists`).toBe(true);
+      const body = readFileSync(skillPath, "utf8");
+      expect(body, `${skill} frontmatter`).toMatch(new RegExp(`^---\\n[\\s\\S]*?^name:\\s+${skill}$`, "m"));
+      expect(body, `${skill} agent-plugins metadata`).toMatch(/agent-plugins:\s*"1\.0\.0"/);
+    }
+  });
+});
+
+describe("Codex peer-inbox push delivery", () => {
+  // Source: https://developers.openai.com/codex/hooks. An enabled plugin's
+  // bundled hooks come from `hooks/hooks.json` (or the manifest's `hooks`
+  // path), use Claude's event schema, and `SessionStart`, `UserPromptSubmit`
+  // and `Stop` can add context. This package's shared hooks file already speaks
+  // that format, so the manifest names it rather than relying on the default.
+  const hooksFile = path.join(PLUGIN, "hooks", "hooks.json");
+  type Entry = { hooks: Array<{ command: string }> };
+  const events = () => (readJson(hooksFile).hooks as Record<string, Entry[]>);
+  const commands = (event: string) => events()[event].flatMap((entry) => entry.hooks.map((hook) => hook.command));
+
+  it("names the shared hooks file in the manifest", () => {
+    const manifest = readJson(path.join(PLUGIN, ".codex-plugin", "plugin.json"));
+    expect(manifest.hooks).toBe("./hooks/hooks.json");
+    expect(existsSync(path.resolve(PLUGIN, String(manifest.hooks)))).toBe(true);
+  });
+
+  it("delivers peer messages when a session starts, on each prompt, and after tool calls", () => {
+    for (const event of ["SessionStart", "UserPromptSubmit", "PostToolUse"]) {
+      expect(commands(event), event).toContain("waylode-hook peer-inbox");
+    }
+    expect(commands("Stop")).toContain("waylode-hook deliver");
   });
 });
 

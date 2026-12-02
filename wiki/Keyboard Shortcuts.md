@@ -22,6 +22,7 @@ macOS listed first; Windows / Linux in the second column.
 | View | macOS | Windows / Linux |
 | --- | --- | --- |
 | Work | `F10` | `F10` |
+| Mavi | `⌥⌘4` | `Ctrl+Shift+4` |
 | Code | `⌥⌘1` | `Ctrl+Shift+1` |
 | History | `⌥⌘2` | `Ctrl+Shift+2` |
 | Insights | `⌥⌘3` | `Ctrl+Shift+3` |

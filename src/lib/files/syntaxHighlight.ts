@@ -144,9 +144,6 @@ export type LineCarry =
   | null
   | { kind: "block"; close: string; type: "comment" | "string" };
 
-/** A carry-free start; exported so callers can be explicit about line one. */
-export const NO_CARRY: LineCarry = null;
-
 export interface TokenizedLine {
   tokens: SyntaxToken[];
   /** State to hand the NEXT line. */

@@ -246,6 +246,10 @@ fn the_mac_sign_in_is_a_confirmed_grant_that_only_a_valid_approval_can_hold() {
                 "the risk is stated: {body}"
             );
             assert!(
+                body.contains("app-owned") && !body.contains("without a prompt"),
+                "the Mac copy is the app-owned item, which another process cannot read silently: {body}"
+            );
+            assert!(
                 !body.contains("hidden") && body.contains("not a guarantee"),
                 "the scrub is not oversold: {body}"
             );

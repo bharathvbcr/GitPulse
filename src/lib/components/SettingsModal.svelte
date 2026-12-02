@@ -2,7 +2,10 @@
   import { tick, untrack } from "svelte";
   import { fade, scale } from "svelte/transition";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
-  import { interfaceStore } from "../stores/interfaceStore";
+  import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
+  import LazyMount from "./LazyMount.svelte";
+  import { REGISTERED_VIEWS } from "../views/viewRegistry";
+  import type { GlobalSurfaceName } from "../features/catalog";
   import {
     backdropFade,
     backdropFadeOut,
@@ -19,11 +22,13 @@
     Palette,
     PanelsTopLeft,
     Eye,
+    ToggleRight,
     GitBranch,
     FileCode,
     FlaskConical,
     RefreshCw,
     Plug,
+    Lock,
     Copy,
     Check,
     AlertTriangle,
@@ -31,13 +36,32 @@
     Search,
     Keyboard,
     X,
+    Puzzle,
+    SquareTerminal,
+    Sliders,
+    ArrowUp,
+    ArrowDown,
+    EyeOff,
+    Moon,
   } from "@lucide/svelte";
+
+  const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
+  const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
+  const loadProfilesSection = () => import("./settings/ProfilesSettingsSection.svelte");
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
   import { copyText } from "../desktop/clipboard";
+  import { APP_VERSION } from "../diagnostics/diagnostics";
   import {
     checkForAppUpdate,
+    describeInstallGuidance,
     describeUpdateCheck,
+    formatChecksumsCommand,
+    isBetaVersion,
+    isDismissed,
+    lastUpdateCheck,
+    updateCheckInFlight,
+    type UpdateCheck,
     type UpdateStatus,
   } from "../updates/updateCheck";
   import { openExternal } from "../desktop/openExternal";
@@ -47,9 +71,21 @@
   import { productTour } from "../tools/productTour";
   import {
     SETTINGS_SECTIONS,
+    isSettingsSectionId,
     type SettingsSectionId,
   } from "../ui/settingsSections";
-  import { matchSettings, unsupportedSettingIds } from "../ui/settingsCatalog";
+  import {
+    matchSettings,
+    unsupportedSettingIds,
+    SECTION_RESET_FIELDS,
+    isSectionModified,
+  } from "../ui/settingsCatalog";
+  import {
+    groupTooltip,
+    sectionTooltip,
+    visibleGroups,
+    type VisibleGroup,
+  } from "../ui/settingsGroups";
   import { hostPlatform } from "../stores/platformStore";
   import { escapeClearsSearch, isDialogEscape } from "../keyboard/dialogEscape";
   import {
@@ -75,7 +111,10 @@
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import AppearanceSettings from "./AppearanceSettings.svelte";
+  import FeatureSettings from "./FeatureSettings.svelte";
+  import PermissionsSettings from "./PermissionsSettings.svelte";
   import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
+  import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
   import ManviConnection from "./ManviConnection.svelte";
   import LocalModelServers from "./LocalModelServers.svelte";
   import ManviStewardSettings from "./ManviStewardSettings.svelte";
@@ -92,6 +131,7 @@
   import AgentConnectPanel from "./AgentConnectPanel.svelte";
   import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
+  import IsolationSettingsSection from "./IsolationSettingsSection.svelte";
   import LappiSettings from "./LappiSettings.svelte";
   import HostLoadSetting from "./HostLoadSetting.svelte";
   import IdleMemorySetting from "./IdleMemorySetting.svelte";
@@ -116,7 +156,6 @@
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
-  import LazyMount from "./LazyMount.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
   let workspaceImporterOpen = $state(false);
@@ -124,18 +163,21 @@
   $effect(() => {
     if (workspaceImporterOpen) workspaceImporterMounted = true;
   });
+  import AwakeSettings from "./AwakeSettings.svelte";
 
   let {
     isOpen = false,
+    requestedSection = null,
     onClose,
   }: {
     isOpen?: boolean;
+    requestedSection?: SettingsSectionId | null;
     onClose?: () => void;
   } = $props();
 
   // Identifiers that are data, not copy: the first agent tool to try, and the
   // two CLIs the install ladder manages.
-  const FIRST_AGENT_TOOL = "gitpulse_insights";
+  const FIRST_AGENT_TOOL = "waylode_insights";
   // Backend setting keys the two limit rows write; `AgentLimitSetting` owns the IPC.
   const LIMIT_FIELDS = { liveRuns: "max_live_runs", terminalSessions: "max_terminal_sessions" } as const;
   // The catalog ids of the host-load input rows, one per governor input.
@@ -154,6 +196,26 @@
   const CLI_NAMES = { codeMap: "devmap", policy: "manvi" } as const;
 
   let activeSection = $state<SettingsSectionId>("appearance");
+
+  $effect(() => {
+    const onOpenSettings = (event: Event) => {
+      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
+      if (!isSettingsSectionId(section)) return;
+      query = "";
+      activeSection = section;
+    };
+    window.addEventListener("waylode:open-settings", onOpenSettings);
+    return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
+  });
+
+  $effect(() => {
+    if (isOpen && requestedSection && isSettingsSectionId(requestedSection)) {
+      untrack(() => {
+        query = "";
+        activeSection = requestedSection;
+      });
+    }
+  });
   let themePreference = $state<ThemePreference>(themeStore.preference());
   // Only the very first open shows "Checking…"; later opens keep the last known
   // state while the read-back runs, so the toggle does not blink disabled.
@@ -212,7 +274,10 @@
   // grouping alone finds one: knowing that "wrap" lives under Diff & code
   // means already knowing the taxonomy. The catalog answers that instead.
   let query = $state("");
+  let modifiedOnly = $state(false);
+  let peekPreview = $state(false);
   let railEl = $state<HTMLElement>();
+  let searchInputEl = $state<HTMLInputElement>();
 
   // Settings whose implementing code does not exist on this host. Excluded from
   // the catalog search too, so typing "dock" on Windows cannot open a section
@@ -290,7 +355,11 @@
   const filter = $derived(matchSettings(query, unsupported));
   const matchedSettings = $derived(new Set(filter.settings));
   const railSections = $derived(
-    SETTINGS_SECTIONS.filter((entry) => filter.sections.includes(entry.id)),
+    SETTINGS_SECTIONS.filter(
+      (entry) =>
+        filter.sections.includes(entry.id) &&
+        (!modifiedOnly || isSectionModified(entry.id, $interfaceStore)),
+    ),
   );
   const noMatches = $derived(!filter.all && railSections.length === 0);
 
@@ -308,6 +377,17 @@
    * holds is hidden, so a search never leaves an empty card behind.
    */
   const any = (ids: readonly string[]): boolean => ids.some(shown);
+
+  /**
+   * What each page holds, by group, after the filter and host support: the
+   * pills across the top of a page and the lines of its rail tooltip. A long
+   * page told the reader what was on it only by being scrolled through.
+   */
+  const groupsBySection = $derived(
+    new Map(SETTINGS_SECTIONS.map((entry) => [entry.id, visibleGroups(entry.id, shown)])),
+  );
+  /** The open page's groups, for the pill bar; none while nothing matches. */
+  const activeGroups = $derived(noMatches ? [] : (groupsBySection.get(activeSection) ?? []));
 
   // A filter that leaves the open panel behind would show an empty pane and
   // read as "no results" while results sit one category away.
@@ -361,6 +441,22 @@
     }
   }
 
+  /**
+   * Brings a card to the top of the panel, holds it there while the panel
+   * settles, moves focus onto it and flashes it. The one path for every jump
+   * inside Settings: Manvi deep links and the page's group pills.
+   */
+  function revealCard(card: HTMLElement) {
+    card.scrollIntoView({ block: "start" });
+    keepAligned(card);
+    // Keyboard users land where the scroll did.
+    card.focus({ preventScroll: true });
+    clearFlash();
+    card.classList.add("gp-focus-flash");
+    flashed = card;
+    flashTimer = window.setTimeout(clearFlash, 1600);
+  }
+
   async function revealManviFocus(id: ManviFocusId) {
     const destination = MANVI_FOCUS_TARGETS[id].destination;
     if (destination.kind !== "settings") return;
@@ -368,17 +464,110 @@
     query = "";
     activeSection = destination.section;
     await tick();
+    // The card carries tabindex="-1", so it can take the focus.
     const card = document.getElementById(manviSectionId(id));
-    if (!card) return;
-    card.scrollIntoView({ block: "start" });
-    keepAligned(card);
-    // The card carries tabindex="-1": keyboard users land where the scroll did.
-    card.focus({ preventScroll: true });
-    clearFlash();
-    card.classList.add("gp-focus-flash");
-    flashed = card;
-    flashTimer = window.setTimeout(clearFlash, 1600);
+    if (card) revealCard(card);
   }
+
+  /**
+   * The card holding a group's first visible setting: what its pill jumps to,
+   * and what the scroll position is measured against.
+   *
+   * The card rather than the row, so the group's heading is in view too. The
+   * row is looked up by its dataset rather than by an attribute selector, and
+   * the card search stops at the panel: the dialog itself is a `gp-card`.
+   */
+  function groupTarget(section: SettingsSectionId, group: VisibleGroup): HTMLElement | null {
+    const panelEl = document.getElementById(`settings-panel-${section}`);
+    const first = group.settings[0]?.id;
+    if (!panelEl || !first) return null;
+    const row = Array.from(panelEl.querySelectorAll<HTMLElement>("[data-setting]")).find(
+      (el) => el.dataset.setting === first,
+    );
+    if (!row) return null;
+    const card = row.closest<HTMLElement>(".gp-card");
+    return card && card !== panelEl && panelEl.contains(card) ? card : row;
+  }
+
+  /** A group pill: bring its card to the top, and mark the pill current. */
+  function jumpToGroup(section: SettingsSectionId, group: VisibleGroup) {
+    const target = groupTarget(section, group);
+    if (!target) return;
+    // A programmatic focus target only, never a tab stop.
+    if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+    // The reader picked this group: it stays current until they scroll by
+    // hand, even where the page cannot scroll it all the way to the top.
+    currentGroup = group.label;
+    spyHeld = true;
+    revealCard(target);
+  }
+
+  // --- where the reader is -------------------------------------------------
+  let bodyEl = $state<HTMLElement>();
+  /** Label of the group under the top of the view; its pill reads as current. */
+  let currentGroup = $state<string | null>(null);
+  /** Set by a pill click, cleared by the reader's own scroll gesture. */
+  let spyHeld = false;
+  /** How far below the scroller's top edge a card may start and still be "here". */
+  const SPY_OFFSET_PX = 48;
+  const SPY_RELEASE_EVENTS = ["wheel", "touchstart", "keydown", "pointerdown"] as const;
+
+  /**
+   * Marks the last group whose card starts at or above the top of the view,
+   * or the last group of all once the page is scrolled to its end (a short
+   * final card can never reach the top).
+   */
+  function syncCurrentGroup() {
+    if (spyHeld) return;
+    const body = bodyEl;
+    const groups = activeGroups;
+    if (!body || groups.length < 2) {
+      currentGroup = null;
+      return;
+    }
+    const top = body.getBoundingClientRect().top + SPY_OFFSET_PX;
+    const atEnd = body.scrollTop > 0 && body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
+    let next = groups[0].label;
+    for (const group of groups) {
+      const target = groupTarget(activeSection, group);
+      if (!target) continue;
+      if (atEnd || target.getBoundingClientRect().top <= top) next = group.label;
+    }
+    currentGroup = next;
+  }
+
+  $effect(() => {
+    const body = bodyEl;
+    if (!body) return;
+    let frame = 0;
+    const onScroll = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        syncCurrentGroup();
+      });
+    };
+    const release = () => {
+      spyHeld = false;
+    };
+    body.addEventListener("scroll", onScroll, { passive: true });
+    for (const event of SPY_RELEASE_EVENTS) body.addEventListener(event, release, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      body.removeEventListener("scroll", onScroll);
+      for (const event of SPY_RELEASE_EVENTS) body.removeEventListener(event, release);
+    };
+  });
+
+  // A new page, or a search that changes the page's groups, re-reads the
+  // position once the panel has rendered.
+  $effect(() => {
+    void activeSection;
+    void activeGroups;
+    if (!isOpen) return;
+    spyHeld = false;
+    void tick().then(syncCurrentGroup);
+  });
 
   $effect(() => {
     // Reading the store is what re-runs this for a request that arrives later.
@@ -461,16 +650,58 @@
     railEl?.querySelector<HTMLElement>(`#settings-tab-${railSections[next].id}`)?.focus();
   }
 
-  /** Result of the most recent manual check; null until one is pressed. */
-  let updateStatus = $state<UpdateStatus | null>(null);
-  let updateUrl = $state("");
+  /** Result of the most recent manual check; null until one is pressed or synced. */
+  let manualUpdateResult = $state<UpdateCheck | null>(null);
+  let updateOpenError = $state<string | null>(null);
   let checkingUpdate = $state(false);
+  let updateBusy = $derived(checkingUpdate || $updateCheckInFlight);
+  let activeUpdateChannel = $derived($interfaceStore.includeBetaUpdates ? "beta" : "stable");
+  let displayedUpdate = $derived.by(() => {
+    const candidate = manualUpdateResult ?? $lastUpdateCheck;
+    if (!candidate) return null;
+    if (candidate.channel && candidate.channel !== activeUpdateChannel) return null;
+    return candidate;
+  });
+  let updateStatus = $derived<UpdateStatus | null>(
+    displayedUpdate ? describeUpdateCheck(displayedUpdate) : null,
+  );
+  let updateUrl = $derived(displayedUpdate?.releaseUrl ?? "");
+  let installGuidance = $derived(
+    displayedUpdate ? describeInstallGuidance(displayedUpdate) : null,
+  );
+  let checksumsCommand = $derived(
+    displayedUpdate ? formatChecksumsCommand(displayedUpdate, $hostPlatform.os) : null,
+  );
+  let updateAlreadySkipped = $derived(
+    displayedUpdate
+      ? isDismissed(displayedUpdate, $interfaceStore.dismissedUpdateVersion)
+      : false,
+  );
+  let installedBuildChannel = $derived(isBetaVersion(APP_VERSION) ? "beta" : "stable");
+  let lastCheckedLabel = $derived(
+    $interfaceStore.lastUpdateCheckAt > 0
+      ? new Date($interfaceStore.lastUpdateCheckAt).toLocaleString()
+      : "Never",
+  );
   let mcpInfo = $state<McpInfo | null>(null);
   let mcpError = $state<string | null>(null);
   let mcpCopied = $state("");
   let mcpCopyTimer: ReturnType<typeof setTimeout> | undefined;
 
   let hiddenViews = $derived($interfaceStore.hiddenViews);
+
+  $effect(() => {
+    // Clearing stale manual status whenever the user switches release channels.
+    void activeUpdateChannel;
+    manualUpdateResult = null;
+    updateOpenError = null;
+  });
+
+  $effect(() => {
+    // Clear any prior external-open error when a new update result lands.
+    void displayedUpdate;
+    updateOpenError = null;
+  });
 
   $effect(() => {
     if (!isOpen) return;
@@ -503,32 +734,45 @@
     }
   }
 
+  function buildHostMcpConfig(host: "cursor" | "antigravity" | "opencode", binaryPath: string): string {
+    if (!binaryPath) return "";
+    if (host === "opencode") {
+      return `${JSON.stringify({ mcp: { waylode: { type: "local", command: [binaryPath] } } }, null, 2)}\n`;
+    }
+    return `${JSON.stringify({ mcpServers: { waylode: { type: "stdio", command: binaryPath } } }, null, 2)}\n`;
+  }
+
   async function runManualUpdateCheck() {
-    if (checkingUpdate) return;
+    if (updateBusy) return;
+    const expectedChannel = activeUpdateChannel;
     checkingUpdate = true;
-    updateStatus = null;
+    manualUpdateResult = null;
+    updateOpenError = null;
     try {
-      const result = await checkForAppUpdate();
-      updateStatus = describeUpdateCheck(result);
-      // Only offer the link when the check actually ran; a failed check has
-      // nothing to point at beyond the generic releases page.
-      updateUrl = result.checked ? result.releaseUrl : "";
-      if (result.checked && result.updateAvailable) {
-        // A version the user has now seen here should not also nag on the
-        // next launch.
-        interfaceStore.dismissUpdateVersion(result.latestVersion);
+      const result = await checkForAppUpdate({ manual: true });
+      if (activeUpdateChannel !== expectedChannel) return;
+      manualUpdateResult = result;
+      if (result.checked) {
+        interfaceStore.markUpdateChecked(Date.now());
       }
     } finally {
       checkingUpdate = false;
     }
   }
 
-  async function openReleasePage() {
+  async function openExternalUrl(url: string) {
+    if (!url) return;
+    updateOpenError = null;
     try {
-      await openExternal(updateUrl);
+      await openExternal(url);
     } catch (error) {
-      updateStatus = { kind: "failed", message: formatError(error) };
+      updateOpenError = formatError(error);
     }
+  }
+
+  function skipAvailableUpdate() {
+    if (!displayedUpdate?.checked || !displayedUpdate.updateAvailable) return;
+    interfaceStore.dismissUpdateVersion(displayedUpdate.latestVersion);
   }
 
   /**
@@ -543,7 +787,7 @@
       confirmLabel: "Restore defaults",
     });
     if (!confirmed) return;
-    interfaceStore.reset();
+    interfaceStore.restoreUserDefaults();
     setTheme("system");
   }
 
@@ -551,14 +795,49 @@
     appearance: Palette,
     layout: PanelsTopLeft,
     views: Eye,
+    features: ToggleRight,
+    mods: Puzzle,
+    terminal: SquareTerminal,
+    profiles: Sliders,
     graph: GitBranch,
     diff: FileCode,
     analysis: FlaskConical,
     keybindings: Keyboard,
     agents: Plug,
+    permissions: Lock,
     hygiene: ShieldCheck,
+    awake: Moon,
     updates: RefreshCw,
   };
+
+  const SIDEBAR_SIDE_OPTIONS = [
+    { value: "left" as const, label: "Left", title: "Dock sidebar on the left edge" },
+    { value: "right" as const, label: "Right", title: "Dock sidebar on the right edge" },
+  ];
+
+  const STATUS_WIDGET_LABELS: readonly { id: StatusBarWidgetId; label: string }[] = [
+    { id: "language", label: "Language bar" },
+    { id: "cadence", label: "Commit cadence" },
+    { id: "host_load", label: "Host load meter" },
+    { id: "manvi", label: "Manvi badge" },
+    { id: "palette", label: "Palette button" },
+    { id: "shortcuts", label: "Shortcuts button" },
+  ];
+
+  const SURFACE_VISIBILITY_OPTIONS: readonly { id: GlobalSurfaceName; label: string }[] = [
+    { id: "fleet", label: "Fleet" },
+    { id: "agents", label: "Agents" },
+    { id: "tasks", label: "Tasks" },
+  ];
+
+  function moveViewOrder(index: number, delta: -1 | 1) {
+    const order = [...$interfaceStore.viewOrder];
+    const target = index + delta;
+    if (target < 0 || target >= order.length) return;
+    const [moved] = order.splice(index, 1);
+    order.splice(target, 0, moved);
+    interfaceStore.setViewOrder(order);
+  }
 
   const GRAPH_WIDTH_OPTIONS: readonly { value: GraphWidthMode; label: string; title: string }[] = [
     { value: "balanced", label: "Balanced", title: "Balanced width keeps commit messages prominent" },
@@ -655,17 +934,25 @@
     aria-labelledby="settings-modal-title"
     tabindex="-1"
     onclick={(e) => e.target === e.currentTarget && onClose?.()}
-    onkeydown={(e) => isDialogEscape(e) && onClose?.()}
+    onkeydown={(e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchInputEl?.focus();
+        searchInputEl?.select();
+        return;
+      }
+      return isDialogEscape(e) && onClose?.();
+    }}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
+    class="gp-scrim {peekPreview ? 'bg-black/5' : 'bg-black/40'} flex items-center justify-center p-4 select-none gp-gpu transition-colors"
     style="z-index: {LAYERS.MODAL}"
   >
     <div
       use:trapFocus
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
-      class="w-full max-w-5xl h-184 max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
+      class="w-full max-w-5xl h-184 max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu transition-opacity {peekPreview ? 'opacity-25 hover:opacity-95' : ''}"
     >
       <div class="px-6 pt-5 pb-4 flex items-center justify-between gap-4 shrink-0">
         <div
@@ -676,39 +963,71 @@
           <span>Settings</span>
         </div>
 
-        <!-- Search narrows the rail AND the rows inside each panel, so a hit
-             is visible without hunting down the category it landed in. -->
-        <div class="relative min-w-0 flex-1 max-w-72">
-          <Search
-            size={13}
-            class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
-          />
-          <input
-            type="search"
-            bind:value={query}
-            onkeydown={(e) => {
-              // Escape with text in the field clears it; the dialog stays open.
-              // On an empty field it bubbles up and closes Settings.
-              if (escapeClearsSearch(e, query)) {
-                e.preventDefault();
-                e.stopPropagation();
-                query = "";
-              }
-            }}
-            placeholder="Search settings"
-            aria-label="Search settings"
-            class="w-full rounded-lg border border-edge bg-surfaceHover/40 py-1.5 pl-8 pr-7 text-xs text-textPrimary placeholder:text-textMuted focus:border-(--field-focus-edge) focus:outline-hidden"
-          />
-          {#if query}
-            <button
-              type="button"
-              onclick={() => (query = "")}
-              aria-label="Clear settings search"
-              class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-textMuted hover:text-textPrimary"
-            >
-              <X size={12} />
-            </button>
-          {/if}
+        <div class="flex items-center gap-2 flex-1 justify-end min-w-0">
+          <!-- Search narrows the rail AND the rows inside each panel, so a hit
+               is visible without hunting down the category it landed in. -->
+          <div class="relative min-w-0 flex-1 max-w-64">
+            <Search
+              size={13}
+              class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
+            />
+            <input
+              bind:this={searchInputEl}
+              type="search"
+              bind:value={query}
+              onkeydown={(e) => {
+                // Escape with text in the field clears it; the dialog stays open.
+                // On an empty field it bubbles up and closes Settings.
+                if (escapeClearsSearch(e, query)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  query = "";
+                }
+              }}
+              placeholder={`Search settings ${shortcutTextLabel("(⌘F)", $hostPlatform.os)}`}
+              aria-label="Search settings"
+              class="w-full rounded-lg border border-edge bg-surfaceHover/40 py-1.5 pl-8 pr-7 text-xs text-textPrimary placeholder:text-textMuted focus:border-(--field-focus-edge) focus:outline-hidden"
+            />
+            {#if query}
+              <button
+                type="button"
+                onclick={() => (query = "")}
+                aria-label="Clear settings search"
+                class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-textMuted hover:text-textPrimary"
+              >
+                <X size={12} />
+              </button>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="gp-btn {modifiedOnly ? 'border-accent text-accent' : ''}"
+            data-size="sm"
+            aria-pressed={modifiedOnly}
+            title="Show only sections modified from defaults"
+            onclick={() => (modifiedOnly = !modifiedOnly)}
+          >
+            Modified
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn {peekPreview ? 'text-accent' : ''}"
+            data-size="sm"
+            aria-pressed={peekPreview}
+            title="Peek workspace & wallpaper behind Settings"
+            onclick={() => (peekPreview = !peekPreview)}
+          >
+            {#if peekPreview}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            aria-label="Close settings"
+            onclick={onClose}
+          >
+            <X size={15} />
+          </button>
         </div>
       </div>
 
@@ -725,6 +1044,7 @@
           {#each railSections as entry (entry.id)}
             {@const Icon = SECTION_ICONS[entry.id]}
             {@const active = activeSection === entry.id}
+            {@const modified = isSectionModified(entry.id, $interfaceStore)}
             <button
               type="button"
               role="tab"
@@ -734,12 +1054,16 @@
               tabindex={active ? 0 : -1}
               onclick={() => (activeSection = entry.id)}
               onkeydown={onRailKeydown}
+              title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
               class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
                 ? 'bg-surface text-accent font-semibold shadow-xs'
                 : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
             >
               <Icon size={14} class="shrink-0" />
-              <span class="truncate">{entry.label}</span>
+              <span class="truncate flex-1">{entry.label}</span>
+              {#if modified}
+                <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
+              {/if}
             </button>
           {/each}
           {#if noMatches}
@@ -749,7 +1073,34 @@
           {/if}
         </div>
 
-        <div class="min-h-0 flex-1 overflow-y-auto min-w-0 px-8 pt-6 pb-8 scroll-py-8" data-dialog-body use:scrollEdgeFade>
+        <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+        <!-- What the open page holds, outside the scroller so it stays in view
+             (a sticky bar would sit under the scroller's edge fade). The pill
+             for the group under the top of the view is marked current. One
+             group alone is the whole page, so it gets no bar. -->
+        {#if activeGroups.length > 1}
+          <nav
+            aria-label="On this page"
+            class="shrink-0 px-8 pt-4 pb-1 flex flex-wrap items-center gap-1.5"
+            data-settings-groups={activeSection}
+          >
+            {#each activeGroups as group (group.label)}
+              {@const current = currentGroup === group.label}
+              <button
+                type="button"
+                class="gp-chip cursor-pointer {current ? '' : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'}"
+                data-kind="label"
+                data-tone={current ? "accent" : undefined}
+                aria-current={current ? "true" : undefined}
+                title={groupTooltip(group)}
+                onclick={() => jumpToGroup(activeSection, group)}
+              >
+                <span class="truncate">{group.label}</span>
+              </button>
+            {/each}
+          </nav>
+        {/if}
+        <div bind:this={bodyEl} class="min-h-0 flex-1 overflow-y-auto min-w-0 px-8 pt-6 pb-8 scroll-py-8" data-dialog-body use:scrollEdgeFade>
           {#if noMatches}
             <p class="text-textMuted text-meta" role="status">
               Nothing on this page matches <span class="text-textPrimary">“{query}”</span>.
@@ -763,8 +1114,23 @@
               aria-labelledby="settings-tab-{entry.id}"
               hidden={noMatches || activeSection !== entry.id}
             >
-              <h2 class="gp-surface-title">{entry.label}</h2>
-              <p class="text-textMuted text-xs mt-1 mb-6">{entry.summary}</p>
+              <div class="flex items-start justify-between gap-4 mb-6">
+                <div>
+                  <h2 class="gp-surface-title">{entry.label}</h2>
+                  <p class="text-textMuted text-xs mt-1">{entry.summary}</p>
+                </div>
+                {#if SECTION_RESET_FIELDS[entry.id] && isSectionModified(entry.id, $interfaceStore)}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    onclick={() => interfaceStore.resetSection(SECTION_RESET_FIELDS[entry.id]!)}
+                  >
+                    <RotateCcw size={11} />
+                    <span>Reset section</span>
+                  </button>
+                {/if}
+              </div>
 
               {#if entry.id === "appearance"}
                 <AppearanceSettings
@@ -963,9 +1329,51 @@
                       />
                     </div>
                   </section>
+
+                  <section
+                    class="gp-card p-4 flex flex-col gap-3"
+                    hidden={!shown("workspace-chrome")}
+                  >
+                    <h3 class="gp-label">Workspace frame &amp; status bar widgets</h3>
+                    <div data-setting="workspace-chrome" hidden={!shown("workspace-chrome")} class="flex flex-col gap-3">
+                      <div class="flex items-center justify-between gap-4">
+                        <div>
+                          <div class="text-xs font-medium text-textPrimary">Sidebar placement</div>
+                          <p class="text-micro text-textMuted">Dock the primary sidebar on the left or right side.</p>
+                        </div>
+                        <SettingSegment
+                          ariaLabel="Sidebar placement"
+                          options={SIDEBAR_SIDE_OPTIONS}
+                          value={$interfaceStore.sidebarSide}
+                          onselect={(side) => interfaceStore.setSidebarSide(side)}
+                        />
+                      </div>
+                      <SettingToggle
+                        label="Zen focus mode"
+                        description={`Hide header, sidebar, and status bar chrome for focused code or diff reading ${shortcutTextLabel("(⌥⇧Z)", $hostPlatform.os)}.`}
+                        ariaLabel="Toggle Zen focus mode"
+                        checked={$interfaceStore.zenMode}
+                        onchange={(next) => interfaceStore.setZenMode(next)}
+                      />
+                      <div>
+                        <div class="text-textPrimary text-meta font-medium mb-1.5">Status bar widgets</div>
+                        <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1">
+                          {#each STATUS_WIDGET_LABELS as w (w.id)}
+                            <Checkbox
+                              label={w.label}
+                              ariaLabel="Show {w.label} in status bar"
+                              checked={$interfaceStore.statusBarWidgets[w.id]}
+                              onchange={(next) => interfaceStore.setStatusBarWidget(w.id, next)}
+                            />
+                          {/each}
+                        </div>
+                      </div>
+                    </div>
+                  </section>
                 </div>
               {:else if entry.id === "views"}
-                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility">
+                <div class="flex flex-col gap-4">
+                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility" hidden={!shown("view-visibility")}>
                   <p class="text-textMuted text-micro leading-relaxed">
                     Unchecking a view removes it from the header only. It stays reachable from
                     the command palette ({shortcutTextLabel("⌘K", $hostPlatform.os)}) and the View menu, the view you are currently in
@@ -978,11 +1386,11 @@
                        be describing a distinction that no longer exists. -->
                   <div class="grid grid-cols-2 gap-x-6 gap-y-1">
                     {#each VIEW_NAV as item (item.id)}
-                      {@const shown = !hiddenViews.includes(item.id)}
+                      {@const isShown = !hiddenViews.includes(item.id)}
                       <Checkbox
                         label={item.label}
                         ariaLabel="Show {item.label} in the header"
-                        checked={shown}
+                        checked={isShown}
                         onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
                       />
                     {/each}
@@ -1002,6 +1410,119 @@
                     >
                       Show all
                     </button>
+                  </div>
+                </div>
+                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-sections" hidden={!shown("view-sections")}>
+                  <div>
+                    <h3 class="gp-label mb-1">Header view order</h3>
+                    <div class="flex flex-col gap-1">
+                      {#each $interfaceStore.viewOrder as tab, idx (tab)}
+                        {@const label = VIEW_NAV.find((v) => v.id === tab)?.label ?? tab}
+                        <div class="flex items-center justify-between py-1 px-2 rounded-lg bg-background/40 border border-edge">
+                          <span class="text-xs text-textPrimary">{label}</span>
+                          <div class="flex items-center gap-1">
+                            <button type="button" class="gp-icon-btn" disabled={idx === 0} onclick={() => moveViewOrder(idx, -1)} aria-label="Move {label} earlier">
+                              <ArrowUp size={12} />
+                            </button>
+                            <button type="button" class="gp-icon-btn" disabled={idx === $interfaceStore.viewOrder.length - 1} onclick={() => moveViewOrder(idx, 1)} aria-label="Move {label} later">
+                              <ArrowDown size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  </div>
+                  <div>
+                    <h3 class="gp-label mb-1">Global surfaces in header</h3>
+                    <div class="grid grid-cols-3 gap-2">
+                      {#each SURFACE_VISIBILITY_OPTIONS as surf (surf.id)}
+                        <Checkbox
+                          label={surf.label}
+                          ariaLabel="Show {surf.label} in header"
+                          checked={!$interfaceStore.hiddenSurfaces.includes(surf.id)}
+                          onchange={(picked) => interfaceStore.setSurfaceHidden(surf.id, !picked)}
+                        />
+                      {/each}
+                    </div>
+                  </div>
+                  <div>
+                    <div class="flex items-center justify-between mb-1">
+                      <h3 class="gp-label">Hidden view sections</h3>
+                      {#if $interfaceStore.hiddenSections.length > 0}
+                        <button type="button" class="gp-btn" data-size="sm" onclick={() => interfaceStore.showAllSections()}>Show all sections</button>
+                      {/if}
+                    </div>
+                    <div class="grid grid-cols-2 gap-x-6 gap-y-1">
+                      {#each Object.values(REGISTERED_VIEWS) as view (view.id)}
+                        {#each view.sections ?? [] as section (section.id)}
+                          {@const key = `${view.id}:${section.id}`}
+                          <Checkbox
+                            label="{view.label} → {section.label}"
+                            ariaLabel="Show {view.label} {section.label}"
+                            checked={!$interfaceStore.hiddenSections.includes(key)}
+                            onchange={(picked) => interfaceStore.setSectionHidden(view.id, section.id, !picked)}
+                          />
+                        {/each}
+                      {/each}
+                    </div>
+                  </div>
+                </div>
+                </div>
+              {:else if entry.id === "features"}
+                <div class="flex flex-col gap-4">
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
+                    <FeatureSettings group="views" />
+                  </div>
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-sections" hidden={!shown("features-sections")}>
+                    <FeatureSettings group="sections" />
+                  </div>
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-surfaces" hidden={!shown("features-surfaces")}>
+                    <FeatureSettings group="surfaces" />
+                  </div>
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-hide" hidden={!shown("features-hide")}>
+                    <FeatureSettings group="hide" />
+                  </div>
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-background" hidden={!shown("features-background")}>
+                    <FeatureSettings group="background" />
+                  </div>
+                </div>
+              {:else if entry.id === "mods"}
+                <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
+                  {#if isOpen && activeSection === "mods"}
+                    <LazyMount load={loadModsSection} name="Mods manager" />
+                  {/if}
+                </div>
+              {:else if entry.id === "terminal"}
+                <!-- One row per card, all from one lazily loaded chunk, so a
+                     search and a pill each land on the card they name. -->
+                <div class="flex flex-col gap-4">
+                  <div data-setting="terminal-dock" hidden={!shown("terminal-dock")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "dock" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="terminal-type" hidden={!shown("terminal-type")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "type" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="terminal-input" hidden={!shown("terminal-input")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "input" }} />
+                    {/if}
+                  </div>
+                </div>
+              {:else if entry.id === "profiles"}
+                <div class="flex flex-col gap-4">
+                  <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
+                    {#if isOpen && activeSection === "profiles"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>
+                    {#if isOpen && activeSection === "profiles"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
+                    {/if}
                   </div>
                 </div>
               {:else if entry.id === "graph"}
@@ -1211,6 +1732,14 @@
                     <AgentDefaultsSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-isolation"])}>
+                  <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
+                    <IsolationSettingsSection
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$repoStore.currentPath}
+                    />
+                  </div>
+                </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
@@ -1388,15 +1917,21 @@
                     <WatchScopeSetting />
                   </div>
                 </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
+                  <div data-setting="trusted-folders" hidden={!shown("trusted-folders")}>
+                    <TrustedFoldersSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin"])}>
                   <h3 class="gp-label">MCP plugin</h3>
                   <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
                     <p class="text-textMuted text-micro mb-2">
-                      Claude Code, Codex and Cursor connect through the Waylode plugin package, which
-                      ships a manifest for each. The one read and copied below is the Codex manifest
-                      (<code class="font-mono">.codex-plugin/plugin.json</code> +
-                      <code class="font-mono">.mcp.json</code>); all of them speak MCP 2026-07-28. The
-                      surface is read-only: it never checks out a branch or writes a file.
+                      Claude Code, Codex, Cursor, Antigravity, and OpenCode connect through the unified
+                      Waylode plugin package, which ships a manifest for each. The default copy below
+                      includes <code class="font-mono">.codex-plugin/plugin.json</code> +
+                      <code class="font-mono">.mcp.json</code> plus host configs; all of them speak
+                      MCP 2026-07-28. The Insights discovery surface is read-only by default (mutating
+                      tools require explicit invocation).
                     </p>
                     {#if mcpError}
                       <div
@@ -1423,7 +1958,7 @@
                               {/if}
                             </div>
                             <div class="text-textMuted text-micro font-mono break-all" data-testid="hook-binary-status">
-                              gitpulse-hook:
+                              waylode-hook:
                               {#if mcpInfo.hook_found}
                                 {mcpInfo.hook_path}
                               {:else}
@@ -1433,11 +1968,11 @@
                             {#if !mcpInfo.binary_on_path || !mcpInfo.hook_on_path}
                               <div class="text-warn text-micro mt-1" data-testid="path-status">
                                 {#if !mcpInfo.binary_on_path && !mcpInfo.hook_on_path}
-                                  <code class="font-mono">gitpulse-mcp</code> and <code class="font-mono">gitpulse-hook</code> are not on PATH, so the plugin's own manifests cannot start them.
+                                  <code class="font-mono">waylode-mcp</code> and <code class="font-mono">waylode-hook</code> are not on PATH, so the plugin's own manifests cannot start them.
                                 {:else if !mcpInfo.binary_on_path}
-                                  <code class="font-mono">gitpulse-mcp</code> is not on PATH, so the plugin's own manifest cannot start it.
+                                  <code class="font-mono">waylode-mcp</code> is not on PATH, so the plugin's own manifest cannot start it.
                                 {:else}
-                                  <code class="font-mono">gitpulse-hook</code> is not on PATH, so the plugin's own hooks cannot start it and the collision guard and command gate are off.
+                                  <code class="font-mono">waylode-hook</code> is not on PATH, so the plugin's own hooks cannot start it and the collision guard and command gate are off.
                                 {/if}
                                 Copy the manifests below instead: they name the binaries by absolute path.
                               </div>
@@ -1482,10 +2017,37 @@
                             {#if mcpCopied === "hooks"}<Check size={10} />{:else}<Copy size={10} />{/if}
                             hooks.json
                           </button>
+                          <button
+                            type="button"
+                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                            disabled={!mcpInfo.binary_found}
+                            onclick={() => void copyMcp("cursor", buildHostMcpConfig("cursor", mcpInfo?.binary_path ?? ""))}
+                          >
+                            {#if mcpCopied === "cursor"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                            Cursor mcp.json
+                          </button>
+                          <button
+                            type="button"
+                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                            disabled={!mcpInfo.binary_found}
+                            onclick={() => void copyMcp("antigravity", buildHostMcpConfig("antigravity", mcpInfo?.binary_path ?? ""))}
+                          >
+                            {#if mcpCopied === "antigravity"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                            Antigravity MCP config
+                          </button>
+                          <button
+                            type="button"
+                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                            disabled={!mcpInfo.binary_found}
+                            onclick={() => void copyMcp("opencode", buildHostMcpConfig("opencode", mcpInfo?.binary_path ?? ""))}
+                          >
+                            {#if mcpCopied === "opencode"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                            OpenCode opencode.json
+                          </button>
                         </div>
                         {#if mcpInfo.hooks_config_json}
                           <p class="text-micro text-textMuted" data-testid="hooks-version-floor">
-                            On Windows the copied safety hooks block a call when gitpulse-hook cannot start only on Claude Code 2.1.295 or later; older versions let it through.
+                            On Windows the copied safety hooks block a call when waylode-hook cannot start only on Claude Code 2.1.295 or later; older versions let it through.
                           </p>
                         {/if}
                         {#if mcpInfo.tools.length > 0}
@@ -1549,6 +2111,12 @@
                   </div>
                 </section>
                 </div>
+              {:else if entry.id === "permissions"}
+                <PermissionsSettings
+                  active={isOpen && activeSection === "permissions"}
+                  {shown}
+                  filtering={!filter.all}
+                />
               {:else if entry.id === "hygiene"}
                 <div class="flex flex-col gap-4">
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
@@ -1556,12 +2124,25 @@
                   </div>
                   <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
                 </div>
+              {:else if entry.id === "awake"}
+                <AwakeSettings
+                  {shown}
+                  filtering={!filter.all}
+                  active={isOpen && activeSection === "awake"}
+                />
               {:else if entry.id === "updates"}
                 <section
                   class="gp-card p-4 flex flex-col gap-2"
                   hidden={!any(["update-check", "update-betas", "update-now"])}
                 >
-                  <h3 class="gp-label">Releases</h3>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h3 class="gp-label">Releases</h3>
+                    <div class="flex items-center gap-2 text-micro text-textMuted">
+                      <span class="font-mono text-textPrimary" data-installed-version>v{APP_VERSION}</span>
+                      <span class="px-1.5 py-0.5 rounded bg-surfaceHover capitalize">{installedBuildChannel}</span>
+                      <span>Last checked: {lastCheckedLabel}</span>
+                    </div>
+                  </div>
                   <div data-setting="update-check" hidden={!shown("update-check")}>
                     <SettingToggle
                       label="Check for new releases"
@@ -1591,11 +2172,11 @@
                     <button
                       type="button"
                       onclick={runManualUpdateCheck}
-                      disabled={checkingUpdate}
+                      disabled={updateBusy}
                       class="gp-btn flex items-center gap-1.5" data-size="sm"
                     >
-                      <RefreshCw size={11} class={checkingUpdate ? "animate-spin" : ""} />
-                      {checkingUpdate ? "Checking…" : "Check"}
+                      <RefreshCw size={11} class={updateBusy ? "animate-spin" : ""} />
+                      {updateBusy ? "Checking…" : "Check"}
                     </button>
                   </div>
 
@@ -1612,11 +2193,80 @@
                       {#if updateStatus.kind === "available" && updateUrl}
                         <button
                           type="button"
-                          onclick={openReleasePage}
+                          onclick={() => openExternalUrl(updateUrl)}
                           class="underline underline-offset-2 hover:text-textPrimary ml-1"
                         >
                           View release
                         </button>
+                        {#if !updateAlreadySkipped}
+                          <button
+                            type="button"
+                            onclick={skipAvailableUpdate}
+                            class="underline underline-offset-2 text-textMuted hover:text-textPrimary ml-2"
+                          >
+                            Skip this version
+                          </button>
+                        {:else}
+                          <span class="ml-2 text-textMuted">(Skipped)</span>
+                        {/if}
+                      {:else if updateStatus.kind === "failed" && updateUrl}
+                        <button
+                          type="button"
+                          onclick={() => openExternalUrl(updateUrl)}
+                          class="underline underline-offset-2 hover:text-textPrimary ml-1"
+                        >
+                          Open releases page
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
+
+                  {#if updateOpenError}
+                    <div class="text-micro text-danger" role="alert">
+                      {updateOpenError}
+                    </div>
+                  {/if}
+
+                  {#if installGuidance && displayedUpdate}
+                    <div class="mt-1 rounded-lg border border-edge bg-background/60 p-3 flex flex-col gap-2 text-micro">
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="font-medium text-textPrimary">{installGuidance.title}</span>
+                        {#if displayedUpdate.checksumsUrl}
+                          <button
+                            type="button"
+                            onclick={() => openExternalUrl(displayedUpdate.checksumsUrl ?? "")}
+                            class="underline underline-offset-2 text-textMuted hover:text-textPrimary"
+                          >
+                            SHA256SUMS.txt
+                          </button>
+                        {/if}
+                      </div>
+                      <p class="text-textMuted leading-relaxed">{installGuidance.steps}</p>
+                      {#if checksumsCommand}
+                        <div class="flex items-center justify-between gap-2 rounded border border-edge bg-surface px-2 py-1.5 font-mono text-meta text-textPrimary">
+                          <code class="truncate">{checksumsCommand}</code>
+                          <button
+                            type="button"
+                            onclick={() => copyMcp("update-checksum", checksumsCommand)}
+                            class="gp-btn shrink-0 flex items-center gap-1"
+                            data-size="sm"
+                            aria-label="Copy SHA-256 verification command"
+                          >
+                            {#if mcpCopied === "update-checksum"}
+                              <Check size={11} />
+                              Copied
+                            {:else}
+                              <Copy size={11} />
+                              Copy
+                            {/if}
+                          </button>
+                        </div>
+                      {/if}
+                      {#if installGuidance.warning}
+                        <p class="flex items-start gap-1.5 text-warn leading-relaxed">
+                          <AlertTriangle size={12} class="shrink-0 mt-0.5" />
+                          <span>{installGuidance.warning}</span>
+                        </p>
                       {/if}
                     </div>
                   {/if}
@@ -1624,6 +2274,7 @@
               {/if}
             </div>
           {/each}
+        </div>
         </div>
       </div>
 

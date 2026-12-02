@@ -69,6 +69,20 @@ fn main() {
         // wake that logs nothing leaves the app's log as it was; a raised
         // limit is routine, and only one that fell short is worth a line.
         waylode_lib::logging::init_for_headless_tick();
+        // Carry over legacy GitPulse/ -> Waylode/ profile data before any
+        // headless cleaner policy or store opens in Waylode/. No window here
+        // to ask about a live GitPulse process holding a lock, so a blocked
+        // migration is never retried. The identifier is `None`: on macOS the
+        // bundle's own identifier decides and the argument is ignored; off
+        // macOS `run()` reads it from the Tauri app's config, which this tick
+        // never builds, and `None` leaves the profile alone. A migration that
+        // did not finish ends this tick before the cleaner runs: cleaning an
+        // empty Waylode/ profile is what aborting the migration prevents.
+        // launchd runs the next tick in 60 s.
+        if let Err(reason) = waylode_lib::tool_config::migrate_profile_dir(None, |_| false) {
+            log::error!("Background cleanup skipped, profile migration blocked: {reason}");
+            waylode_lib::procguard::exit(1);
+        }
         let _signals = waylode_lib::procguard::install_signal_handlers();
         let limits = waylode_lib::limits::raise_open_file_limit();
         if !limits.is_sufficient() {
@@ -79,6 +93,27 @@ fn main() {
             log::error!("Background cleanup: {error}", error = error.message());
         }
         waylode_lib::procguard::exit(if outcome.is_ok() { 0 } else { 1 });
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--awake-backstop")
+    {
+        waylode_lib::logging::init_for_headless_tick();
+        let _signals = waylode_lib::procguard::install_signal_handlers();
+        let force = std::env::args_os().skip(2).any(|a| a == "--force");
+        let code = waylode_lib::desktop::awake::backstop::run_backstop_cli(force);
+        waylode_lib::procguard::exit(code);
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--session")
+    {
+        let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        let code = waylode_lib::desktop::awake::run_session_cli(&rest);
+        waylode_lib::procguard::exit(code);
+    }
+    if let Some(reason) = waylode_lib::mods::safe_mode_requested_in_env_or_args(&args) {
+        waylode_lib::mods::set_safe_mode(true, Some(reason));
     }
     waylode_lib::run();
     // The window closing is a normal return, but a `kill` or a logout is not:
@@ -203,8 +238,9 @@ mod tests {
         }
         // Every one-shot command the text names is in waylode-mcp's CLI_COMMANDS.
         let mcp = include_str!("bin/waylode-mcp.rs");
-        assert!(mcp
-            .contains(r#"const CLI_COMMANDS: [&str; 4] = ["tools", "describe", "call", "read"];"#));
+        assert!(mcp.contains(
+            r#"const CLI_COMMANDS: [&str; 5] = ["tools", "describe", "call", "read", "trust"];"#
+        ));
         for command in ["tools", "describe", "call", "read"] {
             assert!(USAGE.contains(command), "{command}");
         }

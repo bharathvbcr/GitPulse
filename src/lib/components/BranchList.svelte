@@ -116,7 +116,13 @@
   // Spacious mode breathes: slightly larger gaps between the chrome bands.
   // Compact stays genuinely tight. Class literals are spelled out in full so
   // Tailwind's scanner sees every variant.
-  let gapBand = $derived($densityStore === "compact" ? "mb-1" : "mb-1.5");
+  let gapBand = $derived(
+    $densityStore === "compact"
+      ? "mb-1"
+      : $interfaceStore.density === "spacious"
+        ? "mb-2"
+        : "mb-1.5",
+  );
   // Equal icon pills: one literal so Tailwind keeps every utility.
   const headerActionClass =
     "gp-chip h-6 min-w-0 flex-1 basis-0 justify-center bg-surface font-medium text-textMuted hover:bg-surfaceHover hover:text-textPrimary";
@@ -143,10 +149,22 @@
     if (keyboard) return "bg-surfaceHover ring-border hover:ring-accent/30";
     return "ring-border/60 hover:bg-surfaceHover hover:ring-border";
   }
-  let gapChips = $derived($densityStore === "compact" ? "mb-1.5" : "mb-2");
+  let gapChips = $derived(
+    $densityStore === "compact"
+      ? "mb-1.5"
+      : $interfaceStore.density === "spacious"
+        ? "mb-2.5"
+        : "mb-2",
+  );
   // The list's bottom padding clears the last row off the edge once the fade
   // is gone at the end of the list.
-  let scrollerAir = $derived($densityStore === "compact" ? "pb-1" : "pb-2");
+  let scrollerAir = $derived(
+    $densityStore === "compact"
+      ? "pb-1"
+      : $interfaceStore.density === "spacious"
+        ? "pb-3"
+        : "pb-2",
+  );
   /** The chevron band and fade ramp at a scroll edge (`--gp-sidebar-cue-band` + `-ramp` in app.css, 2rem + 0.5rem). */
   const CUE_CLEAR_PX = 40;
 

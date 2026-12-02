@@ -19,11 +19,11 @@ permissions:
 
 env:
   # The DevCouncil commit `devmap` is built from for the tests that drive the CLI:
-  # the one the vendored devmap crates were synced to (store schema 29). A new
+  # the one the vendored devmap crates were synced to (store schema 30). A new
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: 135ba7edbb0a02ee2f51ed187efbdfbd915cd3d1
+  DEVMAP_REV: 48b114ee9f7c15e853c249431e756a47df67b1f4
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
   MANVI_REV: abb2a72276269c63f6300a59a26e774a0383a8ab
@@ -250,6 +250,7 @@ jobs:
           workspaces: |
             src-tauri
             crates/waylode-worktree
+            crates/waylode-gate-proxy
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
 
@@ -279,6 +280,23 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
+      # The headless binaries (waylode-hook, waylode-mcp, wayloded, waylode-ptyd)
+      # build with no Tauri in the graph (spec 004 T-25). The stand-ins that make
+      # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
+      # only here, so without this step they drift from the real modules unnoticed.
+      - name: Headless Build Check
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bun run check:headless
+
+      # check:headless only compiles. This runs the headless build's own tests
+      # (trust_cli_process, whose `headless_build` module is cfg(not(gui)) and so
+      # is compiled by no default-feature run: `waylode-mcp trust` and the refusal
+      # that names it) and fails if none of them executed, so a cfg flip cannot
+      # turn it into an empty pass.
+      - name: Headless Tests
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bun run check:headless-tests
+
       # crates/waylode-worktree is its own workspace with its own Cargo.lock and
       # its own target dir (crates/waylode-worktree/target), so it never contends
       # with src-tauri/target. Nothing else builds it: before these steps the
@@ -291,6 +309,17 @@ jobs:
       - name: Worktree Crate Clippy
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings
+
+      # crates/waylode-gate-proxy is likewise its own workspace and Cargo.lock.
+      # It is the fail-closed verdict relay a remote agent host runs, and
+      # nothing else builds it.
+      - name: Gate Proxy Crate Format Check
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: cargo fmt --manifest-path crates/waylode-gate-proxy/Cargo.toml -- --check
+
+      - name: Gate Proxy Crate Clippy
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: cargo clippy --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --all-targets -- -D warnings
 
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
@@ -345,6 +374,7 @@ jobs:
           workspaces: |
             src-tauri
             crates/waylode-worktree
+            crates/waylode-gate-proxy
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -489,6 +519,7 @@ jobs:
           workspaces: |
             src-tauri
             crates/waylode-worktree
+            crates/waylode-gate-proxy
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -546,6 +577,10 @@ jobs:
       - name: Worktree Crate Tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Gate Proxy Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       - name: Descriptor inheritance under concurrent spawns
         # The test is #[ignore]d out of the suite above: it is a 12,003-spawn,
@@ -831,6 +866,7 @@ jobs:
           workspaces: |
             src-tauri
             crates/waylode-worktree
+            crates/waylode-gate-proxy
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -980,6 +1016,7 @@ jobs:
           workspaces: |
             src-tauri
             crates/waylode-worktree
+            crates/waylode-gate-proxy
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -1040,6 +1077,10 @@ jobs:
       - name: Worktree Crate Tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Gate Proxy Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       - name: Descriptor inheritance under concurrent spawns
         # As in rust-test-linux-extras: the #[ignore]d burst, run by name,

@@ -8,10 +8,33 @@ use std::time::Duration;
 /// One payload per kind, shared with `src/lib/ipc/ipcError.test.ts`, which
 /// reads each back through the frontend's guard. The two tests share this file
 /// so that "Rust serialises it, TypeScript reads it" is one fact, not two.
+///
+/// The scan engine's label is the one value in it that moves with every
+/// re-vendor, so the file holds the placeholder `<engine>` and this side
+/// substitutes `leak_scan::ENGINE`. The wire shape stays pinned; the label
+/// cannot be a second hand copy.
 const WIRE_CASES: &str = include_str!("wire_cases.json");
 
 fn wire_cases() -> Vec<Value> {
-    serde_json::from_str(WIRE_CASES).expect("wire_cases.json is valid JSON")
+    let text = WIRE_CASES.replace(
+        "\"<engine>\"",
+        &Value::from(crate::leak_scan::ENGINE).to_string(),
+    );
+    serde_json::from_str(&text).expect("wire_cases.json is valid JSON")
+}
+
+#[test]
+fn the_wire_fixture_holds_the_engine_placeholder_not_a_label() {
+    // A label pasted back into the fixture would pass until the next
+    // re-vendor; refuse the copy itself.
+    assert!(
+        WIRE_CASES.contains("\"<engine>\""),
+        "wire_cases.json must name the engine as \"<engine>\""
+    );
+    assert!(
+        !WIRE_CASES.contains("devcouncil@"),
+        "wire_cases.json holds a hand copy of the engine label"
+    );
 }
 
 fn wire_message(kind: &str) -> String {

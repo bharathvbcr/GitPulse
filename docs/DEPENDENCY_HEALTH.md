@@ -35,7 +35,7 @@ half, `check:vendor-edits`, runs in `ci.yml` on every push.
 | Alert | Resolution |
 | --- | --- |
 | [js/incomplete-sanitization](https://github.com/bharathvbcr/GitPulse/security/code-scanning/26) in `ignoreRule` | The gitignore sanitizer now escapes `\` as well as `!*?[]# ` (CodeQL: "This does not escape backslash characters in the input."). Copy-ignore still refuses paths that contain `\` as an ambiguous shape. |
-| 40× [rust/access-invalid-pointer](https://github.com/bharathvbcr/GitPulse/security/code-scanning/27) in `libappindicator-sys` | Bindgen `#[test]` offsetof probes (`&(*null).field`). Excluded with the local framework ports. |
+| 40× [rust/access-invalid-pointer](https://github.com/bharathvbcr/GitPulse/security/code-scanning/27) in `libappindicator-sys` | Bindgen `#[test]` offsetof probes (`&(*null).field`) built a reference from a null pointer. Fixed in the port: the layout tests use `::std::mem::offset_of!` (recorded in `changes.patch` and `PATCHES.json`), so the alerts no longer depend on the unattached CodeQL config. |
 | 3× [rust/insecure-cookie](https://github.com/bharathvbcr/GitPulse/security/code-scanning/67) in WRY | Cookie builders copy `is_secure()` / `IsSecure` / `isSecure()` from the webview. Forcing `Secure=true` would break HTTP localhost cookies. Excluded with the local framework ports. |
 
 `src-tauri/src` and `src-tauri/vendored` stay in the scan.
@@ -230,20 +230,20 @@ A new `attest` job in `release.yml` runs after every platform has uploaded and
 before `verify`. It adds three assets, which the exact-asset manifest
 (`scripts/check-release-assets.mjs`) now requires:
 
-- `GitPulse_<v>_sbom.spdx.json`: Syft (`anchore/sbom-action`) over the checked-out
+- `Waylode_<v>_sbom.spdx.json`: Syft (`anchore/sbom-action`) over the checked-out
   tree with installed `node_modules`. Syft's `bun.lock` reader alone produced
   28 npm packages out of 179 locked entries, so the installed-package cataloger
   is enabled. Locally (Syft 1.54.1) that gave 523 Cargo, about 110–120 npm, 41
   GitHub Actions and 11 Go entries.
-- `GitPulse_<v>_sbom.cargo.cdx.json`: `cargo cyclonedx --target all`
+- `Waylode_<v>_sbom.cargo.cdx.json`: `cargo cyclonedx --target all`
   (CycloneDX 1.5; 550 components locally). The job fails if cargo rewrites
   `Cargo.lock`.
-- `GitPulse_<v>_SHA256SUMS.txt`: `sha256sum -c` format, one line per installer
+- `Waylode_<v>_SHA256SUMS.txt`: `sha256sum -c` format, one line per installer
   and SBOM. Installer lines are GitHub's own `digest` for the stored bytes; SBOM
   lines are hashed locally and must equal GitHub's digest after upload, or the
   stage fails. A rerun replaces only these three files.
 
-Check a download with `sha256sum -c --ignore-missing GitPulse_<v>_SHA256SUMS.txt`.
+Check a download with `sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt`.
 
 ### ARM release targets — decided yes
 
@@ -252,9 +252,9 @@ arm64 (`windows-11-arm`, native because `libsqlite3-sys` does not cross-build
 to MSVC) are in the release matrix. That brings a stable release to twelve installers
 (a beta has ten: it ships no `.rpm`, whose version cannot contain the beta's `-`;
 see `bundleArgs` in `scripts/check-release-assets.mjs`): the
-ARM legs add `GitPulse-<v>-1.aarch64.rpm`, `GitPulse_<v>_aarch64.AppImage`,
-`GitPulse_<v>_arm64.deb`, `GitPulse_<v>_arm64-setup.exe` and
-`GitPulse_<v>_arm64_en-US.msi` (the Tauri 2.12.1 bundler's own arch names). A
+ARM legs add `Waylode-<v>-1.aarch64.rpm`, `Waylode_<v>_aarch64.AppImage`,
+`Waylode_<v>_arm64.deb`, `Waylode_<v>_arm64-setup.exe` and
+`Waylode_<v>_arm64_en-US.msi` (the Tauri 2.12.1 bundler's own arch names). A
 release would fail on an ARM leg only after every other platform had
 uploaded, so `ci.yml` has a dispatch-only `arm-bundle` job that bundles both
 legs on their real runners through the same tauri-action and checks the

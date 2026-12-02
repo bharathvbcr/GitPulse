@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://waylode.dev/specs/004/session-identity.schema.json",
+  "title": "Waylode SessionIdentity and SessionObserved (spec 004, shared with the isolation lane)",
+  "description": "SessionIdentity is minted once at spawn and is immutable. SessionObserved may only weaken. Owner: Waylode remote lane (src-tauri/src/terminal, src-tauri/src/workbench/terminal_command.rs). The isolation lane proposes isolation/egress variants by review.",
+  "type": "object",
+  "required": ["identity", "observed"],
+  "additionalProperties": false,
+  "properties": {
+    "identity": {
+      "type": "object",
+      "required": ["session_id", "launcher", "placement", "isolation", "egress", "gate", "provider_sandbox", "minted_at"],
+      "additionalProperties": false,
+      "properties": {
+        "session_id": { "type": "string", "minLength": 1 },
+        "launcher": { "enum": ["claude", "agy", "codex", "manvi", "grok", "shell"] },
+        "placement": {
+          "oneOf": [
+            { "type": "object", "required": ["kind"], "additionalProperties": false, "properties": { "kind": { "const": "local" } } },
+            {
+              "type": "object",
+              "required": ["kind", "runner_id", "host_alias", "resolved_target_hash", "host_key_set", "remote_dir", "workspace", "tmux_session"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "ssh" },
+                "runner_id": { "type": "string" },
+                "host_alias": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+                "resolved_target_hash": { "type": "string", "description": "Hash of the ssh -G subset: hostname, port, user, proxyjump, proxycommand, hostkeyalias." },
+                "host_key_set": { "type": "array", "items": { "type": "string", "pattern": "^SHA256:" }, "minItems": 1 },
+                "remote_dir": { "type": "string", "minLength": 1 },
+                "workspace": { "enum": ["open", "snapshot"] },
+                "tmux_session": { "type": "string" },
+                "runner_session_id": { "type": "string" }
+              }
+            }
+          ]
+        },
+        "isolation": {
+          "oneOf": [
+            { "type": "object", "required": ["kind"], "additionalProperties": false, "properties": { "kind": { "const": "none" } } },
+            { "type": "object", "required": ["kind", "engine", "profile_id"], "additionalProperties": false, "properties": { "kind": { "const": "os_sandbox" }, "engine": { "enum": ["seatbelt", "bwrap_landlock"] }, "profile_id": { "type": "string" } } },
+            { "type": "object", "required": ["kind", "runtime", "image_digest", "disposable"], "additionalProperties": false, "properties": { "kind": { "const": "container" }, "runtime": { "enum": ["docker_api", "apple_container"] }, "image_digest": { "type": "string" }, "disposable": { "type": "boolean" } } }
+          ]
+        },
+        "egress": {
+          "oneOf": [
+            { "type": "object", "required": ["kind"], "additionalProperties": false, "properties": { "kind": { "const": "open" } } },
+            { "type": "object", "required": ["kind", "policy_id"], "additionalProperties": false, "properties": { "kind": { "const": "proxied" }, "policy_id": { "type": "string" } } }
+          ]
+        },
+        "gate": { "enum": ["none", "advisory", "enforced"], "description": "enforced = fails closed and the agent's uid cannot remove it (Waylode-provisioned VMs with root-owned managed settings only)." },
+        "provider_sandbox": { "enum": ["none", "codex", "claude_srt", "agy_sandbox"] },
+        "minted_at": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "observed": {
+      "type": "object",
+      "required": ["gate_state"],
+      "additionalProperties": false,
+      "properties": {
+        "gate_state": { "enum": ["live", "lost"] },
+        "connection": { "enum": ["connected", "reconnecting", "detached", "ended"] }
+      }
+    }
+  },
+  "examples": [
+    {
+      "identity": {
+        "session_id": "term-1-0",
+        "launcher": "agy",
+        "placement": { "kind": "local" },
+        "isolation": { "kind": "none" },
+        "egress": { "kind": "open" },
+        "gate": "none",
+        "provider_sandbox": "none",
+        "minted_at": 1795885000000
+      },
+      "observed": { "gate_state": "live" }
+    }
+  ]
+}

@@ -118,6 +118,466 @@ pub(crate) fn claude_home() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".claude"))
 }
 
+/// Waylode's user configuration directory (`WAYLODE_CONFIG_DIR`, or the
+/// hermetic test config dir under `#[cfg(test)]`, else platform default).
+pub(crate) fn waylode_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("WAYLODE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    #[cfg(test)]
+    {
+        Some(crate::test_support::hermetic_config_dir())
+    }
+    #[cfg(not(test))]
+    {
+        crate::tool_config::default_config_dir()
+    }
+}
+
+/// Directory storing per-session Antigravity multi-workspace mappings written
+/// by hooks (`<waylode_config>/agy-workspaces`).
+pub(crate) fn agy_workspaces_dir(waylode_config: &Path) -> PathBuf {
+    waylode_config.join("agy-workspaces")
+}
+
+/// Canonical path `<waylode_config>/agy-workspaces/<uuid>.json` for
+/// `session_id`, or `None` when `session_id` is not a canonical UUID.
+pub(crate) fn agy_workspace_mapping_path(
+    waylode_config: &Path,
+    session_id: &str,
+) -> Option<PathBuf> {
+    let trimmed = session_id.trim();
+    if !is_canonical_uuid(trimmed) {
+        return None;
+    }
+    Some(agy_workspaces_dir(waylode_config).join(format!("{}.json", trimmed.to_ascii_lowercase())))
+}
+
+/// Per-session Antigravity workspace mapping written by hooks at
+/// `<waylode_config>/agy-workspaces/<uuid>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(crate) struct AgyWorkspaceMapping {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default, alias = "workspacePaths")]
+    pub workspace_paths: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub proc_start_ns: Option<u64>,
+    /// Creation identity of `pid`, recorded with `proc_start_ns` from one observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_identity: Option<String>,
+    #[serde(default)]
+    pub surface: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: Option<u64>,
+}
+
+/// Discovered Antigravity session metadata combined from
+/// `<agy_home>/presence/*.lock`, `<agy_home>/brain/<uuid>/`,
+/// `<agy_home>/conversations/<uuid>.{db,pb}`, and
+/// `<waylode_config>/agy-workspaces/<uuid>.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveredAntigravitySession {
+    pub session_id: String,
+    pub agy_home: Option<PathBuf>,
+    pub presence_locked: bool,
+    pub has_brain_dir: bool,
+    pub has_transcript: bool,
+    pub is_cli_home: bool,
+    pub workspace_paths: Vec<String>,
+    pub cwd: Option<String>,
+    pub pid: Option<u32>,
+    pub proc_start_ns: Option<u64>,
+    pub proc_identity: Option<String>,
+    pub surface: Option<String>,
+    pub lock_mtime_ms: Option<u64>,
+    pub updated_at_ms: Option<u64>,
+}
+
+/// A `<agy_home>/brain/<uuid>/` directory without an active lock or workspace
+/// mapping, used only for unambiguous pre-hook/lockless process matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AntigravityBrainCandidate {
+    pub session_id: String,
+    pub agy_home: PathBuf,
+    pub modified_ms: Option<u64>,
+    pub is_cli_home: bool,
+}
+
+/// Bounded snapshot of Antigravity presence locks, brain directories, and
+/// hook-written workspace mappings.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AntigravityDiscoverySnapshot {
+    pub sessions: Vec<DiscoveredAntigravitySession>,
+    pub brain_candidates: Vec<AntigravityBrainCandidate>,
+    pub errors: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Probes whether a specific `<agy_home>/presence/<uuid>.lock` file is
+/// actively `flock`-held by a live Antigravity CLI or IDE process.
+pub(crate) fn is_presence_lock_held(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        // SAFETY: `file` is an open descriptor owned by this scope; if we
+        // acquire `LOCK_EX | LOCK_NB` we unlock it immediately before closing.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            unsafe {
+                let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+            false
+        } else {
+            let err = std::io::Error::last_os_error();
+            err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn system_time_ms(ts: std::time::SystemTime) -> Option<u64> {
+    ts.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+}
+
+fn is_agy_cli_home(home: &Path) -> bool {
+    home.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("antigravity-cli"))
+}
+
+fn read_agy_workspace_mapping(path: &Path) -> Result<AgyWorkspaceMapping, String> {
+    use std::io::Read;
+    const MAX_MAPPING_BYTES: u64 = 64 * 1024;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(MAX_MAPPING_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_MAPPING_BYTES {
+        return Err("workspace mapping exceeds size limit".into());
+    }
+    serde_json::from_str::<AgyWorkspaceMapping>(&text).map_err(|e| e.to_string())
+}
+
+/// Discovers active and hook-mapped Antigravity sessions using live
+/// [`antigravity_homes`] and [`waylode_config_dir`].
+pub(crate) fn discover_antigravity_sessions() -> AntigravityDiscoverySnapshot {
+    let homes = antigravity_homes();
+    let config = waylode_config_dir();
+    discover_antigravity_sessions_in(&homes, config.as_deref())
+}
+
+/// Discovers active and hook-mapped Antigravity sessions across explicit
+/// `agy_homes` (`ANTIGRAVITY_HOME`, `~/.gemini/antigravity`,
+/// `~/.gemini/antigravity-cli`, `~/.gemini/antigravity-ide`) and
+/// `waylode_config` (`<waylode_config>/agy-workspaces/<uuid>.json`).
+pub(crate) fn discover_antigravity_sessions_in(
+    agy_homes: &[PathBuf],
+    waylode_config: Option<&Path>,
+) -> AntigravityDiscoverySnapshot {
+    use std::collections::HashMap;
+
+    const MAX_MAPPING_ENTRIES: usize = 1024;
+
+    let mut out = AntigravityDiscoverySnapshot::default();
+    let mut by_sid: HashMap<String, DiscoveredAntigravitySession> = HashMap::new();
+
+    if let Some(cfg) = waylode_config {
+        let dir = agy_workspaces_dir(cfg);
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                let mut paths = Vec::new();
+                for entry in entries {
+                    match entry {
+                        Ok(e) => {
+                            let p = e.path();
+                            if p.extension().is_some_and(|ext| ext == "json") {
+                                paths.push(p);
+                            }
+                        }
+                        Err(err) => {
+                            out.errors
+                                .push(format!("cannot list {}: {err}", dir.display()));
+                            break;
+                        }
+                    }
+                }
+                paths.sort();
+                if paths.len() > MAX_MAPPING_ENTRIES {
+                    out.truncated = true;
+                    out.errors.push(format!(
+                        "{} holds more than {MAX_MAPPING_ENTRIES} agy workspace mappings; truncated",
+                        dir.display()
+                    ));
+                    paths.truncate(MAX_MAPPING_ENTRIES);
+                }
+                for path in paths {
+                    let stem_sid = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::trim)
+                        .filter(|s| is_canonical_uuid(s))
+                        .map(|s| s.to_ascii_lowercase());
+                    let Ok(mapping) = read_agy_workspace_mapping(&path) else {
+                        continue;
+                    };
+                    let sid = if is_canonical_uuid(mapping.session_id.trim()) {
+                        mapping.session_id.trim().to_ascii_lowercase()
+                    } else if let Some(s) = stem_sid {
+                        s
+                    } else {
+                        continue;
+                    };
+                    let mut workspace_paths = Vec::new();
+                    for raw in mapping.workspace_paths {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty()
+                            && Path::new(trimmed).is_absolute()
+                            && !workspace_paths.iter().any(|existing| existing == trimmed)
+                        {
+                            workspace_paths.push(trimmed.to_string());
+                        }
+                    }
+                    let cwd = mapping
+                        .cwd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty() && Path::new(c).is_absolute())
+                        .map(str::to_string);
+                    if let Some(ref c) = cwd {
+                        if !workspace_paths.iter().any(|existing| existing == c) {
+                            workspace_paths.insert(0, c.clone());
+                        }
+                    }
+                    let surface = mapping
+                        .surface
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let mtime_ms = std::fs::metadata(&path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(system_time_ms);
+                    by_sid.insert(
+                        sid.clone(),
+                        DiscoveredAntigravitySession {
+                            session_id: sid,
+                            agy_home: None,
+                            presence_locked: false,
+                            has_brain_dir: false,
+                            has_transcript: false,
+                            is_cli_home: surface.as_deref() == Some("external_cli"),
+                            workspace_paths,
+                            cwd,
+                            pid: mapping.pid.filter(|&p| p > 0),
+                            proc_start_ns: mapping.proc_start_ns.filter(|&ns| ns > 0),
+                            proc_identity: mapping.proc_identity.filter(|id| !id.is_empty()),
+                            surface,
+                            lock_mtime_ms: None,
+                            updated_at_ms: mapping.updated_at_ms.or(mtime_ms),
+                        },
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => out
+                .errors
+                .push(format!("cannot read {}: {err}", dir.display())),
+        }
+    }
+
+    for home in agy_homes {
+        let cli_home = is_agy_cli_home(home);
+        let presence_dir = home.join("presence");
+        match std::fs::read_dir(&presence_dir) {
+            Ok(entries) => {
+                let mut paths = Vec::new();
+                for (seen, entry) in entries.enumerate() {
+                    if seen >= MAX_PROJECTS {
+                        out.truncated = true;
+                        out.errors.push(format!(
+                            "{} holds more than {MAX_PROJECTS} presence locks; truncated",
+                            presence_dir.display()
+                        ));
+                        break;
+                    }
+                    let Ok(entry) = entry else { continue };
+                    let p = entry.path();
+                    if p.extension().is_some_and(|ext| ext == "lock") {
+                        paths.push(p);
+                    }
+                }
+                paths.sort();
+                for path in paths {
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if !is_canonical_uuid(stem) {
+                        continue;
+                    }
+                    let sid = stem.to_ascii_lowercase();
+                    let locked = is_presence_lock_held(&path);
+                    if !locked && !by_sid.contains_key(&sid) {
+                        continue;
+                    }
+                    let mtime_ms = std::fs::metadata(&path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(system_time_ms);
+                    let entry =
+                        by_sid
+                            .entry(sid.clone())
+                            .or_insert_with(|| DiscoveredAntigravitySession {
+                                session_id: sid,
+                                agy_home: Some(home.clone()),
+                                presence_locked: false,
+                                has_brain_dir: false,
+                                has_transcript: false,
+                                is_cli_home: cli_home,
+                                workspace_paths: Vec::new(),
+                                cwd: None,
+                                pid: None,
+                                proc_start_ns: None,
+                                proc_identity: None,
+                                surface: None,
+                                lock_mtime_ms: None,
+                                updated_at_ms: None,
+                            });
+                    if entry.agy_home.is_none() || (locked && !entry.presence_locked) {
+                        entry.agy_home = Some(home.clone());
+                        entry.is_cli_home = cli_home;
+                    }
+                    entry.presence_locked |= locked;
+                    if locked && entry.lock_mtime_ms.is_none() {
+                        entry.lock_mtime_ms = mtime_ms;
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => out
+                .errors
+                .push(format!("cannot read {}: {err}", presence_dir.display())),
+        }
+
+        let brain_dir = home.join("brain");
+        match std::fs::read_dir(&brain_dir) {
+            Ok(entries) => {
+                for (seen, entry) in entries.enumerate() {
+                    if seen >= MAX_PROJECTS {
+                        out.truncated = true;
+                        break;
+                    }
+                    let Ok(entry) = entry else { continue };
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if !ft.is_dir() {
+                        continue;
+                    }
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else {
+                        continue;
+                    };
+                    if !is_canonical_uuid(name_str) {
+                        continue;
+                    }
+                    let sid = name_str.to_ascii_lowercase();
+                    if let Some(existing) = by_sid.get_mut(&sid) {
+                        existing.has_brain_dir = true;
+                        if existing.agy_home.is_none() {
+                            existing.agy_home = Some(home.clone());
+                            existing.is_cli_home = cli_home;
+                        }
+                    } else {
+                        let modified_ms = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(system_time_ms);
+                        out.brain_candidates.push(AntigravityBrainCandidate {
+                            session_id: sid,
+                            agy_home: home.clone(),
+                            modified_ms,
+                            is_cli_home: cli_home,
+                        });
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => out
+                .errors
+                .push(format!("cannot read {}: {err}", brain_dir.display())),
+        }
+    }
+
+    for session in by_sid.values_mut() {
+        if let Some(ref home) = session.agy_home {
+            if !session.has_brain_dir && home.join("brain").join(&session.session_id).is_dir() {
+                session.has_brain_dir = true;
+            }
+            if matches!(
+                search_antigravity(home, &session.session_id),
+                Transcript::Found
+            ) {
+                session.has_transcript = true;
+            }
+        } else {
+            for home in agy_homes {
+                if home.join("brain").join(&session.session_id).is_dir() {
+                    session.has_brain_dir = true;
+                    session.agy_home = Some(home.clone());
+                    session.is_cli_home = is_agy_cli_home(home);
+                }
+                if matches!(
+                    search_antigravity(home, &session.session_id),
+                    Transcript::Found
+                ) {
+                    session.has_transcript = true;
+                    if session.agy_home.is_none() {
+                        session.agy_home = Some(home.clone());
+                        session.is_cli_home = is_agy_cli_home(home);
+                    }
+                }
+                if session.has_brain_dir && session.has_transcript {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut sessions: Vec<DiscoveredAntigravitySession> = by_sid.into_values().collect();
+    sessions.sort_by(|a, b| {
+        b.presence_locked
+            .cmp(&a.presence_locked)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then_with(|| b.lock_mtime_ms.cmp(&a.lock_mtime_ms))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    out.brain_candidates.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    out.sessions = sessions;
+    out
+}
+
 /// Antigravity configuration directories: `ANTIGRAVITY_HOME`, plus both the
 /// IDE (`~/.gemini/antigravity`) and standalone CLI (`~/.gemini/antigravity-cli`)
 /// homes under `HOME` / `USERPROFILE`.
@@ -1311,5 +1771,139 @@ mod tests {
             super::locate_claude_transcript_in(&empty, ID, Some(&fork_wt)),
             super::ClaudeTranscriptLocation::Unknown(_)
         ));
+    }
+
+    #[test]
+    fn antigravity_discovery_enumerates_presence_locks_brain_dirs_and_workspace_mappings() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let home = sandbox.path().join("home");
+        let explicit_agy = sandbox.path().join("custom-agy");
+        let waylode_cfg = sandbox.path().join("waylode-cfg");
+        let cli_home = home.join(".gemini").join("antigravity-cli");
+
+        std::fs::create_dir_all(explicit_agy.join("presence")).unwrap();
+        std::fs::create_dir_all(explicit_agy.join("brain").join(ID)).unwrap();
+        std::fs::create_dir_all(explicit_agy.join("conversations")).unwrap();
+        std::fs::write(
+            explicit_agy.join("conversations").join(format!("{ID}.pb")),
+            b"proto",
+        )
+        .unwrap();
+
+        let locked_cli = "99999999-1111-4222-8333-444444444444";
+        let unlocked_stale = "88888888-1111-4222-8333-444444444444";
+        let brain_only = "77777777-1111-4222-8333-444444444444";
+        std::fs::create_dir_all(cli_home.join("presence")).unwrap();
+        std::fs::create_dir_all(explicit_agy.join("brain").join(brain_only)).unwrap();
+
+        let ide_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(explicit_agy.join("presence").join(format!("{ID}.lock")))
+            .unwrap();
+        let cli_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(cli_home.join("presence").join(format!("{locked_cli}.lock")))
+            .unwrap();
+        std::fs::write(
+            explicit_agy
+                .join("presence")
+                .join(format!("{unlocked_stale}.lock")),
+            b"",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            assert_eq!(
+                unsafe { libc::flock(ide_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            assert_eq!(
+                unsafe { libc::flock(cli_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+        }
+
+        let repo_a = sandbox.path().join("repo-a");
+        let repo_b = sandbox.path().join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let mapping_path = super::agy_workspace_mapping_path(&waylode_cfg, ID).unwrap();
+        std::fs::create_dir_all(mapping_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &mapping_path,
+            serde_json::json!({
+                "session_id": ID,
+                "workspacePaths": [repo_a.to_string_lossy(), repo_b.to_string_lossy()],
+                "cwd": repo_a.to_string_lossy(),
+                "pid": 55123,
+                "proc_start_ns": 123_456_789_000u64,
+                "proc_identity": "linux:b:55123:9",
+                "surface": "ide",
+                "updated_at_ms": 9_000_000
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Invalid UUID and oversized JSON must be ignored gracefully.
+        std::fs::write(
+            super::agy_workspaces_dir(&waylode_cfg).join("not-a-uuid.json"),
+            b"{}",
+        )
+        .unwrap();
+
+        let homes = super::antigravity_homes_in(Some(explicit_agy.clone()), Some(&home));
+        assert_eq!(homes[0], explicit_agy);
+        let snap = super::discover_antigravity_sessions_in(&homes, Some(&waylode_cfg));
+        assert!(snap.errors.is_empty(), "{:?}", snap.errors);
+
+        let ide_sess = snap
+            .sessions
+            .iter()
+            .find(|s| s.session_id == ID)
+            .expect("IDE session discovered");
+        assert!(ide_sess.has_brain_dir);
+        assert!(ide_sess.has_transcript);
+        assert!(!ide_sess.is_cli_home);
+        assert_eq!(ide_sess.pid, Some(55123));
+        assert_eq!(ide_sess.proc_start_ns, Some(123_456_789_000));
+        assert_eq!(ide_sess.proc_identity.as_deref(), Some("linux:b:55123:9"));
+        assert_eq!(
+            ide_sess.workspace_paths,
+            vec![
+                repo_a.to_string_lossy().into_owned(),
+                repo_b.to_string_lossy().into_owned()
+            ]
+        );
+        #[cfg(unix)]
+        {
+            assert!(ide_sess.presence_locked);
+            let cli_sess = snap
+                .sessions
+                .iter()
+                .find(|s| s.session_id == locked_cli)
+                .expect("locked agy CLI session discovered without agy-workspaces mapping");
+            assert!(cli_sess.presence_locked);
+            assert!(cli_sess.is_cli_home);
+        }
+        assert!(
+            !snap.sessions.iter().any(|s| s.session_id == unlocked_stale),
+            "unlocked stale lock without mapping must not be listed as active"
+        );
+        assert!(snap
+            .brain_candidates
+            .iter()
+            .any(|b| b.session_id == brain_only));
+
+        drop(ide_lock);
+        drop(cli_lock);
     }
 }

@@ -15,9 +15,11 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseReleaseVersion } from "./check-release-version.mjs";
 
 /**
  * `v0.0.3` and `0.0.3` both address the `## [0.0.3]` heading.
+ * Rejects empty values and non-release headings such as `Unreleased`.
  *
  * @param {unknown} tag
  * @returns {string}
@@ -25,7 +27,13 @@ import { fileURLToPath } from "node:url";
 export function normalizeTag(tag) {
   const trimmed = String(tag ?? "").trim();
   if (!trimmed) throw new Error("tag is empty");
-  return trimmed.startsWith("v") ? trimmed.slice(1) : trimmed;
+  const bare = trimmed.startsWith("v") ? trimmed.slice(1) : trimmed;
+  if (!parseReleaseVersion(bare)) {
+    throw new Error(
+      `tag ${JSON.stringify(trimmed)} is not a valid release version (expected X.Y.Z or X.Y.Z-beta.N, with optional leading v)`,
+    );
+  }
+  return bare;
 }
 
 /**
@@ -129,5 +137,9 @@ export function main(argv = process.argv.slice(2)) {
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
 if (invokedPath === fileURLToPath(import.meta.url)) {
+  process.stdout.on("error", (error) => {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === "EPIPE") process.exit(0);
+    throw error;
+  });
   process.exitCode = main();
 }

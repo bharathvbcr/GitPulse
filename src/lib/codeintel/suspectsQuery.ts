@@ -331,6 +331,4 @@ export function createSuspectsQuery(deps: SuspectsQueryDeps = {}) {
   };
 }
 
-export type SuspectsQuery = ReturnType<typeof createSuspectsQuery>;
-
 export const suspectsQuery = createSuspectsQuery();

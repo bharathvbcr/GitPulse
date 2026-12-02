@@ -415,6 +415,16 @@ export function importVsCodeThemeObject(
     baseRgb,
   );
 
+  const ansiEntries: Partial<Record<string, string>> = {};
+  for (const ansiKey of [
+    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite",
+  ] as const) {
+    const cap = ansiKey[0].toUpperCase() + ansiKey.slice(1);
+    const rgb = pickColor(parsed.colors, [`terminal.ansi${cap}`], baseRgb);
+    if (rgb) ansiEntries[ansiKey] = formatHex(fitReadableColor(rgb, baseRgb, appearance));
+  }
+
   const candidate = {
     schema: "waylode-theme/1",
     name: sanitizeThemeName(parsed.name, hints.fallbackName ?? "Imported VS Code Theme"),
@@ -430,6 +440,7 @@ export function importVsCodeThemeObject(
       ...(textRaw ? { text: formatHex(fitReadableColor(textRaw, baseRgb, appearance)) } : {}),
       ...(mutedRaw ? { textMuted: formatHex(fitReadableColor(mutedRaw, baseRgb, appearance)) } : {}),
     },
+    ...(Object.keys(ansiEntries).length > 0 ? { ansi: ansiEntries } : {}),
   };
 
   const validated = validateTheme(candidate);

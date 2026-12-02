@@ -1,0 +1,931 @@
+//! Step 3 Option A: Container Git Boundary.
+//!
+//! Containerized agents NEVER receive a read-write bind mount of the host repository's
+//! `<git-common-dir>` (which houses shared `hooks/`, `config`, `objects/`, and `refs/`).
+//! Instead:
+//! 1. Host creates a 1-commit shallow standalone local clone inside a lane directory
+//!    outside `$TMPDIR` (`default_container_lane_root`) via `prepare_isolated_shallow_clone`.
+//! 2. Container works strictly inside `/workspace` on its own isolated `.git` directory.
+//! 3. Host fetches the lane branch back from the isolated clone into a Waylode lane branch
+//!    (`fetch_lane_back_to_host`) with `-c core.hooksPath=/dev/null` and
+//!    `GIT_CONFIG_NOSYSTEM=1` (preserving `clone_dir` if fetch fails so work is never lost).
+//! 4. Before the clone is deleted, `verify_lane_clone_clean` checks it for unsaved work.
+//!    Its work-tree read goes through a git directory the host owns, never the clone's
+//!    container-written `.git` config (see `clone_status_porcelain`).
+
+use crate::engine::git_cli;
+use crate::engine::process::{BoundedRun, DEFAULT_TIMEOUT, NETWORK_TIMEOUT};
+use crate::ipc_error::CommandError;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolatedGitLane {
+    pub host_repo_root: PathBuf,
+    pub clone_dir: PathBuf,
+    pub lane_branch: String,
+    pub base_commit: String,
+}
+
+/// Returns a container lane directory outside `$TMPDIR` (`/private/var/folders`) so
+/// container workspace clones do not sit inside sandboxed temp paths.
+pub fn default_container_lane_root(lane_id: &str) -> PathBuf {
+    let clean: String = lane_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    let leaf = if clean.is_empty() {
+        "default".to_owned()
+    } else {
+        clean
+    };
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join(".waylode")
+            .join("container-lanes")
+            .join(leaf);
+    }
+    PathBuf::from("/tmp/waylode-container-lanes").join(leaf)
+}
+
+/// Validates container bind mounts, explicitly refusing any RW bind mount that
+/// overlaps, equals, or contains `<git-common-dir>` or `.git/hooks` / `.git/config`.
+pub fn validate_container_mounts(
+    mounts: &[String],
+    git_common_dir: Option<&Path>,
+) -> Result<(), String> {
+    let common_norm = git_common_dir.map(|p| {
+        p.canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    });
+
+    for spec in mounts {
+        let (src, is_ro) = parse_bind_mount_source_and_ro(spec);
+        if is_ro {
+            continue;
+        }
+        let src_norm = Path::new(&src)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(&src))
+            .to_string_lossy()
+            .into_owned();
+
+        let src_lower = src_norm.to_ascii_lowercase();
+        if src_lower.ends_with("/.git")
+            || src_lower.contains("/.git/hooks")
+            || src_lower.contains("/.git/config")
+        {
+            return Err(format!(
+                "Refusing RW container bind mount touching git admin path: {spec}"
+            ));
+        }
+
+        if let Some(common) = &common_norm {
+            if src_norm == *common
+                || path_is_ancestor(Path::new(&src_norm), Path::new(common))
+                || path_is_ancestor(Path::new(common), Path::new(&src_norm))
+            {
+                return Err(format!(
+                    "Refusing RW container bind mount of <git-common-dir> ('{common}'): {spec}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn path_is_ancestor(parent: &Path, child: &Path) -> bool {
+    child.starts_with(parent)
+}
+
+fn parse_bind_mount_source_and_ro(spec: &str) -> (String, bool) {
+    if spec.contains("source=") || spec.contains("src=") {
+        let mut src = String::new();
+        let mut ro = false;
+        for part in spec.split(',') {
+            let trimmed = part.trim();
+            if trimmed.eq_ignore_ascii_case("readonly") || trimmed.eq_ignore_ascii_case("ro") {
+                ro = true;
+            } else if let Some((k, v)) = trimmed.split_once('=') {
+                let k_low = k.trim().to_ascii_lowercase();
+                let v_low = v.trim().to_ascii_lowercase();
+                if k_low == "source" || k_low == "src" {
+                    src = v.trim().to_owned();
+                } else if (k_low == "readonly" || k_low == "ro") && v_low == "true" {
+                    ro = true;
+                }
+            }
+        }
+        return (src, ro);
+    }
+
+    let parts: Vec<&str> = spec.split(':').collect();
+    let src = parts.first().copied().unwrap_or_default().trim().to_owned();
+    let ro = parts
+        .get(2)
+        .is_some_and(|opts| opts.split(',').any(|o| o.trim().eq_ignore_ascii_case("ro")));
+    (src, ro)
+}
+
+/// Strictly validates lane branch names so refspec metacharacters and protected trunk
+/// branches (`main`, `master`, `HEAD`) can never be targeted.
+pub fn is_safe_lane_branch(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.ends_with(".lock")
+        || name.contains("..")
+        || name.contains("//")
+        || name.contains("@{")
+        || name.contains('\0')
+        || name.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '*' | ':' | '?' | '[' | '\\' | '~' | '^')
+        })
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    !matches!(lower.as_str(), "main" | "master" | "head")
+}
+
+/// Environment every boundary git command runs with, on top of what the git seam
+/// pins (`GIT_TERMINAL_PROMPT=0` among it): no system-wide config is read.
+const BOUNDARY_ENV: &[(&str, &str)] = &[("GIT_CONFIG_NOSYSTEM", "1")];
+
+/// One finished boundary git command as text, or why it is not an answer: a
+/// spawn the seam refused, output cut at a cap, a cancel, or a non-zero exit.
+/// `failed` words the non-zero exit from git's stderr.
+fn finished(
+    run: Result<BoundedRun, CommandError>,
+    what: &str,
+    failed: impl FnOnce(&str) -> String,
+) -> Result<String, String> {
+    let run = run.map_err(|e| format!("failed to run {what}: {}", e.message()))?;
+    if run.cancelled {
+        return Err(format!("{what} was cancelled"));
+    }
+    let run = run
+        .require_complete(what)
+        .map_err(|e| e.message().to_owned())?;
+    if !run.success {
+        return Err(failed(String::from_utf8_lossy(&run.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+/// A path git is handed as an argument: absolute, because the repository-less
+/// seam runs git from a neutral directory, and UTF-8, because the seam takes
+/// `&str` arguments.
+fn path_arg(path: &Path) -> Result<String, String> {
+    let absolute =
+        std::path::absolute(path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+    absolute
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("path is not valid UTF-8: {}", absolute.display()))
+}
+
+/// Git inside an isolated clone, through the repository-less seam with
+/// `-C <clone>`. The clone is container-written and never joins the trust
+/// store, so it is not run as a trusted repository: hooks are pointed at
+/// `/dev/null`, system config is skipped, and the seam's pinned config
+/// (`core.fsmonitor=false` among it) still applies. The clone's own config is
+/// still read, so only commands that run no config-named program belong here:
+/// a work-tree read (`status`) goes through [`clone_status_porcelain`].
+fn git_in_clone(
+    clone_dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<BoundedRun, CommandError> {
+    let clone = path_arg(clone_dir)?;
+    let mut argv = vec!["-c", "core.hooksPath=/dev/null", "-C", clone.as_str()];
+    argv.extend_from_slice(args);
+    git_cli::git_global_observed_with_env(&argv, timeout, &mut (), BOUNDARY_ENV)
+}
+
+/// Creates a 1-commit shallow standalone clone of `host_repo_root` inside `clone_dir`
+/// for Option A container isolation (never sharing host `<git-common-dir>`).
+pub fn prepare_isolated_shallow_clone(
+    host_repo_root: &Path,
+    clone_dir: &Path,
+    lane_branch: &str,
+) -> Result<IsolatedGitLane, String> {
+    // Validate branch BEFORE touching the filesystem.
+    if !is_safe_lane_branch(lane_branch) {
+        return Err(format!("invalid lane branch name: '{lane_branch}'"));
+    }
+    if clone_dir.exists() {
+        return Err(format!(
+            "isolated clone destination already exists: {}",
+            clone_dir.display()
+        ));
+    }
+
+    let host_canon = host_repo_root
+        .canonicalize()
+        .map_err(|e| format!("failed to canonicalize host repo: {e}"))?;
+
+    let base_commit = finished(
+        git_cli::git_captured_with_env(
+            &host_canon,
+            &["rev-parse", "HEAD"],
+            DEFAULT_TIMEOUT,
+            BOUNDARY_ENV,
+        ),
+        "git rev-parse HEAD",
+        |err| format!("git rev-parse HEAD failed: {err}"),
+    )?
+    .trim()
+    .to_owned();
+
+    let file_url = format!("file://{}", host_canon.display());
+    let clone_arg = path_arg(clone_dir)?;
+    finished(
+        git_cli::git_global_observed_with_env(
+            &[
+                "clone",
+                "--depth",
+                "1",
+                "--no-hardlinks",
+                &file_url,
+                &clone_arg,
+            ],
+            NETWORK_TIMEOUT,
+            &mut (),
+            BOUNDARY_ENV,
+        ),
+        "git clone --depth 1",
+        |err| format!("isolated shallow clone failed: {err}"),
+    )?;
+
+    if !clone_dir.join(".git").is_dir() {
+        return Err("isolated clone did not produce a standalone .git directory".into());
+    }
+
+    // Honor resolved `base_commit` explicitly when creating the lane branch.
+    finished(
+        git_in_clone(
+            clone_dir,
+            &["checkout", "-B", lane_branch, &base_commit],
+            NETWORK_TIMEOUT,
+        ),
+        "git checkout -B",
+        |err| format!("failed to create lane branch '{lane_branch}': {err}"),
+    )?;
+
+    Ok(IsolatedGitLane {
+        host_repo_root: host_canon,
+        clone_dir: clone_dir.to_path_buf(),
+        lane_branch: lane_branch.to_owned(),
+        base_commit,
+    })
+}
+
+/// Host-side fetch of `lane.lane_branch` from the container's isolated clone back to
+/// `refs/heads/<lane_branch>` on the host repository.
+///
+/// Runs with `-c core.hooksPath=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` so no hook
+/// can execute during fetch, and NEVER deletes `lane.clone_dir` on failure.
+pub fn fetch_lane_back_to_host(lane: &IsolatedGitLane) -> Result<String, String> {
+    if !is_safe_lane_branch(&lane.lane_branch) {
+        return Err(format!("invalid lane branch name: '{}'", lane.lane_branch));
+    }
+    let refspec = format!(
+        "+refs/heads/{}:refs/heads/{}",
+        lane.lane_branch, lane.lane_branch
+    );
+    let clone_arg = path_arg(&lane.clone_dir)?;
+    finished(
+        git_cli::git_captured_with_env(
+            &lane.host_repo_root,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "fetch",
+                "--no-tags",
+                &clone_arg,
+                &refspec,
+            ],
+            NETWORK_TIMEOUT,
+            BOUNDARY_ENV,
+        ),
+        "host git fetch",
+        |err| {
+            format!(
+                "host git fetch failed (preserving {}): {err}",
+                lane.clone_dir.display()
+            )
+        },
+    )?;
+
+    let lane_ref = format!("refs/heads/{}", lane.lane_branch);
+    let sha = finished(
+        git_cli::git_captured_with_env(
+            &lane.host_repo_root,
+            &["rev-parse", &lane_ref],
+            DEFAULT_TIMEOUT,
+            BOUNDARY_ENV,
+        ),
+        "git rev-parse lane branch",
+        |_| "failed to resolve fetched lane branch SHA".to_owned(),
+    )?;
+    Ok(sha.trim().to_owned())
+}
+
+/// Report produced by [`verify_lane_clone_clean`] before deleting a container lane checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneCleanReport {
+    pub clean: bool,
+    pub dirty_entries: Vec<String>,
+    pub stash_entries: Vec<String>,
+    pub extra_branches: Vec<String>,
+}
+
+/// Most bytes of the clone's index [`clone_status_porcelain`] copies. An index
+/// is a few MB per hundred thousand files; a larger one is refused (and the
+/// clone kept) rather than copied onto the host's disk.
+const MAX_LANE_INDEX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// What the clone status reads as its global config: nothing, so the user's own
+/// filter drivers (git-lfs's required `clean` among them) do not run on files a
+/// container wrote either.
+const EMPTY_CONFIG_FILE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// Attempts at an unused name for a [`HostStatusGitDir`].
+const STATUS_DIR_NAME_ATTEMPTS: u32 = 8;
+
+static STATUS_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// A git directory the host creates (owner-only on Unix) for one clone status,
+/// removed when dropped.
+struct HostStatusGitDir(PathBuf);
+
+impl HostStatusGitDir {
+    fn create() -> Result<Self, String> {
+        let base = std::env::temp_dir();
+        let mut last = String::new();
+        for _ in 0..STATUS_DIR_NAME_ATTEMPTS {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or(Duration::ZERO)
+                .as_nanos();
+            let path = base.join(format!(
+                "waylode-lane-status-{}-{}-{nanos}",
+                std::process::id(),
+                STATUS_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e.to_string(),
+                Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
+            }
+        }
+        Err(format!(
+            "no unused status directory name in {} after {STATUS_DIR_NAME_ATTEMPTS} attempts: {last}",
+            base.display()
+        ))
+    }
+}
+
+impl Drop for HostStatusGitDir {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            log::warn!(
+                target: "isolation",
+                "could not remove lane status git dir {}: {e}",
+                self.0.display()
+            );
+        }
+    }
+}
+
+/// Copies the clone's index into the host's status git directory. A missing
+/// index is left missing (status then reports every file, which reads as
+/// unsaved work); one that is not a regular file, or is over
+/// [`MAX_LANE_INDEX_BYTES`], is refused. On Unix the open refuses a symlink
+/// itself, so a swap after any check cannot redirect the read.
+fn copy_clone_index(from: &Path, to: &Path) -> Result<(), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // O_NONBLOCK keeps a FIFO planted as the index from blocking the open.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(from) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!(
+                "clone index {} is not a regular file",
+                from.display()
+            ))
+        }
+        _ => {}
+    }
+    let source = match options.open(from) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot open clone index {}: {e}", from.display())),
+    };
+    let meta = source
+        .metadata()
+        .map_err(|e| format!("cannot read clone index {}: {e}", from.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "clone index {} is not a regular file",
+            from.display()
+        ));
+    }
+    let too_large = || {
+        format!(
+            "clone index {} is over {MAX_LANE_INDEX_BYTES} bytes",
+            from.display()
+        )
+    };
+    if meta.len() > MAX_LANE_INDEX_BYTES {
+        return Err(too_large());
+    }
+    let mut dest = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(|e| format!("cannot create {}: {e}", to.display()))?;
+    let copied = std::io::copy(&mut source.take(MAX_LANE_INDEX_BYTES + 1), &mut dest)
+        .map_err(|e| format!("cannot copy clone index {}: {e}", from.display()))?;
+    if copied > MAX_LANE_INDEX_BYTES {
+        return Err(too_large());
+    }
+    Ok(())
+}
+
+/// Fills a fresh [`HostStatusGitDir`]: a config this function writes, `HEAD`
+/// detached at the clone's HEAD commit, empty `refs/` and `objects/` (objects
+/// are read from the clone through `GIT_OBJECT_DIRECTORY`), and a copy of the
+/// clone's index.
+fn write_status_git_dir(dir: &Path, head: &str, clone_index: &Path) -> Result<(), String> {
+    let config = match head.len() {
+        40 => "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        64 => {
+            "[core]\n\trepositoryformatversion = 1\n\tbare = false\n\
+             [extensions]\n\tobjectformat = sha256\n"
+        }
+        _ => return Err(format!("clone HEAD is not an object name: {head:?}")),
+    };
+    if !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("clone HEAD is not an object name: {head:?}"));
+    }
+    let write = |name: &str, bytes: &[u8]| {
+        std::fs::write(dir.join(name), bytes)
+            .map_err(|e| format!("cannot write {}: {e}", dir.join(name).display()))
+    };
+    write("config", config.as_bytes())?;
+    write("HEAD", format!("{head}\n").as_bytes())?;
+    for sub in ["refs", "objects"] {
+        std::fs::create_dir(dir.join(sub))
+            .map_err(|e| format!("cannot create {}: {e}", dir.join(sub).display()))?;
+    }
+    copy_clone_index(clone_index, &dir.join("index"))
+}
+
+/// `git status --porcelain` of the clone's work tree, read through a git
+/// directory the host owns instead of the clone's own `.git`.
+///
+/// Status reads the work tree, and reading it with the clone's config would run
+/// what that container-written config names: a `filter.<driver>.clean` or
+/// `.process` program (bound by `.git/info/attributes` or a `.gitattributes`,
+/// under a driver name the container picks, so no `-c` can blank it), a
+/// submodule's own config once status enters it, and a `core.worktree` that
+/// points the walk at any host directory. The host's git directory has none of
+/// that config, system and global config are skipped (so no filter driver is
+/// defined at all), and submodules are not entered; the seam's
+/// `GIT_OPTIONAL_LOCKS=0` keeps the index from being written back. Objects are
+/// read from the clone's store, which is only data.
+fn clone_status_porcelain(clone_dir: &Path, head: &str) -> Result<String, String> {
+    let objects = clone_dir.join(".git").join("objects");
+    match std::fs::symlink_metadata(&objects) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a plain directory; refusing to read objects through it",
+                objects.display()
+            ))
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", objects.display())),
+    }
+    let git_dir = HostStatusGitDir::create()?;
+    write_status_git_dir(&git_dir.0, head, &clone_dir.join(".git").join("index"))?;
+    let git_dir_arg = path_arg(&git_dir.0)?;
+    let work_tree = path_arg(clone_dir)?;
+    let objects_arg = path_arg(&objects)?;
+    let env = [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE),
+        ("GIT_OBJECT_DIRECTORY", objects_arg.as_str()),
+    ];
+    finished(
+        git_cli::git_global_observed_with_env(
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "--git-dir",
+                &git_dir_arg,
+                "--work-tree",
+                &work_tree,
+                "status",
+                "--porcelain",
+                "--ignore-submodules=all",
+            ],
+            DEFAULT_TIMEOUT,
+            &mut (),
+            &env,
+        ),
+        "git status",
+        |err| format!("git status of the lane clone failed: {err}"),
+    )
+}
+
+/// Verifies that an isolated container clone has NO uncommitted/untracked files,
+/// NO stashes, and NO unmerged commits on local branches other than `lane_branch`
+/// before `lane_root` may be deleted.
+///
+/// The clone is container-written: its `.git` must be a plain directory (a
+/// pointer file would send every check into another repository), the
+/// work-tree read goes through [`clone_status_porcelain`], and the rest only
+/// read refs and commits, which run no config-named program. Any refusal is an
+/// `Err`, and the caller keeps the clone.
+pub fn verify_lane_clone_clean(
+    clone_dir: &Path,
+    lane_branch: &str,
+) -> Result<CloneCleanReport, String> {
+    if !is_safe_lane_branch(lane_branch) {
+        return Err(format!("invalid lane branch name: '{lane_branch}'"));
+    }
+    let clone_git = clone_dir.join(".git");
+    match std::fs::symlink_metadata(&clone_git) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a plain directory; refusing to run git through it",
+                clone_git.display()
+            ))
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", clone_git.display())),
+    }
+
+    let git_ro = |args: &[&str]| -> Result<String, String> {
+        let what = format!("git {args:?}");
+        finished(
+            git_in_clone(clone_dir, args, DEFAULT_TIMEOUT),
+            &what,
+            |err| format!("{what} failed: {err}"),
+        )
+    };
+
+    let head = git_ro(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let status_out = clone_status_porcelain(clone_dir, head.trim())?;
+    let dirty_entries: Vec<String> = status_out
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    let stash_out = git_ro(&["stash", "list"])?;
+    let stash_entries: Vec<String> = stash_out
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    let branches_out = git_ro(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
+    let mut extra_branches = Vec::new();
+    let target_ref = format!("refs/heads/{lane_branch}");
+    for branch in branches_out
+        .lines()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        if branch == lane_branch {
+            continue;
+        }
+        let other_ref = format!("refs/heads/{branch}");
+        let range = format!("{target_ref}..{other_ref}");
+        match git_ro(&["rev-list", "--count", &range]) {
+            Ok(count_str) => {
+                let count = count_str.trim().parse::<u64>().unwrap_or(1);
+                if count > 0 {
+                    extra_branches.push(format!("{branch} ({count} unmerged commits)"));
+                }
+            }
+            Err(_) => {
+                extra_branches.push(branch.to_owned());
+            }
+        }
+    }
+
+    let clean = dirty_entries.is_empty() && stash_entries.is_empty() && extra_branches.is_empty();
+    Ok(CloneCleanReport {
+        clean,
+        dirty_entries,
+        stash_entries,
+        extra_branches,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::git_in;
+
+    #[test]
+    fn refuses_rw_bind_mount_of_git_common_dir() {
+        let common = Path::new("/tmp/main-repo/.git");
+        let mounts = vec![
+            "/tmp/workspace:/workspace:rw".to_owned(),
+            "/tmp/main-repo/.git:/workspace/.git".to_owned(),
+        ];
+        let err = validate_container_mounts(&mounts, Some(common)).unwrap_err();
+        assert!(err.contains("git-common-dir") || err.contains("git admin"));
+
+        let ro_mounts = vec![
+            "/tmp/isolated-lane:/workspace:rw".to_owned(),
+            "/tmp/other:/readonly:ro".to_owned(),
+        ];
+        assert!(validate_container_mounts(&ro_mounts, Some(common)).is_ok());
+    }
+
+    #[test]
+    fn rejects_unsafe_lane_branch_names_and_protected_trunks() {
+        for bad in [
+            "",
+            "main",
+            "master",
+            "HEAD",
+            "-upload-pack=evil",
+            "lane..escape",
+            "lane:refs/heads/main",
+            "lane*",
+            "lane?",
+            "lane[0]",
+            "lane.lock",
+        ] {
+            assert!(!is_safe_lane_branch(bad), "{bad:?} must be rejected");
+        }
+        assert!(is_safe_lane_branch("waylode-lane/term-1"));
+    }
+
+    #[test]
+    fn default_container_lane_root_avoids_var_folders_tmpdir() {
+        let p = default_container_lane_root("term-123");
+        let s = p.to_string_lossy();
+        assert!(!s.contains("/var/folders/"));
+        assert!(s.ends_with("term-123"));
+    }
+
+    #[test]
+    fn option_a_shallow_clone_and_host_fetch_roundtrip_preserves_clone_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_repo = tmp.path().join("host-repo");
+        std::fs::create_dir_all(&host_repo).unwrap();
+
+        git_in(&host_repo, &["init"]);
+        std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+        git_in(&host_repo, &["add", "README.md"]);
+        git_in(&host_repo, &["commit", "-m", "initial"]);
+
+        let clone_dir = tmp.path().join("lane-clone");
+        let lane = prepare_isolated_shallow_clone(&host_repo, &clone_dir, "lane/test-1").unwrap();
+        assert!(clone_dir.join(".git").is_dir());
+
+        std::fs::write(clone_dir.join("work.txt"), "isolated work\n").unwrap();
+        git_in(&clone_dir, &["add", "work.txt"]);
+        git_in(&clone_dir, &["commit", "-m", "lane work"]);
+
+        let fetched_sha = fetch_lane_back_to_host(&lane).unwrap();
+        assert!(!fetched_sha.is_empty());
+        assert_ne!(fetched_sha, lane.base_commit);
+
+        // If fetch fails (e.g. missing target branch), clone_dir MUST still exist on disk.
+        let mut missing_branch = lane.clone();
+        missing_branch.lane_branch = "lane/does-not-exist".into();
+        assert!(fetch_lane_back_to_host(&missing_branch).is_err());
+        assert!(clone_dir.exists());
+    }
+
+    #[test]
+    fn verify_lane_clone_clean_detects_dirty_files_stashes_and_unmerged_extra_branches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_repo = tmp.path().join("host-repo");
+        std::fs::create_dir_all(&host_repo).unwrap();
+
+        git_in(&host_repo, &["init"]);
+        std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+        git_in(&host_repo, &["add", "README.md"]);
+        git_in(&host_repo, &["commit", "-m", "initial"]);
+
+        let clone_dir = tmp.path().join("lane-clone");
+        let lane = prepare_isolated_shallow_clone(&host_repo, &clone_dir, "lane/clean-1").unwrap();
+        assert!(
+            verify_lane_clone_clean(&clone_dir, &lane.lane_branch)
+                .unwrap()
+                .clean
+        );
+
+        // 1. Untracked file -> unclean.
+        std::fs::write(clone_dir.join("untracked.txt"), "wip\n").unwrap();
+        let rep_dirty = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
+        assert!(!rep_dirty.clean);
+        assert!(!rep_dirty.dirty_entries.is_empty());
+        std::fs::remove_file(clone_dir.join("untracked.txt")).unwrap();
+
+        // 2. Stashed change -> unclean.
+        std::fs::write(clone_dir.join("README.md"), "stashed\n").unwrap();
+        git_in(&clone_dir, &["stash", "push", "-m", "wip-stash"]);
+        let rep_stash = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
+        assert!(!rep_stash.clean);
+        assert!(!rep_stash.stash_entries.is_empty());
+        git_in(&clone_dir, &["stash", "drop"]);
+
+        // 3. Extra local branch with unmerged commit -> unclean.
+        git_in(&clone_dir, &["checkout", "-b", "lane/extra-side"]);
+        std::fs::write(clone_dir.join("side.txt"), "side\n").unwrap();
+        git_in(&clone_dir, &["add", "side.txt"]);
+        git_in(&clone_dir, &["commit", "-m", "side commit"]);
+        git_in(&clone_dir, &["checkout", &lane.lane_branch]);
+        let rep_branch = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
+        assert!(!rep_branch.clean);
+        assert!(!rep_branch.extra_branches.is_empty());
+    }
+
+    fn append(path: &Path, text: &str) {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    fn planted_lane(tmp: &Path, branch: &str) -> (PathBuf, IsolatedGitLane) {
+        let host_repo = tmp.join("host-repo");
+        std::fs::create_dir_all(&host_repo).unwrap();
+        git_in(&host_repo, &["init"]);
+        std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+        git_in(&host_repo, &["add", "README.md"]);
+        git_in(&host_repo, &["commit", "-m", "initial"]);
+        let clone_dir = tmp.join("lane-clone");
+        let lane = prepare_isolated_shallow_clone(&host_repo, &clone_dir, branch).unwrap();
+        (host_repo, lane)
+    }
+
+    /// The clone's `.git` is container-written, so the cleanliness check, which
+    /// runs on the host, must run no program that `.git` names. On 040ead0d5
+    /// `git status` read the clone's own config: the planted filter ran, and
+    /// status entered the planted submodule and ran that repository's filter.
+    #[test]
+    fn verify_lane_clone_clean_runs_no_program_the_clone_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_host, lane) = planted_lane(tmp.path(), "lane/planted-1");
+        let clone_dir = lane.clone_dir.clone();
+
+        // A nested repository the clone's index records as a submodule.
+        let sub = clone_dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        git_in(&sub, &["init"]);
+        std::fs::write(sub.join("f.txt"), "x\n").unwrap();
+        git_in(&sub, &["add", "f.txt"]);
+        git_in(&sub, &["commit", "-m", "sub"]);
+        git_in(&clone_dir, &["add", "sub"]);
+
+        // What the container plants. Written as files, because running git
+        // here would run them.
+        // `core.worktree` is planted in its own test: here it would point
+        // status away from the edited files, so no filter would get the chance
+        // to run and this test could pass on the code it guards against.
+        let markers = tmp.path().join("markers");
+        std::fs::create_dir_all(&markers).unwrap();
+        // Double-quoted, as `git config` writes them: unquoted, the `;` would
+        // start a config comment, git would run a truncated command that fails
+        // before touching its marker, and the test would pass on the bug.
+        let filter = |name: &str| format!("\"sh -c 'touch {}/{name}; cat'\"", markers.display());
+        let program =
+            |name: &str| format!("\"sh -c 'touch {}/{name}; exit 1'\"", markers.display());
+        append(
+            &clone_dir.join(".git/config"),
+            &format!(
+                "[filter \"evil\"]\n\tclean = {}\n\tprocess = {}\n\
+                 [core]\n\tfsmonitor = {}\n\
+                 [log]\n\tshowSignature = true\n[gpg]\n\tprogram = {}\n",
+                filter("clean"),
+                filter("process"),
+                program("fsmonitor"),
+                program("gpg"),
+            ),
+        );
+        std::fs::create_dir_all(clone_dir.join(".git/info")).unwrap();
+        std::fs::write(clone_dir.join(".git/info/attributes"), "* filter=evil\n").unwrap();
+        std::fs::write(clone_dir.join(".gitattributes"), "* filter=evil\n").unwrap();
+        append(
+            &sub.join(".git/config"),
+            &format!(
+                "[filter \"evil\"]\n\tclean = {}\n",
+                filter("submodule-clean")
+            ),
+        );
+        std::fs::create_dir_all(sub.join(".git/info")).unwrap();
+        std::fs::write(sub.join(".git/info/attributes"), "* filter=evil\n").unwrap();
+
+        // Same-size edits, so git has to hash the files to see the change.
+        std::fs::write(clone_dir.join("README.md"), "bAse\n").unwrap();
+        std::fs::write(sub.join("f.txt"), "y\n").unwrap();
+
+        let report = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
+        let ran: Vec<_> = std::fs::read_dir(&markers)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(ran.is_empty(), "planted programs ran on the host: {ran:?}");
+        assert!(!report.clean);
+        assert!(
+            report.dirty_entries.iter().any(|e| e == " M README.md"),
+            "status must read the clone's own work tree: {:?}",
+            report.dirty_entries
+        );
+    }
+
+    /// A `core.worktree` planted in the clone's config would point the host's
+    /// status walk at any directory (on 040ead0d5, `/Users` stalled it past two
+    /// minutes). The check reads the clone's own work tree whatever it says.
+    #[test]
+    fn verify_lane_clone_clean_reads_the_clone_work_tree_whatever_its_config_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_host, lane) = planted_lane(tmp.path(), "lane/worktree-1");
+        let clone_dir = lane.clone_dir.clone();
+        let decoy = tmp.path().join("decoy");
+        std::fs::create_dir_all(&decoy).unwrap();
+        append(
+            &clone_dir.join(".git/config"),
+            &format!("[core]\n\tworktree = {}\n", decoy.display()),
+        );
+        std::fs::write(clone_dir.join("README.md"), "bAse\n").unwrap();
+
+        let report = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
+        assert_eq!(
+            report.dirty_entries,
+            vec![" M README.md".to_owned()],
+            "status must read the clone's own work tree"
+        );
+    }
+
+    /// An index the container swapped for a symlink would be read from
+    /// wherever it points: here, the host repository's own valid index, which
+    /// 040ead0d5 read without complaint. It is refused, so the clone is kept.
+    #[cfg(unix)]
+    #[test]
+    fn verify_lane_clone_clean_refuses_a_symlinked_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (host_repo, lane) = planted_lane(tmp.path(), "lane/redirect-index");
+        let index = lane.clone_dir.join(".git/index");
+        std::fs::remove_file(&index).unwrap();
+        std::os::unix::fs::symlink(host_repo.join(".git/index"), &index).unwrap();
+        let err = verify_lane_clone_clean(&lane.clone_dir, &lane.lane_branch).unwrap_err();
+        assert!(err.contains("index"), "{err}");
+    }
+
+    /// A `.git` the container swapped for a pointer file would send every
+    /// check into another repository. It is refused, so the clone is kept.
+    #[test]
+    fn verify_lane_clone_clean_refuses_a_git_pointer_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (host_repo, lane) = planted_lane(tmp.path(), "lane/redirect-gitdir");
+        let clone_dir = lane.clone_dir.clone();
+        std::fs::rename(clone_dir.join(".git"), tmp.path().join("moved-git")).unwrap();
+        std::fs::write(
+            clone_dir.join(".git"),
+            format!("gitdir: {}\n", host_repo.join(".git").display()),
+        )
+        .unwrap();
+        let err = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap_err();
+        assert!(err.contains("not a plain directory"), "{err}");
+    }
+}

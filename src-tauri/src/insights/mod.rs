@@ -9,7 +9,6 @@
 mod app_facets;
 pub mod claims;
 mod collision_memo;
-pub mod spend;
 mod entity_collision;
 #[cfg(test)]
 mod head_divergence_tests;
@@ -21,6 +20,7 @@ mod merge_adv_tests;
 pub mod merge_conflicts;
 #[cfg(test)]
 mod merge_conflicts_bench_tests;
+pub mod spend;
 
 pub use crate::engine::worktree::ScanDeadline;
 pub use app_facets::{
@@ -43,7 +43,7 @@ use crate::engine::git_cli::git_text;
 use crate::engine::git_reader::{FileStatus, GitReader};
 use crate::engine::process::read_cancel::CallerScope;
 use crate::engine::repo_op::{self, RepoOperation};
-use crate::engine::validate_repo;
+use crate::engine::validate_repo_git_safe;
 use crate::engine::worktree::{self, agent_layout, changed_paths_within, StatusRead, WorktreeInfo};
 use crate::ipc_error::CommandError;
 use crate::ledger::{FleetMetrics, LedgerStatus};
@@ -879,7 +879,7 @@ fn fill_head_divergence(
         .iter()
         .map(|(head, branch)| (head.as_str(), branch.as_deref()))
         .collect();
-    let measured = match validate_repo(repo_path) {
+    let measured = match validate_repo_git_safe(repo_path) {
         Ok(repo) => worktree::measure_head_divergence_for_worktrees(&repo, &asked, clock),
         Err(error) => worktree::HeadDivergences {
             unread: Some(error.into_message()),
@@ -957,7 +957,7 @@ fn agent_summary(
 /// run — an unvalidatable path, or a `.git` directory that would not be read —
 /// which used to arrive as the same empty string as a clean worktree.
 fn detect_operation(path: &str) -> (String, bool) {
-    let Ok(repo) = validate_repo(path) else {
+    let Ok(repo) = validate_repo_git_safe(path) else {
         return (String::new(), false);
     };
     // The kind alone: this row reports which operation is parked, and the full
@@ -1910,7 +1910,7 @@ fn fleet_facet(
     window_days: u32,
     observation: &live_sessions::Observation,
 ) -> FleetRepoFacet {
-    let repo = match validate_repo(repo_path) {
+    let repo = match validate_repo_git_safe(repo_path) {
         Ok(path) => path,
         Err(error) => return unreadable_facet(repo_path, error.into_message()),
     };
@@ -2606,7 +2606,7 @@ fn resolve_target(repo_path: &str, worktree_path: Option<&str>) -> Result<String
     if Path::new(requested) == Path::new(repo_path) {
         return Ok(repo_path.to_string());
     }
-    let family = worktree::resolve_worktree_family(repo_path, requested)?;
+    let family = worktree::resolve_worktree_family_git_safe(repo_path, requested)?;
     Ok(family.worktree.to_string_lossy().into_owned())
 }
 
@@ -2774,7 +2774,7 @@ pub fn change_context(repo_path: &str, worktree_path: Option<&str>) -> ChangeCon
     };
 
     let (operation, operation_ok, operation_error) =
-        match validate_repo(&target).and_then(|repo| repo_op::detect(&repo)) {
+        match validate_repo_git_safe(&target).and_then(|repo| repo_op::detect(&repo)) {
             Ok(found) => (found, true, String::new()),
             Err(error) => (None, false, error.into_message()),
         };
@@ -2832,11 +2832,11 @@ pub fn change_context(repo_path: &str, worktree_path: Option<&str>) -> ChangeCon
         ),
     };
 
-    let (task_id, task_ok, task_error) = match crate::ledger::bindings::resolve(repo_path, &target)
-    {
-        Ok(found) => (found.unwrap_or_default(), true, String::new()),
-        Err(error) => (String::new(), false, error.to_string()),
-    };
+    let (task_id, task_ok, task_error) =
+        match crate::ledger::bindings::resolve_for_read(repo_path, &target) {
+            Ok(found) => (found.unwrap_or_default(), true, String::new()),
+            Err(error) => (String::new(), false, error.to_string()),
+        };
 
     ChangeContext {
         repo_path: repo_path.to_string(),
@@ -2978,12 +2978,6 @@ pub(crate) fn bundled_binary_compat(
     } else {
         Err(status.error)
     }
-}
-
-#[cfg(unix)]
-#[allow(dead_code)]
-pub(crate) fn bundled_binary(env_var: &str, stem: &str) -> Result<std::path::PathBuf, String> {
-    bundled_binary_compat(env_var, env_var, stem)
 }
 
 /// Single-quotes `text` for a POSIX shell.

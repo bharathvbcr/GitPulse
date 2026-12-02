@@ -648,3 +648,104 @@ fn a_racing_duplicate_reflog_row_is_refused_by_the_index_and_is_not_a_dropped_ap
     })
     .unwrap();
 }
+
+#[test]
+fn readonly_opens_refuse_newer_writer_generation_with_writer_too_old() {
+    let (_dir, repo) = repo_dir();
+    append(reflog_draft(&repo, Some("2026-03-04T05:06:07.000Z"))).unwrap();
+    let db_path = ledger_path(&repo);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "user_version", WRITER_VERSION + 1)
+            .unwrap();
+    }
+    let err = open_readonly(&db_path).expect_err("open_readonly must refuse newer user_version");
+    assert_eq!(err.code, "writer_too_old", "{err:?}");
+    assert!(err.message.contains("Update Waylode"), "{err:?}");
+
+    let init_err = open_readonly_initialised(&db_path)
+        .expect_err("open_readonly_initialised must refuse newer user_version");
+    assert_eq!(init_err.code, "writer_too_old", "{init_err:?}");
+
+    let status = status_readonly(&repo);
+    assert_eq!(status.error_code, "writer_too_old", "{status:?}");
+    assert!(status.error.contains("Update Waylode"), "{status:?}");
+
+    let tail_err = tail_readonly(&repo, 0, 10)
+        .expect_err("tail_readonly must refuse newer ledger");
+    assert_eq!(tail_err.code, "writer_too_old", "{tail_err:?}");
+}
+
+#[test]
+fn writer_2_ledger_missing_land_identities_upgrades_transactionally_and_fast_paths_after() {
+    let (_dir, repo) = repo_dir();
+    let db_path = ledger_path(&repo);
+    // Create a valid writer-2 ledger via `open` (not cached in `with_conn`),
+    // then drop `land_identities` to simulate a pre-land_identities writer-2 DB.
+    drop(open(&db_path).unwrap());
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS land_identities;")
+            .unwrap();
+        assert!(!has_current_schema(&conn).unwrap());
+    }
+    // Cold `with_conn` open at WRITER_VERSION == 2 must atomically recreate
+    // `land_identities` and both of its indexes.
+    with_conn(&repo, |conn| {
+        assert!(has_current_schema(conn)?);
+        let stamped: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(stamped, WRITER_VERSION);
+        Ok(())
+    })
+    .unwrap();
+    // Subsequent fresh open takes the read-only fast path cleanly.
+    let reopened = open(&db_path).unwrap();
+    assert!(has_current_schema(&reopened).unwrap());
+}
+
+/// The fast path may only skip the schema batch when the batch would change
+/// nothing, so it must name every object the batch creates. A creating line it
+/// failed to parse would be an object it never checks.
+#[test]
+fn the_fast_path_names_every_object_the_schema_batch_creates() {
+    let names = schema_object_names();
+    assert_eq!(
+        names.len(),
+        SCHEMA.matches("CREATE ").count(),
+        "a CREATE the fast path does not parse: {names:?}"
+    );
+    for known in [
+        "events",
+        "idx_events_ts",
+        "idx_events_action",
+        "land_identities",
+    ] {
+        assert!(names.contains(&known), "{known}: {names:?}");
+    }
+}
+
+/// Dropping any one object from a current-stamp ledger sends the next writable
+/// open through the batch, which restores it, for a table and an index alike.
+#[test]
+fn a_current_ledger_missing_any_one_schema_object_is_repaired_on_the_next_open() {
+    for dropped in [
+        ("INDEX", "idx_events_ts"),
+        ("INDEX", "idx_events_binding"),
+        ("INDEX", "idx_pulse_snapshots_repo_day"),
+        ("TABLE", "fleet_languages"),
+    ] {
+        let (_dir, repo) = repo_dir();
+        let db_path = ledger_path(&repo);
+        drop(open(&db_path).unwrap());
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(&format!("DROP {} {}", dropped.0, dropped.1))
+                .unwrap();
+            assert!(!has_current_schema(&conn).unwrap(), "{dropped:?}");
+        }
+        let reopened = open(&db_path).unwrap();
+        assert!(has_current_schema(&reopened).unwrap(), "{dropped:?}");
+    }
+}

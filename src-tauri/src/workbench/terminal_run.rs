@@ -391,6 +391,17 @@ fn start<R: tauri::Runtime>(
             launch: options,
         },
     )?;
+    let isolation_policy = crate::isolation::effective::effective_isolation_policy()
+        .map_err(|message| WorkbenchError::new("isolation_error", message))?;
+    let (args, isolation) = terminal_command::apply_isolation_posture(
+        Some(&source.provider),
+        Some(&source.permission_mode),
+        std::path::Path::new(&source.cwd),
+        &isolation_policy,
+        Some(args),
+    )
+    .map_err(|message| WorkbenchError::new("isolation_error", message))?;
+    let args = args.unwrap_or_default();
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| WorkbenchError::new("clock_error", e.to_string()))?
@@ -419,7 +430,7 @@ fn start<R: tauri::Runtime>(
     // `terminal_command::check` above); the program is only where it lives.
     let launcher = terminal::session_identity::Launcher::from_name(&source.provider)
         .ok_or_else(|| WorkbenchError::new("launch_error", "That provider is not a launcher."))?;
-    terminal::spawn_tracked_session(
+    terminal::spawn_tracked_session_isolated(
         app,
         terminals,
         &source.cwd,
@@ -430,6 +441,7 @@ fn start<R: tauri::Runtime>(
         args,
         output,
         observer,
+        isolation,
     )
     .map_err(|e| WorkbenchError::new("launch_error", e.into_message()))
 }
@@ -1177,6 +1189,7 @@ mod tests {
                 server::serve(server::ServeConfig {
                     dir,
                     idle_exit: Duration::from_secs(2),
+                    wakeups: None,
                 })
             })
         };

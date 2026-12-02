@@ -219,6 +219,37 @@ describe("remote release lifecycle", () => {
     expect(runReleaseStage(options, run).release_id).toBe("42");
     expect(calls.some(call => call.includes("POST"))).toBe(false);
   });
+  it("renames a resumed legacy GitPulse-titled draft to Waylode in both prepare and finalize", () => {
+    const legacy = {...draft(), name: `GitPulse ${tag}`, assets: []};
+    const prep = fixture({release: legacy, list: [legacy]});
+    expect(runReleaseStage(options, prep.run).release_id).toBe("42");
+    expect(prep.patches).toHaveLength(1);
+    expect(JSON.parse(prep.patches[0])).toMatchObject({tag_name: tag, name: `Waylode ${tag}`});
+
+    const finLegacy = {...draft(), name: `GitPulse ${tag}`};
+    const fin = fixture({release: finLegacy});
+    const deps = bundleDeps();
+    expect(runReleaseStage({...options, stage: "finalize", releaseId: "42", notes: "release notes", ...deps}, fin.run).release_id).toBe("42");
+    expect(fin.patches).toHaveLength(1);
+    expect(JSON.parse(fin.patches[0])).toMatchObject({tag_name: tag, name: `Waylode ${tag}`, body: "release notes"});
+  });
+  it("resolves package.json fallback tag independent of process.cwd()", () => {
+    const prev = process.cwd();
+    const other = mkdtempSync(path.join(tmpdir(), "waylode-cwd-"));
+    scratch.push(other);
+    process.chdir(other);
+    try {
+      const ctx = resolveReleaseContext({}, (_prog, args) => {
+        if (args[0] === "config") return {status: 0, failed: false, stdout: "https://github.com/owner/repo.git\n"};
+        if (args[0] === "rev-parse") return {status: 0, failed: false, stdout: `${commit}\n`};
+        if (args[0] === "tag") return {status: 0, failed: false, stdout: ""};
+        return {status: 1, failed: false, stdout: ""};
+      });
+      expect(ctx.tag).toMatch(/^v\d+\.\d+\.\d+/);
+    } finally {
+      process.chdir(prev);
+    }
+  });
   it("resumes a draft GitHub detached from the git tag instead of creating a second one", () => {
     const untagged = {...draft(), tag_name: "untagged-f782e62dab083869a408"};
     const {run, calls} = fixture({release: untagged, list: [untagged]});

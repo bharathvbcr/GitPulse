@@ -9,7 +9,7 @@ export const STORAGE_KEY = "gitpulse_sidebar_layout";
 export const SECTION_STORAGE_KEY = "gitpulse_sidebar_sections";
 export const SIDEBAR_NAV_STORAGE_KEY = "gitpulse_sidebar_nav";
 
-export type SidebarView = "git" | "files";
+export type SidebarView = "git" | "graph" | "files";
 /**
  * Where a clicked file opens. "auto" is the surface the user last worked in:
  * a terminal split while the terminal was, the Code page otherwise
@@ -190,14 +190,14 @@ const DEFAULT_SIDEBAR_NAV: SidebarNavPrefs = {
 const SIDEBAR_NAV_VERSION = 2;
 
 export function normalizeSidebarView(raw: unknown): SidebarView {
-  return raw === "files" ? "files" : "git";
+  return raw === "files" || raw === "graph" ? raw : "git";
 }
 
 /** The sidebar's views, in the order its switcher draws them. */
-export const SIDEBAR_VIEWS: readonly SidebarView[] = ["git", "files"];
+export const SIDEBAR_VIEWS: readonly SidebarView[] = ["git", "graph", "files"];
 
 /**
- * The view an arrow, Home or End press in the Git | Explorer tablist moves to,
+ * The view an arrow, Home or End press in the Git | Graph | Explorer tablist moves to,
  * or null for a key the tablist does not own. The movement is the shared
  * tablist's (`dom/tablist.ts`), so it wraps and jumps like every other tab
  * strip here.

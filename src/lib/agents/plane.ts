@@ -206,6 +206,8 @@ export interface PlaneTerminal {
   attentionAt?: number | null;
   fullyIdle?: boolean;
   providerSessionId?: string | null;
+  /** Option A parent PTY session id when spawned/granted as a child. */
+  parentSessionId?: string | null;
   /** Live hook-reported subagents tracked under this session (`HubSessionState.active_subagents`). */
   activeSubagents?: readonly PlaneSubagent[];
 }
@@ -400,6 +402,8 @@ interface Draft {
   diskSessions: number | null;
   /** The terminal's backend session id: what a launched process's `session:<id>` tree names. */
   sessionId: string | null;
+  /** Option A parent PTY session id when spawned/granted as a child. */
+  parentSessionId: string | null;
   /** Whether the terminal behind this row launched its run (`attempt`) or continues one. */
   runRole: "attempt" | "continuation" | null;
   /** The draft this one nests under. Set after the attempts are folded. */
@@ -699,6 +703,7 @@ function attach(draft: Draft, terminal: PlaneTerminal): void {
   }
   draft.fullyIdle = Boolean(terminal.fullyIdle);
   draft.providerSessionId = terminal.providerSessionId ?? null;
+  draft.parentSessionId = terminal.parentSessionId ?? null;
   draft.activeSubagents = (terminal.activeSubagents ?? [])
     .filter((sub) => Boolean(sub.agentId?.trim()))
     .map((sub) => ({
@@ -746,6 +751,7 @@ function fromCheckout(family: Family, item: WorktreeSummary, collisions: Set<str
     parallelFloor: family.floor,
     diskSessions: family.diskSessions,
     sessionId: null,
+    parentSessionId: null,
     runRole: null,
     parent: null,
     activeSubagents: [],
@@ -796,6 +802,7 @@ function fromTerminal(terminal: PlaneTerminal, cwd: string | null, places: Reado
     parallelFloor: false,
     diskSessions: null,
     sessionId: null,
+    parentSessionId: null,
     runRole: null,
     parent: null,
     activeSubagents: [],
@@ -861,6 +868,7 @@ function fromTask(task: PlaneTask, places: ReadonlyMap<string, Place>, paths: Pa
     parallelFloor: false,
     diskSessions: null,
     sessionId: null,
+    parentSessionId: null,
     runRole: null,
     parent: null,
     activeSubagents: [],
@@ -1287,6 +1295,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
           liveKey: null,
           taskRunId: null,
           sessionId: null,
+          parentSessionId: null,
           runRole: null,
           parent: null,
           activeSubagents: [],
@@ -1476,6 +1485,33 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     const parent = draftOf.get(row)?.parent;
     const parentRow = parent ? rowOf.get(parent) : undefined;
     if (!parentRow || !kept.has(parentRow)) continue;
+    row.parentId = parentRow.id;
+    parentRow.children.push(row);
+  }
+  const rowBySessionId = new Map<string, AgentRow>();
+  for (const row of rows) {
+    if (row.sessionId && !rowBySessionId.has(row.sessionId)) {
+      rowBySessionId.set(row.sessionId, row);
+    }
+  }
+  const rowById = new Map(rows.map((row) => [row.id, row]));
+  for (const row of rows) {
+    if (row.parentId !== null) continue;
+    const parentSid = draftOf.get(row)?.parentSessionId;
+    if (!parentSid) continue;
+    const parentRow = rowBySessionId.get(parentSid);
+    if (!parentRow || parentRow === row) continue;
+    // Guard against parent cycles before nesting.
+    let cursor: AgentRow | undefined = parentRow;
+    let cyclic = false;
+    while (cursor?.parentId) {
+      if (cursor.parentId === row.id) {
+        cyclic = true;
+        break;
+      }
+      cursor = rowById.get(cursor.parentId);
+    }
+    if (cyclic) continue;
     row.parentId = parentRow.id;
     parentRow.children.push(row);
   }

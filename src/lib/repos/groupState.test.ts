@@ -7,7 +7,6 @@ import {
   explicitlyExpandedGroups,
   setGroupExplicitlyExpanded,
   setGroupInactiveCollapsed,
-  toggleGroupInactiveCollapsed,
 } from "./groupState";
 
 const collapsed = () => [...get(collapsedInactiveGroups)];
@@ -94,19 +93,7 @@ describe("setGroupExplicitlyExpanded", () => {
   });
 });
 
-describe("toggleGroupInactiveCollapsed and clearGroupState", () => {
-  it("toggles a group in and out of the collapsed set", () => {
-    toggleGroupInactiveCollapsed("a");
-    expect(collapsed()).toEqual(["a"]);
-    toggleGroupInactiveCollapsed(" a ");
-    expect(collapsed()).toEqual([]);
-  });
-
-  it("ignores a blank toggle", () => {
-    toggleGroupInactiveCollapsed("  ");
-    expect(collapsed()).toEqual([]);
-  });
-
+describe("clearGroupState", () => {
   it("clears both sets", () => {
     setGroupInactiveCollapsed("a", true);
     setGroupExplicitlyExpanded("b", true);

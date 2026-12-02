@@ -299,3 +299,26 @@ export function setWipLimit(boards: Record<string, BoardPrefs>, key: string, sta
 export function sameSnapshot(a: TaskViewSnapshot, b: TaskViewSnapshot): boolean {
   return JSON.stringify(sanitizeSnapshot(a)) === JSON.stringify(sanitizeSnapshot(b));
 }
+
+/**
+ * Merges read-only saved views contributed by enabled declarative mods onto
+ * a board's view list without mutating persisted user views.
+ */
+export function mergeModSavedViews(
+  userViews: readonly SavedTaskView[],
+  modViews: readonly { id: string; name: string; snapshot: unknown }[],
+): SavedTaskView[] {
+  const seen = new Set(userViews.map((v) => v.name.toLowerCase()));
+  const merged = [...userViews];
+  for (const mod of modViews) {
+    const clean = viewName(mod.name);
+    if (!clean || seen.has(clean.toLowerCase())) continue;
+    seen.add(clean.toLowerCase());
+    merged.push({
+      id: `mod:${mod.id.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 56)}`,
+      name: clean,
+      ...sanitizeSnapshot(mod.snapshot),
+    });
+  }
+  return merged;
+}

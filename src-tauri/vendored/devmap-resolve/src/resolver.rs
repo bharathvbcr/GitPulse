@@ -382,10 +382,23 @@ pub struct Resolver {
     /// `<file>::<exported name>` -> the file that declares it, for
     /// `export { x } from './m'`. See `compute_reexport_chains`.
     reexport_chains: BTreeMap<String, String>,
-    /// Set when the glob expansion behind `reexport_chains` stopped at
-    /// `REEXPORT_GLOB_MAX_HOPS`, so the chains are a partial map. See
-    /// [`Self::reexport_glob_cutoff`].
+    /// Set when the glob expansion behind `reexport_chains` or restricted
+    /// Rust glob expansion stopped at `REEXPORT_GLOB_MAX_HOPS`, so the chains
+    /// are a partial map. See [`Self::reexport_glob_cutoff`].
     reexport_glob_cutoff: Option<ReexportGlobCutoff>,
+    /// Rust: `<file>::<local>` -> restricted re-export hop (`pub(crate)`,
+    /// `pub(super)`, `pub(in path)`), plus demoted `pub use` hops over
+    /// crate-/module-restricted declarations.
+    rust_restricted_reexports: BTreeMap<String, rust_site_scope::RustRestrictedHop>,
+    /// Rust: `<file>` -> module files glob-imported with restricted visibility.
+    rust_restricted_module_globs: BTreeMap<String, Vec<rust_site_scope::RustRestrictedGlobTarget>>,
+    /// Rust: `<file>::<local>` keys where a restricted explicit `use` and a
+    /// glob in the same file collide (or two globs publish different targets).
+    rust_glob_collisions: BTreeSet<String>,
+    /// Rust: `<file>::<local>` claimed by any restricted explicit `use`.
+    rust_restricted_claims: BTreeSet<String>,
+    /// Rust: demoted public-glob hops over restricted declarations.
+    rust_demoted_chains: BTreeMap<String, rust_site_scope::RustRestrictedHop>,
     /// Rust: `<file>` -> the module files its `pub use m::*;` globs name. A
     /// module path segment that is no child of a file may be a module one of
     /// these publishes (see `rust_module_through_globs`).
@@ -405,10 +418,9 @@ pub struct Resolver {
     /// one declaration it comes from (`None` when that is not one declaration).
     /// Present only when the index can prove the set whole.
     rust_glob_names: BTreeMap<(String, usize), rust_site_scope::GlobNames>,
-    /// Rust: a file a `#[path = "x.rs"] mod x;` declaration names -> the one
-    /// file that declares it. That file is the module's parent, whatever the
-    /// directory layout says (see `compute_rust_path_modules`).
-    rust_path_modules: BTreeMap<String, String>,
+    /// Root-down Rust crate-instance and module-parent graph (replaces `rust_path_modules`
+    /// and `rust_crate_src_root`).
+    rust_module_graph: rust_site_scope::RustModuleGraph,
     /// Rust: `<file>` -> the module files its `use m::*;` globs name, private
     /// ones included. A child module sees what its parent's private globs
     /// brought in, which `rust_module_globs` (the `pub use` surface) does not say.
@@ -493,6 +505,12 @@ pub struct Resolver {
     subtypes: BTreeMap<(LangFamily, String), BTreeSet<String>>,
     /// Per-file local import name → (target file, exported symbol) for import-scoped calls (G6).
     import_bindings: BTreeMap<String, BTreeMap<String, (String, String)>>,
+    /// Indexed files each C-family file directly `#include`s / `#import`s.
+    /// Unlike named-import languages, `#include "s.hpp"` imports every
+    /// declaration in `s.hpp` rather than binding each type name in
+    /// `import_bindings`, so `type_method_target` checks this set to
+    /// corroborate `Type::static_method()` calls.
+    cstyle_included_files: BTreeMap<String, BTreeSet<String>>,
     /// `(importing file, local name)` → the `(file, name)` that **declares** the
     /// value a named import binds, for the subset of `import_bindings` that
     /// name a declared value rather than a module.
@@ -529,10 +547,6 @@ pub struct Resolver {
     /// name but `default` (ES 15.2.3.5); a file in this set is where a default
     /// import that found nothing is told why.
     star_export_files: BTreeSet<String>,
-    /// `(file, qualified name)` of every Java `record` symbol. A record and its
-    /// canonical constructor are one declaration of the name for a `new Rec(..)`
-    /// lookup; a plain class and its constructors stay what they were.
-    java_records: BTreeSet<(String, String)>,
     /// `(file, name)` → the names a module-scope value's **own declaration**
     /// carries: the shorthand properties of `export const api = { get, post }`
     /// and the methods written inside `export const log = { info() {…} }`.
@@ -687,6 +701,15 @@ pub struct Resolver {
     /// package here gets no unexported-selector answers at all: one unseen file
     /// could declare the second method or the vetoing field.
     go_package_dirs_unvouched: BTreeSet<String>,
+    /// Where a declaration may have been lost to the parse
+    /// ([`ParseOutcome::may_have_lost_declarations`]): the path of every such
+    /// file, and for a `.go` file also `go:<directory>`, since a Go package's
+    /// declarations are visible from every file in its directory. Read by
+    /// [`Resolver::bare_name_miss`]: "nothing declares this name" is evidence
+    /// only where every declaration that could be in scope was read.
+    ///
+    /// [`ParseOutcome::may_have_lost_declarations`]: devmap_extract::model::ParseOutcome::may_have_lost_declarations
+    declaration_loss_scopes: BTreeSet<String>,
     /// Go files carrying a build constraint (`//go:build`, `// +build` or a
     /// `_GOOS`/`_GOARCH` suffix), from [`Extraction::go_build_constrained`].
     /// Read by [`Resolver::go_build_variants`].
@@ -717,6 +740,47 @@ pub struct Resolver {
     /// what a Kotlin/Java `import a.b.name` is read against, because a
     /// top-level function or an extension is not in a file named for it.
     jvm_package_symbols: BTreeMap<(String, String), BTreeSet<String>>,
+    /// `package.Container.Chain.name` to every JVM declaration of that name;
+    /// see [`jvm_tables`].
+    jvm_decl_by_fqn: jvm_tables::FxMap<String, jvm_tables::RowList>,
+    /// The rows both JVM tables index into; see [`jvm_tables`].
+    jvm_decl_rows: Vec<JvmDecl>,
+    /// Declaration identity to its row.
+    jvm_decl_index: std::collections::HashMap<Arc<str>, jvm_tables::FxMap<Arc<str>, usize>>,
+    /// Packages with a file that was not cleanly parsed.
+    jvm_unsure_packages: BTreeSet<String>,
+    /// Type rows per file, outermost first: the lexical chain a site sits in.
+    jvm_file_types: std::collections::HashMap<Arc<str>, Vec<usize>>,
+    /// Every package a JVM file declares.
+    jvm_known_packages: std::collections::HashSet<String>,
+    /// Functions and classes local to a callable, per file; see [`jvm_tables`].
+    jvm_local_decls: std::collections::HashMap<Arc<str>, Vec<jvm_tables::LocalDecl>>,
+    /// A type row to the supertypes it names: `(spelling, byte offset)`.
+    jvm_heritage: std::collections::HashMap<usize, Vec<(String, usize)>>,
+    /// The Java types a file wrote with a qualifier, by file; see
+    /// [`jvm_tables::qualified_types`].
+    jvm_qualified_types: std::collections::HashMap<Arc<str>, Vec<jvm_tables::QualifiedType>>,
+    /// Explicit and star imports per JVM file; see [`jvm_imports`].
+    jvm_imports: std::collections::HashMap<Arc<str>, jvm_imports::FileImports>,
+    /// Scoped Java type parameters per file; see [`Extraction::java_facts`].
+    jvm_type_params: std::collections::HashMap<Arc<str>, Vec<devmap_extract::model::JavaTypeParam>>,
+    /// Constructed type spans per Java file (`new T(..)` strictly before `(`).
+    jvm_ctor_type_spans:
+        std::collections::HashMap<Arc<str>, Vec<devmap_extract::model::JavaCtorTypeSpan>>,
+    /// Java files extracted without `TypeQualifier` / `JavaFacts` (fail closed).
+    jvm_pre_qualifier_files: std::collections::HashSet<Arc<str>>,
+    /// Byte-adjacent plain `Type` leaves in pre-`TypeQualifier` Java payloads.
+    jvm_pre_qualifier_adjacent: std::collections::HashMap<Arc<str>, Vec<(usize, usize)>>,
+    /// Java files carrying fresh `JavaFacts` (capability marker).
+    jvm_files_with_java_facts: std::collections::HashSet<Arc<str>>,
+    /// Start byte offsets of bare Java identifiers used as `field_access` /
+    /// `method_invocation` receivers (`Tag.SelfClose`, `Tag.of(...)`).
+    jvm_static_receiver_sites: std::collections::HashMap<Arc<str>, Vec<usize>>,
+    /// `resolve_name` verdicts by `(file, scope, name, namespace, ...)`.
+    name_memo: std::sync::Mutex<std::collections::HashMap<names::MemoKey, NameVerdict>>,
+    /// `(owning declaration, member name)` to the members of that name; see
+    /// [`jvm_tables`].
+    jvm_members: jvm_tables::FxMap<(usize, String), jvm_tables::RowList>,
     /// `{file}:{type}:{field}` to the call shape that initializes a Kotlin
     /// property (`val clock = Clock.create()`), for a field no type annotation
     /// types: its type is what the factory declares it returns.
@@ -759,6 +823,23 @@ pub struct Resolver {
     rust_import_targets: BTreeMap<(String, usize, String), (String, String)>,
     /// `(file, qualified name)` of the Rust bodies that sit under `#[cfg]`.
     rust_cfg_bodies: BTreeSet<(String, String)>,
+    /// Rust files whose payload predates the scope facts, and the reason each
+    /// abstains (§13 Q1 ruling).
+    rust_interim_files: BTreeMap<String, &'static str>,
+    /// Rungs switched off for this run by `DEVMAP_DISABLE_RUNG`, read once at
+    /// construction. See [`RUNG_DISABLE_ENV`].
+    disabled_rungs: BTreeSet<String>,
+    /// `(file, owner's last path segment, method)` -> every impl or trait block
+    /// that declares it (`R-inherent`).
+    rust_method_impls: BTreeMap<(String, String, String), Vec<rust_site_scope::RustImplRecord>>,
+    /// Rust files whose payload carries at least one `method_impls` row.
+    rust_impl_row_files: BTreeSet<String>,
+    /// Local names introduced by renamed Rust imports (`use a::Store as Db;`),
+    /// used to guard `type_methods.contains_key` fast paths without missing aliases.
+    rust_aliased_names: BTreeSet<String>,
+    /// `(file, local)` for any variable/parameter name starting with ASCII
+    /// uppercase so `Type::assoc_fn` skips triple-`format!` local checks when absent.
+    uppercase_local_names: BTreeSet<(String, String)>,
     /// Rust type name → the type it `Deref`s to; `None` when two indexed
     /// `impl Deref` blocks disagree about a type of that name.
     rust_deref_targets: BTreeMap<String, Option<String>>,
@@ -794,6 +875,12 @@ pub struct Resolver {
     /// the candidates: `None` is the ambiguous case, so an ambiguous basename
     /// costs one entry rather than a growing list.
     unique_basename: BTreeMap<String, Option<String>>,
+    /// Corpus-wide C++ namespace and symbol index for M2/M3 `using` and
+    /// namespace lookup (`cpp_using.rs`).
+    cpp_index: cpp_using::CppIndex,
+    /// Corpus-wide C# namespace, type, and member index for `using` / `using static`
+    /// / `using Alias = ...` / enclosing-namespace lookup (`csharp_using.rs`).
+    csharp_index: csharp_using::CSharpIndex,
 }
 
 impl Default for Resolver {
@@ -802,7 +889,84 @@ impl Default for Resolver {
     }
 }
 
+/// The environment variable that switches resolution rungs off, for measuring
+/// one rung's cost inside a single binary (a lane-alone perf gate): a comma-
+/// separated list of rung names, read once when a [`Resolver`] is built.
+///
+/// A run with it set is **not a real run**. Whoever builds a store with it
+/// must call [`Resolver::degraded_reason`] and mark the result `Partial` with
+/// that reason, so a measurement store can never pass as a real one.
+pub const RUNG_DISABLE_ENV: &str = "DEVMAP_DISABLE_RUNG";
+
+/// The rungs that honour [`RUNG_DISABLE_ENV`].
+pub const KNOWN_RUNGS: &[&str] = &["rust_type_path"];
+
+/// The rung name of the Rust name-scope / type-path rung.
+const RUST_TYPE_PATH_RUNG: &str = "rust_type_path";
+
 impl Resolver {
+    fn rungs_disabled_by_env() -> BTreeSet<String> {
+        std::env::var(RUNG_DISABLE_ENV)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Switch a rung off for this resolver, as [`RUNG_DISABLE_ENV`] does.
+    pub fn disable_rung(&mut self, name: &str) {
+        self.disabled_rungs.insert(name.to_string());
+    }
+
+    pub(super) fn rung_enabled(&self, name: &str) -> bool {
+        !self.disabled_rungs.contains(name)
+    }
+
+    /// Why a store built by this resolver is not a real one, or `None` when no
+    /// rung was switched off: one clause per rung, in name order.
+    pub fn disabled_rungs_reason(&self) -> Option<String> {
+        if self.disabled_rungs.is_empty() {
+            return None;
+        }
+        let clauses: Vec<String> = self
+            .disabled_rungs
+            .iter()
+            .map(|name| {
+                let unknown = if KNOWN_RUNGS.contains(&name.as_str()) {
+                    ""
+                } else {
+                    " (no such rung: nothing was disabled)"
+                };
+                format!("rung `{name}` disabled by `{RUNG_DISABLE_ENV}`{unknown}")
+            })
+            .collect();
+        Some(clauses.join("; "))
+    }
+
+    /// Why a store built by this resolver is not a complete one, or `None`:
+    /// a rung switched off ([`Self::disabled_rungs_reason`]), and Rust files
+    /// whose payload predates the scope facts, which abstain on every type path
+    /// until `devmap build --full` re-extracts them.
+    pub fn degraded_reason(&self) -> Option<String> {
+        let disabled = self.disabled_rungs_reason();
+        if !self.rung_enabled(RUST_TYPE_PATH_RUNG) {
+            return disabled;
+        }
+        let interim = (!self.rust_interim_files.is_empty()).then(|| {
+            format!(
+                "{} Rust file(s) carry payloads from before the Rust scope facts, so their \
+                 `Type::f()` calls abstain until `devmap build --full` re-extracts them",
+                self.rust_interim_files.len()
+            )
+        });
+        match (disabled, interim) {
+            (Some(rungs), Some(interim)) => Some(format!("{rungs}; {interim}")),
+            (rungs, interim) => rungs.or(interim),
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             symbol_index: BTreeMap::new(),
@@ -824,12 +988,17 @@ impl Resolver {
             unexported_symbols: BTreeSet::new(),
             reexport_chains: BTreeMap::new(),
             reexport_glob_cutoff: None,
+            rust_restricted_reexports: BTreeMap::new(),
+            rust_restricted_module_globs: BTreeMap::new(),
+            rust_glob_collisions: BTreeSet::new(),
+            rust_restricted_claims: BTreeSet::new(),
+            rust_demoted_chains: BTreeMap::new(),
             rust_module_globs: BTreeMap::new(),
             rust_opaque_publishers: BTreeSet::new(),
             rust_crate_macros: BTreeMap::new(),
             rust_crate_of_file: BTreeMap::new(),
             rust_glob_names: BTreeMap::new(),
-            rust_path_modules: BTreeMap::new(),
+            rust_module_graph: rust_site_scope::RustModuleGraph::default(),
             rust_scope_globs: BTreeMap::new(),
             rust_scope_named: BTreeMap::new(),
             default_exports: BTreeMap::new(),
@@ -847,11 +1016,11 @@ impl Resolver {
             python_ambiguous_scoped_imports: BTreeSet::new(),
             subtypes: BTreeMap::new(),
             import_bindings: BTreeMap::new(),
+            cstyle_included_files: BTreeMap::new(),
             value_imports: BTreeMap::new(),
             module_value_types: BTreeMap::new(),
             inert_values: BTreeSet::new(),
             star_export_files: BTreeSet::new(),
-            java_records: BTreeSet::new(),
             module_value_members: BTreeMap::new(),
             js_objects: BTreeMap::new(),
             return_types: BTreeMap::new(),
@@ -875,6 +1044,7 @@ impl Resolver {
             go_package_methods: BTreeMap::new(),
             go_package_member_vetoes: BTreeSet::new(),
             go_package_dirs_unvouched: BTreeSet::new(),
+            declaration_loss_scopes: BTreeSet::new(),
             go_constrained_files: BTreeSet::new(),
             go_model: GoModel::default(),
             swift_module_by_file: BTreeMap::new(),
@@ -883,6 +1053,24 @@ impl Resolver {
             swift_unassigned_type_mentions: BTreeMap::new(),
             swift_type_header_mentions: BTreeSet::new(),
             jvm_package_symbols: BTreeMap::new(),
+            jvm_decl_by_fqn: Default::default(),
+            jvm_decl_rows: Vec::new(),
+            jvm_decl_index: std::collections::HashMap::new(),
+            jvm_unsure_packages: BTreeSet::new(),
+            jvm_file_types: std::collections::HashMap::new(),
+            jvm_known_packages: std::collections::HashSet::new(),
+            jvm_local_decls: std::collections::HashMap::new(),
+            jvm_heritage: std::collections::HashMap::new(),
+            jvm_imports: std::collections::HashMap::new(),
+            jvm_qualified_types: std::collections::HashMap::new(),
+            jvm_type_params: std::collections::HashMap::new(),
+            jvm_ctor_type_spans: std::collections::HashMap::new(),
+            jvm_pre_qualifier_files: std::collections::HashSet::new(),
+            jvm_pre_qualifier_adjacent: std::collections::HashMap::new(),
+            jvm_files_with_java_facts: std::collections::HashSet::new(),
+            jvm_static_receiver_sites: std::collections::HashMap::new(),
+            name_memo: std::sync::Mutex::new(std::collections::HashMap::new()),
+            jvm_members: Default::default(),
             field_initializers: BTreeMap::new(),
             gradle_module_dirs: Vec::new(),
             swift_module_files: BTreeMap::new(),
@@ -892,10 +1080,18 @@ impl Resolver {
             rust_site_scope: BTreeMap::new(),
             rust_import_targets: BTreeMap::new(),
             rust_cfg_bodies: BTreeSet::new(),
+            rust_interim_files: BTreeMap::new(),
+            disabled_rungs: Self::rungs_disabled_by_env(),
+            rust_method_impls: BTreeMap::new(),
+            rust_impl_row_files: BTreeSet::new(),
+            rust_aliased_names: BTreeSet::new(),
+            uppercase_local_names: BTreeSet::new(),
             rust_deref_targets: BTreeMap::new(),
             rust_blanket_methods: BTreeMap::new(),
             max_indexed_path_depth: 0,
             unique_basename: BTreeMap::new(),
+            cpp_index: cpp_using::CppIndex::default(),
+            csharp_index: csharp_using::CSharpIndex::default(),
         }
     }
 }
@@ -945,6 +1141,9 @@ pub use resolve_all::{
 
 mod candidates;
 
+mod cpp_using;
+mod csharp_using;
+
 mod rust_modules;
 
 mod rust_site_scope;
@@ -962,6 +1161,20 @@ mod imports;
 mod references;
 
 mod import_path;
+
+mod java_routes;
+mod jvm_imports;
+mod jvm_tables;
+pub use jvm_tables::{DeclId, Doubt, JvmDecl, Owner, Package, Placement, Receiver};
+
+mod names;
+pub use names::{NameSite, NameVerdict, Namespace};
+
+#[cfg(all(test, feature = "parse"))]
+mod jvm_tables_tests;
+
+#[cfg(all(test, feature = "parse"))]
+mod jvm_names_tests;
 
 #[cfg(test)]
 mod tests;

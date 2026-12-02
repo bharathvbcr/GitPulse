@@ -14,6 +14,7 @@
   import type { RefItem } from "../graph/graphDecorations";
   import AuthorAvatar from "../authors/AuthorAvatar.svelte";
   import { getBranchColor } from "../canvas/Palette";
+  import { themeStore } from "../stores/themeStore";
   import { formatRelativeTime } from "../format";
 
   let {
@@ -137,7 +138,7 @@
                to: a leftmost line with no name is just a colour. -->
           <span
             class="gp-chip h-auto min-w-0 whitespace-normal py-0.5 font-semibold"
-            style="border-color: {getBranchColor(row.color_index)}; color: {getBranchColor(row.color_index)};"
+            style="border-color: {getBranchColor(row.color_index, $themeStore === 'light' ? 'light' : 'dark')}; color: {getBranchColor(row.color_index, $themeStore === 'light' ? 'light' : 'dark')};"
             data-testid="mainline-chip"
           >
             <!-- The card takes no pointer (its host is pointer-events-none), so

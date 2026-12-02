@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+#[cfg(feature = "gui")]
 use tauri::{Emitter, State};
 
 pub(crate) mod agent_models;
@@ -21,12 +22,20 @@ pub(crate) mod ci_watch;
 pub(crate) mod claude_hook;
 pub mod conversation;
 #[doc(hidden)]
+#[cfg(feature = "gui")]
+pub mod external_changes;
+#[cfg(not(feature = "gui"))]
+#[path = "workbench/external_changes_headless.rs"]
 pub mod external_changes;
 mod github_sync;
 mod in_flight;
 pub(crate) mod intake;
 mod lineage;
 pub(crate) mod managed_run;
+#[cfg(feature = "gui")]
+pub(crate) mod notifications;
+#[cfg(not(feature = "gui"))]
+#[path = "workbench/notifications_headless.rs"]
 pub(crate) mod notifications;
 mod organize;
 pub(crate) mod process_birth;
@@ -41,6 +50,7 @@ pub(crate) mod store_probe;
 mod suggest;
 pub mod terminal_command;
 mod terminal_launch;
+#[cfg(feature = "gui")]
 pub(crate) mod terminal_run;
 pub(crate) mod verification_driver;
 pub(crate) mod verification_gate;
@@ -334,8 +344,17 @@ impl WorkbenchState {
         let parent = path
             .parent()
             .ok_or_else(|| WorkbenchError::new("store_error", "Invalid profile database path."))?;
-        std::fs::create_dir_all(parent)
-            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        // The default profile lives in the Waylode config root: that directory
+        // is made (and kept) private, so the database and its -wal/-shm files
+        // are unreachable to other users whatever the umask. An explicit
+        // override names a directory the caller owns, which is only created.
+        if self.0.path.is_none() {
+            crate::fs_entry::ensure_private_dir(parent)
+                .map_err(|e| WorkbenchError::new("store_error", e))?;
+        } else {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        }
         Ok(path)
     }
 
@@ -357,6 +376,60 @@ impl WorkbenchState {
                 log::warn!(target: "workbench", "Claude worker retire could not acquire the active request; it stops when that request ends");
             }
         }
+    }
+
+    /// Resolves a board task for `waylode_kickoff_agent(spawn: "managed")` by
+    /// either its external `gp-*` key (hashed via `intake::item_id`) or its raw
+    /// board item id (`ft-*` / UUID), returning `(item_id, item_revision, repo_id, repo_revision)`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn resolve_task_for_kickoff(
+        &self,
+        repo_path: &str,
+        task_ref: &str,
+    ) -> Result<(String, u64, String, u64), WorkbenchError> {
+        self.with_store(|store| {
+            let (item_id, task_item) = match intake::get_task(store, repo_path, task_ref) {
+                Ok(found) => {
+                    let id = found["item_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            WorkbenchError::new("not_found", "resolved task has no item_id")
+                        })?
+                        .to_string();
+                    (id, found["task"].clone())
+                }
+                Err(_) => {
+                    // Fallback to direct board item id lookup if the task belongs to
+                    // another linked repo or was specified by raw UUID.
+                    let raw = query(store, "items.get", &json!({ "id": task_ref }).to_string())?;
+                    let id = raw["item"]["id"]
+                        .as_str()
+                        .unwrap_or(task_ref)
+                        .to_string();
+                    (id, raw["item"].clone())
+                }
+            };
+            let source_revision = task_item["revision"]
+                .as_u64()
+                .ok_or_else(|| WorkbenchError::new("invalid_state", "task item has no revision"))?;
+            let repo_id = task_item["primary_repository_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    WorkbenchError::new("invalid_state", "task item has no primary_repository_id")
+                })?
+                .to_string();
+            let repo_row = query(
+                store,
+                "repositories.get",
+                &json!({ "id": repo_id }).to_string(),
+            )?;
+            let repo_revision = repo_row["item"]["revision"]
+                .as_u64()
+                .ok_or_else(|| WorkbenchError::new("invalid_state", "repository has no revision"))?;
+            Ok((item_id, source_revision, repo_id, repo_revision))
+        })
     }
 
     pub(crate) fn shutdown(&self) {
@@ -474,6 +547,7 @@ impl WorkbenchState {
 
     /// [`Self::reserve_within`] off the async runtime: a queued request holds
     /// a blocking-pool thread, never an async worker.
+    #[cfg(feature = "gui")]
     async fn admit(&self) -> Result<Reservation, WorkbenchError> {
         // A free slot, or a closed host, is answered here: only a request that
         // must wait costs a blocking-pool thread.
@@ -510,6 +584,56 @@ impl WorkbenchState {
                 .as_ref()
                 .ok_or_else(|| WorkbenchError::new("store_error", "Task storage did not open."))?,
         )
+    }
+
+    /// Runs the desktop host's single backed-up schema upgrade gate when the
+    /// profile already exists on disk. Never creates a new profile file.
+    pub(crate) fn ensure_existing_profile_upgraded(&self) -> Result<bool, WorkbenchError> {
+        self.check_open()?;
+        let path = self.profile_path()?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        self.with_store(|_| Ok(()))?;
+        Ok(true)
+    }
+
+    /// Opens an independent read-write handle to an existing profile after
+    /// ensuring the host's single backed-up upgrade gate has run. The returned
+    /// handle refuses workbench schema upgrades so background threads can never
+    /// race or bypass [`upgrade_owned_profile`]. Returns `Ok(None)` when no
+    /// profile file exists yet.
+    pub(crate) fn open_existing_upgraded(&self) -> Result<Option<Store>, WorkbenchError> {
+        if !self.ensure_existing_profile_upgraded()? {
+            return Ok(None);
+        }
+        let path = self.profile_path()?;
+        let mut store = Store::open_existing(&path)
+            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        store.refuse_workbench_upgrades();
+        Ok(Some(store))
+    }
+
+    /// Opens an independent read-only handle after running the upgrade gate if
+    /// the profile already exists, preventing first-launch `schema_upgrade_required`
+    /// races on read-only IPC surfaces (`verifications.board`, `items.lineage`,
+    /// `verifications.status`).
+    pub(crate) fn open_readonly_upgraded(&self) -> Result<Store, WorkbenchError> {
+        self.ensure_existing_profile_upgraded()?;
+        let path = self.profile_path()?;
+        Store::open_readonly(&path).map_err(|e| WorkbenchError::new("store_error", e.to_string()))
+    }
+
+    /// Opens an independent writable handle after running the single backed-up
+    /// upgrade gate (creating the profile if absent). The returned handle
+    /// refuses workbench schema upgrades.
+    pub(crate) fn open_writable_upgraded(&self) -> Result<Store, WorkbenchError> {
+        self.with_store(|_| Ok(()))?;
+        let path = self.profile_path()?;
+        let mut store = Store::open_existing(&path)
+            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        store.refuse_workbench_upgrades();
+        Ok(store)
     }
 
     /// Only the native observer of an already claimed process uses this path.
@@ -676,9 +800,9 @@ impl WorkbenchState {
                 .collect::<Option<_>>()
                 .ok_or_else(|| WorkbenchError::new("invalid_input", "ids are strings."))?;
             // Read-only: a view the board takes on every refresh runs no DDL
-            // and can never contend for the profile's write lock.
-            let store = Store::open_readonly(&self.profile_path()?)
-                .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+            // and can never contend for the profile's write lock, after the
+            // single backed-up upgrade gate has run if the profile exists.
+            let store = self.open_readonly_upgraded()?;
             return verification_driver::status_batch(
                 &store,
                 &verification_driver::HostBackend(self.clone()),
@@ -690,8 +814,7 @@ impl WorkbenchState {
         // opens read-only, so a view the board takes on every refresh commits
         // nothing and cannot contend for the profile's write lock.
         if method == "items.lineage" {
-            let store = Store::open_readonly(&self.profile_path()?)
-                .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+            let store = self.open_readonly_upgraded()?;
             return lineage::read(&store, input);
         }
         if method == "verifications.status" || method == "verifications.run" {
@@ -707,13 +830,11 @@ impl WorkbenchState {
             // The status read is polled while a verification runs. A
             // read-write open commits (it re-applies the schema), and each
             // commit woke every open surface as a change, so it reads only.
-            let path = self.profile_path()?;
             let store = if method == "verifications.status" {
-                Store::open_readonly(&path)
+                self.open_readonly_upgraded()?
             } else {
-                Store::open(&path)
-            }
-            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+                self.open_writable_upgraded()?
+            };
             let backend = verification_driver::HostBackend(self.clone());
             return if method == "verifications.status" {
                 verification_driver::status(&store, &backend, id)
@@ -795,6 +916,35 @@ impl WorkbenchState {
             return self.worker_call(&format!("work.{method}"), params, selection);
         }
         let result = self.with_store(|store| query(store, method, input));
+        // When `runs.get` or `runs.list` observes a managed run that Manvi has
+        // moved to `ready` with a `provider_thread_id`, refresh `peers.json` so
+        // A2A callers learn its real `provider_session_id` without waiting.
+        if let Ok(ref payload) = result {
+            if method == "runs.get" {
+                let item = &payload["item"];
+                if item["kind"] == "managed"
+                    && matches!(item["state"].as_str(), Some("starting" | "running"))
+                    && item["provider_thread_id"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    let _ = managed_run::sync_peer_from_run_item(item, None, None);
+                }
+            } else if method == "runs.list" {
+                if let Some(items) = payload["items"].as_array() {
+                    for item in items {
+                        if item["kind"] == "managed"
+                            && matches!(item["state"].as_str(), Some("starting" | "running"))
+                            && item["provider_thread_id"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty())
+                        {
+                            let _ = managed_run::sync_peer_from_run_item(item, None, None);
+                        }
+                    }
+                }
+            }
+        }
         // An inbox read, dismiss or snooze, or answering the agent's request in
         // the inspector, may resolve a banner still on screen; the wake lets
         // the coordinator withdraw it now rather than on its next timer, which
@@ -1315,6 +1465,7 @@ pub(super) fn query(store: &Store, method: &str, input: &str) -> Result<Value, W
         .map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))
 }
 
+#[cfg(feature = "gui")]
 fn announce<R: tauri::Runtime>(app: &tauri::AppHandle<R>, response: &Value) {
     if let Some(sequence) = response["sequence"].as_u64() {
         // The durable event is already committed. A lost wake-up is repaired by
@@ -1325,6 +1476,7 @@ fn announce<R: tauri::Runtime>(app: &tauri::AppHandle<R>, response: &Value) {
     }
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 pub async fn cmd_workbench_launch_terminal(
     state: State<'_, WorkbenchState>,
@@ -1346,6 +1498,7 @@ pub async fn cmd_workbench_launch_terminal(
     .map_err(|e| WorkbenchError::new("worker_error", e.to_string()))?
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 pub async fn cmd_workbench_request(
     state: State<'_, WorkbenchState>,
@@ -1365,6 +1518,7 @@ pub async fn cmd_workbench_request(
     Ok(response.to_string())
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 pub async fn cmd_workbench_register_repository(
     state: State<'_, WorkbenchState>,
@@ -1394,6 +1548,7 @@ pub async fn cmd_workbench_register_repository(
 /// Point a registered repository at the checkout it now lives in, after a
 /// move or a re-clone. The host resolves `repo_path` to its git identity; the
 /// store keeps the repository's id, so its tasks and their history stay put.
+#[cfg(feature = "gui")]
 #[tauri::command]
 pub async fn cmd_workbench_relink_repository(
     state: State<'_, WorkbenchState>,
@@ -1443,6 +1598,7 @@ pub struct InboxDecomposeReceipt {
     pub inbox_message: crate::engine::agent_bus::AgentBusMessage,
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_inbox_decompose_task(
@@ -1586,6 +1742,32 @@ mod profile_owner_tests;
 mod tests {
     use super::{generation_input, worker_error, Inner, WorkbenchState, MAX_IN_FLIGHT, MAX_QUEUED};
 
+    /// The default profile's directory is the Waylode config root; resolving
+    /// the path makes it `0700` even when it already exists with the umask's
+    /// mode, so the database inside is unreachable to other users.
+    #[cfg(unix)]
+    #[test]
+    fn the_default_profile_directory_is_private() {
+        use crate::test_support::env::{bind_env, env_serial};
+        use std::os::unix::fs::PermissionsExt;
+        let serial = env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let _env = bind_env(&serial)
+            .set("HOME", home.path())
+            .remove("XDG_CONFIG_HOME")
+            .remove("XDG_CACHE_HOME");
+        let config = crate::tool_config::default_config_dir().expect("config dir");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = WorkbenchState(std::sync::Arc::new(Inner::default()));
+        let path = state.profile_path().expect("profile path");
+        assert_eq!(path.parent(), Some(config.as_path()));
+        assert_eq!(
+            std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
     #[test]
     fn record_ids_are_plain_tokens_within_their_length_cap() {
         use super::{is_record_id, is_record_id_within, MAX_RECORD_ID_BYTES};
@@ -1653,7 +1835,7 @@ esac
             &manvi,
             &format!(
                 r#"#!/bin/sh
-promise='"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"]'
+promise='"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"],"accepts_credential_fd":1'
 if [ "$1" = version ]; then printf '{{%s}}\n' "$promise"; exit 0; fi
 echo spawn >> '{spawns}'
 while IFS= read -r line; do

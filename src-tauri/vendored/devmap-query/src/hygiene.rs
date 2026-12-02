@@ -157,7 +157,7 @@ pub fn local_provider(repo: &Path, relative: &str) -> Result<&'static str, Strin
 }
 
 pub const CACHE_ADVICE: &[(&str, &str, &str)] = &[
-    ("Cargo", "Automatic global GC", "Cargo 1.88+ expires unused global data during substantial online commands. Leave it enabled; target directories need separate review. Prefer per-project targets or a compiler cache over one shared target directory."),
+    ("Cargo", "Automatic global GC", "Cargo 1.88+ expires unused global data during substantial online commands. Leave it enabled; target directories need separate review. Give each concurrent lane its own target directory and remove it when the lane ends; do not share one target directory across lanes or add a compiler cache."),
     ("Go", "Automatic build-cache expiry", "Go already expires unused build-cache entries. Clear the build cache only to reclaim space or investigate cgo changes. Preserve module downloads and fuzzing inputs."),
     ("Gradle", "Automatic cache retention", "Use Gradle's built-in cache retention. Keep module downloads, wrappers and daemon state; avoid invoking project clean tasks during discovery."),
     ("Swift / Xcode", "Preserve package checkouts", "Use swift package clean or Xcode's build cleanup after stopping builds. Do not delete all of .build: it also holds dependency checkouts and repository state."),
@@ -167,7 +167,10 @@ pub const CACHE_ADVICE: &[(&str, &str, &str)] = &[
 /// Shared by generated agent guides and host applications; guidance is not an
 /// authorization grant. Hosts still own consent, activity checks and execution.
 pub const AGENT_RULES: &str = "## Repository hygiene\n\n\
-- Keep generated output in ignored, producer-owned directories. Use per-workspace Cargo targets and the native Go build cache; reuse valid caches instead of clearing them after every build.\n\
+- Keep generated output in ignored, producer-owned directories and reuse valid caches; use the native Go build cache.\n\
+- A Rust build in a linked worktree or agent lane writes to its own `<repo>/.gitpulse/scratch/target-<label>` through an absolute `CARGO_TARGET_DIR`, with `CARGO_INCREMENTAL=0`; only the main checkout's edit loop keeps an incremental target. Never point two concurrent lanes at one target directory, and never start a build tree inside `.claude/` or a fresh in-tree `target/` of a scratch worktree.\n\
+- Build through the host's build-lease shims when they are on PATH. When a lane ends, its owner removes that lane's scratch target and one-off build worktrees after checking nothing holds them (no live process, no fresh `.cargo-lock`); never delete another session's build output.\n\
+- Do not set `RUSTC_WRAPPER`, sccache or other machine-wide Cargo configuration.\n\
 - Before cleanup, measure the exact paths and check producer markers, the Git index, ignore rules, nested repositories, symlinks, active tasks, open files and retention. An unavailable or partial check is a refusal, not approval.\n\
 - Preserve source, uncommitted work, secrets, environments, dependencies, models, datasets, agent state and Git history. Never use home-wide rm sweeps or git clean -X as routine hygiene.\n\
 - Prefer Cargo automatic GC, Go automatic expiry, npm cache verify, uv cache prune and pnpm store prune for shared caches. Explain download and rebuild costs; never silently change global target/cache configuration.\n\
@@ -209,9 +212,32 @@ mod hygiene_tests {
         assert!(AGENT_RULES.contains("unavailable or partial"));
     }
     #[test]
+    fn lane_build_rules_follow_the_one_target_per_lane_policy() {
+        assert!(AGENT_RULES.contains(".gitpulse/scratch/target-<label>"));
+        assert!(AGENT_RULES.contains("CARGO_INCREMENTAL=0"));
+        assert!(AGENT_RULES.contains("Never point two concurrent lanes at one target directory"));
+        assert!(AGENT_RULES.contains("Do not set `RUSTC_WRAPPER`, sccache"));
+        assert!(!AGENT_RULES.contains("per-workspace Cargo targets"));
+        let cargo = super::CACHE_ADVICE
+            .iter()
+            .find(|(tool, _, _)| *tool == "Cargo")
+            .expect("Cargo cache advice");
+        assert!(!cargo
+            .2
+            .contains("Prefer per-project targets or a compiler cache"));
+        assert!(cargo
+            .2
+            .contains("do not share one target directory across lanes or add a compiler cache"));
+    }
+
+    #[test]
     fn generated_guides_include_the_canonical_rules_without_overwriting_custom_guides() {
-        let text =
-            crate::guides::agent_guide_text(&serde_json::json!({}), "m.json", "g.json", "s.sqlite");
+        let text = crate::guides::agent_reference_text(
+            &serde_json::json!({}),
+            "m.json",
+            "g.json",
+            "s.sqlite",
+        );
         assert!(text.contains(AGENT_RULES));
         assert_eq!(text.matches("## Repository hygiene").count(), 1);
     }

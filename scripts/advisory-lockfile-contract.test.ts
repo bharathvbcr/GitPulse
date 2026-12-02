@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -53,6 +54,31 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
   it("reads real package blocks, so a missing crate cannot pass vacuously", () => {
     expect(packageVersion("urlpattern"), "urlpattern is in Cargo.lock").toBeDefined();
     expect(packageVersion("wry"), "wry is in Cargo.lock").toBeDefined();
+  });
+
+  // RUSTSEC-2026-0574 to -0582 (heapless 0.8 under faster-hex 0.10, via gix-hash 0.28)
+  // and RUSTSEC-2026-0486 (rustix < 1.1.6). gix 0.91 moved faster-hex to 2.x, which
+  // needs heapless 0.9.4 (patched), so a roll-back of gix re-adds the nine findings.
+  // crates/waylode-worktree carries its own lockfile for the same graph and is
+  // scanned by Scorecard's OSV check separately from src-tauri.
+  it("keeps every Cargo.lock off heapless 0.8 and rustix below 1.1.6", () => {
+    const locks: Array<[string, string]> = [
+      ["src-tauri/Cargo.lock", LOCK],
+      ["crates/waylode-worktree/Cargo.lock", readFileSync(join(REPO, "crates", "waylode-worktree", "Cargo.lock"), "utf8")],
+    ];
+    for (const [label, text] of locks) {
+      const versions = (name: string) =>
+        text
+          .split("[[package]]\n")
+          .filter((block) => new RegExp(`^name = "${name}"$`, "m").test(block))
+          .map((block) => /^version = "([^"]+)"/m.exec(block)?.[1]);
+      expect(versions("gix").length, `${label} locks gix`).toBeGreaterThan(0);
+      for (const v of versions("gix")) expect(atLeast(v, "0.91.0"), `${label} gix ${v}`).toBe(true);
+      for (const v of versions("heapless")) {
+        expect(/^0\.8\./.test(v ?? ""), `${label} heapless ${v}`).toBe(false);
+      }
+      for (const v of versions("rustix")) expect(atLeast(v, "1.1.6"), `${label} rustix ${v}`).toBe(true);
+    }
   });
 
   it("locks urlpattern 0.6, which does not depend on unic-*", () => {
@@ -116,6 +142,28 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
     const config = readFileSync(join(REPO, ".github", "codeql", "codeql-config.yml"), "utf8");
     expect(config).toMatch(/^paths-ignore:\s*$/m);
     expect(config).toMatch(/^[ \t]+- src-tauri\/framework\/\*\*\s*$/m);
+  });
+
+  it("measures libappindicator-sys layout with offset_of!, never a null dereference", () => {
+    // CodeQL rust/access-invalid-pointer flagged 40 bindgen probes of the form
+    // `&(*ptr::null::<T>()).field as *const _ as usize`: a reference built from a
+    // null pointer is undefined behaviour in current Rust. `offset_of!` computes
+    // the same offset without a pointer, so the tests keep their meaning.
+    const framework = join(REPO, "src-tauri", "framework");
+    const source = readFileSync(join(framework, "libappindicator-sys", "src", "lib.rs"), "utf8");
+    expect(source).not.toMatch(/ptr::null(_mut)?::</);
+    expect(source).not.toMatch(/\(\*\(?::?:?(std|core)::ptr::null/);
+    expect(source.match(/::std::mem::offset_of!\(/g)?.length).toBe(40);
+
+    // The recorded patched hash must be the file's actual hash, or the next
+    // vendor check reports the port as locally tampered.
+    const patches = JSON.parse(readFileSync(join(framework, "PATCHES.json"), "utf8")) as {
+      crates: { name: string; changes?: Record<string, { patched: string }> }[];
+    };
+    const entry = patches.crates.find((crate) => crate.name === "libappindicator-sys");
+    const actual = createHash("sha256").update(readFileSync(join(framework, "libappindicator-sys", "src", "lib.rs"))).digest("hex");
+    expect(entry?.changes?.["src/lib.rs"]?.patched).toBe(actual);
+    expect(readFileSync(join(framework, "changes.patch"), "utf8")).toContain("+    ::std::mem::offset_of!(_GSList, data),");
   });
 
   it("keeps Linux GTK ports free of the rustc lints Linux clippy -D warnings surfaces", () => {

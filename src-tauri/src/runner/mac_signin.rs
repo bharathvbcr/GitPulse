@@ -49,12 +49,16 @@
 //! ([`LABEL`]). The provider's documentation does not say how a setup token is
 //! revoked, so a leaked one cannot be assumed recoverable.
 //!
-//! **At rest on the Mac.** The token is a login-Keychain item created by
-//! `/usr/bin/security` ([`crate::harness::claude_key`]). Any process running as
-//! the user on this Mac, a local agent included, can read it without a prompt
-//! while the Keychain is unlocked; the Claude API key item is stored the same
-//! way. In memory it is held in wiping buffers on a best-effort basis: the
-//! `security` child's pipes and the kernel's buffers cannot be wiped.
+//! **At rest on the Mac.** The token is an app-owned login-Keychain item
+//! (`dev.vbcr.waylode.claude-setup-token.app`), created and read in-process
+//! through `Security.framework` by [`crate::harness::claude_key`], never through
+//! `/usr/bin/security`, like the Claude API key. Its access list trusts only the
+//! signed app, so another process asking for it meets the Keychain's own
+//! prompt, and only a process that declared itself the key owner may read it.
+//! A token an older build saved in the `security`-made item is read once
+//! through `security`, copied, and that item deleted. In memory it is held in
+//! wiping buffers on a best-effort basis: the pipe of that one-time `security`
+//! read and the kernel's buffers cannot be wiped.
 
 use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
 use crate::harness::claude_key::{Keychain, SETUP_TOKEN_ENV};

@@ -66,9 +66,11 @@
     TERMINAL_DOCK_RESIZE_STEP,
     clampTerminalDockHeight,
     fitTerminalDockHeight,
+    renderedTerminalDockCssHeight,
   } from "../terminal/dockMetrics";
   import { nextHostedTerminals } from "../terminal/repoHosts";
   import { awaitedTabIds, taskTerminalRequests } from "../terminal/taskLaunches";
+  import { pendingChildSpawns } from "../terminal/agentEvents";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
@@ -128,9 +130,19 @@
    * with the dock closed, so an agent launched from a task sheet starts
    * without taking the reader to the repository surface.
    */
-  const awaited = $derived(
-    awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }),
-  );
+  const openTabs = $derived($repoStore.openTabs);
+  const awaited = $derived.by(() => {
+    const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
+    const next = new Set(
+      awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }),
+    );
+    for (const spawn of $pendingChildSpawns) {
+      for (const tab of openTabs) {
+        if (sameRepo(tab.path, spawn.repo_path, pathOpts)) next.add(tab.id);
+      }
+    }
+    return next;
+  });
   $effect(() => {
     if (open || awaited.size > 0) mounted = true;
   });
@@ -432,6 +444,12 @@
         : fitTerminalDockHeight($interfaceStore.terminalDockHeight, containerHeight),
   );
 
+  // What the box is given: the same height as CSS, resolved against the column in
+  // the layout pass, so a window resize moves its height with its width (one fit).
+  let cssHeight = $derived(
+    renderedTerminalDockCssHeight(expanded, dragHeight, $interfaceStore.terminalDockHeight),
+  );
+
   /*
    * A double-click on the page above the dock, or on the page tab bar, hides
    * the dock, so the page is one gesture away in either mode; the shell keeps
@@ -517,10 +535,15 @@
     bind:this={host}
     use:popover={dockDismissOptions}
     class="flex flex-col {overlay ? 'absolute inset-x-0 bottom-0' : 'shrink-0'}"
+    class:h-full={!overlay && $interfaceStore.terminalDockPosition === 'right'}
+    class:gp-pane={!overlay && $interfaceStore.terminalDockPosition === 'right'}
     class:hidden={!open && !leaving}
-    style="height: {height}px; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
+    style="{!overlay && $interfaceStore.terminalDockPosition === 'right' ? `width: ${expanded ? '100%' : 'clamp(300px, 38vw, 720px)'}` : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
+    data-waylode-moddable="true"
+    data-waylode-region="terminal-dock"
     data-terminal-dock
     data-dock-mode={overlay ? "overlay" : "docked"}
+    data-dock-position={overlay ? "overlay" : $interfaceStore.terminalDockPosition}
   >
   <div
     bind:this={sheet}

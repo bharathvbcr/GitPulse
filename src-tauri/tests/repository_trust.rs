@@ -40,6 +40,33 @@ fn fixture() -> tempfile::TempDir {
     dir
 }
 
+/// Makes a repository one whose own Git config names a program (a hooks path),
+/// the way a hostile clone would. A plain `git init` is *inert* and is admitted
+/// for Git and read tools without an approval (spec 004 T-52), so a test about
+/// what an approval is for needs this shape. A bare repository keeps its config
+/// at its root.
+fn name_a_program(repo: &Path) {
+    use std::io::Write;
+    let config = if repo.join(".git").exists() {
+        repo.join(".git/config")
+    } else {
+        repo.join("config")
+    };
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(config)
+        .expect("the repository's config")
+        .write_all(b"[core]\n\thooksPath = hooks-elsewhere\n")
+        .expect("append a hooks path");
+}
+
+/// [`fixture`] that names a program: only an approval admits it.
+fn hostile_fixture() -> tempfile::TempDir {
+    let dir = fixture();
+    name_a_program(dir.path());
+    dir
+}
+
 /// `git worktree add` needs a commit to check out.
 fn commit(repo: &Path) {
     git(
@@ -116,7 +143,7 @@ fn global_probe_subprocess() {
 
 #[test]
 fn direct_git_and_captured_tools_cannot_bypass_admission() {
-    let dir = fixture();
+    let dir = hostile_fixture();
     let repo = dir.path();
     assert!(git_cli::git(repo, &["status"])
         .unwrap_err()
@@ -252,10 +279,11 @@ fn revoking_any_member_revokes_the_whole_repository() {
 /// approved, and a bare repository is its own family of exactly one.
 #[test]
 fn a_bare_repository_needs_its_own_approval() {
-    let repo = fixture();
+    let repo = hostile_fixture();
     approve(repo.path());
     let bare = tempfile::tempdir().unwrap();
     git(bare.path(), &["init", "--bare", "-q"]);
+    name_a_program(bare.path());
     assert!(git_cli::resolve_repo(bare.path().to_str().unwrap()).is_err());
     approve(bare.path());
     assert!(
@@ -378,7 +406,7 @@ fn included_configuration_is_denied_before_git_reads_it() {
 
 #[test]
 fn health_watchers_pty_and_mcp_are_denied_before_work_starts() {
-    let repo = fixture();
+    let repo = hostile_fixture();
     let path = repo.path().to_str().unwrap();
     std::fs::create_dir(repo.path().join(".cargo")).unwrap();
     std::fs::write(repo.path().join("Cargo.lock"), "version = 4\n").unwrap();
@@ -672,7 +700,7 @@ fn legacy_record_name(checkout: &Path) -> String {
 /// approvals or pass because of them.
 #[test]
 fn a_pre_repository_approval_loses_every_worktree_until_it_is_extended() {
-    let repo = fixture();
+    let repo = hostile_fixture();
     commit(repo.path());
     let parent = tempfile::tempdir().unwrap();
     let linked = parent.path().join("linked");
@@ -881,7 +909,7 @@ fn drift_stored_devices(store: &Path) {
 /// so no session grant — must still admit the checkout and its worktree.
 #[test]
 fn trust_persistence_restart_with_device_drift_honours_checkout_and_worktree() {
-    let repo = fixture();
+    let repo = hostile_fixture();
     commit(repo.path());
     let parent = tempfile::tempdir().unwrap();
     let linked = parent.path().join("linked");
@@ -997,4 +1025,124 @@ fn trust_persistence_repeated_grant_kill_restart_never_loses_an_approval() {
             "round {round} lost the approval after the granting process was killed"
         );
     }
+}
+
+/// Inert admission is for Git and read tools, and nothing else (spec 004 T-52).
+/// One plain `git init`, never approved, asked for the things that are not Git:
+/// each must be refused with the trust refusal and must have done nothing. The
+/// control at the top is the same repository answering Git and a read, so a
+/// refusal below cannot be an artefact of the repository not being admitted at
+/// all. The task-board write goes through the shipped `waylode-mcp`, because
+/// that is the path (`workbench::intake::resolve`) a widened default resolver
+/// once let through.
+#[test]
+fn an_inert_repository_answers_git_and_reads_and_is_refused_everything_else() {
+    let repo = fixture();
+    let path = repo.path().to_str().unwrap();
+    assert_eq!(
+        repository_trust::inspect(path).unwrap().scope,
+        repository_trust::TrustScope::Inert,
+        "a plain repository nobody approved is inert, or this test measures nothing"
+    );
+    git_cli::git(repo.path(), &["status", "--porcelain"]).expect("Git runs in an inert repository");
+    GitReader::get_status(path).expect("a read answers in an inert repository");
+
+    // A task on the board: Waylode state, written under the person's profile.
+    let log_dir = tempfile::tempdir().unwrap();
+    let mut write = Command::new(env!("CARGO_BIN_EXE_waylode-mcp"))
+        .args(["call", "waylode_add_task", "--write", "--json", "-"])
+        .env("GITPULSE_LOG_DIR", log_dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn_locked()
+        .unwrap();
+    std::io::Write::write_all(
+        &mut write.stdin.take().unwrap(),
+        serde_json::json!({ "repo_path": path, "title": "inert trust probe" })
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    let written = write.wait_with_output().unwrap();
+    assert_eq!(
+        written.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&written.stdout),
+        String::from_utf8_lossy(&written.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&written.stderr).contains("untrusted_repository"),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+
+    // Any program other than an absolute `git`, through the one spawn seam
+    // every launch (an agent, a script, a tool) goes through.
+    let nested = repo.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let run = process::capture_command(
+        "sh",
+        &["-c", "touch sentinel"],
+        Some(&nested),
+        std::time::Duration::from_secs(2),
+        &[],
+    );
+    assert!(run.unwrap_err().contains(repository_trust::REQUIRED));
+    assert!(!nested.join("sentinel").exists());
+
+    // A terminal, which is where an agent runs.
+    let app = tauri::test::mock_builder()
+        .build(waylode_lib::context())
+        .unwrap();
+    let host_dir = tempfile::Builder::new()
+        .prefix("ph")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let terminals = waylode_lib::terminal::TerminalSessions::with_host(
+        waylode_lib::terminal::host::client::HostConfig {
+            dir: host_dir.path().to_path_buf(),
+            binary: Some(env!("CARGO_BIN_EXE_waylode-ptyd").into()),
+            idle_exit: Some(std::time::Duration::from_secs(3)),
+            log_dir: Some(host_dir.path().join("logs")),
+        },
+    );
+    let spawn = waylode_lib::terminal::spawn_session(
+        app.handle(),
+        &terminals,
+        path,
+        24,
+        80,
+        Some("/bin/sh".into()),
+        Some(vec!["-c".into(), "touch terminal-executed".into()]),
+        None,
+        waylode_lib::terminal::OutputSink::events(app.handle()),
+    );
+    assert!(spawn.unwrap_err().contains(repository_trust::REQUIRED));
+    assert!(!repo.path().join("terminal-executed").exists());
+
+    // A repository's own script runner.
+    let ci = waylode_lib::ci_local::run_ci_local(path).unwrap_err();
+    assert!(repository_trust::refused(ci.message()), "{}", ci.message());
+
+    // A worktree, which copies the repository's caches, `.worktreeinclude`
+    // and DevMap seed into a place of its own.
+    commit(repo.path());
+    let parent = tempfile::tempdir().unwrap();
+    let linked = parent.path().join("linked");
+    let added = waylode_lib::engine::worktree::add_worktree(
+        path,
+        linked.to_str().unwrap(),
+        Some("inert-branch"),
+        None,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        repository_trust::refused(added.message()),
+        "{}",
+        added.message()
+    );
+    assert!(!linked.exists(), "nothing was created or copied");
 }

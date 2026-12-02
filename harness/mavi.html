@@ -29,7 +29,8 @@
     document.documentElement.classList.remove("dark");
     document.documentElement.classList.add("light");
   }
-  const calls = { answers: [], sends: [], diffs: [], stops: [], summarizes: [], errors: [] };
+  const calls = { answers: [], sends: [], setModes: [], diffs: [], stops: [], summarizes: [], errors: [] };
+  let liveSeq = 1000;
   const show = () => { const el = document.getElementById("result"); el.textContent = JSON.stringify(calls); };
   addEventListener("error", e => { calls.errors.push(e.message); show(); });
   addEventListener("unhandledrejection", e => { calls.errors.push(String(e.reason)); show(); });
@@ -165,7 +166,7 @@
 
   const sessionStates = new Map([
     [MAIN_SESSION, { phase: scenario === "moved" ? "ended" : "approval", extra: scenario === "moved" ? { exit_ok: true } : {} }],
-    [DONE_SESSION, { phase: "idle", extra: { touched: [], cost_usd: 0.08 } }],
+    [DONE_SESSION, { phase: "idle", extra: { mode: "inspect", touched: [], cost_usd: 0.08 } }],
   ]);
   const sessionSummary = (id) => {
     const state = sessionStates.get(id) ?? { phase: "idle", extra: {} };
@@ -267,6 +268,43 @@
       case "cmd_mavi_answer":
         calls.answers.push([args.requestId, args.decision]); show();
         return null;
+      case "cmd_mavi_set_mode": {
+        const id = args?.id;
+        const mode = typeof args?.mode === "string" ? args.mode.trim() : "";
+        const acknowledged = Boolean(args?.acknowledged);
+        const allowedModes = new Set(["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"]);
+        if (!allowedModes.has(mode)) {
+          throw new Error("Unsupported provider permission mode.");
+        }
+        if ((mode === "bypass") !== acknowledged) {
+          throw new Error(acknowledged ? "Only bypass takes an acknowledgment." : "Bypass requires acknowledgment for this attempt.");
+        }
+        const prev = sessionStates.get(id);
+        if (!prev) {
+          throw new Error("That thread's agent is not running.");
+        }
+        if (prev.phase === "ended") {
+          throw new Error("The agent has ended. Choose the mode and resume.");
+        }
+        const currentMode = prev.extra?.mode ?? "ask";
+        if (currentMode === mode) {
+          return sessionSummary(id);
+        }
+        calls.setModes.push({ id, mode, acknowledged });
+        show();
+        const now = Date.now();
+        sessionStates.set(id, {
+          phase: prev.phase,
+          extra: { ...prev.extra, mode, last_activity_ms: now },
+        });
+        const updated = sessionSummary(id);
+        await emit("mavi-event", {
+          id,
+          entries: [{ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_mode", mode, at: now }) }],
+        });
+        await emit("mavi-status", updated);
+        return updated;
+      }
       case "cmd_mavi_send":
         calls.sends.push(args.text); show();
         return 1;

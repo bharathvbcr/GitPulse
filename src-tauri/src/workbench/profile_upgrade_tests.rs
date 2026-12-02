@@ -179,8 +179,9 @@ fn a_real_profile_upgrades_to_the_current_schema_and_keeps_everything_it_held() 
     std::fs::copy(&source, &path).unwrap();
     let before = read_before(&path);
     assert!(
-        matches!(before.version, 10 | 11),
-        "this checks the 10 → 13 and 11 → 13 upgrades; the copy is at {}",
+        (10..crate::workbench::WORKBENCH_SCHEMA).contains(&before.version),
+        "expected a pre-upgrade profile below {}; the copy is at {}",
+        crate::workbench::WORKBENCH_SCHEMA,
         before.version
     );
 
@@ -196,7 +197,6 @@ fn a_real_profile_upgrades_to_the_current_schema_and_keeps_everything_it_held() 
         .query_row("SELECT version FROM work_meta WHERE id=1", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, crate::workbench::WORKBENCH_SCHEMA);
-    assert_eq!(version, 14);
 
     // Every Done task, and only those, is in the archive, most recently
     // completed first, with the completion its own history records.
@@ -446,4 +446,193 @@ fn a_profile_newer_than_the_vendored_schema_is_refused_untouched() {
         newer,
         "a refused profile is not rewritten"
     );
+    let ro_err = host_on(&path)
+        .open_readonly_upgraded()
+        .expect_err("readonly gate must also refuse newer schema");
+    assert_eq!(ro_err.code, "schema_unsupported", "{ro_err:?}");
+    assert_eq!(profile_version(&path), newer);
+}
+
+/// Builds a genuine pre-v16 profile (schema 15): drops schema-17 tables
+/// (`work_outbox`, `work_issue_sync`, `work_queue_members`, `work_queue`),
+/// rewrites a live task's status to legacy `"inbox"` in `work_items`,
+/// `work_revisions`, and `work_events`, and stamps `work_meta.version = 15`.
+fn seed_real_pre_v16_profile(path: &Path) -> (String, i64) {
+    let repo = super::tests::git_repo();
+    let created = {
+        let store = dc_store::Store::open(path).unwrap();
+        let repository = super::tests::registered(&store, &repo);
+        let placed = crate::workbench::intake::place(
+            &store,
+            &repository,
+            &super::tests::task("gp-inbox-15", "legacy inbox task"),
+            false,
+            crate::workbench::intake::now_millis(),
+        )
+        .unwrap();
+        placed.item.unwrap()
+    };
+    let item_id = created["id"].as_str().unwrap().to_owned();
+    let revision = created["revision"].as_i64().unwrap();
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS work_outbox;
+         DROP TABLE IF EXISTS work_issue_sync;
+         DROP TABLE IF EXISTS work_queue_members;
+         DROP TABLE IF EXISTS work_queue;",
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_items SET body = json_set(body, '$.status', 'inbox') WHERE id = ?1",
+        [&item_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_revisions SET body = json_set(body, '$.status', 'inbox') WHERE entity_type = 'item' AND entity_id = ?1",
+        [&item_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_events SET payload = json_set(payload, '$.item.status', 'inbox') WHERE json_extract(payload, '$.item.id') = ?1",
+        [&item_id],
+    )
+    .unwrap();
+    conn.execute("UPDATE work_meta SET version = 15 WHERE id = 1", [])
+        .unwrap();
+    (item_id, revision)
+}
+
+#[test]
+fn a_real_pre_v16_profile_migrates_inbox_to_backlog_creates_v17_tables_and_is_idempotent() {
+    let (_dir, path) = super::tests::profile();
+    let (item_id, revision) = seed_real_pre_v16_profile(&path);
+
+    let conn = Connection::open(&path).unwrap();
+    let queue_exists_before: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_queue')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!queue_exists_before, "fixture must not have schema-17 tables yet");
+    let status_before: String = conn
+        .query_row("SELECT status FROM work_items WHERE id=?1", [&item_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status_before, "inbox");
+    drop(conn);
+
+    // Upgrade via the real desktop host gate.
+    let host = host_on(&path);
+    let listed = list_inbox(&host).unwrap();
+    assert_eq!(profile_version(&path), crate::workbench::WORKBENCH_SCHEMA);
+
+    let items = listed["items"].as_array().unwrap();
+    let card = items
+        .iter()
+        .find(|c| c["id"].as_str() == Some(item_id.as_str()))
+        .expect("task survived 15 -> 16 -> 17 upgrade");
+    assert_eq!(card["status"], "backlog", "inbox must migrate to backlog");
+    assert_eq!(
+        card["revision"].as_i64(),
+        Some(revision),
+        "status merge must not spend a revision"
+    );
+
+    // Verify all schema-17 tables were genuinely created by queue_outbox.sql.
+    let conn = Connection::open(&path).unwrap();
+    for table in ["work_queue", "work_queue_members", "work_issue_sync", "work_outbox"] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exists, "schema 17 migration must create {table}");
+    }
+    let rev_status: String = conn
+        .query_row(
+            "SELECT json_extract(body, '$.status') FROM work_revisions WHERE entity_type='item' AND entity_id=?1 ORDER BY revision DESC LIMIT 1",
+            [&item_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rev_status, "backlog");
+    drop(conn);
+
+    // Reopening on a fresh WorkbenchState is an idempotent no-op.
+    let again = host_on(&path);
+    let after = again
+        .request("items.get", &json!({"id": item_id}).to_string())
+        .unwrap();
+    assert_eq!(after["item"]["status"], "backlog");
+    assert_eq!(after["item"]["revision"].as_i64(), Some(revision));
+}
+
+#[test]
+fn first_launch_readonly_ipc_upgrades_pre_v17_profile_through_the_gate() {
+    let (_dir, path) = super::tests::profile();
+    let (item_id, _revision) = seed_real_pre_v16_profile(&path);
+    // Simulate a v16 profile (status already backlog, no schema-17 tables).
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE work_items SET body = json_set(body, '$.status', 'backlog') WHERE id = ?1",
+        [&item_id],
+    )
+    .unwrap();
+    conn.execute("UPDATE work_meta SET version = 16 WHERE id = 1", [])
+        .unwrap();
+    drop(conn);
+
+    // Calling a readonly IPC method (`items.lineage` / `verifications.board`) BEFORE any
+    // writable `items.list` must run the backed-up upgrade gate instead of failing with
+    // `schema_upgrade_required`.
+    let host = host_on(&path);
+    let lineage = host
+        .request("items.lineage", &json!({"ids": [item_id]}).to_string())
+        .expect("readonly IPC must succeed on first launch after upgrade");
+    assert!(lineage.is_object());
+    assert_eq!(profile_version(&path), crate::workbench::WORKBENCH_SCHEMA);
+}
+
+#[test]
+fn failed_v16_to_v17_migration_rolls_back_cleanly_leaving_version_and_tasks_intact() {
+    let (_dir, path) = super::tests::profile();
+    let (item_id, _) = seed_real_pre_v16_profile(&path);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE work_items SET body = json_set(body, '$.status', 'backlog') WHERE id = ?1",
+        [&item_id],
+    )
+    .unwrap();
+    conn.execute("UPDATE work_meta SET version = 16 WHERE id = 1", [])
+        .unwrap();
+    // Sabotage schema-17 DDL by creating a conflicting view named `work_queue` so
+    // `CREATE INDEX work_queue_state_order ON work_queue(...)` fails inside the
+    // migration transaction.
+    conn.execute_batch("CREATE VIEW work_queue AS SELECT 1 AS id;")
+        .unwrap();
+    drop(conn);
+
+    let err = list_inbox(&host_on(&path)).expect_err("sabotaged migration must fail");
+    assert_eq!(err.code, "store_error", "{err:?}");
+    assert_eq!(
+        profile_version(&path),
+        16,
+        "failed migration must roll back work_meta.version to 16"
+    );
+    let conn = Connection::open(&path).unwrap();
+    let outbox_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_outbox')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!outbox_exists, "partial schema-17 DDL must roll back");
+    let task_count: i64 = conn
+        .query_row("SELECT count(*) FROM work_items WHERE id=?1", [&item_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(task_count, 1, "existing task row must survive rollback");
 }

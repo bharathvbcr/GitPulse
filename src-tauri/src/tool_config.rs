@@ -554,6 +554,61 @@ impl SessionAlertSettings {
         }
         Ok(())
     }
+
+    /// Reads `session_alerts` from `tools.json` one field at a time so an
+    /// unknown future key or a single malformed field never breaks parsing of
+    /// the entire `tools.json` file on downgrade.
+    pub fn from_stored(raw: serde_json::Value) -> Self {
+        let mut settings = Self::default();
+        let Some(object) = raw.as_object() else {
+            if !raw.is_null() {
+                log::warn!(
+                    target: "tool_config",
+                    "ignoring unreadable session_alerts block (not an object), keeping defaults"
+                );
+            }
+            return settings;
+        };
+        fn field<T: serde::de::DeserializeOwned>(
+            object: &serde_json::Map<String, serde_json::Value>,
+            name: &str,
+            into: &mut T,
+        ) {
+            if let Some(value) = object.get(name) {
+                match serde_json::from_value(value.clone()) {
+                    Ok(read) => *into = read,
+                    Err(error) => log::warn!(
+                        target: "tool_config",
+                        "ignoring unreadable session_alerts.{name}, keeping its default: {error}"
+                    ),
+                }
+            }
+        }
+        field(object, "enabled", &mut settings.enabled);
+        field(object, "sound", &mut settings.sound);
+        field(object, "shell_bell", &mut settings.shell_bell);
+        field(object, "configure_agents", &mut settings.configure_agents);
+        field(object, "hook_bridge", &mut settings.hook_bridge);
+        field(object, "quiet_start", &mut settings.quiet_start);
+        field(object, "quiet_end", &mut settings.quiet_end);
+        if settings.validate().is_err() {
+            log::warn!(
+                target: "tool_config",
+                "ignoring invalid session_alerts quiet hours, clearing them"
+            );
+            settings.quiet_start = None;
+            settings.quiet_end = None;
+        }
+        settings
+    }
+}
+
+fn lenient_session_alerts<'de, D>(deserializer: D) -> Result<SessionAlertSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(SessionAlertSettings::from_stored(raw))
 }
 
 /// GitPulse's two Lappi switches (`docs/caller-contract.md` in Lappi-decision).
@@ -795,17 +850,23 @@ pub struct HostLoadLeases {
     /// lowers it under load (`sysload::lease::capacity`).
     #[serde(default = "default_lease_slots")]
     pub slots: u32,
-    /// Seconds a build waits before it starts without a slot.
+    /// Seconds a build waits before it may take the single overflow slot.
     #[serde(default = "default_lease_wait_max")]
     pub wait_max_s: u64,
     /// Seconds a build may wait while the governor refuses, before it gives up.
     #[serde(default = "default_lease_wait_hard")]
     pub wait_hard_s: u64,
     /// Whether the wrapper turns incremental compilation off for the builds it
-    /// leases (`CARGO_INCREMENTAL=0`). Off by default: it trades build time
-    /// for the disk the incremental directories take.
-    #[serde(default)]
+    /// leases (`CARGO_INCREMENTAL=0`). On by default: it trades build time
+    /// for the disk the incremental directories take. A stored `false` is
+    /// written out (the stored form holds only fields that differ from the
+    /// default) and reads back as `false`.
+    #[serde(default = "default_incremental_off")]
     pub incremental_off: bool,
+}
+
+fn default_incremental_off() -> bool {
+    true
 }
 
 fn default_lease_slots() -> u32 {
@@ -827,7 +888,7 @@ impl Default for HostLoadLeases {
             slots: default_lease_slots(),
             wait_max_s: default_lease_wait_max(),
             wait_hard_s: default_lease_wait_hard(),
-            incremental_off: false,
+            incremental_off: default_incremental_off(),
         }
     }
 }
@@ -958,6 +1019,70 @@ where
     S: serde::Serializer,
 {
     leases.to_stored().serialize(serializer)
+}
+
+/// How many live agent sessions the launch gate tolerates (stored at the top
+/// level as `host_load_sessions`, only where it differs from the default). A
+/// session count is a load signal of its own, read from the process scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostLoadSessions {
+    /// A launch is admitted with a warning from this many live sessions.
+    pub warn_at: u32,
+    /// A new launch is refused from this many live sessions.
+    pub refuse_at: u32,
+    /// A new launch is also refused above this many live sessions while memory
+    /// pressure is elevated or worse.
+    pub elevated_refuse_above: u32,
+}
+
+impl Default for HostLoadSessions {
+    fn default() -> Self {
+        Self {
+            warn_at: 36,
+            refuse_at: 48,
+            elevated_refuse_above: 24,
+        }
+    }
+}
+
+impl HostLoadSessions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Reads the stored object leniently: a missing or unusable field keeps
+    /// its default, and a warning threshold above the refusal one is lowered to
+    /// it, so a hand-edited file cannot turn the gate off or invert it.
+    pub fn from_stored(raw: serde_json::Value) -> Self {
+        let mut caps = Self::default();
+        let Some(object) = raw.as_object() else {
+            log::warn!(target: "tool_config", "ignoring a host_load_sessions that is not an object");
+            return caps;
+        };
+        let read = |name: &str, into: &mut u32| match object.get(name) {
+            None => {}
+            Some(value) => match value.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                Some(v) if v > 0 => *into = v,
+                _ => log::warn!(
+                    target: "tool_config",
+                    "ignoring unusable host_load_sessions.{name}, keeping its default"
+                ),
+            },
+        };
+        read("warn_at", &mut caps.warn_at);
+        read("refuse_at", &mut caps.refuse_at);
+        read("elevated_refuse_above", &mut caps.elevated_refuse_above);
+        caps.warn_at = caps.warn_at.min(caps.refuse_at);
+        caps
+    }
+}
+
+fn lenient_sessions<'de, D>(deserializer: D) -> Result<HostLoadSessions, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(HostLoadSessions::from_stored(raw))
 }
 
 /// How an idle session is recognised and what is done about it. Stored as its
@@ -1352,6 +1477,155 @@ where
     )
 }
 
+/// Background work the person can turn off from Settings → Features, by id.
+/// Mirrored by the frontend's background catalog (a parity test pins both).
+pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
+
+/// Whole surfaces the person can turn off (`surface:<name>`): the planes
+/// beside the repository views. Mirrored by the frontend's catalog (a parity
+/// test pins both).
+pub const KNOWN_SURFACE_FEATURES: &[&str] = &["surface:fleet", "surface:tasks", "surface:agents"];
+
+/// Interface elements the person can hide (`hide:<name>`). These only change
+/// what is drawn: no protection, policy or background work is switched off by
+/// them. Mirrored by the frontend's catalog (a parity test pins both).
+pub const KNOWN_HIDE_FEATURES: &[&str] = &["hide:terminal", "hide:manvi", "hide:host-load"];
+
+/// Ids that can never be turned off: Work and each view's landing section, so
+/// an enabled view always has a pane. A hand-edited file may still list them:
+/// they are left out of what is reported as off, because no door honours them,
+/// and the next save from Settings → Features drops them. Mirrored by the frontend's `PINNED_FEATURES`
+/// (a parity test pins both).
+pub const PINNED_FEATURES: &[&str] = &[
+    "view:work",
+    "section:work:overview",
+    "section:code:explorer",
+    "section:history:graph",
+    "section:insights:pulse",
+];
+
+/// Most ids one `features.disabled` list may hold, and the longest id.
+const MAX_FEATURE_IDS: usize = 64;
+const MAX_FEATURE_ID_BYTES: usize = 64;
+
+/// Which features the person has turned off (spec 005): `view:<id>`,
+/// `section:<view>:<id>`, `bg:<id>`, `surface:<id>` and `hide:<id>`. Enablement only narrows; an absent
+/// block means everything is enabled.
+///
+/// Read leniently like [`ReviewGateSettings`], but a block this cannot read
+/// fails *open*: everything stays enabled, `unreadable` is set, and the block
+/// is written back as it was, so saving an unrelated setting cannot replace a
+/// list nobody could read. [`set_features`] refuses while it is unreadable.
+/// Well-formed ids this build does not know are kept and ignored.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeatureSettings {
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    /// Other keys of the block, kept so a newer build's settings survive.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(skip)]
+    pub unreadable: bool,
+    #[serde(skip)]
+    pub raw: Option<serde_json::Value>,
+}
+
+impl FeatureSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Whether `id` has the shape
+/// `^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide):-*[a-z][a-z-]*)$` within the
+/// byte bound.
+fn validate_feature_id(id: &str) -> Result<(), String> {
+    let word = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
+    // At least one letter, so `hide:-` and `surface:--` are not names.
+    let name = |part: &str| {
+        part.bytes().any(|b| b.is_ascii_lowercase())
+            && part.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    };
+    let shaped = if let Some(rest) = id.strip_prefix("view:") {
+        word(rest)
+    } else if let Some(rest) = id.strip_prefix("section:") {
+        rest.split_once(':')
+            .is_some_and(|(view, section)| word(view) && word(section))
+    } else if let Some(rest) = id
+        .strip_prefix("bg:")
+        .or_else(|| id.strip_prefix("surface:"))
+        .or_else(|| id.strip_prefix("hide:"))
+    {
+        name(rest)
+    } else {
+        false
+    };
+    if id.len() > MAX_FEATURE_ID_BYTES {
+        return Err(format!(
+            "feature id is longer than {MAX_FEATURE_ID_BYTES} bytes"
+        ));
+    }
+    if !shaped {
+        return Err(format!("{id:?} is not a feature id"));
+    }
+    Ok(())
+}
+
+fn validate_feature_ids(ids: &[String]) -> Result<(), String> {
+    if ids.len() > MAX_FEATURE_IDS {
+        return Err(format!("more than {MAX_FEATURE_IDS} feature ids"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for id in ids {
+        validate_feature_id(id)?;
+        if !seen.insert(id.as_str()) {
+            return Err(format!("feature id {id:?} is listed twice"));
+        }
+    }
+    Ok(())
+}
+
+fn write_features<S>(settings: &FeatureSettings, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match (&settings.raw, settings.unreadable) {
+        (Some(raw), true) => raw.serialize(serializer),
+        _ => settings.serialize(serializer),
+    }
+}
+
+fn lenient_features<'de, D>(deserializer: D) -> Result<FeatureSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let parsed = serde_json::from_value::<FeatureSettings>(raw.clone())
+        .map_err(|error| error.to_string())
+        .and_then(|settings| validate_feature_ids(&settings.disabled).map(|()| settings));
+    Ok(parsed.unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "unreadable features block; every feature stays enabled until it is fixed: {error}"
+        );
+        FeatureSettings {
+            unreadable: true,
+            raw: Some(raw),
+            ..FeatureSettings::default()
+        }
+    }))
+}
+
+/// What the Settings → Features pane reads.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FeaturesView {
+    pub disabled: Vec<String>,
+    pub unreadable: bool,
+    pub error: Option<String>,
+    pub known_background: Vec<String>,
+}
+
 /// Which repositories have turned on posting a verification result to GitHub
 /// as a commit status, keyed by the canonical common Git directory like
 /// [`ReviewGateSettings`]. Off for every repository until the person turns it
@@ -1657,6 +1931,21 @@ where
     Ok(ManviStewardSettings::from_stored(raw))
 }
 
+fn lenient_awake<'de, D>(
+    deserializer: D,
+) -> Result<crate::desktop::awake::model::AwakeConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(
+        serde_json::from_value::<crate::desktop::awake::model::AwakeConfig>(raw)
+            .ok()
+            .filter(|cfg| cfg.validate().is_ok())
+            .unwrap_or_default(),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolConfig {
     pub version: u32,
@@ -1668,7 +1957,9 @@ pub struct ToolConfig {
     pub onboarding: OnboardingState,
     /// Absent in a `tools.json` written before this existed, which is exactly
     /// why the default is the shipped behaviour rather than "off".
-    #[serde(default)]
+    /// Read leniently so a future field added to `session_alerts` never breaks
+    /// parsing of the rest of `tools.json` on an older build.
+    #[serde(default, deserialize_with = "lenient_session_alerts")]
     pub session_alerts: SessionAlertSettings,
     /// Absent in a `tools.json` written before this existed; the default is
     /// "no stored default", which leaves every CLI on its own.
@@ -1703,6 +1994,14 @@ pub struct ToolConfig {
         skip_serializing_if = "ReviewGateSettings::is_default"
     )]
     pub review_gate: ReviewGateSettings,
+    /// Features the person turned off (spec 005). Absent means all enabled.
+    #[serde(
+        default,
+        deserialize_with = "lenient_features",
+        serialize_with = "write_features",
+        skip_serializing_if = "FeatureSettings::is_default"
+    )]
+    pub features: FeatureSettings,
     /// Repositories that post verification results to GitHub. Off by default.
     #[serde(
         default,
@@ -1780,6 +2079,13 @@ pub struct ToolConfig {
         skip_serializing_if = "HostLoadIdle::is_default"
     )]
     pub host_load_idle: HostLoadIdle,
+    /// How many live agent sessions the launch gate tolerates.
+    #[serde(
+        default,
+        deserialize_with = "lenient_sessions",
+        skip_serializing_if = "HostLoadSessions::is_default"
+    )]
+    pub host_load_sessions: HostLoadSessions,
     /// What the pressure-relief supervisor does (`off`, `advise`, `act`). A
     /// sibling key of the host-load block, not a field in it: that block is
     /// mirrored field for field by the frontend.
@@ -1820,11 +2126,92 @@ pub struct ToolConfig {
         skip_serializing_if = "is_default_shared_checkout_guard"
     )]
     pub shared_checkout_guard: SharedCheckoutGuardMode,
+    #[serde(default)]
+    pub desktop_chrome: DesktopChromeSettings,
+    #[serde(default)]
+    pub notifications: NotificationPreferences,
+    #[serde(default)]
+    pub mcp: McpFamilySettings,
+    /// Lid-closed Keep Awake preferences. Absent or invalid entries fall back
+    /// cleanly to safe defaults.
+    #[serde(
+        default,
+        deserialize_with = "lenient_awake",
+        skip_serializing_if = "crate::desktop::awake::model::AwakeConfig::is_default"
+    )]
+    pub awake: crate::desktop::awake::model::AwakeConfig,
     /// Top-level keys this build does not know, written back as they were
     /// read. Without this, saving any setting here would delete what a newer
     /// build stored, so moving between versions would quietly cost settings.
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DesktopChromeSettings {
+    #[serde(default)]
+    pub show_status_icon: bool,
+    #[serde(default = "bool_true")]
+    pub hide_dock_when_closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationPreferences {
+    #[serde(default = "bool_true")]
+    pub desktop_banners: bool,
+    #[serde(default = "bool_true")]
+    pub sound: bool,
+    #[serde(default)]
+    pub quiet_hours: bool,
+}
+
+impl Default for NotificationPreferences {
+    fn default() -> Self {
+        Self {
+            desktop_banners: true,
+            sound: true,
+            quiet_hours: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpFamilySettings {
+    #[serde(default = "bool_true")]
+    pub devmap: bool,
+    #[serde(default = "bool_true")]
+    pub tasks: bool,
+    #[serde(default = "bool_true")]
+    pub terminal: bool,
+    #[serde(default = "bool_true")]
+    pub worktrees: bool,
+    #[serde(default = "bool_true")]
+    pub insights: bool,
+    #[serde(default = "bool_true")]
+    pub browser: bool,
+    /// Host Keep Awake control (`waylode_awake_session`), which can hold the
+    /// Mac awake for up to 24 hours. Off until the person enables it, so a
+    /// `tools.json` written before this family existed leaves it off too.
+    #[serde(default)]
+    pub awake: bool,
+}
+
+impl Default for McpFamilySettings {
+    fn default() -> Self {
+        Self {
+            devmap: true,
+            tasks: true,
+            terminal: true,
+            worktrees: true,
+            insights: true,
+            browser: true,
+            awake: false,
+        }
+    }
+}
+
+fn bool_true() -> bool {
+    true
 }
 
 impl Default for ToolConfig {
@@ -1839,6 +2226,7 @@ impl Default for ToolConfig {
             agent_launch: StoredAgentLaunch::default(),
             lappi: LappiSettings::default(),
             review_gate: ReviewGateSettings::default(),
+            features: FeatureSettings::default(),
             verify_status: VerifyStatusSettings::default(),
             host_load: HostLoadSettings::default(),
             host_load_thresholds: crate::sysload::Thresholds::default(),
@@ -1848,11 +2236,16 @@ impl Default for ToolConfig {
             turn_checkpoints: TurnCheckpointSettings::default(),
             host_load_leases: HostLoadLeases::default(),
             host_load_idle: HostLoadIdle::default(),
+            host_load_sessions: HostLoadSessions::default(),
             host_load_supervisor: SupervisorMode::default(),
             host_load_supervisor_terminate: false,
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
+            desktop_chrome: DesktopChromeSettings::default(),
+            notifications: NotificationPreferences::default(),
+            mcp: McpFamilySettings::default(),
+            awake: crate::desktop::awake::model::AwakeConfig::default(),
             unknown: serde_json::Map::new(),
         }
     }
@@ -1950,9 +2343,8 @@ fn platform_config_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let _ = linux_name;
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
+        crate::env_compat::absolute_base(std::env::var_os("HOME")).map(|home| {
+            home.join("Library")
                 .join("Application Support")
                 .join(app_name)
         })
@@ -1960,16 +2352,18 @@ fn platform_config_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         let _ = linux_name;
-        std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join(app_name))
+        crate::env_compat::absolute_base(std::env::var_os("APPDATA"))
+            .map(|base| base.join(app_name))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = app_name;
-        std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .map(|base| base.join(linux_name))
+        crate::env_compat::xdg_base(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
+            ".config",
+        )
+        .map(|base| base.join(linux_name))
     }
 }
 
@@ -1990,25 +2384,22 @@ pub fn legacy_config_dir() -> Option<PathBuf> {
 pub fn default_cache_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Caches")
-                .join("Waylode")
-        })
+        crate::env_compat::absolute_base(std::env::var_os("HOME"))
+            .map(|home| home.join("Library").join("Caches").join("Waylode"))
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|base| PathBuf::from(base).join("Waylode").join("Cache"))
+        crate::env_compat::absolute_base(std::env::var_os("LOCALAPPDATA"))
+            .map(|base| base.join("Waylode").join("Cache"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        std::env::var_os("XDG_CACHE_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-            .map(|base| base.join("waylode"))
+        crate::env_compat::xdg_base(
+            std::env::var_os("XDG_CACHE_HOME"),
+            std::env::var_os("HOME"),
+            ".cache",
+        )
+        .map(|base| base.join("waylode"))
     }
 }
 
@@ -2023,23 +2414,53 @@ pub enum ProfileMigrationOutcome {
     BlockedByLiveProcess(String),
 }
 
-fn is_single_instance_artifact(name: &std::ffi::OsStr) -> bool {
-    name == "instance.lock" || name == "instance.sock"
-}
-
-fn dir_has_profile_entries(dir: &Path) -> Result<bool, String> {
-    let entries = match fs::read_dir(dir) {
+fn check_pty_host_locks(base_dir: &Path, label: &str) -> Result<Option<String>, String> {
+    let pty_host_dir = base_dir.join("pty-host");
+    let entries = match fs::read_dir(&pty_host_dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot scan {}: {err}", pty_host_dir.display())),
     };
     for entry in entries {
-        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-        if !is_single_instance_artifact(&entry.file_name()) {
-            return Ok(true);
+        let entry = entry.map_err(|e| format!("cannot scan {}: {e}", pty_host_dir.display()))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with("ptyd-v") && name_str.ends_with(".lock") {
+            if let Some(mut owner) = crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
+                // An idle ptyd can be asked to retire cleanly so it does not
+                // permanently block first-run profile migration.
+                #[cfg(unix)]
+                if let Some(stem) = name_str.strip_suffix(".lock") {
+                    let sock = pty_host_dir.join(format!("{stem}.sock"));
+                    if sock.exists() && crate::terminal::host::client::try_retire_idle_socket(&sock)
+                    {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(2);
+                        while std::time::Instant::now() < deadline {
+                            match crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
+                                None => {
+                                    owner.pid = None;
+                                    break;
+                                }
+                                Some(still) => {
+                                    owner = still;
+                                    std::thread::sleep(std::time::Duration::from_millis(25));
+                                }
+                            }
+                        }
+                        if crate::daemon_lock::running_named(&pty_host_dir, &name_str)?.is_none() {
+                            continue;
+                        }
+                    }
+                }
+                return Ok(Some(format!(
+                    "{label} {name_str} held by pid {:?}",
+                    owner.pid
+                )));
+            }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
@@ -2059,12 +2480,203 @@ fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
             owner.pid
         )));
     }
+    // A surviving `gitpulse-ptyd` in `GitPulse/pty-host` does not block:
+    // `pty-host` stays in `GitPulse/` for `LegacyHost` to reattach or retire.
     Ok(None)
+}
+
+/// Whether `instance.lock` in `target_dir` is held by this very process.
+///
+/// The app migrates after it has claimed single instance (`desktop::instance`
+/// writes its pid into `instance.lock` and serves `instance.sock` in the
+/// profile directory), so a target lock naming this process is its own claim,
+/// not a live competitor. Any other holder still blocks migration.
+fn target_instance_lock_is_ours(target_dir: &Path) -> Result<bool, String> {
+    Ok(
+        crate::daemon_lock::running_named(target_dir, "instance.lock")?
+            .is_some_and(|owner| owner.pid == Some(std::process::id())),
+    )
+}
+
+fn check_target_locks(target_dir: &Path) -> Result<Option<String>, String> {
+    if let Some(owner) = crate::daemon_lock::running_named(target_dir, "instance.lock")? {
+        // This process's own single-instance claim is not a competitor: the
+        // app claims `instance.lock` before it migrates.
+        if owner.pid != Some(std::process::id()) {
+            return Ok(Some(format!(
+                "target instance.lock held by pid {:?}",
+                owner.pid
+            )));
+        }
+    }
+    let daemon_dir = target_dir.join("wayloded");
+    if let Some(owner) =
+        crate::daemon_lock::running_named(&daemon_dir, crate::daemon_lock::LOCK_FILE)?
+    {
+        return Ok(Some(format!(
+            "target {} held by pid {:?}",
+            crate::daemon_lock::LOCK_FILE,
+            owner.pid
+        )));
+    }
+    check_pty_host_locks(target_dir, "target")
 }
 
 fn is_transient_socket_or_lock(name: &std::ffi::OsStr) -> bool {
     let text = name.to_string_lossy();
     text.ends_with(".lock") || text.ends_with(".sock")
+}
+
+fn is_sqlite_sidecar(name: &str) -> bool {
+    name.ends_with(".sqlite-wal")
+        || name.ends_with(".sqlite-shm")
+        || name.ends_with(".db-wal")
+        || name.ends_with(".db-shm")
+}
+
+fn is_sqlite_backup_name(name: &str) -> bool {
+    name.contains(".pre-upgrade-")
+}
+
+fn sqlite_sidecar_path(db: &Path, suffix: &str) -> PathBuf {
+    let mut os = db.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn is_install_record_file(name: &str) -> bool {
+    name.starts_with("mcp-install-v") && name.ends_with(".json")
+}
+
+fn has_sqlite_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    f.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0"
+}
+
+fn vacuum_sqlite_readonly(from: &Path, dst_str: &str) -> std::io::Result<()> {
+    let conn = rusqlite::Connection::open_with_flags(
+        from,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| std::io::Error::other(format!("open sqlite {}: {e}", from.display())))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    conn.execute("VACUUM INTO ?1", rusqlite::params![dst_str])
+        .map_err(|e| std::io::Error::other(format!("vacuum into {dst_str}: {e}")))?;
+    Ok(())
+}
+
+fn vacuum_sqlite_via_staged_wal_copy(from: &Path, to: &Path, dst_str: &str) -> std::io::Result<()> {
+    let parent = to
+        .parent()
+        .ok_or_else(|| std::io::Error::other("staged sqlite destination has no parent"))?;
+    let file_name = to
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("db.sqlite");
+    let temp_db = parent.join(format!(".wal-recover-{}-{file_name}", std::process::id()));
+    let temp_wal = sqlite_sidecar_path(&temp_db, "-wal");
+    let temp_shm = sqlite_sidecar_path(&temp_db, "-shm");
+    let cleanup = || {
+        let _ = fs::remove_file(&temp_db);
+        let _ = fs::remove_file(&temp_wal);
+        let _ = fs::remove_file(&temp_shm);
+    };
+    cleanup();
+    let result = (|| -> std::io::Result<()> {
+        fs::copy(from, &temp_db)?;
+        let src_wal = sqlite_sidecar_path(from, "-wal");
+        if src_wal.is_file() {
+            fs::copy(&src_wal, &temp_wal)?;
+        }
+        let src_shm = sqlite_sidecar_path(from, "-shm");
+        if src_shm.is_file() {
+            fs::copy(&src_shm, &temp_shm)?;
+        }
+        let _ = fs::remove_file(to);
+        let conn = rusqlite::Connection::open_with_flags(
+            &temp_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| {
+            std::io::Error::other(format!("open staged sqlite {}: {e}", temp_db.display()))
+        })?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        conn.execute("VACUUM INTO ?1", rusqlite::params![dst_str])
+            .map_err(|e| std::io::Error::other(format!("staged vacuum into {dst_str}: {e}")))?;
+        Ok(())
+    })();
+    cleanup();
+    result
+}
+
+/// Copies a SQLite database transactionally via `VACUUM INTO`, folding any WAL
+/// frames into a clean single-file destination without mutating the source.
+/// If a legacy crash left an unrecovered `-wal` without `-shm`, recovers a
+/// temporary copy inside `staging` without touching `from`. For non-primary
+/// backup `.sqlite` files (`*.pre-upgrade-*`) that still fail `VACUUM INTO`,
+/// logs a warning and falls back to raw file copy so one corrupt backup cannot
+/// abort the whole migration.
+fn copy_sqlite_file(from: &Path, to: &Path, is_backup: bool) -> std::io::Result<()> {
+    if !has_sqlite_magic(from) {
+        fs::copy(from, to)?;
+        return Ok(());
+    }
+    let Some(dst_str) = to.to_str() else {
+        return Err(std::io::Error::other(format!(
+            "destination SQLite path is not valid UTF-8: {}",
+            to.display()
+        )));
+    };
+    // When a `-wal` sidecar exists, stage a writable `(db, -wal, -shm)` copy
+    // inside `staging` first so SQLite never mutates `legacy_dir` (e.g. by
+    // creating `-shm` during `walIndexRecover`) and recovers crash-left WAL
+    // files cleanly even when `legacy_dir` is read-only.
+    let result = if sqlite_sidecar_path(from, "-wal").is_file() {
+        vacuum_sqlite_via_staged_wal_copy(from, to, dst_str)
+    } else {
+        vacuum_sqlite_readonly(from, dst_str)
+    };
+    let Err(final_err) = result else {
+        return Ok(());
+    };
+    let _ = fs::remove_file(to);
+    if is_backup {
+        log::warn!(
+            target: "setup",
+            "VACUUM INTO failed for backup SQLite {} ({final_err}); falling back to raw copy",
+            from.display()
+        );
+        fs::copy(from, to)?;
+        return Ok(());
+    }
+    Err(final_err)
+}
+
+fn is_volatile_profile_entry(rel_depth: usize, parent_name: Option<&str>, name: &str) -> bool {
+    if is_sqlite_sidecar(name) {
+        return true;
+    }
+    if rel_depth == 0 {
+        return matches!(
+            name,
+            "lease-bin"
+                | "spawn-budget.v2"
+                | "host-load.v1"
+                | "host-load.v1.json"
+                | "relief.v1.json"
+                | "agent-session-state.json"
+                | "shell-integration"
+                | ".DS_Store"
+        );
+    }
+    if rel_depth == 1 && parent_name == Some("manvi-host") {
+        return matches!(name, "host.json" | "serve.log");
+    }
+    false
 }
 
 fn copy_profile_tree(
@@ -2079,6 +2691,7 @@ fn copy_profile_tree(
         ));
     }
     fs::create_dir_all(to)?;
+    let parent_name = from.file_name().and_then(|n| n.to_str());
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -2088,8 +2701,12 @@ fn copy_profile_tree(
         if (depth == 0 && name == "pty-host") || is_transient_socket_or_lock(&name) {
             continue;
         }
+        let name_str = name.to_string_lossy();
+        if is_volatile_profile_entry(depth, parent_name, &name_str) {
+            continue;
+        }
         let kind = entry.file_type()?;
-        let target = to.join(name);
+        let target = to.join(&name);
         if kind.is_dir() {
             copy_profile_tree(&entry.path(), &target, depth + 1, files)?;
         } else if kind.is_file() {
@@ -2099,15 +2716,177 @@ fn copy_profile_tree(
                     "profile directory has too many files",
                 ));
             }
+            if name_str.ends_with(".sqlite") || name_str.ends_with(".db") {
+                copy_sqlite_file(&entry.path(), &target, is_sqlite_backup_name(&name_str))?;
+            } else {
+                fs::copy(entry.path(), &target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if `pty-host/` contains real persisted receipts or
+/// transcripts (as opposed to only sockets, locks, logs, or empty dirs created
+/// by a pre-GUI sidecar start).
+fn pty_host_has_persisted_state(pty_host_dir: &Path) -> bool {
+    for sub in ["receipts", "transcripts"] {
+        let dir = pty_host_dir.join(sub);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !is_transient_socket_or_lock(&name) && name != ".DS_Store" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `dir` already contains real authoritative profile state
+/// (as opposed to being absent, empty, or containing only transient files,
+/// pre-GUI sidecar/helper artifacts like `bin/`, `mcp-install-v*.json`,
+/// `spawn-budget.v2`, `host-load.v1*`, `relief.v1.json`, `lease-bin/`,
+/// `wayloded/`, or an empty `pty-host/`).
+fn target_has_profile_state(dir: &Path) -> Result<bool, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if is_transient_socket_or_lock(&name) || name_str == ".DS_Store" {
+            continue;
+        }
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        let is_file = entry.file_type().is_ok_and(|ft| ft.is_file());
+        // Pre-existing installer / pre-GUI sidecar artifacts must not block
+        // migrating authoritative state (`workbench.sqlite`, `tools.json`,
+        // `repository-trust-v1`, etc.).
+        if is_dir && matches!(name_str.as_ref(), "bin" | "lease-bin" | "wayloded") {
+            continue;
+        }
+        if is_dir && name_str == "pty-host" && !pty_host_has_persisted_state(&entry.path()) {
+            continue;
+        }
+        if is_file
+            && (is_install_record_file(&name_str)
+                || matches!(
+                    name_str.as_ref(),
+                    "spawn-budget.v2" | "host-load.v1" | "host-load.v1.json" | "relief.v1.json"
+                ))
+        {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Exclusive cross-process lock serializing first-run profile migration before
+/// single-instance locks exist in `target_dir`.
+struct MigrationLock(File);
+
+impl MigrationLock {
+    fn acquire(parent: &Path, target_name: &str) -> Result<Self, String> {
+        let lock_path = parent.join(format!(".{target_name}.migrate.lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+        let deadline = std::time::Instant::now() + WRITE_LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "profile migration lock {} is busy: {e}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for MigrationLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn copy_dir_preserving_existing(
+    from: &Path,
+    to: &Path,
+    depth: usize,
+    files: &mut usize,
+) -> std::io::Result<()> {
+    if depth > MAX_PROFILE_DEPTH {
+        return Err(std::io::Error::other(
+            "profile directory is nested too deeply",
+        ));
+    }
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if is_transient_socket_or_lock(&name) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        let target = to.join(name);
+        if kind.is_dir() {
+            copy_dir_preserving_existing(&entry.path(), &target, depth + 1, files)?;
+        } else if kind.is_file() {
+            *files += 1;
+            if *files > MAX_PROFILE_ENTRIES {
+                return Err(std::io::Error::other(
+                    "profile directory has too many files",
+                ));
+            }
+            // Prefer files already placed in target_dir over older legacy copies.
             fs::copy(entry.path(), &target)?;
+        } else if kind.is_symlink() {
+            #[cfg(unix)]
+            {
+                *files += 1;
+                if *files > MAX_PROFILE_ENTRIES {
+                    return Err(std::io::Error::other(
+                        "profile directory has too many files",
+                    ));
+                }
+                let link_target = fs::read_link(entry.path())?;
+                if fs::symlink_metadata(&target).is_ok() {
+                    let _ = fs::remove_file(&target);
+                }
+                std::os::unix::fs::symlink(link_target, &target)?;
+            }
         }
     }
     Ok(())
 }
 
 /// Atomically and non-destructively copies `legacy_dir` (`GitPulse/` or
-/// `gitpulse/`) into `target_dir` (`Waylode/` or `waylode/`) via
-/// `<target>.migrating`, leaving `legacy_dir` intact for rollback.
+/// `gitpulse/`) into `target_dir` (`Waylode/` or `waylode/`) via a PID-unique
+/// `<target>.migrating.<pid>` staging directory, serialized under a cross-process
+/// lock in `target_dir`'s parent and leaving `legacy_dir` intact for rollback.
+///
+/// If `target_dir` already exists with only pre-GUI helper/sidecar artifacts
+/// (`bin/`, `mcp-install-v*.json`, `spawn-budget.v2`, etc.), existing `bin/`
+/// and `mcp-install-v*.json` entries are preserved on top of the migrated
+/// profile. If an earlier run crashed between moving `target_dir` aside to
+/// `<target>.pre-migrate-backup` and renaming staging into place, the backup is
+/// recovered first.
 pub fn migrate_profile_in(
     legacy_dir: &Path,
     target_dir: &Path,
@@ -2115,28 +2894,67 @@ pub fn migrate_profile_in(
     if legacy_dir == target_dir || !legacy_dir.is_dir() {
         return Ok(ProfileMigrationOutcome::NothingToMigrate);
     }
-    if dir_has_profile_entries(target_dir)? {
+    let parent = target_dir
+        .parent()
+        .ok_or_else(|| format!("profile path {} has no parent", target_dir.display()))?;
+    let target_name = target_dir
+        .file_name()
+        .ok_or_else(|| {
+            format!(
+                "profile path {} has no directory name",
+                target_dir.display()
+            )
+        })?
+        .to_string_lossy()
+        .into_owned();
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let _migration_lock = MigrationLock::acquire(parent, &target_name)?;
+
+    // Recover from an interrupted swap where `target_dir` was moved aside to
+    // `.pre-migrate-backup` before the process crashed.
+    let backup_path = parent.join(format!("{target_name}.pre-migrate-backup"));
+    if !target_dir.exists() && backup_path.is_dir() {
+        fs::rename(&backup_path, target_dir).map_err(|e| {
+            format!(
+                "cannot recover {} from {}: {e}",
+                target_dir.display(),
+                backup_path.display()
+            )
+        })?;
+    }
+
+    if target_has_profile_state(target_dir)? {
         return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
+    }
+    // Defense in depth: never rename `target_dir` out from under a live Waylode
+    // single-instance owner, `wayloded`, or active `waylode-ptyd` daemon.
+    if let Some(holder) = check_target_locks(target_dir)? {
+        return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
     }
     if let Some(holder) = check_legacy_locks(legacy_dir)? {
         return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
     }
-    let parent = target_dir
-        .parent()
-        .ok_or_else(|| format!("profile path {} has no parent", target_dir.display()))?;
-    let target_name = target_dir.file_name().ok_or_else(|| {
-        format!(
-            "profile path {} has no directory name",
-            target_dir.display()
-        )
-    })?;
-    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    let staging = parent.join(format!("{}.migrating", target_name.to_string_lossy()));
-    match fs::remove_dir_all(&staging) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("cannot clear {}: {err}", staging.display())),
+
+    // Clear leftover staging directories from earlier interrupted runs (both
+    // legacy fixed `.migrating` and PID-scoped `.migrating.<pid>`).
+    let legacy_staging = parent.join(format!("{target_name}.migrating"));
+    if legacy_staging.exists() {
+        let _ = fs::remove_dir_all(&legacy_staging);
     }
+    let staging_prefix = format!("{target_name}.migrating.");
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&staging_prefix)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    let staging = parent.join(format!("{staging_prefix}{}", std::process::id()));
     let mut files = 0;
     if let Err(err) = copy_profile_tree(legacy_dir, &staging, 0, &mut files) {
         let _ = fs::remove_dir_all(&staging);
@@ -2146,40 +2964,105 @@ pub fn migrate_profile_in(
             staging.display()
         ));
     }
-    if target_dir.exists() {
-        // Empty `target_dir` can be replaced atomically; if it holds only
-        // single-instance artifacts (`instance.lock`, `instance.sock`) created
-        // before migration ran, move each migrated entry into `target_dir` so
-        // the live lock/socket remains intact.
-        if fs::remove_dir(target_dir).is_err() {
+    // The app migrates after it has claimed single instance, so its own
+    // `instance.lock` and `instance.sock` live in `target_dir`. Renaming
+    // `target_dir` aside would move, then delete, that live lock and mailbox, so
+    // each migrated entry is moved into place instead, and whatever
+    // `target_dir` already holds (`bin/`, `lease-bin/`, install records, the
+    // lock and the socket) stays as it is.
+    if target_instance_lock_is_ours(target_dir)? {
+        if let Some(holder) = check_target_locks(target_dir)? {
+            let _ = fs::remove_dir_all(&staging);
+            return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
+        }
+        let moved = (|| -> Result<(), String> {
             let entries = fs::read_dir(&staging)
                 .map_err(|e| format!("cannot read {}: {e}", staging.display()))?;
             for entry in entries {
                 let entry = entry.map_err(|e| format!("cannot read {}: {e}", staging.display()))?;
                 let dest = target_dir.join(entry.file_name());
-                if dest.exists() {
+                if fs::symlink_metadata(&dest).is_ok() {
                     continue;
                 }
-                if let Err(err) = fs::rename(entry.path(), &dest) {
-                    let _ = fs::remove_dir_all(&staging);
-                    return Err(format!(
+                fs::rename(entry.path(), &dest).map_err(|err| {
+                    format!(
                         "cannot move {} to {}: {err}",
                         entry.path().display(),
                         dest.display()
+                    )
+                })?;
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&staging);
+        moved?;
+        return Ok(ProfileMigrationOutcome::Copied { files });
+    }
+    for preserved_dir_name in ["bin", "lease-bin"] {
+        let existing_dir = target_dir.join(preserved_dir_name);
+        if existing_dir.is_dir() {
+            let mut preserved = 0;
+            if let Err(err) = copy_dir_preserving_existing(
+                &existing_dir,
+                &staging.join(preserved_dir_name),
+                0,
+                &mut preserved,
+            ) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(format!(
+                    "cannot preserve existing {} during migration: {err}",
+                    existing_dir.display()
+                ));
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(target_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if is_install_record_file(&name_str)
+                && fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.file_type().is_file())
+            {
+                if let Err(err) = fs::copy(entry.path(), staging.join(&name)) {
+                    let _ = fs::remove_dir_all(&staging);
+                    return Err(format!(
+                        "cannot preserve existing {} during migration: {err}",
+                        entry.path().display()
                     ));
                 }
             }
-            let _ = fs::remove_dir(&staging);
-            return Ok(ProfileMigrationOutcome::Copied { files });
         }
     }
+    if let Some(holder) = check_target_locks(target_dir)? {
+        let _ = fs::remove_dir_all(&staging);
+        return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
+    }
+    let backup = if target_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_path);
+        if let Err(err) = fs::rename(target_dir, &backup_path) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "cannot move placeholder target {} aside: {err}",
+                target_dir.display()
+            ));
+        }
+        Some(backup_path)
+    } else {
+        None
+    };
     if let Err(err) = fs::rename(&staging, target_dir) {
         let _ = fs::remove_dir_all(&staging);
+        if let Some(backup_path) = backup {
+            let _ = fs::rename(&backup_path, target_dir);
+        }
         return Err(format!(
             "cannot rename {} to {}: {err}",
             staging.display(),
             target_dir.display()
         ));
+    }
+    if let Some(backup_path) = backup {
+        let _ = fs::remove_dir_all(&backup_path);
     }
     Ok(ProfileMigrationOutcome::Copied { files })
 }
@@ -2237,6 +3120,15 @@ pub fn resolve_profile_migration_with(
                     target_display.display()
                 );
                 return Ok(ProfileMigrationOutcome::Copied { files });
+            }
+            Ok(ProfileMigrationOutcome::TargetAlreadyExists) => {
+                log::warn!(
+                    target: "setup",
+                    "skipped profile migration from {} to {}: target directory already contains profile state",
+                    legacy_display.display(),
+                    target_display.display()
+                );
+                return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
             }
             Ok(ProfileMigrationOutcome::BlockedByLiveProcess(reason)) => {
                 log::warn!(
@@ -2323,8 +3215,20 @@ pub fn config_path() -> Result<PathBuf, String> {
 }
 
 fn parse_config(text: &str) -> Result<ToolConfig, String> {
-    let cfg: ToolConfig =
+    let raw: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("tools.json is not valid JSON: {e}"))?;
+    if let Some(version_val) = raw.get("version") {
+        let version = version_val
+            .as_u64()
+            .ok_or_else(|| "tools.json version must be a positive integer".to_string())?;
+        if version == 0 || version > u64::from(CONFIG_VERSION) {
+            return Err(format!(
+                "unsupported tools.json version {version} (this build speaks {CONFIG_VERSION})"
+            ));
+        }
+    }
+    let cfg: ToolConfig =
+        serde_json::from_value(raw).map_err(|e| format!("tools.json is not valid JSON: {e}"))?;
     if cfg.version == 0 || cfg.version > CONFIG_VERSION {
         return Err(format!(
             "unsupported tools.json version {} (this build speaks {CONFIG_VERSION})",
@@ -2342,6 +3246,284 @@ fn read_disk(path: &Path) -> Result<ToolConfig, String> {
     } else {
         Ok(ToolConfig::default())
     }
+}
+
+pub fn load_or_default() -> ToolConfig {
+    load().unwrap_or_default()
+}
+
+/// A tool family a person can switch off in the `mcp` block of `tools.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpFamily {
+    Devmap,
+    Terminal,
+    Worktrees,
+    Browser,
+    Tasks,
+    Insights,
+    Awake,
+}
+
+impl McpFamily {
+    /// The key in the `mcp` block.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Devmap => "devmap",
+            Self::Terminal => "terminal",
+            Self::Worktrees => "worktrees",
+            Self::Browser => "browser",
+            Self::Tasks => "tasks",
+            Self::Insights => "insights",
+            Self::Awake => "awake",
+        }
+    }
+
+    fn allowed(self, mcp: &McpFamilySettings) -> bool {
+        match self {
+            Self::Devmap => mcp.devmap,
+            Self::Terminal => mcp.terminal,
+            Self::Worktrees => mcp.worktrees,
+            Self::Browser => mcp.browser,
+            Self::Tasks => mcp.tasks,
+            Self::Insights => mcp.insights,
+            Self::Awake => mcp.awake,
+        }
+    }
+
+    /// Whether the family is on when the `mcp` block does not name it.
+    fn on_by_default(self) -> bool {
+        self.allowed(&McpFamilySettings::default())
+    }
+}
+
+/// How a tool or resource facet answers to the `mcp` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpGate {
+    /// Refused when ANY of these families is off: a tool that does the work
+    /// of two families (it starts a terminal in a new worktree) needs both.
+    Families(&'static [McpFamily]),
+    /// Never gated, with the reason. Every entry is deliberate; the contract
+    /// test in `mcp/mod.rs` fails for a tool that is in neither list.
+    Ungated(&'static str),
+}
+
+use McpFamily::{Awake, Browser, Devmap, Insights, Tasks, Terminal, Worktrees};
+
+/// Tools by exact name, beyond the prefixes `mcp_tool_gate` matches.
+const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
+    ("waylode_land_proposals", &[Worktrees]),
+    ("waylode_checkpoint_restore", &[Worktrees]),
+    ("waylode_turn_checkpoints", &[Worktrees]),
+    ("waylode_stack_restack", &[Worktrees]),
+    ("waylode_stack_info", &[Worktrees]),
+    ("waylode_claim_transfer", &[Worktrees]),
+    ("waylode_kickoff_agent", &[Terminal, Worktrees]),
+    ("waylode_session_teardown", &[Terminal, Worktrees]),
+    ("waylode_add_task", &[Tasks]),
+    ("waylode_import_tasks", &[Tasks]),
+    ("waylode_list_tasks", &[Tasks]),
+    ("waylode_get_task", &[Tasks]),
+    ("waylode_complete_task", &[Tasks]),
+    ("waylode_delete_task", &[Tasks]),
+    ("waylode_merge_tasks", &[Tasks]),
+    ("waylode_task_view", &[Tasks]),
+    ("waylode_insights", &[Insights]),
+    ("waylode_active_changes", &[Insights]),
+    ("waylode_collision_risk", &[Insights]),
+    ("waylode_merge_conflicts", &[Insights]),
+    ("waylode_change_context", &[Insights]),
+    ("waylode_provenance", &[Insights]),
+    ("waylode_ledger_events", &[Insights]),
+    ("waylode_campaign_audit", &[Insights]),
+    ("waylode_landed", &[Insights]),
+    ("waylode_awake_session", &[Awake]),
+];
+
+/// Tools no family covers, each with why.
+const UNGATED_TOOLS: &[(&str, &str)] = &[
+    (
+        "waylode_status",
+        "reports what is switched off, so an agent can see why a call was refused",
+    ),
+    (
+        "waylode_host_load",
+        "host protection: an agent must always be able to see memory pressure",
+    ),
+    (
+        "waylode_awake_status",
+        "host-wide Keep Awake state, like waylode_host_load: no repository capability to switch off",
+    ),
+    (
+        "waylode_sessions",
+        "the session registry every agent coordinates through",
+    ),
+    (
+        "waylode_agent_register",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_deregister",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_send",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_inbox",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_wait",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_peek",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_peers",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_handoff",
+        "agent-to-agent messaging: it records a handoff, it starts nothing",
+    ),
+    (
+        "waylode_agent_result",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_status",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_inbox_post",
+        "the attention inbox, not a repository capability",
+    ),
+    (
+        "waylode_inbox_read",
+        "the attention inbox, not a repository capability",
+    ),
+    (
+        "waylode_inbox_answer",
+        "the attention inbox, not a repository capability",
+    ),
+    (
+        "waylode_inbox_withdraw",
+        "the attention inbox, not a repository capability",
+    ),
+];
+
+/// The gate for `tool_name`, or None for a name nobody has classified (a new
+/// tool: the contract test fails until it is added to a list above).
+pub fn mcp_tool_gate(tool_name: &str) -> Option<McpGate> {
+    const DEVMAP: &[McpFamily] = &[Devmap];
+    const TERMINAL: &[McpFamily] = &[Terminal];
+    const WORKTREES: &[McpFamily] = &[Worktrees];
+    const BROWSER: &[McpFamily] = &[Browser];
+    if tool_name.starts_with("waylode_codeintel_") || tool_name.starts_with("devmap_") {
+        return Some(McpGate::Families(DEVMAP));
+    }
+    if tool_name.starts_with("waylode_terminal_") {
+        return Some(McpGate::Families(TERMINAL));
+    }
+    if tool_name.starts_with("waylode_worktree_") {
+        return Some(McpGate::Families(WORKTREES));
+    }
+    if tool_name.starts_with("waylode_browser_") {
+        return Some(McpGate::Families(BROWSER));
+    }
+    if let Some((_, families)) = TOOL_FAMILIES.iter().find(|(name, _)| *name == tool_name) {
+        return Some(McpGate::Families(families));
+    }
+    UNGATED_TOOLS
+        .iter()
+        .find(|(name, _)| *name == tool_name)
+        .map(|(_, why)| McpGate::Ungated(why))
+}
+
+/// Names of the tools that are deliberately ungated, for the contract test.
+pub fn mcp_ungated_tool_names() -> impl Iterator<Item = &'static str> {
+    UNGATED_TOOLS.iter().map(|(name, _)| *name)
+}
+
+/// The gate for a resource facet (`waylode://<facet>{+repo_path}`). A facet
+/// answers to the family whose tool serves the same document.
+pub fn mcp_resource_gate(facet: &str) -> Option<McpGate> {
+    const INSIGHTS: &[McpFamily] = &[Insights];
+    const TASKS: &[McpFamily] = &[Tasks];
+    const DEVMAP: &[McpFamily] = &[Devmap];
+    const WORKTREES: &[McpFamily] = &[Worktrees];
+    match facet {
+        "insights" | "collisions" | "elsewhere" | "changes" | "context" | "ledger" | "campaign" => {
+            Some(McpGate::Families(INSIGHTS))
+        }
+        "tasks" => Some(McpGate::Families(TASKS)),
+        "codeintel" | "blast" => Some(McpGate::Families(DEVMAP)),
+        "radar" => Some(McpGate::Families(WORKTREES)),
+        "status" => Some(McpGate::Ungated("the same document as waylode_status")),
+        "peers" | "threads" | "handoffs" => Some(McpGate::Ungated(
+            "agent-to-agent messaging, not a repository capability",
+        )),
+        _ => None,
+    }
+}
+
+/// The family that refuses `gate` under `mcp`, if any.
+fn mcp_gate_refusal(gate: McpGate, mcp: &McpFamilySettings) -> Option<McpFamily> {
+    match gate {
+        McpGate::Families(families) => families.iter().copied().find(|f| !f.allowed(mcp)),
+        McpGate::Ungated(_) => None,
+    }
+}
+
+fn refusal_message(what: &str, name: &str, family: McpFamily) -> String {
+    let key = family.key();
+    if family.on_by_default() {
+        format!(
+            "MCP {what} '{name}' is turned off: the '{key}' tool family is disabled by \"mcp\": {{\"{key}\": false}} in tools.json. Set it to true to allow it."
+        )
+    } else {
+        format!(
+            "MCP {what} '{name}' is turned off: the '{key}' tool family is off until it is enabled. Set \"mcp\": {{\"{key}\": true}} in tools.json to allow it."
+        )
+    }
+}
+
+/// Why an MCP tool call is refused because a family it needs is turned off in
+/// the `mcp` block of `tools.json`, or `None` when the call may proceed. A
+/// config that cannot be read counts as the defaults: the families that start
+/// on stay on, and one that starts off (`awake`) stays refused.
+pub fn mcp_tool_refusal(tool_name: &str) -> Option<String> {
+    let gate = mcp_tool_gate(tool_name)?;
+    let family = mcp_gate_refusal(gate, &load_or_default().mcp)?;
+    Some(refusal_message("tool", tool_name, family))
+}
+
+/// Whether completion may list the repository's worktree paths: that listing is
+/// the worktrees family's data, so it is withheld while the family is off.
+pub fn mcp_worktree_listing_allowed() -> bool {
+    McpFamily::Worktrees.allowed(&load_or_default().mcp)
+}
+
+/// [`mcp_tool_refusal`] for reading a resource facet.
+pub fn mcp_resource_refusal(facet: &str) -> Option<String> {
+    mcp_resource_refusal_with(facet, &load_or_default().mcp)
+}
+
+fn mcp_resource_refusal_with(facet: &str, mcp: &McpFamilySettings) -> Option<String> {
+    let gate = mcp_resource_gate(facet)?;
+    let family = mcp_gate_refusal(gate, mcp)?;
+    Some(refusal_message("resource", facet, family))
+}
+
+pub fn save_desktop_chrome_boot(show_status_icon: bool, hide_dock_when_closed: bool) {
+    let _ = update(|cfg| {
+        cfg.desktop_chrome.show_status_icon = show_status_icon;
+        cfg.desktop_chrome.hide_dock_when_closed = hide_dock_when_closed;
+        Ok(())
+    });
 }
 
 /// Load the config from disk (or default). Does not refuse on missing file.
@@ -2837,6 +4019,68 @@ pub fn set_review_gate(common_dir: Option<&str>, enabled: Option<bool>) -> Resul
     })
 }
 
+/// The features block as the pane shows it. A config that cannot be loaded at
+/// all, like an unreadable block, is reported as `unreadable` with the reason,
+/// and nothing is claimed disabled.
+pub fn features_view() -> FeaturesView {
+    let known_background = KNOWN_BACKGROUND_FEATURES
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+    match load() {
+        Ok(cfg) if cfg.features.unreadable => FeaturesView {
+            disabled: Vec::new(),
+            unreadable: true,
+            error: Some(
+                "the features block in tools.json could not be read; every feature stays enabled until it is fixed"
+                    .into(),
+            ),
+            known_background,
+        },
+        Ok(cfg) => FeaturesView {
+            disabled: cfg
+                .features
+                .disabled
+                .into_iter()
+                .filter(|id| !PINNED_FEATURES.contains(&id.as_str()))
+                .collect(),
+            unreadable: false,
+            error: None,
+            known_background,
+        },
+        Err(error) => FeaturesView {
+            disabled: Vec::new(),
+            unreadable: true,
+            error: Some(error),
+            known_background,
+        },
+    }
+}
+
+/// Whether the feature `id` is enabled. Fails open: an unreadable block or
+/// file enables everything, because turning a feature off is an opt-in that an
+/// unreadable setting must not impose.
+pub fn feature_enabled(id: &str) -> bool {
+    load().map_or(true, |cfg| {
+        cfg.features.unreadable || !cfg.features.disabled.iter().any(|off| off == id)
+    })
+}
+
+/// Replaces the disabled list. Refused while the block is unreadable and when
+/// an id fails the shape or bounds. Ids this build does not know are kept.
+pub fn set_features(disabled: Vec<String>) -> Result<(), String> {
+    validate_feature_ids(&disabled)?;
+    update(|cfg| {
+        if cfg.features.unreadable {
+            return Err(
+                "the features block in tools.json could not be read; fix or remove it first".into(),
+            );
+        }
+        cfg.features.disabled = disabled;
+        Ok(())
+    })
+}
+
 /// Whether the repository whose canonical common Git directory is `common_dir`
 /// has opted in to posting verification results to GitHub.
 pub fn verify_status_enabled(common_dir: &str) -> Result<bool, String> {
@@ -2845,16 +4089,16 @@ pub fn verify_status_enabled(common_dir: &str) -> Result<bool, String> {
 
 /// Opts one repository in or out of posting verification results.
 pub fn set_verify_status(common_dir: &str, enabled: bool) -> Result<(), String> {
-    let mut cfg = load()?;
-    if enabled {
-        cfg.verify_status
-            .repositories
-            .insert(common_dir.to_string());
-    } else {
-        cfg.verify_status.repositories.remove(common_dir);
-    }
-    save(&cfg)?;
-    Ok(())
+    update(|cfg| {
+        if enabled {
+            cfg.verify_status
+                .repositories
+                .insert(common_dir.to_string());
+        } else {
+            cfg.verify_status.repositories.remove(common_dir);
+        }
+        Ok(())
+    })
 }
 
 /// The stored host-load switch, or the default (on).
@@ -2931,6 +4175,13 @@ pub fn host_load_idle() -> HostLoadIdle {
     load().map(|cfg| cfg.host_load_idle).unwrap_or_default()
 }
 
+/// The launch gate's session thresholds, or the defaults. An unreadable file is
+/// the defaults: the gate refuses only at 48 sessions, and a broken config
+/// must not be what quietly turns it off.
+pub fn host_load_sessions() -> HostLoadSessions {
+    load().map(|cfg| cfg.host_load_sessions).unwrap_or_default()
+}
+
 /// What the pressure-relief supervisor does, or the default (act).
 ///
 /// An unreadable file is "act": the supervisor only ever answers sustained
@@ -2991,18 +4242,18 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
     if let Some(problem) = next.leases.problem().or_else(|| next.idle.problem()) {
         return Err(problem);
     }
-    let mut cfg = load()?;
-    cfg.host_load_thresholds = next.thresholds.clone();
-    cfg.host_load_disk_guard = next.thresholds.disk_guard;
-    cfg.host_load_hook_mode = next.hook_mode;
-    cfg.host_load_profile = next.profile;
-    cfg.host_load_leases = next.leases.clone();
-    cfg.host_load_idle = next.idle.clone();
-    cfg.host_load_supervisor = next.supervisor;
-    cfg.host_load_supervisor_terminate = next.supervisor_terminate;
-    cfg.host_load = next;
-    save(&cfg)?;
-    Ok(())
+    update(|cfg| {
+        cfg.host_load_thresholds = next.thresholds.clone();
+        cfg.host_load_disk_guard = next.thresholds.disk_guard;
+        cfg.host_load_hook_mode = next.hook_mode;
+        cfg.host_load_profile = next.profile;
+        cfg.host_load_leases = next.leases.clone();
+        cfg.host_load_idle = next.idle.clone();
+        cfg.host_load_supervisor = next.supervisor;
+        cfg.host_load_supervisor_terminate = next.supervisor_terminate;
+        cfg.host_load = next;
+        Ok(())
+    })
 }
 
 pub fn set_lappi_settings(next: LappiSettings) -> Result<(), String> {
@@ -3036,6 +4287,30 @@ pub fn save_idle_memory_settings(next: IdleMemorySettings) -> Result<IdleMemoryS
 /// Saves idle memory efficiency mode atomically to `tools.json`.
 pub fn save_idle_memory_mode(mode: IdleMemoryMode) -> Result<IdleMemoryMode, String> {
     Ok(save_idle_memory_settings(IdleMemorySettings { mode })?.mode)
+}
+
+/// Stored lid-closed Keep Awake settings, or safe defaults.
+pub fn awake_settings() -> crate::desktop::awake::model::AwakeConfig {
+    load().map(|cfg| cfg.awake).unwrap_or_default()
+}
+
+/// [`awake_settings`] read from `tools.json` in `dir`, for tests and hooks.
+pub fn awake_settings_in(dir: &Path) -> crate::desktop::awake::model::AwakeConfig {
+    read_disk(&dir.join("tools.json"))
+        .map(|cfg| cfg.awake)
+        .unwrap_or_default()
+}
+
+/// Validates and atomically saves [`crate::desktop::awake::model::AwakeConfig`] to `tools.json`.
+pub fn save_awake_settings(
+    next: crate::desktop::awake::model::AwakeConfig,
+) -> Result<crate::desktop::awake::model::AwakeConfig, String> {
+    next.validate()?;
+    update(|cfg| {
+        cfg.awake = next;
+        Ok(())
+    })?;
+    Ok(awake_settings())
 }
 
 /// Host-wide and per-repository Manvi system steward settings, or defaults.
@@ -3446,6 +4721,7 @@ pub fn set_custom_launchers(
 }
 
 /// Wave-3 IPC helper: lists validated BYO custom CLI launchers from `tools.json`.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_custom_launchers_list(
 ) -> Result<Vec<CustomLauncherProfile>, crate::ipc_error::IpcError> {
@@ -3453,6 +4729,7 @@ pub async fn cmd_custom_launchers_list(
 }
 
 /// Wave-3 IPC helper: validates and persists BYO custom CLI launchers to `tools.json`.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_custom_launchers_save(
     profiles: Vec<CustomLauncherProfile>,
@@ -3590,6 +4867,336 @@ mod tests {
                 serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
             assert_eq!(stored["review_gate"]["default_on"], "yes please");
             assert!(review_gate_enabled("/repo/.git").is_err());
+        });
+    }
+
+    fn features_of(path: &Path) -> serde_json::Value {
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        stored["features"].clone()
+    }
+
+    #[test]
+    fn features_everything_is_enabled_when_the_block_is_absent() {
+        with_temp_config(|path| {
+            write_raw(path, r#"{"version":1}"#);
+            assert!(feature_enabled("bg:ci-watch"));
+            let view = features_view();
+            assert!(view.disabled.is_empty() && !view.unreadable && view.error.is_none());
+            assert_eq!(
+                view.known_background,
+                ["bg:ci-watch", "bg:devmap-live-refresh"]
+            );
+        });
+    }
+
+    #[test]
+    fn features_a_valid_block_disables_exactly_its_ids_and_round_trips() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"features":{"disabled":["view:mavi","bg:ci-watch"]}}"#,
+            );
+            assert!(!feature_enabled("bg:ci-watch"));
+            assert!(feature_enabled("bg:devmap-live-refresh"));
+            set_features(vec!["bg:devmap-live-refresh".into()]).unwrap();
+            assert!(feature_enabled("bg:ci-watch"));
+            assert!(!feature_enabled("bg:devmap-live-refresh"));
+            assert_eq!(
+                features_of(path),
+                serde_json::json!({"disabled": ["bg:devmap-live-refresh"]})
+            );
+            set_features(Vec::new()).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert!(
+                stored.get("features").is_none(),
+                "an empty list is the default and is not written"
+            );
+        });
+    }
+
+    #[test]
+    fn features_pinned_ids_are_kept_but_never_reported_as_off() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"features":{"disabled":["view:work","view:mavi","section:insights:pulse"]}}"#,
+            );
+            assert_eq!(features_view().disabled, ["view:mavi"]);
+            set_features(vec!["view:work".into(), "bg:ci-watch".into()]).unwrap();
+            assert_eq!(features_view().disabled, ["bg:ci-watch"]);
+            assert_eq!(
+                features_of(path),
+                serde_json::json!({"disabled": ["view:work", "bg:ci-watch"]}),
+                "the file keeps what was written"
+            );
+        });
+    }
+
+    #[test]
+    fn features_a_malformed_block_keeps_other_fields_and_fails_open() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"devmap":{"binary":"/opt/devmap"},"features":{"disabled":"bg:ci-watch"}}"#,
+            );
+            assert_eq!(
+                load().unwrap().devmap.binary.as_deref(),
+                Some("/opt/devmap")
+            );
+            assert!(
+                feature_enabled("bg:ci-watch"),
+                "unreadable enables everything"
+            );
+            let view = features_view();
+            assert!(view.unreadable && view.disabled.is_empty());
+            assert!(view.error.is_some());
+        });
+    }
+
+    #[test]
+    fn features_an_unreadable_block_refuses_a_save_and_survives_an_unrelated_one() {
+        with_temp_config(|path| {
+            write_raw(path, r#"{"version":1,"features":{"disabled":[7]}}"#);
+            assert!(set_features(vec!["bg:ci-watch".into()]).is_err());
+            set_lappi_settings(LappiSettings {
+                ask_on_ambiguous_commit_type: true,
+                record_caller_data: false,
+            })
+            .unwrap();
+            invalidate_cache();
+            assert_eq!(features_of(path), serde_json::json!({"disabled": [7]}));
+            assert!(features_view().unreadable);
+        });
+    }
+
+    #[test]
+    fn features_out_of_bounds_blocks_are_unreadable_and_saves_are_refused() {
+        with_temp_config(|path| {
+            let ids = |count: usize| -> Vec<String> {
+                (0..count)
+                    .map(|n| {
+                        format!(
+                            "view:{}{}",
+                            (b'a' + (n / 26) as u8) as char,
+                            (b'a' + (n % 26) as u8) as char
+                        )
+                    })
+                    .collect()
+            };
+            let many = ids(65);
+            for bad in [
+                vec!["bg:ci-watch".to_string(), "bg:ci-watch".to_string()],
+                vec!["BG:ci-watch".to_string()],
+                vec!["view:".to_string()],
+                vec!["section:work".to_string()],
+                vec!["section:work:over-view".to_string()],
+                vec![format!("bg:{}", "a".repeat(62))],
+                many,
+            ] {
+                assert!(set_features(bad.clone()).is_err(), "{bad:?}");
+                let block = serde_json::json!({"version":1,"features":{"disabled":bad}});
+                write_raw(path, &block.to_string());
+                assert!(features_view().unreadable, "{block}");
+                assert!(feature_enabled("bg:ci-watch"));
+            }
+            let at_limit = vec![format!("bg:{}", "a".repeat(61))];
+            write_raw(path, r#"{"version":1}"#);
+            set_features(at_limit).unwrap();
+            set_features(ids(64)).unwrap();
+            assert_eq!(features_view().disabled.len(), 64);
+        });
+    }
+
+    #[test]
+    fn features_surface_and_hide_ids_have_their_own_shape() {
+        with_temp_config(|_path| {
+            set_features(vec![
+                "surface:fleet".into(),
+                "hide:host-load".into(),
+                "bg:ci-watch".into(),
+            ])
+            .unwrap();
+            assert_eq!(
+                features_view().disabled,
+                ["surface:fleet", "hide:host-load", "bg:ci-watch"]
+            );
+            for known in KNOWN_SURFACE_FEATURES.iter().chain(KNOWN_HIDE_FEATURES) {
+                validate_feature_id(known).unwrap();
+            }
+            for bad in [
+                "surface:",
+                "hide:",
+                "hide:host_load",
+                "surface:Fleet",
+                "surface:fleet:x",
+                "hide:-",
+                "surface:--",
+                "bg:-",
+                "hide:1",
+                "Hide:terminal",
+                "surfaces:fleet",
+            ] {
+                assert!(set_features(vec![bad.to_string()]).is_err(), "{bad}");
+            }
+        });
+    }
+
+    fn refused(tool: &str, mcp: &McpFamilySettings) -> Option<&'static str> {
+        mcp_gate_refusal(mcp_tool_gate(tool)?, mcp).map(McpFamily::key)
+    }
+
+    #[test]
+    fn mcp_refusal_names_the_family_and_ignores_ungated_tools() {
+        let mut mcp = McpFamilySettings::default();
+        assert_eq!(refused("devmap_search", &mcp), None);
+        mcp.devmap = false;
+        mcp.terminal = false;
+        assert_eq!(refused("devmap_search", &mcp), Some("devmap"));
+        assert_eq!(refused("waylode_codeintel_status", &mcp), Some("devmap"));
+        assert_eq!(refused("waylode_terminal_spawn", &mcp), Some("terminal"));
+        assert_eq!(refused("waylode_worktree_create", &mcp), None);
+        assert_eq!(refused("waylode_status", &mcp), None);
+        assert_eq!(refused("waylode_agent_send", &mcp), None);
+    }
+
+    #[test]
+    fn the_awake_family_starts_off_even_for_a_config_written_before_it_existed() {
+        let defaults = McpFamilySettings::default();
+        assert!(!defaults.awake);
+        assert_eq!(refused("waylode_awake_session", &defaults), Some("awake"));
+        // Read-only status stays ungated whatever the family says.
+        assert_eq!(refused("waylode_awake_status", &defaults), None);
+        assert_eq!(
+            mcp_tool_gate("waylode_awake_status"),
+            Some(McpGate::Ungated(
+                "host-wide Keep Awake state, like waylode_host_load: no repository capability to switch off"
+            ))
+        );
+
+        // An `mcp` block that names other families but not `awake` (every
+        // tools.json saved before the family existed) leaves it off.
+        let older = parse_config(r#"{"version":1,"mcp":{"devmap":false}}"#).unwrap();
+        assert!(!older.mcp.awake);
+        assert!(!older.mcp.devmap);
+        assert!(older.mcp.terminal, "a family that starts on stays on");
+        let enabled = parse_config(r#"{"version":1,"mcp":{"awake":true}}"#).unwrap();
+        assert!(enabled.mcp.awake);
+        assert_eq!(refused("waylode_awake_session", &enabled.mcp), None);
+
+        // The refusal tells the person to switch it on, not that something
+        // switched it off.
+        let message = refusal_message("tool", "waylode_awake_session", McpFamily::Awake);
+        assert!(
+            message.contains("off until it is enabled")
+                && message.contains("\"awake\": true")
+                && message.contains("tools.json"),
+            "{message}"
+        );
+        let message = refusal_message("tool", "devmap_search", McpFamily::Devmap);
+        assert!(message.contains("\"devmap\": false"), "{message}");
+    }
+
+    #[test]
+    fn tools_that_do_a_switched_off_familys_work_are_refused_with_it() {
+        let mcp = McpFamilySettings {
+            worktrees: false,
+            ..McpFamilySettings::default()
+        };
+        for tool in [
+            "waylode_kickoff_agent",
+            "waylode_session_teardown",
+            "waylode_checkpoint_restore",
+            "waylode_stack_restack",
+            "waylode_claim_transfer",
+            "waylode_land_proposals",
+            "waylode_worktree_merge",
+        ] {
+            assert_eq!(refused(tool, &mcp), Some("worktrees"), "{tool}");
+        }
+        // A tool that needs two families is refused when either one is off.
+        let terminal_off = McpFamilySettings {
+            terminal: false,
+            ..McpFamilySettings::default()
+        };
+        assert_eq!(
+            refused("waylode_kickoff_agent", &terminal_off),
+            Some("terminal")
+        );
+        assert_eq!(
+            refused("waylode_session_teardown", &terminal_off),
+            Some("terminal")
+        );
+        let tasks_off = McpFamilySettings {
+            tasks: false,
+            ..McpFamilySettings::default()
+        };
+        assert_eq!(refused("waylode_add_task", &tasks_off), Some("tasks"));
+        assert_eq!(refused("waylode_kickoff_agent", &tasks_off), None);
+    }
+
+    #[test]
+    fn a_refused_facet_says_which_family_to_switch_back_on_and_ungated_ones_never_refuse() {
+        let mut mcp = McpFamilySettings::default();
+        assert_eq!(mcp_resource_refusal_with("insights", &mcp), None);
+        mcp.insights = false;
+        let message = mcp_resource_refusal_with("insights", &mcp).unwrap();
+        assert!(
+            message.contains("'insights'") && message.contains("tools.json"),
+            "{message}"
+        );
+        assert_eq!(mcp_resource_refusal_with("status", &mcp), None);
+        assert_eq!(mcp_resource_refusal_with("tasks", &mcp), None);
+    }
+
+    #[test]
+    fn resource_facets_answer_to_the_family_that_serves_the_same_document() {
+        let mcp = McpFamilySettings {
+            insights: false,
+            tasks: false,
+            devmap: false,
+            worktrees: false,
+            ..McpFamilySettings::default()
+        };
+        for (facet, family) in [
+            ("insights", "insights"),
+            ("collisions", "insights"),
+            ("ledger", "insights"),
+            ("tasks", "tasks"),
+            ("codeintel", "devmap"),
+            ("blast", "devmap"),
+            ("radar", "worktrees"),
+        ] {
+            let gate = mcp_resource_gate(facet).expect(facet);
+            assert_eq!(
+                mcp_gate_refusal(gate, &mcp).map(McpFamily::key),
+                Some(family),
+                "{facet}"
+            );
+        }
+        for facet in ["status", "peers", "threads", "handoffs"] {
+            let gate = mcp_resource_gate(facet).expect(facet);
+            assert_eq!(mcp_gate_refusal(gate, &mcp), None, "{facet}");
+        }
+        assert_eq!(mcp_resource_gate("not_a_facet"), None);
+    }
+
+    #[test]
+    fn features_an_unknown_well_formed_id_is_kept_and_ignored() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"features":{"disabled":["bg:from-the-future"],"later":true}}"#,
+            );
+            assert!(feature_enabled("bg:ci-watch"));
+            assert!(!features_view().unreadable);
+            set_features(vec!["bg:from-the-future".into(), "bg:ci-watch".into()]).unwrap();
+            assert_eq!(
+                features_of(path),
+                serde_json::json!({"disabled": ["bg:from-the-future", "bg:ci-watch"], "later": true})
+            );
+            assert!(!feature_enabled("bg:ci-watch"));
         });
     }
 
@@ -3970,7 +5577,7 @@ mod tests {
             set_host_load_settings(HostLoadSettings {
                 leases: HostLoadLeases {
                     slots: 2,
-                    incremental_off: true,
+                    incremental_off: false,
                     ..HostLoadLeases::default()
                 },
                 idle: HostLoadIdle {
@@ -3985,7 +5592,7 @@ mod tests {
                 serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
             assert_eq!(
                 stored["host_load_leases"],
-                serde_json::json!({"slots": 2, "incremental_off": true})
+                serde_json::json!({"slots": 2, "incremental_off": false})
             );
             assert_eq!(
                 stored["host_load_idle"],
@@ -4024,6 +5631,49 @@ mod tests {
             assert_eq!(
                 stored["host_load_leases"],
                 serde_json::json!({"wait_max_s": 900})
+            );
+        });
+    }
+
+    /// Owner decision: incremental compilation is off (`CARGO_INCREMENTAL=0`)
+    /// by default. A person who turns it back on keeps that: the explicit
+    /// `false` is written, read back as `false`, and an absent key is `true`.
+    #[test]
+    fn incremental_off_defaults_on_and_an_explicit_false_round_trips() {
+        assert!(HostLoadLeases::default().incremental_off);
+        assert!(HostLoadLeases::default().is_default());
+        assert!(
+            serde_json::from_str::<HostLoadLeases>("{}")
+                .unwrap()
+                .incremental_off
+        );
+        assert!(HostLoadLeases::from_stored(serde_json::json!({})).incremental_off);
+        let off = HostLoadLeases {
+            incremental_off: false,
+            ..HostLoadLeases::default()
+        };
+        assert_eq!(
+            off.to_stored(),
+            serde_json::json!({"incremental_off": false})
+        );
+        assert!(!HostLoadLeases::from_stored(off.to_stored()).incremental_off);
+        assert!(
+            !serde_json::from_str::<HostLoadLeases>(r#"{"incremental_off":false}"#)
+                .unwrap()
+                .incremental_off
+        );
+        assert_eq!(HostLoadLeases::default().to_stored(), serde_json::json!({}));
+        with_temp_config(|_path| {
+            assert!(host_load_leases().incremental_off, "no file: the default");
+            set_host_load_settings(HostLoadSettings {
+                leases: off.clone(),
+                ..HostLoadSettings::default()
+            })
+            .unwrap();
+            invalidate_cache();
+            assert!(
+                !host_load_leases().incremental_off,
+                "an explicit false survives save and load"
             );
         });
     }
@@ -5522,6 +7172,62 @@ mod model_setting_tests {
         });
     }
 
+    /// The trust store lives under these directories, and `persistent_root`
+    /// is hermetic under `cfg(test)`, so the environment resolution is
+    /// exercised here directly. A base that is empty or relative would
+    /// resolve against the process's cwd; it must be ignored, and with no
+    /// usable home there is no directory at all (every caller refuses).
+    #[test]
+    fn a_relative_or_empty_base_never_names_the_config_or_cache_dir() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let home = tempfile::tempdir().expect("home");
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            #[cfg(target_os = "macos")]
+            let (var, cache_var) = ("HOME", "HOME");
+            #[cfg(target_os = "windows")]
+            let (var, cache_var) = ("APPDATA", "LOCALAPPDATA");
+            for bad in ["", "relative/home"] {
+                let _env = bind_env(&serial).set(var, bad).set(cache_var, bad);
+                assert_eq!(default_config_dir(), None, "{var}={bad:?}");
+                assert_eq!(legacy_config_dir(), None, "{var}={bad:?}");
+                assert_eq!(default_cache_dir(), None, "{cache_var}={bad:?}");
+            }
+            let _env = bind_env(&serial)
+                .set(var, home.path())
+                .set(cache_var, home.path());
+            assert!(default_config_dir().unwrap().starts_with(home.path()));
+            assert!(default_cache_dir().unwrap().starts_with(home.path()));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            {
+                let _env = bind_env(&serial)
+                    .set("XDG_CONFIG_HOME", ".config")
+                    .set("XDG_CACHE_HOME", ".cache")
+                    .set("HOME", home.path());
+                assert_eq!(
+                    default_config_dir(),
+                    Some(home.path().join(".config").join("waylode"))
+                );
+                assert_eq!(
+                    default_cache_dir(),
+                    Some(home.path().join(".cache").join("waylode"))
+                );
+            }
+            for bad_home in ["", "relative/home"] {
+                let _env = bind_env(&serial)
+                    .set("XDG_CONFIG_HOME", ".config")
+                    .set("XDG_CACHE_HOME", ".cache")
+                    .set("HOME", bad_home);
+                assert_eq!(default_config_dir(), None, "HOME={bad_home:?}");
+                assert_eq!(default_cache_dir(), None, "HOME={bad_home:?}");
+            }
+        }
+    }
+
     #[test]
     fn default_dirs_use_waylode_and_legacy_config_dir_uses_gitpulse() {
         let cfg = default_config_dir().unwrap();
@@ -5594,6 +7300,92 @@ mod model_setting_tests {
         assert!(fs::read_to_string(target.join("tools.json"))
             .unwrap()
             .contains("live"));
+    }
+
+    #[test]
+    fn profile_migration_proceeds_when_target_only_contains_helper_bin_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("bin")).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        fs::write(legacy.join("workbench.sqlite"), "legacy-db").unwrap();
+        fs::write(legacy.join("bin/manvi"), "old-manvi").unwrap();
+
+        // Pre-existing Waylode/bin/ with a newly installed helper binary (no profile state).
+        fs::create_dir_all(target.join("bin")).unwrap();
+        fs::write(target.join("bin/manvi"), "new-manvi").unwrap();
+        fs::write(target.join("bin/devmap"), "new-devmap").unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(
+            matches!(outcome, ProfileMigrationOutcome::Copied { files } if files >= 2),
+            "expected migration over helper-only bin dir, got {outcome:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("workbench.sqlite")).unwrap(),
+            "legacy-db"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("tools.json")).unwrap(),
+            "{\"version\":1}"
+        );
+        // Existing target/bin helpers must be preserved over legacy/bin.
+        assert_eq!(
+            fs::read_to_string(target.join("bin/manvi")).unwrap(),
+            "new-manvi"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("bin/devmap")).unwrap(),
+            "new-devmap"
+        );
+    }
+
+    #[test]
+    fn profile_migration_proceeds_and_preserves_mcp_install_record() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("repository-trust-v1")).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        fs::write(legacy.join("workbench.sqlite"), "legacy-db").unwrap();
+        fs::write(
+            legacy.join("repository-trust-v1/abc.repository.json"),
+            "{\"version\":2}",
+        )
+        .unwrap();
+        fs::write(legacy.join("mcp-install-v1.json"), "{\"old\":true}").unwrap();
+
+        // Pre-existing Waylode/ created by `bun run mcp:install` + helper `bin/` before first launch.
+        fs::create_dir_all(target.join("bin")).unwrap();
+        fs::write(target.join("bin/manvi"), "new-manvi").unwrap();
+        fs::write(
+            target.join("mcp-install-v1.json"),
+            "{\"version\":1,\"sourceDigest\":\"fresh\"}",
+        )
+        .unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(
+            matches!(outcome, ProfileMigrationOutcome::Copied { files } if files >= 3),
+            "expected migration over bin + mcp-install-v1.json, got {outcome:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("workbench.sqlite")).unwrap(),
+            "legacy-db"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("repository-trust-v1/abc.repository.json")).unwrap(),
+            "{\"version\":2}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("mcp-install-v1.json")).unwrap(),
+            "{\"version\":1,\"sourceDigest\":\"fresh\"}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("bin/manvi")).unwrap(),
+            "new-manvi"
+        );
     }
 
     #[test]
@@ -5908,6 +7700,302 @@ mod model_setting_tests {
             assert_eq!(serialized["env"], serde_json::json!({}));
             assert!(serialized.get("ready_pattern").is_some_and(|v| v.is_null()));
         });
+    }
+
+    #[test]
+    fn session_alerts_reads_leniently_and_future_tools_version_refuses_cleanly() {
+        with_temp_config(|path| {
+            // Unknown future field inside `session_alerts` must NOT break
+            // parsing of `tools.json` or drop valid sibling settings.
+            write_raw(
+                path,
+                r#"{"version":1,"devmap":{"binary":"/tmp/devmap"},"session_alerts":{"enabled":false,"sound":true,"shell_bell":false,"configure_agents":true,"hook_bridge":true,"quiet_start":null,"quiet_end":null,"future_flag":123}}"#,
+            );
+            let cfg = load().expect("unknown session_alerts field degrades leniently");
+            assert_eq!(cfg.devmap.binary.as_deref(), Some("/tmp/devmap"));
+            assert!(!cfg.session_alerts.enabled);
+            assert!(cfg.session_alerts.sound);
+
+            // Future top-level schema version reports version mismatch even if
+            // the payload contains unknown/incompatible nested blocks.
+            write_raw(
+                path,
+                r#"{"version":99,"devmap":"incompatible-future-shape"}"#,
+            );
+            let err = load().unwrap_err();
+            assert!(err.contains("unsupported tools.json version 99"), "{err}");
+        });
+    }
+
+    #[test]
+    fn profile_migration_ignores_pre_gui_sidecar_artifacts_skips_volatile_and_vacuums_wal_sqlite() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("manvi-host")).unwrap();
+        fs::create_dir_all(legacy.join("lease-bin")).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        fs::write(
+            legacy.join("manvi-host/host.json"),
+            r#"{"socket":"/legacy/GitPulse/manvi-host/serve.sock"}"#,
+        )
+        .unwrap();
+        fs::write(legacy.join("host-load.v1.json"), "{}").unwrap();
+        fs::write(legacy.join("lease-bin/cargo"), "shim").unwrap();
+
+        // Create a real WAL-mode SQLite database with data written in WAL.
+        let src_db = legacy.join("workbench.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&src_db).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO items (id, title) VALUES (1, 'from-wal')", [])
+                .unwrap();
+            // Do not checkpoint; keep WAL frames live while closing/keeping handle.
+            assert!(legacy.join("workbench.sqlite-wal").exists());
+        }
+
+        // Pre-GUI sidecar/installer artifacts in Waylode/ must NOT block migration.
+        fs::create_dir_all(target.join("wayloded")).unwrap();
+        fs::create_dir_all(target.join("pty-host/receipts")).unwrap();
+        fs::create_dir_all(target.join("pty-host/transcripts")).unwrap();
+        fs::create_dir_all(target.join("lease-bin")).unwrap();
+        fs::write(target.join("spawn-budget.v2"), "budget").unwrap();
+        fs::write(target.join("host-load.v1.json"), "{}").unwrap();
+        fs::write(target.join("mcp-install-v2.json"), "{\"version\":2}").unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(
+            matches!(outcome, ProfileMigrationOutcome::Copied { files } if files >= 2),
+            "expected migration over pre-GUI sidecar files, got {outcome:?}"
+        );
+        // SQLite DB migrated cleanly via VACUUM INTO with WAL data intact and no sidecars.
+        let dst_conn = rusqlite::Connection::open(target.join("workbench.sqlite")).unwrap();
+        let title: String = dst_conn
+            .query_row("SELECT title FROM items WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(title, "from-wal");
+        assert!(!target.join("workbench.sqlite-wal").exists());
+        assert!(!target.join("workbench.sqlite-shm").exists());
+        // Path-bound/volatile files were skipped; mcp-install-v2.json preserved.
+        assert!(!target.join("manvi-host/host.json").exists());
+        assert!(!target.join("lease-bin/cargo").exists());
+        assert_eq!(
+            fs::read_to_string(target.join("mcp-install-v2.json")).unwrap(),
+            "{\"version\":2}"
+        );
+    }
+
+    #[test]
+    fn profile_migration_recovers_pre_migrate_backup_after_interrupted_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        let backup = root.path().join("Waylode.pre-migrate-backup");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        // Simulate crash between `rename(target, backup)` and `rename(staging, target)`:
+        // `target` is absent, while `backup` holds preserved `bin/` and `mcp-install-v1.json`.
+        fs::create_dir_all(backup.join("bin")).unwrap();
+        fs::write(backup.join("bin/devmap"), "fresh-devmap").unwrap();
+        fs::write(backup.join("mcp-install-v1.json"), "{\"fresh\":true}").unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(matches!(outcome, ProfileMigrationOutcome::Copied { .. }));
+        assert!(!backup.exists());
+        assert_eq!(
+            fs::read_to_string(target.join("tools.json")).unwrap(),
+            "{\"version\":1}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("bin/devmap")).unwrap(),
+            "fresh-devmap"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("mcp-install-v1.json")).unwrap(),
+            "{\"fresh\":true}"
+        );
+    }
+
+    // Unix only: there `desktop::instance` takes `instance.lock`; the fixture
+    // below rewrites the owner record, which Windows' share mode refuses.
+    #[cfg(unix)]
+    #[test]
+    fn profile_migration_refuses_swap_when_target_instance_lock_is_held() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+
+        let _held =
+            match crate::daemon_lock::acquire_named(&target, "instance.lock", "0.2.0-beta.1") {
+                crate::daemon_lock::Acquire::Held(lock) => lock,
+                other => panic!("expected Held, got {other:?}"),
+            };
+        // A lock this process holds is its own single-instance claim and does
+        // not block, so name another process as the holder, as a second live
+        // Waylode records itself.
+        fs::write(
+            target.join("instance.lock"),
+            format!("{}\n0.2.0-beta.1\n", std::process::id().wrapping_add(1)),
+        )
+        .unwrap();
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(
+            matches!(outcome, ProfileMigrationOutcome::BlockedByLiveProcess(ref why) if why.contains("target instance.lock")),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert!(!target.join("tools.json").exists());
+    }
+
+    #[test]
+    fn profile_migration_refuses_swap_when_target_wayloded_or_ptyd_lock_is_held() {
+        for (subdir, lock_file) in [
+            ("wayloded", crate::daemon_lock::LOCK_FILE),
+            ("pty-host", "ptyd-v5.lock"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let legacy = root.path().join("GitPulse");
+            let target = root.path().join("Waylode");
+            fs::create_dir_all(&legacy).unwrap();
+            fs::create_dir_all(target.join(subdir)).unwrap();
+            fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+
+            let _held = match crate::daemon_lock::acquire_named(
+                &target.join(subdir),
+                lock_file,
+                "0.2.0-beta.1",
+            ) {
+                crate::daemon_lock::Acquire::Held(lock) => lock,
+                other => panic!("expected Held for {lock_file}, got {other:?}"),
+            };
+            let outcome = migrate_profile_in(&legacy, &target).unwrap();
+            assert!(
+                matches!(outcome, ProfileMigrationOutcome::BlockedByLiveProcess(ref why) if why.contains(lock_file)),
+                "expected block for {lock_file}, got {outcome:?}"
+            );
+            assert!(!target.join("tools.json").exists());
+        }
+    }
+
+    #[test]
+    fn profile_migration_preserves_target_lease_bin_and_skips_volatile_session_and_shell_files() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("shell-integration")).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        fs::write(legacy.join("agent-session-state.json"), "{\"stale\":true}").unwrap();
+        fs::write(legacy.join("shell-integration/init.zsh"), "# old").unwrap();
+
+        fs::create_dir_all(target.join("lease-bin")).unwrap();
+        fs::write(target.join("lease-bin/marker"), "keep-me").unwrap();
+        #[cfg(unix)]
+        {
+            let hook = root.path().join("waylode-hook");
+            fs::write(&hook, "hook").unwrap();
+            std::os::unix::fs::symlink(&hook, target.join("lease-bin/cargo")).unwrap();
+        }
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(matches!(outcome, ProfileMigrationOutcome::Copied { .. }));
+        assert!(target.join("tools.json").is_file());
+        assert!(!target.join("agent-session-state.json").exists());
+        assert!(!target.join("shell-integration").exists());
+        assert_eq!(
+            fs::read_to_string(target.join("lease-bin/marker")).unwrap(),
+            "keep-me"
+        );
+        #[cfg(unix)]
+        {
+            let link_meta = fs::symlink_metadata(target.join("lease-bin/cargo")).unwrap();
+            assert!(link_meta.file_type().is_symlink());
+            assert_eq!(
+                fs::read_link(target.join("lease-bin/cargo")).unwrap(),
+                root.path().join("waylode-hook")
+            );
+        }
+    }
+
+    #[test]
+    fn profile_migration_recovers_unrecovered_wal_and_falls_back_on_corrupt_backup_sqlite() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(&legacy).unwrap();
+
+        // Create a WAL DB with uncheckpointed data, then remove `-shm` (and set
+        // file read-only on Unix or simulate crash state) so read-only VACUUM INTO
+        // cannot build the WAL index without staging a writable copy.
+        let src_db = legacy.join("workbench.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&src_db).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            conn.execute(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO items (id, title) VALUES (1, 'recovered-from-wal')",
+                [],
+            )
+            .unwrap();
+            // Simulate a crash by copying the raw db + -wal while the connection is
+            // still open (so WAL is not checkpointed on close) and dropping `-shm`.
+            let crash_db = legacy.join("crash.sqlite");
+            fs::copy(&src_db, &crash_db).unwrap();
+            fs::copy(
+                sqlite_sidecar_path(&src_db, "-wal"),
+                sqlite_sidecar_path(&crash_db, "-wal"),
+            )
+            .unwrap();
+            drop(conn);
+            let _ = fs::remove_file(&src_db);
+            let _ = fs::remove_file(sqlite_sidecar_path(&src_db, "-wal"));
+            let _ = fs::remove_file(sqlite_sidecar_path(&src_db, "-shm"));
+            fs::rename(&crash_db, &src_db).unwrap();
+            fs::rename(
+                sqlite_sidecar_path(&crash_db, "-wal"),
+                sqlite_sidecar_path(&src_db, "-wal"),
+            )
+            .unwrap();
+        }
+        assert!(sqlite_sidecar_path(&src_db, "-wal").is_file());
+        assert!(!sqlite_sidecar_path(&src_db, "-shm").exists());
+
+        // Add a corrupt `.pre-upgrade-` SQLite backup with valid SQLite magic header
+        // and truncated/garbage payload — must warn and fall back to raw copy, not abort.
+        let corrupt_backup = legacy.join("workbench.sqlite.pre-upgrade-v1.sqlite");
+        let mut corrupt_bytes = b"SQLite format 3\0".to_vec();
+        corrupt_bytes.extend_from_slice(&[0xFF; 512]);
+        fs::write(&corrupt_backup, &corrupt_bytes).unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(matches!(outcome, ProfileMigrationOutcome::Copied { .. }));
+
+        // Legacy directory was NOT mutated (still has no `-shm` created).
+        assert!(!sqlite_sidecar_path(&src_db, "-shm").exists());
+        // Migrated primary DB recovered the WAL row cleanly without sidecars.
+        let dst_conn = rusqlite::Connection::open(target.join("workbench.sqlite")).unwrap();
+        let title: String = dst_conn
+            .query_row("SELECT title FROM items WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(title, "recovered-from-wal");
+        assert!(!target.join("workbench.sqlite-wal").exists());
+        assert!(!target.join("workbench.sqlite-shm").exists());
+        // Corrupt backup was preserved via raw copy without aborting migration.
+        assert_eq!(
+            fs::read(target.join("workbench.sqlite.pre-upgrade-v1.sqlite")).unwrap(),
+            corrupt_bytes
+        );
     }
 }
 

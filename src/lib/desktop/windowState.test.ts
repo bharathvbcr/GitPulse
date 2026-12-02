@@ -165,6 +165,13 @@ describe("writeWindowState", () => {
     expect(() => writeWindowState(null, rect())).not.toThrow();
     expect(readWindowState(null)).toBeNull();
   });
+
+  it("never persists a first-launch degenerate minimized rect when no prior geometry exists", () => {
+    const storage = fakeStorage();
+    writeWindowState(storage, rect({ width: 0, height: 0, maximized: false }));
+    expect(storage.map.has("gitpulse_window_state")).toBe(false);
+    expect(readWindowState(storage)).toBeNull();
+  });
 });
 
 describe("stampFullscreen", () => {

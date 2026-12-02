@@ -10,11 +10,12 @@
 // two is the set of individual failures: test ids where the gate prints them,
 // and the gate itself where it prints nothing finer.
 //
-// It reads four gate formats: a ci-local.mjs summary block, a ci-local.mjs
-// that prints "== step ==" headers, a verify.sh that prints "==> step", and a
-// local-ci.js step table. Inside any of them it
-// recognises nextest, libtest, vitest, `go test`, pytest, Playwright and the
-// GitPulse browser harness.
+// It reads four gate wrapper formats (a ci-local.mjs summary block, a
+// ci-local.mjs with "== step ==" headers, a verify.sh with "==> step" headers,
+// and a local-ci.js step table) plus a generic standalone runner fallback for
+// direct cargo nextest, cargo test (libtest), vitest, `go test`, and pytest
+// logs. Inside any wrapper it also recognises Playwright and the Waylode
+// browser harness.
 //
 // Never reported as clean:
 //   - a log with no verdict (killed, out of disk, or still running): "not-comparable"
@@ -82,6 +83,7 @@ const (
 	FormatVerifySh  = "verify-sh"
 	FormatStepLocal = "ci-local-steps"
 	FormatLocalCIJS = "local-ci-js"
+	FormatGeneric   = "generic-runner"
 	FormatUnknown   = "unknown"
 )
 
@@ -146,9 +148,14 @@ var (
 	// failed, so its gate cannot be compared.
 	nextestStart = regexp.MustCompile(`^\s+(Starting \d+ tests? across|(PASS|FAIL|SKIP|SLOW)\s+\[)`)
 	// A cancelled run still prints a Summary, as "5611/9253 tests run".
-	nextestDone = regexp.MustCompile(`^\s+Summary \[[^\]]*\]\s+(?:(\d+)/(\d+) tests? run)?`)
-	vitestStart = regexp.MustCompile(`^\s*RUN\s+v\d`)
-	vitestDone  = regexp.MustCompile(`^\s+Test Files\s+`)
+	nextestDone    = regexp.MustCompile(`^\s+Summary \[[^\]]*\]\s+(?:(\d+)/(\d+) tests? run)?`)
+	vitestStart    = regexp.MustCompile(`^\s*RUN\s+v\d`)
+	vitestDone     = regexp.MustCompile(`^\s+Test Files\s+`)
+	libtestSummary = regexp.MustCompile(`^test result: (ok|FAILED)\. \d+ passed; (\d+) failed;`)
+	goRunStart     = regexp.MustCompile(`^=== RUN\s+\S+`)
+	goPkgPass      = regexp.MustCompile(`^(?:ok|\?)\s*\t(\S+)`)
+	pytestStart    = regexp.MustCompile(`^=+ test session starts =+$`)
+	pytestDone     = regexp.MustCompile(`^=+ .*(?:\d+ (?:passed|failed|error|errors|skipped|xfailed|xpassed)|no tests ran).* in [\d.]+s.*=+$`)
 )
 
 // clean strips colour codes and keeps only what a terminal would show after
@@ -174,6 +181,10 @@ type parser struct {
 	open       map[string]map[string]string // gate -> runner -> why it is not complete
 	summarised map[string]bool              // gate + runner that printed its summary
 
+	// Standalone generic test runners (used only if no wrapper format matched).
+	genericRunners map[string]string // runner -> "passed" | "failed"
+	genericOpen    map[string]string // runner -> why it is incomplete
+
 	// Summary blocks.
 	inSummary  bool
 	blockStart string            // a nested block: the gate running when it began
@@ -186,7 +197,31 @@ type parser struct {
 
 func newParser() *parser {
 	return &parser{format: FormatUnknown, gate: "(top)", status: map[string]string{}, ids: map[string]map[string]bool{}, open: map[string]map[string]string{}, summarised: map[string]bool{},
+		genericRunners: map[string]string{}, genericOpen: map[string]string{},
 		named: map[string]bool{}, prevOf: map[string]string{}, children: map[string][]string{}}
+}
+
+func (p *parser) genericStart(runner string) {
+	if p.format != FormatUnknown {
+		return
+	}
+	p.genericOpen[runner] = runner + " started and printed no summary"
+}
+
+func (p *parser) genericFinish(runner string, failed bool, incompleteWhy string) {
+	if p.format != FormatUnknown {
+		return
+	}
+	if incompleteWhy != "" {
+		p.genericOpen[runner] = incompleteWhy
+		return
+	}
+	delete(p.genericOpen, runner)
+	if failed || p.genericRunners[runner] == "failed" {
+		p.genericRunners[runner] = "failed"
+	} else {
+		p.genericRunners[runner] = "passed"
+	}
 }
 
 var rowStatus = map[string]string{"PASS": "passed", "FAIL": "failed", "SKIP": "skipped", "N/A": "not-applicable"}
@@ -305,7 +340,7 @@ func (p *parser) flushGo(pkg string) {
 func (p *parser) line(raw string) {
 	l := clean(raw)
 
-	// Runner structure. "▶ name" is a GitPulse gate, but node:test prints
+	// Runner structure. "▶ name" is a Waylode gate, but node:test prints
 	// suites the same way inside another runner's steps.
 	if p.format == FormatUnknown || p.format == FormatCILocal {
 		if m := ciGate.FindStringSubmatch(l); m != nil {
@@ -456,12 +491,29 @@ func (p *parser) line(raw string) {
 			why = "nextest ran " + m[1] + " of " + m[2] + " tests and stopped"
 		}
 		p.runner("nextest", false, why)
+		p.genericFinish("nextest", strings.Contains(l, " failed") && !strings.Contains(l, " 0 failed"), why)
 	} else if nextestStart.MatchString(l) {
 		p.runner("nextest", true, "")
+		if p.format == FormatUnknown && p.genericRunners["nextest"] == "" {
+			p.genericStart("nextest")
+		}
 	} else if vitestDone.MatchString(l) {
 		p.runner("vitest", false, "")
+		p.genericFinish("vitest", strings.Contains(l, " failed"), "")
 	} else if vitestStart.MatchString(l) {
 		p.runner("vitest", true, "")
+		p.genericStart("vitest")
+	} else if m := libtestSummary.FindStringSubmatch(l); m != nil {
+		p.genericFinish("libtest", m[1] == "FAILED" || m[2] != "0", "")
+	} else if pytestStart.MatchString(l) {
+		p.genericStart("pytest")
+	} else if pytestDone.MatchString(l) {
+		failed := strings.Contains(l, " failed") || strings.Contains(l, " error")
+		p.genericFinish("pytest", failed, "")
+	} else if goRunStart.MatchString(l) {
+		p.genericStart("go-test")
+	} else if goPkgPass.MatchString(l) {
+		p.genericFinish("go-test", false, "")
 	}
 	if m := nextestFail.FindStringSubmatch(l); m != nil {
 		p.fail("nextest:" + m[2] + " " + m[3])
@@ -473,6 +525,7 @@ func (p *parser) line(raw string) {
 		if m[2] != "" {
 			p.binary = m[2] + " " + m[1]
 		}
+		p.genericStart("libtest")
 		return
 	}
 	if m := libtestFail.FindStringSubmatch(l); m != nil {
@@ -488,6 +541,7 @@ func (p *parser) line(raw string) {
 		return
 	}
 	if m := goFail.FindStringSubmatch(l); m != nil {
+		p.genericStart("go-test")
 		p.goPending = append(p.goPending, m[1])
 		return
 	}
@@ -496,6 +550,7 @@ func (p *parser) line(raw string) {
 			p.fail("go:" + m[1]) // a package that failed to build, or failed outside a test
 		}
 		p.flushGo(m[1])
+		p.genericFinish("go-test", true, "")
 		return
 	}
 	if m := pytestFail.FindStringSubmatch(l); m != nil {
@@ -547,16 +602,87 @@ func (p *parser) foldUnnamed() {
 	p.order = kept
 }
 
+func genericGateForID(id string) string {
+	switch {
+	case strings.HasPrefix(id, "nextest:"):
+		return "nextest"
+	case strings.HasPrefix(id, "libtest:"):
+		return "libtest"
+	case strings.HasPrefix(id, "vitest:"):
+		return "vitest"
+	case strings.HasPrefix(id, "go:"):
+		return "go-test"
+	case strings.HasPrefix(id, "pytest:"):
+		return "pytest"
+	default:
+		return "(top)"
+	}
+}
+
 func (p *parser) report() Report {
 	p.flushGo("?")
 	p.closeBlock()
 	if p.totals {
 		p.foldUnnamed()
 	}
+	if p.format == FormatUnknown && (len(p.genericRunners) > 0 || len(p.genericOpen) > 0) {
+		r := Report{Format: FormatGeneric, Incomplete: []string{}, Gates: []Gate{}, Failures: []string{}}
+		runners := map[string]bool{}
+		for name := range p.genericRunners {
+			runners[name] = true
+		}
+		for name := range p.genericOpen {
+			runners[name] = true
+		}
+		var names []string
+		for name := range runners {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		byGate := map[string]map[string]bool{}
+		for id := range p.ids["(top)"] {
+			g := genericGateForID(id)
+			if byGate[g] == nil {
+				byGate[g] = map[string]bool{}
+			}
+			byGate[g][id] = true
+		}
+		if len(p.genericOpen) > 0 {
+			var whys []string
+			for _, name := range names {
+				if why, ok := p.genericOpen[name]; ok {
+					whys = append(whys, why)
+					r.Incomplete = append(r.Incomplete, name+" ("+why+")")
+					r.Gates = append(r.Gates, Gate{Name: name, Status: "incomplete"})
+				} else {
+					r.Gates = append(r.Gates, Gate{Name: name, Status: p.genericRunners[name]})
+				}
+			}
+			r.Complete = false
+			r.Reason = "standalone test runner ended before its summary: " + strings.Join(whys, "; ")
+		} else {
+			r.Complete = true
+			for _, name := range names {
+				status := p.genericRunners[name]
+				if len(byGate[name]) > 0 {
+					status = "failed"
+				}
+				r.Gates = append(r.Gates, Gate{Name: name, Status: status})
+				if status == "failed" && len(byGate[name]) == 0 {
+					r.Failures = append(r.Failures, name+" :: "+Opaque)
+				}
+				for id := range byGate[name] {
+					r.Failures = append(r.Failures, name+" :: "+id)
+				}
+			}
+		}
+		sort.Strings(r.Failures)
+		return r
+	}
 	r := Report{Format: p.format, Complete: p.complete, Reason: p.reason, StoppedAt: p.stoppedAt, Incomplete: []string{}, Gates: []Gate{}, Failures: []string{}}
 	if p.format == FormatUnknown {
 		r.Complete = false
-		r.Reason = "no gate runner this tool reads (a ci-local.mjs summary or step headers, a verify.sh, a local-ci.js step table) was found in the log"
+		r.Reason = "no gate runner this tool reads (a ci-local.mjs summary or step headers, a verify.sh, a local-ci.js step table, or a standalone cargo/vitest/go/pytest summary) was found in the log"
 	} else if !r.Complete && r.Reason == "" {
 		r.Reason = "the log ends before the runner's verdict: killed, out of disk, or still running"
 	}

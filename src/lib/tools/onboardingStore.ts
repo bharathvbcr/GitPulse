@@ -4,6 +4,7 @@
 import { writable, derived, get } from "svelte/store";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  bestInstallRung,
   cancelExternalToolInstall,
   cloneToolSource,
   getExternalToolsStatus,
@@ -14,6 +15,7 @@ import {
   refreshToolCapability,
   saveToolConfig,
   verifyTool,
+  type DevcouncilInAppPreset,
   type ExternalTool,
   type InstallOutcome,
   type InstallRung,
@@ -25,11 +27,20 @@ import {
   type VerifyReport,
 } from "./externalTools";
 
+import { getDevcouncilSuite } from "../codeintel/client";
+import type { SuiteReport } from "../codeintel/types";
 import type { DevcouncilPreset } from "./devcouncilInstall";
 import { formatError } from "../ui/formatError";
 import { describeError } from "../ui/copy/describeFailure";
 
 export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
+
+export interface StackInstallState {
+  active: boolean;
+  currentLabel: string | null;
+  completed: ExternalTool[];
+  failed: { tool: ExternalTool; reason: string } | null;
+}
 
 export interface SetupWizardState {
   open: boolean;
@@ -57,6 +68,14 @@ const progressLine = writable<string | null>(null);
 const preflight = writable<PreflightReport | null>(null);
 const ladder = writable<LadderAssessment | null>(null);
 const verify = writable<VerifyReport | null>(null);
+/** DevCouncil suite component inventory (devmap, dcstore, dcverify, dcgrep, manvi). */
+const suite = writable<SuiteReport | null>(null);
+const stackInstall = writable<StackInstallState>({
+  active: false,
+  currentLabel: null,
+  completed: [],
+  failed: null,
+});
 /** True while a verify run is out, so the button can say so and not stack runs. */
 const verifying = writable<boolean>(false);
 /**
@@ -76,6 +95,8 @@ let ladderTicket = 0;
 export const onboardingStore = {
   wizard,
   status,
+  suite,
+  stackInstall,
   config,
   loadError,
   installing,
@@ -127,6 +148,16 @@ export function resetEnsureToolsStatus(): void {
   toolsStatusFirstRead = null;
 }
 
+export async function refreshSuiteStatus(repoPath: string | null = null): Promise<SuiteReport | null> {
+  try {
+    const next = await getDevcouncilSuite(repoPath);
+    suite.set(next);
+    return next;
+  } catch {
+    return null;
+  }
+}
+
 export async function refreshToolConfig(): Promise<ToolConfigView | null> {
   try {
     const next = await getToolConfig();
@@ -149,6 +180,7 @@ export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep 
   actionError.set(null);
   void ensureProgressListener().catch(() => {});
   void refreshToolsStatus();
+  void refreshSuiteStatus();
   void refreshToolConfig();
   void loadLadderAndPreflight(tool);
 }
@@ -179,6 +211,7 @@ export function setWizardPreset(preset: DevcouncilPreset) {
  */
 export function retryWizardLoad(tool: ExternalTool) {
   void refreshToolsStatus();
+  void refreshSuiteStatus();
   void refreshToolConfig();
   void loadLadderAndPreflight(tool);
 }
@@ -215,21 +248,31 @@ function ensureProgressListener(): Promise<UnlistenFn> {
   return progressListener;
 }
 
-export async function runInstall(tool: ExternalTool, rung?: InstallRung | null) {
-  if (get(installing)) return;
+export async function runInstall(
+  tool: ExternalTool,
+  rung?: InstallRung | null,
+  preset?: DevcouncilInAppPreset | null,
+): Promise<InstallOutcome | null> {
+  if (get(installing)) return null;
   installing.set(tool);
   lastOutcome.set(null);
   progressLine.set(null);
   await ensureProgressListener().catch(() => {});
   try {
-    const outcome = await installExternalTool(tool, rung);
+    const outcome = await installExternalTool(tool, rung, preset);
     lastOutcome.set(outcome);
     await refreshToolsStatus();
+    void refreshSuiteStatus();
+    const w = get(wizard);
+    if (w.open && w.tool === tool) {
+      void loadLadderAndPreflight(tool);
+    }
     if (outcome.ok) {
       verify.set(await verifyTool(tool));
     }
+    return outcome;
   } catch (e) {
-    lastOutcome.set({
+    const failedOutcome: InstallOutcome = {
       tool,
       ok: false,
       binary: null,
@@ -243,9 +286,109 @@ export async function runInstall(tool: ExternalTool, rung?: InstallRung | null) 
       timed_out: false,
       cancelled: false,
       reason: describeError(e, "setup"),
-    });
+    };
+    lastOutcome.set(failedOutcome);
+    return failedOutcome;
   } finally {
     installing.set(null);
+  }
+}
+
+function needsDevcouncilComponents(
+  currentStatus: ToolsStatus | null,
+  currentSuite: SuiteReport | null,
+  preset: DevcouncilInAppPreset,
+): boolean {
+  if (!currentStatus?.devmap?.installed) return true;
+  if (preset !== "analysis") return false;
+  const components = currentSuite?.suite?.components ?? [];
+  return ["dcstore", "dcverify", "dcgrep"].some((id) => {
+    const entry = components.find((c) => c.id === id);
+    return entry ? !entry.installed : true;
+  });
+}
+
+/**
+ * Installs any missing DevCouncil components (Analysis suite by default) and Manvi
+ * sequentially from Waylode setup, updating progress and running verification.
+ */
+export async function runInstallStack(
+  options?: { devcouncilPreset?: DevcouncilInAppPreset },
+): Promise<boolean> {
+  if (get(installing)) return false;
+  const preset = options?.devcouncilPreset ?? "analysis";
+  stackInstall.set({
+    active: true,
+    currentLabel: "Checking installed tools…",
+    completed: [],
+    failed: null,
+  });
+
+  try {
+    const currentStatus = get(status) ?? (await refreshToolsStatus());
+    const currentSuite = get(suite) ?? (await refreshSuiteStatus());
+    const needDevcouncil = needsDevcouncilComponents(currentStatus, currentSuite, preset);
+    const needManvi = !currentStatus?.manvi?.installed;
+
+    if (!needDevcouncil && !needManvi) {
+      await runVerify("devmap");
+      await runVerify("manvi");
+      stackInstall.set({
+        active: false,
+        currentLabel: null,
+        completed: ["devmap", "manvi"],
+        failed: null,
+      });
+      return true;
+    }
+
+    const completed: ExternalTool[] = [];
+    const installOne = async (
+      tool: ExternalTool,
+      label: string,
+      toolPreset?: DevcouncilInAppPreset,
+    ): Promise<boolean> => {
+      stackInstall.update((s) => ({ ...s, currentLabel: label }));
+      let rung: InstallRung | null = null;
+      try {
+        rung = bestInstallRung(await getToolLadder(tool));
+      } catch {
+        rung = null;
+      }
+      const outcome = await runInstall(tool, rung, toolPreset);
+      if (!outcome?.ok) {
+        const reason = outcome?.cancelled
+          ? "Cancelled."
+          : (outcome?.reason ?? (outcome?.stderr || `Couldn't install ${tool}.`));
+        stackInstall.update((s) => ({ ...s, failed: { tool, reason } }));
+        return false;
+      }
+      completed.push(tool);
+      stackInstall.update((s) => ({ ...s, completed: [...completed] }));
+      return true;
+    };
+
+    if (needDevcouncil) {
+      const label =
+        preset === "analysis"
+          ? "Installing DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep)…"
+          : "Installing DevMap…";
+      if (!(await installOne("devmap", label, preset))) {
+        return false;
+      }
+    }
+
+    if (needManvi) {
+      if (!(await installOne("manvi", "Installing Manvi (manvi)…"))) {
+        return false;
+      }
+    }
+
+    await refreshToolsStatus();
+    await refreshSuiteStatus();
+    return true;
+  } finally {
+    stackInstall.update((s) => ({ ...s, active: false, currentLabel: null }));
   }
 }
 

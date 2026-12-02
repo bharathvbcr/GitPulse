@@ -106,15 +106,6 @@ export function closeEditorTabs(
   return next;
 }
 
-export function closeOtherEditorTabs(state: EditorTabState, keepPath: string): EditorTabState {
-  const keep = state.tabs.find((tab) => tab.path === keepPath);
-  if (!keep) return state;
-  return { tabs: [{ ...keep, preview: false }], active: keepPath };
-}
-
-export function closeAllEditorTabs(): EditorTabState {
-  return emptyEditorTabs();
-}
 
 /** Dirty paths among the exact tabs an operation intends to remove, in tab order. */
 export function dirtyEditorTabPaths(

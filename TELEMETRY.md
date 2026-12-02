@@ -1,20 +1,20 @@
 # Waylode Telemetry Notice
 
-**Waylode collects zero product telemetry, zero usage analytics, zero behavioral tracking, and zero automatic crash dumps.**
+**Waylode is local-first with no analytics dependency added: it builds in no product telemetry, usage analytics, behavioral tracking or automatic crash reporting. A full network audit is pending.**
 
 This notice explains both what Waylode **never transmits** off your machine and what **local-only operational metrics** exist inside the UI so engineers and auditors inspecting the codebase have complete clarity.
 
 ---
 
-## 1. Zero External Telemetry Guarantee
+## 1. No Analytics Dependency (Network Audit Pending)
 
-- **No analytics or phone-home SDKs:** Waylode Desktop, CLI helpers (`waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-worktree`), and Mobile (`apps/mobile`) contain **no** PostHog, Sentry, Google Analytics, Mixpanel, OpenTelemetry collector, or ad/tracking SDKs.
+- **No analytics or phone-home SDKs:** no PostHog, Sentry, Google Analytics, Mixpanel, OpenTelemetry collector, or ad/tracking SDK is declared in `src-tauri/Cargo.toml`, `package.json` or `apps/mobile/package.json`, which cover Waylode Desktop, its CLI helpers (`waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-worktree`) and Mobile. The full network audit that would confirm no other path sends data is still pending.
 - **No hidden CDN requests:** The desktop webview Content Security Policy (`default-src 'self'`; `script-src 'self'`) prohibits remote scripts and third-party trackers.
-- **No hardware or repository fingerprinting:** Waylode never builds or transmits hardware IDs, MAC addresses, repository names, file paths, or code metrics to any external server.
+- **No Waylode collection server:** Waylode operates no server that receives hardware IDs, MAC addresses, repository names, file paths, or code metrics. Git remotes, GitHub and the providers you configure receive what those tools send, under their own policies.
 
 ---
 
-## 2. Opt-In Release Check (The Only Background Check)
+## 2. Opt-In Release Check
 
 - **Default:** **Off**.
 - **When explicitly enabled in Settings → Updates:** Waylode runs `git ls-remote` at most once per day against the public GitHub release tags for `bharathvbcr/GitPulse` to check whether a newer tag exists.

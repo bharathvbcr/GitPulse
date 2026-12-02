@@ -97,7 +97,7 @@ export function attemptTerminalView(
     const served = sessions.some((session) => session.role === role);
     if (served) continue;
     // Trust first: no free slot serves a checkout the dock will not host.
-    const reason = trustPending(request.repoPath) ? "trust" : capacityFull ? "capacity" : "checkout";
+    const reason = request.trustPending || trustPending(request.repoPath) ? "trust" : capacityFull ? "capacity" : "checkout";
     waiting = { role, reason, checkout: request.repoPath };
     if (role === "attempt") break;
   }
@@ -114,7 +114,7 @@ export function waitingLabel(waiting: NonNullable<AttemptTerminalView["waiting"]
   const name = lastSegment(waiting.checkout);
   switch (waiting.reason) {
     case "capacity": return `${lead}Waiting for a terminal slot — all ${limit} are in use. Close one, or raise the limit in Settings → Agents.`;
-    case "trust": return `${lead}Waiting for you to trust ${name}. It opened without asking; trust it and the agent starts.`;
+    case "trust": return `${lead}Waiting for you to trust ${name}. Choose Trust checkout and the agent starts.`;
     default: return `${lead}Waiting for ${name} to open.`;
   }
 }

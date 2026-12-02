@@ -38,7 +38,6 @@
   import {
     browserIpc,
     cropSnapshotToElementBase64,
-    formatPickedElementReference,
     isOccluded,
     lastAddress,
     normalizeAddress,
@@ -49,12 +48,19 @@
     sameBounds,
     samplePoints,
     toWindowPoints,
+    type BrowserElementPick,
     type BrowserSnapshotPreview,
     type HistoryStep,
     type LocalServerDiscovery,
     type PageEvent,
     type PaneBounds,
   } from "../browser/browserSession";
+  import {
+    annotateSnapshotWithPicksBase64,
+    formatRichElementPrompt,
+    type PickerCaptureMode,
+  } from "../browser/elementPicker";
+  import BrowserElementPicker from "./BrowserElementPicker.svelte";
 
   let {
     tabId,
@@ -87,6 +93,7 @@
   let picking = $state(false);
   let inspecting = $state(false);
   let pickPreview = $state.raw<BrowserSnapshotPreview | null>(null);
+  let pickSnapshotVersion = $state(0);
   let error = $state<string | null>(null);
   let opened = $state(false);
   let occluded = $state(false);
@@ -354,19 +361,6 @@
     pickPreview = null;
   }
 
-  $effect(() => {
-    if (!picking) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        cancelPickElement();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  });
-
   function escapeToWaylode() {
     editing = false;
     addressInput?.blur();
@@ -445,9 +439,9 @@
     }
   }
 
-  /** Freezes a snapshot overlay over the hidden WKWebView so clicking picks a DOM element for the agent. */
+  /** Freezes a snapshot overlay over the hidden WKWebView so inspecting picks a DOM element. */
   async function togglePickElement() {
-    if (!opened || capturing || inspecting || !onSendToAgent) return;
+    if (!opened || capturing || inspecting) return;
     if (picking) {
       cancelPickElement();
       return;
@@ -467,37 +461,94 @@
     }
   }
 
-  async function pickElementAt(event: MouseEvent) {
-    if (!picking || inspecting || !host || !pickPreview || !onSendToAgent) return;
-    const rect = host.getBoundingClientRect();
-    if (rect.width < 1 || rect.height < 1) return;
-    const x = Math.min(rect.width, Math.max(0, event.clientX - rect.left));
-    const y = Math.min(rect.height, Math.max(0, event.clientY - rect.top));
+  async function inspectPickPoint(
+    x: number,
+    y: number,
+    viewportWidth: number,
+    viewportHeight: number,
+    options?: {
+      stackIndex?: number;
+      ancestorDepth?: number;
+      selector?: string;
+      query?: string;
+      frameUrl?: string;
+      shadowHost?: string;
+    },
+  ): Promise<BrowserElementPick> {
+    return browserIpc.inspectPoint(tabId, x, y, viewportWidth, viewportHeight, options);
+  }
+
+  async function refreshPickSnapshot() {
+    if (!opened || !picking || capturing || inspecting) return;
+    capturing = true;
+    error = null;
+    try {
+      await send(async () => {
+        if (!opened || !picking) return;
+        try {
+          sentVisible = true;
+          await browserIpc.setVisible(tabId, true);
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+          const fresh = await browserIpc.snapshotPreview(tabId);
+          if (!disposed && picking) {
+            pickPreview = fresh;
+            pickSnapshotVersion++;
+          }
+        } finally {
+          if (!disposed && opened && !shown) {
+            await browserIpc.setVisible(tabId, false).catch(() => {});
+            sentVisible = false;
+          }
+        }
+      });
+    } finally {
+      if (!disposed) capturing = false;
+    }
+  }
+
+  async function confirmPickSend(payload: {
+    picks: BrowserElementPick[];
+    captureMode: PickerCaptureMode;
+    note: string;
+    includeStyles: boolean;
+  }) {
+    const { picks, captureMode, note, includeStyles } = payload;
+    if (!onSendToAgent || picks.length === 0 || !pickPreview) return;
     const snapshot = pickPreview;
     inspecting = true;
     error = null;
     try {
-      const picked = await browserIpc.inspectPoint(tabId, x, y, rect.width, rect.height);
-      const croppedBase64 = await cropSnapshotToElementBase64(snapshot.data_url, picked);
-      let imagePath = snapshot.path;
+      let imagePath: string | null = null;
       let cropSaveError: string | null = null;
-      if (croppedBase64) {
-        try {
-          imagePath = await invoke<string>("cmd_terminal_save_clipboard_image", {
-            tabId,
-            pngBase64: croppedBase64,
-          });
-        } catch (cause) {
-          imagePath = snapshot.path;
-          cropSaveError = describeError(cause, "browser");
+      if (captureMode !== "none") {
+        imagePath = snapshot.path;
+        const encoded =
+          captureMode === "annotated" || picks.length > 1
+            ? await annotateSnapshotWithPicksBase64(snapshot.data_url, picks)
+            : await cropSnapshotToElementBase64(snapshot.data_url, picks[0]);
+        if (encoded) {
+          try {
+            imagePath = await invoke<string>("cmd_terminal_save_clipboard_image", {
+              tabId,
+              pngBase64: encoded,
+            });
+          } catch (cause) {
+            imagePath = snapshot.path;
+            cropSaveError = describeError(cause, "browser");
+          }
         }
       }
+      const prompt = formatRichElementPrompt(imagePath, picks, {
+        note,
+        includeStyles,
+        includeAncestors: includeStyles,
+      });
       if (!disposed) {
         cancelPickElement();
         if (cropSaveError) {
-          error = `Attached full snapshot; couldn't save cropped element screenshot: ${cropSaveError}`;
+          error = `Attached the full snapshot; couldn't save the element screenshot: ${cropSaveError}`;
         }
-        onSendToAgent(formatPickedElementReference(imagePath, picked));
+        if (prompt) onSendToAgent(prompt);
       }
     } catch (cause) {
       if (!disposed) {
@@ -547,19 +598,25 @@
       onkeydown={onAddressKey}
     />
     <button type="submit" class="gp-btn text-meta!" data-size="sm">{opened ? "Go" : "Open"}</button>
-    {#if onSendToAgent}
+    {#if opened}
       <button
         type="button"
         class="gp-icon-btn {picking ? 'text-accent bg-accent/15' : ''}"
         aria-label="Pick element for agent"
         aria-pressed={picking}
-        title={picking ? "Cancel element picker (Esc)" : "Click an element on the page to send its selector + crop to the active agent"}
+        title={picking
+          ? "Cancel element picker (Esc)"
+          : onSendToAgent
+            ? "Inspect page elements or send them to the active agent"
+            : "Inspect page elements"}
         data-testid="browser-pick-element"
-        disabled={!opened || capturing || inspecting}
+        disabled={capturing || inspecting}
         onclick={() => void togglePickElement()}
       >
         {#if inspecting}<LoaderCircle size={13} class="animate-spin" />{:else}<Crosshair size={13} />{/if}
       </button>
+    {/if}
+    {#if onSendToAgent}
       <button
         type="button"
         class="gp-icon-btn"
@@ -693,24 +750,15 @@
         {/if}
       </div>
     {:else if picking && pickPreview}
-      <button
-        type="button"
-        class="relative h-full w-full block p-0 m-0 border-0 bg-transparent cursor-crosshair select-none overflow-hidden"
-        aria-label="Click an element on the snapshot to send it to the active agent"
-        data-testid="browser-pick-overlay"
-        disabled={inspecting}
-        onclick={(event) => void pickElementAt(event)}
-      >
-        <img
-          src={pickPreview.data_url}
-          alt="Browser viewport for element inspection"
-          class="h-full w-full object-fill pointer-events-none"
-          draggable="false"
-        />
-        <span class="pointer-events-none absolute top-2 left-1/2 -translate-x-1/2 rounded-full border border-accent/35 bg-background/90 px-2.5 py-0.5 text-micro font-medium text-text shadow">
-          {inspecting ? "Inspecting element…" : "Click any element to send selector + crop to agent · Esc to cancel"}
-        </span>
-      </button>
+      <BrowserElementPicker
+        preview={pickPreview}
+        busy={capturing || inspecting}
+        snapshotVersion={pickSnapshotVersion}
+        onInspectPoint={inspectPickPoint}
+        onConfirmSend={onSendToAgent ? confirmPickSend : undefined}
+        onRefreshSnapshot={refreshPickSnapshot}
+        onCancel={cancelPickElement}
+      />
     {:else if onscreen && occluded}
       <div class="h-full flex items-center justify-center text-meta text-textMuted" data-testid="browser-session-covered">
         The page is hidden while a menu or dialog is open.

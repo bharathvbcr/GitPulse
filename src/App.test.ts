@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { firstScriptBlock } from "./lib/dom/markupText";
+import { KEYBINDING_SPECS } from "./lib/keyboard/keymap";
 
 const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "App.svelte"), "utf8");
 
@@ -179,7 +180,15 @@ describe("App overlay code splitting", () => {
    * — the failure mode of "it works on the second try, sometimes".
    */
   it("answers the first ⌘K itself, before the palette chunk exists", () => {
-    expect(script).toContain("if (!paletteMounted && (e.metaKey || e.ctrlKey) && e.key === \"k\")");
+    // The chord is resolved through the keymap now (App.svelte matches the
+    // resolved bindings, so a rebinding is honoured), but the contract is the
+    // same: while the palette chunk has not mounted, App answers the press itself.
+    expect(script).toMatch(
+      /case "palette\.open":\s*if \(!paletteMounted\) \{\s*e\.preventDefault\(\);\s*openCommandPalette\(\);/,
+    );
+    // And the chord that reaches that case by default is still ⌘K / Ctrl+K.
+    const palette = KEYBINDING_SPECS.find((spec) => spec.id === "palette.open");
+    expect([palette?.defaultMac, palette?.defaultOther]).toEqual(["⌘K", "Ctrl+K"]);
     expect(script).toContain("function openCommandPalette()");
     expect(script).toContain("paletteOpenSignal += 1");
     expect(script).toContain('window.addEventListener("gitpulse:palette", openDeferredPalette)');

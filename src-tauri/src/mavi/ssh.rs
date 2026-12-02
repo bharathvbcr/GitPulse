@@ -30,12 +30,24 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
 
 /// Options every Mavi ssh call carries.
-pub(crate) const SSH_OPTIONS: [&str; 13] = [
+///
+/// A command-line `-o` wins over the person's `~/.ssh/config` for every
+/// single-valued option, so a host block cannot turn these back on. `SendEnv`
+/// is a list the command line cannot clear; [`confine_env`] handles it.
+pub(crate) const SSH_OPTIONS: [&str; 19] = [
     "-T",
     // A host whose config forwards ports would fail to bind them on a second
     // connection; Mavi never needs a forward.
     "-o",
     "ClearAllForwardings=yes",
+    // The host never gets this Mac's agent keys, its display, or a command
+    // run here on its behalf (spec 004 D7).
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "ForwardX11=no",
+    "-o",
+    "PermitLocalCommand=no",
     "-o",
     "BatchMode=yes",
     "-o",
@@ -384,7 +396,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let cmd = process::build_capture_command(
+    let mut cmd = process::build_capture_command(
         &program,
         &refs,
         None,
@@ -392,6 +404,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
         path_var.as_deref(),
         home.as_deref(),
     );
+    confine_env(&mut cmd);
     let run = match process::run_bounded_capped(cmd, "ssh", PROBE_DEADLINE, None, MAX_PROBE_OUTPUT)
     {
         Ok(run) => run,
@@ -415,6 +428,83 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     let code = (run.signal.is_none() && run.status_code >= 0).then_some(run.status_code);
     let (kind, message, root) = classify_probe(code, &stdout, &stderr);
     done(kind, message, root)
+}
+
+/// The environment names an ssh child keeps; every other one is cleared
+/// before Mavi starts ssh (spec 004 D7, [T-06]). ssh sends a local variable
+/// to the host when the person's config names it in `SendEnv`, and a list
+/// option cannot be cleared from the command line: `-o SendEnv=-*` removes
+/// only names already listed, and the config files, `Match` blocks for the
+/// command or session type, and a jump host's own block are read after it
+/// (checked with `ssh -G` on OpenSSH 10.5). With the environment cleared there
+/// is nothing secret left to send, wherever `SendEnv` was written.
+///
+/// Kept: what ssh and a `ProxyCommand` need to find programs and the agent
+/// (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `SSH_AUTH_SOCK`) and the
+/// locale macOS sends by default. A `ProxyCommand` that needs another variable
+/// (an `AWS_PROFILE`, say) has to set it in the ssh config.
+pub(crate) const SSH_ENV_KEEP: [&str; 10] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "SSH_AUTH_SOCK",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+];
+
+/// What Windows' own `ssh.exe` needs besides [`SSH_ENV_KEEP`]: Winsock does
+/// not start without `SystemRoot`, the system `ssh_config` lives under
+/// `ProgramData`, the user's `.ssh` under `USERPROFILE`, and a `ProxyCommand`
+/// runs through `ComSpec`. None of them carries a secret.
+#[cfg(windows)]
+const PLATFORM_ENV_KEEP: &[&str] = &[
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "USERNAME",
+    "USERDOMAIN",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+];
+#[cfg(not(windows))]
+const PLATFORM_ENV_KEEP: &[&str] = &[];
+
+/// Every name an ssh child keeps on this platform.
+pub(crate) fn kept_env_names() -> impl Iterator<Item = &'static str> {
+    SSH_ENV_KEEP.iter().chain(PLATFORM_ENV_KEEP.iter()).copied()
+}
+
+/// Clears `command`'s environment down to [`kept_env_names`]. A value the
+/// command sets explicitly (the extended `PATH`) wins over the inherited one.
+/// Every Mavi ssh spawn calls this last, so nothing set before it survives.
+pub(crate) fn confine_env(command: &mut std::process::Command) {
+    let explicit: std::collections::HashMap<std::ffi::OsString, std::ffi::OsString> = command
+        .get_envs()
+        .filter_map(|(name, value)| value.map(|v| (name.to_os_string(), v.to_os_string())))
+        .collect();
+    command.env_clear();
+    for name in kept_env_names() {
+        let value = explicit
+            .get(std::ffi::OsStr::new(name))
+            .cloned()
+            .or_else(|| std::env::var_os(name));
+        if let Some(value) = value {
+            command.env(name, value);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -614,5 +704,48 @@ mod tests {
         assert!(!is_transient_ssh_disconnect(Some(1), &[]));
         assert!(!is_transient_ssh_disconnect(Some(0), &[]));
         assert!(!is_transient_ssh_disconnect(None, &[]));
+    }
+
+    #[test]
+    fn every_call_refuses_agent_x11_and_local_command_forwarding() {
+        let args = ssh_args("devbox", "true");
+        for option in [
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "PermitLocalCommand=no",
+            "ClearAllForwardings=yes",
+        ] {
+            let at = args.iter().position(|a| a == option).expect(option);
+            assert_eq!(args[at - 1], "-o", "{option}");
+            assert!(at < args.iter().position(|a| a == "--").unwrap());
+        }
+    }
+
+    /// The ssh child sees only the kept names: an inherited or explicitly set
+    /// variable outside the list never reaches it, so no `SendEnv` can send it.
+    #[cfg(unix)]
+    #[test]
+    fn an_ssh_child_keeps_only_what_ssh_needs() {
+        let mut command = Command::new("/usr/bin/env");
+        command
+            .env("PATH", "/usr/bin:/bin")
+            .env("WAYLODE_TEST_SECRET", "do-not-send")
+            .env("GIT_DIR", "/elsewhere");
+        confine_env(&mut command);
+        let out = command.output_locked().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        let names: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        assert!(text.lines().any(|l| l == "PATH=/usr/bin:/bin"), "{text}");
+        assert!(!text.contains("do-not-send"), "{text}");
+        for name in &names {
+            assert!(
+                kept_env_names().any(|kept| kept == *name),
+                "{name} reached the ssh child"
+            );
+        }
     }
 }

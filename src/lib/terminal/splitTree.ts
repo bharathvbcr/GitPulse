@@ -45,6 +45,7 @@ export interface SashDescriptor {
 
 export const SPLIT_RATIO_MIN = 0.15;
 export const SPLIT_RATIO_MAX = 0.85;
+export const MIN_PANE_WIDTH_PX = 360;
 export const MAX_SPLIT_PANES = MAX_VISIBLE_SESSIONS;
 
 const FULL_BOX: NormalizedBox = { left: 0, top: 0, width: 1, height: 1 };
@@ -166,6 +167,98 @@ function removeLeafRaw(node: SplitNode, paneId: string): SplitNode | null {
 export function removePane(root: SplitNode | null, paneId: string): SplitNode | null {
   if (!root || !paneId) return root;
   return normalizeRoot(removeLeafRaw(root, paneId));
+}
+
+/**
+ * Inserts a newly spawned child pane into the parent's split tree using
+ * adaptive geometry:
+ * - Returns `null` when cramped (`containerWidth > 0 && < 2 * MIN_PANE_WIDTH_PX`)
+ *   or already at `MAX_SPLIT_PANES` so the caller leaves the child as a
+ *   background tab.
+ * - On tall docks (`containerHeight >= 600` or unspecified): keeps the parent
+ *   full-height master-left and places children in an equalized vertical stack
+ *   on the right.
+ * - On compact docks (`containerHeight < 600`): forms a 2x2 grid when adding
+ *   a 3rd child before stacking further.
+ */
+export function insertChildSplitPane(
+  root: SplitNode | null,
+  parentPaneId: string,
+  childPaneId: string,
+  containerWidth: number,
+  containerHeight: number,
+): SplitNode | null {
+  if (!parentPaneId || !childPaneId || parentPaneId === childPaneId) return null;
+  if (hasPane(root, childPaneId)) return root;
+  if (containerWidth > 0 && containerWidth < MIN_PANE_WIDTH_PX * 2) return null;
+
+  const leaves = leafPaneIds(root);
+  if (leaves.length >= MAX_SPLIT_PANES) return null;
+
+  if (!root) {
+    return splitPane(null, parentPaneId, childPaneId, "row", "after", 0.5);
+  }
+  const splitTargetParent = hasPane(root, parentPaneId) ? parentPaneId : leaves[0];
+  if (!splitTargetParent) return null;
+
+  if (leaves.length === 2 && root.kind === "branch" && root.direction === "row") {
+    const rightLeaf = leafPaneIds(root.b)[0] ?? leaves[1];
+    const next = splitPane(root, rightLeaf, childPaneId, "col", "after", 0.5);
+    return next && next.kind === "branch" && next.b.kind === "branch"
+      ? equalizeSplits(next, next.b.id) ?? next
+      : next;
+  }
+
+  if (containerHeight > 0 && containerHeight < 600 && leaves.length === 3) {
+    return splitPane(root, splitTargetParent, childPaneId, "col", "after", 0.5);
+  }
+
+  if (root.kind === "branch" && root.direction === "row") {
+    const rightLeaves = leafPaneIds(root.b);
+    const tailLeaf = rightLeaves[rightLeaves.length - 1] ?? splitTargetParent;
+    const next = splitPane(root, tailLeaf, childPaneId, "col", "after", 0.5);
+    return next && next.kind === "branch" && next.b.kind === "branch"
+      ? equalizeSplits(next, next.b.id) ?? next
+      : next;
+  }
+
+  return splitPane(root, splitTargetParent, childPaneId, "row", "after", 0.5);
+}
+
+/**
+ * The split tree an orchestrated child spawned by `parentPaneId` is adopted
+ * into, or `null` when it is left as a tab: no pane to split, `MAX_SPLIT_PANES`
+ * reached, or the area cramped. The one owner of that decision, shared by the
+ * adoption and by the grid the view reports before the child exists
+ * (`nextSplitChildGrid`), so the two cannot disagree.
+ */
+export function planChildSplit(
+  parentTree: SplitNode | null,
+  parentPaneId: string,
+  childPaneId: string,
+  containerWidth: number,
+  containerHeight: number,
+): SplitNode | null {
+  const leaves = leafPaneIds(parentTree);
+  const splitTarget = parentTree
+    ? (hasPane(parentTree, parentPaneId) ? parentPaneId : leaves[0])
+    : parentPaneId;
+  if (!splitTarget || leaves.length >= MAX_SPLIT_PANES) return null;
+  return insertChildSplitPane(parentTree, splitTarget, childPaneId, containerWidth, containerHeight);
+}
+
+/**
+ * Removes `paneId` and equalizes the surviving sibling stack so closing one
+ * child rebalances remaining panes cleanly.
+ */
+export function removePaneAndReequalize(root: SplitNode | null, paneId: string): SplitNode | null {
+  const next = removePane(root, paneId);
+  if (!next) return null;
+  if (next.kind === "leaf") return next;
+  if (next.b.kind === "branch") {
+    return equalizeSplits(next, next.b.id) ?? next;
+  }
+  return equalizeSplits(next, next.id) ?? next;
 }
 
 /**
@@ -1712,10 +1805,6 @@ export function summarizeSplitGroupAttention(
   return summarizePaneSetAttention(leafPaneIds(group.tree), unreadIds, agentStatuses);
 }
 
-export function serializeSplitTree(root: SplitNode | null): string | null {
-  if (!root || root.kind !== "branch") return null;
-  return JSON.stringify(root);
-}
 
 export function serializeSplitWorkspace(
   rootOrGroups: SplitNode | readonly SplitGroup[] | null,
@@ -1955,16 +2044,6 @@ export function remapSplitTree(
   return normalizeRoot(walk(tree, 0));
 }
 
-export function hydrateSplitTree(
-  raw: string | null | undefined,
-  validPaneIds: ReadonlySet<string>,
-): SplitNode | null {
-  const parsed = parsePersistedSplitWorkspace(raw);
-  if (!parsed) return null;
-  const identityMap = new Map<string, string>();
-  for (const id of validPaneIds) identityMap.set(id, id);
-  return remapSplitTree(parsed.tree, identityMap);
-}
 
 export type SplitSlotChord =
   | "focus-pane-1"

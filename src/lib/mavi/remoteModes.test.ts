@@ -1,0 +1,58 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("../ipc/invoke", () => ({ invoke: vi.fn(async () => null) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+
+import { MAVI_MODES, MAVI_SSH_MODE_NOTE, MAVI_SSH_MODES, maviModesFor } from "./client";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const read = (...parts: string[]) => readFileSync(join(here, ...parts), "utf8");
+
+describe("remote Mavi threads offer only the remote modes (spec 004 T-06)", () => {
+  it("offers Plan only, Ask first and Edit files over ssh, and every mode on this Mac", () => {
+    expect(maviModesFor(true).map((m) => m.id)).toEqual(["inspect", "ask", "edit"]);
+    expect(maviModesFor(false)).toBe(MAVI_MODES);
+    for (const unattended of ["auto_review", "preapproved", "bypass"] as const) {
+      expect(MAVI_SSH_MODES).not.toContain(unattended);
+    }
+    expect(MAVI_SSH_MODE_NOTE).toMatch(/command gate does not run on this host/);
+  });
+
+  it("names the same modes the backend allows, so the picker cannot offer one it refuses", () => {
+    const rust = read("..", "..", "..", "src-tauri", "src", "mavi", "mod.rs");
+    const match = rust.match(/pub\(crate\) const SSH_MODES: \[&str; \d+\] = \[([^\]]*)\];/);
+    expect(match, "SSH_MODES in mavi/mod.rs").not.toBeNull();
+    const backend = [...(match?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect(backend).toEqual([...MAVI_SSH_MODES]);
+  });
+
+  it("passes the thread's placement to every mode picker", () => {
+    const picker = read("..", "components", "mavi", "MaviModePicker.svelte");
+    expect(picker).toContain("let modes = $derived(maviModesFor(remote));");
+    expect(picker).toContain("{#each modes as m (m.id)}");
+    expect(picker).not.toContain("{#each MAVI_MODES as m");
+    // The thread UI (composer, moved and resume cards) lives in each split pane.
+    const view = read("..", "components", "mavi", "MaviPane.svelte");
+    expect(read("..", "components", "mavi", "MaviView.svelte")).not.toContain("<MaviModePicker");
+    expect(view.match(/remote=\{record\.target\.kind === "ssh"\}/g)?.length).toBe(3);
+    // A remote thread saved in bypass is not offered bypass's acknowledgement on resume.
+    expect(view).not.toContain('{#if record.mode === "bypass"}');
+    expect(view).toContain('{#if record.mode === "bypass" && record.target.kind !== "ssh"}');
+    expect(read("..", "components", "mavi", "MaviComposer.svelte")).toContain("{remote}");
+    const start = read("..", "components", "mavi", "MaviNewThread.svelte");
+    expect(start).toContain('remote={where === "ssh"}');
+    // The fallback lives in the one handler that moves a thread to ssh: a mode
+    // the remote policy refuses becomes Ask first and drops the bypass ack.
+    const choose = start.slice(start.indexOf("function chooseSsh()"));
+    expect(choose.slice(0, choose.indexOf("\n  }\n"))).toMatch(
+      /where = "ssh";\s+if \(!MAVI_SSH_MODES\.includes\(mode\)\) \{\s+mode = "ask";\s+acknowledged = false;/,
+    );
+    expect(start).toContain("onclick={chooseSsh}");
+    // chooseSsh is the only place a thread moves to ssh: a second assignment
+    // (a draft restore, say) would skip the Ask-first fallback above.
+    expect(start.match(/where = "ssh"/g)).toHaveLength(1);
+  });
+});

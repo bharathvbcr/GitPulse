@@ -255,6 +255,46 @@ pub(crate) fn ensure_file_excluded(repo: &Path, filename: &str, marker: &str) ->
     )
 }
 
+/// Keep the files matching `pattern` out of `git status` the same way and
+/// with the same verification as [`ensure_dir_excluded`], when the files are
+/// not a whole directory. `query` is one repo-relative path the pattern must
+/// make git ignore (`git check-ignore` is asked about it before and after the
+/// write); `pattern` is the exclude-file line, anchored with a leading `/`.
+pub(crate) fn ensure_glob_excluded(
+    repo: &Path,
+    query: &str,
+    pattern: &str,
+    marker: &str,
+) -> ExcludeOutcome {
+    let plain = |text: &str| {
+        !text.is_empty()
+            && !text.contains('\\')
+            && !text.contains('\n')
+            && !text.split('/').any(|part| part == "..")
+    };
+    if !plain(query)
+        || !plain(pattern)
+        || query.starts_with('/')
+        || !pattern.starts_with('/')
+        || marker.contains('\n')
+        || !marker.starts_with('#')
+    {
+        return ExcludeOutcome::Refused {
+            reason: format!(
+                "`{pattern}` (checked against `{query}`) is not a plain relative pattern"
+            ),
+        };
+    }
+    exclude_verified(
+        repo,
+        StateDirPaths {
+            query: query.to_string(),
+            pattern: pattern.to_string(),
+        },
+        marker,
+    )
+}
+
 fn exclude_verified(repo: &Path, paths: StateDirPaths, marker: &str) -> ExcludeOutcome {
     match ignore_source(repo, &paths.query) {
         Ok(Some(source)) => return ExcludeOutcome::AlreadyIgnored { source },

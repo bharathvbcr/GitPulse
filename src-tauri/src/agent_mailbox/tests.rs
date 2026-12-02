@@ -751,7 +751,7 @@ fn peer_provenance_and_large_preview_pointers_round_trip_without_spoofing_human_
 }
 
 #[test]
-fn external_waiters_are_capped_at_sixteen_and_never_starve_hosted_sessions() {
+fn external_waiters_are_capped_at_max_waiters_external_and_never_starve_hosted_sessions() {
     let (_dir, mailbox) = mailbox();
     let mut external_held = Vec::new();
     let ext_sessions = MAX_WAITERS_EXTERNAL / MAX_WAITERS_PER_SESSION;
@@ -1320,7 +1320,7 @@ fn peer_envelopes_leave_the_last_slot_for_one_overflow_notice() {
     let notice = mailbox.try_claim_batch(SESSION, MAX_PENDING, now).unwrap();
     let text = &notice
         .iter()
-        .find(|c| c.claim.text.contains("gitpulse_agent_inbox"))
+        .find(|c| c.claim.text.contains("waylode_agent_inbox"))
         .expect("the notice is pending")
         .claim
         .text;
@@ -1343,7 +1343,7 @@ fn a_claimed_overflow_notice_is_reissued_by_the_next_overflow() {
     let claimed = mailbox.try_claim_batch(SESSION, MAX_PENDING, now).unwrap();
     assert!(claimed
         .iter()
-        .any(|c| c.claim.text.contains("gitpulse_agent_inbox")));
+        .any(|c| c.claim.text.contains("waylode_agent_inbox")));
     for i in 0..=MAX_PEER_PENDING {
         let id = format!("n{i}");
         mailbox
@@ -1354,7 +1354,7 @@ fn a_claimed_overflow_notice_is_reissued_by_the_next_overflow() {
     assert!(
         again
             .iter()
-            .any(|c| c.claim.text.contains("gitpulse_agent_inbox")),
+            .any(|c| c.claim.text.contains("waylode_agent_inbox")),
         "the recipient was never told about the second overflow"
     );
 }
@@ -1698,9 +1698,9 @@ fn adv_forged_same_uid_human_confirmed_sidecar_downgrades_to_untrusted_peer_xml(
         claimed[0].provenance
     );
 
-    let rendered = crate::hooks::deliver::render_message(&claimed[0], None);
+    let rendered = crate::hooks::deliver::render_message(&claimed[0], None, None);
     assert!(
-        rendered.contains("<gitpulse-peer-message trust=\"unverified_peer_agent\""),
+        rendered.contains("<waylode-peer-message trust=\"unverified_peer_agent\""),
         "forged envelope must render as untrusted peer XML: {rendered}"
     );
     assert!(
@@ -1736,7 +1736,7 @@ fn a_human_message_claimed_in_another_process_stays_human_while_no_broker_listen
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].provenance, EnvelopeProvenance::HumanConfirmed);
     assert!(claimed[0].human_verified, "{:?}", claimed[0]);
-    let rendered = crate::hooks::deliver::render_message(&claimed[0], None);
+    let rendered = crate::hooks::deliver::render_message(&claimed[0], None, None);
     assert!(
         !rendered.contains("unverified_peer_agent"),
         "a person's message rendered as an untrusted peer's: {rendered}"
@@ -1898,7 +1898,7 @@ fn adv_tampered_body_cross_session_replay_and_owner_restart_all_downgrade_human_
         created_at_ms: 1,
         human_verified: false,
     };
-    let rendered = crate::hooks::deliver::render_message(&unverified, None);
+    let rendered = crate::hooks::deliver::render_message(&unverified, None, None);
     assert!(rendered.contains("unverified_peer_agent"));
     assert!(!rendered.contains("They previewed and approved"));
 }
@@ -1934,4 +1934,279 @@ fn adv_toctou_swap_between_prepare_and_commit_is_rejected() {
         committed.is_empty(),
         "commit MUST reject an envelope tampered with after prepare_delivery"
     );
+}
+
+#[test]
+fn an_unread_peer_message_that_expires_leaves_one_record_for_its_sender_and_a_human_one_none() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    let provenance = EnvelopeProvenance::PeerAgent {
+        msg_id: "exp-1".into(),
+        from_peer: "claude:coder".into(),
+        provider: "claude".into(),
+        branch: String::new(),
+        thread_key: "t-1".into(),
+        hop: 2,
+        max_hops: 6,
+        truncated_in_bus: false,
+        repo_root: "/tmp/repo".into(),
+    };
+    mailbox
+        .deposit_with_provenance(SESSION, "exp-1", "peer body", provenance.clone(), now)
+        .unwrap();
+    mailbox
+        .deposit(SESSION, "ui-1", "a person's note", now)
+        .unwrap();
+    assert!(mailbox.expired_peer_notices(now).is_empty());
+
+    let late = now + PENDING_TTL + Duration::from_secs(60);
+    // Both expire; any path that sweeps the session records the peer message, and sweeping
+    // again finds nothing new to record.
+    assert!(!mailbox.has_pending(SESSION, late).unwrap());
+    assert!(!mailbox.has_pending(SESSION, late).unwrap());
+    let notices = mailbox.expired_peer_notices(late);
+    assert_eq!(
+        notices,
+        vec![ExpiredPeerNotice {
+            session: SESSION.into(),
+            msg_id: "exp-1".into(),
+            from_peer: "claude:coder".into(),
+            thread_key: "t-1".into(),
+            repo_root: "/tmp/repo".into(),
+            hop: 2,
+            max_hops: 6,
+        }]
+    );
+    // Re-reading does not consume the record; settling it does.
+    assert_eq!(mailbox.expired_peer_notices(late).len(), 1);
+    mailbox.settle_expired_peer_notice(&notices[0]);
+    assert!(mailbox.expired_peer_notices(late).is_empty());
+}
+
+#[test]
+fn a_claimed_peer_message_is_never_reported_expired() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "claimed-1",
+            "read in time",
+            peer_provenance("claimed-1", 1, 6),
+            now,
+        )
+        .unwrap();
+    assert_eq!(mailbox.try_claim_batch(SESSION, 4, now).unwrap().len(), 1);
+    let late = now + CLAIMED_TTL + Duration::from_secs(60);
+    assert!(!mailbox.has_pending(SESSION, late).unwrap());
+    assert!(mailbox.expired_peer_notices(late).is_empty());
+}
+
+#[test]
+fn a_sweep_reaches_a_session_nobody_has_touched_and_the_records_are_bounded() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    let total = MAX_EXPIRED_NOTICES + 6;
+    for n in 0..total {
+        let id = format!("bulk-{n}");
+        mailbox
+            .deposit_with_provenance(
+                &session_n(n + 1),
+                &id,
+                "body",
+                peer_provenance(&id, 1, 6),
+                now,
+            )
+            .unwrap();
+    }
+    mailbox.sweep_expired(now + PENDING_TTL + Duration::from_secs(60));
+    let notices = mailbox.expired_peer_notices(now + PENDING_TTL + Duration::from_secs(60));
+    assert_eq!(
+        notices.len(),
+        MAX_EXPIRED_NOTICES,
+        "the records stop at their cap while every expired file is still deleted"
+    );
+    for n in 0..total {
+        assert_eq!(
+            mailbox.status(&session_n(n + 1), &format!("bulk-{n}")),
+            Delivery::Absent
+        );
+    }
+    // A record nobody settled is dropped once it is old, not kept forever.
+    let much_later = now + PENDING_TTL + EXPIRED_NOTICE_TTL + Duration::from_secs(120);
+    assert!(mailbox.expired_peer_notices(much_later).is_empty());
+}
+
+#[test]
+fn a_throttled_sweep_runs_at_most_once_per_interval_whatever_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let every = Duration::from_secs(30);
+    let now = SystemTime::now();
+    let first = Mailbox::new(dir.path().join("agent-mailbox"));
+    assert!(
+        first.sweep_expired_throttled(now, every),
+        "the first sweep is due"
+    );
+    // A second mailbox over the same root stands for the next hook process: no memory shared.
+    let next_process = Mailbox::new(dir.path().join("agent-mailbox"));
+    assert!(
+        !next_process.sweep_expired_throttled(now, every),
+        "a sweep inside the interval is skipped, from any process"
+    );
+    assert!(
+        next_process.sweep_expired_throttled(now + every + Duration::from_secs(1), every),
+        "and due again once the interval has passed"
+    );
+}
+
+#[test]
+fn a_pending_message_at_its_hop_limit_does_not_count_as_a_reason_to_wake() {
+    let (_dir, mailbox) = {
+        let dir = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::new(dir.path().join("agent-mailbox"));
+        (dir, mailbox)
+    };
+    let now = SystemTime::now();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "at-limit",
+            "last turn",
+            peer_provenance("at-limit", 3, 3),
+            now,
+        )
+        .unwrap();
+    assert_eq!(mailbox.pending(SESSION), 1);
+    assert!(
+        !mailbox.has_pending(SESSION, now).unwrap(),
+        "an at-limit message is pending but never a reason to type a wake prompt"
+    );
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "under-limit",
+            "more to do",
+            peer_provenance("under-limit", 1, 3),
+            now,
+        )
+        .unwrap();
+    assert!(mailbox.has_pending(SESSION, now).unwrap());
+}
+
+#[test]
+fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_matching() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    assert_eq!(MAX_WAITERS_HOSTED, 96);
+    assert_eq!(MAX_WAITERS_EXTERNAL, 32);
+    assert_eq!(MAX_WAITERS_TOTAL, 128);
+
+    let teammate =
+        |id: &str, hop: u32, allow_auto_wake: bool| EnvelopeProvenance::TeammatePeerAgent {
+            msg_id: id.into(),
+            space_id: "space-alpha".into(),
+            from_member: "alice".into(),
+            from_device: "dev-mac-1".into(),
+            from_peer: "claude:alice-1".into(),
+            provider: "claude".into(),
+            branch: "feat/labs".into(),
+            thread_key: "t-labs".into(),
+            hop,
+            max_hops: 6,
+            handoff_id: "h-1".into(),
+            allow_auto_wake,
+            repo_root: "/repo".into(),
+        };
+
+    // 1. TeammatePeerAgent with allow_auto_wake=false is skipped by wake_filter.
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "tm-1",
+            "hi from alice",
+            teammate("tm-1", 1, false),
+            now,
+        )
+        .unwrap();
+    // The message is pending, but `has_pending` answers `can_wake` (D5): an opt-out teammate
+    // message is shown to a running turn and is never a reason to start one.
+    assert_eq!(mailbox.pending(SESSION), 1);
+    assert!(!mailbox.has_pending(SESSION, now).unwrap());
+    assert!(
+        !mailbox
+            .has_pending_matching(SESSION, now, crate::hooks::deliver::wake_filter)
+            .unwrap(),
+        "TeammatePeerAgent with allow_auto_wake=false must not pass wake_filter"
+    );
+
+    // 2. SystemSteward and hop-limited PeerAgent are also skipped by wake_filter.
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "st-1",
+            "host directive",
+            EnvelopeProvenance::SystemSteward {
+                msg_id: "st-1".into(),
+                model: "m".into(),
+                mode: "advise".into(),
+                tier: "high".into(),
+                binding: "cpu".into(),
+                repo_root: String::new(),
+                bus_seq: 1,
+            },
+            now + Duration::from_secs(1),
+        )
+        .unwrap();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "peer-cap",
+            "hop cap",
+            peer_provenance("peer-cap", 6, 6),
+            now + Duration::from_secs(2),
+        )
+        .unwrap();
+    assert!(!mailbox
+        .has_pending_matching(SESSION, now, crate::hooks::deliver::wake_filter)
+        .unwrap());
+
+    // 3. Opted-in TeammatePeerAgent with hop < max_hops passes wake_filter,
+    // and never sets human_verified = true.
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "tm-wake",
+            "opted in",
+            teammate("tm-wake", 1, true),
+            now + Duration::from_secs(3),
+        )
+        .unwrap();
+    assert!(mailbox
+        .has_pending_matching(SESSION, now, crate::hooks::deliver::wake_filter)
+        .unwrap());
+
+    let claimed = mailbox.try_claim_batch(SESSION, MAX_PENDING, now).unwrap();
+    assert_eq!(claimed.len(), 4);
+    for env in &claimed {
+        assert!(!env.human_verified);
+        assert_ne!(env.provenance, EnvelopeProvenance::HumanConfirmed);
+    }
+
+    // 4. TeammatePeerAgent respects MAX_PEER_PENDING and triggers waylode_agent_inbox overflow notice.
+    for i in 0..=MAX_PEER_PENDING {
+        let id = format!("tm-ov-{i}");
+        let res = mailbox
+            .deposit_peer_or_overflow(SESSION, &id, "flood", teammate(&id, 1, false), now)
+            .unwrap();
+        if i == MAX_PEER_PENDING {
+            assert!(
+                matches!(res, PeerDeposit::Overflowed { notice: Ok(_) }),
+                "expected overflow notice at slot {i}: {res:?}"
+            );
+        }
+    }
+    let after = mailbox.try_claim_batch(SESSION, MAX_PENDING, now).unwrap();
+    assert!(after
+        .iter()
+        .any(|c| c.claim.text.contains("waylode_agent_inbox")));
 }

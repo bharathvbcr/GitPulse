@@ -854,6 +854,43 @@ fn only_the_claude_detector_decides_whether_a_scratchpad_is_finished() {
     );
 }
 
+/// The cleaner deletes, and deleting is not Git or a read (spec 004 T-52): an
+/// inert repository, which git answers questions in without approval, is kept
+/// and counted as unexamined, never offered as a candidate. Ignored build
+/// output inside a repository nobody approved is not the cleaner's to remove.
+#[test]
+fn an_inert_repository_is_kept_not_offered_for_deletion() {
+    let (_temp, root) = temp_root();
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    crate::engine::git_cli::git_global(&["init", "-q", repo.to_str().unwrap()]).unwrap();
+    assert_eq!(
+        crate::repository_trust::inspect(repo.to_str().unwrap())
+            .unwrap()
+            .scope,
+        crate::repository_trust::TrustScope::Inert,
+        "the fixture must be inert, or this test measures nothing"
+    );
+    fs::write(
+        repo.join(".git/info/exclude"),
+        ".gitpulse/scratch/target-a/\n",
+    )
+    .unwrap();
+    cargo_target(&repo.join(".gitpulse/scratch/target-a"), 30);
+    let scan = run(&nobody(), &idle, |ctx| scan_repository(&repo, ctx, false));
+    assert!(scan.candidates.is_empty(), "{:?}", scan.candidates);
+    let kept = kept_reason(&scan, "target-a");
+    assert!(kept.reason.starts_with(COULD_NOT_CHECK), "{}", kept.reason);
+    assert!(kept.reason.contains("not approved"), "{}", kept.reason);
+    assert_eq!(scan.unexamined, 1);
+    assert!(!scan.complete);
+
+    // Approved, the same folder is a candidate: the refusal is about approval.
+    crate::test_support::trust_repo(&repo);
+    let approved = run(&nobody(), &idle, |ctx| scan_repository(&repo, ctx, false));
+    assert_eq!(approved.candidates.len(), 1, "{:?}", approved.candidates);
+}
+
 /// A check git could not answer is not "git does not ignore it". The same
 /// repository, untrusted, is kept as one that could not be checked, counts as
 /// unexamined and leaves the scan incomplete.
@@ -863,7 +900,9 @@ fn a_git_question_that_could_not_run_is_unexamined_not_an_answer() {
     let repo = root.join("repo");
     fs::create_dir_all(&repo).unwrap();
     crate::engine::git_cli::git_global(&["init", "-q", repo.to_str().unwrap()]).unwrap();
-    // Not trusted: git refuses to run in it.
+    // Not trusted: git refuses to run in it. (A plain `git init` is inert and
+    // git would run, so the repository names a program.)
+    crate::test_support::name_a_program(&repo);
     fs::write(
         repo.join(".git/info/exclude"),
         ".gitpulse/scratch/target-a/\n",
@@ -2477,4 +2516,165 @@ fn zero_retention_admits_recent_idle_scratch_but_still_refuses_future_dates_and_
         assert_no_removal(&reclaimed.unwrap_err());
         assert!(recent.exists());
     }
+}
+
+#[test]
+fn a_scratch_target_whose_owner_worktree_is_gone_says_so_and_is_still_offered() {
+    let (_temp, root) = temp_root();
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    crate::engine::git_cli::git_global(&["init", "-q", repo.to_str().unwrap()]).unwrap();
+    crate::test_support::trust_repo(&repo);
+    fs::write(repo.join(".git/info/exclude"), ".gitpulse/scratch/\n").unwrap();
+    let live_worktree = root.join("live-worktree");
+    fs::create_dir_all(&live_worktree).unwrap();
+    let marker = |worktree: &Path| OwnerMarker {
+        worktree: worktree.to_string_lossy().into_owned(),
+        branch: Some("fix/x".into()),
+        session_id: Some("session-x".into()),
+        pid: 4242,
+        created_at: 1_700_000_000,
+    };
+    for (name, owner) in [
+        ("target-gone", marker(&root.join("deleted-worktree"))),
+        ("target-live", marker(&live_worktree)),
+    ] {
+        let target = repo.join(".gitpulse/scratch").join(name);
+        cargo_target(&target, 1);
+        assert!(write_owner_marker(&target, &owner).unwrap());
+        age(&target, 30);
+    }
+    cargo_target(&repo.join(".gitpulse/scratch/target-unmarked"), 30);
+
+    let scan = run(&nobody(), &idle, |ctx| scan_repository(&repo, ctx, false));
+    let evidence_of = |name: &str| {
+        scan.candidates
+            .iter()
+            .find(|c| c.path.ends_with(name))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{name} is still offered: {:?} / {:?}",
+                    scan.candidates, scan.kept
+                )
+            })
+            .evidence
+            .join(" | ")
+    };
+    let gone = evidence_of("target-gone");
+    assert!(gone.contains("owner_worktree_gone=true"), "{gone}");
+    assert!(gone.contains("deleted-worktree"), "{gone}");
+    assert!(!evidence_of("target-live").contains("owner_worktree_gone"));
+    assert!(!evidence_of("target-unmarked").contains("owner_worktree_gone"));
+    assert_eq!(
+        scan.candidates.len(),
+        3,
+        "the marker changes nothing about what is offered"
+    );
+}
+
+#[test]
+fn the_owner_marker_is_written_once_and_a_malformed_one_claims_nothing() {
+    let (_temp, root) = temp_root();
+    let target = root.join("target-x");
+    cargo_target(&target, 30);
+    let first = OwnerMarker {
+        worktree: root.join("w1").to_string_lossy().into_owned(),
+        branch: None,
+        session_id: None,
+        pid: 1,
+        created_at: 1,
+    };
+    assert!(write_owner_marker(&target, &first).unwrap());
+    let second = OwnerMarker {
+        pid: 2,
+        ..first.clone()
+    };
+    assert!(
+        !write_owner_marker(&target, &second).unwrap(),
+        "a marker for the same worktree is kept"
+    );
+    let read: OwnerMarker =
+        serde_json::from_slice(&fs::read(target.join(OWNER_MARKER)).unwrap()).unwrap();
+    assert_eq!(read, first);
+
+    fs::write(target.join(OWNER_MARKER), "not json").unwrap();
+    assert_eq!(owner_evidence(&target), None);
+    fs::write(
+        target.join(OWNER_MARKER),
+        r#"{"worktree":"relative/path","branch":null,"session_id":null,"pid":1,"created_at":1}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        owner_evidence(&target),
+        None,
+        "a relative path is not a gone worktree"
+    );
+}
+
+#[test]
+fn a_build_from_another_worktree_takes_over_the_marker_and_the_target_is_no_longer_reported_gone() {
+    let (_temp, root) = temp_root();
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    crate::engine::git_cli::git_global(&["init", "-q", repo.to_str().unwrap()]).unwrap();
+    crate::test_support::trust_repo(&repo);
+    fs::write(repo.join(".git/info/exclude"), ".gitpulse/scratch/\n").unwrap();
+    let target = repo.join(".gitpulse/scratch/target-reused-label");
+    cargo_target(&target, 1);
+    let worktree_b = root.join("worktree-b");
+    fs::create_dir_all(&worktree_b).unwrap();
+    let marker = |worktree: &Path, pid| OwnerMarker {
+        worktree: worktree.to_string_lossy().into_owned(),
+        branch: None,
+        session_id: None,
+        pid,
+        created_at: 1,
+    };
+    // The first builder's worktree is deleted; a later worktree reuses the label.
+    assert!(write_owner_marker(&target, &marker(&root.join("worktree-a"), 1)).unwrap());
+    assert!(write_owner_marker(&target, &marker(&worktree_b, 2)).unwrap());
+    age(&target, 30);
+
+    let read: OwnerMarker =
+        serde_json::from_slice(&fs::read(target.join(OWNER_MARKER)).unwrap()).unwrap();
+    assert_eq!(read.worktree, worktree_b.to_string_lossy());
+    let scan = run(&nobody(), &idle, |ctx| scan_repository(&repo, ctx, false));
+    let evidence = scan
+        .candidates
+        .iter()
+        .find(|c| c.path.ends_with("target-reused-label"))
+        .unwrap_or_else(|| panic!("{:?} / {:?}", scan.candidates, scan.kept))
+        .evidence
+        .join(" | ");
+    assert!(!evidence.contains("owner_worktree_gone"), "{evidence}");
+}
+
+#[test]
+fn the_owner_marker_never_writes_through_a_symlink_planted_at_its_temporary_name() {
+    let (_temp, root) = temp_root();
+    let target = root.join("target-x");
+    cargo_target(&target, 30);
+    let outside = root.join("outside.txt");
+    fs::write(&outside, "keep").unwrap();
+    let pid = std::process::id();
+    for name in [
+        format!("{OWNER_MARKER}.{pid}.tmp"),
+        format!("{OWNER_MARKER}.{pid}.0.tmp"),
+    ] {
+        std::os::unix::fs::symlink(&outside, target.join(name)).unwrap();
+    }
+    let marker = OwnerMarker {
+        worktree: root.join("w").to_string_lossy().into_owned(),
+        branch: None,
+        session_id: None,
+        pid: 1,
+        created_at: 1,
+    };
+    assert!(write_owner_marker(&target, &marker).unwrap());
+    assert_eq!(
+        fs::read_to_string(&outside).unwrap(),
+        "keep",
+        "written through a symlink"
+    );
+    assert_eq!(read_owner_marker(&target), Some(marker));
 }

@@ -30,6 +30,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) const WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often the loop looks at the stamp. Far under the window, far over a poll.
 const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Most recent `evidence` rows retained in the profile store.
+pub(crate) const EVIDENCE_KEEP_ROWS: i64 = 5_000;
+/// Maximum `evidence` rows deleted in one retention pass so the write lock stays bounded.
+pub(crate) const EVIDENCE_PRUNE_LIMIT: i64 = 50_000;
+/// Minimum dead freelist pages before `retention` triggers a full `store.vacuum`
+/// (~4 MiB at SQLite's default 4 KiB page size).
+pub(crate) const VACUUM_MIN_FREE_PAGES: i64 = 1_024;
+/// Minimum freelist ratio (`free_pages / page_count`) that triggers `store.vacuum`.
+pub(crate) const VACUUM_MIN_FREE_RATIO_PCT: i64 = 30;
 
 /// What one call did. `Failed` is never folded into `Skipped`.
 #[derive(Debug, PartialEq)]
@@ -75,6 +84,182 @@ fn write_stamp(stamp: &Path, now: u64) -> std::io::Result<()> {
     std::fs::rename(&temp, stamp)
 }
 
+/// Verifies that the workbench schema version stored in `work_meta` (when the
+/// table exists) is supported by this build before retention reads or deletes
+/// any rows. Refuses both newer (`> WORKBENCH_SCHEMA`) and un-upgraded older
+/// (`< WORKBENCH_SCHEMA`) profiles so retention never mutates an incompatible
+/// schema or triggers an unbacked-up upgrade.
+fn verify_workbench_schema_compatible(conn: &rusqlite::Connection) -> Result<(), String> {
+    let has_work_meta: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("cannot inspect work_meta table: {e}"))?;
+    if !has_work_meta {
+        return Ok(());
+    }
+    let version: Option<i64> = match conn.query_row(
+        "SELECT version FROM work_meta WHERE id = 1",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(format!("cannot read work_meta version: {e}")),
+    };
+    let Some(version) = version else {
+        return Ok(());
+    };
+    if version > super::WORKBENCH_SCHEMA {
+        return Err(format!(
+            "profile workbench schema version {version} is newer than this build supports ({}); refusing retention",
+            super::WORKBENCH_SCHEMA
+        ));
+    }
+    if version < super::WORKBENCH_SCHEMA {
+        return Err(format!(
+            "profile workbench schema version {version} requires upgrade to {} before retention",
+            super::WORKBENCH_SCHEMA
+        ));
+    }
+    Ok(())
+}
+
+fn open_verified_profile_store(profile: &Path) -> Result<dc_store::Store, String> {
+    // Pre-check core (`schema_version`) and workbench (`work_meta.version`)
+    // schema compatibility strictly read-only BEFORE `Store::open_existing`
+    // runs `Store::prepare` (WAL / auto_vacuum / core DDL).
+    {
+        let ro = dc_store::Store::open_readonly(profile)
+            .map_err(|e| format!("cannot open profile for retention: {e}"))?;
+        verify_workbench_schema_compatible(ro.connection())?;
+    }
+    let mut store = dc_store::Store::open_existing(profile)
+        .map_err(|e| format!("cannot open profile for retention: {e}"))?;
+    store.refuse_workbench_upgrades();
+    verify_workbench_schema_compatible(store.connection())?;
+    Ok(store)
+}
+
+fn prune_evidence_rows_on_conn(
+    conn: &rusqlite::Connection,
+    keep_rows: i64,
+    limit: i64,
+) -> Result<(i64, i64, bool), String> {
+    let table_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("cannot check evidence table: {e}"))?;
+    if !table_exists {
+        return Ok((0, 0, false));
+    }
+    let total: i64 = conn
+        .query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))
+        .map_err(|e| format!("cannot count evidence rows: {e}"))?;
+    let eligible = total.saturating_sub(keep_rows.max(0));
+    if eligible <= 0 || limit <= 0 {
+        return Ok((0, 0, false));
+    }
+    let to_delete = eligible.min(limit);
+    let deleted = conn
+        .execute(
+            "DELETE FROM evidence WHERE id IN (SELECT id FROM evidence ORDER BY id ASC LIMIT ?1)",
+            [to_delete],
+        )
+        .map_err(|e| format!("cannot prune evidence rows: {e}"))? as i64;
+    Ok((deleted, eligible, eligible > deleted))
+}
+
+/// Prunes old rows from the `evidence` table in `profile`, retaining the newest
+/// `keep_rows` rows and deleting at most `limit` rows per pass so the write lock
+/// stays bounded. Returns `(deleted, eligible, truncated)`.
+#[cfg(test)]
+pub(crate) fn prune_evidence_rows(
+    profile: &Path,
+    keep_rows: i64,
+    limit: i64,
+) -> Result<(i64, i64, bool), String> {
+    let store = open_verified_profile_store(profile)?;
+    prune_evidence_rows_on_conn(store.connection(), keep_rows, limit)
+}
+
+fn freelist_needs_vacuum_on_conn(
+    conn: &rusqlite::Connection,
+) -> Result<(bool, i64, i64, i64), String> {
+    let page_count: i64 = conn
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .map_err(|e| format!("PRAGMA page_count failed: {e}"))?;
+    let free_pages: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .map_err(|e| format!("PRAGMA freelist_count failed: {e}"))?;
+    let auto_vacuum: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        .map_err(|e| format!("PRAGMA auto_vacuum failed: {e}"))?;
+    let needs = page_count > 0
+        && free_pages >= VACUUM_MIN_FREE_PAGES
+        && (free_pages.saturating_mul(100) / page_count >= VACUUM_MIN_FREE_RATIO_PCT
+            || auto_vacuum != 2);
+    Ok((needs, page_count, free_pages, auto_vacuum))
+}
+
+/// Measures SQLite's `(page_count, freelist_count, auto_vacuum)` for `profile`
+/// and returns whether `store.vacuum` should run to reclaim bloated pages.
+#[cfg(test)]
+pub(crate) fn freelist_needs_vacuum(profile: &Path) -> Result<(bool, i64, i64, i64), String> {
+    let store = dc_store::Store::open_readonly(profile)
+        .map_err(|e| format!("cannot open profile for freelist check: {e}"))?;
+    verify_workbench_schema_compatible(store.connection())?;
+    freelist_needs_vacuum_on_conn(store.connection())
+}
+
+/// Runs one full retention pass on `profile`:
+/// 1. Opens the profile via `dc-store` (`open_existing` + `refuse_workbench_upgrades`)
+///    and verifies core + workbench schema compatibility before any SQL runs.
+/// 2. Prunes aged `evidence` rows (keeping the newest [`EVIDENCE_KEEP_ROWS`]).
+/// 3. Runs `dc-store`'s `store.compact` (`receipts`, `events`, `revisions` + incremental vacuum).
+/// 4. Runs `store.vacuum` when dead freelist pages remain high (or `auto_vacuum != INCREMENTAL`),
+///    preventing multi-gigabyte freelist bloat.
+pub(crate) fn compact_and_reclaim(profile: &Path) -> Result<Value, String> {
+    let store = open_verified_profile_store(profile)?;
+    let (ev_deleted, ev_eligible, ev_truncated) =
+        prune_evidence_rows_on_conn(store.connection(), EVIDENCE_KEEP_ROWS, EVIDENCE_PRUNE_LIMIT)?;
+    let mut report = super::query(&store, "store.compact", "{}").map_err(|e| e.message)?;
+    if let Some(item) = report.get_mut("item").and_then(Value::as_object_mut) {
+        item.insert(
+            "evidence".to_string(),
+            serde_json::json!({
+                "deleted": ev_deleted,
+                "eligible": ev_eligible,
+                "truncated": ev_truncated,
+            }),
+        );
+    }
+    if let Ok((true, page_count, free_pages, auto_vacuum)) =
+        freelist_needs_vacuum_on_conn(store.connection())
+    {
+        match super::query(&store, "store.vacuum", "{}") {
+            Ok(vac) => {
+                if let Some(item) = report.get_mut("item").and_then(Value::as_object_mut) {
+                    item.insert("full_vacuum".to_string(), vac["item"].clone());
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    target: "workbench",
+                    "retention store.vacuum skipped/failed (pages={page_count}, free={free_pages}, auto_vacuum={auto_vacuum}): {}",
+                    err.message
+                );
+            }
+        }
+    }
+    Ok(report)
+}
+
 /// The numbers of one pass: what was deleted, what was eligible, and whether
 /// the pass stopped at its bound with more left.
 fn summary(report: &Value) -> Result<String, String> {
@@ -92,6 +277,22 @@ fn summary(report: &Value) -> Result<String, String> {
         parts.push(format!(
             "{table} deleted={deleted} eligible={eligible} truncated={truncated}"
         ));
+    }
+    if let Some(row) = item.get("evidence") {
+        if let (Some(deleted), Some(eligible), Some(truncated)) = (
+            row["deleted"].as_i64(),
+            row["eligible"].as_i64(),
+            row["truncated"].as_bool(),
+        ) {
+            parts.push(format!(
+                "evidence deleted={deleted} eligible={eligible} truncated={truncated}"
+            ));
+        }
+    }
+    if let Some(vac) = item.get("full_vacuum") {
+        if let Some(outcome) = vac["outcome"].as_str() {
+            parts.push(format!("vacuum={outcome}"));
+        }
     }
     Ok(parts.join("; "))
 }
@@ -207,9 +408,9 @@ impl Retention {
         if let Err(error) =
             crate::supervisor::spawn_once("workbench-retention", "workbench retention", move || {
                 let outcome = run_once(&profile, &running, now_secs(), || {
-                    host.check_open().map_err(|e| e.message)?;
-                    let store = dc_store::Store::open(&profile).map_err(|e| e.to_string())?;
-                    super::query(&store, "store.compact", "{}").map_err(|e| e.message)
+                    host.ensure_existing_profile_upgraded()
+                        .map_err(|e| e.message)?;
+                    compact_and_reclaim(&profile)
                 });
                 log_outcome(&outcome);
             })

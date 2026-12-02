@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "waylode",
   "version": "0.2.0-beta.1",
-  "description": "Waylode control plane for agents: worktrees, collisions, ledger, provenance, in-process code intelligence, and the task board. It never runs git push, and the skills that change the default branch or the remote act only after you approve their plan.",
+  "description": "Waylode control plane and bidirectional A2A bridge for coding agents: worktrees, edit tracking, collision radar, ledger, provenance, in-process code intelligence, multi-agent terminal orchestration, peer messaging, and the task board. It never runs git push, and the skills that change the default branch or the remote act only after you approve their plan.",
   "author": {
     "name": "Waylode Team",
     "url": "https://gitpulse.vbcr.dev"
@@ -15,6 +15,9 @@
     "mcp",
     "worktrees",
     "code-intelligence",
-    "insights"
+    "insights",
+    "a2a",
+    "multi-agent",
+    "antigravity"
   ]
 }

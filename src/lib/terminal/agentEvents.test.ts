@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { get } from "svelte/store";
 import {
+  consumePendingChildSpawns,
   createAgentEventBus,
+  installChildSpawnListener,
+  pendingChildSpawns,
+  resetPendingChildSpawnsForTests,
   type TerminalAgentMetaPayload,
   type TerminalAgentTouchedFilePayload,
   type TerminalChildClosedPayload,
@@ -193,5 +198,88 @@ describe("dispatchTouchedFile", () => {
     expect(bus.dispatchTouchedFile({ id: "mavi:k", repo_path: "relative", path: "a", artifact: false })).toBe(false);
     stop();
     expect(seen).toEqual(["/r:src/a.ts"]);
+  });
+});
+
+describe("pendingChildSpawns boot listener", () => {
+  it("carries the split-grid sequence of a child and drops one that is not a positive integer", async () => {
+    resetPendingChildSpawnsForTests();
+    const harness = makeHarness();
+    const stop = await installChildSpawnListener(harness.listenFn);
+    const base = { parent_session_id: "p1", repo_path: "/repo/s", cwd: "/repo/s", shell: "/bin/zsh", launcher: "shell", split: true };
+    harness.emit("terminal-child-spawned", { ...base, id: "s1", split_grid_seq: 3 });
+    harness.emit("terminal-child-spawned", { ...base, id: "s2", split_grid_seq: -1 });
+    harness.emit("terminal-child-spawned", { ...base, id: "s3", split_grid_seq: "4" });
+    harness.emit("terminal-child-spawned", { ...base, id: "s4" });
+    harness.emit("terminal-child-spawned", { ...base, id: "s5", split_grid_seq: 1.5 });
+    harness.emit("terminal-child-spawned", { ...base, id: "s6", split_grid_seq: 0 });
+    const spawned = consumePendingChildSpawns("/repo/s", { caseInsensitive: false });
+    expect(spawned.map((item) => [item.id, item.split_grid_seq])).toEqual([
+      ["s1", 3],
+      ["s2", undefined],
+      ["s3", undefined],
+      ["s4", undefined],
+      ["s5", undefined],
+      ["s6", undefined],
+    ]);
+    stop();
+  });
+
+  it("buffers pre-mount child spawns per repo, deduplicates, prunes closes, and drains once", async () => {
+    resetPendingChildSpawnsForTests();
+    const harness = makeHarness();
+    const stop = await installChildSpawnListener(harness.listenFn);
+
+    harness.emit("terminal-child-spawned", {
+      id: "c1",
+      parent_session_id: "p1",
+      repo_path: "/repo/a",
+      cwd: "/repo/a",
+      shell: "/bin/zsh",
+      launcher: "agy",
+      name: "worker-1",
+      split: true,
+    });
+    harness.emit("terminal-child-spawned", {
+      id: "c1",
+      parent_session_id: "p1",
+      repo_path: "/repo/a",
+      cwd: "/repo/a",
+      shell: "/bin/zsh",
+      launcher: "agy",
+      name: "worker-1-updated",
+      split: true,
+    });
+    harness.emit("terminal-child-spawned", {
+      id: "c2",
+      parent_session_id: "p2",
+      repo_path: "/repo/b",
+      cwd: "/repo/b",
+      shell: "/bin/zsh",
+      launcher: "claude",
+      split: false,
+    });
+    harness.emit("terminal-child-spawned", {
+      id: "c3",
+      parent_session_id: "p1",
+      repo_path: "/repo/a",
+      cwd: "/repo/a",
+      shell: "/bin/zsh",
+      launcher: "agy",
+      split: false,
+    });
+    harness.emit("terminal-child-closed", {
+      id: "c3",
+      parent_session_id: "p1",
+      repo_path: "/repo/a",
+    });
+
+    const consumedA = consumePendingChildSpawns("/repo/a/", { caseInsensitive: false });
+    expect(consumedA.map((item) => [item.id, item.name])).toEqual([["c1", "worker-1-updated"]]);
+    expect(consumePendingChildSpawns("/repo/a", { caseInsensitive: false })).toEqual([]);
+    expect(get(pendingChildSpawns).map((item) => item.id)).toEqual(["c2"]);
+
+    stop();
+    resetPendingChildSpawnsForTests();
   });
 });

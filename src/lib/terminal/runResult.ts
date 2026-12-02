@@ -1,3 +1,4 @@
+import type { EffectiveIsolation } from "../isolation/types";
 import type { PolicyVerdict } from "../stores/harnessStore";
 
 /**
@@ -200,6 +201,8 @@ export interface TerminalSpawned {
   id: string;
   shell: string;
   cwd: string;
+  /** The isolation the session runs under; absent for a session started without any. */
+  isolation?: EffectiveIsolation;
 }
 
 /**
@@ -220,6 +223,8 @@ export interface TerminalListing {
   parent_session_id?: string;
   /** Live or user-named session title, when recorded by the host or durable ledger. */
   title?: string;
+  /** Optional parent-scoped alias assigned at orchestrated spawn/grant time. */
+  name?: string;
   /**
    * Milliseconds since its terminal last printed, when the host that holds the
    * PTY can say. Absent is unknown, never quiet.
@@ -227,6 +232,12 @@ export interface TerminalListing {
   quiet_ms?: number | null;
   /** Spared by batch closes, Stop children, agent closes and the load governor. Absent is not protected. */
   protected?: boolean;
+  /**
+   * The isolation the session runs under, as its spawn reported it. Absent for
+   * a session started without isolation, and from an older terminal host:
+   * absent claims nothing.
+   */
+  isolation?: EffectiveIsolation;
 }
 
 /**
@@ -236,6 +247,12 @@ export interface TerminalListing {
  */
 export interface TerminalContext {
   process: string | null;
+  /**
+   * Which agent CLI holds the foreground ("claude", "codex", "antigravity", ...),
+   * classified by the backend from its executable, or absent/null for anything
+   * else. `process` cannot say this: Claude Code runs as a version-named binary.
+   */
+  agent?: string | null;
   /** A job other than the session's own process holds the foreground. */
   busy: boolean | null;
   /** The shell has a job left under it, foreground or not (`cmd &`, a `^Z`'d editor). */

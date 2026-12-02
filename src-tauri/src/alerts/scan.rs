@@ -196,6 +196,8 @@ pub enum TelemetryEvent {
     Osc7501Clear,
     Osc7501Probe,
     LoopbackUrl(String),
+    /// Sticky DECSET/DECRST `?2004h` / `?2004l` bracketed paste mode state.
+    BracketedPasteMode(bool),
     /// An interactive agent dialog is waiting on the user (see
     /// [`Scanner::observe_prompt_line`]); `detail` is the command it names.
     AgentPrompt {
@@ -261,13 +263,33 @@ pub struct Scanner {
     /// A "Requesting permission for:" line was seen and its question has not
     /// been: the command lines collected so far, and how many lines passed.
     prompt_arm: Option<PromptArm>,
+    /// Bounded CSI parameter/intermediate accumulator (only used to detect
+    /// DECSET/DECRST `?2004h`/`?2004l` bracketed paste mode).
+    csi_buf: [u8; 16],
+    csi_len: u8,
 }
 
-/// Marker lines of agy's command permission dialog, as the CLI renders it
-/// (ANSI stripped): a request line, the command, the question, numbered options.
+/// Marker lines of agy's command permission / confirmation dialogs, as the CLI
+/// renders them (ANSI stripped): a request line, the command/action, the
+/// question, numbered options.
 const PROMPT_REQUEST: &str = "Requesting permission for:";
+const PROMPT_REQUEST_PREFIXES: [&str; 5] = [
+    PROMPT_REQUEST,
+    "Do you trust the files in this folder?",
+    "Trust this workspace",
+    "Allow tool call:",
+    "Confirm overwrite:",
+];
 const PROMPT_QUESTION: &str = "Run this command?";
 const PROMPT_OPTION: &str = "1. Yes, run command";
+const PROMPT_CONFIRM_PREFIXES: [&str; 6] = [
+    PROMPT_QUESTION,
+    PROMPT_OPTION,
+    "1. Yes,",
+    "1. Allow",
+    "Allow once",
+    "Yes, I trust this folder",
+];
 /// Lines between the request and its question before the request is dropped.
 const MAX_PROMPT_LINES: u8 = 16;
 /// Bytes of command text kept for a prompt's detail.
@@ -302,6 +324,8 @@ impl Scanner {
             last_osc_title: None,
             agent_prompts: true,
             prompt_arm: None,
+            csi_buf: [0; 16],
+            csi_len: 0,
         }
     }
 
@@ -324,9 +348,17 @@ impl Scanner {
         }
         let line = String::from_utf8_lossy(&self.line_buf);
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix(PROMPT_REQUEST) {
+        if let Some(rest) = PROMPT_REQUEST_PREFIXES
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+        {
             let mut arm = PromptArm::default();
-            push_prompt_detail(&mut arm.detail, rest.trim());
+            let detail = if line.starts_with(PROMPT_REQUEST) {
+                rest.trim()
+            } else {
+                line
+            };
+            push_prompt_detail(&mut arm.detail, detail);
             self.prompt_arm = Some(arm);
             return;
         }
@@ -334,7 +366,10 @@ impl Scanner {
             return;
         };
         let option = line.trim_start_matches('>').trim_start();
-        if line == PROMPT_QUESTION || option.starts_with(PROMPT_OPTION) {
+        if PROMPT_CONFIRM_PREFIXES
+            .iter()
+            .any(|p| line == *p || option.starts_with(p))
+        {
             let detail = std::mem::take(&mut arm.detail);
             self.prompt_arm = None;
             self.record_telemetry(TelemetryEvent::AgentPrompt { detail });
@@ -458,7 +493,10 @@ impl Scanner {
                     self.payload.clear();
                     self.overflowed = false;
                 }
-                b'[' => self.state = State::Csi,
+                b'[' => {
+                    self.state = State::Csi;
+                    self.csi_len = 0;
+                }
                 // DCS, SOS, PM, APC: string sequences whose payload may contain
                 // anything, including bytes that would otherwise read as a bell.
                 b'P' | b'X' | b'^' | b'_' => self.state = State::Ignored,
@@ -470,7 +508,24 @@ impl Scanner {
                 // Parameter and intermediate bytes are 0x20-0x3F; a final byte
                 // in 0x40-0x7E ends the sequence.
                 if (0x40..=0x7e).contains(&byte) {
+                    let len = usize::from(self.csi_len);
+                    if len <= self.csi_buf.len() && &self.csi_buf[..len] == b"?2004" {
+                        if byte == b'h' {
+                            self.record_telemetry(TelemetryEvent::BracketedPasteMode(true));
+                        } else if byte == b'l' {
+                            self.record_telemetry(TelemetryEvent::BracketedPasteMode(false));
+                        }
+                    }
+                    self.csi_len = 0;
                     self.state = State::Ground;
+                } else {
+                    let idx = usize::from(self.csi_len);
+                    if idx < self.csi_buf.len() {
+                        self.csi_buf[idx] = byte;
+                        self.csi_len += 1;
+                    } else {
+                        self.csi_len = u8::MAX;
+                    }
                 }
             }
             State::OscIdent => match byte {
@@ -847,6 +902,9 @@ fn osc7(payload: &[u8]) -> Option<String> {
     let raw = std::str::from_utf8(payload).ok()?.trim();
     let rest = raw.strip_prefix("file://")?;
     let slash = rest.find('/')?;
+    if !osc7_host_is_local(&rest[..slash]) {
+        return None;
+    }
     let encoded = &rest[slash..];
     let decoded = percent_decode(encoded)?;
     if decoded.is_empty() || decoded.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
@@ -869,6 +927,134 @@ fn osc7(payload: &[u8]) -> Option<String> {
         normalized
     };
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Whether the authority of an `OSC 7` `file://` URI names this machine.
+///
+/// A shell on a remote host reports its own hostname, so its cwd is not a
+/// local path and must not become one. Local means empty, `localhost`, or this
+/// machine's own name (also its short form and `<short>.local`), compared
+/// ASCII case-insensitively. Userinfo (`user@host`) and ports never match.
+/// When the machine's name cannot be read only empty and `localhost` are
+/// local: an unknown host is treated as foreign.
+///
+/// The names are cached, but a miss reads the hostname again before calling
+/// the host foreign: macOS can rename the machine when the network changes,
+/// and a shell started after that reports the new name. Every name this
+/// machine has had while the app ran stays local: a shell started before the
+/// rename keeps reporting the name it started under, and it is still a shell
+/// on this machine.
+fn osc7_host_is_local(host: &str) -> bool {
+    let mut cached = SEEN_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    host_is_local_with(host, &mut cached, || host_names_from(local_hostname()))
+}
+
+/// Every name this machine has had since the app started, newest last.
+static SEEN_NAMES: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+/// How many names [`SEEN_NAMES`] keeps. Each rename adds up to three (the
+/// name, its short form and `<short>.local`), so this covers several renames
+/// in one run; past it the oldest names go first, never the current ones.
+const MAX_SEEN_NAMES: usize = 24;
+
+/// Adds `fresh`, the names read just now, to the remembered ones. They move to
+/// the end, so trimming to [`MAX_SEEN_NAMES`] drops only names the machine no
+/// longer has.
+fn remember_names(cached: &mut Option<Vec<String>>, fresh: Vec<String>) {
+    let names = cached.get_or_insert_with(Vec::new);
+    names.retain(|name| !fresh.contains(name));
+    names.extend(fresh);
+    if names.len() > MAX_SEEN_NAMES {
+        let excess = names.len() - MAX_SEEN_NAMES;
+        names.drain(..excess);
+    }
+}
+
+/// [`osc7_host_is_local`] with the cache and the hostname reader given, so a
+/// rename can be driven in a test. `read` runs on first use and on each miss.
+fn host_is_local_with(
+    host: &str,
+    cached: &mut Option<Vec<String>>,
+    read: impl Fn() -> Vec<String>,
+) -> bool {
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() || host == "localhost" {
+        return true;
+    }
+    if cached.is_none() {
+        remember_names(cached, read());
+    }
+    if cached.as_ref().is_some_and(|names| names.contains(&host)) {
+        return true;
+    }
+    remember_names(cached, read());
+    cached.as_ref().is_some_and(|names| names.contains(&host))
+}
+
+/// This machine's own names as the OSC 7 check compares them (its hostname,
+/// the short form and `<short>.local`, lowercased), read fresh on each call
+/// and added to every name it has had since the app started ([`SEEN_NAMES`]).
+/// Empty when the hostname has never been readable, which leaves only an empty
+/// host and `localhost` local, as [`osc7_host_is_local`] does. The terminal
+/// frontend asks for these (`cmd_terminal_local_hostnames`), so its OSC 7
+/// parser and this scanner hold one definition of "this machine".
+pub(crate) fn local_host_names() -> Vec<String> {
+    let mut cached = SEEN_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    local_host_names_with(&mut cached, host_names_from(local_hostname()))
+}
+
+/// [`local_host_names`] with the cache and the fresh read given.
+fn local_host_names_with(cached: &mut Option<Vec<String>>, fresh: Vec<String>) -> Vec<String> {
+    remember_names(cached, fresh);
+    let mut names = cached.clone().unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// This machine's own name, its short form and `<short>.local`, lowercased.
+fn host_names_from(own: Option<String>) -> Vec<String> {
+    let Some(own) = own else {
+        return Vec::new();
+    };
+    let own = own.trim().trim_end_matches('.').to_ascii_lowercase();
+    if own.is_empty() {
+        return Vec::new();
+    }
+    let short = own.split('.').next().unwrap_or(&own).to_owned();
+    let mut names = vec![format!("{short}.local"), short, own];
+    // Empty and `localhost` are local whatever the machine is called; a host
+    // literally named so adds nothing.
+    names.retain(|name| !name.is_empty() && name != "localhost");
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[cfg(unix)]
+fn local_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a live, writable 256-byte buffer and the length passed
+    // is its size; `gethostname` writes at most that many bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    // A truncated name is not NUL-terminated; take what was written.
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec())
+        .ok()
+        .filter(|name| !name.is_empty())
+}
+
+#[cfg(not(unix))]
+fn local_hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|name| !name.is_empty())
 }
 
 fn percent_decode(input: &str) -> Option<String> {
@@ -1359,9 +1545,152 @@ mod tests {
     }
 
     #[test]
+    fn osc7_with_a_foreign_host_is_ignored() {
+        let cwd_of = |payload: &str| {
+            let mut scanner = Scanner::new();
+            scanner.feed(format!("\x1b]7;{payload}\x07").as_bytes());
+            scanner.drain_telemetry()
+        };
+        let none: Vec<TelemetryEvent> = Vec::new();
+        // A remote shell reports its own hostname; its path is not a local one.
+        assert_eq!(cwd_of("file://build-box.example.com/home/ci/repo"), none);
+        assert_eq!(cwd_of("file://localhost.evil.example/Users/dev/repo"), none);
+        assert_eq!(cwd_of("file://user@localhost/Users/dev/repo"), none);
+        // A `.local` (mDNS) name is foreign unless it is this machine's own.
+        assert_eq!(
+            cwd_of("file://not-this-mac-7f3a.local/Users/dev/repo"),
+            none
+        );
+        assert_eq!(cwd_of("file://localhost:22/Users/dev/repo"), none);
+        // Empty, localhost (any case) and this machine's own hostname are local.
+        let local = vec![TelemetryEvent::Osc7Cwd("/Users/dev/repo".into())];
+        assert_eq!(cwd_of("file:///Users/dev/repo"), local);
+        assert_eq!(cwd_of("file://localhost/Users/dev/repo"), local);
+        assert_eq!(cwd_of("file://LOCALHOST/Users/dev/repo"), local);
+        if let Some(own) = local_hostname() {
+            let short = own.split('.').next().unwrap().to_owned();
+            assert_eq!(cwd_of(&format!("file://{own}/Users/dev/repo")), local);
+            assert_eq!(
+                cwd_of(&format!("file://{}/Users/dev/repo", own.to_uppercase())),
+                local
+            );
+            assert_eq!(cwd_of(&format!("file://{short}/Users/dev/repo")), local);
+            assert_eq!(
+                cwd_of(&format!("file://{short}.local/Users/dev/repo")),
+                local
+            );
+            // Own name with a different domain suffix is another machine.
+            assert_eq!(
+                cwd_of(&format!("file://{short}.evil.example/Users/dev/repo")),
+                none
+            );
+        }
+    }
+
+    #[test]
+    fn local_host_names_are_the_names_the_scanner_accepts() {
+        let names = local_host_names();
+        assert_eq!(names.is_empty(), local_hostname().is_none());
+        for name in &names {
+            assert_eq!(name, &name.to_ascii_lowercase());
+            assert!(
+                osc7_host_is_local(name),
+                "{name} is in the list but the scanner calls it foreign"
+            );
+        }
+        assert!(!names.iter().any(|n| n.is_empty() || n == "localhost"));
+        // A machine named "localhost" adds only its `.local` form.
+        assert_eq!(
+            host_names_from(Some("LocalHost".into())),
+            vec!["localhost.local".to_string()]
+        );
+    }
+
+    #[test]
+    fn osc7_host_rereads_the_hostname_after_a_rename() {
+        use std::cell::{Cell, RefCell};
+        // The machine was "old-mac" when the cache filled, and is "new-mac" now.
+        let current = RefCell::new(Some("old-mac.example".to_owned()));
+        let reads = Cell::new(0u32);
+        let read = || {
+            reads.set(reads.get() + 1);
+            host_names_from(current.borrow().clone())
+        };
+        let mut cached = None;
+        assert!(host_is_local_with("OLD-MAC", &mut cached, read));
+        assert_eq!(reads.get(), 1, "the first look fills the cache");
+        assert!(host_is_local_with("old-mac.local", &mut cached, read));
+        assert_eq!(reads.get(), 1, "a cached name is not read again");
+
+        *current.borrow_mut() = Some("new-mac.example".to_owned());
+        assert!(
+            host_is_local_with("new-mac", &mut cached, read),
+            "a shell started after the rename reports the new name, which is still this machine"
+        );
+        assert_eq!(reads.get(), 2, "a miss reads the hostname once more");
+        assert!(host_is_local_with("new-mac.example", &mut cached, read));
+        assert_eq!(reads.get(), 2, "the refreshed names are cached");
+        assert!(
+            host_is_local_with("old-mac", &mut cached, read),
+            "a shell started before the rename still reports the old name, and is still here"
+        );
+        assert_eq!(reads.get(), 2, "the old name is remembered, not re-read");
+        assert!(!host_is_local_with(
+            "build-box.example.com",
+            &mut cached,
+            read
+        ));
+        // Still local whatever the reader says.
+        assert!(host_is_local_with("", &mut cached, read));
+        assert!(host_is_local_with("LocalHost", &mut cached, read));
+        // An unreadable hostname leaves only empty and localhost local.
+        *current.borrow_mut() = None;
+        let mut empty = None;
+        assert!(!host_is_local_with("new-mac", &mut empty, read));
+    }
+
+    /// The frontend's list is the scanner's list: every name seen, current
+    /// ones included, and a long run of renames trims only the oldest.
+    #[test]
+    fn remembered_host_names_keep_the_current_ones_and_drop_the_oldest() {
+        let mut cached = None;
+        let first = local_host_names_with(
+            &mut cached,
+            host_names_from(Some("old-mac.example".to_owned())),
+        );
+        assert_eq!(first, ["old-mac", "old-mac.example", "old-mac.local"]);
+        let both = local_host_names_with(&mut cached, host_names_from(Some("new-mac".to_owned())));
+        assert!(both.contains(&"old-mac".to_owned()), "{both:?}");
+        assert!(both.contains(&"new-mac.local".to_owned()), "{both:?}");
+        // An unreadable hostname adds nothing and forgets nothing.
+        let same = local_host_names_with(&mut cached, Vec::new());
+        assert_eq!(same, both);
+
+        for rename in 0..20 {
+            remember_names(
+                &mut cached,
+                host_names_from(Some(format!("mac-{rename}.example"))),
+            );
+        }
+        let names = cached.clone().unwrap_or_default();
+        assert_eq!(names.len(), MAX_SEEN_NAMES);
+        assert!(!names.contains(&"old-mac".to_owned()), "{names:?}");
+        for current in ["mac-19", "mac-19.example", "mac-19.local"] {
+            assert!(names.contains(&current.to_owned()), "{names:?}");
+        }
+        // Re-reading a name already held moves it to the newest end, so it is
+        // not the one trimmed next.
+        remember_names(&mut cached, vec!["mac-12".to_owned()]);
+        assert_eq!(
+            cached.as_ref().and_then(|n| n.last()).map(String::as_str),
+            Some("mac-12")
+        );
+    }
+
+    #[test]
     fn telemetry_osc7_osc133_osc7501_and_loopback_urls_survive_byte_splits() {
         let stream = concat!(
-            "\x1b]7;file://macbook.local/Users/dev/my%20repo/src-tauri\x07",
+            "\x1b]7;file://localhost/Users/dev/my%20repo/src-tauri\x07",
             "\x1b]133;A\x07$ cargo run\r\n",
             "\x1b]133;C\x07",
             "  ➜  Local:   \x1b[36mhttp://localhost:5173/\x1b[39m\r\n",

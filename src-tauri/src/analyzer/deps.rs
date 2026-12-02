@@ -26,7 +26,6 @@ use crate::engine::process::{
     capture_command_scrubbed, capture_command_with_env, classify_tool_probe, is_timed_out,
     resolve_spawn_program_in, CapturedOutput, PathSource, ToolProbe,
 };
-#[allow(unused_imports)]
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

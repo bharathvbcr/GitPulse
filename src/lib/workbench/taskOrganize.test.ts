@@ -8,14 +8,12 @@ import {
   collectFacetOptions,
   dayStartSec,
   dueInRange,
-  dueInputValue,
   dueState,
   emptyFacet,
   enhanceableFields,
   facetActive,
   hiddenTaskDetails,
   normalizePriority,
-  parseDueInput,
   partitionLanes,
   priorityLabel,
   applyOrganizedPriority,
@@ -123,17 +121,6 @@ describe("hidden details and enhance gate", () => {
     const emptyish = hiddenTaskDetails({ ...task, owner: null, severity: null }, () => undefined);
     expect(visibleHiddenDetails(emptyish, false).every((row) => !row.empty)).toBe(true);
     expect(visibleHiddenDetails(emptyish, true).length).toBe(emptyish.length);
-  });
-
-  it("round-trips due dates and refuses hostile datetime-local values", () => {
-    expect(parseDueInput("")).toBeNull();
-    expect(parseDueInput("not-a-date")).toBeNull();
-    expect(parseDueInput("x".repeat(40))).toBeNull();
-    const parsed = parseDueInput("2026-09-09T15:30");
-    expect(parsed).toBeGreaterThan(0);
-    expect(dueInputValue(parsed).startsWith("2026-09-09T15:30")).toBe(true);
-    expect(dueInputValue(null)).toBe("");
-    expect(dueInputValue(-1)).toBe("");
   });
 
   it("will not start an enhancement when Manvi or fields are unavailable", () => {

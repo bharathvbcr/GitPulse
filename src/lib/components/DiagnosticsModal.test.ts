@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import DiagnosticsModal, {
   classifyBackendDiagnostics,
@@ -12,6 +12,16 @@ import DiagnosticsModal, {
 } from "./DiagnosticsModal.svelte";
 import { diagnostics, formatDiagnosticReport, groupDiagnostics } from "../diagnostics/diagnostics";
 import { withBackendLogSection } from "../diagnostics/report";
+
+const logCommands = vi.hoisted(() => ({
+  readLogFiles: vi.fn(),
+  revealLogFolder: vi.fn(),
+  setDetailedLogging: vi.fn(),
+}));
+vi.mock("../diagnostics/logFiles", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../diagnostics/logFiles")>()),
+  ...logCommands,
+}));
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "DiagnosticsModal.svelte"), "utf8");
@@ -315,5 +325,41 @@ describe("DiagnosticsModal selective copying", () => {
     expect(source).toContain('"Copy full report"');
     expect(source).toContain("formatDiagnosticReport(entriesToCopy, new Date(), APP_VERSION)");
     expect(source).toContain("formatDiagnosticReport(group.entries, new Date(), APP_VERSION)");
+  });
+});
+
+describe("DiagnosticsModal log files section", () => {
+  it("is a collapsed disclosure that reads nothing until it is opened", () => {
+    diagnostics.clear();
+    const { body } = render(DiagnosticsModal, { props: { isOpen: true } });
+    const start = body.indexOf("data-log-files");
+    expect(start).toBeGreaterThan(-1);
+    const tag = body.slice(body.lastIndexOf("<details", start), body.indexOf(">", start) + 1);
+    expect(tag).not.toMatch(/\sopen[\s=>]/);
+    expect(body).toContain(">Log files</summary>");
+    expect(logCommands.readLogFiles).not.toHaveBeenCalled();
+    expect(logCommands.revealLogFolder).not.toHaveBeenCalled();
+    expect(logCommands.setDetailedLogging).not.toHaveBeenCalled();
+  });
+
+  it("offers every log action by name, and the detailed switch says it lasts until restart", () => {
+    const { body } = render(DiagnosticsModal, { props: { isOpen: true } });
+    for (const label of ["Open logs folder", "Copy folder path", "Copy recent log", "Report an issue"]) {
+      expect(body).toContain(`<span>${label}</span>`);
+    }
+    // The switch only renders once the report has loaded; its wording is fixed in the template.
+    expect(source).toContain('label="Detailed logging until restart"');
+  });
+
+  it("opens the issue page through the caller's callback, never a URL of its own", () => {
+    expect(source).toContain("onReportIssue?.()");
+    expect(source).not.toContain("issues/new");
+    expect(source).not.toContain("https://");
+  });
+
+  it("loads on toggle and resets when the dialog closes", () => {
+    expect(source).toContain("ontoggle={onLogsToggle}");
+    expect(source).toContain("if (logsOpen && !logFiles && !logFilesLoading) void loadLogFiles();");
+    expect(source).toMatch(/logsOpen = false;\s+logFiles = null;/);
   });
 });

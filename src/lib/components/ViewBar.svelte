@@ -25,6 +25,8 @@
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { focusModeStore } from "../stores/focusModeStore";
+  import { hostPlatform } from "../stores/platformStore";
+  import { shortcutTextLabel } from "../ui/platformCopy";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { headerAgentPlane } from "../agents/headerPlane";
   import { plural } from "../agents/plane";
@@ -165,6 +167,8 @@
   bind:this={bar}
   aria-label="Views"
   data-viewbar
+  data-waylode-moddable="true"
+  data-waylode-region="viewbar"
   data-tauri-drag-region
   class="@container gp-glass gp-repo-tabs relative flex h-9 shrink-0 items-center text-xs select-none"
   style:z-index={LAYERS.STICKY}
@@ -258,8 +262,8 @@
       data-testid="agent-focus-toggle"
       aria-pressed={$focusModeStore.active}
       title={$focusModeStore.active
-        ? "Exit Agent Focus mode and restore hidden views (⌘⇧Z)"
-        : "Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (⌘⇧Z)"}
+        ? `Exit Agent Focus mode and restore hidden views (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
+        : `Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
       onclick={() => focusModeStore.toggle()}
     >
       <Focus size={12} aria-hidden="true" />

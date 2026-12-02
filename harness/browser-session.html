@@ -14,8 +14,329 @@ import { adoptOutput } from "./tauriMocks";
   const params = new URLSearchParams(location.search);
   const calls = [];
   const spawns = [];
+  const terminalWrites = [];
   const errors = [];
   let openFails = null;
+  const fixturePng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const makeMockPick = (args) => {
+    const x = Number(args?.x ?? 120);
+    const y = Number(args?.y ?? 120);
+    const vw = Number(args?.viewportWidth ?? 800);
+    const vh = Number(args?.viewportHeight ?? 480);
+    const stackIndex = Number(args?.stackIndex ?? 0);
+    const ancestorDepth = Number(args?.ancestorDepth ?? 0);
+    const reqSelector = typeof args?.selector === "string" ? args.selector.trim() : "";
+    const reqQuery = typeof args?.query === "string" ? args.query.trim() : "";
+
+    const btnNode = {
+      selector: "button#deploy.cta.primary",
+      short_selector: "button#deploy",
+      tag: "button",
+      id: "deploy",
+      classes: ["cta", "primary"],
+      test_id: "deploy-btn",
+      role: "button",
+      text: "Deploy now",
+      rect: { x: 80, y: 120, width: 120, height: 36 },
+      in_shadow_dom: false,
+      shadow_host: "",
+      in_iframe: false,
+      frame_url: "",
+      pointer_events_none: false,
+    };
+    const cardNode = {
+      selector: "div.card.hero",
+      short_selector: "div.card.hero",
+      tag: "div",
+      id: "",
+      classes: ["card", "hero"],
+      test_id: "hero-card",
+      role: "region",
+      text: "Release pipeline",
+      rect: { x: 40, y: 80, width: 320, height: 180 },
+      in_shadow_dom: false,
+      shadow_host: "",
+      in_iframe: false,
+      frame_url: "",
+      pointer_events_none: false,
+    };
+    const mainNode = {
+      selector: "main#app",
+      short_selector: "main#app",
+      tag: "main",
+      id: "app",
+      classes: [],
+      test_id: "",
+      role: "main",
+      text: "",
+      rect: { x: 0, y: 0, width: vw, height: vh },
+      in_shadow_dom: false,
+      shadow_host: "",
+      in_iframe: false,
+      frame_url: "",
+      pointer_events_none: false,
+    };
+    const childIconNode = {
+      selector: "button#deploy > svg > path.icon",
+      short_selector: "path.icon",
+      tag: "path",
+      id: "",
+      classes: ["icon"],
+      test_id: "",
+      role: "",
+      text: "",
+      rect: { x: 92, y: 130, width: 14, height: 14 },
+      in_shadow_dom: false,
+      shadow_host: "",
+      in_iframe: false,
+      frame_url: "",
+      pointer_events_none: true,
+    };
+    const childLabelNode = {
+      selector: "button#deploy > span.btn-label",
+      short_selector: "span.btn-label",
+      tag: "span",
+      id: "",
+      classes: ["btn-label"],
+      test_id: "",
+      role: "",
+      text: "Deploy now",
+      rect: { x: 110, y: 128, width: 76, height: 18 },
+      in_shadow_dom: false,
+      shadow_host: "",
+      in_iframe: false,
+      frame_url: "",
+      pointer_events_none: false,
+    };
+    const siblingBadgeNode = {
+      selector: "span.badge-next",
+      short_selector: "span.badge-next",
+      tag: "span",
+      id: "",
+      classes: ["badge-next"],
+      test_id: "deploy-status",
+      role: "status",
+      text: "Ready",
+      rect: { x: 212, y: 126, width: 56, height: 22 },
+      in_shadow_dom: false,
+      shadow_host: "",
+      in_iframe: false,
+      frame_url: "",
+      pointer_events_none: false,
+    };
+    const footerSaveNode = {
+      selector: "footer button#footer-save",
+      short_selector: "button#footer-save",
+      tag: "button",
+      id: "footer-save",
+      classes: [],
+      test_id: "footer-save-btn",
+      role: "button",
+      text: "Save changes",
+      rect: { x: 80, y: 370, width: 140, height: 36 },
+      in_shadow_dom: false,
+      shadow_host: "",
+      in_iframe: false,
+      frame_url: "",
+      pointer_events_none: false,
+    };
+    const searchInputNode = {
+      selector: "input#search-box.field",
+      short_selector: "input#search-box",
+      tag: "input",
+      id: "search-box",
+      classes: ["field"],
+      test_id: "search-input",
+      role: "searchbox",
+      text: "",
+      rect: { x: 440, y: 140, width: 180, height: 32 },
+      in_shadow_dom: false,
+      shadow_host: "",
+      in_iframe: false,
+      frame_url: "",
+      pointer_events_none: false,
+    };
+
+    const buildPick = (active, opts = {}) => ({
+      selector: active.selector,
+      short_selector: active.short_selector,
+      tag: active.tag,
+      id: active.id,
+      classes: active.classes,
+      text: active.text,
+      url: "http://localhost:4000/x",
+      rect: active.rect,
+      viewport_width: vw,
+      viewport_height: vh,
+      test_id: active.test_id,
+      role: active.role,
+      accessible_name: active.text || active.short_selector,
+      attributes: [
+        { name: "type", value: active.tag === "input" ? "search" : "button" },
+        { name: "data-testid", value: active.test_id || "none" },
+      ],
+      box_model: {
+        margin: { top: 8, right: 12, bottom: 8, left: 12 },
+        border: { top: 1, right: 1, bottom: 1, left: 1 },
+        padding: { top: 6, right: 14, bottom: 6, left: 14 },
+      },
+      styles: {
+        display: "inline-flex",
+        position: "relative",
+        color: "rgb(255, 255, 255)",
+        background_color: "rgb(59, 130, 246)",
+        font_family: "Inter, sans-serif",
+        font_size: "13px",
+        font_weight: "600",
+        line_height: "18px",
+        border_radius: "9999px",
+        border: "1px solid rgb(59, 130, 246)",
+        gap: "6px",
+        flex_direction: "row",
+        justify_content: "center",
+        align_items: "center",
+        grid_template_columns: "none",
+        overflow: "visible",
+        z_index: "auto",
+        opacity: "1",
+      },
+      html_snippet: `<${active.tag} id="${active.id}" data-testid="${active.test_id}">${active.text}</${active.tag}>`,
+      ancestors: opts.ancestors ?? [cardNode, mainNode],
+      stack: opts.stack ?? [active],
+      stack_index: opts.stackIndex ?? 0,
+      ancestor_depth: opts.ancestorDepth ?? ancestorDepth,
+      in_shadow_dom: Boolean(active.in_shadow_dom),
+      shadow_host: active.shadow_host ?? "",
+      in_iframe: Boolean(active.in_iframe),
+      frame_url: active.frame_url ?? "",
+      scroll_x: 0,
+      scroll_y: 0,
+      device_pixel_ratio: 2,
+      pointer_events_none: Boolean(active.pointer_events_none),
+      children: opts.children ?? [],
+      prev_sibling: opts.prev_sibling ?? null,
+      next_sibling: opts.next_sibling ?? null,
+      interactive_ancestor: opts.interactive_ancestor ?? null,
+      matches: opts.matches ?? [],
+    });
+
+    const nodeOptions = (node) => {
+      if (node.selector === btnNode.selector) {
+        return {
+          ancestors: [cardNode, mainNode],
+          stack: [btnNode, cardNode],
+          children: [childIconNode, childLabelNode],
+          next_sibling: siblingBadgeNode,
+        };
+      }
+      if (node.selector === siblingBadgeNode.selector) {
+        return {
+          ancestors: [cardNode, mainNode],
+          stack: [siblingBadgeNode, cardNode],
+          prev_sibling: btnNode,
+        };
+      }
+      if (node.selector === childIconNode.selector) {
+        return {
+          ancestors: [btnNode, cardNode, mainNode],
+          stack: [childIconNode, btnNode],
+          next_sibling: childLabelNode,
+          interactive_ancestor: btnNode,
+        };
+      }
+      if (node.selector === childLabelNode.selector) {
+        return {
+          ancestors: [btnNode, cardNode, mainNode],
+          stack: [childLabelNode, btnNode],
+          prev_sibling: childIconNode,
+          interactive_ancestor: btnNode,
+        };
+      }
+      if (node.selector === footerSaveNode.selector) {
+        return {
+          ancestors: [mainNode],
+          stack: [footerSaveNode],
+        };
+      }
+      if (node.selector === cardNode.selector) {
+        return {
+          ancestors: [mainNode],
+          stack: [btnNode, cardNode],
+          children: [btnNode, siblingBadgeNode],
+        };
+      }
+      return {
+        ancestors: [mainNode],
+        stack: [node],
+      };
+    };
+
+    if (reqQuery) {
+      const catalog = [btnNode, footerSaveNode, searchInputNode, cardNode, siblingBadgeNode];
+      const q = reqQuery.toLowerCase();
+      const matched = catalog.filter((n) => {
+        if (q.startsWith("@")) return n.role.toLowerCase() === q.slice(1);
+        return (
+          n.selector.toLowerCase().includes(q) ||
+          n.text.toLowerCase().includes(q) ||
+          n.test_id.toLowerCase().includes(q)
+        );
+      });
+      if (matched.length === 0) {
+        return buildPick(mainNode, { matches: [] });
+      }
+      const chosen = matched[Math.min(Math.max(0, stackIndex), matched.length - 1)];
+      return buildPick(chosen, { ...nodeOptions(chosen), matches: matched });
+    }
+
+    if (reqSelector) {
+      const catalog = [btnNode, cardNode, mainNode, childIconNode, childLabelNode, siblingBadgeNode, footerSaveNode, searchInputNode];
+      const found = catalog.find((n) => n.selector === reqSelector) ?? btnNode;
+      return buildPick(found, nodeOptions(found));
+    }
+
+    if (x > 400) {
+      return buildPick(searchInputNode, {
+        ancestors: [
+          {
+            selector: "header.topbar",
+            short_selector: "header.topbar",
+            tag: "header",
+            id: "",
+            classes: ["topbar"],
+            test_id: "",
+            role: "banner",
+            text: "",
+            rect: { x: 0, y: 0, width: vw, height: 220 },
+          },
+        ],
+        stack: [searchInputNode],
+      });
+    }
+
+    if (y > 300) {
+      return buildPick(footerSaveNode, nodeOptions(footerSaveNode));
+    }
+
+    const stack = [btnNode, cardNode];
+    const baseTarget = stack[Math.min(Math.max(0, stackIndex), stack.length - 1)];
+    const fullAncestors = [cardNode, mainNode];
+    const isParentStep = ancestorDepth > 0;
+    const active = isParentStep ? fullAncestors[Math.min(ancestorDepth - 1, fullAncestors.length - 1)] : baseTarget;
+    const remainingAncestors = isParentStep
+      ? fullAncestors.slice(Math.min(ancestorDepth, fullAncestors.length))
+      : stackIndex === 0
+        ? fullAncestors
+        : fullAncestors.slice(1);
+    const activeOpts = nodeOptions(active);
+    return buildPick(active, {
+      ...activeOpts,
+      ancestors: remainingAncestors,
+      stack,
+      stackIndex: Math.min(Math.max(0, stackIndex), stack.length - 1),
+      ancestorDepth,
+    });
+  };
   const show = () => { document.getElementById("result").textContent = JSON.stringify({ calls: calls.length, spawns: spawns.length, errors }, null, 1); };
   addEventListener("error", e => { errors.push(e.message); show(); });
   addEventListener("unhandledrejection", e => { errors.push(String(e.reason)); show(); });
@@ -25,6 +346,8 @@ import { adoptOutput } from "./tauriMocks";
     if (cmd.startsWith("cmd_browser_")) {
       calls.push({ cmd, args: structuredClone(args) }); show();
       if (cmd === "cmd_browser_open" && openFails) { const why = openFails; openFails = null; throw why; }
+      if (cmd === "cmd_browser_snapshot_preview") return { path: "/tmp/fixture-preview.png", data_url: fixturePng };
+      if (cmd === "cmd_browser_inspect_point") return makeMockPick(args);
       return null;
     }
     switch (cmd) {
@@ -34,7 +357,15 @@ import { adoptOutput } from "./tauriMocks";
         spawns.push(id); adoptOutput(id, args); show();
         return { id, cwd: args.repoPath, shell: "/bin/zsh" };
       }
-      case "cmd_terminal_ack": case "cmd_terminal_resize": case "cmd_terminal_write": case "cmd_terminal_kill": case "cmd_terminal_set_title": return null;
+      case "cmd_terminal_write": {
+        terminalWrites.push(structuredClone(args));
+        return null;
+      }
+      case "cmd_terminal_save_clipboard_image": {
+        calls.push({ cmd, args: { tabId: args?.tabId } });
+        return "/tmp/fixture-crop.png";
+      }
+      case "cmd_terminal_ack": case "cmd_terminal_resize": case "cmd_terminal_kill": case "cmd_terminal_set_title": return null;
       case "cmd_terminal_detach": return true;
       case "cmd_terminal_sessions": case "cmd_terminal_listening_ports": return [];
       case "cmd_terminal_session_ledger": return { offers: [], reopenable_count: 0, unreadable_count: 0 };
@@ -215,6 +546,243 @@ import { adoptOutput } from "./tauriMocks";
       await wait(() => lastVisible() === true, "the page to return with its tab");
       check("Its own tab brings it back", () => lastVisible() === true);
       check("Visibility was only ever sent when it changed", () => of("cmd_browser_set_visible").every((c, i, all) => i === 0 || c.args.visible !== all[i - 1].args.visible));
+
+      // ---- DevTools element picker ------------------------------------------
+      const pickBtn = session().querySelector('[data-testid="browser-pick-element"]');
+      check("Pick element button is visible and enabled when opened", () => seen(pickBtn) && !pickBtn.disabled);
+      pickBtn.click();
+      await wait(() => lastVisible() === false && session().querySelector('[data-testid="browser-pick-overlay"]'), "element picker overlay");
+      check("Clicking Pick element hides native view and renders picker overlay", () => lastVisible() === false && session().querySelector('[data-testid="browser-pick-overlay"]'));
+
+      const overlay = () => session().querySelector('[data-testid="browser-pick-overlay"]');
+      const overlayRect = overlay().getBoundingClientRect();
+      const inspectBeforeHover = of("cmd_browser_inspect_point").length;
+      overlay().dispatchEvent(new PointerEvent("pointermove", {
+        bubbles: true,
+        clientX: overlayRect.left + 120,
+        clientY: overlayRect.top + 135,
+      }));
+      await wait(() => of("cmd_browser_inspect_point").length > inspectBeforeHover && overlay().querySelector('[data-testid="browser-pick-floating-badge"]'), "hover inspection badge");
+      check("pointermove triggers hover inspection and renders live floating badge + highlight", () =>
+        overlay().querySelector('[data-testid="browser-pick-floating-badge"]').textContent.includes("button#deploy") &&
+        overlay().querySelector('[data-testid="browser-pick-highlight"]'),
+      );
+
+      overlay().dispatchEvent(new MouseEvent("click", {
+        bubbles: true,
+        clientX: overlayRect.left + 120,
+        clientY: overlayRect.top + 135,
+      }));
+      await wait(() => overlay().querySelector('[data-testid="browser-pick-hud"]'), "locked inspector HUD");
+      check("Clicking locks the element and shows Inspector HUD with breadcrumbs and tabs", () => {
+        const hud = overlay().querySelector('[data-testid="browser-pick-hud"]');
+        const crumbs = hud.querySelector('[data-testid="browser-pick-breadcrumbs"]');
+        return hud && crumbs && crumbs.textContent.includes("button#deploy") && hud.querySelector('[data-testid="browser-pick-panel-info"]');
+      });
+
+      for (const [tabId, panelId] of [
+        ["browser-pick-tab-styles", "browser-pick-panel-styles"],
+        ["browser-pick-tab-box", "browser-pick-panel-box"],
+        ["browser-pick-tab-html", "browser-pick-panel-html"],
+        ["browser-pick-tab-info", "browser-pick-panel-info"],
+      ]) {
+        overlay().querySelector(`[data-testid="${tabId}"]`).click();
+        await tick();
+        check(`Inspector ${tabId.replace("browser-pick-tab-", "")} tab renders its panel`, () => overlay().querySelector(`[data-testid="${panelId}"]`));
+      }
+
+      const inspectBeforeArrow = of("cmd_browser_inspect_point").length;
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+      await wait(() => of("cmd_browser_inspect_point").length > inspectBeforeArrow && of("cmd_browser_inspect_point").at(-1).args.ancestorDepth === 1, "ArrowUp ancestor step");
+      check("ArrowUp walks up to parent ancestor (ancestorDepth === 1)", () =>
+        of("cmd_browser_inspect_point").at(-1).args.ancestorDepth === 1 &&
+        overlay().querySelector('[data-testid="browser-pick-hud"]').textContent.includes("div.card.hero"),
+      );
+
+      const inspectBeforeTab = of("cmd_browser_inspect_point").length;
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+      await wait(() => of("cmd_browser_inspect_point").length > inspectBeforeTab && overlay().querySelector('[data-testid="browser-pick-layer"]')?.textContent.includes("Layer 2/2"), "Tab layer cycle");
+      check("Tab cycles overlapping layer (stackIndex === 1)", () =>
+        of("cmd_browser_inspect_point").at(-1).args.stackIndex === 1 &&
+        overlay().querySelector('[data-testid="browser-pick-layer"]').textContent.includes("Layer 2/2"),
+      );
+
+      overlay().dispatchEvent(new MouseEvent("click", {
+        bubbles: true,
+        shiftKey: true,
+        clientX: overlayRect.left + 500,
+        clientY: overlayRect.top + 150,
+      }));
+      await wait(() => overlay().querySelectorAll('[data-testid="browser-pick-tray"] [data-kind="removable"]').length === 2, "Shift+Click multi-pick tray");
+      check("Shift+Click adds a second element to the multi-pick tray", () =>
+        overlay().querySelectorAll('[data-testid="browser-pick-tray"] [data-kind="removable"]').length === 2,
+      );
+
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await wait(() => overlay() && !overlay().querySelector('[data-testid="browser-pick-hud"]'), "first Escape unlocks");
+      check("First Escape unlocks from locked state while staying in picker", () =>
+        Boolean(overlay()) && !overlay().querySelector('[data-testid="browser-pick-hud"]') && lastVisible() === false,
+      );
+
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await wait(() => !session().querySelector('[data-testid="browser-pick-overlay"]') && lastVisible() === true, "second Escape cancels picker");
+      check("Second Escape cancels picker and restores native view", () =>
+        !session().querySelector('[data-testid="browser-pick-overlay"]') && lastVisible() === true,
+      );
+
+      // ---- Round 2 element picker enhancements -------------------------------
+      // 1) Hover Tab layer cycle preserved on click (with <4px micro-jitter)
+      session().querySelector('[data-testid="browser-pick-element"]').click();
+      await wait(() => session().querySelector('[data-testid="browser-pick-overlay"]'), "Round 2 picker overlay");
+      const r2Rect = overlay().getBoundingClientRect();
+      const hoverBeforeR2 = of("cmd_browser_inspect_point").length;
+      overlay().dispatchEvent(new PointerEvent("pointermove", {
+        bubbles: true,
+        clientX: r2Rect.left + 120,
+        clientY: r2Rect.top + 135,
+      }));
+      await wait(() => of("cmd_browser_inspect_point").length > hoverBeforeR2 && overlay().querySelector('[data-testid="browser-pick-floating-badge"]'), "Round 2 initial hover");
+      const hoverTabBefore = of("cmd_browser_inspect_point").length;
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+      await wait(() => of("cmd_browser_inspect_point").length > hoverTabBefore && overlay().querySelector('[data-testid="browser-pick-floating-badge"]')?.textContent.includes("layer 2/2"), "hover Tab layer 2/2");
+      overlay().dispatchEvent(new PointerEvent("pointermove", {
+        bubbles: true,
+        clientX: r2Rect.left + 121,
+        clientY: r2Rect.top + 136,
+      }));
+      overlay().dispatchEvent(new MouseEvent("click", {
+        bubbles: true,
+        clientX: r2Rect.left + 121,
+        clientY: r2Rect.top + 136,
+      }));
+      await wait(() => overlay().querySelector('[data-testid="browser-pick-hud"]'), "locked HUD after hover Tab");
+      check("Hover Tab layer cycle is preserved on click without resetting to layer 0", () =>
+        of("cmd_browser_inspect_point").at(-1).args.stackIndex === 1 &&
+        overlay().querySelector('[data-testid="browser-pick-hud"]').textContent.includes("div.card.hero") &&
+        overlay().querySelector('[data-testid="browser-pick-layer"]').textContent.includes("Layer 2/2"),
+      );
+
+      // 2) Bottom-half element auto-docks HUD to top + Flip/Minimize controls
+      overlay().dispatchEvent(new MouseEvent("click", {
+        bubbles: true,
+        clientX: r2Rect.left + 120,
+        clientY: r2Rect.top + 380,
+      }));
+      await wait(() => overlay().querySelector('[data-testid="browser-pick-hud"]')?.textContent.includes("button#footer-save"), "bottom-half locked element");
+      check("Bottom-half locked element auto-docks HUD to top", () =>
+        overlay().querySelector('[data-testid="browser-pick-hud"]').dataset.dock === "top",
+      );
+      overlay().querySelector('[data-testid="browser-pick-dock-flip"]').click();
+      await tick();
+      check("Flip dock button moves HUD to bottom", () =>
+        overlay().querySelector('[data-testid="browser-pick-hud"]').dataset.dock === "bottom",
+      );
+      overlay().querySelector('[data-testid="browser-pick-minimize"]').click();
+      await tick();
+      check("Minimize toggle collapses HUD body", () =>
+        !overlay().querySelector('[data-testid="browser-pick-breadcrumbs"]'),
+      );
+      overlay().querySelector('[data-testid="browser-pick-minimize"]').click();
+      await tick();
+
+      // 3) Search bar (/) queries elements, shows match count, and locks match
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true }));
+      await wait(() => overlay().querySelector('[data-testid="browser-pick-search-input"]'), "search bar");
+      const searchInput = overlay().querySelector('[data-testid="browser-pick-search-input"]');
+      searchInput.value = "@button";
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      await tick();
+      const searchCallsBefore = of("cmd_browser_inspect_point").length;
+      searchInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      await wait(() => of("cmd_browser_inspect_point").length > searchCallsBefore && overlay().querySelector('[data-testid="browser-pick-search-count"]'), "search query result");
+      check("Search bar (/) queries elements, displays match count, and locks matched element", () =>
+        of("cmd_browser_inspect_point").some((c) => c.args.query === "@button") &&
+        overlay().querySelector('[data-testid="browser-pick-search-count"]').textContent.trim() === "1/2" &&
+        overlay().querySelectorAll('[data-testid="browser-pick-search-match"]').length === 2 &&
+        overlay().querySelector('[data-testid="browser-pick-hud"]').textContent.includes("button#deploy"),
+      );
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await wait(() => !overlay().querySelector('[data-testid="browser-pick-search"]'), "Escape closes search bar");
+
+      // 4) Sibling navigation (ArrowRight), Child drill-down (ArrowDown), and Interactive Parent jump
+      const sibCallsBefore = of("cmd_browser_inspect_point").length;
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+      await wait(() => of("cmd_browser_inspect_point").length > sibCallsBefore && overlay().querySelector('[data-testid="browser-pick-hud"]').textContent.includes("span.badge-next"), "ArrowRight sibling step");
+      check("ArrowRight navigates to next sibling", () =>
+        of("cmd_browser_inspect_point").at(-1).args.selector === "span.badge-next" &&
+        overlay().querySelector('[data-testid="browser-pick-hud"]').textContent.includes("span.badge-next"),
+      );
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
+      await wait(() => overlay().querySelector('[data-testid="browser-pick-children"]')?.textContent.includes("path.icon"), "ArrowLeft back to button#deploy");
+
+      const childCallsBefore = of("cmd_browser_inspect_point").length;
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+      await wait(() =>
+        of("cmd_browser_inspect_point").length > childCallsBefore &&
+        overlay().querySelector('[data-testid="browser-pick-no-pointer"]') &&
+        overlay().querySelector('[data-testid="browser-pick-interactive-ancestor"]'),
+      "ArrowDown child drill-down");
+      check("ArrowDown drills into child element and renders no-pointer + interactive ancestor chip", () =>
+        of("cmd_browser_inspect_point").at(-1).args.selector === "button#deploy > svg > path.icon" &&
+        overlay().querySelector('[data-testid="browser-pick-no-pointer"]') &&
+        overlay().querySelector('[data-testid="browser-pick-interactive-ancestor"]')?.textContent.includes("Select button#deploy"),
+      );
+
+      overlay().querySelector('[data-testid="browser-pick-interactive-ancestor"]').click();
+      await wait(() => overlay().querySelector('[data-testid="browser-pick-children"]')?.textContent.includes("path.icon") && !overlay().querySelector('[data-testid="browser-pick-no-pointer"]'), "interactive ancestor jump");
+      check("Clicking interactive ancestor chip selects parent button", () =>
+        overlay().querySelector('[data-testid="browser-pick-hud"]').textContent.includes("button#deploy") &&
+        overlay().querySelector('[data-testid="browser-pick-children"]')?.textContent.includes("path.icon"),
+      );
+
+      // 5) Box tab displays content-box size (120 - 2 - 28 = 90, 36 - 2 - 12 = 22) and In list toggle
+      overlay().querySelector('[data-testid="browser-pick-tab-box"]').click();
+      await tick();
+      check("Box tab center cell shows computed content-box dimensions", () =>
+        overlay().querySelector('[data-testid="browser-pick-panel-box"]').textContent.includes("90 × 22"),
+      );
+      overlay().querySelector('[data-testid="browser-pick-add"]').click();
+      await tick();
+      check("Add button toggles to In list when locked element is queued", () =>
+        overlay().querySelector('[data-testid="browser-pick-add"]').textContent.includes("In list"),
+      );
+      overlay().querySelector('[data-testid="browser-pick-add"]').click();
+      await tick();
+
+      // Close picker before next section
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await wait(() => !overlay().querySelector('[data-testid="browser-pick-hud"]'), "unlock Round 2 HUD");
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await wait(() => !session().querySelector('[data-testid="browser-pick-overlay"]') && lastVisible() === true, "exit Round 2 picker");
+
+      // Re-open picker, lock, add a note, and send to agent
+      session().querySelector('[data-testid="browser-pick-element"]').click();
+      await wait(() => session().querySelector('[data-testid="browser-pick-overlay"]'), "re-opened picker overlay");
+      const rect2 = overlay().getBoundingClientRect();
+      overlay().dispatchEvent(new MouseEvent("click", {
+        bubbles: true,
+        clientX: rect2.left + 120,
+        clientY: rect2.top + 135,
+      }));
+      await wait(() => overlay().querySelector('[data-testid="browser-pick-hud"]'), "re-locked HUD");
+      const noteInput = overlay().querySelector('[data-testid="browser-pick-note"]');
+      noteInput.value = "Fix button padding";
+      noteInput.dispatchEvent(new Event("input", { bubbles: true }));
+      await tick();
+      const writesBeforeSend = terminalWrites.length;
+      overlay().querySelector('[data-testid="browser-pick-send"]').click();
+      await wait(() => terminalWrites.length > writesBeforeSend, "send to agent write");
+      await wait(() => !document.querySelector('[data-testid="browser-pick-overlay"]'), "picker closed after send");
+      const sentPayload = terminalWrites.slice(writesBeforeSend).map((w) => w.data).join("");
+      check("Send to agent emits a single-line reference (no CR/LF) and closes picker", () =>
+        sentPayload.includes("button#deploy") &&
+        sentPayload.includes("Fix button padding") &&
+        !/[\r\n]/.test(sentPayload) &&
+        !document.querySelector('[data-testid="browser-pick-overlay"]'),
+      );
+
+      byText("[role=tab]", "My App").click();
+      await wait(() => lastVisible() === true, "My App tab back in front after sending");
 
       // ---- closing ------------------------------------------------------------
       byLabel("Close My App").click();

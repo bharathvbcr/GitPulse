@@ -1,6 +1,6 @@
 {
   "name": "waylode",
-  "description": "Waylode control-plane plugins: repository, worktree, collision, ledger, and code-intelligence tools for agents, plus task-board writes. It never runs git push, and the skills that change the default branch or the remote act only after you approve their plan.",
+  "description": "Waylode control-plane plugins: worktrees, collision radar, bidirectional A2A peer messaging, multi-agent terminal orchestration, ledger, provenance, code intelligence, and task-board writes. It never runs git push, and the skills that change the default branch or the remote act only after you approve their plan.",
   "owner": {
     "name": "Waylode Team",
     "url": "https://gitpulse.vbcr.dev"
@@ -9,7 +9,7 @@
     {
       "name": "waylode",
       "source": "./plugins/waylode",
-      "description": "Waylode control plane for agents: worktrees, collisions, ledger, provenance, in-process code intelligence, and the task board. It never runs git push, and the skills that change the default branch or the remote act only after you approve their plan.",
+      "description": "Waylode control plane and bidirectional A2A bridge for coding agents: worktrees, edit tracking, collision radar, ledger, provenance, in-process code intelligence, multi-agent terminal orchestration, peer messaging, and the task board. It never runs git push, and the skills that change the default branch or the remote act only after you approve their plan.",
       "category": "development",
       "author": {
         "name": "Waylode Team",
@@ -22,7 +22,10 @@
         "mcp",
         "worktrees",
         "code-intelligence",
-        "insights"
+        "insights",
+        "a2a",
+        "multi-agent",
+        "antigravity"
       ]
     }
   ]

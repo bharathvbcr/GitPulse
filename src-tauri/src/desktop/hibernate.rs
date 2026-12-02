@@ -536,8 +536,17 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+const BOOT_TRAY_HINT_VERSION: u32 = 1;
+const MAX_BOOT_TRAY_HINT_BYTES: u64 = 4 * 1024;
+
+const fn default_boot_tray_hint_version() -> u32 {
+    BOOT_TRAY_HINT_VERSION
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct BootTrayHint {
+    #[serde(default = "default_boot_tray_hint_version")]
+    version: u32,
     show_status_icon: bool,
     hide_dock_when_closed: bool,
 }
@@ -548,23 +557,79 @@ fn boot_tray_hint_path() -> Option<PathBuf> {
     crate::tool_config::default_config_dir().map(|dir| dir.join(BOOT_TRAY_HINT_FILE))
 }
 
+fn read_bounded_regular_hint(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_BOOT_TRAY_HINT_BYTES {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut raw = String::new();
+    file.take(MAX_BOOT_TRAY_HINT_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_BOOT_TRAY_HINT_BYTES {
+        return None;
+    }
+    Some(raw)
+}
+
+fn on_disk_boot_tray_hint_version(path: &Path) -> Option<u32> {
+    let raw = read_bounded_regular_hint(path)?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let version = value.get("version").and_then(serde_json::Value::as_u64)?;
+    Some(u32::try_from(version).unwrap_or(u32::MAX))
+}
+
 fn read_boot_tray_hint_from(path: &Path) -> Option<(bool, bool)> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = read_bounded_regular_hint(path)?;
     let parsed: BootTrayHint = serde_json::from_str(&raw).ok()?;
+    if parsed.version == 0 || parsed.version > BOOT_TRAY_HINT_VERSION {
+        return None;
+    }
     Some((parsed.show_status_icon, parsed.hide_dock_when_closed))
 }
 
 fn write_boot_tray_hint_to(path: &Path, hint: BootTrayHint) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing to overwrite non-regular boot tray hint {}",
+                path.display()
+            ));
+        }
+    }
+    if let Some(existing_version) = on_disk_boot_tray_hint_version(path) {
+        if existing_version > BOOT_TRAY_HINT_VERSION {
+            log::warn!(
+                target: "desktop",
+                "refusing to overwrite newer {} (schema v{existing_version} > supported v{BOOT_TRAY_HINT_VERSION})",
+                path.display()
+            );
+            return Err(format!(
+                "refusing to overwrite newer desktop_tray_boot.json schema v{existing_version}"
+            ));
+        }
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string(&hint).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    devmap_query::write_atomic(path, json.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Reads the persisted tray visibility hint so `--background` login launches can
 /// install the tray and stay in the menu bar without booting `"main"`.
 pub fn read_boot_tray_hint() -> Option<(bool, bool)> {
+    if let Ok(cfg) = crate::tool_config::load() {
+        if cfg.desktop_chrome != crate::tool_config::DesktopChromeSettings::default() {
+            return Some((
+                cfg.desktop_chrome.show_status_icon,
+                cfg.desktop_chrome.hide_dock_when_closed,
+            ));
+        }
+    }
     let path = boot_tray_hint_path()?;
     read_boot_tray_hint_from(&path)
 }
@@ -572,6 +637,7 @@ pub fn read_boot_tray_hint() -> Option<(bool, bool)> {
 /// Persists `show_status_icon` & `hide_dock_when_closed` whenever they change.
 pub fn persist_boot_tray_hint(show_status_icon: bool, hide_dock_when_closed: bool) {
     let next = BootTrayHint {
+        version: BOOT_TRAY_HINT_VERSION,
         show_status_icon,
         hide_dock_when_closed,
     };
@@ -581,12 +647,12 @@ pub fn persist_boot_tray_hint(show_status_icon: bool, hide_dock_when_closed: boo
             return;
         }
     }
-    let Some(path) = boot_tray_hint_path() else {
-        return;
-    };
-    if write_boot_tray_hint_to(&path, next).is_ok() {
-        let mut guard = crate::supervisor::lock_or_recover(&LAST_BOOT_TRAY_HINT);
-        *guard = Some(next);
+    crate::tool_config::save_desktop_chrome_boot(show_status_icon, hide_dock_when_closed);
+    if let Some(path) = boot_tray_hint_path() {
+        if write_boot_tray_hint_to(&path, next).is_ok() {
+            let mut guard = crate::supervisor::lock_or_recover(&LAST_BOOT_TRAY_HINT);
+            *guard = Some(next);
+        }
     }
 }
 
@@ -875,7 +941,8 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
 }
 
 /// Synchronous helper used by tests to run prepare + destroy in one step.
-pub fn hibernate_main<R: Runtime>(
+#[cfg(test)]
+fn hibernate_main<R: Runtime>(
     app: &AppHandle<R>,
     snapshot: HibernationSnapshot,
 ) -> Result<bool, String> {
@@ -1248,12 +1315,38 @@ mod tests {
         write_boot_tray_hint_to(
             &path,
             BootTrayHint {
+                version: BOOT_TRAY_HINT_VERSION,
                 show_status_icon: true,
                 hide_dock_when_closed: false,
             },
         )
         .unwrap();
         assert_eq!(read_boot_tray_hint_from(&path), Some((true, false)));
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["version"], BOOT_TRAY_HINT_VERSION);
+
+        // Legacy unversioned files continue to load seamlessly.
+        fs::write(
+            &path,
+            r#"{"show_status_icon":false,"hide_dock_when_closed":true}"#,
+        )
+        .unwrap();
+        assert_eq!(read_boot_tray_hint_from(&path), Some((false, true)));
+
+        // Future or zero versions are refused cleanly.
+        fs::write(
+            &path,
+            r#"{"version":99,"show_status_icon":true,"hide_dock_when_closed":true}"#,
+        )
+        .unwrap();
+        assert_eq!(read_boot_tray_hint_from(&path), None);
+        fs::write(
+            &path,
+            r#"{"version":0,"show_status_icon":true,"hide_dock_when_closed":true}"#,
+        )
+        .unwrap();
+        assert_eq!(read_boot_tray_hint_from(&path), None);
     }
 
     #[test]
@@ -1351,5 +1444,72 @@ mod tests {
             MainWindowLifecycle::Visible
         );
         assert!(desktop.hibernation.is_main_ready());
+    }
+
+    #[test]
+    fn boot_tray_hint_refuses_overwrite_of_newer_version_and_rejects_symlinks_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BOOT_TRAY_HINT_FILE);
+
+        // Future v2 file on disk: read returns None AND write refuses to overwrite it.
+        let future_json = r#"{"version":2,"show_status_icon":true,"hide_dock_when_closed":false,"extra":"keep"}"#;
+        fs::write(&path, future_json).unwrap();
+        assert_eq!(read_boot_tray_hint_from(&path), None);
+        let err = write_boot_tray_hint_to(
+            &path,
+            BootTrayHint {
+                version: BOOT_TRAY_HINT_VERSION,
+                show_status_icon: false,
+                hide_dock_when_closed: true,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("schema v2"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            future_json,
+            "future schema file must remain intact"
+        );
+
+        // Oversized (> 4 KiB) file is ignored on read.
+        let oversized = dir.path().join("oversized.json");
+        fs::write(&oversized, " ".repeat(MAX_BOOT_TRAY_HINT_BYTES as usize + 64)).unwrap();
+        assert_eq!(read_boot_tray_hint_from(&oversized), None);
+
+        // Symlinked hint file is rejected on both read and write.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real.json");
+            fs::write(
+                &target,
+                r#"{"version":1,"show_status_icon":true,"hide_dock_when_closed":false}"#,
+            )
+            .unwrap();
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(read_boot_tray_hint_from(&link), None);
+            assert!(write_boot_tray_hint_to(
+                &link,
+                BootTrayHint {
+                    version: BOOT_TRAY_HINT_VERSION,
+                    show_status_icon: false,
+                    hide_dock_when_closed: false,
+                },
+            )
+            .is_err());
+        }
+
+        // Normal v1 file round-trips cleanly.
+        let v1 = dir.path().join("v1.json");
+        write_boot_tray_hint_to(
+            &v1,
+            BootTrayHint {
+                version: BOOT_TRAY_HINT_VERSION,
+                show_status_icon: true,
+                hide_dock_when_closed: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(read_boot_tray_hint_from(&v1), Some((true, true)));
     }
 }

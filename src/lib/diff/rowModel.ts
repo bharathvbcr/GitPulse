@@ -59,11 +59,6 @@ export interface SplitModel {
   lineToRow: Int32Array;
 }
 
-export const EMPTY_SPLIT_MODEL: SplitModel = {
-  rows: [],
-  lineToRow: new Int32Array(0),
-};
-
 /**
  * Builds the side-by-side rows for one parsed diff.
  *

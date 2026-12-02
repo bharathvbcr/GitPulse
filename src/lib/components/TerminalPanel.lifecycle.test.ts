@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TerminalPanel.svelte"), "utf8");
+const consoleSource = readFileSync(join(here, "DockConsoleSection.svelte"), "utf8");
 const app = readFileSync(join(here, "..", "..", "App.svelte"), "utf8");
 
 describe("TerminalPanel lifecycle hygiene", () => {
@@ -25,15 +26,33 @@ describe("TerminalPanel lifecycle hygiene", () => {
   });
 
   it("guards command-input keys against IME composition", () => {
-    const importIdx = source.indexOf('from "../keyboard/imeGuard"');
+    // The command input moved from TerminalPanel into the dock's Console
+    // section; its keydown handler is the one that acts on Enter, Tab and the
+    // arrows, so that is where the guard has to lead.
+    const importIdx = consoleSource.indexOf('from "../keyboard/imeGuard"');
     expect(importIdx).toBeGreaterThan(-1);
-    const handlerIdx = source.indexOf("function handleKeyDown");
+    const handlerIdx = consoleSource.indexOf("function handleKeyDown");
     expect(handlerIdx).toBeGreaterThan(-1);
-    const guardIdx = source.indexOf("isImeComposition(e)", handlerIdx);
+    const guardIdx = consoleSource.indexOf("isImeComposition(e)", handlerIdx);
     expect(guardIdx).toBeGreaterThan(-1);
-    // The guard runs before any Enter/Arrow handling.
-    const enterIdx = source.indexOf('e.key === "Enter"', handlerIdx);
-    expect(enterIdx).toBeGreaterThan(guardIdx);
+    // The guard runs before any Enter/Tab/Arrow handling.
+    for (const key of ["Enter", "Tab", "ArrowUp", "ArrowDown"]) {
+      const keyIdx = consoleSource.indexOf(`e.key === "${key}"`, handlerIdx);
+      expect(keyIdx, key).toBeGreaterThan(guardIdx);
+    }
+    expect(consoleSource).toContain("onkeydown={handleKeyDown}");
+  });
+
+  it("keeps the IME guard on TerminalPanel's own text-input key handlers", () => {
+    expect(source).toContain('from "../keyboard/imeGuard"');
+    for (const handler of ["handleSessionSearchKey", "handleLauncherSearchKey", "onSessionListKey"]) {
+      const at = source.indexOf(`function ${handler}`);
+      expect(at, handler).toBeGreaterThan(-1);
+      const guard = source.indexOf("isImeComposition(event)", at);
+      const firstKey = source.indexOf("event.key", at);
+      expect(guard, handler).toBeGreaterThan(-1);
+      expect(guard, handler).toBeLessThan(firstKey);
+    }
   });
 });
 

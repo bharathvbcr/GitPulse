@@ -31,13 +31,13 @@ flowchart TB
     subgraph IPC["Tauri 2 IPC Seam (snake_case ↔ camelCase)"]
         direction TB
         Invoke["<code>invoke('cmd_*', args)</code>"]
-        ContractCheck["425 Handlers Enforced by <code>check:ipc</code>"]
+        ContractCheck["465 Handlers Enforced by <code>check:ipc</code>"]
         Invoke -.-> ContractCheck
     end
 
     subgraph Backend["Rust Backend (Tauri 2 / Rayon)"]
         direction TB
-        CmdRegistry["Command Registry (425 Handlers)<br/><code>src-tauri/src/commands/</code>"]
+        CmdRegistry["Command Registry (465 Handlers)<br/><code>src-tauri/src/commands/</code>"]
         
         subgraph Subsystems["Core Subsystems & In-Process Modules"]
             GitEngine["Git Engine & Sandbox<br/><code>src-tauri/src/engine/</code>"]
@@ -119,7 +119,7 @@ test. It calls `setActiveTab(view, section)` and reveals the repository pane
 when Fleet is open. App and RepoTabBar share platform-aware native shortcut
 ownership in `webviewShortcuts.ts`. Cmd/Ctrl+1–9 select repository tabs
 (`REPO_TAB_BINDINGS`, nine `repo-tab-N` ids; 9 is the last tab), so the views
-take ⌥⌘1–3 on macOS and Ctrl+Shift+1–3 elsewhere (`VIEW_TAB_BINDINGS_MACOS` /
+take ⌥⌘1–4 on macOS and Ctrl+Shift+1–4 elsewhere (`VIEW_TAB_BINDINGS_MACOS` /
 `_OTHER`; Ctrl+Alt is AltGr on many layouts). `menuStateStore.ts` derives availability,
 checks, labels and optional status-icon contents from the existing stores.
 `menuSync.ts` serializes and coalesces updates to `cmd_set_menu_state`; Rust
@@ -205,7 +205,7 @@ On the backend, a DevMap live refresh never holds its IPC command on the `devmap
 ```mermaid
 classDiagram
     class CommandRegistry {
-        425 Registered Handlers
+        465 Registered Handlers
         +Checked by scripts/check-ipc-contract.mjs
     }
     class GitEngine {
@@ -343,7 +343,7 @@ for contracts, regression evidence and platform verification limits.
 - **`storage/`**: Deep disk-usage auditor (packfiles, loose objects, reflogs, LFS, submodules, caches, oversized files) with time-series history tracking. `storage/hygiene/` owns expiring cleanup previews, activity and filesystem revalidation, exact-entry local removal, and native shared-cache maintenance. The existing policy gate judges every mutation; the Storage UI reuses the inventory and never supplies executable commands. See [Repository hygiene](REPOSITORY_HYGIENE.md) for the contract and platform limits.
 - **Global hygiene**: Fleet/Settings invoke the native `storage/hygiene/global.rs` service. Versioned policy, explicit lock release, write-ahead history and cross-process cancellation are shared by the in-app timer and optional macOS headless worker. `devmap-query::hygiene` is the canonical DevCouncil policy; hosts retain mutation and scheduling. See [the hygiene contract](REPOSITORY_HYGIENE.md).
 - **`ops.rs`**: Safe, read-only MANVI operation planners for merged branch cleanups, outgoing commit review, and release publishing.
-- **`codeintel/`**: In-process DevMap queries against schema-29 stores (the vendored `devmap-store` reader's `CURRENT_SCHEMA_VERSION`) bound to the requested worktree (search, impact, layered impact, neighbors, explore, affected tests, clones, dead symbols) with `walk_incomplete`, rung, and freshness metadata, plus zero-copy linked-worktree graph sharing (`worktree_overlay.rs`: `<512 B` `base_store_ref.json` -> `OpenedRepoStore::ZeroCopy`, CoW/online-backup local store provisioning with `repo_root` rebinding, Blake3 `CasAstStore` AST blobs, and `overlay.json` with `RoaringBitmap` CSR dirty masks). A readable stale snapshot remains navigable; `source_freshness: null` explicitly means a query did not verify the current tree. Status preserves the store's freshness verdict and reason. Failed or degraded freshness checks prevent affected-test selection from being treated as complete. The parser-free embedder cannot certify compiled grammar identity; that limitation is reported, not inferred away. Schema handshake surfaces readable mismatch reasons. See [Zero-copy agentic worktrees](ZERO_COPY_AGENTIC_WORKTREES.md).
+- **`codeintel/`**: In-process DevMap queries against schema-29 stores (the vendored `devmap-store` reader's `CURRENT_SCHEMA_VERSION`) bound to the requested worktree (search, impact, layered impact, neighbors, explore, affected tests, clones, dead symbols) with `walk_incomplete`, rung, and freshness metadata, plus zero-copy linked-worktree graph sharing (`worktree_overlay.rs`: `StackedStore` via `stack_lease.json` pointing to a sealed `0444` `base.sqlite` snapshot + lazy Tree-sitter `delta.sqlite` overlays, read with zero write-on-read, plus CoW/online-backup standalone store seeding with `repo_root` rebinding; a retired `base_store_ref.json` pointer is refused by `refuse_legacy_base_store_ref`, and `overlay.json` and `CasAstStore` sidecars are no longer written). A readable stale snapshot remains navigable; `source_freshness: null` explicitly means a query did not verify the current tree. Status preserves the store's freshness verdict and reason. Failed or degraded freshness checks prevent affected-test selection from being treated as complete. The parser-free embedder cannot certify compiled grammar identity; that limitation is reported, not inferred away. Schema handshake surfaces readable mismatch reasons. See [Zero-copy agentic worktrees](ZERO_COPY_AGENTIC_WORKTREES.md).
 - **`devmap/`**: CLI driver for build / refresh / status / preview, repo-map JSON reader, viz payloads, and watcher-gated live refresh (single build per repo). The live-index scheduler retains dirty events during a manual build and retries at the existing one-second minimum spacing, up to 30 retries; exhaustion reports failure. Hidden/inactive repositories retain pending work until eligible, and closed repositories discard it.
 - **`markdown/`** + **`syntax/`**: MarkDev's parse model, rendering through MarkDev's `markdev-html` fragment API with reads confined to the repository (`FileAccess::Vault`), and tree-sitter highlight spans for the six MarkDev languages. Uses `pulldown-cmark` 0.13.5 (`RUSTSEC-2026-0414`) to prevent exponential event duplication on unclosed/malformed wikilinks (`[[a|]]`) under `ENABLE_WIKILINKS`. The frontend inserts rendered HTML only through `MarkdownContent.svelte`, which namespaces ids and judges every link (`src/lib/files/markdownLinks.ts`).
 - **`docs/`**: Repo markdown vault from `git ls-files`, search / broken links / backlinks / doc graph, and link-preserving rename (`git mv` + staged rewrites).
@@ -483,8 +483,8 @@ Waylode enforces compile-time and pre-commit contract safety across the Rust/Typ
 
 | Contract Tool | Command | Description |
 | --- | --- | --- |
-| **IPC Checker** | `bun run check:ipc` | Verifies all 425 Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
-| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 2726 data fields, over 388 structs, in 148 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
+| **IPC Checker** | `bun run check:ipc` | Verifies all 465 Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
+| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 3097 data fields, over 428 structs, in 162 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
 | **Release Version Gate** | `bun run check:release` | Validates that `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, and every discovered plugin manifest agree. Plugin manifests are found under `plugins/<name>/` rather than hardcoded, because one package ships a manifest per agent client and the newest one is the likeliest to be missed. |
 | **MCP Install Doctor** | `bun run mcp:doctor` | Handshakes the `waylode-mcp` (or legacy `gitpulse-mcp`) on PATH — the binary the plugin manifests spawn — and asserts both its version and its manifest's store schema match this tree, then asks what source both binaries were built from against the digest `mcp:install` (a source-checkout command) recorded. Version is the release identity and cannot see a fix that landed between releases; the digest can. Missing schema identity is unresponsive, never a pass, and an unrecorded install is *unverifiable*, never an OK. Reports *absent*, *unresponsive*, *stale*, and *unverifiable* as distinct failures. |
 
@@ -513,8 +513,13 @@ Each of the five shipped binaries — `waylode`, `wayloded`, `waylode-mcp`, `way
 installs the logger and the panic hook and writes its own log file. The file is
 appended rather than truncated at startup, so the lines above a session marker
 are the previous run's: after a crash and a relaunch, the reason is still there
-to read. It rotates to `<binary>.log.1` at 1 MB, bounding the record at two
-generations.
+to read. It rotates into a dated archive (`<binary>.<UTC time>.log`) at 2 MiB and when
+the UTC day changes. The app and the daemon delete archives older than seven
+days at startup and daily, and keep the directory under a 128 MiB cap
+(`logging/retention.rs`); `cmd_diagnostic_log_files` reports what is kept and
+whether the cap cut the record short. `WAYLODE_LOG_LEVEL` sets the starting
+level for every binary, and `cmd_diagnostic_set_detailed` raises it to debug
+until the app restarts.
 
 Three properties are deliberate and are pinned by
 `scripts/diagnostics-contract.test.ts`:

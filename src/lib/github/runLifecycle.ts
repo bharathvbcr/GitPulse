@@ -91,21 +91,6 @@ export function runStateLabel(run: Pick<WorkflowRunInfo, "status" | "conclusion"
 }
 
 /**
- * Colour for a run's state, as a status role on every verdict.
- *
- * `text-ok`, `text-danger` and `text-warn` are defined per theme, so the label
- * keeps its contrast against the light theme's near-white card as well as the
- * dark one — on exactly the labels a reader opened the panel to check.
- */
-export function runStateClass(run: Pick<WorkflowRunInfo, "outcome">): string {
-  const phase = runPhase(run);
-  if (phase === "settled_ok") return "text-ok";
-  if (phase === "settled_bad") return "text-danger";
-  if (phase === "in_flight") return "text-warn";
-  return "text-textMuted";
-}
-
-/**
  * A run as a timeline row.
  *
  * `startedAt` is `started_at` and never `created_at`. They differ by however

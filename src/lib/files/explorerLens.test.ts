@@ -5,7 +5,6 @@ import {
   explorerLens,
   resetExplorerLens,
   showExplorerRail,
-  toggleExplorerSearch,
 } from "./explorerLens";
 
 afterEach(() => resetExplorerLens());
@@ -23,12 +22,5 @@ describe("explorerLens search focus requests", () => {
     showExplorerRail("files");
     expect(get(explorerLens)).toMatchObject({ rail: "files", searchFocusPending: false });
     expect(consumeSearchFocus()).toBe(false);
-  });
-
-  it("toggles between the tree and Search with the same focus rule", () => {
-    toggleExplorerSearch();
-    expect(get(explorerLens)).toMatchObject({ rail: "search", searchFocusPending: true });
-    toggleExplorerSearch();
-    expect(get(explorerLens)).toMatchObject({ rail: "files", searchFocusPending: false });
   });
 });

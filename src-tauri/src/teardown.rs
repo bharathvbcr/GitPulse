@@ -39,7 +39,7 @@ pub fn run(terminals: &TerminalSessions) {
 pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: impl FnOnce()) {
     // First: a launch from here on must wait for this process to be gone and
     // take over, not hand its request to one that is leaving.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "gui"))]
     crate::desktop::launch::shutdown();
     // Before anything that can stall, so a hung terminal shutdown cannot lose it.
     crate::logging::performance::flush();
@@ -47,6 +47,7 @@ pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: imp
     // before the terminals are closed: a hangup sent to a stopped process
     // stays pending until it is continued, and a terminal that "closed" would
     // leave a build frozen with nothing left to resume it.
+    crate::desktop::awake::shutdown();
     crate::sysload::relief::shutdown();
     close_terminals_within(terminals, deadline);
     // Restore any agent child processes placed into OS background throttle and

@@ -4,7 +4,7 @@
 //! daemon or Unix socket. Provides fast symbol search, impact analysis, dependency
 //! tracing, and dead code detection.
 
-use crate::engine::git_cli::validate_repo;
+use crate::engine::git_cli::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
 use devmap_query::{
     Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung, RungHistogram,
@@ -277,7 +277,8 @@ pub fn devmap_db_path(repo_path: &str) -> PathBuf {
 }
 
 /// Locates the zero-copy mmap CSR graph sidecar (`<db_path>.csr`) for a repository.
-pub fn devmap_csr_path(repo_path: &str) -> PathBuf {
+#[cfg(test)]
+fn devmap_csr_path(repo_path: &str) -> PathBuf {
     Store::csr_sidecar_path(&map_path(Path::new(repo_path)))
 }
 
@@ -302,7 +303,7 @@ fn map_path(repo: &Path) -> PathBuf {
 /// afterwards, and it is the existing owner of this decision rather than a
 /// second path policy standing beside it.
 fn resolve_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
-    validate_repo(repo_path)
+    validate_repo_git_safe(repo_path)
 }
 
 fn rewrite_schema_mismatch(raw: &str) -> Option<String> {

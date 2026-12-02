@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { applyAll, applyLine, continueInNewSession, emptyThread, MAX_ITEMS, openApprovals } from "./reduce";
 import { toRows, summarize } from "./rows";
-import { collectChanges, hunksFromInput, turnTotals, describeCode } from "./changes";
+import { allTurnTotals, collectChanges, hunksFromInput, describeCode } from "./changes";
 import type { ThreadState, ToolItem } from "./types";
 
 /** Lines captured from Claude Code 2.1.330 (paths normalised to /repo). */
@@ -131,7 +131,7 @@ describe("approvals and live changes", () => {
     expect(change).toMatchObject({ path: "src/a.ts", latestState: "proposed", added: 0, removed: 0 });
     expect(change!.edits[0]!.hunks.length).toBeGreaterThan(0);
     expect(change!.edits[0]!.fromInput).toBe(true);
-    expect(turnTotals(state, "/repo", 1)).toEqual({ files: 0, added: 0, removed: 0 });
+    expect(allTurnTotals(state, "/repo").get(1)).toBeUndefined();
   });
 
   it("shows a subagent's open request in the main flow, never under a hidden row", () => {
@@ -208,7 +208,7 @@ describe("approvals and live changes", () => {
     ]);
     expect(changes[0]!.edits[0]!.fromInput).toBe(false);
     expect(changes[0]!.edits[0]!.hunks[0]!.newStart).toBe(3);
-    expect(turnTotals(state, "/repo", 1)).toEqual({ files: 2, added: 1, removed: 1 });
+    expect(allTurnTotals(state, "/repo").get(1)).toEqual({ files: 2, added: 1, removed: 1 });
   });
 });
 
@@ -371,5 +371,95 @@ describe("subagents and groups", () => {
     const after = toRows(state.items, "/repo").filter((r) => r.kind === "tools");
     expect(after).toHaveLength(1);
     expect(after[0]!.key).toBe(before);
+  });
+});
+
+describe("mavi_user attachments", () => {
+  it("parses and sanitizes attachments on mavi_user lines and omits them when empty", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "plain", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_user",
+        text: "with files",
+        turn: 2,
+        attachments: [
+          {
+            path: "/repo/shot.png",
+            name: "shot.png",
+            kind: "image",
+            mimeType: "image/png",
+            sizeBytes: 1024,
+            previewDataUrl: "data:image/png;base64,SHOULD_BE_STRIPPED",
+            dataBase64: "SHOULD_BE_STRIPPED",
+            warning: "Oversized",
+          },
+          {
+            path: "",
+            name: "notes.md",
+            kind: "unknown",
+            mimeType: "",
+            sizeBytes: -5,
+          },
+          { path: "/repo/ignored" },
+          "not-an-object",
+        ],
+      }),
+    );
+
+    const users = state.items.filter((i) => i.kind === "user");
+    expect(users).toHaveLength(2);
+    expect("attachments" in users[0]!).toBe(false);
+    expect(users[1]!.attachments).toEqual([
+      {
+        path: "/repo/shot.png",
+        name: "shot.png",
+        kind: "image",
+        mimeType: "image/png",
+        sizeBytes: 1024,
+        warning: "Oversized",
+      },
+      {
+        path: null,
+        name: "notes.md",
+        kind: "file",
+        mimeType: null,
+        sizeBytes: null,
+      },
+    ]);
+  });
+});
+
+describe("mavi_mode", () => {
+  it("updates permissionMode and appends an info notice with the mode label", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_mode", mode: "edit", at: 1000 }));
+    expect(state.permissionMode).toBe("edit");
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Permission mode changed to Edit files.",
+    });
+
+    applyLine(state, JSON.stringify({ type: "mavi_mode", mode: "bypass", at: 2000 }));
+    expect(state.permissionMode).toBe("bypass");
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Permission mode changed to Bypass.",
+    });
+
+    applyLine(state, JSON.stringify({ type: "mavi_mode", mode: "custom_mode", at: 3000 }));
+    expect(state.permissionMode).toBe("custom_mode");
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Permission mode changed to custom_mode.",
+    });
+
+    const countBefore = state.items.length;
+    applyLine(state, JSON.stringify({ type: "mavi_mode", at: 4000 }));
+    expect(state.items).toHaveLength(countBefore);
   });
 });

@@ -439,6 +439,8 @@
           id: `term-harness-${++ptySeq}`,
           shell: args?.program ? `/opt/homebrew/bin/${args.program}` : "/bin/zsh",
           cwd: args?.repoPath ?? ALL_REPOS[0],
+          // A harness session runs natively: Rust omits the field then.
+          isolation: undefined,
         }),
         cmd_terminal_write: () => null,
         cmd_terminal_resize: () => null,

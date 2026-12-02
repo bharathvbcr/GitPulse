@@ -263,8 +263,10 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                             ending: false,
                             parent_session_id: None,
                             title: None,
+                            name: None,
                             quiet_ms: None,
                             protected: false,
+                            isolation: None,
                         })
                         .collect();
                     Ok(serde_json::to_value(listed).unwrap())
@@ -387,6 +389,7 @@ fn spawn_request(session: &str) -> SpawnRequest {
         child_launcher: None,
         child_title: None,
         token_hash_hex: None,
+        isolation: None,
     }
 }
 

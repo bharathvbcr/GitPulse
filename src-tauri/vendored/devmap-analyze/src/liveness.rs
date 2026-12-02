@@ -231,14 +231,30 @@ pub const GO_TYPE_MENTION_REASON: &str =
 /// fact directly so that failure cannot turn a used type into a confident
 /// finding. Same file only: that is the scope the same-file rung is entitled to,
 /// and the one a Go type's unqualified name is exact in.
+///
+/// A type written with a package qualifier (`a other.t`, `var a other.t`) is
+/// another package's `t`: its `Type` reference has a `TypeQualifier` sibling
+/// annotating the same binding in the same scope, and it is no mention of a
+/// same-file `t`.
 fn go_type_mentions(extractions: &[Extraction]) -> HashMap<(&str, &str), HashSet<&str>> {
     let mut mentions: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
     for ext in extractions {
         if ext.language != "go" {
             continue;
         }
+        let qualified: HashSet<(Option<&str>, &str)> = ext
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::TypeQualifier)
+            .filter_map(|r| Some((r.enclosing_symbol.as_deref(), r.assigned_to.as_deref()?)))
+            .collect();
         for reference in &ext.references {
             if reference.kind != ReferenceKind::Type {
+                continue;
+            }
+            if reference.assigned_to.as_deref().is_some_and(|binding| {
+                qualified.contains(&(reference.enclosing_symbol.as_deref(), binding))
+            }) {
                 continue;
             }
             mentions
@@ -2156,6 +2172,8 @@ fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
     ) && match &row.resolution {
         Resolution::Unresolved { reason } => {
             reason != "implicit receiver method is overridden by an indexed subtype"
+                && !(row.class == UnresolvedClass::LocalBinding
+                    && reason.starts_with("no resolution rung matched Type reference "))
         }
         _ => true,
     }
@@ -2745,6 +2763,14 @@ fn is_template_snippet(symbol: &ExtractedSymbol) -> bool {
 /// the extractor reported them, duplicates removed. Empty for any other
 /// outcome.
 ///
+/// **Partial-parse charge policy (D-7 closed, Owner Decision A3):** the owner
+/// finalized the inside-declaration rule alone as the partial-parse charge
+/// policy, with no grammar-version false-positive allowlist. A nonzero-width
+/// region holding an identifier is exempt only when it lies inside a surviving
+/// non-`File`, non-snippet declaration (`InsideDeclaration`); nameless regions
+/// and zero-width `MISSING` tokens are also exempt (`Nameless`, `ZeroWidth`),
+/// and everything else is `Charged`.
+///
 /// Inside a declaration, the innermost one is named: a method is more use to
 /// a reader than the `impl` around it.
 fn partial_region_verdicts(ext: &Extraction) -> Vec<(TextRange, PartialRegionVerdict<'_>)> {
@@ -3149,6 +3175,10 @@ fn record_ambiguous(set: &mut HashSet<(String, String)>, file: &str, symbol: &st
         set.insert((file.to_string(), short_name.to_string()));
         if let Some(member) = short_name.rsplit('.').next() {
             set.insert((file.to_string(), member.to_string()));
+            let bare = member.trim_start_matches(['-', '+']);
+            if bare != member && !bare.is_empty() {
+                set.insert((file.to_string(), bare.to_string()));
+            }
         }
     }
 }

@@ -941,6 +941,30 @@ it("treats smooth mouse-wheel scrolling as on by default, switchable, and falls 
   }
 });
 
+it("keeps the agent prompt box off by default, switchable, and off for a corrupt value", async () => {
+  interfaceStore.reset();
+  expect(get(interfaceStore).terminalAgentComposer).toBe(false);
+  interfaceStore.setTerminalAgentComposer(true);
+  expect(get(interfaceStore).terminalAgentComposer).toBe(true);
+  interfaceStore.reset();
+  expect(get(interfaceStore).terminalAgentComposer).toBe(false);
+
+  const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const storage = memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ terminalAgentComposer: true }) });
+  try {
+    Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+    vi.resetModules();
+    expect(get((await import("../interfaceStore")).interfaceStore).terminalAgentComposer).toBe(true);
+    storage.setItem("gitpulse_interface_prefs", JSON.stringify({ terminalAgentComposer: "yes" }));
+    vi.resetModules();
+    expect(get((await import("../interfaceStore")).interfaceStore).terminalAgentComposer).toBe(false);
+  } finally {
+    if (restore) Object.defineProperty(globalThis, "window", restore);
+    else Reflect.deleteProperty(globalThis, "window");
+    vi.resetModules();
+  }
+});
+
 it("treats select to copy as on by default, switchable, and falls back to on for a corrupt value", async () => {
   interfaceStore.reset();
   expect(get(interfaceStore).terminalCopyOnSelect).toBe(true);
@@ -1437,5 +1461,59 @@ describe("remembered agent handoff", () => {
       kind: "external_terminal",
       permission: "ask",
     });
+  });
+});
+
+describe("interfaceStore schema versioning and forward compatibility", () => {
+  it("stamps schemaVersion, preserves unknown future keys, rejects array seenCoachMarks, and resets lastUpdateCheckAt on beta toggle", async () => {
+    const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+    try {
+      const storage = memoryStorage({
+        gitpulse_interface_prefs: JSON.stringify({
+          schemaVersion: 2,
+          futureSetting: { enabled: true },
+          showWalkthroughButton: true,
+          seenCoachMarks: ["not-a-record"],
+          includeBetaUpdates: false,
+          lastUpdateCheckAt: 1_700_000_000_000,
+          dismissedUpdateVersion: "1.6.0",
+        }),
+      });
+      Object.defineProperty(globalThis, "window", {
+        value: { localStorage: storage },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      const mod = await import("../interfaceStore");
+      const store = mod.interfaceStore;
+      const initial = get(store);
+
+      expect(initial.schemaVersion).toBe(mod.INTERFACE_PREFS_SCHEMA_VERSION);
+      expect(initial.seenCoachMarks).toEqual({});
+      expect(initial).not.toHaveProperty("futureSetting");
+
+      // Toggling includeBetaUpdates clears both dismissal and lastUpdateCheckAt.
+      store.setIncludeBetaUpdates(true);
+      store.flush();
+      const afterToggle = get(store);
+      expect(afterToggle.includeBetaUpdates).toBe(true);
+      expect(afterToggle.dismissedUpdateVersion).toBe("");
+      expect(afterToggle.lastUpdateCheckAt).toBe(0);
+
+      // Unknown future keys and higher schemaVersion survive the save, while
+      // retired keys are not carried back.
+      const saved = JSON.parse(storage.getItem("gitpulse_interface_prefs") ?? "{}") as Record<
+        string,
+        unknown
+      >;
+      expect(saved.schemaVersion).toBe(2);
+      expect(saved.futureSetting).toEqual({ enabled: true });
+      expect(saved).not.toHaveProperty("showWalkthroughButton");
+    } finally {
+      if (restore) Object.defineProperty(globalThis, "window", restore);
+      else Reflect.deleteProperty(globalThis, "window");
+      vi.resetModules();
+    }
   });
 });

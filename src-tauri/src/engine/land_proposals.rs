@@ -166,11 +166,6 @@ pub fn validate_trailer_value(value: &str) -> Result<&str, CommandError> {
     Ok(value)
 }
 
-/// Hard-rejects invalid trailer values for resolution commits (`Graft-Resolved-By`, etc.).
-pub fn validate_resolution_trailer_value(value: &str) -> Result<&str, CommandError> {
-    validate_trailer_value(value)
-}
-
 /// Formats a trailer value for a proposal commit: valid printable single-line
 /// values are kept verbatim; invalid values are escaped as printable single-line
 /// quoted ASCII (analogous to Go's `strconv.QuoteToASCII`).
@@ -310,21 +305,6 @@ impl FileResolutionVerdict {
         Self {
             key,
             outcome: FileResolutionOutcome::Proposed,
-            origin: ResolutionOrigin::Model,
-            hold_reason: None,
-            resolved_mode,
-            resolved_bytes,
-        }
-    }
-
-    pub fn resolved_by_model(
-        key: ConflictFileKey,
-        resolved_mode: Option<String>,
-        resolved_bytes: Option<Vec<u8>>,
-    ) -> Self {
-        Self {
-            key,
-            outcome: FileResolutionOutcome::Resolved,
             origin: ResolutionOrigin::Model,
             hold_reason: None,
             resolved_mode,
@@ -2015,7 +1995,6 @@ mod tests {
                 validate_trailer_value(bad).is_err(),
                 "expected rejection for {bad:?}"
             );
-            assert!(validate_resolution_trailer_value(bad).is_err());
         }
         assert_eq!(
             validate_trailer_value("alice (gpt-5)").unwrap(),

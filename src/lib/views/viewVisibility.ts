@@ -1,17 +1,28 @@
 import { isViewTab, type ViewTab } from "../repos/persist";
-import { VIEW_NAV, type ViewNavItem } from "./viewNav";
+import { sectionDisabled, viewDisabled } from "../features/clamp";
+import { orderedViewNav, VIEW_NAV, type ViewNavItem } from "./viewNav";
+import { sectionsFor, type ViewSection } from "./viewRegistry";
 
 /**
- * Which views the header nav lists.
+ * Which views and sections the header nav / section strip lists.
  *
- * The header is a shortcut surface, not the only door: a view hidden here is
- * still reachable from the command palette and the native View menu, and its
- * pane still renders when something switches to it. Hiding is therefore about
- * noise, never about capability — which is why `pinnedVisibleReason` exists.
+ * The header and section bar are shortcut surfaces for *cosmetically hidden*
+ * views/sections (`hiddenViews`, `hiddenSections`); *disabled* features
+ * (Settings → Features, `features.disabled`) are removed from navigation,
+ * shortcuts, menus, and palette entirely.
  */
 export interface ViewVisibilityContext {
   /** The view currently on screen. */
   activeTab: ViewTab;
+  /** Files still carrying conflict markers. */
+  conflictedCount?: number;
+  /** Preferred view tab ordering. */
+  viewOrder?: readonly ViewTab[];
+}
+
+export interface SectionVisibilityContext {
+  /** Currently active section inside `tab`. */
+  activeSection?: string | null;
   /** Files still carrying conflict markers. */
   conflictedCount?: number;
 }
@@ -26,29 +37,42 @@ export function sanitizeHiddenViews(value: unknown): ViewTab[] {
   return [...seen];
 }
 
+const MAX_HIDDEN_SECTIONS = 64;
+
+/**
+ * Sanitizes persisted `hiddenSections` (`"<view>:<section>"`), keeping only
+ * real sections registered on a current view.
+ */
+export function sanitizeHiddenSections(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== "string") continue;
+    const sep = entry.indexOf(":");
+    if (sep <= 0) continue;
+    const view = entry.slice(0, sep);
+    const section = entry.slice(sep + 1);
+    if (!isViewTab(view)) continue;
+    if (!sectionsFor(view).some((s) => s.id === section)) continue;
+    seen.add(`${view}:${section}`);
+    if (seen.size >= MAX_HIDDEN_SECTIONS) break;
+  }
+  return [...seen];
+}
+
 /**
  * Why a view is on screen despite being hidden, or null when the preference
- * applies.
- *
- * Two overrides, both about not lying to the user:
- *
- * - the active view, so the header always says where you are; and
- * - Work while conflicts are unresolved, so a cleaner header can never be the
- *   reason a parked merge goes unnoticed.
- *
- * The second override used to name Resolve, which was its own view. Resolve
- * is a section of Work now, so the pin follows the content: hiding Work with
- * conflicts outstanding would take away the door to the editor that fixes
- * them. Work also carries the count in its section bar, its rows sort blocked
- * worktrees first, and the status bar keeps an independent chip — the
- * guarantee is stronger than it was, not weaker.
+ * applies. Disabled views are never pinned unless they are currently active.
  */
 export function pinnedVisibleReason(
   id: ViewTab,
   context: ViewVisibilityContext,
+  disabled: readonly string[] = [],
 ): "active" | "conflicts" | null {
   if (id === context.activeTab) return "active";
-  if (id === "work" && (context.conflictedCount ?? 0) > 0) return "conflicts";
+  if (id === "work" && (context.conflictedCount ?? 0) > 0 && !viewDisabled(id, disabled)) {
+    return "conflicts";
+  }
   return null;
 }
 
@@ -56,16 +80,62 @@ export function isViewVisible(
   id: ViewTab,
   hidden: readonly ViewTab[],
   context: ViewVisibilityContext,
+  disabled: readonly string[] = [],
 ): boolean {
-  if (pinnedVisibleReason(id, context)) return true;
+  // Turned off is not hidden: no pin brings a disabled view back.
+  if (viewDisabled(id, disabled)) return false;
+  if (pinnedVisibleReason(id, context, disabled)) return true;
   return !hidden.includes(id);
 }
 
-/** The header list with hidden views removed, in registry order. */
+/** The header list with hidden and disabled views removed, in user order (or registry order). */
 export function visibleViewNav(
   hidden: readonly ViewTab[],
   context: ViewVisibilityContext,
   items: readonly ViewNavItem[] = VIEW_NAV,
+  disabled: readonly string[] = [],
 ): ViewNavItem[] {
-  return items.filter((item) => isViewVisible(item.id, hidden, context));
+  const ordered = orderedViewNav(context.viewOrder, items);
+  return ordered.filter((item) => isViewVisible(item.id, hidden, context, disabled));
+}
+
+/** Why a section stays listed in the section bar even when cosmetically hidden. */
+export function pinnedSectionReason(
+  tab: ViewTab,
+  sectionId: string,
+  context: SectionVisibilityContext = {},
+): "active" | "conflicts" | null {
+  if (sectionId === context.activeSection) return "active";
+  if (tab === "work" && sectionId === "overview" && (context.conflictedCount ?? 0) > 0) {
+    return "conflicts";
+  }
+  return null;
+}
+
+/**
+ * Whether a section is listed in the section bar. A section turned off in
+ * Settings → Features (`disabled`) is never listed, whatever pins it; a
+ * cosmetically hidden one is still listed while it is active or holds conflicts.
+ */
+export function isSectionVisible(
+  tab: ViewTab,
+  sectionId: string,
+  hiddenSections: readonly string[],
+  context: SectionVisibilityContext = {},
+  disabled: readonly string[] = [],
+): boolean {
+  if (sectionDisabled(tab, sectionId, disabled)) return false;
+  if (pinnedSectionReason(tab, sectionId, context)) return true;
+  return !hiddenSections.includes(`${tab}:${sectionId}`);
+}
+
+export function visibleSectionsFor(
+  tab: ViewTab,
+  hiddenSections: readonly string[],
+  context: SectionVisibilityContext = {},
+  disabled: readonly string[] = [],
+): ViewSection[] {
+  return sectionsFor(tab).filter((section) =>
+    isSectionVisible(tab, section.id, hiddenSections, context, disabled),
+  );
 }

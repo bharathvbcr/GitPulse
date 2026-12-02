@@ -146,11 +146,6 @@ export function dirtyAncestorCounts(statusPaths: readonly string[]): Map<string,
   return counts;
 }
 
-/** Directories that contain at least one dirty descendant. */
-export function dirtyAncestorSet(statusPaths: readonly string[]): Set<string> {
-  return new Set(dirtyAncestorCounts(statusPaths).keys());
-}
-
 export function mergeListedAndStatusPaths(
   listed: readonly string[],
   statusPaths: readonly string[],

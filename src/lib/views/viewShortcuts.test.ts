@@ -100,7 +100,15 @@ describe("the digit table matches the native menu", () => {
   });
 
   it("gives Work the accelerator the menu actually assigns it", () => {
-    expect(menuRs).toContain('actions::TAB_WORK, "Work", Some("F10")');
+    // menu.rs owns the chord as WORK_ACCEL; the item is built from, and a
+    // cleared override falls back to, default_accelerator (not a literal).
+    expect(menuRs).toContain('const WORK_ACCEL: &str = "F10";');
+    expect(menuRs).toMatch(
+      /if id == actions::TAB_WORK \{\s*return Some\(WORK_ACCEL\);/,
+    );
+    expect(menuRs).toMatch(
+      /actions::TAB_WORK,\s*"Work",\s*default_accelerator\(actions::TAB_WORK\),/,
+    );
     expect(viewAccelerator("work")).toBe("F10");
   });
 
@@ -158,8 +166,8 @@ describe("the cheat sheet is derived, not restated", () => {
   });
 
   it("renders the derived rows rather than a hand-written list", () => {
-    expect(sheet).toContain("...viewShortcutRows(os)");
-    expect(sheet).toContain("...sectionShortcutRows()");
+    expect(sheet).toContain("...viewShortcutRows(os, $featureStore.disabled)");
+    expect(sheet).toContain("...sectionShortcutRows($featureStore.disabled)");
   });
 
   it("produces one row per view and one per sectioned view", () => {

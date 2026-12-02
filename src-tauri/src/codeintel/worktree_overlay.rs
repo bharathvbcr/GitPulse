@@ -1370,6 +1370,7 @@ pub(super) fn is_stacked_delta_fully_synced(
         if truncated || deltas.len() > MAX_OVERLAY_DIRTY_FILES {
             return false;
         }
+        let policy = devmap_extract::PathPolicy::for_root(worktree);
         for (rel_path, kind) in deltas {
             match kind {
                 DeltaKind::Deleted => {
@@ -1380,7 +1381,7 @@ pub(super) fn is_stacked_delta_fully_synced(
                     }
                 }
                 DeltaKind::Modified => {
-                    if !devmap_extract::languages::is_indexable_source(&rel_path) {
+                    if !policy.evaluate(&rel_path).is_indexable() {
                         continue;
                     }
                     let Ok(Some(bytes)) =
@@ -1424,9 +1425,10 @@ pub(super) fn is_stacked_delta_fully_synced(
             return false;
         }
     }
+    let policy = devmap_extract::PathPolicy::for_root(worktree);
     for (path, scan_hash) in scanned_hashes {
         if hashes.get(path) != Some(&scan_hash) {
-            if !devmap_extract::languages::is_indexable_source(path) {
+            if !policy.evaluate(path).is_indexable() {
                 continue;
             }
             let Ok(Some(bytes)) = read_bounded_file(&worktree.join(path), MAX_OVERLAY_FILE_BYTES)
@@ -1941,7 +1943,7 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
     repo_path: &str,
     fallback_anchor: Option<&Path>,
 ) -> Result<DirtyNodeScan, CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let repo = crate::engine::validate_repo_git_safe(repo_path)?;
     refuse_legacy_base_store_ref(&repo)?;
 
     let prefer_stacked = is_sparse_worktree(&repo) && has_stack_lease_or_legacy_ref(&repo);

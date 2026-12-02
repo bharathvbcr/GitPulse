@@ -8,7 +8,7 @@
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
@@ -16,7 +16,11 @@
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
-  let { onNew, onOpen }: { onNew: () => void; onOpen: (key: string) => void } = $props();
+  let {
+    onNew,
+    onOpen,
+    onOpenSplit,
+  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } = $props();
 
   // Relative ages only need re-rendering while the rail is on screen.
   let now = $state(Date.now());
@@ -199,7 +203,11 @@
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
-          <li class="mavi-thread" class:mavi-thread-open={maviStore.openKey === record.key}>
+          <li
+            class="mavi-thread"
+            class:mavi-thread-open={maviStore.openKey === record.key}
+            class:mavi-thread-shown={maviStore.openKey !== record.key && !!maviStore.paneShowing(record.key)}
+          >
             {#if renaming === record.key}
               <form
                 class="mavi-thread-row rounded-lg flex items-center gap-2"
@@ -244,6 +252,17 @@
                 </span>
               </button>
               <span class="mavi-thread-actions rounded-full flex items-center gap-0.5">
+                {#if onOpenSplit}
+                  <button
+                    class="gp-icon-btn"
+                    data-size="sm"
+                    aria-label="Open {record.title} in a split pane"
+                    title="Open beside the current conversation"
+                    onclick={() => onOpenSplit(record.key)}
+                  >
+                    <Columns2 size={11} aria-hidden="true" />
+                  </button>
+                {/if}
                 <button
                   class="gp-icon-btn"
                   data-size="sm"
@@ -314,6 +333,10 @@
   }
   .mavi-thread-open .mavi-thread-row {
     box-shadow: inset 2px 0 0 rgb(var(--c-accent));
+  }
+  /* On screen in another pane: marked, but not as the one the rail acts on. */
+  .mavi-thread-shown .mavi-thread-row {
+    box-shadow: inset 2px 0 0 rgb(var(--c-accent) / 0.35);
   }
   .mavi-thread-actions {
     position: absolute;

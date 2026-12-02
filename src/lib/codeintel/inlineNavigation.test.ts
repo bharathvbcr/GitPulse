@@ -8,21 +8,18 @@ import {
 
 const mocks = vi.hoisted(() => ({
   searchSymbols: vi.fn(),
-  exploreSymbol: vi.fn(),
   symbolsForFile: vi.fn(),
   getNeighbors: vi.fn(),
 }));
 
 vi.mock("./client", () => ({
   searchSymbols: mocks.searchSymbols,
-  exploreSymbol: mocks.exploreSymbol,
   symbolsForFile: mocks.symbolsForFile,
   getNeighbors: mocks.getNeighbors,
 }));
 
 beforeEach(() => {
   mocks.searchSymbols.mockReset();
-  mocks.exploreSymbol.mockReset();
   mocks.symbolsForFile.mockReset();
   mocks.getNeighbors.mockReset();
 });
@@ -54,11 +51,6 @@ describe("inlineNavigation", () => {
         },
       ],
     });
-    mocks.exploreSymbol.mockResolvedValue({
-      available: true,
-      definitions: { items: [] },
-    });
-
     const resolved = await resolveSymbolDefinition("/repo", "buildStackPlan", "src/App.svelte");
     expect(resolved).toEqual({
       symbolName: "buildStackPlan",
@@ -68,20 +60,20 @@ describe("inlineNavigation", () => {
     });
   });
 
-  it("refines explore-only hits using symbolsForFile start lines", async () => {
-    mocks.searchSymbols.mockResolvedValue({ available: true, items: [] });
-    mocks.exploreSymbol.mockResolvedValue({
+  it("refines a search hit with no start line using symbolsForFile start lines", async () => {
+    mocks.searchSymbols.mockResolvedValue({
       available: true,
-      definitions: {
-        items: [
-          {
-            symbol_name: "PolicyEngine",
-            file_path: "src/policy.ts",
-            kind: "class",
-            id: "sym:1",
-          },
-        ],
-      },
+      items: [
+        {
+          symbol_name: "PolicyEngine",
+          file_path: "src/policy.ts",
+          kind: "class",
+          span_start_line: 0,
+          span_end_line: 0,
+          source_span: "",
+          score: 100,
+        },
+      ],
     });
     mocks.symbolsForFile.mockResolvedValue({
       available: true,

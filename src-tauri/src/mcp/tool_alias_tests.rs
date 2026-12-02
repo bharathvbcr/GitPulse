@@ -1,8 +1,9 @@
 //! `gitpulse_*` is accepted as a legacy alias of every listed `waylode_*` tool
 //! while the product transitions from GitPulse to Waylode. These tests hold the
 //! alias to the same path as the listed name: same schema, same refusals, same
-//! answer, nothing legacy listed by default, and opt-in `WAYLODE_MCP_EXPOSE_LEGACY=1`
-//! listing all 55 legacy aliases alongside the 66 canonical tools.
+//! answer, nothing legacy listed by default, opt-in `WAYLODE_MCP_EXPOSE_LEGACY=1`
+//! listing all 74 legacy aliases alongside the 86 canonical tools, and
+//! `WAYLODE_MCP_NO_DEVMAP=1` suppressing the 12 embedded `devmap_*` tools.
 
 use super::*;
 
@@ -59,21 +60,23 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
     let serial = crate::test_support::env::env_serial();
     let _off = crate::test_support::env::bind_env(&serial)
         .remove(EXPOSE_LEGACY_ENV)
-        .remove(LEGACY_EXPOSE_LEGACY_ENV);
+        .remove(LEGACY_EXPOSE_LEGACY_ENV)
+        .remove(NO_DEVMAP_ENV)
+        .remove(LEGACY_NO_DEVMAP_ENV);
 
     let names = listed();
-    let expected_canonical = 55 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 74 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
         expected_canonical,
-        "expected 55 waylode_* + {} devmap_*",
+        "expected 74 waylode_* + {} devmap_*",
         devmap_parity::TOOL_NAMES.len()
     );
     let own: Vec<&String> = names
         .iter()
         .filter(|n| n.starts_with(TOOL_PREFIX))
         .collect();
-    assert_eq!(own.len(), 55, "expected 55 waylode_* tools");
+    assert_eq!(own.len(), 74, "expected 74 waylode_* tools");
     for name in &names {
         assert!(
             !name.starts_with(TOOL_ALIAS_PREFIX),
@@ -87,17 +90,19 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
 }
 
 #[test]
-fn expose_legacy_lists_all_55_deprecated_aliases_beside_canonical_66() {
+fn expose_legacy_lists_all_74_deprecated_aliases_beside_canonical_86() {
     let serial = crate::test_support::env::env_serial();
-    let guard = crate::test_support::env::bind_env(&serial);
+    let guard = crate::test_support::env::bind_env(&serial)
+        .remove(NO_DEVMAP_ENV)
+        .remove(LEGACY_NO_DEVMAP_ENV);
     let _on = guard.set(EXPOSE_LEGACY_ENV, "1");
 
     let names = listed();
-    let expected_canonical = 55 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 74 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
-        expected_canonical + 55,
-        "expected {expected_canonical} canonical + 55 legacy tools"
+        expected_canonical + 74,
+        "expected {expected_canonical} canonical + 74 legacy tools"
     );
     assert!(names.contains(&"waylode_insights".to_string()));
     assert!(names.contains(&"gitpulse_insights".to_string()));
@@ -113,6 +118,41 @@ fn expose_legacy_lists_all_55_deprecated_aliases_beside_canonical_66() {
             .contains("DEPRECATED"),
         "{legacy_entry}"
     );
+}
+
+#[test]
+fn no_devmap_env_suppresses_embedded_devmap_tools() {
+    let serial = crate::test_support::env::env_serial();
+    let _guard = crate::test_support::env::bind_env(&serial)
+        .remove(EXPOSE_LEGACY_ENV)
+        .remove(LEGACY_EXPOSE_LEGACY_ENV)
+        .set(NO_DEVMAP_ENV, "1");
+
+    let names = listed();
+    assert_eq!(
+        names.len(),
+        74,
+        "expected 74 waylode_* tools with NO_DEVMAP=1"
+    );
+    assert!(names.iter().all(|n| !n.starts_with("devmap_")));
+    assert!(names.contains(&"waylode_insights".to_string()));
+    assert!(names.contains(&"waylode_host_load".to_string()));
+}
+
+#[test]
+fn no_devmap_and_expose_legacy_combined_lists_148_tools() {
+    let serial = crate::test_support::env::env_serial();
+    let _guard = crate::test_support::env::bind_env(&serial)
+        .set(NO_DEVMAP_ENV, "1")
+        .set(EXPOSE_LEGACY_ENV, "1");
+
+    let names = listed();
+    assert_eq!(
+        names.len(),
+        148,
+        "expected 74 canonical waylode_* + 74 legacy gitpulse_* tools"
+    );
+    assert!(names.iter().all(|n| !n.starts_with("devmap_")));
 }
 
 #[test]

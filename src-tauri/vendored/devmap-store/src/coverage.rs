@@ -47,6 +47,10 @@ pub const GAP_DISCOVERY_REFUSED: &str = "discovery_refused";
 /// a tree whose 1.7 MB caller was never read fresh.
 pub const GAP_OVER_LIMIT: &str = "over_limit";
 
+/// The stored `gap` value for a source file or directory discovery skipped by
+/// index policy (`PathPolicy`), naming the active rule.
+pub const GAP_EXCLUDED_BY_POLICY: &str = "excluded_by_policy";
+
 /// The stored `gap` value for a resolution budget that was exceeded and
 /// degraded some candidate lists instead of refusing the build.
 ///
@@ -133,6 +137,8 @@ pub struct CoverageGaps {
     pub not_parsed: CoverageGapSample,
     /// Discovery skipped the file for exceeding the source size limit.
     pub over_limit: CoverageGapSample,
+    /// Discovery skipped the path or directory by index policy (`PathPolicy`).
+    pub excluded_by_policy: CoverageGapSample,
     /// A grammar read the file and its tree holds `ERROR`/`MISSING` nodes;
     /// each row names the byte ranges lost.
     pub partial_parse: CoverageGapSample,
@@ -162,6 +168,8 @@ impl CoverageGaps {
             Some(&mut self.not_parsed)
         } else if gap == GAP_OVER_LIMIT {
             Some(&mut self.over_limit)
+        } else if gap == GAP_EXCLUDED_BY_POLICY {
+            Some(&mut self.excluded_by_policy)
         } else if gap == ExtractionGap::PartialParse.label() {
             Some(&mut self.partial_parse)
         } else if gap == GAP_RESOLUTION_BUDGET {
@@ -178,7 +186,7 @@ impl CoverageGaps {
     /// other is a row written to the database on every build and never read
     /// back — which is what happened to `call_blind` and `import_blind` between
     /// their introduction and this line.
-    pub(crate) fn labels() -> [&'static str; 9] {
+    pub(crate) fn labels() -> [&'static str; 10] {
         [
             GAP_DISCOVERY_REFUSED,
             ExtractionGap::ParseFailed.label(),
@@ -187,6 +195,7 @@ impl CoverageGaps {
             ExtractionGap::ImportBlind.label(),
             ExtractionGap::NotParsed.label(),
             GAP_OVER_LIMIT,
+            GAP_EXCLUDED_BY_POLICY,
             ExtractionGap::PartialParse.label(),
             GAP_RESOLUTION_BUDGET,
         ]
@@ -257,6 +266,24 @@ pub fn over_limit_inventory(report: &DiscoveryReport) -> Vec<DiscoveryRefusal> {
         .skipped_paths
         .iter()
         .filter(|(_, reason)| reason.over_limit().is_some())
+        .map(|(path, reason)| (path.as_str(), reason.to_string()))
+        .collect();
+    rows.into_iter()
+        .map(|(path, reason)| DiscoveryRefusal {
+            path: path.to_string(),
+            reason,
+        })
+        .collect()
+}
+
+/// The policy-excluded inventory a walk's report establishes: one row per
+/// path or pruned directory skipped by [`devmap_extract::PathPolicy`], by path,
+/// naming the rule (`ExcludedByPolicy { rule }`).
+pub fn excluded_by_policy_inventory(report: &DiscoveryReport) -> Vec<DiscoveryRefusal> {
+    let rows: BTreeMap<&str, String> = report
+        .skipped_paths
+        .iter()
+        .filter(|(_, reason)| reason.excluded_by_policy().is_some())
         .map(|(path, reason)| (path.as_str(), reason.to_string()))
         .collect();
     rows.into_iter()
@@ -378,7 +405,12 @@ mod write_read_symmetry {
     #[test]
     fn every_store_level_gap_label_has_a_read_slot() {
         let mut gaps = CoverageGaps::default();
-        for label in [GAP_DISCOVERY_REFUSED, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET] {
+        for label in [
+            GAP_DISCOVERY_REFUSED,
+            GAP_OVER_LIMIT,
+            GAP_EXCLUDED_BY_POLICY,
+            GAP_RESOLUTION_BUDGET,
+        ] {
             assert!(
                 gaps.slot(label).is_some(),
                 "`{label}` is written by the store and has no read slot"
@@ -399,7 +431,12 @@ mod write_read_symmetry {
         let writable: Vec<&str> = ExtractionGap::ALL
             .iter()
             .map(|gap| gap.label())
-            .chain([GAP_DISCOVERY_REFUSED, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET])
+            .chain([
+                GAP_DISCOVERY_REFUSED,
+                GAP_OVER_LIMIT,
+                GAP_EXCLUDED_BY_POLICY,
+                GAP_RESOLUTION_BUDGET,
+            ])
             .collect();
         for label in CoverageGaps::labels() {
             assert!(

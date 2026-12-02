@@ -337,6 +337,10 @@ describe("loadLayout fuzz/stress", () => {
       view: "files",
       openTarget: "tab",
     });
+    expect(loadSidebarNav('{"v":2,"view":"graph","openTarget":"split"}')).toEqual({
+      view: "graph",
+      openTarget: "split",
+    });
 
     const backing: Record<string, string> = {};
     const restore = installStorage(backing);
@@ -399,16 +403,18 @@ describe("doubleClickFollows", () => {
   });
 });
 
-describe("sidebarViewForKey: arrow keys move the Git | Explorer tabs", () => {
+describe("sidebarViewForKey: arrow keys move the Git | Graph | Explorer tabs", () => {
   it("lists the views in the order the switcher draws them", () => {
-    expect(SIDEBAR_VIEWS).toEqual(["git", "files"]);
+    expect(SIDEBAR_VIEWS).toEqual(["git", "graph", "files"]);
   });
 
   it("moves with the arrows, wrapping, and jumps with Home and End", () => {
-    expect(sidebarViewForKey("git", "ArrowRight")).toBe("files");
+    expect(sidebarViewForKey("git", "ArrowRight")).toBe("graph");
+    expect(sidebarViewForKey("graph", "ArrowRight")).toBe("files");
     expect(sidebarViewForKey("files", "ArrowRight")).toBe("git");
     expect(sidebarViewForKey("git", "ArrowLeft")).toBe("files");
-    expect(sidebarViewForKey("files", "ArrowLeft")).toBe("git");
+    expect(sidebarViewForKey("graph", "ArrowLeft")).toBe("git");
+    expect(sidebarViewForKey("files", "ArrowLeft")).toBe("graph");
     expect(sidebarViewForKey("files", "Home")).toBe("git");
     expect(sidebarViewForKey("git", "End")).toBe("files");
   });

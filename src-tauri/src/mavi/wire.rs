@@ -8,8 +8,12 @@
 //! the agent actually sent. A page therefore cannot answer "allow" with input
 //! the agent never asked to run.
 
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
 
 /// The longest line passed on to the page. A tool result that reads a large
 /// file can be megabytes. Past this the line is replaced by a marker that
@@ -23,6 +27,47 @@ pub(crate) const MAX_PENDING: usize = 64;
 /// The longest deny message or user turn the host forwards.
 pub(crate) const MAX_TEXT_BYTES: usize = 256 * 1024;
 
+/// The most attachments allowed on a single user turn.
+pub(crate) const MAX_ATTACHMENTS: usize = 12;
+
+/// Maximum number of paths inspected in a single pick/drop call before frontend deduplication.
+const MAX_INSPECT_PATHS: usize = 64;
+
+/// Maximum decoded byte size of a single inline image attachment (5 MiB).
+pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// Maximum cumulative decoded byte size of all inline image attachments in one turn (20 MiB).
+pub(crate) const MAX_TOTAL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MaviAttachmentInput {
+    #[serde(default)]
+    pub path: Option<String>,
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub data_base64: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviAttachmentInfo {
+    pub path: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub mime_type: Option<String>,
+    pub size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_data_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 /// What the host has to act on in one line from the agent.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Signal {
@@ -30,10 +75,31 @@ pub(crate) enum Signal {
     TurnEnded,
     /// The agent asks whether a tool may run.
     PermissionRequest { request_id: String },
+    /// The agent answered a host-initiated `control_request`.
+    ControlResponse {
+        request_id: String,
+        ok: bool,
+        mode: Option<String>,
+        error: Option<String>,
+        error_code: Option<String>,
+    },
+    /// The agent's `system/status`, carrying an updated `permissionMode`.
+    StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
     /// Nothing for the host to do.
     None,
+}
+
+const MAX_CONTROL_ERROR_CHARS: usize = 500;
+
+fn sanitize_control_error(raw: &str) -> Option<String> {
+    let redacted = dc_redact::redact_secrets(raw);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_CONTROL_ERROR_CHARS).collect())
 }
 
 /// Classifies one complete line. A line that is not JSON is `None`. The page
@@ -59,6 +125,56 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                 _ => Signal::None,
             }
         }
+        "control_response" => {
+            let resp = value.get("response");
+            match resp
+                .and_then(|r| r.get("request_id"))
+                .and_then(Value::as_str)
+            {
+                Some(id) if !id.is_empty() && id.len() <= 200 => {
+                    let ok = resp.and_then(|r| r.get("subtype")).and_then(Value::as_str)
+                        == Some("success");
+                    let mode = resp
+                        .and_then(|r| r.pointer("/response/mode"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let error_code = resp
+                        .and_then(|r| r.get("error_code"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let raw_error = resp.and_then(|r| {
+                        r.get("error").and_then(|e| {
+                            e.as_str()
+                                .or_else(|| e.get("message").and_then(Value::as_str))
+                        })
+                    });
+                    let error = if ok {
+                        None
+                    } else {
+                        match error_code.as_deref() {
+                            Some("bypass_not_launched") => Some(
+                                "This session was started before live Bypass switching was enabled. Stop and resume the thread in Bypass mode."
+                                    .to_owned(),
+                            ),
+                            Some("bypass_disabled") => Some(
+                                "Bypass mode is disabled by your Claude Code settings.".to_owned(),
+                            ),
+                            _ => raw_error.and_then(sanitize_control_error),
+                        }
+                    };
+                    Signal::ControlResponse {
+                        request_id: id.to_owned(),
+                        ok,
+                        mode,
+                        error,
+                        error_code,
+                    }
+                }
+                _ => Signal::None,
+            }
+        }
         "system" if value.get("subtype").and_then(Value::as_str) == Some("init") => {
             let is_structured_backend = matches!(
                 value.get("backend").and_then(Value::as_str),
@@ -81,6 +197,17 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                     }
                 }
                 _ => Signal::None,
+            }
+        }
+        "system" if value.get("subtype").and_then(Value::as_str) == Some("status") => {
+            match value
+                .get("permissionMode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(mode) => Signal::StatusPermissionMode(mode.to_owned()),
+                None => Signal::None,
             }
         }
         _ => Signal::None,
@@ -121,22 +248,677 @@ pub(crate) fn synthetic(kind: &str, fields: Value) -> String {
     value.to_string()
 }
 
-/// A user turn.
-pub(crate) fn user_message(text: &str) -> Result<String, String> {
+/// Validates an attachment path, rejecting empty or control-character paths.
+pub(crate) fn validate_attachment_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.trim().is_empty() {
+        return Err("Attachment path cannot be empty.".into());
+    }
+    if path.chars().any(char::is_control) {
+        return Err("Attachment path contains invalid control characters.".into());
+    }
+    Ok(())
+}
+
+/// Detects an inline-supported image MIME type from magic bytes.
+pub(crate) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Maps an image file extension to its inline-supported MIME type.
+pub(crate) fn image_mime_from_extension(path: &str) -> Option<&'static str> {
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn guess_non_image_mime(path: &str) -> Option<String> {
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" => "text/plain",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        _ => return None,
+    };
+    Some(mime.to_owned())
+}
+
+fn attachment_name_from_path(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// Inspects local file/directory paths for attachment previews and metadata.
+pub(crate) fn inspect_attachment_paths(
+    paths: Vec<String>,
+) -> Result<Vec<MaviAttachmentInfo>, String> {
+    for path in &paths {
+        validate_attachment_path(path)?;
+    }
+    let mut out = Vec::with_capacity(paths.len().min(MAX_INSPECT_PATHS));
+    for (index, path) in paths.into_iter().take(MAX_INSPECT_PATHS).enumerate() {
+        let include_preview = index < MAX_ATTACHMENTS;
+        let name = attachment_name_from_path(&path);
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                out.push(MaviAttachmentInfo {
+                    mime_type: guess_non_image_mime(&path),
+                    path: Some(path),
+                    name,
+                    kind: "file".into(),
+                    size_bytes: None,
+                    preview_data_url: None,
+                    warning: Some("File not found or unreadable.".into()),
+                });
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            out.push(MaviAttachmentInfo {
+                path: Some(path),
+                name,
+                kind: "directory".into(),
+                mime_type: None,
+                size_bytes: None,
+                preview_data_url: None,
+                warning: None,
+            });
+            continue;
+        }
+        if !meta.is_file() {
+            out.push(MaviAttachmentInfo {
+                path: Some(path),
+                name,
+                kind: "file".into(),
+                mime_type: None,
+                size_bytes: None,
+                preview_data_url: None,
+                warning: Some("Unsupported file type.".into()),
+            });
+            continue;
+        }
+        if let Some(ext_mime) = image_mime_from_extension(&path) {
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                out.push(MaviAttachmentInfo {
+                    path: Some(path),
+                    name,
+                    kind: "file".into(),
+                    mime_type: None,
+                    size_bytes: Some(meta.len()),
+                    preview_data_url: None,
+                    warning: Some("Couldn't read image file.".into()),
+                });
+                continue;
+            };
+            if meta.len() > MAX_IMAGE_BYTES as u64 {
+                let mut head = Vec::with_capacity(12);
+                let _ = (&mut file).take(12).read_to_end(&mut head);
+                if let Some(mime) = detect_image_mime(&head) {
+                    out.push(MaviAttachmentInfo {
+                        path: Some(path),
+                        name,
+                        kind: "image".into(),
+                        mime_type: Some(mime.into()),
+                        size_bytes: Some(meta.len()),
+                        preview_data_url: None,
+                        warning: Some(
+                            "Image exceeds 5 MiB limit and will be sent as a file path reference."
+                                .into(),
+                        ),
+                    });
+                } else {
+                    out.push(MaviAttachmentInfo {
+                        path: Some(path),
+                        name,
+                        kind: "file".into(),
+                        mime_type: None,
+                        size_bytes: Some(meta.len()),
+                        preview_data_url: None,
+                        warning: Some(
+                            "File does not match a supported image format; attached as a file reference."
+                                .into(),
+                        ),
+                    });
+                }
+                continue;
+            }
+            if !include_preview {
+                let mut head = Vec::with_capacity(12);
+                let _ = (&mut file).take(12).read_to_end(&mut head);
+                if let Some(mime) = detect_image_mime(&head) {
+                    out.push(MaviAttachmentInfo {
+                        path: Some(path),
+                        name,
+                        kind: "image".into(),
+                        mime_type: Some(mime.into()),
+                        size_bytes: Some(meta.len()),
+                        preview_data_url: None,
+                        warning: None,
+                    });
+                } else {
+                    out.push(MaviAttachmentInfo {
+                        path: Some(path),
+                        name,
+                        kind: "file".into(),
+                        mime_type: Some(ext_mime.into()),
+                        size_bytes: Some(meta.len()),
+                        preview_data_url: None,
+                        warning: Some(
+                            "File does not match a supported image format; attached as a file reference."
+                                .into(),
+                        ),
+                    });
+                }
+                continue;
+            }
+            let cap = usize::try_from(meta.len())
+                .unwrap_or(MAX_IMAGE_BYTES + 1)
+                .min(MAX_IMAGE_BYTES + 1);
+            let mut buf = Vec::with_capacity(cap);
+            if file
+                .take(MAX_IMAGE_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                out.push(MaviAttachmentInfo {
+                    path: Some(path),
+                    name,
+                    kind: "file".into(),
+                    mime_type: None,
+                    size_bytes: Some(meta.len()),
+                    preview_data_url: None,
+                    warning: Some("Couldn't read image file.".into()),
+                });
+                continue;
+            }
+            if buf.len() > MAX_IMAGE_BYTES {
+                if let Some(mime) = detect_image_mime(&buf) {
+                    out.push(MaviAttachmentInfo {
+                        path: Some(path),
+                        name,
+                        kind: "image".into(),
+                        mime_type: Some(mime.into()),
+                        size_bytes: Some(meta.len()),
+                        preview_data_url: None,
+                        warning: Some(
+                            "Image exceeds 5 MiB limit and will be sent as a file path reference."
+                                .into(),
+                        ),
+                    });
+                } else {
+                    out.push(MaviAttachmentInfo {
+                        path: Some(path),
+                        name,
+                        kind: "file".into(),
+                        mime_type: None,
+                        size_bytes: Some(meta.len()),
+                        preview_data_url: None,
+                        warning: Some(
+                            "File does not match a supported image format; attached as a file reference."
+                                .into(),
+                        ),
+                    });
+                }
+                continue;
+            }
+            if let Some(mime) = detect_image_mime(&buf) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+                out.push(MaviAttachmentInfo {
+                    path: Some(path),
+                    name,
+                    kind: "image".into(),
+                    mime_type: Some(mime.into()),
+                    size_bytes: Some(buf.len() as u64),
+                    preview_data_url: Some(format!("data:{mime};base64,{b64}")),
+                    warning: None,
+                });
+            } else {
+                out.push(MaviAttachmentInfo {
+                    path: Some(path),
+                    name,
+                    kind: "file".into(),
+                    mime_type: None,
+                    size_bytes: Some(buf.len() as u64),
+                    preview_data_url: None,
+                    warning: Some(
+                        "File does not match a supported image format; attached as a file reference."
+                            .into(),
+                    ),
+                });
+            }
+        } else {
+            out.push(MaviAttachmentInfo {
+                mime_type: guess_non_image_mime(&path),
+                path: Some(path),
+                name,
+                kind: "file".into(),
+                size_bytes: Some(meta.len()),
+                preview_data_url: None,
+                warning: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn display_attachment_path(att: &MaviAttachmentInput, local_root: Option<&str>) -> String {
+    match att.path.as_deref() {
+        Some(path) => local_root
+            .and_then(|root| super::worktree::relative_text(root, path))
+            .unwrap_or_else(|| path.to_owned()),
+        None => att.name.clone(),
+    }
+}
+
+// Each argument is one independent field of the reference line and its timeline
+// entry, set differently at every call site; a params struct would only move
+// the same eight names into a literal built beside each call.
+#[allow(clippy::too_many_arguments)]
+fn push_file_reference(
+    ref_lines: &mut Vec<String>,
+    timeline: &mut Vec<MaviAttachmentInfo>,
+    att: &MaviAttachmentInput,
+    local_root: Option<&str>,
+    kind: &str,
+    mime_type: Option<String>,
+    size_bytes: Option<u64>,
+    warning: Option<String>,
+) {
+    let shown = display_attachment_path(att, local_root);
+    if kind == "directory" {
+        let clean = shown.trim_end_matches(['/', '\\']);
+        if clean.is_empty() {
+            ref_lines.push("- / (directory)".into());
+        } else {
+            ref_lines.push(format!("- {clean}/ (directory)"));
+        }
+    } else {
+        ref_lines.push(format!("- {shown} (file)"));
+    }
+    timeline.push(MaviAttachmentInfo {
+        path: att.path.clone(),
+        name: att.name.clone(),
+        kind: kind.to_owned(),
+        mime_type,
+        size_bytes,
+        preview_data_url: None,
+        warning,
+    });
+}
+
+/// A user turn with optional file/image attachments.
+///
+/// Returns the serialized `stream-json` line to write to the agent's stdin and
+/// the lightweight [`MaviAttachmentInfo`] list for the `mavi_user` timeline
+/// line (with `preview_data_url` always `None`).
+pub(crate) fn user_message_with_attachments(
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+    local_root: Option<&str>,
+) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
     let text = text.trim_end();
-    if text.trim().is_empty() {
+    if text.trim().is_empty() && attachments.is_empty() {
         return Err("Write a message first.".into());
     }
     if text.len() > MAX_TEXT_BYTES {
         return Err("The message is longer than 256 KiB.".into());
     }
-    Ok(json!({"type":"user","message":{"role":"user","content":text}}).to_string())
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(format!(
+            "Attach at most {MAX_ATTACHMENTS} items per message."
+        ));
+    }
+
+    let mut image_blocks: Vec<Value> = Vec::new();
+    let mut ref_lines: Vec<String> = Vec::new();
+    let mut timeline: Vec<MaviAttachmentInfo> = Vec::with_capacity(attachments.len());
+    let mut total_image_bytes: usize = 0;
+
+    for att in attachments {
+        if att.name.trim().is_empty() || att.name.chars().any(char::is_control) {
+            return Err("Attachment name is empty or contains invalid characters.".into());
+        }
+        if let Some(path) = att.path.as_deref() {
+            validate_attachment_path(path)?;
+        }
+        match att.kind.as_str() {
+            "directory" => {
+                push_file_reference(
+                    &mut ref_lines,
+                    &mut timeline,
+                    att,
+                    local_root,
+                    "directory",
+                    None,
+                    None,
+                    None,
+                );
+            }
+            "file" => {
+                let missing_warning = att
+                    .path
+                    .as_deref()
+                    .filter(|_| local_root.is_some())
+                    .and_then(|p| std::fs::metadata(p).err())
+                    .map(|_| "File not found or unreadable.".to_owned());
+                push_file_reference(
+                    &mut ref_lines,
+                    &mut timeline,
+                    att,
+                    local_root,
+                    "file",
+                    att.mime_type.clone(),
+                    att.size_bytes,
+                    missing_warning,
+                );
+            }
+            "image" => {
+                if let Some(raw_b64) = att.data_base64.as_deref() {
+                    if raw_b64.trim().is_empty() || raw_b64.chars().any(char::is_control) {
+                        return Err(format!("Invalid base64 image data for {}.", att.name));
+                    }
+                    let max_b64_len = (MAX_IMAGE_BYTES / 3 + 2) * 4;
+                    if raw_b64.len() > max_b64_len {
+                        if att.path.is_some() {
+                            push_file_reference(
+                                &mut ref_lines,
+                                &mut timeline,
+                                att,
+                                local_root,
+                                "image",
+                                att.mime_type.clone(),
+                                att.size_bytes,
+                                Some(
+                                    "Image exceeds 5 MiB limit and was sent as a file path reference."
+                                        .into(),
+                                ),
+                            );
+                            continue;
+                        }
+                        return Err(format!("Image {} exceeds the 5 MiB limit.", att.name));
+                    }
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(raw_b64)
+                        .map_err(|_| format!("Invalid base64 image data for {}.", att.name))?;
+                    if bytes.len() > MAX_IMAGE_BYTES {
+                        if att.path.is_some() {
+                            push_file_reference(
+                                &mut ref_lines,
+                                &mut timeline,
+                                att,
+                                local_root,
+                                "image",
+                                att.mime_type.clone(),
+                                Some(bytes.len() as u64),
+                                Some(
+                                    "Image exceeds 5 MiB limit and was sent as a file path reference."
+                                        .into(),
+                                ),
+                            );
+                            continue;
+                        }
+                        return Err(format!("Image {} exceeds the 5 MiB limit.", att.name));
+                    }
+                    let Some(mime) = detect_image_mime(&bytes) else {
+                        if att.path.is_some() {
+                            push_file_reference(
+                                &mut ref_lines,
+                                &mut timeline,
+                                att,
+                                local_root,
+                                "file",
+                                None,
+                                Some(bytes.len() as u64),
+                                Some(
+                                    "Image format is not supported for inline preview; sent as a file path reference."
+                                        .into(),
+                                ),
+                            );
+                            continue;
+                        }
+                        return Err(format!(
+                            "Unsupported image format for {}. Only PNG, JPEG, GIF, and WebP are supported.",
+                            att.name
+                        ));
+                    };
+                    if total_image_bytes + bytes.len() > MAX_TOTAL_IMAGE_BYTES {
+                        if att.path.is_some() {
+                            push_file_reference(
+                                &mut ref_lines,
+                                &mut timeline,
+                                att,
+                                local_root,
+                                "image",
+                                Some(mime.into()),
+                                Some(bytes.len() as u64),
+                                Some(
+                                    "Total inline image size exceeds 20 MiB; sent as a file path reference."
+                                        .into(),
+                                ),
+                            );
+                            continue;
+                        }
+                        return Err(
+                            "Total inline image attachments exceed the 20 MiB limit.".into()
+                        );
+                    }
+                    total_image_bytes += bytes.len();
+                    let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    image_blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": mime,
+                            "data": canonical_b64,
+                        }
+                    }));
+                    if att.path.is_some() {
+                        let shown = display_attachment_path(att, local_root);
+                        ref_lines.push(format!("- {shown} (image, attached inline)"));
+                    }
+                    timeline.push(MaviAttachmentInfo {
+                        path: att.path.clone(),
+                        name: att.name.clone(),
+                        kind: "image".into(),
+                        mime_type: Some(mime.into()),
+                        size_bytes: Some(bytes.len() as u64),
+                        preview_data_url: None,
+                        warning: None,
+                    });
+                } else if let Some(path) = att.path.as_deref() {
+                    let file = std::fs::File::open(path)
+                        .map_err(|e| format!("Couldn't read attached image {}: {e}", att.name))?;
+                    let meta = file.metadata().map_err(|e| {
+                        format!("Couldn't inspect attached image {}: {e}", att.name)
+                    })?;
+                    if !meta.is_file() {
+                        return Err(format!(
+                            "Attached image {} is not a regular file.",
+                            att.name
+                        ));
+                    }
+                    if meta.len() > MAX_IMAGE_BYTES as u64 {
+                        let mut head = Vec::with_capacity(12);
+                        let _ = (&file).take(12).read_to_end(&mut head);
+                        let mime = detect_image_mime(&head)
+                            .map(str::to_owned)
+                            .or_else(|| att.mime_type.clone());
+                        push_file_reference(
+                            &mut ref_lines,
+                            &mut timeline,
+                            att,
+                            local_root,
+                            "image",
+                            mime,
+                            Some(meta.len()),
+                            Some(
+                                "Image exceeds 5 MiB limit and was sent as a file path reference."
+                                    .into(),
+                            ),
+                        );
+                        continue;
+                    }
+                    let cap = usize::try_from(meta.len())
+                        .unwrap_or(MAX_IMAGE_BYTES + 1)
+                        .min(MAX_IMAGE_BYTES + 1);
+                    let mut buf = Vec::with_capacity(cap);
+                    file.take(MAX_IMAGE_BYTES as u64 + 1)
+                        .read_to_end(&mut buf)
+                        .map_err(|e| format!("Couldn't read attached image {}: {e}", att.name))?;
+                    if buf.len() > MAX_IMAGE_BYTES {
+                        let mime = detect_image_mime(&buf)
+                            .map(str::to_owned)
+                            .or_else(|| att.mime_type.clone());
+                        push_file_reference(
+                            &mut ref_lines,
+                            &mut timeline,
+                            att,
+                            local_root,
+                            "image",
+                            mime,
+                            Some(meta.len()),
+                            Some(
+                                "Image exceeds 5 MiB limit and was sent as a file path reference."
+                                    .into(),
+                            ),
+                        );
+                        continue;
+                    }
+                    let Some(mime) = detect_image_mime(&buf) else {
+                        push_file_reference(
+                            &mut ref_lines,
+                            &mut timeline,
+                            att,
+                            local_root,
+                            "file",
+                            None,
+                            Some(buf.len() as u64),
+                            Some(
+                                "Image format couldn't be verified; sent as a file path reference."
+                                    .into(),
+                            ),
+                        );
+                        continue;
+                    };
+                    if total_image_bytes + buf.len() > MAX_TOTAL_IMAGE_BYTES {
+                        push_file_reference(
+                            &mut ref_lines,
+                            &mut timeline,
+                            att,
+                            local_root,
+                            "image",
+                            Some(mime.into()),
+                            Some(buf.len() as u64),
+                            Some(
+                                "Total inline image size exceeds 20 MiB; sent as a file path reference."
+                                    .into(),
+                            ),
+                        );
+                        continue;
+                    }
+                    total_image_bytes += buf.len();
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+                    image_blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": mime,
+                            "data": b64,
+                        }
+                    }));
+                    let shown = display_attachment_path(att, local_root);
+                    ref_lines.push(format!("- {shown} (image, attached inline)"));
+                    timeline.push(MaviAttachmentInfo {
+                        path: att.path.clone(),
+                        name: att.name.clone(),
+                        kind: "image".into(),
+                        mime_type: Some(mime.into()),
+                        size_bytes: Some(buf.len() as u64),
+                        preview_data_url: None,
+                        warning: None,
+                    });
+                } else {
+                    return Err(format!(
+                        "Attached image {} has neither a path nor image data.",
+                        att.name
+                    ));
+                }
+            }
+            other => return Err(format!("Unsupported attachment kind: {other}")),
+        }
+    }
+
+    let prompt_text = if !ref_lines.is_empty() {
+        let refs_block = format!("Attached files:\n{}", ref_lines.join("\n"));
+        if text.trim().is_empty() {
+            refs_block
+        } else {
+            format!("{text}\n\n{refs_block}")
+        }
+    } else if !text.trim().is_empty() {
+        text.to_owned()
+    } else {
+        "See attached image(s).".to_owned()
+    };
+
+    if prompt_text.len() > MAX_TEXT_BYTES {
+        return Err("The message and attachment references exceed 256 KiB.".into());
+    }
+
+    let wire_line = if image_blocks.is_empty() {
+        json!({"type":"user","message":{"role":"user","content":prompt_text}}).to_string()
+    } else {
+        image_blocks.push(json!({"type":"text","text":prompt_text}));
+        json!({"type":"user","message":{"role":"user","content":image_blocks}}).to_string()
+    };
+
+    Ok((wire_line, timeline))
+}
+
+/// A user turn.
+#[allow(dead_code)]
+pub(crate) fn user_message(text: &str) -> Result<String, String> {
+    user_message_with_attachments(text, &[], None).map(|(line, _)| line)
 }
 
 /// An interrupt of the running turn.
 pub(crate) fn interrupt(request_id: &str) -> String {
     json!({"type":"control_request","request_id":request_id,"request":{"subtype":"interrupt"}})
         .to_string()
+}
+
+/// A live permission-mode update sent over the control channel.
+pub(crate) fn set_permission_mode(request_id: &str, mode: &str) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "set_permission_mode", "mode": mode }
+    })
+    .to_string()
 }
 
 /// How the person answered a permission request.
@@ -193,6 +975,16 @@ impl Pending {
 
     pub(crate) fn len(&self) -> usize {
         self.open.len()
+    }
+
+    /// Every open request is a question (`AskUserQuestion`), none a
+    /// permission. False when nothing is open.
+    pub(crate) fn questions_only(&self) -> bool {
+        !self.open.is_empty()
+            && self
+                .open
+                .values()
+                .all(|(tool, _)| tool == "AskUserQuestion")
     }
 
     /// Every open request is void once the process is gone or the turn ended.
@@ -827,6 +1619,382 @@ mod tests {
                 .as_str()
                 .map(str::len),
             Some(MAX_LINE_BYTES + 10)
+        );
+    }
+
+    const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    const TINY_JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    const TINY_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00";
+    const TINY_WEBP: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 ";
+
+    #[test]
+    fn inspect_attachment_paths_handles_images_files_dirs_missing_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let png_path = root.join("shot.png");
+        let jpg_path = root.join("photo.JPG");
+        let gif_path = root.join("anim.gif");
+        let webp_path = root.join("pic.webp");
+        let fake_png = root.join("fake.png");
+        let txt_path = root.join("notes.txt");
+        let sub_dir = root.join("sub");
+        let big_png = root.join("huge.png");
+        let missing = root.join("missing.rs");
+
+        std::fs::write(&png_path, TINY_PNG).unwrap();
+        std::fs::write(&jpg_path, TINY_JPEG).unwrap();
+        std::fs::write(&gif_path, TINY_GIF).unwrap();
+        std::fs::write(&webp_path, TINY_WEBP).unwrap();
+        std::fs::write(&fake_png, b"not actually a png").unwrap();
+        std::fs::write(&txt_path, b"hello").unwrap();
+        std::fs::create_dir(&sub_dir).unwrap();
+        let mut oversized = TINY_PNG.to_vec();
+        oversized.resize(MAX_IMAGE_BYTES + 64, 0);
+        std::fs::write(&big_png, &oversized).unwrap();
+
+        let infos = inspect_attachment_paths(vec![
+            png_path.to_string_lossy().into_owned(),
+            jpg_path.to_string_lossy().into_owned(),
+            gif_path.to_string_lossy().into_owned(),
+            webp_path.to_string_lossy().into_owned(),
+            fake_png.to_string_lossy().into_owned(),
+            txt_path.to_string_lossy().into_owned(),
+            sub_dir.to_string_lossy().into_owned(),
+            big_png.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+
+        assert_eq!(infos.len(), 9);
+        assert_eq!(infos[0].kind, "image");
+        assert_eq!(infos[0].mime_type.as_deref(), Some("image/png"));
+        assert!(infos[0]
+            .preview_data_url
+            .as_deref()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(infos[1].mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(infos[2].mime_type.as_deref(), Some("image/gif"));
+        assert_eq!(infos[3].mime_type.as_deref(), Some("image/webp"));
+
+        assert_eq!(infos[4].kind, "file");
+        assert!(infos[4].preview_data_url.is_none());
+        assert!(infos[4].warning.is_some());
+
+        assert_eq!(infos[5].kind, "file");
+        assert_eq!(infos[5].mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(infos[5].size_bytes, Some(5));
+        assert!(infos[5].warning.is_none());
+
+        assert_eq!(infos[6].kind, "directory");
+        assert_eq!(infos[6].size_bytes, None);
+
+        assert_eq!(infos[7].kind, "image");
+        assert!(infos[7].preview_data_url.is_none());
+        assert!(infos[7].warning.as_deref().unwrap().contains("5 MiB"));
+
+        assert_eq!(infos[8].kind, "file");
+        assert_eq!(infos[8].size_bytes, None);
+        assert!(infos[8].warning.is_some());
+
+        // Control chars rejected; inspect returns up to MAX_INSPECT_PATHS items with previews only on the first 12.
+        assert!(inspect_attachment_paths(vec!["/tmp/a\0b.txt".into()]).is_err());
+        let many: Vec<String> = (0..15)
+            .map(|i| {
+                let p = root.join(format!("m-{i}.png"));
+                std::fs::write(&p, TINY_PNG).unwrap();
+                p.to_string_lossy().into_owned()
+            })
+            .collect();
+        let many_infos = inspect_attachment_paths(many).unwrap();
+        assert_eq!(many_infos.len(), 15);
+        assert!(many_infos[MAX_ATTACHMENTS - 1].preview_data_url.is_some());
+        assert!(many_infos[MAX_ATTACHMENTS].preview_data_url.is_none());
+
+        let over_inspect: Vec<String> = (0..(MAX_INSPECT_PATHS + 5))
+            .map(|i| {
+                root.join(format!("x-{i}.txt"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let capped_inspect = inspect_attachment_paths(over_inspect).unwrap();
+        assert_eq!(capped_inspect.len(), MAX_INSPECT_PATHS);
+    }
+
+    #[test]
+    fn user_message_with_attachments_builds_image_blocks_and_file_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let root_str = root.to_string_lossy().into_owned();
+        let img = root.join("shot.png");
+        std::fs::write(&img, TINY_PNG).unwrap();
+
+        let attachments = vec![
+            MaviAttachmentInput {
+                path: Some(img.to_string_lossy().into_owned()),
+                name: "shot.png".into(),
+                kind: "image".into(),
+                mime_type: Some("image/png".into()),
+                data_base64: None,
+                size_bytes: Some(TINY_PNG.len() as u64),
+            },
+            MaviAttachmentInput {
+                path: Some(root.join("src/main.rs").to_string_lossy().into_owned()),
+                name: "main.rs".into(),
+                kind: "file".into(),
+                mime_type: None,
+                data_base64: None,
+                size_bytes: Some(100),
+            },
+            MaviAttachmentInput {
+                path: Some(root.join("docs").to_string_lossy().into_owned()),
+                name: "docs".into(),
+                kind: "directory".into(),
+                mime_type: None,
+                data_base64: None,
+                size_bytes: None,
+            },
+        ];
+
+        let (line, timeline) =
+            user_message_with_attachments("Check these", &attachments, Some(&root_str)).unwrap();
+        let val: Value = serde_json::from_str(&line).unwrap();
+        let content = val["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["type"], "base64");
+        assert_eq!(content[0]["source"]["media_type"], "image/png");
+        assert_eq!(
+            content[0]["source"]["data"],
+            base64::engine::general_purpose::STANDARD.encode(TINY_PNG)
+        );
+        let prompt = content[1]["text"].as_str().unwrap();
+        assert!(prompt.starts_with("Check these\n\nAttached files:\n"));
+        assert!(prompt.contains("- shot.png (image, attached inline)"));
+        assert!(prompt.contains("- src/main.rs (file)"));
+        assert!(prompt.contains("- docs/ (directory)"));
+
+        // Timeline metadata never carries previewDataUrl; missing local file keeps warning.
+        assert_eq!(timeline.len(), 3);
+        assert!(timeline[1]
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("File not found"));
+        let timeline_json = serde_json::to_string(&timeline).unwrap();
+        assert!(!timeline_json.contains("previewDataUrl"));
+        assert!(!timeline_json.contains("data:image"));
+    }
+
+    #[test]
+    fn user_message_with_attachments_enforces_defaults_and_limits() {
+        // Image-only defaults prompt_text to "See attached image(s)."
+        let b64 = base64::engine::general_purpose::STANDARD.encode(TINY_JPEG);
+        let inline_only = vec![MaviAttachmentInput {
+            path: None,
+            name: "clip.jpg".into(),
+            kind: "image".into(),
+            mime_type: Some("image/jpeg".into()),
+            data_base64: Some(b64),
+            size_bytes: Some(TINY_JPEG.len() as u64),
+        }];
+        let (line, timeline) = user_message_with_attachments("  ", &inline_only, None).unwrap();
+        let val: Value = serde_json::from_str(&line).unwrap();
+        let content = val["message"]["content"].as_array().unwrap();
+        assert_eq!(content[1]["text"], "See attached image(s).");
+        assert_eq!(timeline[0].mime_type.as_deref(), Some("image/jpeg"));
+        assert!(timeline[0].preview_data_url.is_none());
+
+        // Plain file-only uses plain string content.
+        let file_only = vec![MaviAttachmentInput {
+            path: Some("/outside/a.txt".into()),
+            name: "a.txt".into(),
+            kind: "file".into(),
+            mime_type: None,
+            data_base64: None,
+            size_bytes: None,
+        }];
+        let (line, _) = user_message_with_attachments("", &file_only, Some("/repo")).unwrap();
+        let val: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            val["message"]["content"].as_str().unwrap(),
+            "Attached files:\n- /outside/a.txt (file)"
+        );
+
+        // Oversized disk image falls back to path reference.
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.png");
+        let mut big_bytes = TINY_PNG.to_vec();
+        big_bytes.resize(MAX_IMAGE_BYTES + 1, 0);
+        std::fs::write(&big, &big_bytes).unwrap();
+        let big_input = vec![MaviAttachmentInput {
+            path: Some(big.to_string_lossy().into_owned()),
+            name: "big.png".into(),
+            kind: "image".into(),
+            mime_type: Some("image/png".into()),
+            data_base64: None,
+            size_bytes: Some(big_bytes.len() as u64),
+        }];
+        let (line, tl) = user_message_with_attachments(
+            "inspect",
+            &big_input,
+            Some(&dir.path().to_string_lossy()),
+        )
+        .unwrap();
+        let val: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            val["message"]["content"].as_str().unwrap(),
+            "inspect\n\nAttached files:\n- big.png (file)"
+        );
+        assert!(tl[0].warning.is_some());
+
+        // Cumulative > 20 MiB: 4 x 4.5 MiB inline, 5th falls back to path ref.
+        let chunk_size = 4_500_000;
+        let mut chunk = TINY_PNG.to_vec();
+        chunk.resize(chunk_size, 0);
+        let mut five = Vec::new();
+        for i in 0..5 {
+            let p = dir.path().join(format!("p-{i}.png"));
+            std::fs::write(&p, &chunk).unwrap();
+            five.push(MaviAttachmentInput {
+                path: Some(p.to_string_lossy().into_owned()),
+                name: format!("p-{i}.png"),
+                kind: "image".into(),
+                mime_type: Some("image/png".into()),
+                data_base64: None,
+                size_bytes: Some(chunk_size as u64),
+            });
+        }
+        let (line, tl) =
+            user_message_with_attachments("compare", &five, Some(&dir.path().to_string_lossy()))
+                .unwrap();
+        let val: Value = serde_json::from_str(&line).unwrap();
+        let arr = val["message"]["content"].as_array().unwrap();
+        assert_eq!(arr.iter().filter(|b| b["type"] == "image").count(), 4);
+        assert!(arr[4]["text"]
+            .as_str()
+            .unwrap()
+            .contains("- p-4.png (file)"));
+        assert!(tl[4].warning.as_deref().unwrap().contains("20 MiB"));
+
+        // Rejects > 12 attachments, empty message+attachments, and control chars.
+        let too_many = vec![file_only[0].clone(); MAX_ATTACHMENTS + 1];
+        assert!(user_message_with_attachments("hi", &too_many, None).is_err());
+        assert!(user_message_with_attachments("   ", &[], None).is_err());
+        let bad_path = vec![MaviAttachmentInput {
+            path: Some("/tmp/bad\0path".into()),
+            name: "bad".into(),
+            kind: "file".into(),
+            mime_type: None,
+            data_base64: None,
+            size_bytes: None,
+        }];
+        assert!(user_message_with_attachments("hi", &bad_path, None).is_err());
+    }
+
+    #[test]
+    fn set_permission_mode_builder_and_control_response_classifier() {
+        let req: Value =
+            serde_json::from_str(&set_permission_mode("mavi-mode-1", "acceptEdits")).unwrap();
+        assert_eq!(req["type"], "control_request");
+        assert_eq!(req["request_id"], "mavi-mode-1");
+        assert_eq!(req["request"]["subtype"], "set_permission_mode");
+        assert_eq!(req["request"]["mode"], "acceptEdits");
+
+        let ok_line = r#"{"type":"control_response","response":{"subtype":"success","request_id":"mavi-mode-1","response":{"mode":"acceptEdits"}}}"#;
+        assert_eq!(
+            classify(ok_line).0,
+            Signal::ControlResponse {
+                request_id: "mavi-mode-1".into(),
+                ok: true,
+                mode: Some("acceptEdits".into()),
+                error: None,
+                error_code: None,
+            }
+        );
+
+        let err_not_launched = r#"{"type":"control_response","response":{"subtype":"error","request_id":"mavi-mode-2","error":"Cannot set permission mode to bypassPermissions","error_code":"bypass_not_launched"}}"#;
+        assert_eq!(
+            classify(err_not_launched).0,
+            Signal::ControlResponse {
+                request_id: "mavi-mode-2".into(),
+                ok: false,
+                mode: None,
+                error: Some(
+                    "This session was started before live Bypass switching was enabled. Stop and resume the thread in Bypass mode."
+                        .into()
+                ),
+                error_code: Some("bypass_not_launched".into()),
+            }
+        );
+
+        let err_disabled = r#"{"type":"control_response","response":{"subtype":"error","request_id":"mavi-mode-3","error":"Cannot set permission mode to bypassPermissions because it is disabled","error_code":"bypass_disabled"}}"#;
+        assert_eq!(
+            classify(err_disabled).0,
+            Signal::ControlResponse {
+                request_id: "mavi-mode-3".into(),
+                ok: false,
+                mode: None,
+                error: Some("Bypass mode is disabled by your Claude Code settings.".into()),
+                error_code: Some("bypass_disabled".into()),
+            }
+        );
+
+        let obj_err = r#"{"type":"control_response","response":{"subtype":"error","request_id":"mavi-mode-4","error":{"message":"Mode change rejected by hook"}}}"#;
+        assert_eq!(
+            classify(obj_err).0,
+            Signal::ControlResponse {
+                request_id: "mavi-mode-4".into(),
+                ok: false,
+                mode: None,
+                error: Some("Mode change rejected by hook".into()),
+                error_code: None,
+            }
+        );
+
+        let token = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let secret_err = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "error",
+                "request_id": "mavi-mode-5",
+                "error": format!("failed with token {token}")
+            }
+        })
+        .to_string();
+        match classify(&secret_err).0 {
+            Signal::ControlResponse {
+                request_id,
+                ok,
+                error: Some(msg),
+                ..
+            } => {
+                assert_eq!(request_id, "mavi-mode-5");
+                assert!(!ok);
+                assert!(
+                    !msg.contains(&token),
+                    "secret leaked in control error: {msg}"
+                );
+            }
+            other => panic!("unexpected signal: {other:?}"),
+        }
+
+        let status_mode = r#"{"type":"system","subtype":"status","status":null,"permissionMode":"bypassPermissions"}"#;
+        assert_eq!(
+            classify(status_mode).0,
+            Signal::StatusPermissionMode("bypassPermissions".into())
+        );
+        let status_no_mode = r#"{"type":"system","subtype":"status","status":"compacting"}"#;
+        assert_eq!(classify(status_no_mode).0, Signal::None);
+        let status_blank_mode =
+            r#"{"type":"system","subtype":"status","status":null,"permissionMode":"  "}"#;
+        assert_eq!(classify(status_blank_mode).0, Signal::None);
+
+        assert_eq!(
+            classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
+            Signal::None
         );
     }
 }

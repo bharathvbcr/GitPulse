@@ -14,7 +14,6 @@ import { formatHex, parseHex } from "../color/oklch";
 
 export const THEME_SCHEMA_ID = "waylode-theme/1";
 export const LEGACY_THEME_SCHEMA_ID = "gitpulse-theme/1";
-export const ACCEPTED_THEME_SCHEMA_IDS = [THEME_SCHEMA_ID, LEGACY_THEME_SCHEMA_ID] as const;
 
 /** Longest accepted `name` or font family. */
 export const MAX_NAME_LENGTH = 64;
@@ -28,6 +27,43 @@ export const GAIN_RANGE = { min: 0, max: 1 } as const;
 export const RADIUS_SCALE_RANGE = { min: 0.5, max: 1.25 } as const;
 
 export type ThemeAppearance = "dark" | "light";
+
+export const ANSI_COLOR_KEYS = [
+  "black",
+  "red",
+  "green",
+  "yellow",
+  "blue",
+  "magenta",
+  "cyan",
+  "white",
+  "brightBlack",
+  "brightRed",
+  "brightGreen",
+  "brightYellow",
+  "brightBlue",
+  "brightMagenta",
+  "brightCyan",
+  "brightWhite",
+] as const;
+
+export type AnsiColorKey = (typeof ANSI_COLOR_KEYS)[number];
+
+export const THEME_SYNTAX_KEYS = [
+  "keyword",
+  "type",
+  "string",
+  "number",
+  "function",
+  "operator",
+  "attribute",
+  "property",
+  "regex",
+  "variable",
+  "punctuation",
+] as const;
+
+export type ThemeSyntaxKey = (typeof THEME_SYNTAX_KEYS)[number];
 
 export interface ThemeColors {
   readonly base: string;
@@ -49,6 +85,8 @@ export interface GitPulseTheme {
   readonly field?: { readonly hues: readonly [string, string, string, string]; readonly gain: number };
   readonly shape?: { readonly radiusScale: number };
   readonly fonts?: { readonly ui: string; readonly mono: string };
+  readonly ansi?: Readonly<Partial<Record<AnsiColorKey, string>>>;
+  readonly syntax?: Readonly<Partial<Record<ThemeSyntaxKey, string>>>;
 }
 
 export interface ThemeError {
@@ -292,7 +330,39 @@ function readFonts(reader: Reader, input: unknown): GitPulseTheme["fonts"] {
   return ui !== undefined && mono !== undefined ? { ui, mono } : undefined;
 }
 
-const TOP_LEVEL_KEYS = ["schema", "name", "appearance", "colors", "field", "shape", "fonts"] as const;
+function readHexMap<K extends string>(
+  reader: Reader,
+  input: unknown,
+  path: string,
+  keys: readonly K[],
+): Readonly<Partial<Record<K, string>>> | undefined {
+  const object = reader.keysOf(input, path, keys);
+  if (!object) return undefined;
+  const out: Partial<Record<K, string>> = {};
+  let any = false;
+  for (const key of keys) {
+    const val = reader.own(object, key);
+    if (val === undefined) continue;
+    const hex = reader.hex(val, `${path}.${key}`);
+    if (hex !== undefined) {
+      out[key] = hex;
+      any = true;
+    }
+  }
+  return any ? out : undefined;
+}
+
+const TOP_LEVEL_KEYS = [
+  "schema",
+  "name",
+  "appearance",
+  "colors",
+  "field",
+  "shape",
+  "fonts",
+  "ansi",
+  "syntax",
+] as const;
 
 /** Validates untrusted theme data. The returned theme is a fresh object. */
 export function validateTheme(input: unknown): ThemeValidation {
@@ -320,6 +390,10 @@ export function validateTheme(input: unknown): ThemeValidation {
   const shape = shapeInput === undefined ? undefined : readShape(reader, shapeInput);
   const fontsInput = reader.own(root, "fonts");
   const fonts = fontsInput === undefined ? undefined : readFonts(reader, fontsInput);
+  const ansiInput = reader.own(root, "ansi");
+  const ansi = ansiInput === undefined ? undefined : readHexMap(reader, ansiInput, "ansi", ANSI_COLOR_KEYS);
+  const syntaxInput = reader.own(root, "syntax");
+  const syntax = syntaxInput === undefined ? undefined : readHexMap(reader, syntaxInput, "syntax", THEME_SYNTAX_KEYS);
 
   if (reader.errors.length > 0 || name === undefined || appearance === undefined || colors === undefined) {
     return { ok: false, errors: reader.errors };
@@ -332,6 +406,8 @@ export function validateTheme(input: unknown): ThemeValidation {
     ...(field === undefined ? {} : { field }),
     ...(shape === undefined ? {} : { shape }),
     ...(fonts === undefined ? {} : { fonts }),
+    ...(ansi === undefined ? {} : { ansi }),
+    ...(syntax === undefined ? {} : { syntax }),
   };
   return { ok: true, theme, ignoredKeys: reader.ignored };
 }

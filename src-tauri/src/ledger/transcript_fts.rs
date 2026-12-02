@@ -9,6 +9,7 @@
 //! with BM25 ranking, snippet highlights, `dc_redact` write-path scrubbing,
 //! and bounded `TRUNCATE` WAL checkpointing (`idle_trim::trim_sqlite_connection`).
 
+#[cfg(feature = "gui")]
 use crate::commands::off_thread;
 use crate::engine::git_cli::validate_repo;
 use crate::engine::turn_checkpoint;
@@ -407,6 +408,7 @@ pub fn search_repo_provenance(
 }
 
 /// Queries the cross-session SQLite FTS5 provenance index for `repo_path`.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_transcript_fts_search(
     repo_path: String,
