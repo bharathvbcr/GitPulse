@@ -1481,6 +1481,57 @@ fn poll_backoff_doubles_and_stops_at_the_ceiling() {
     assert_eq!(next_poll_backoff(POLL_BACKOFF_MAX), POLL_BACKOFF_MAX);
 }
 
+/// The Windows poll waits on the child itself: it ends when the child exits,
+/// not when the backoff step does, and a child still running is waited for
+/// the step and no longer. A sleep (what ran before) took the whole step
+/// either way, which is what added a step's worth to every short command.
+#[cfg(windows)]
+#[test]
+fn the_windows_wait_ends_when_the_child_exits_not_when_its_step_does() {
+    use crate::procguard::LockedSpawn;
+    use std::process::{Command, Stdio};
+    let quiet = |command: &mut Command| {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    };
+    let mut quick = Command::new("cmd.exe");
+    quick.args(["/D", "/C", "exit 0"]);
+    quiet(&mut quick);
+    let mut quick = quick.spawn_locked().expect("spawn cmd.exe");
+    let started = Instant::now();
+    super::runner::wait_for_exit_within(&quick, Duration::from_secs(60));
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_secs(20),
+        "a child that exits at once was waited on for {waited:?}"
+    );
+    assert!(
+        quick.try_wait().expect("try_wait").is_some(),
+        "the wait returned before the exit"
+    );
+
+    let ping = std::path::Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot"))
+        .join("System32")
+        .join("PING.EXE");
+    let mut slow = Command::new(ping);
+    slow.args(["-n", "30", "127.0.0.1"]);
+    quiet(&mut slow);
+    let mut slow = slow.spawn_locked().expect("spawn PING.EXE");
+    let started = Instant::now();
+    super::runner::wait_for_exit_within(&slow, Duration::from_millis(200));
+    let waited = started.elapsed();
+    let still_running = slow.try_wait().expect("try_wait").is_none();
+    let _ = slow.kill();
+    let _ = slow.wait();
+    assert!(still_running, "the long child ended early");
+    assert!(
+        waited >= Duration::from_millis(150) && waited < Duration::from_secs(10),
+        "a running child's step of 200ms was waited for {waited:?}"
+    );
+}
+
 #[test]
 fn reaching_the_ceiling_costs_a_bounded_number_of_polls() {
     // The whole ramp must be cheap: if getting to the ceiling took
