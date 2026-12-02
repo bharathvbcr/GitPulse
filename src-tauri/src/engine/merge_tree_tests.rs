@@ -492,6 +492,18 @@ fn verify_in_scratch_reuses_pooled_cow_worktree_and_preserves_target_and_node_mo
     )
     .unwrap();
 
+    // target/ is seeded only by a real clone, never byte-copied
+    // (cow_clone::CARGO_TARGET_DIR): ask this volume whether it clones, the way
+    // the seeding will, so the assertion below is the product's answer here
+    // (APFS clones; ext4 and NTFS do not).
+    let common = crate::engine::git_cli::resolve_git_common_dir(repo).unwrap();
+    let probe = common.join("cow-probe.o");
+    let volume_clones =
+        crate::engine::cow_clone::reflink_copy_file(&repo.join("target/debug/seed.o"), &probe)
+            .unwrap()
+            .is_cow;
+    std::fs::remove_file(&probe).unwrap();
+
     // Create a second commit c2.
     std::fs::write(repo.join("README.md"), "hello v2\n").unwrap();
     std::fs::write(repo.join("new_file.txt"), "from c2\n").unwrap();
@@ -508,14 +520,19 @@ fn verify_in_scratch_reuses_pooled_cow_worktree_and_preserves_target_and_node_mo
         &mut |scratch, oid| {
             assert_eq!(oid, c1);
             assert!(
-                scratch
-                    .to_string_lossy()
-                    .contains("gitpulse/verify-scratch/worktree"),
+                scratch.ends_with("gitpulse/verify-scratch/worktree"),
                 "expected pooled scratch path, got {}",
                 scratch.display()
             );
-            assert!(scratch.join("target/debug/seed.o").exists());
+            assert_eq!(
+                scratch.join("target/debug/seed.o").exists(),
+                volume_clones,
+                "target/ is seeded exactly when the volume clones"
+            );
             assert!(scratch.join("node_modules/pkg/index.js").exists());
+            // A build here writes target/ whether or not it was seeded; what
+            // it writes must survive the next pooled run.
+            std::fs::create_dir_all(scratch.join("target/debug")).unwrap();
             std::fs::write(scratch.join("target/debug/incremental.o"), "inc").unwrap();
             std::fs::write(scratch.join("node_modules/.cache.json"), "{}").unwrap();
             std::fs::write(scratch.join("stray_build.tmp"), "junk").unwrap();
@@ -585,9 +602,7 @@ fn verify_in_scratch_falls_back_to_temp_dir_when_pool_busy_or_low_disk() {
         &mut |scratch, _| {
             busy_path = Some(scratch.to_path_buf());
             assert!(
-                !scratch
-                    .to_string_lossy()
-                    .contains("gitpulse/verify-scratch/worktree"),
+                !scratch.ends_with("gitpulse/verify-scratch/worktree"),
                 "busy pool must fall back to detached temp_dir"
             );
             Ok(())
@@ -608,9 +623,7 @@ fn verify_in_scratch_falls_back_to_temp_dir_when_pool_busy_or_low_disk() {
         Some(&mut |scratch: &std::path::Path, _: &str| {
             low_disk_path = Some(scratch.to_path_buf());
             assert!(
-                !scratch
-                    .to_string_lossy()
-                    .contains("gitpulse/verify-scratch/worktree"),
+                !scratch.ends_with("gitpulse/verify-scratch/worktree"),
                 "low disk must fall back to detached temp_dir"
             );
             Ok(())
