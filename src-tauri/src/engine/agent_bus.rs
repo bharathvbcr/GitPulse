@@ -1228,7 +1228,13 @@ fn is_pid_dead(pid: u32) -> bool {
             false
         }
     }
-    #[cfg(not(unix))]
+    // Gone only when no process holds the pid or it has exited; a refused or
+    // unreadable answer stays "not dead", so a live writer's temp is kept.
+    #[cfg(windows)]
+    {
+        !crate::sysload::winproc::sys::process_exists(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false
