@@ -252,26 +252,55 @@ fn a_crashed_writers_fragment_costs_at_most_the_row_after_it_with_short_rows() {
 
 /// Lock-free readers while shared-lock appenders write ~10 KB buffers: they may
 /// see a cut last row (a write in flight, which the reader counts), but never
-/// NUL bytes or a terminated line that does not parse.
+/// NUL bytes or a terminated line that does not parse. Every batch whose append
+/// returned `Ok` is in the store at the end.
+///
+/// A batch whose shared lock was not free within the claim wait returns an
+/// error, which is not a lost claim: the caller was told. Linux shows readers a
+/// write in flight, appends then repair what looks like a torn tail under the
+/// exclusive lock, and a loaded runner can hold that lock past the wait. Such a
+/// batch is reported and left out of the count; any other error fails the test.
+/// Each child says which batches returned `Ok`, and the parent checks its exit,
+/// so a child that died is never read as rows the store lost (CI verify6 on
+/// Linux reported "final 6033 rows" for exactly that).
 #[cfg(unix)]
 #[test]
 fn a_lock_free_read_never_sees_nul_bytes_or_a_terminated_bad_line() {
     common::unmetered_spawns();
     let name = "a_lock_free_read_never_sees_nul_bytes_or_a_terminated_bad_line";
     let big_cap = 1_000_000usize;
+    const CHILDREN_LF: usize = 4;
+    const BATCHES: usize = 100;
+    const ROWS: usize = 16;
+    let batch_of = |id: usize, k: usize| -> Vec<FileClaim> {
+        let ts = T0 + k as u64;
+        (0..ROWS)
+            .map(|j| {
+                let mut claim = observed(&format!("p{id}"), k * ROWS + j, ts);
+                claim.path = format!("{}{}", claim.path, "z".repeat(600));
+                claim
+            })
+            .collect()
+    };
     if let Ok(store) = std::env::var("W9R4P_CHILD_STORE") {
         let id: usize = std::env::var("W9R4P_CHILD_ID").unwrap().parse().unwrap();
-        for k in 0..100usize {
+        for k in 0..BATCHES {
             let ts = T0 + k as u64;
-            let batch: Vec<FileClaim> = (0..16)
-                .map(|j| {
-                    let mut claim = observed(&format!("p{id}"), k * 16 + j, ts);
-                    claim.path = format!("{}{}", claim.path, "z".repeat(600));
-                    claim
-                })
-                .collect();
-            append_claims(Path::new(&store), &batch, big_cap, DEFAULT_TTL_MS, ts).unwrap();
+            match append_claims(
+                Path::new(&store),
+                &batch_of(id, k),
+                big_cap,
+                DEFAULT_TTL_MS,
+                ts,
+            ) {
+                Ok(()) => println!("W9R4P_OK={k}"),
+                Err(error) if error.starts_with("timed out waiting for claim lock") => {
+                    println!("W9R4P_TIMEOUT={k}")
+                }
+                Err(error) => println!("W9R4P_ERR=batch {k}: {error}"),
+            }
         }
+        println!("W9R4P_DONE");
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -285,19 +314,20 @@ fn a_lock_free_read_never_sees_nul_bytes_or_a_terminated_bad_line() {
     )
     .unwrap();
     let exe = std::env::current_exe().unwrap();
-    let mut children: Vec<_> = (0..4usize)
+    let mut children: Vec<_> = (0..CHILDREN_LF)
         .map(|id| {
             std::process::Command::new(&exe)
                 .args([name, "--exact", "--nocapture", "--test-threads=1"])
                 .env("W9R4P_CHILD_STORE", &store)
                 .env("W9R4P_CHILD_ID", id.to_string())
-                .stdout(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn_locked()
                 .unwrap()
         })
         .collect();
-    let (mut reads, mut nul, mut bad_terminated) = (0usize, 0usize, 0usize);
+    let (mut reads, mut nul, mut bad_terminated, mut cut_tail) = (0usize, 0usize, 0usize, 0usize);
+    let mut inodes = std::collections::HashSet::new();
     loop {
         let done = children
             .iter_mut()
@@ -305,6 +335,11 @@ fn a_lock_free_read_never_sees_nul_bytes_or_a_terminated_bad_line() {
         let bytes = fs::read(&store).unwrap();
         reads += 1;
         nul += usize::from(bytes.contains(&0u8));
+        cut_tail += usize::from(bytes.last().is_some_and(|byte| *byte != b'\n'));
+        if let Ok(meta) = fs::metadata(&store) {
+            use std::os::unix::fs::MetadataExt;
+            inodes.insert(meta.ino());
+        }
         let segments: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
         let complete = segments.len().saturating_sub(1);
         bad_terminated += usize::from(
@@ -317,16 +352,68 @@ fn a_lock_free_read_never_sees_nul_bytes_or_a_terminated_bad_line() {
             break;
         }
     }
+    // Which batches each child was told were written, and what else it said.
+    let (mut ok, mut timeouts, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    for (id, child) in children.into_iter().enumerate() {
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success() && text.contains("W9R4P_DONE"),
+            "child {id} did not finish its {BATCHES} batches ({}): {text}",
+            out.status
+        );
+        // A marker can share its line with libtest's own "test ... " prefix.
+        for line in text.lines() {
+            if let Some(k) = line.split("W9R4P_OK=").nth(1) {
+                ok.push((id, k.trim().parse::<usize>().unwrap()));
+            } else if let Some(k) = line.split("W9R4P_TIMEOUT=").nth(1) {
+                timeouts.push(format!("child {id} batch {}", k.trim()));
+            } else if let Some(error) = line.split("W9R4P_ERR=").nth(1) {
+                errors.push(format!("child {id} {error}"));
+            }
+        }
+    }
     let last = read_store(&store, T0, DEFAULT_TTL_MS, big_cap).unwrap();
+    let present: std::collections::HashSet<&str> =
+        last.rows.iter().map(|row| row.path.as_str()).collect();
+    let missing: Vec<String> = ok
+        .iter()
+        .filter(|(id, k)| {
+            batch_of(*id, *k)
+                .iter()
+                .any(|claim| !present.contains(claim.path.as_str()))
+        })
+        .map(|(id, k)| format!("child {id} batch {k}"))
+        .collect();
     eprintln!(
-        "{reads} lock-free reads: {nul} with NUL bytes, {bad_terminated} with a bad terminated line; \
+        "{reads} lock-free reads ({cut_tail} ending mid-row, {} store file(s)): {nul} with NUL bytes, \
+         {bad_terminated} with a bad terminated line; {} of {} batches Ok, timed out: {timeouts:?}; \
          final {} rows, skipped {}",
+        inodes.len(),
+        ok.len(),
+        CHILDREN_LF * BATCHES,
         last.rows.len(),
         last.skipped
     );
     assert_eq!((nul, bad_terminated), (0, 0));
+    assert!(
+        errors.is_empty(),
+        "an append failed for a reason other than the lock wait: {errors:?}"
+    );
+    assert!(
+        missing.is_empty(),
+        "batches whose append returned Ok are not in the store: {missing:?}"
+    );
     assert_eq!(last.skipped, 0, "{last:?}");
-    assert_eq!(last.rows.len(), 1 + 4 * 100 * 16);
+    assert_eq!(
+        last.rows.len(),
+        1 + ok.len() * ROWS,
+        "rows that no Ok append wrote"
+    );
+    assert!(
+        ok.len() * 2 >= CHILDREN_LF * BATCHES,
+        "fewer than half the batches got the lock, so the run checked little: {timeouts:?}"
+    );
 }
 
 /// A read creates nothing, and with a degraded store present it leaves every
