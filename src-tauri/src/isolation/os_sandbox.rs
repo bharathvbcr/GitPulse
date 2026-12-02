@@ -605,24 +605,36 @@ mod tests {
         );
         spec.egress.mode = EgressMode::Allowlist;
         spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
-        let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true).unwrap();
+        let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true);
+        // Seatbelt and bubblewrap are the only OS sandboxes Waylode drives; on
+        // any other host the wrap fails closed rather than running the child
+        // unconfined, and there is no wrapped environment to inspect.
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         assert_eq!(
-            wrapped.env_remove,
-            [
-                "SSH_AUTH_SOCK",
-                "DOCKER_HOST",
-                "DBUS_SESSION_BUS_ADDRESS",
-                "DBUS_SYSTEM_BUS_ADDRESS",
-                "XDG_RUNTIME_DIR",
-                "GNOME_KEYRING_CONTROL",
-                "GPG_AGENT_INFO",
-                "KRB5CCNAME",
-                "SESSION_MANAGER",
-            ]
+            wrapped.unwrap_err(),
+            "Fail-closed: OS-level sandbox is unsupported on this platform"
         );
-        assert!(wrapped
-            .env
-            .contains(&("ALL_PROXY".to_owned(), "http://127.0.0.1:49876".to_owned())));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let wrapped = wrapped.unwrap();
+            assert_eq!(
+                wrapped.env_remove,
+                [
+                    "SSH_AUTH_SOCK",
+                    "DOCKER_HOST",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "DBUS_SYSTEM_BUS_ADDRESS",
+                    "XDG_RUNTIME_DIR",
+                    "GNOME_KEYRING_CONTROL",
+                    "GPG_AGENT_INFO",
+                    "KRB5CCNAME",
+                    "SESSION_MANAGER",
+                ]
+            );
+            assert!(wrapped
+                .env
+                .contains(&("ALL_PROXY".to_owned(), "http://127.0.0.1:49876".to_owned())));
+        }
     }
 
     /// K1 defence in depth: a Contained lane must not be able to ask the

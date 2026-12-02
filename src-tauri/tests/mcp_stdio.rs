@@ -576,80 +576,119 @@ fn committed_repository() -> tempfile::TempDir {
 fn a_one_shot_read_on_an_inert_repository_is_answered_not_refused() {
     let repo = committed_repository();
     let path = format!("repo_path={}", repo.path().to_str().expect("utf-8 path"));
-    let json = |code: Option<i32>, stdout: &str, stderr: &str| -> Value {
-        serde_json::from_str(stdout).unwrap_or_else(|e| {
-            panic!("exit {code:?}, stdout is not JSON ({e}): {stdout}\n{stderr}")
-        })
-    };
-    let not_refused = |what: &str, stdout: &str, stderr: &str| {
-        for refusal in ["REPOSITORY_TRUST_REQUIRED", "untrusted_repository"] {
-            assert!(
-                !stdout.contains(refusal) && !stderr.contains(refusal),
-                "{what} was refused ({refusal}) for an inert repository\nstdout: {stdout}\nstderr: {stderr}"
-            );
-        }
-    };
-
-    // The status board: an answer, flagged incomplete (exit 3) because this
-    // fixture has no DevMap index and no ledger, and it says which parts.
-    for name in ["waylode_status", "gitpulse_status"] {
-        let (code, stdout, stderr) = run_one_shot(&["call", name, &path]);
-        not_refused(name, &stdout, &stderr);
-        assert_eq!(code, Some(3), "{name}\nstdout: {stdout}\nstderr: {stderr}");
-        let answer = json(code, &stdout, &stderr);
-        assert!(answer.is_object(), "{name}: {answer}");
-        assert_eq!(answer["codeintel"]["available"], false, "{name}: {answer}");
-        assert!(stderr.contains("incomplete"), "{name}: {stderr}");
+    // Inert admission is Unix-only (`repository_trust::inert::assess` answers
+    // "not available on this platform" elsewhere), so there the same plain
+    // repository is unapproved: each of these reads is the trust refusal, never
+    // an answer that reads as examined.
+    #[cfg(not(unix))]
+    for args in [
+        &["call", "waylode_status", path.as_str()][..],
+        &["call", "gitpulse_status", path.as_str()],
+        &["call", "devmap_status", path.as_str()],
+        &["call", "waylode_landed", path.as_str(), "commit=HEAD"],
+        &[
+            "call",
+            "waylode_provenance",
+            path.as_str(),
+            "commit_sha=HEAD",
+        ],
+        &[
+            "call",
+            "waylode_provenance",
+            path.as_str(),
+            "commit_sha=0000000000000000000000000000000000000000",
+        ],
+    ] {
+        let (code, stdout, stderr) = run_one_shot(args);
+        assert_ne!(
+            code,
+            Some(0),
+            "{args:?}\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stdout.contains("REPOSITORY_TRUST_REQUIRED")
+                || stderr.contains("REPOSITORY_TRUST_REQUIRED"),
+            "{args:?} must be refused where nothing is inert\nstdout: {stdout}\nstderr: {stderr}"
+        );
     }
+    #[cfg(unix)]
+    {
+        let json = |code: Option<i32>, stdout: &str, stderr: &str| -> Value {
+            serde_json::from_str(stdout).unwrap_or_else(|e| {
+                panic!("exit {code:?}, stdout is not JSON ({e}): {stdout}\n{stderr}")
+            })
+        };
+        let not_refused = |what: &str, stdout: &str, stderr: &str| {
+            for refusal in ["REPOSITORY_TRUST_REQUIRED", "untrusted_repository"] {
+                assert!(
+                    !stdout.contains(refusal) && !stderr.contains(refusal),
+                    "{what} was refused ({refusal}) for an inert repository\nstdout: {stdout}\nstderr: {stderr}"
+                );
+            }
+        };
 
-    // DevMap: no index was built, said as `available: false` with the reason.
-    let (code, stdout, stderr) = run_one_shot(&["call", "devmap_status", &path]);
-    not_refused("devmap_status", &stdout, &stderr);
-    assert_eq!(code, Some(3), "stdout: {stdout}\nstderr: {stderr}");
-    let answer = json(code, &stdout, &stderr);
-    assert_eq!(answer["available"], false, "{answer}");
-    assert!(
-        answer["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("No devmap database")),
-        "{answer}"
-    );
+        // The status board: an answer, flagged incomplete (exit 3) because this
+        // fixture has no DevMap index and no ledger, and it says which parts.
+        for name in ["waylode_status", "gitpulse_status"] {
+            let (code, stdout, stderr) = run_one_shot(&["call", name, &path]);
+            not_refused(name, &stdout, &stderr);
+            assert_eq!(code, Some(3), "{name}\nstdout: {stdout}\nstderr: {stderr}");
+            let answer = json(code, &stdout, &stderr);
+            assert!(answer.is_object(), "{name}: {answer}");
+            assert_eq!(answer["codeintel"]["available"], false, "{name}: {answer}");
+            assert!(stderr.contains("incomplete"), "{name}: {stderr}");
+        }
 
-    // Whether a commit landed: a complete answer about the one commit.
-    let (code, stdout, stderr) = run_one_shot(&["call", "waylode_landed", &path, "commit=HEAD"]);
-    not_refused("waylode_landed", &stdout, &stderr);
-    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
-    let answer = json(code, &stdout, &stderr);
-    assert_eq!(answer["landed"], true, "{answer}");
-    assert_eq!(answer["error"], "", "{answer}");
+        // DevMap: no index was built, said as `available: false` with the reason.
+        let (code, stdout, stderr) = run_one_shot(&["call", "devmap_status", &path]);
+        not_refused("devmap_status", &stdout, &stderr);
+        assert_eq!(code, Some(3), "stdout: {stdout}\nstderr: {stderr}");
+        let answer = json(code, &stdout, &stderr);
+        assert_eq!(answer["available"], false, "{answer}");
+        assert!(
+            answer["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("No devmap database")),
+            "{answer}"
+        );
 
-    // Provenance of a commit that exists: measured against the base.
-    let (code, stdout, stderr) =
-        run_one_shot(&["call", "waylode_provenance", &path, "commit_sha=HEAD"]);
-    not_refused("waylode_provenance HEAD", &stdout, &stderr);
-    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
-    let answer = json(code, &stdout, &stderr);
-    assert_eq!(answer["on_base"], true, "{answer}");
-    assert_eq!(answer["unmeasured_reason"], "", "{answer}");
+        // Whether a commit landed: a complete answer about the one commit.
+        let (code, stdout, stderr) =
+            run_one_shot(&["call", "waylode_landed", &path, "commit=HEAD"]);
+        not_refused("waylode_landed", &stdout, &stderr);
+        assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+        let answer = json(code, &stdout, &stderr);
+        assert_eq!(answer["landed"], true, "{answer}");
+        assert_eq!(answer["error"], "", "{answer}");
 
-    // Provenance of a commit that does not exist is an answer that says so,
-    // not a trust refusal and not an all-null record that reads as examined.
-    let (code, stdout, stderr) = run_one_shot(&[
-        "call",
-        "waylode_provenance",
-        &path,
-        "commit_sha=0000000000000000000000000000000000000000",
-    ]);
-    not_refused("waylode_provenance zero sha", &stdout, &stderr);
-    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
-    let answer = json(code, &stdout, &stderr);
-    assert_eq!(answer["verified"], false, "{answer}");
-    assert!(
-        answer["unmeasured_reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("does not name a commit")),
-        "{answer}"
-    );
+        // Provenance of a commit that exists: measured against the base.
+        let (code, stdout, stderr) =
+            run_one_shot(&["call", "waylode_provenance", &path, "commit_sha=HEAD"]);
+        not_refused("waylode_provenance HEAD", &stdout, &stderr);
+        assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+        let answer = json(code, &stdout, &stderr);
+        assert_eq!(answer["on_base"], true, "{answer}");
+        assert_eq!(answer["unmeasured_reason"], "", "{answer}");
+
+        // Provenance of a commit that does not exist is an answer that says so,
+        // not a trust refusal and not an all-null record that reads as examined.
+        let (code, stdout, stderr) = run_one_shot(&[
+            "call",
+            "waylode_provenance",
+            &path,
+            "commit_sha=0000000000000000000000000000000000000000",
+        ]);
+        not_refused("waylode_provenance zero sha", &stdout, &stderr);
+        assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+        let answer = json(code, &stdout, &stderr);
+        assert_eq!(answer["verified"], false, "{answer}");
+        assert!(
+            answer["unmeasured_reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("does not name a commit")),
+            "{answer}"
+        );
+    }
 }
 
 /// A read that could not look must not exit like one that looked and found
