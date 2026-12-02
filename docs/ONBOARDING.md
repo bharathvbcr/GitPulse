@@ -136,7 +136,7 @@ The following capabilities are **never requested**:
 | **Screen Recording** | Never requested | Never captures pixels or other windows on your screen. |
 | **Accessibility / Input Monitoring** | Never requested | No global keystroke logging, mouse interception, or UI scripting. |
 | **Contacts / Calendar / Photos** | Never requested | Never accesses personal Apple databases or photo libraries. |
-| **Remote Telemetry** | None added | Local-first; no analytics dependency added (full network audit pending). Network traffic occurs only for Git remotes, `gh` CLI actions you trigger, opt-in release checks (`git ls-remote`), optional tool installs, or configured AI/agent providers. |
+| **Remote Telemetry** | None added | Local-first; no analytics dependency added (full network audit pending). Waylode Primary makes no relay or account connections; optional **Waylode Labs** features (in development and testing) connect only when you explicitly sign in and opt in. Network traffic occurs only for Git remotes, `gh` CLI actions you trigger, opt-in release checks (`git ls-remote`), optional tool installs, or configured AI/agent providers. |
 
 ---
 

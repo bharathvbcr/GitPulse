@@ -13,6 +13,42 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Runtime isolation** (Settings → Agents → Runtime isolation level): Native
+  (trust and hook gates, not an OS sandbox), Contained (each provider's own
+  sandbox, with Grok and raw shells in `sandbox-exec` or `bwrap`), and
+  Container (an ephemeral OCI container or Apple microVM against a one-commit
+  shallow clone, with open, allowlist or offline egress). Managed Manvi runs
+  refuse to start under Contained or Container. Mavi is not covered by the
+  terminal posture. Limits are in [Security](docs/SECURITY.md).
+- **Keep Awake** on macOS (Settings → Keep Awake): a timed session, optional
+  auto-start while agents run, and lid-closed power changes behind a
+  person-installed sudoers rule for four `pmset` commands. Battery and thermal
+  floors end the session. `waylode_awake_status` and `waylode_awake_session`
+  stay off until `"mcp": {"awake": true}` in `tools.json`.
+- **What stays on is a setting.** Settings → Views hides a view from the header
+  and leaves it in the command palette. Settings → Features turns views,
+  sections, surfaces and background work off and closes every door. Settings →
+  Mods installs declarative mods that stay off until enabled, and Help →
+  Enable Safe Mode (Disable Mods) turns them all off. Settings → Profiles & Sync switches Full
+  Agentic, Pure Git and Minimal, and exports a `waylode-profile/1` file. The
+  shortcuts window records a replacement chord.
+- **Idle memory efficiency** (Settings → Agents, Balanced by default) frees
+  off-screen GPU contexts and caches, then hibernates an idle window after 10
+  minutes. Shells and agent sessions stay in `waylode-ptyd`.
+- **Two hygiene reclaim scopes ship on:** build caches in idle linked
+  worktrees, and agent scratch builds. Neither deletes anything until a person
+  previews the set with Inspect saved roots. A policy saved before the default
+  changed shows the scopes on and still waits for a new preview.
+- **Leased builds compile without incremental by default.**
+  `host_load_leases.incremental_off` (default true) sets `CARGO_INCREMENTAL=0`
+  for a build that holds a slot. Turning the setting off keeps incremental
+  compilation. Nothing is deleted.
+- **Plain-text logs kept for 7 days**, one live file per binary, rotated near
+  2 MB or at the UTC day, credentials redacted before the line is written.
+  Diagnostics → Log files opens the folder. [Logs](docs/LOGS.md).
+- **`waylode_stack_info` answers for an inert repository.** It is a Git read.
+  The stacks file is not followed through a symlink.
+
 - **A prompt box under agent terminals, for dictation and proofreading.** Turn
   on **Settings → Appearance → Prompt box under agent terminals**, or **Prompt
   box** in an agent tab's options. A terminal's input line is not a text field,
@@ -138,15 +174,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
-- **GitPulse is becoming Waylode.** This first step changes the name where you
-  read it: the window title, the app's text, and the README and docs. Nothing
-  you rely on moves yet. The app bundle, its data folders, the command-line
-  tools (`gitpulse`, `gitpulse-mcp`, `gitpulse-hook`), the MCP tool names,
-  `gitpulse://` addresses, `GITPULSE_*` variables and the `gitpulse.*` git
-  config keys keep their names, so existing installs, agent setups and scripts
-  work unchanged. Those move in later releases, each with the old name kept
-  working. `node scripts/brand-rename.mjs` applies the rename, and its contract
-  test fails if the old name comes back in the app's text.
+- **The app's name is Waylode.** The window title, in-app text, README and
+  docs use it. The binaries are `waylode`, `waylode-mcp`, `waylode-hook`,
+  `waylode-ptyd` and `wayloded`, and the old `gitpulse*` names remain as
+  compatibility links. MCP still accepts `gitpulse_*` tool names and
+  `gitpulse://` addresses. `GITPULSE_*` variables and `gitpulse.*` git config
+  keys still work. `node scripts/brand-rename.mjs` applies the rename, and its
+  contract test fails if the old name comes back in the app's text.
 - **GitPulse's branch cleanup keeps locked-in branches.** The dead-branch scan
   marks every branch under a `git config gitpulse.lockedBranch` value or under
   `archive/` as protected, a clean refuses to delete one, the Ops cleanup plan

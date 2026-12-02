@@ -26,7 +26,7 @@ Waylode has 5 application views with 11 specialized sections. Each view keeps re
 | **[Insights](#4-insights-insights)** | Inspect activity, coverage, dependencies, secrets, and disk usage | Pulse · Coverage · Health · Storage |
 | **[Mavi](#mavi-mavi)** | Coding agents as conversations, inline approvals, and live per-turn changes (local or SSH) | One pane: threads · conversation · changes |
 
-Graph's three lists and Diff share the selected commit; Explorer and Blame share the selected file; Overview embeds branch stack hierarchy. Fleet compares repositories across the workspace, Tasks opens global and saved-workspace boards, and the Dock stays available across views.
+Graph's three lists and Diff share the selected commit; Explorer and Blame share the selected file; Overview embeds branch stack hierarchy. Fleet compares repositories across the workspace, Tasks opens global and saved-workspace boards, and the Dock stays available across views. Settings that are not a view — runtime isolation, Keep Awake, which views and features stay on, mods, workspace presets, and custom keybindings — are listed in [Features](FEATURES.md).
 
 Waylode provides 5 application views — **Work**, **Mavi**, **Code**, **History** and **Insights** — all five of them header tabs. Mavi is the one single-pane view: a thread rail, the conversation and its changes, with no sections. Each holds the lenses on one subject as sections rather than as separate destinations, and the terminal is a dock beneath whichever view is on screen.
 

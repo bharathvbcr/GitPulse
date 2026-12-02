@@ -33,7 +33,11 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Coverage](COVERAGE.md) | Report formats, generation, missing toolchains, diagnostics |
 | [Cloud, SSH and Remote Control sessions](CLOUD_SESSIONS.md) | What works off-Mac, DevMap setup script, what is unavailable |
 | [Repository hygiene](REPOSITORY_HYGIENE.md) | Storage scopes, cleanup previews, scheduling |
+| [Logs](LOGS.md) | Plain-text logs, 7-day retention, Diagnostics → Log files |
+| [Load governor](LOAD_GOVERNOR.md) | Admission, build slots, pressure relief, leased-build defaults |
 | [Native menus and status icon](MACOS_MENUS.md) | Desktop menus, contextual actions, macOS status popover |
+| [Customization and workspace modes](CUSTOMIZATION.md) | Workspace modes (Minimal, Pure Git, Full Agentic), themes, Mods, keybindings, portable profiles |
+| [Waylode Labs](LABS.md) | Hosted cloud & team features: DevMap on cloud, Space Radar, Cloud A2A, device sync, Enterprise governance |
 | [macOS appearance](MACOS_APPEARANCE.md) | Glass surfaces, theme presets, saved themes, window wallpapers, accessibility fallbacks |
 
 ## Integrations and trust

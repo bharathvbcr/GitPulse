@@ -8,7 +8,7 @@ permissions. This guide covers the parts that Waylode adds around them. The tool
 is the wiki page [MCP and Agents](../wiki/MCP%20and%20Agents.md).
 
 Contents: [Connect an agent](#connect-an-agent) · [Launch from the task board](#launch-from-the-task-board) ·
-[Guards and trust](#guards-and-trust) · [Agent-to-agent messaging](#agent-to-agent-messaging) ·
+[Guards and trust](#guards-and-trust) · [Isolation and Keep Awake](#isolation-and-keep-awake) · [Agent-to-agent messaging](#agent-to-agent-messaging) ·
 [The collision workflow](#the-collision-workflow) · [Agents file follow-up tasks](#agents-file-follow-up-tasks) ·
 [Limits](#limits-to-know)
 
@@ -121,6 +121,12 @@ under `refs/gitpulse/turns/` capture the working tree (macOS only; enabled only 
 Antigravity at a turn's end only. Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; the in-app list and diff are on `main`, not in beta.1; there is no restore button (undo goes through the `refs/gitpulse/ops/` snapshots). Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
 
 ![A commit from Waylode's composer blocked by the secret scan: nothing was committed, and the finding names the file and line](assets/guard-secret-blocked.webp)
+
+## Isolation and Keep Awake
+
+**Settings → Agents → Runtime isolation level** (on `main`, not in beta.1) is off the command gate. Native is the gates above, and is not an OS sandbox. Contained uses the provider's own sandbox where it has one, and wraps Grok and a raw shell in `sandbox-exec` (macOS) or `bwrap` (Linux), failing closed when that program is missing. Container runs the lane in an ephemeral OCI container or Apple microVM against a one-commit shallow clone. A managed Manvi run refuses to start while Contained or Container is selected. A Mavi conversation is not covered by the terminal posture. The limits, including what an allowlist does not actually block, are in [Security](SECURITY.md#terminal--process-isolation).
+
+**Keep Awake** (macOS, Settings → Keep Awake) holds the machine awake for a chosen time, and can start while agents are running. Lid-closed sleep prevention needs a sudoers rule the person installs; the app never asks for an admin password. `waylode_awake_status` and `waylode_awake_session` do nothing until `"mcp": {"awake": true}` is set in `tools.json`. That switch starts off.
 
 ## Agent-to-agent messaging
 

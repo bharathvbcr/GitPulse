@@ -57,6 +57,8 @@ flowchart TD
   they can enable an API on your Google Cloud project. See *Local `firebase`
   Credential Safety* below.
 - The webview does not load external CDN scripts, styles, or telemetry trackers.
+- **Waylode Primary vs. Labs:** Waylode Primary never opens a relay socket or touches the Keychain for a cloud account. Optional **Waylode Labs** features (currently in active development and testing) only communicate with the hosted relay when you explicitly sign in and opt in.
+- **Lappi (off by default):** when enabled in **Settings → Agents**, Lappi communicates only with a local Lappi process over a local socket on your machine and never uploads patches or commit messages.
 
 ### Explicit Repository Trust
 - Opening a checkout first requires an explicit **Trust and Open** decision,
