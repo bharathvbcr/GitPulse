@@ -264,8 +264,8 @@
     {/if}
     <p class="text-micro text-textMuted">
       Give each Claude account its own name (for example <code class="font-mono">work</code>) to keep several; leave the
-      name blank for the unnamed token. Each host above uses the account picked beside its switch, and a session can
-      pick another saved account when it starts.
+      name blank for the unnamed token. Each host above uses the account picked beside its switch; a session can
+      pick another saved account when it starts, and Waylode asks you to confirm it each time.
     </p>
     <ul class="flex flex-col gap-1" data-testid="signin-accounts">
       <li class="flex items-center justify-between gap-2">

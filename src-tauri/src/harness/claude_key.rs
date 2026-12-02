@@ -77,7 +77,7 @@ struct Item<'a> {
     /// Items made by `/usr/bin/security`, newest-first; see [`Keychain::load_item`].
     legacy: &'static [&'static str],
     account: &'static str,
-    what: &'static str,
+    what: &'a str,
     validate: fn(&str) -> Result<&str, String>,
 }
 
@@ -532,9 +532,11 @@ impl Keychain {
             None => f(SETUP_TOKEN),
             Some(name) => {
                 let service = named_setup_token_service(name)?;
+                let what = format!("Claude sign-in token of the '{name}' account");
                 f(Item {
                     service: &service,
                     legacy: &[],
+                    what: &what,
                     ..SETUP_TOKEN
                 })
             }
@@ -1230,6 +1232,37 @@ exit 2
             "a named item reached security:\n{argv}"
         );
         assert!(!argv.contains(work) && !argv.contains(alt));
+    }
+
+    /// A named account never falls back to the unnamed token's older item:
+    /// with that item seeded, a named lookup, presence check and delete find
+    /// nothing, run no `security` and leave the old item where it is. The
+    /// unnamed lookup still moves it, so the seed is one a fallback would find.
+    #[test]
+    fn a_named_account_never_reads_moves_or_removes_the_unnamed_tokens_old_item() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        let old = dir.path().join("item-setup");
+        std::fs::write(&old, SETUP_TOKEN_VALUE).unwrap();
+
+        assert_eq!(
+            keychain
+                .load_setup_token(Some("work"))
+                .unwrap()
+                .map(|t| t.to_string()),
+            None
+        );
+        assert_eq!(keychain.setup_token_present(Some("work")), Ok(false));
+        keychain.delete_setup_token(Some("work")).unwrap();
+        assert_eq!(argv(dir.path()), "", "a named account ran security");
+        assert!(old.exists(), "the old item was left alone");
+        assert_eq!(
+            mem.get(&format!("{SETUP_TOKEN_SERVICE}.work"), SETUP_TOKEN_ACCOUNT),
+            None
+        );
+
+        assert_eq!(saved_token(&keychain), Some(SETUP_TOKEN_VALUE.to_string()));
+        assert!(!old.exists(), "the unnamed lookup moved it");
     }
 
     /// A token in the item `security` made for it before is moved to the

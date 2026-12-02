@@ -67,8 +67,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   token under a name in the Runners panel (one Keychain item each); pick the
   account each approved host uses beside its "Use my Mac's Claude sign-in"
   switch, and optionally another saved account when a session starts. Turning
-  the switch on or moving a host to another account asks in a native dialog;
-  picking an account for a start never turns the switch on.
+  the switch on or moving a host to another account asks in a native dialog,
+  and so does every start that picks an account the host was not confirmed
+  for; picking an account for a start never turns the switch on.
 - **Mavi**, a chat-first view for coding agents ([docs/MAVI.md](docs/MAVI.md)).
   Claude Code runs in its structured stream-json mode, here or on an SSH host,
   and its work reads as a timeline: tool runs collapsed by what they did,
