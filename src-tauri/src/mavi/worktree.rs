@@ -20,7 +20,10 @@
 //! worktree with more than [`MAX_ENTRIES`] changed paths is fingerprinted
 //! partially, and the turn says so. Another program editing the worktree
 //! during the turn is indistinguishable from the agent's shell; the page calls
-//! those paths "other changes during this turn", never "the agent's".
+//! those paths "other changes during this turn", never "the agent's". A remote
+//! fingerprint ([`parse_remote_fingerprint`]) reads the same porcelain status
+//! over ssh; on a host whose `stat` prints whole seconds (BSD), the tick is a
+//! second.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
@@ -147,31 +150,130 @@ pub(crate) fn fingerprint(root: &Path) -> Result<Fingerprint, String> {
     if !ok {
         return Err("git status failed here.".into());
     }
-    let mut print = Fingerprint {
-        partial: cut,
-        ..Fingerprint::default()
-    };
-    for (code, path) in parse_porcelain(&bytes) {
-        if print.paths.len() >= MAX_ENTRIES {
-            print.partial = true;
-            break;
-        }
-        let meta = std::fs::symlink_metadata(root.join(&path)).ok();
+    Ok(from_porcelain(&bytes, cut, |path| {
+        let meta = std::fs::symlink_metadata(root.join(path)).ok();
         let mtime_ns = meta
             .as_ref()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos());
+        (meta.map(|m| m.len()), mtime_ns)
+    }))
+}
+
+/// A fingerprint from porcelain status bytes, with each path's size and
+/// modification time from `stat`: the one builder the local and the remote
+/// fingerprint share, so both bound and key their paths the same way.
+fn from_porcelain(
+    porcelain: &[u8],
+    partial: bool,
+    mut stat: impl FnMut(&str) -> (Option<u64>, Option<u128>),
+) -> Fingerprint {
+    let mut print = Fingerprint {
+        partial,
+        ..Fingerprint::default()
+    };
+    for (code, path) in parse_porcelain(porcelain) {
+        if print.paths.len() >= MAX_ENTRIES {
+            print.partial = true;
+            break;
+        }
+        let (len, mtime_ns) = stat(&path);
         print.paths.insert(
             path,
             State {
                 code,
-                len: meta.map(|m| m.len()),
+                len,
                 mtime_ns,
             },
         );
     }
-    Ok(print)
+    print
+}
+
+/// The most a remote fingerprint prints: the porcelain status, plus a
+/// `size mtime path` record per path.
+pub(crate) const MAX_REMOTE_STATUS_BYTES: usize = 2 * MAX_STATUS_BYTES;
+
+/// A modification time as `stat` prints it (`1796190307` or
+/// `1796190307.616814600`) in nanoseconds since the epoch.
+fn parse_mtime_ns(text: &str) -> Option<u128> {
+    let (secs, frac) = text.split_once('.').unwrap_or((text, ""));
+    if secs.is_empty() || !secs.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let nanos: u128 = if frac.is_empty() {
+        0
+    } else {
+        format!("{frac:0<9}").parse().ok()?
+    };
+    secs.parse::<u128>()
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(nanos)
+}
+
+/// Parses what [`super::ssh::remote_fingerprint_script`] printed: the
+/// repository's top level, porcelain status, [`super::ssh::FINGERPRINT_STAT_MARK`],
+/// then `size mtime path` records. Returns the top level and the fingerprint,
+/// paths relative to it. A deleted path has no record, so no size or time, as
+/// a local one would. A path the status lists as present with no record makes
+/// the fingerprint partial, and when none of them has one, `stat` did not run
+/// and the answer is an error. `cut` marks the fingerprint partial.
+pub(crate) fn parse_remote_fingerprint(
+    bytes: &[u8],
+    cut: bool,
+) -> Result<(String, Fingerprint), String> {
+    let incomplete = || "The host's answer was incomplete.".to_string();
+    let end = bytes.iter().position(|b| *b == 0).ok_or_else(incomplete)?;
+    let top = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    if !top.starts_with('/') || top.contains(['\n', '\r']) {
+        return Err(incomplete());
+    }
+    let bytes = &bytes[end + 1..];
+    let mark = super::ssh::FINGERPRINT_STAT_MARK;
+    // The marker opens the rest (a clean worktree) or follows the NUL that
+    // ends the last porcelain field; anywhere else it is part of a path.
+    let at = (0..=bytes.len().saturating_sub(mark.len()))
+        .find(|&i| bytes[i..].starts_with(mark) && (i == 0 || bytes[i - 1] == 0))
+        .ok_or_else(incomplete)?;
+    // Every record ends with a NUL; one without (the answer was cut at the
+    // size cap) may hold half a size or half a path, so it is dropped.
+    let records = &bytes[at + mark.len()..];
+    let records = &records[..records.iter().rposition(|b| *b == 0).map_or(0, |i| i + 1)];
+    let mut stats: BTreeMap<String, (Option<u64>, Option<u128>)> = BTreeMap::new();
+    for record in records.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let text = String::from_utf8_lossy(record);
+        let mut parts = text.splitn(3, ' ');
+        let (Some(len), Some(mtime), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        stats.insert(path.to_owned(), (len.parse().ok(), parse_mtime_ns(mtime)));
+    }
+    let (mut expected, mut missing) = (0usize, 0usize);
+    let mut print = from_porcelain(&bytes[..at], cut, |path| {
+        stats.get(path).copied().unwrap_or((None, None))
+    });
+    // A path the status does not call deleted should have a record. None for
+    // any of them means `stat` could not run there, which is no reading at
+    // all; some missing (a file removed between status and stat) is partial.
+    for state in print.paths.values() {
+        if !state.code.contains('D') {
+            expected += 1;
+            missing += usize::from(state.len.is_none() || state.mtime_ns.is_none());
+        }
+    }
+    if missing > 0 {
+        if missing == expected && !cut {
+            return Err("Couldn't read file sizes on the host.".to_string());
+        }
+        print.partial = true;
+    }
+    Ok((top, print))
 }
 
 /// Every path whose state differs between `before` and `after`, sorted.
@@ -402,5 +504,78 @@ mod tests {
         let (untracked, _) = file_diff(root, "new.txt").unwrap();
         assert!(untracked.contains("+n"), "{untracked}");
         assert!(file_diff(root, "../x").is_err());
+    }
+
+    #[test]
+    fn stat_times_parse_in_nanoseconds_whatever_the_precision() {
+        assert_eq!(
+            parse_mtime_ns("1796190307"),
+            Some(1_796_190_307_000_000_000)
+        );
+        assert_eq!(
+            parse_mtime_ns("1796190307.616814600"),
+            Some(1_796_190_307_616_814_600)
+        );
+        assert_eq!(
+            parse_mtime_ns("1796190307.5"),
+            Some(1_796_190_307_500_000_000)
+        );
+        for bad in ["", ".5", "17x", "1.1234567890", "-1", "1.-2", "?"] {
+            assert_eq!(parse_mtime_ns(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_remote_answer_splits_at_the_marker_and_nowhere_else() {
+        // A clean worktree: the marker opens what follows the top level.
+        let (top, clean) = parse_remote_fingerprint(b"/r\0\0MAVI_STAT\0", false).unwrap();
+        assert_eq!(top, "/r");
+        assert!(clean.paths.is_empty() && !clean.partial);
+        // A rename whose source path is the marker's word is still a path.
+        let raw = b"/r\0R  new\0MAVI_STAT\0 M a b\0\0MAVI_STAT\x007 1796190307.5 a b\x002 9 new\0";
+        let (_, print) = parse_remote_fingerprint(raw, true).unwrap();
+        assert!(print.partial);
+        let states: Vec<_> = print
+            .paths
+            .iter()
+            .map(|(p, s)| (p.as_str(), s.code.as_str(), s.len, s.mtime_ns))
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("a b", " M", Some(7), Some(1_796_190_307_500_000_000)),
+                ("new", "R ", Some(2), Some(9_000_000_000)),
+            ]
+        );
+        // No top level, or no marker: the answer was cut or is not ours.
+        assert!(parse_remote_fingerprint(b" M a\0\0MAVI_STAT\0", false).is_err());
+        assert!(parse_remote_fingerprint(b"/r\0 M a\0", false).is_err());
+        assert!(parse_remote_fingerprint(b"", false).is_err());
+        assert!(parse_remote_fingerprint(b"/r", false).is_err());
+        // A record with no path, or junk numbers, gives no size or time: with
+        // one other path read, the fingerprint is partial; with none read,
+        // `stat` did not run and there is no fingerprint.
+        let (_, print) = parse_remote_fingerprint(
+            b"/r\0 M x\0 M y\0\0MAVI_STAT\0junk\0z q x\x003 4 y\0",
+            false,
+        )
+        .unwrap();
+        assert_eq!(print.paths["x"].len, None);
+        assert_eq!(print.paths["x"].mtime_ns, None);
+        assert_eq!(print.paths["y"].len, Some(3));
+        assert!(print.partial);
+        assert!(parse_remote_fingerprint(b"/r\0 M x\0\0MAVI_STAT\0junk\0z q x\0", false).is_err());
+        // A deleted path needs no record.
+        let (_, print) =
+            parse_remote_fingerprint(b"/r\0 D gone\0D  old\0\0MAVI_STAT\0", false).unwrap();
+        assert!(!print.partial && print.paths["gone"].len.is_none());
+        // A last record the size cap cut has no NUL and is dropped, not read
+        // as a short size or path.
+        let (_, print) =
+            parse_remote_fingerprint(b"/r\0 M ab\0 M a\0\0MAVI_STAT\x002 5 a\x0012 5 a", true)
+                .unwrap();
+        assert_eq!(print.paths["a"].len, Some(2));
+        assert_eq!(print.paths["ab"].len, None);
+        assert!(print.partial);
     }
 }

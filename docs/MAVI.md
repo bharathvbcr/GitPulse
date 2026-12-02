@@ -164,8 +164,15 @@ turns read "Earlier turn".
   reporting back) is shown as a note, not as your message.
 - A conversation saved for another directory is refused rather than resumed
   empty: Claude Code resumes a conversation only from where it was saved.
-- On an SSH host the transcript stays on the host; the thread says so and
-  starts at the resume.
+- On an SSH host the transcript is found and read over ssh: one read lists the
+  candidate files under every config directory Claude Code reads there
+  (`CLAUDE_CONFIG_DIR` after the host's profile, `~/.claude`,
+  `$XDG_CONFIG_HOME/claude`, `~/.claude-*`) with the directory's physical and
+  logical paths, Waylode picks the one in the directory's own project with the
+  same locator rule as a local resume, and a second read takes its last 16 MiB.
+  A conversation saved for another directory on the host is refused, as it is
+  locally. If the host cannot be read, the thread says why and starts at the
+  resume.
 
 ## How it works
 
@@ -251,12 +258,33 @@ the agent's stdio *is* the transport.
   unknown or changed, unreachable, no such directory, Claude Code missing, not a
   Git repository, or timed out.
 
+**Other changes on an SSH host.** A remote thread is fingerprinted over ssh at
+each turn boundary: one read runs the same `git status` the local fingerprint
+runs, from the repository's top level (a thread may start in a subdirectory),
+then `stat` on each changed path, so Other changes, and their patches read over
+ssh when opened, work as they do locally. Paths are named by their absolute path
+on the host, as the agent's own edit tools name them, so a file the agent edited
+is listed once. A patch is read only for a path inside that top level (the
+thread's directory outside Git); the host refuses any other, including one whose
+directory leads outside through a symbolic link. GNU and uutils `stat` give nanosecond times; a host with busybox or BSD
+`stat` gives whole seconds, so two edits in one second that keep a file's size
+read as one state there. The read finds `git` the way the probe does (the
+host's profile, then the user-local install directories). A remote directory
+outside Git has no fingerprint (the probe says so once, not at every turn). A
+host that cannot be read at a boundary, a `git` that is missing or refuses the
+repository, or a `stat` that reads no file leaves that turn's Other changes
+unlisted, and the thread says so; none of them is taken for a directory outside
+Git or a worktree with nothing changed. A directory reached through a symbolic
+link is tracked by its resolved path, as Claude Code names its files.
+
 Limits of the SSH path today: the agent stops when the connection drops (resume
-continues the conversation from the host's transcript); a remote thread has no
-fingerprint, so its change view is the agent's own edits only, and a file's
-patch against `HEAD` is read over ssh on request. The SSH path is covered by
-unit tests and a shell round trip of the exact remote command; it has not been
-exercised against a live sshd in CI.
+continues the conversation from the host's transcript), and each fingerprint is
+one more ssh connection unless `ControlMaster` is set for the host. The SSH path
+is covered by unit tests, a shell round trip of each remote script (the remote
+fingerprint is checked against the local one on the same worktree), and an
+opt-in test against a real host
+(`WAYLODE_TEST_MAVI_SSH_HOST=<alias> cargo test --lib -- --ignored a_live_host_fingerprints`);
+CI runs no sshd.
 
 ## Not yet
 
