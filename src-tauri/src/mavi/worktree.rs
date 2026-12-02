@@ -264,7 +264,7 @@ pub(crate) fn parse_remote_fingerprint(
     for state in print.paths.values() {
         if !state.code.contains('D') {
             expected += 1;
-            missing += usize::from(state.len.is_none());
+            missing += usize::from(state.len.is_none() || state.mtime_ns.is_none());
         }
     }
     if missing > 0 {

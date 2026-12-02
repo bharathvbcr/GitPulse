@@ -63,8 +63,11 @@ pub(crate) const SSH_OPTIONS: [&str; 19] = [
 /// A non-interactive ssh command does not read the person's login profile,
 /// so `claude` installed under `~/.local/bin`, nvm or npm-global is often not
 /// on its PATH. The script reads `~/.profile` quietly, then adds the usual
-/// user-local install directories.
-const REMOTE_PATH_PREFIX: &str = r#"[ -r "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1; PATH="$HOME/.local/bin:$HOME/.claude/local:$HOME/.npm-global/bin:$HOME/.bun/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; export PATH"#;
+/// user-local install directories. Every remote script runs it after its own
+/// `cd`, so it returns to that directory and drops any EXIT trap afterwards:
+/// a profile that changes directory or prints on exit cannot move a script or
+/// add to what it prints.
+const REMOTE_PATH_PREFIX: &str = r#"mavi_cwd=$(pwd) || exit 97; [ -r "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1; cd "$mavi_cwd" || exit 97; trap - EXIT; PATH="$HOME/.local/bin:$HOME/.claude/local:$HOME/.npm-global/bin:$HOME/.bun/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; export PATH"#;
 
 /// Whether `id` is a canonical UUID (any case).
 pub(crate) fn is_uuid(id: &str) -> bool {
@@ -263,7 +266,7 @@ const REMOTE_STATUS_DEADLINE: Duration = Duration::from_secs(20);
 /// that could not run is never reported as a directory outside Git.
 pub(crate) fn remote_fingerprint_or_no_repo_script(dir: &str) -> String {
     format!(
-        r#"cd {} 2>/dev/null || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; command -v git >/dev/null 2>&1 || exit 94; if ! e=$(git rev-parse --git-dir 2>&1 >/dev/null); then case "$e" in *"not a git repository"*) printf {PROBE_SCRIPT_MARK_REPO}; exit 0 ;; *) exit 96 ;; esac; fi; {}"#,
+        r#"cd {} 2>/dev/null || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; command -v git >/dev/null 2>&1 || exit 94; if ! e=$(git rev-parse --git-dir 2>&1 >/dev/null); then case "$e" in *"not a git repository"*|*"Not a git repository"*) printf {PROBE_SCRIPT_MARK_REPO}; exit 0 ;; *) exit 96 ;; esac; fi; {}"#,
         quoted_dir(dir),
         remote_fingerprint_script(dir)
     )
@@ -1077,6 +1080,46 @@ mod tests {
             read.unwrap_err(),
             "Couldn't read file sizes on the host.".to_string()
         );
+    }
+
+    /// A profile that changes directory and prints on exit moves no remote
+    /// script and adds nothing to what it prints.
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_that_moves_or_traps_changes_no_remote_answer() {
+        let base = tempfile::tempdir().unwrap();
+        let root = modified_fixture(base.path());
+        let dir = root.to_str().unwrap();
+        let home = base.path().join("home-profile");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".profile"),
+            "cd /
+trap 'echo BYE' EXIT
+",
+        )
+        .unwrap();
+        let top = std::fs::canonicalize(&root).unwrap();
+        let top = top.to_str().unwrap();
+
+        let out = run_script(&remote_fingerprint_or_no_repo_script(dir), Some(&home));
+        assert!(out.status.success(), "{:?}", out);
+        let print = parse_remote_fingerprint_answer(true, &out.stdout, false)
+            .unwrap()
+            .expect("the thread's directory is a repository");
+        assert_eq!(print.paths[&format!("{top}/a.txt")].len, Some(8));
+
+        let outside = base.path().join("plain");
+        std::fs::create_dir(&outside).unwrap();
+        let out = run_script(
+            &remote_fingerprint_or_no_repo_script(outside.to_str().unwrap()),
+            Some(&home),
+        );
+        assert_eq!(out.stdout, PROBE_SCRIPT_MARK_REPO.as_bytes());
+
+        let out = run_script(&remote_diff_command(dir, "a.txt"), Some(&home));
+        let patch = String::from_utf8_lossy(&out.stdout);
+        assert!(patch.contains("+two") && !patch.contains("BYE"), "{patch}");
     }
 
     /// A host whose `stat` takes `-c` but not `--version` (busybox, toybox)
