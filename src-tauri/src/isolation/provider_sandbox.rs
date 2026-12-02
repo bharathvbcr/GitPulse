@@ -211,10 +211,12 @@ fn claude_rule_path(path: &str) -> Result<String, String> {
 ///
 /// Refused, because no documented rule spelling reaches them: a network share
 /// (`\\server\share`, `\\?\UNC\...`), any other verbatim or device path
-/// (`\\?\Volume{...}`, `\\.\...`), and a drive-relative `C:dir`, which names a
-/// directory under that drive's current directory. Written as they are, each
-/// would be a deny rule that matches nothing, so the lane would run believing
-/// it was protected.
+/// (`\\?\Volume{...}`, `\\.\...`), and the two paths that depend on a current
+/// drive or directory: a drive-relative `C:dir`, and a rooted path with no
+/// drive (`\Users\alice`, `/tmp`), which names that folder on whatever drive
+/// is current. Written as they are, each would be a deny rule that matches
+/// nothing (Claude Code spells every Windows path it checks with its drive),
+/// so the lane would run believing it was protected.
 ///
 /// String logic, so the rules are tested on every host.
 #[cfg(any(windows, test))]
@@ -244,8 +246,11 @@ fn windows_rule_path(path: &str) -> Result<String, String> {
             drive.to_ascii_uppercase() as char
         )),
         [b'/', b'/', ..] => Err(format!(
-            "{path} is a network or device path, which a Claude Code rule cannot name; \
-             map it to a drive letter"
+            "{path} is a network or device path, which no Claude Code permission rule can name"
+        )),
+        [b'/', ..] => Err(format!(
+            "{path} has no drive, so it names that folder on whichever drive is current, \
+             which a Claude Code rule cannot name"
         )),
         _ => Ok(slashed),
     }
@@ -805,9 +810,20 @@ mod tests {
 
     #[test]
     fn claude_settings_json_enforces_bash_sandbox_and_permissions_deny_without_keychain_block() {
-        let repo = Path::new("/tmp/wt-lane");
-        let common = Path::new("/tmp/main-repo/.git");
-        let home = Path::new("/Users/alice");
+        // Windows paths on Windows: a drive-less `/tmp/...` is relative to the
+        // current drive there, and no rule can name it (windows_rule_path).
+        #[cfg(not(windows))]
+        let (repo, common, home) = (
+            Path::new("/tmp/wt-lane"),
+            Path::new("/tmp/main-repo/.git"),
+            Path::new("/Users/alice"),
+        );
+        #[cfg(windows)]
+        let (repo, common, home) = (
+            Path::new(r"C:\tmp\wt-lane"),
+            Path::new(r"C:\tmp\main-repo\.git"),
+            Path::new(r"C:\Users\alice"),
+        );
         let policy = IsolationPolicy {
             posture: IsolationPosture::Contained,
             egress: EgressPolicy {
@@ -863,13 +879,23 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert!(perm_deny.contains(&"Read(//Users/alice/.ssh/**)"));
-        assert!(perm_deny.contains(&"Edit(//Users/alice/.ssh/**)"));
-        assert!(perm_deny.contains(&"Write(//Users/alice/.ssh/**)"));
-        assert!(perm_deny.contains(&"Edit(//tmp/wt-lane/.git/hooks/**)"));
-        assert!(perm_deny.contains(&"Write(//tmp/wt-lane/.git/hooks/**)"));
-        assert!(perm_deny.contains(&"Edit(//tmp/main-repo/.git/config)"));
-        assert!(perm_deny.contains(&"Write(//tmp/main-repo/.git/config)"));
+        // On Windows in Claude Code's POSIX form: `C:\Users\alice` is `/c/Users/alice`.
+        #[cfg(not(windows))]
+        let (home_rule, wt_rule, main_rule) = ("//Users/alice", "//tmp/wt-lane", "//tmp/main-repo");
+        #[cfg(windows)]
+        let (home_rule, wt_rule, main_rule) =
+            ("//c/Users/alice", "//c/tmp/wt-lane", "//c/tmp/main-repo");
+        for rule in [
+            format!("Read({home_rule}/.ssh/**)"),
+            format!("Edit({home_rule}/.ssh/**)"),
+            format!("Write({home_rule}/.ssh/**)"),
+            format!("Edit({wt_rule}/.git/hooks/**)"),
+            format!("Write({wt_rule}/.git/hooks/**)"),
+            format!("Edit({main_rule}/.git/config)"),
+            format!("Write({main_rule}/.git/config)"),
+        ] {
+            assert!(perm_deny.contains(&rule.as_str()), "{rule}: {perm_deny:?}");
+        }
         assert!(perm_deny.contains(&"WebFetch"));
         assert!(
             !perm_deny.iter().any(|r| {
@@ -883,8 +909,7 @@ mod tests {
         // The sandbox block keeps the host's own spelling. Claude Code's
         // sandboxing page: "The sandbox runs on macOS, Linux, and WSL2. On native
         // Windows, Claude Code runs commands unsandboxed." So there is no
-        // Windows form to write; these Unix-shaped fixture paths gain a `\\`
-        // wherever Windows joins a component onto them.
+        // Windows form to write.
         #[cfg(not(windows))]
         let (wt_hooks, wt_config, main_hooks, main_config, ssh) = (
             "/tmp/wt-lane/.git/hooks",
@@ -895,11 +920,11 @@ mod tests {
         );
         #[cfg(windows)]
         let (wt_hooks, wt_config, main_hooks, main_config, ssh) = (
-            r"/tmp/wt-lane\.git\hooks",
-            r"/tmp/wt-lane\.git\config",
-            r"/tmp/main-repo/.git\hooks",
-            r"/tmp/main-repo/.git\config",
-            r"/Users/alice\.ssh",
+            r"C:\tmp\wt-lane\.git\hooks",
+            r"C:\tmp\wt-lane\.git\config",
+            r"C:\tmp\main-repo\.git\hooks",
+            r"C:\tmp\main-repo\.git\config",
+            r"C:\Users\alice\.ssh",
         );
         let deny_write: Vec<&str> = parsed["sandbox"]["filesystem"]["denyWrite"]
             .as_array()
@@ -944,8 +969,8 @@ mod tests {
         );
         assert_eq!(rule("C:"), "/c");
         assert_eq!(rule(r"c:\"), "/c/");
-        // Paths without a drive keep their shape, with `/` separators.
-        assert_eq!(rule(r"/Users/alice\.ssh"), "/Users/alice/.ssh");
+        // Paths that are not rooted keep their shape, with `/` separators.
+        assert_eq!(rule(r"~\.aws"), "~/.aws");
         assert_eq!(rule("~/.aws"), "~/.aws");
         assert_eq!(rule("secrets"), "secrets");
         // The spelling `canonicalize` answers is the same drive path, at any
@@ -967,6 +992,9 @@ mod tests {
             r"\\.\pipe\x",
             "//server/share/repo",
             "C:repo",
+            r"\Users\alice\.ssh",
+            r"/Users/alice\.ssh",
+            "/tmp/wt-lane/.git/hooks",
         ] {
             let refused = windows_rule_path(path).unwrap_err();
             assert!(refused.contains(path), "{path}: {refused}");
@@ -996,6 +1024,28 @@ mod tests {
             "{refused}"
         );
         assert!(refused.contains(repo), "{refused}");
+        // The settings object the Claude strategy hands over refuses the same
+        // way, rather than carrying the permissions it could not write.
+        let whole = build_claude_sandbox_settings(
+            Path::new(repo),
+            None,
+            &policy,
+            Some(Path::new(r"C:\Users\alice")),
+        )
+        .unwrap_err();
+        assert_eq!(whole, refused);
+        // A rooted path with no drive is refused the same way.
+        let driveless = build_claude_permissions_value(
+            Path::new(r"C:\repo"),
+            None,
+            &IsolationPolicy {
+                deny_read: vec![r"\Users\alice\.ssh".to_owned()],
+                ..policy.clone()
+            },
+            Some(Path::new(r"C:\Users\alice")),
+        )
+        .unwrap_err();
+        assert!(driveless.contains("has no drive"), "{driveless}");
     }
 
     /// Claude Code's sandbox does not run on native Windows and the Claude
