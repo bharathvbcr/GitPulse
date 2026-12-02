@@ -310,6 +310,7 @@ fn resolve(program: &str) -> Result<(String, Option<std::ffi::OsString>), String
 
 fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     let mut command = Command::new(program);
+    crate::engine::process::apply_no_window(&mut command);
     if let Some(path) = path {
         command.env("PATH", path);
     }

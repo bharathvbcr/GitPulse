@@ -405,6 +405,7 @@ pub(crate) fn http_head_ok_with_timeout(
     let curl =
         process::find_external_tool("curl").ok_or_else(|| "curl is not installed".to_string())?;
     let mut cmd = Command::new(&curl);
+    crate::engine::process::apply_no_window(&mut cmd);
     cmd.args(curl_head_args_with_timeout(url, timeout));
     let run = process::run_bounded_capped(cmd, "curl head", timeout, None, 64 * 1024)?;
     // Refuse truncated header output loudly: if the response exceeded the
@@ -422,6 +423,7 @@ fn download_to(url: &str, dest: &Path) -> Result<(), CommandError> {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let mut cmd = Command::new(&curl);
+    crate::engine::process::apply_no_window(&mut cmd);
     cmd.args(curl_download_args(url, dest));
     let run = process::run_bounded_capped(
         cmd,
@@ -501,6 +503,7 @@ fn sha256_with(path: Option<&Path>, stdin: Option<&[u8]>) -> Result<String, Comm
         let bin =
             process::find_external_tool(program).ok_or_else(|| format!("{program} not found"))?;
         let mut cmd = Command::new(&bin);
+        crate::engine::process::apply_no_window(&mut cmd);
         cmd.args(args);
         if let Some(path) = path {
             cmd.arg(path);
@@ -587,6 +590,7 @@ fn unpack_asset(
             let _ = fs::remove_dir_all(&tmp);
             fs::create_dir_all(&tmp).map_err(|e| format!("extract dir: {e}"))?;
             let mut cmd = Command::new(&tar);
+            crate::engine::process::apply_no_window(&mut cmd);
             cmd.args([
                 flag,
                 &archive.display().to_string(),

@@ -904,6 +904,7 @@ fn run_devmap(
     deadline: Duration,
 ) -> Result<BoundedRun, CommandError> {
     let mut cmd = Command::new(&binary.path);
+    crate::engine::process::apply_no_window(&mut cmd);
     cmd.current_dir(repo);
     cmd.args(args);
     // stdout and stderr are independently drained. Plain build progress makes

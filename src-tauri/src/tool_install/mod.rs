@@ -640,6 +640,7 @@ fn remote_install_command(tool: ExternalTool) -> String {
 
 pub(crate) fn probe_version(path: &str, tool: ExternalTool) -> Option<String> {
     let mut cmd = Command::new(path);
+    crate::engine::process::apply_no_window(&mut cmd);
     match tool {
         ExternalTool::Devmap => {
             cmd.arg("--version");
@@ -1598,6 +1599,7 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
         );
 
         let mut cmd = Command::new(&cargo);
+        crate::engine::process::apply_no_window(&mut cmd);
         let cmd_text = if let Some(targets) = &checkout_targets {
             let crate_dir = &targets[idx].1;
             let crate_path = crate_dir.display().to_string();
@@ -1894,6 +1896,7 @@ fn install_toolchain_remote(tool: ExternalTool) -> InstallOutcome {
                 }
             };
             let mut cmd = Command::new(&cargo);
+            crate::engine::process::apply_no_window(&mut cmd);
             cmd.args(remote_install_args(ExternalTool::Devmap));
             cmd
         }
@@ -1921,6 +1924,7 @@ fn install_toolchain_remote(tool: ExternalTool) -> InstallOutcome {
                 }
             };
             let mut cmd = Command::new(&go);
+            crate::engine::process::apply_no_window(&mut cmd);
             cmd.args(remote_install_args(ExternalTool::Manvi));
             cmd
         }
@@ -2122,6 +2126,7 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
                 }
             };
             let mut cmd = Command::new(&cargo);
+            crate::engine::process::apply_no_window(&mut cmd);
             cmd.args([
                 "install",
                 "--path",
@@ -2155,6 +2160,7 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
                 }
             };
             let mut cmd = Command::new(&go);
+            crate::engine::process::apply_no_window(&mut cmd);
             cmd.args([
                 "-C",
                 &target.display().to_string(),
@@ -2262,6 +2268,7 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
             let cargo = process::find_external_tool("cargo");
             let ver = cargo.as_ref().and_then(|p| {
                 let mut cmd = Command::new(p);
+                crate::engine::process::apply_no_window(&mut cmd);
                 cmd.arg("--version");
                 process::run_bounded_capped(cmd, "cargo", Duration::from_secs(5), None, 8 * 1024)
                     .ok()
@@ -2298,6 +2305,7 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
             let go = process::find_external_tool("go");
             let ver = go.as_ref().and_then(|p| {
                 let mut cmd = Command::new(p);
+                crate::engine::process::apply_no_window(&mut cmd);
                 cmd.arg("version");
                 process::run_bounded_capped(cmd, "go", Duration::from_secs(5), None, 8 * 1024)
                     .ok()
@@ -2444,6 +2452,7 @@ fn verify_devmap() -> VerifyReport {
 
     // Prefer `devmap doctor --json` over scraping `--version` prose.
     let mut cmd = Command::new(&binary);
+    crate::engine::process::apply_no_window(&mut cmd);
     cmd.args(["doctor", "--json"]);
     if let Ok(run) = process::run_bounded_capped(
         cmd,
@@ -2490,6 +2499,7 @@ fn verify_devmap() -> VerifyReport {
     }
 
     let mut cmd = Command::new(&binary);
+    crate::engine::process::apply_no_window(&mut cmd);
     cmd.arg("--version");
     let run = match process::run_bounded_capped(
         cmd,
