@@ -118,7 +118,7 @@ pub async fn cmd_github_create_issue(
         validate_issue_payload(&title, &body, &labels)?;
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
-        let argv_owned = issue_create_argv(&remote, &title, &body, &labels);
+        let argv_owned = issue_create_argv(&remote, &title, IssueBody::Inline(&body), &labels);
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = create_issue(&repo_path, &remote, &title, &body, &labels)?;
