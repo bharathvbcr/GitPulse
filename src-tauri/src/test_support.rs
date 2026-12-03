@@ -1962,11 +1962,11 @@ mod diskio_guard {
 /// unlocked ledger and passed without testing anything. Waiting for the lock
 /// itself removes the race.
 #[cfg(test)]
-pub(crate) fn wait_for_foreign_write_lock(db: &Path, within: Duration) {
+pub(crate) fn wait_for_foreign_write_lock(db: &Path, within: std::time::Duration) {
     let held = wait_until(within, || {
         let probe = rusqlite::Connection::open(db).expect("open the lock probe");
         probe
-            .busy_timeout(Duration::ZERO)
+            .busy_timeout(std::time::Duration::ZERO)
             .expect("set the lock probe's busy timeout");
         match probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
             Ok(()) => false,
