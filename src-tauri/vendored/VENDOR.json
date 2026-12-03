@@ -7,7 +7,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-evidence",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -33,7 +33,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-glob",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -57,7 +57,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-proc",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -82,7 +82,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-redact",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -104,7 +104,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-regress",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -140,7 +140,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-regress-store",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -167,7 +167,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-store",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -230,7 +230,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-analyze",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -273,7 +273,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-extract",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -402,7 +402,7 @@
         "src/langimports/swift.rs": "7e7e09d2a5557f886724cd538e8a0abebc41a5292f4d3538f3e2ae5b56da538f",
         "src/languages.rs": "54d59dfec7c8bc468b13fcc540cb6d374000a3bcee93d046d5bb7e70d618eb90",
         "src/lean.rs": "9c1d668f89acfc7790b87f8ab46b60f80a646d849c3429427e84e56b594c94c0",
-        "src/lib.rs": "7418eff20ab8f6e3e53ee3b4808a12838aab5b1e5261decba08df4a6cabae3ad",
+        "src/lib.rs": "94f26af7f26c20896f7b0d4f84ff258ae25b1314d75f8441faff2e2e3a8c49af",
         "src/literals.rs": "0819af8a5190d2643c32673b0dd11d203ffb75c13ab017f1d553a4b659e3c309",
         "src/markup.rs": "523018ecf091b703c6fa30f488d742c05957b641ab35919c97036c6a38e074a2",
         "src/model.rs": "c8302d96393b76d7aedff388dd36e52398f4c00cb389e35b0e356ad1d1c72d0b",
@@ -452,7 +452,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-query",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -579,7 +579,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-resolve",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -644,7 +644,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-store",
-        "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
       },
       "omitted": [
         "tests/",
@@ -819,7 +819,7 @@
       "repo": "devcouncil",
       "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
       "path": "backend/contracts",
-      "commit": "8f8a2a3c356f35f2e6936e7666d0edf693559014"
+      "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
     },
     "files": {
       "CHECKSUMS": "a23b5600ff67042e4708180ea985c178c6bbe6fa54dc08af0c371dee9cdaaf8b",
