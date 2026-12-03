@@ -22,20 +22,17 @@
 mod hermetic_env;
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use waylode_lib::procguard::{self, LockedSpawn, Ownership};
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
-    JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_HANDLES,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
@@ -346,10 +343,14 @@ fn role_child() {
 fn role_owner() {
     let Some(dir) = fixture_dir() else { return };
     let mode = std::env::var(MODE_ENV).unwrap_or_default();
-    if mode == "ui-jailed" {
-        if let Err(why) = enter_a_job_that_forbids_nesting() {
-            publish(&dir, "error", &why);
-            return;
+    if mode == "no-room" {
+        match nest_until_refused() {
+            // Kept for the failure message of the test.
+            Ok(refused) => println!("{refused}"),
+            Err(why) => {
+                publish(&dir, "error", &why);
+                return;
+            }
         }
     }
     let ownership = if mode == "person" {
@@ -357,7 +358,7 @@ fn role_owner() {
     } else {
         Ownership::Owned
     };
-    let mut command = role(if mode == "ui-jailed" {
+    let mut command = role(if mode == "no-room" {
         "role_brief"
     } else {
         "role_child"
@@ -393,12 +394,16 @@ fn role_owner() {
         // The child has exited and left a helper; then the kill path runs.
         "stop-after-exit" => {
             let exited = hermetic_env::wait_until(READY_WAIT, || registration.exited(&mut child));
+            // The test opens the helper before the job closes: a pid read from
+            // `pids` could otherwise already be gone, and cannot be opened.
+            let go = dir.join("go");
+            hermetic_env::wait_until(READY_WAIT, || go.exists());
             let status = registration.stop_and_reap(&mut child, Duration::ZERO);
             publish(&dir, "stopped", &format!("exited={exited} {status:?}"));
         }
         // The child cannot be put in a job here: it must still run, and the
         // seam must say it is uncontained.
-        "ui-jailed" => {
+        "no-room" => {
             let status = registration.reap(|| child.wait());
             let seen = procguard::containment();
             publish(
@@ -429,43 +434,47 @@ fn role_brief() {
     publish(&dir, "brief-ran", "");
 }
 
-/// Puts this process in a job with a UI restriction. Windows does not nest a
-/// job under one that sets UI limits, so every later
-/// `AssignProcessToJobObject` for a child of this process is refused, which
-/// is the deterministic way to make containment fail.
-fn enter_a_job_that_forbids_nesting() -> Result<(), String> {
-    let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
-    // SAFETY: an unnamed job with default security. The handle is leaked on
-    // purpose: this process must stay in the job for the rest of its life.
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job.is_null() {
-        return Err(failed("CreateJobObjectW"));
+/// How many nested jobs [`nest_until_refused`] will try before giving up.
+/// Far above any depth a kernel is likely to allow, so reaching it means the
+/// kernel accepts unbounded nesting and the precondition cannot be built.
+const NEST_LIMIT: usize = 1000;
+
+/// Puts this process in nested jobs, one inside the next, until the kernel
+/// refuses another: from then on every child of this process inherits a job
+/// chain that has no room left, so `AssignProcessToJobObject` for the fresh
+/// job the seam makes for it is refused for real.
+///
+/// What does not do this, each measured on Windows 11 build 26300 (the CI
+/// runners behave the same): an outer job with `JOB_OBJECT_UILIMIT_HANDLES`
+/// (or every UI limit), a tight `ActiveProcessLimit`, a per-process time limit.
+/// The documented UI-limit rule is about the job being assigned *to*
+/// (`AssignProcessToJobObject`, `hJob`: "it cannot have UI limits set"), and
+/// the seam's own job sets none. The kernel's depth limit on a job chain is
+/// not documented, so the loop finds it instead of assuming a number.
+fn nest_until_refused() -> Result<String, String> {
+    for nested in 0..NEST_LIMIT {
+        // SAFETY: an unnamed job with default security. The handle is leaked
+        // on purpose: this process must stay in every job for the rest of its
+        // life, and jobs without limits end nothing when closed.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(format!(
+                "CreateJobObjectW after {nested} nested jobs: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: the pseudo-handle of this process needs no closing.
+        if unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) } == 0 {
+            return Ok(format!(
+                "the kernel refused job number {} with: {}",
+                nested + 1,
+                std::io::Error::last_os_error()
+            ));
+        }
     }
-    let limits = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-        UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES,
-    };
-    // SAFETY: `limits` is live and its size is passed with it.
-    let set = unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectBasicUIRestrictions,
-            std::ptr::addr_of!(limits).cast(),
-            std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
-        )
-    };
-    if set == 0 {
-        return Err(failed(
-            "SetInformationJobObject(JobObjectBasicUIRestrictions)",
-        ));
-    }
-    // SAFETY: the pseudo-handle of this process needs no closing.
-    if unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) } == 0 {
-        return Err(failed(
-            "this helper could not join a job with UI limits (it is itself inside a job it \
-             could not break away from, and such jobs do not nest): AssignProcessToJobObject",
-        ));
-    }
-    Ok(())
+    Err(format!(
+        "{NEST_LIMIT} nested jobs were all accepted: no refusal to build the precondition from"
+    ))
 }
 
 /// Starts a detached child through `procguard::spawn_detached` once the test
@@ -516,11 +525,38 @@ fn role_pty_owner() {
             return;
         }
     };
-    // A pseudoconsole nobody reads fills its pipe and stalls its clients.
-    if let Ok(mut reader) = pair.master.try_clone_reader() {
+    // A pseudoconsole nobody reads fills its pipe and stalls its clients, and
+    // one nobody answers stalls them too: ConPTY asks the terminal where its
+    // cursor is (DSR 6, `ESC [ 6 n`) once, when its console starts, and holds
+    // every client until the answer comes. Windows 11 and the runners' conhost
+    // do this; a terminal always answers, so this one does, with the home
+    // position. Without it the shell stand-in never runs and never publishes.
+    let writer = pair.master.take_writer();
+    if let (Ok(mut reader), Ok(mut writer)) = (pair.master.try_clone_reader(), writer) {
         std::thread::spawn(move || {
-            let mut sink = [0u8; 4096];
-            while reader.read(&mut sink).is_ok_and(|read| read > 0) {}
+            const REQUEST: &[u8] = b"\x1b[6n";
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Some(read) = reader.read(&mut chunk).ok().filter(|read| *read > 0) {
+                seen.extend_from_slice(&chunk[..read]);
+                let requests = seen
+                    .windows(REQUEST.len())
+                    .filter(|w| *w == REQUEST)
+                    .count();
+                // Keep a possibly split request's start for the next read.
+                let keep = seen.len().saturating_sub(REQUEST.len() - 1);
+                seen.drain(..keep);
+                for _ in 0..requests {
+                    println!("role_pty_owner: answering a cursor position request");
+                    if writer
+                        .write_all(b"\x1b[1;1R")
+                        .and_then(|()| writer.flush())
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
         });
     }
     std::thread::sleep(HOLD);
@@ -644,6 +680,9 @@ fn stop_and_reap_takes_a_helper_an_exited_child_left_behind() {
     );
     let pids = fixture.pids("pids");
     let grandchild = Held::open(pids[1], "the helper an exited child left");
+    // Only now may the owner end the job: until the helper is held by handle it
+    // could die first and its pid would no longer open (os error 87).
+    publish(fixture.path(), "go", "");
     let stopped = fixture.read("stopped");
     grandchild.must_die(
         &format!("stop_and_reap ran after its parent exited ({stopped})"),
@@ -662,27 +701,20 @@ fn a_descendant_that_asks_to_break_away_survives() {
     grandchild.must_survive("it was started with CREATE_BREAKAWAY_FROM_JOB", &fixture);
 }
 
-/// Where a child cannot be put in a job (an outer job that forbids nesting),
-/// it still runs, and the seam reports it as uncontained instead of counting
-/// it as contained.
+/// Where a child cannot be put in a job, it still runs, and the seam reports
+/// it as uncontained instead of counting it as contained.
 ///
-/// The owner must first get into a job with UI limits, which it can only do
-/// from outside every other job, so it is started asking to break away from
-/// the test runner's. Where that cannot be arranged the helper publishes why
-/// and this test fails with that reason: it never passes without having run.
+/// The refusal is a real one. The owner nests itself in jobs until the kernel
+/// accepts no more ([`nest_until_refused`]), so the fresh job the seam makes
+/// for its child has nowhere left to go in the chain the child inherits. (An
+/// outer job with UI limits, which this test used to rely on, does not stop
+/// nesting on current Windows.) Where the kernel never refuses, the helper
+/// publishes why and this test fails with that reason: it never passes
+/// without having run.
 #[test]
 fn a_child_that_cannot_join_a_job_still_runs_and_is_reported_uncontained() {
     let fixture = Fixture::new();
-    let mut command = fixture.helper("role_owner", "ui-jailed", "hold");
-    let owner = match procguard::spawn_locked_with_flags(&mut command, CREATE_BREAKAWAY_FROM_JOB) {
-        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-            // The runner's job forbids breakaway; the helper will say whether
-            // it could build the precondition from inside it.
-            procguard::spawn_locked_with_flags(&mut command, 0)
-        }
-        started => started,
-    }
-    .expect("start the owner");
+    let owner = fixture.start("role_owner", "no-room", "hold");
     let _owner = Held::owning(owner, "the owner");
     let report = fixture.read("report");
     assert!(
