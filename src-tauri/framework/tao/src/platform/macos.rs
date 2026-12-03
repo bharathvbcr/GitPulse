@@ -3,14 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #![cfg(target_os = "macos")]
-// `NSApplication::unhide` is safe in the current `objc2-app-kit`; the
-// `MainThreadMarker::new_unchecked` calls beside it still are not. See the note
-// in `platform_impl/macos/mod.rs`.
-#![allow(unused_unsafe)]
 
 use std::os::raw::c_void;
-
-use objc2_foundation::NSObject;
 
 use crate::{
   dpi::{LogicalSize, Position},
@@ -344,21 +338,21 @@ impl<T> EventLoopExtMacOS for EventLoop<T> {
   #[inline]
   fn set_activation_policy(&mut self, activation_policy: ActivationPolicy) {
     unsafe {
-      get_aux_state_mut(&**self.event_loop.delegate).activation_policy = activation_policy;
+      get_aux_state_mut(&*self.event_loop.delegate).activation_policy = activation_policy;
     }
   }
 
   #[inline]
   fn set_dock_visibility(&mut self, visible: bool) {
     unsafe {
-      get_aux_state_mut(&**self.event_loop.delegate).dock_visibility = visible;
+      get_aux_state_mut(&*self.event_loop.delegate).dock_visibility = visible;
     }
   }
 
   #[inline]
   fn set_activate_ignoring_other_apps(&mut self, ignore: bool) {
     unsafe {
-      get_aux_state_mut(&**self.event_loop.delegate).activate_ignoring_other_apps = ignore;
+      get_aux_state_mut(&*self.event_loop.delegate).activate_ignoring_other_apps = ignore;
     }
   }
 }
@@ -420,7 +414,7 @@ impl<T> EventLoopWindowTargetExtMacOS for EventLoopWindowTarget<T> {
   fn show_application(&self) {
     // TODO: Safety.
     let mtm = unsafe { objc2_foundation::MainThreadMarker::new_unchecked() };
-    unsafe { objc2_app_kit::NSApplication::sharedApplication(mtm).unhide(None) }
+    objc2_app_kit::NSApplication::sharedApplication(mtm).unhide(None)
   }
 
   fn hide_other_applications(&self) {
@@ -449,7 +443,7 @@ impl<T> EventLoopWindowTargetExtMacOS for EventLoopWindowTarget<T> {
       let mtm = objc2_foundation::MainThreadMarker::new_unchecked();
       objc2_app_kit::NSApplication::sharedApplication(mtm)
         .delegate()
-        .map(|delegate| delegate.downcast::<NSObject>())
+        .map(|delegate| delegate.downcast())
     }) else {
       return;
     };

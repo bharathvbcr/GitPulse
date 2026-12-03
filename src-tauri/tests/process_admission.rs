@@ -261,6 +261,7 @@ const UNMETERED_ALLOWLIST: &[(&str, &str)] = &[
     ("process_admission.rs", "measures the process-wide admission switches and the per-user budget; lifting the cap would change what it measures"),
     ("process_admission_stress.rs", "measures the admission gate under load; lifting the cap would change what it measures"),
     ("process_spawn_timing.rs", "measures the timing contract of the production spawn seam"),
+    ("procguard_jobs.rs", "subprocess-only, Windows only: Job Object containment of child processes started through procguard::spawn and spawn_detached directly, which is below the metered gate in engine::process; nothing here runs git"),
     ("procguard_signals.rs", "subprocess-only: signals against child processes; procguard only"),
     ("signal_guard_hook.rs", "subprocess-only: drives gitpulse-hook"),
     ("signal_guard_live.rs", "no git spawn: hooks::signal_guard reads the process table"),

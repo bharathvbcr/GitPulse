@@ -300,8 +300,12 @@ impl Session {
         // `procguard::spawn` puts the agent in its own process group (so a
         // stop also stops the shells and background tasks it started), admits
         // its directory, and registers it for the exit sweep.
-        let (mut child, registration) = crate::procguard::spawn(&mut command, "mavi agent")
-            .map_err(|e| format!("Could not start the agent: {e}"))?;
+        let (mut child, registration) = crate::procguard::spawn(
+            &mut command,
+            "mavi agent",
+            crate::procguard::Ownership::Owned,
+        )
+        .map_err(|e| format!("Could not start the agent: {e}"))?;
         let stdin = child.stdin.take().ok_or("The agent has no input pipe.")?;
         let stdout = child.stdout.take().ok_or("The agent has no output pipe.")?;
         let stderr = child.stderr.take();
@@ -644,14 +648,17 @@ impl Session {
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
-                let (mut new_child, new_reg) =
-                    match crate::procguard::spawn(&mut command, "mavi agent") {
-                        Ok(spawned) => spawned,
-                        Err(err) => {
-                            log::warn!(target: "mavi", "SSH reconnect spawn failed: {err}");
-                            continue;
-                        }
-                    };
+                let (mut new_child, new_reg) = match crate::procguard::spawn(
+                    &mut command,
+                    "mavi agent",
+                    crate::procguard::Ownership::Owned,
+                ) {
+                    Ok(spawned) => spawned,
+                    Err(err) => {
+                        log::warn!(target: "mavi", "SSH reconnect spawn failed: {err}");
+                        continue;
+                    }
+                };
                 let Some(new_stdin) = new_child.stdin.take() else {
                     continue;
                 };

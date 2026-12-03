@@ -316,6 +316,12 @@ pub fn run() {
     // commands the UI had in flight running against the user's repository.
     let signals = procguard::install_signal_handlers();
     signals.log_setup();
+    // The same logoff or force-kill that skips the signal sweep (the desktop
+    // app has no console, so on Windows it gets only `WM_ENDSESSION`, which
+    // ends it with `process::exit`) must not leave its children running. Each
+    // owned child is held in a job of its own by `procguard::spawn`; this only
+    // puts in the log whether that can work here.
+    procguard::containment().log_setup();
     let builder = tauri::Builder::default();
     // Registered before every other plugin, as this one requires: it decides
     // whether this process is the app or a message to the app, and nothing

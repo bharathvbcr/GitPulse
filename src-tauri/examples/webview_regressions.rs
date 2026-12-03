@@ -212,6 +212,24 @@ fn main() {
         Ok("0") => false,
         _ => !cfg!(target_os = "macos"),
     };
+    // The page is told focus was asked for, so a check that needs a focused
+    // window fails when it did not get one instead of taking its no-focus path
+    // (the WebKit runner, scripts/webkit-regressions.swift, does the same).
+    let page_url = if take_focus {
+        let (base, fragment) = url
+            .split_once('#')
+            .map_or((url.as_str(), None), |(b, f)| (b, Some(f)));
+        let joined = format!(
+            "{base}{}focusRequested=1",
+            if base.contains('?') { '&' } else { '?' }
+        );
+        match fragment {
+            Some(fragment) => format!("{joined}#{fragment}"),
+            None => joined,
+        }
+    } else {
+        url.clone()
+    };
 
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
@@ -227,7 +245,7 @@ fn main() {
     let mut web_context = WebContext::new(Some(profile_dir));
     #[allow(unused_mut)]
     let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_url(url)
+        .with_url(&page_url)
         .with_focused(take_focus)
         .with_incognito(true);
 

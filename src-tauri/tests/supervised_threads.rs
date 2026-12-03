@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 /// file (relative to `src/`) -> (raw starts allowed, why they are exempt).
 const ALLOWED: &[(&str, usize, &str)] = &[
     ("supervisor.rs", 3, "the supervisor itself"),
-    ("procguard/mod.rs", 2, "below the supervisor: the shutdown hook runner and the signal watcher run while the process is exiting"),
+    ("procguard/mod.rs", 3, "below the supervisor: the shutdown hook runner and the shutdown watcher run while the process is exiting. The watcher is written twice, once per platform (the Unix signal watcher and the Windows console-event watcher), and only one of the two is ever compiled"),
     ("teardown.rs", 1, "a one-shot, deadline-bounded helper that is abandoned on timeout; its result is the report"),
     ("ledger/anchor.rs", 1, "Prober::slot's one-shot probe of one earlier location, at most one per path and 64 in all, abandoned at the caller's deadline; it runs under catch_unwind, so a panic is recorded in its slot and the caller reports a refusal"),
     ("hooks/mod.rs", 1, "per-call budget worker in a short-lived hook process that exits right after"),
