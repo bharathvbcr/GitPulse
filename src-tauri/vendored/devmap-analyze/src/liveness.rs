@@ -2708,9 +2708,9 @@ pub fn extraction_gaps(extractions: &[Extraction]) -> Vec<ExtractionGapEntry> {
 ///   every surviving declaration: charged.
 /// * Kotlin `suspend { … }` — the region swallows the rest of the file and no
 ///   declaration survives: charged.
-/// * `&raw` in valid Rust — tree-sitter-rust 0.23.3 reads a variable named
-///   `raw` after `&` as raw-borrow syntax and marks four bytes inside a
-///   function body that was otherwise parsed. Inside a surviving declaration,
+/// * `&raw` in valid Rust — tree-sitter-rust 0.23.3 read a variable named
+///   `raw` after `&` as raw-borrow syntax (0.24.2 does not) and marked four
+///   bytes inside a function body that was otherwise parsed. Inside a surviving declaration,
 ///   which the dead pass already exempts when a range overlaps it: listed, not
 ///   charged. Most of this repository's partial files were this shape, and
 ///   charging them took every Rust finding out of the confident tier.

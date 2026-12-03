@@ -555,6 +555,22 @@ const SET_FOR_A_CHILD: &[(&str, &str)] = &[
         "GITPULSE_FSEVENT_FAULT",
         "native_watcher_faults selects the injected fault of its child",
     ),
+    (
+        "DISPLAY",
+        "hermetic_contract's desktop-session probe exports it to its child",
+    ),
+    (
+        "WAYLAND_DISPLAY",
+        "hermetic_contract's desktop-session probe exports it to its child",
+    ),
+    (
+        "DBUS_SESSION_BUS_ADDRESS",
+        "hermetic_contract's desktop-session probe exports it to its child",
+    ),
+    (
+        "XDG_RUNTIME_DIR",
+        "hermetic_contract's desktop-session probe removes it for its child, to prove an unset one stays unset",
+    ),
 ];
 
 /// The integration crates, benches and the workspace crates' own tests read
@@ -687,6 +703,68 @@ fn scrub_probe_child() {
         );
     }
     println!("scrub probe: ok");
+}
+
+/// The desktop session is removed like any session variable, but kept aside so
+/// a test that drives a real toolkit can put it back. A fresh copy of this
+/// binary, its constructor really running, is started with a desktop session
+/// exported: the variables are gone, and `restore_desktop_session` brings back
+/// exactly the ones that were set.
+#[test]
+fn the_desktop_session_is_removed_and_comes_back_only_on_request() {
+    use waylode_lib::procguard::LockedSpawn;
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "desktop_session_probe_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env_remove("GITPULSE_TEST_HERMETIC_ROOT")
+        .env_remove("GITPULSE_TEST_HERMETIC_OWNER")
+        .env("DISPLAY", ":99")
+        .env("WAYLAND_DISPLAY", "wayland-probe")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/probe/bus")
+        .env_remove("XDG_RUNTIME_DIR");
+    for key in common::env::hermetic::DESKTOP_SESSION {
+        command.env_remove(format!("GITPULSE_TEST_DESKTOP_{key}"));
+    }
+    let output = command.output_locked().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && text.contains("desktop probe: ok"),
+        "the child did not see the desktop session removed and then restored:\n{text}"
+    );
+}
+
+/// The child half of the test above. Ignored so it only runs when spawned.
+#[test]
+#[ignore = "child of the_desktop_session_is_removed_and_comes_back_only_on_request"]
+fn desktop_session_probe_child() {
+    for key in common::env::hermetic::DESKTOP_SESSION {
+        assert!(
+            std::env::var_os(key).is_none(),
+            "{key} survived the constructor"
+        );
+    }
+    common::env::hermetic::restore_desktop_session();
+    assert_eq!(std::env::var("DISPLAY").as_deref(), Ok(":99"));
+    assert_eq!(
+        std::env::var("WAYLAND_DISPLAY").as_deref(),
+        Ok("wayland-probe")
+    );
+    assert_eq!(
+        std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+        Ok("unix:path=/probe/bus")
+    );
+    assert!(
+        std::env::var_os("XDG_RUNTIME_DIR").is_none(),
+        "a variable that was not set came back"
+    );
+    println!("desktop probe: ok");
 }
 
 /// Lines (1-based, with their text) where an elapsed time is compared against a

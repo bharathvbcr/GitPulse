@@ -646,6 +646,9 @@ mod tests {
         assert!(dec.fast_retry);
     }
 
+    // Windows: the sharing socket lives in a `/tmp` folder, and connection
+    // sharing is not available off Unix (`control_dir_in`'s `not(unix)` arm).
+    #[cfg(unix)]
     #[test]
     fn interactive_signin_uses_0700_control_master_while_background_never_does() {
         let base = tempfile::Builder::new()

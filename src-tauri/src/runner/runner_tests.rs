@@ -7,6 +7,17 @@
 //! folder and hands the service the fake ssh through [`Deps`], never through the
 //! environment (git's scrubbed environment would drop it anyway).
 
+// Windows: the `#[cfg(unix)]` tests in this file drive the service through
+// `testdata/fake-ssh`, `fake-tmux` and friends, which are POSIX shell scripts
+// that Windows cannot execute (os error 193), and through folders whose paths
+// `ssh::is_recorded_path` refuses by design (no backslash). Remote runners are
+// declared unsupported on Windows: `RunnerService::status` reports
+// `platform_supported: cfg!(unix)` and the Runners panel says "SSH transport
+// unsupported on this OS". What still runs on Windows is the tests that need no
+// fake machine. Without the gated tests the helpers and imports below are
+// unused there.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use super::error::Code;
 use super::registry::{self, Origin, Runner, RunnersFile, Session, SessionState, SshRef};
 use super::service::{Deps, RunnerService, StartRequest, TabSpawner, TabSpec};
@@ -522,6 +533,7 @@ fn status_without_ledger(repo: &Path) -> String {
 
 // ---------------------------------------------------------------- the whole path
 
+#[cfg(unix)]
 #[test]
 fn move_work_start_bring_back_lands_in_quarantine() {
     let w = World::new();
@@ -648,6 +660,7 @@ fn move_work_start_bring_back_lands_in_quarantine() {
         .is_some());
 }
 
+#[cfg(unix)]
 #[test]
 fn unpushed_commits_and_untracked_files_arrive_uncommitted_on_the_runner() {
     let w = World::new();
@@ -726,6 +739,7 @@ fn unpushed_commits_and_untracked_files_arrive_uncommitted_on_the_runner() {
     assert_eq!(lgit(r, &["for-each-ref", "refs/gitpulse/runner"]), "");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_secret_in_the_working_tree_refuses_and_sends_nothing() {
     let w = World::new();
@@ -916,6 +930,7 @@ fn an_env_file_in_an_unpushed_commit_refuses_even_after_it_was_deleted() {
 }
 
 /// A start with a `.env` refuses before any connection, naming the file.
+#[cfg(unix)]
 #[test]
 fn a_start_with_an_env_file_refuses_before_any_connection() {
     let w = World::new();
@@ -939,6 +954,7 @@ fn a_start_with_an_env_file_refuses_before_any_connection() {
     assert!(w.registry().runners[0].sessions.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_detached_unreferenced_head_refuses_start() {
     let w = World::new();
@@ -960,6 +976,7 @@ fn a_detached_unreferenced_head_refuses_start() {
     assert_eq!(w.log().len(), before, "refused before any connection");
 }
 
+#[cfg(unix)]
 #[test]
 fn no_runner_ref_lands_in_refs_remotes_and_no_remote_entry_is_written() {
     let w = World::new();
@@ -1010,6 +1027,7 @@ fn no_runner_ref_lands_in_refs_remotes_and_no_remote_entry_is_written() {
 
 // ---------------------------------------------------------------- gates
 
+#[cfg(unix)]
 #[test]
 fn bypass_preapproved_and_auto_review_are_refused_on_a_runner() {
     let w = World::new();
@@ -1107,6 +1125,7 @@ fn ssh_missing_is_ssh_unavailable_and_status_never_errors() {
 
 // ---------------------------------------------------------------- adding, probing
 
+#[cfg(unix)]
 #[test]
 fn adding_a_runner_asks_natively_with_the_target_and_the_ungated_warning() {
     let w = World::new();
@@ -1152,6 +1171,7 @@ fn adding_a_runner_asks_natively_with_the_target_and_the_ungated_warning() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn declining_the_add_dialog_stores_nothing() {
     let w = World::new();
@@ -1171,6 +1191,7 @@ fn a_bad_alias_never_reaches_ssh() {
     assert!(w.asked().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_runner_that_is_not_ready_can_be_added_but_nothing_starts_on_it() {
     let w = World::new();
@@ -1201,6 +1222,7 @@ fn a_runner_that_is_not_ready_can_be_added_but_nothing_starts_on_it() {
     assert!(w.registry().runners[0].tools.is_some());
 }
 
+#[cfg(unix)]
 #[test]
 fn host_key_unknown_changed_auth_and_unreachable_map_to_codes() {
     let w = World::new();
@@ -1255,6 +1277,7 @@ fn host_key_unknown_changed_auth_and_unreachable_map_to_codes() {
 
 // ---------------------------------------------------------------- stop, liveness
 
+#[cfg(unix)]
 #[test]
 fn stop_is_three_valued() {
     let mut w = World::new();
@@ -1306,6 +1329,7 @@ fn stop_is_three_valued() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn unreachable_stop_stays_pending() {
     let mut w = World::new();
@@ -1343,6 +1367,7 @@ fn unreachable_stop_stays_pending() {
     assert_eq!(w.log().len(), before);
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_pending_session_is_stopped_on_tick() {
     let mut w = World::new();
@@ -1384,6 +1409,7 @@ fn stop_pending_session_is_stopped_on_tick() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn sessions_report_liveness_and_an_unreachable_runner_is_unknown_never_ended() {
     let mut w = World::new();
@@ -1448,6 +1474,7 @@ fn sessions_report_liveness_and_an_unreachable_runner_is_unknown_never_ended() {
     assert_eq!(w.service.sessions(Some(repo_text(&repo))).unwrap().len(), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn reconnect_attaches_a_live_session_and_refuses_an_ended_one() {
     let mut w = World::new();
@@ -1490,6 +1517,7 @@ fn reconnect_attaches_a_live_session_and_refuses_an_ended_one() {
     assert_eq!(spawner.count(), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_start_whose_tab_cannot_open_keeps_the_prepared_session() {
     let w = World::new();
@@ -1518,6 +1546,7 @@ fn a_start_whose_tab_cannot_open_keeps_the_prepared_session() {
 
 // ---------------------------------------------------------------- remove, clean up
 
+#[cfg(unix)]
 #[test]
 fn removing_a_runner_asks_and_is_refused_while_a_session_runs() {
     let mut w = World::new();
@@ -1542,6 +1571,7 @@ fn removing_a_runner_asks_and_is_refused_while_a_session_runs() {
     assert_eq!(code_of(w.service.remove(&runner.id)), Code::UnknownRunner);
 }
 
+#[cfg(unix)]
 #[test]
 fn removing_an_unreachable_runner_with_open_sessions_says_it_could_not_check() {
     let w = World::new();
@@ -1563,6 +1593,7 @@ fn removing_an_unreachable_runner_with_open_sessions_says_it_could_not_check() {
     assert!(w.registry().runners.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn cleanup_refuses_while_live_asks_for_unreturned_work_and_removes_the_files() {
     let mut w = World::new();
@@ -1614,6 +1645,7 @@ fn cleanup_refuses_while_live_asks_for_unreturned_work_and_removes_the_files() {
     assert_eq!(left, "", "the session's refs and branch are gone");
 }
 
+#[cfg(unix)]
 #[test]
 fn bring_back_refuses_when_the_runner_changed_nothing_or_the_base_is_gone() {
     let w = World::new();
@@ -1686,6 +1718,7 @@ fn an_unknown_runner_or_session_is_named() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn activity_reports_what_the_provisioning_seam_needs() {
     let w = World::new();
@@ -1737,6 +1770,7 @@ fn a_registry_entry_is_what_the_view_shows() {
 
 // ---------------------------------------------------------------- review fixes
 
+#[cfg(unix)]
 #[test]
 fn a_runner_that_fails_a_re_probe_keeps_its_sessions_under_the_kill_switch() {
     let mut w = World::new();
@@ -1787,6 +1821,7 @@ fn a_runner_that_fails_a_re_probe_keeps_its_sessions_under_the_kill_switch() {
     assert_eq!(w.session_state(pending_sid), Some(SessionState::Ended));
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_cleanup_and_reconnect_work_on_a_runner_that_is_not_ready() {
     let mut w = World::new();
@@ -1812,6 +1847,7 @@ fn stop_cleanup_and_reconnect_work_on_a_runner_that_is_not_ready() {
     assert!(w.registry().runners[0].sessions.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn an_unreadable_registry_is_a_tick_that_did_not_run_not_one_with_nothing_to_do() {
     let mut w = World::new();
@@ -1871,6 +1907,7 @@ fn an_unreadable_registry_is_a_tick_that_did_not_run_not_one_with_nothing_to_do(
     assert!(status.kill_switch_problem.is_some());
 }
 
+#[cfg(unix)]
 #[test]
 fn reconnect_refuses_a_session_recorded_as_ended_without_asking_the_runner() {
     let mut w = World::new();
@@ -1890,6 +1927,7 @@ fn reconnect_refuses_a_session_recorded_as_ended_without_asking_the_runner() {
     assert_eq!(spawner.count(), 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn reconnect_refuses_when_the_runner_cannot_say_whether_the_session_lives() {
     let mut w = World::new();
@@ -1915,6 +1953,7 @@ fn reconnect_refuses_when_the_runner_cannot_say_whether_the_session_lives() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn reconnect_refuses_a_session_whose_stop_is_pending() {
     let mut w = World::new();
@@ -1933,6 +1972,7 @@ fn reconnect_refuses_a_session_whose_stop_is_pending() {
     assert_eq!(spawner.count(), 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
     let w = World::new();
@@ -1979,6 +2019,7 @@ fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
 
 /// T-39 through the fake ssh and tmux: the first tab's command sends the
 /// option commands to the runner's socket, and to no other.
+#[cfg(unix)]
 #[test]
 fn the_first_tab_sets_the_tmux_options_on_the_runner_socket_only() {
     let w = World::new();
@@ -2027,6 +2068,7 @@ fn the_first_tab_sets_the_tmux_options_on_the_runner_socket_only() {
 /// out signs in first, in the same pane, once; every other state goes straight
 /// to the agent. Nothing in a command line, the tab or the log carries a
 /// credential.
+#[cfg(unix)]
 #[test]
 fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight_to_the_agent() {
     for (exit, signed_in, login) in [
@@ -2118,6 +2160,7 @@ fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_bundle_over_the_limit_is_refused_before_any_connection_in_plain_words() {
     // A limit no bundle fits under, in place of building one over 64 MiB.
@@ -2148,6 +2191,7 @@ fn the_bundle_limit_is_one_the_transfer_can_honour() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_pack_program_path_with_a_space_reaches_the_runner_as_one_word() {
     let w = World::new();
@@ -2209,6 +2253,7 @@ fn a_pack_program_path_with_a_space_reaches_the_runner_as_one_word() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_final_save_removes_the_checkout_it_would_have_orphaned() {
     let w = World::new();
@@ -2262,6 +2307,7 @@ fn a_failed_final_save_removes_the_checkout_it_would_have_orphaned() {
     assert_eq!(entries("worktrees"), 0, "the checkout was removed");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_start_sweeps_hidden_snapshot_refs_that_no_running_session_holds() {
     let w = World::new();
@@ -2300,6 +2346,7 @@ fn a_start_sweeps_hidden_snapshot_refs_that_no_running_session_holds() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn no_gitpulse_name_reaches_ssh_from_the_tab_or_from_gits_transport() {
     let w = World::new();
@@ -2606,6 +2653,7 @@ impl super::service::AttemptLink for MockAttempt {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn attempt_link_claims_before_send_and_abandons_on_failure() {
     let w = World::new();
@@ -2675,6 +2723,7 @@ fn attempt_link_claims_before_send_and_abandons_on_failure() {
 /// that still runs (its socket directory was cleaned). Neither is proof that
 /// the session is over: one look never ends it, only misses repeated after the
 /// start's grace period do.
+#[cfg(unix)]
 #[test]
 fn a_session_the_runner_does_not_list_yet_is_not_ended_by_one_look() {
     let w = World::new();
@@ -2707,6 +2756,7 @@ fn a_session_the_runner_does_not_list_yet_is_not_ended_by_one_look() {
 
 /// A stop that arrives before the first tab has created the tmux session
 /// leaves `StopPending`, and the tick keeps retrying until it stops it.
+#[cfg(unix)]
 #[test]
 fn stop_pending_retries_stopping_a_session_the_runner_has_not_started_yet() {
     let mut w = World::new();
@@ -2730,6 +2780,7 @@ fn stop_pending_retries_stopping_a_session_the_runner_has_not_started_yet() {
 
 /// The same, but its tab did make the session before the start died: the
 /// runner lists it, which is the proof the first tab would have given.
+#[cfg(unix)]
 #[test]
 fn a_start_that_died_after_its_tab_opened_is_found_running() {
     let mut w = World::new();
@@ -2747,6 +2798,7 @@ fn a_start_that_died_after_its_tab_opened_is_found_running() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn explicit_host_public_key_pins_to_gitpulse_known_hosts_and_refuses_bad_keys() {
     let w = World::new();
@@ -2802,6 +2854,7 @@ fn pinned_files(w: &World) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+#[cfg(unix)]
 #[test]
 fn a_fresh_host_is_refused_until_its_scanned_key_is_confirmed() {
     let w = World::new();
@@ -2829,6 +2882,7 @@ fn a_fresh_host_is_refused_until_its_scanned_key_is_confirmed() {
     assert_eq!(w.keyscans().len(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_declined_host_key_writes_nothing() {
     let w = World::new();
@@ -2841,6 +2895,7 @@ fn a_declined_host_key_writes_nothing() {
     assert_eq!(w.asked.lock().unwrap().len(), 1, "only the key was asked");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_scan_that_finds_no_key_pins_nothing_and_asks_nothing() {
     let w = World::new();
@@ -2852,6 +2907,7 @@ fn a_scan_that_finds_no_key_pins_nothing_and_asks_nothing() {
     assert!(w.asked.lock().unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_key_that_differs_from_one_on_record_is_refused_without_asking() {
     let w = World::new();
@@ -2903,6 +2959,7 @@ fn a_key_that_differs_from_one_on_record_is_refused_without_asking() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_host_whose_key_changed_after_pinning_stays_refused() {
     let w = World::new();
@@ -2913,6 +2970,7 @@ fn a_host_whose_key_changed_after_pinning_stays_refused() {
     assert_eq!(code_of(err), Code::HostKeyChanged);
 }
 
+#[cfg(unix)]
 #[test]
 fn explicit_host_public_key_pins_under_application_support_space_path() {
     let tmp = TempDir::new().unwrap();
@@ -3013,6 +3071,7 @@ fn explicit_host_public_key_pins_under_application_support_space_path() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn remove_refuses_provisioned_cloud_vm_without_teardown() {
     let w = World::new();
@@ -3089,6 +3148,7 @@ fn remove_refuses_provisioned_cloud_vm_without_teardown() {
 /// fails the checks on what reaches a command line) is unsupported on its own.
 /// The rest of the file stays usable, the unsupported session is kept as it was
 /// written, and the file's version stays strict.
+#[cfg(unix)]
 #[test]
 fn registry_tolerates_unknown_launcher_per_session() {
     let mut w = World::new();
@@ -3190,6 +3250,7 @@ fn registry_tolerates_unknown_launcher_per_session() {
 /// check that could not run: no miss is recorded, so the session is never ended
 /// by it; and a session an earlier build wrongly ended is revived when tmux
 /// lists it again.
+#[cfg(unix)]
 #[test]
 fn tmux_permission_denied_is_not_no_sessions() {
     let mut w = World::new();
@@ -3272,6 +3333,7 @@ fn batch_argv_carries_keepalive_and_short_persist() {
 /// Spec 004 US1: a real folder (spaces, quotes, parentheses, `$`, non-ASCII,
 /// a leading `~/`) is quoted once, by the transport, so the remote shell reads
 /// it back as the same text and nothing in it runs.
+#[cfg(unix)]
 #[test]
 fn remote_dir_quoting_accepts_real_folders() {
     use super::transport::{is_remote_text, quote_remote_dir};
@@ -3337,6 +3399,7 @@ fn remote_dir_quoting_accepts_real_folders() {
 /// Spec 004 US1: a stop request is ended only by the stop path, once tmux
 /// confirms the session gone. Misses never end a stop-pending session, so a
 /// later listing cannot turn it back into an active one and lose the request.
+#[cfg(unix)]
 #[test]
 fn stop_pending_is_never_ended_by_misses_or_revived_active() {
     let mut w = World::new();
@@ -3374,6 +3437,7 @@ fn key_b64(line: &str) -> &str {
 
 /// T-48(a): a host CA the person supplies is confirmed with its fingerprint
 /// before any connection, written as the runner's own pin, and never scanned.
+#[cfg(unix)]
 #[test]
 fn a_host_ca_pin_is_confirmed_written_exactly_and_never_scanned() {
     let w = World::new();
@@ -3420,6 +3484,7 @@ fn a_host_ca_pin_is_confirmed_written_exactly_and_never_scanned() {
 
 /// A host that offers a plain key the CA did not certify is refused as an unknown
 /// key, the key scan is never offered in its place, and nothing is left behind.
+#[cfg(unix)]
 #[test]
 fn a_plain_key_is_refused_under_a_ca_pin_and_never_offered_for_pinning() {
     let w = World::new();
@@ -3446,6 +3511,7 @@ fn a_plain_key_is_refused_under_a_ca_pin_and_never_offered_for_pinning() {
     assert!(w.registry().runners.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_ca_pin_is_refused_when_declined_malformed_too_broad_or_mixed_with_a_key() {
     let w = World::new();
@@ -3509,6 +3575,7 @@ fn a_registration_cannot_carry_a_host_ca() {
 /// T-48(b): a host behind a jump host or proxy cannot be scanned. The scan is
 /// refused with the way out, and a key the person pastes is confirmed with its
 /// fingerprint before any connection, pinned, and never scanned.
+#[cfg(unix)]
 #[test]
 fn a_pasted_host_key_onboards_a_host_a_scan_cannot_reach() {
     let w = World::new();
@@ -3542,6 +3609,7 @@ fn a_pasted_host_key_onboards_a_host_a_scan_cannot_reach() {
 /// Both readings of "a pasted key with the wrong fingerprint": the person says
 /// the fingerprint is not the one their console shows (a decline), or the host
 /// then offers a different key than the one pasted (a changed key).
+#[cfg(unix)]
 #[test]
 fn a_pasted_key_that_is_not_the_hosts_or_not_confirmed_pins_nothing() {
     let w = World::new();
@@ -3571,6 +3639,7 @@ fn a_pasted_key_that_is_not_the_hosts_or_not_confirmed_pins_nothing() {
 
 // ---------------------------------------------------------------- spec 004 T-14: placement
 
+#[cfg(unix)]
 #[test]
 fn a_runner_tab_carries_the_host_it_runs_on_as_its_placement() {
     use crate::terminal::session_identity::{Placement, Workspace};
@@ -3614,6 +3683,7 @@ fn a_runner_tab_carries_the_host_it_runs_on_as_its_placement() {
 /// whose pinned keys cannot be read refuses the start and leaves nothing
 /// behind. A reconnect only reattaches to work already running, so it opens its
 /// tab anyway, with a placement that says the host was not checked.
+#[cfg(unix)]
 #[test]
 fn an_unreadable_host_identity_refuses_a_start_but_not_a_reconnect() {
     use crate::terminal::session_identity::Placement;
@@ -3672,6 +3742,7 @@ fn pinned_file(w: &World) -> PathBuf {
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn an_approval_is_granted_only_after_the_person_confirms_it() {
     use super::approval::Tier;
@@ -3719,6 +3790,7 @@ fn an_approval_is_granted_only_after_the_person_confirms_it() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn an_approval_ends_with_a_new_host_key_a_new_target_a_revoke_or_ninety_idle_days() {
     use super::approval::{Tier, APPROVAL_TTL_MS};
@@ -3766,6 +3838,7 @@ fn an_approval_ends_with_a_new_host_key_a_new_target_a_revoke_or_ninety_idle_day
     assert_eq!(after.ended[0].reason, "expired");
 }
 
+#[cfg(unix)]
 #[test]
 fn approvals_whose_host_cannot_be_read_say_unverified_and_are_not_deleted() {
     use super::approval::Tier;
@@ -3794,6 +3867,7 @@ fn approvals_whose_host_cannot_be_read_say_unverified_and_are_not_deleted() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn removing_a_runner_takes_its_approvals_with_it() {
     use super::approval::Tier;
@@ -3940,6 +4014,7 @@ fn token_check(w: &World) -> String {
         .to_string()
 }
 
+#[cfg(unix)]
 #[test]
 fn the_mac_sign_in_is_off_by_default_and_a_started_agent_gets_nothing() {
     let (w, runner, _approval) = signed_in_world();
@@ -3963,6 +4038,7 @@ fn the_mac_sign_in_is_off_by_default_and_a_started_agent_gets_nothing() {
     assert!(files_holding(&w.root(), FAKE_TOKEN).0.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_mac_sign_in_reaches_the_agent_and_nothing_else() {
     let (w, runner, approval) = signed_in_world();
@@ -4043,6 +4119,7 @@ fn the_mac_sign_in_reaches_the_agent_and_nothing_else() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn turning_the_mac_sign_in_off_or_revoking_the_approval_sends_nothing() {
     let (w, runner, approval) = signed_in_world();
@@ -4080,6 +4157,7 @@ fn turning_the_mac_sign_in_off_or_revoking_the_approval_sends_nothing() {
     assert!(files_holding(&w.root(), FAKE_TOKEN).0.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_host_that_is_no_longer_the_approved_one_gets_no_sign_in() {
     let (w, runner, approval) = signed_in_world();
@@ -4112,6 +4190,7 @@ fn a_host_that_is_no_longer_the_approved_one_gets_no_sign_in() {
     assert_eq!(runner.alias, "mini");
 }
 
+#[cfg(unix)]
 #[test]
 fn no_token_in_the_keychain_is_a_refusal_not_an_empty_token() {
     let (w, runner, approval) = signed_in_world();
@@ -4153,6 +4232,7 @@ fn no_token_in_the_keychain_is_a_refusal_not_an_empty_token() {
     assert!(w.registry().runners[0].sessions.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn turning_the_mac_sign_in_on_needs_the_person_to_confirm() {
     let (w, _runner, approval) = signed_in_world();
@@ -4169,6 +4249,7 @@ fn turning_the_mac_sign_in_on_needs_the_person_to_confirm() {
         .is_ok());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_pipe_that_is_missing_is_a_failure_and_never_a_file_holding_the_token() {
     let (w, _runner, _approval) = signed_in_world();
@@ -4217,6 +4298,7 @@ fn signin_line(w: &World) -> super::types::ProbeCheck {
 
 /// The list reads the approvals once for every runner, and asks ssh only about
 /// a runner whose switch is on.
+#[cfg(unix)]
 #[test]
 fn the_runners_list_scans_the_approvals_once_and_asks_ssh_only_when_the_switch_is_on() {
     let (w, _runner, approval) = signed_in_world();
@@ -4255,6 +4337,7 @@ fn the_runners_list_scans_the_approvals_once_and_asks_ssh_only_when_the_switch_i
 
 /// A host whose address could not be read just now is shown as not verified:
 /// not as holding, and not as the host's own login either.
+#[cfg(unix)]
 #[test]
 fn a_switched_on_host_that_cannot_be_read_is_not_verified_and_never_a_pass() {
     let (w, _runner, approval) = signed_in_world();
@@ -4274,6 +4357,7 @@ fn a_switched_on_host_that_cannot_be_read_is_not_verified_and_never_a_pass() {
 /// A switched-on host whose alias now goes somewhere else was approved for the
 /// old target: the list never says it uses the Mac's sign-in (that would be a
 /// pass for the wrong machine), and it was read, so it is not "not verified".
+#[cfg(unix)]
 #[test]
 fn a_switched_on_host_whose_target_changed_is_not_said_to_use_the_mac_sign_in() {
     let (w, _runner, approval) = signed_in_world();
@@ -4293,6 +4377,7 @@ fn a_switched_on_host_whose_target_changed_is_not_said_to_use_the_mac_sign_in() 
 /// The approvals list is drawn when the panel opens, so a slow ssh
 /// configuration holds it for the list's own short bound, not for the 20 s a
 /// grant may wait. The host stays listed, as unverified.
+#[cfg(unix)]
 #[test]
 fn the_approvals_list_is_bounded_by_the_listing_timeout_when_ssh_is_slow() {
     use super::approval::Tier;
@@ -4326,6 +4411,7 @@ fn token_proof(token: &str) -> String {
 
 /// A host set to a named account hands that account's token, a start may pick
 /// another saved account, and the list names the accounts without their tokens.
+#[cfg(unix)]
 #[test]
 fn a_named_signin_account_reaches_the_agent_and_a_start_can_pick_another() {
     let (w, runner, approval) = signed_in_world();
@@ -4434,6 +4520,7 @@ fn a_named_signin_account_reaches_the_agent_and_a_start_can_pick_another() {
 /// the native dialog, is refused before the Keychain is asked or anything is
 /// prepared on the host. A page cannot answer that dialog, so a webview (a
 /// popout included) cannot send another account's token on its own.
+#[cfg(unix)]
 #[test]
 fn a_declined_account_for_a_start_sends_nothing() {
     let (w, runner, approval) = signed_in_world();
@@ -4479,6 +4566,7 @@ fn a_declined_account_for_a_start_sends_nothing() {
 /// own account, does not guess between them: a start with no account picked
 /// is refused naming both, and either confirmed account can be picked without
 /// a new question.
+#[cfg(unix)]
 #[test]
 fn approvals_that_disagree_on_the_account_are_not_guessed_between() {
     use super::approval::Tier;
@@ -4527,6 +4615,7 @@ fn approvals_that_disagree_on_the_account_are_not_guessed_between() {
 /// An account picked for a start on a host whose approval no longer holds
 /// (expired here), or whose approvals cannot be read, is refused before the
 /// Keychain is asked, never started on the host's own login.
+#[cfg(unix)]
 #[test]
 fn an_account_picked_where_the_approval_does_not_hold_is_refused() {
     use super::approval::APPROVAL_TTL_MS;
@@ -4585,6 +4674,7 @@ fn an_account_picked_where_the_approval_does_not_hold_is_refused() {
 /// Picking an account never opts a host in: with the switch off, a start that
 /// names an account is refused before anything is sent or read from the
 /// Keychain, and so is an account picked for an agent that is not Claude.
+#[cfg(unix)]
 #[test]
 fn picking_an_account_on_a_host_that_is_not_opted_in_is_refused() {
     let (w, runner, _approval) = signed_in_world();
@@ -4648,6 +4738,7 @@ fn picking_an_account_on_a_host_that_is_not_opted_in_is_refused() {
 
 /// A named account whose token is gone is a refusal that names it, at the
 /// switch and at the start, never a start with another account's token.
+#[cfg(unix)]
 #[test]
 fn a_named_account_without_a_token_is_refused_by_name() {
     let (w, runner, approval) = signed_in_world();
@@ -4702,6 +4793,7 @@ fn a_named_account_without_a_token_is_refused_by_name() {
 
 /// Turning the switch off forgets the account: turned on again without one,
 /// the host uses the unnamed token.
+#[cfg(unix)]
 #[test]
 fn turning_the_switch_off_forgets_the_account() {
     let (w, runner, approval) = signed_in_world();
