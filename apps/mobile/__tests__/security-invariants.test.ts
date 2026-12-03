@@ -416,7 +416,10 @@ describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermission
           expires_at_ms: 1_900_000_000_000,
         }),
       ),
-    ).toThrow(/SECURITY VIOLATION/i);
+      // The pairing parser owns this refusal and names the field: a cleartext
+      // relay is turned away before any other check runs, so the reason is
+      // pinned rather than any error at all.
+    ).toThrow(/"relay_url" must be a wss:\/\/ URL/);
   });
 });
 
