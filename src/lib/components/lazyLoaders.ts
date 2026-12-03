@@ -22,6 +22,7 @@ export const loadHostLoadSegment: MountLoader = () => import("./HostLoadSegment.
 export const loadRepoLogoBrowser: MountLoader = () => import("./RepoLogoBrowser.svelte");
 export const loadRepoLogoChoices: MountLoader = () => import("./RepoLogoChoices.svelte");
 export const loadBlastRadiusPanel: MountLoader = () => import("./BlastRadiusPanel.svelte");
+export const loadWorkspaceActions: MountLoader = () => import("./WorkspaceActions.svelte");
 export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.svelte");
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
 export const loadWorkspacePresetPicker: MountLoader = () =>
