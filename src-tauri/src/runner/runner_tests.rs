@@ -11,16 +11,20 @@
 // `testdata/fake-ssh`, `fake-tmux` and friends, which are POSIX shell scripts
 // that Windows cannot execute (os error 193), and through folders whose paths
 // `ssh::is_recorded_path` refuses by design (no backslash). Remote runners are
-// declared unsupported on Windows: `RunnerService::status` reports
-// `platform_supported: cfg!(unix)` and the Runners panel says "SSH transport
-// unsupported on this OS". What still runs on Windows is the tests that need no
-// fake machine. Without the gated tests the helpers and imports below are
-// unused there.
+// declared unsupported on Windows: `service::platform_supported` is false there,
+// `RunnerService::status` reports it, the Runners panel says "SSH transport
+// unsupported on this OS", and every entry point that would reach a runner is
+// refused with `platform_unsupported`. What still runs on Windows is the tests
+// that need no fake machine, including the ones that pin that refusal
+// ("unsupported platforms" below). Without the gated tests the helpers and
+// imports below are unused there.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
+use super::approval::Tier;
 use super::error::Code;
+use super::provision::{ProvisionOutcome, ProvisionRequest, Provisioner, Teardown};
 use super::registry::{self, Origin, Runner, RunnersFile, Session, SessionState, SshRef};
-use super::service::{Deps, RunnerService, StartRequest, TabSpawner, TabSpec};
+use super::service::{AddPins, Deps, RunnerService, StartRequest, TabSpawner, TabSpec};
 use super::ssh::SshEnv;
 use super::types::{CheckStatus, RunnerView};
 use crate::engine::git_cli::validate_repo;
@@ -513,6 +517,18 @@ fn laptop() -> TempDir {
 
 fn repo_text(repo: &TempDir) -> &str {
     repo.path().to_str().unwrap()
+}
+
+/// What an entry point that reaches a runner answers here: `code` where remote
+/// runners run, and the platform refusal, which comes before anything else,
+/// where they do not (see "unsupported platforms" below). The Unix expectation
+/// is the one the test always had.
+fn where_runners_run(code: Code) -> Code {
+    if cfg!(unix) {
+        code
+    } else {
+        Code::PlatformUnsupported
+    }
 }
 
 fn code_of(result: Result<impl std::fmt::Debug, super::RunnerError>) -> Code {
@@ -1099,7 +1115,7 @@ fn primary_runner_works_signed_out_and_an_unusable_registry_is_not_an_empty_one(
     assert_eq!(code_of(w.service.list()), Code::StateUnusable);
     assert_eq!(
         code_of(w.service.add("mini", None, None)),
-        Code::StateUnusable
+        where_runners_run(Code::StateUnusable)
     );
     let status = w.service.status();
     assert!(status.primary);
@@ -1111,7 +1127,7 @@ fn ssh_missing_is_ssh_unavailable_and_status_never_errors() {
     let w = World::build(ALL_ON, false);
     assert_eq!(
         code_of(w.service.add("mini", None, None)),
-        Code::SshUnavailable
+        where_runners_run(Code::SshUnavailable)
     );
     let status = w.service.status();
     assert_eq!(status.build, "present");
@@ -1121,6 +1137,225 @@ fn ssh_missing_is_ssh_unavailable_and_status_never_errors() {
         status.multiplexing_note.as_deref(),
         Some("not used by the tests")
     );
+}
+
+// ------------------------------------------------------------ unsupported platforms
+//
+// Off Unix every entry point that would reach a runner or create one is refused
+// by name. The 110 `#[cfg(unix)]` runner and sandbox tests (PR #70) do not run
+// there, so these are what a green Windows run says about remote runners: that
+// they refuse, never that they work. The forced variants run the same checks on
+// the platforms that do run runners, so the refusal is exercised everywhere.
+
+/// Each entry point that reaches a runner, on a service whose platform does not
+/// run them: a `platform_unsupported` refusal naming the OS, no ssh call, no
+/// question asked, nothing registered. The local reads still answer, so the
+/// Runners panel can say why.
+fn assert_entry_points_refused_off_platform(w: &World) {
+    let mut went_ahead = Vec::new();
+    let mut check = |what: &str, result: Result<String, super::RunnerError>| match result {
+        Err(error)
+            if error.code() == Some(Code::PlatformUnsupported)
+                && error.message().contains(super::service::os_label()) => {}
+        Err(error) => went_ahead.push(format!(
+            "{what}: answered {:?} {:?}",
+            error.code(),
+            error.message()
+        )),
+        Ok(value) => went_ahead.push(format!("{what}: succeeded with {value}")),
+    };
+    fn shown<T: std::fmt::Debug>(
+        result: Result<T, super::RunnerError>,
+    ) -> Result<String, super::RunnerError> {
+        result.map(|value| format!("{value:?}"))
+    }
+    let repo = laptop();
+    let runner = "r-000000000000";
+    let session = "0123456789abcdef";
+    let approval = "0".repeat(32);
+    check("add", shown(w.service.add("mini", Some("Mac mini"), None)));
+    check(
+        "add_with_pins",
+        shown(w.service.add_with_pins(
+            "mini",
+            None,
+            AddPins {
+                host_public_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample"),
+                host_ca_line: None,
+            },
+        )),
+    );
+    check("probe", shown(w.service.probe(runner)));
+    check(
+        "check_target",
+        shown(w.service.check_target(runner, "claude", "ask")),
+    );
+    check(
+        "start",
+        shown(w.service.start(
+            StartRequest {
+                signin_account: None,
+                repo_path: repo_text(&repo),
+                runner_id: runner,
+                launcher: "claude",
+                permission_mode: None,
+                acknowledged: true,
+                prompt: None,
+                attempt: None,
+            },
+            &Recorder::new(),
+        )),
+    );
+    check(
+        "reconnect",
+        shown(w.service.reconnect(session, &Recorder::new())),
+    );
+    check("stop", shown(w.service.stop(session)));
+    check("bring_back", shown(w.service.bring_back(session)));
+    check("cleanup", shown(w.service.cleanup(session)));
+    check("approval_list", shown(w.service.approval_list(None)));
+    check(
+        "approval_grant",
+        shown(w.service.approval_grant(runner, Tier::Host, None)),
+    );
+    check(
+        "approval_revoke",
+        shown(w.service.approval_revoke(&approval)),
+    );
+    check(
+        "approval_set_mac_signin",
+        shown(w.service.approval_set_mac_signin(&approval, true, None)),
+    );
+    assert!(
+        went_ahead.is_empty(),
+        "entry points not refused for the platform:\n{}",
+        went_ahead.join("\n")
+    );
+    assert!(w.log().is_empty(), "an ssh call was made: {:?}", w.log());
+    assert!(
+        w.asked().is_empty(),
+        "a question was asked: {:?}",
+        w.asked()
+    );
+    assert!(w.registry().runners.is_empty());
+    let status = w.service.status();
+    assert!(!status.platform_supported);
+    assert!(status.primary);
+    assert_eq!(w.service.list().unwrap(), vec![]);
+    assert!(w.service.sessions(None).unwrap().is_empty());
+}
+
+/// Counts every call the service makes into the cloud, and creates nothing.
+struct CountingProvisioner {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Provisioner for CountingProvisioner {
+    fn kind(&self) -> &'static str {
+        "counting"
+    }
+
+    fn provision(&self, _req: &ProvisionRequest) -> Result<ProvisionOutcome, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err("the counting provisioner creates nothing".to_string())
+    }
+
+    fn teardown(&self, _resource_id: &str) -> Teardown {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Teardown::Destroyed
+    }
+}
+
+/// A service with a budget set and [`CountingProvisioner`] as its cloud.
+fn cloud_service(dir: &Path) -> (RunnerService, Arc<CountingProvisioner>) {
+    let provisioner = Arc::new(CountingProvisioner {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = RunnerService::new(Deps {
+        state_path: Some(dir.join(registry::FILE_NAME)),
+        ssh: SshEnv {
+            ssh: dir.join("ssh"),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_: &str, _: &str| true),
+        clock: Arc::new(|| NOW_MS),
+        max_bundle_bytes: super::service::MAX_BUNDLE_BYTES,
+        provisioner: Some(Arc::clone(&provisioner) as Arc<dyn Provisioner>),
+        tokens: Arc::new(super::mac_signin::NoTokens),
+    });
+    service
+        .set_provision_budget(10_000)
+        .expect("a budget is local state");
+    (service, provisioner)
+}
+
+/// A provision off platform is refused by name before the cloud is asked for
+/// anything: no VM is created (and billed) only to fail to register.
+fn assert_provision_refused_off_platform(service: &RunnerService, cloud: &CountingProvisioner) {
+    let refused = service
+        .provision_vm(ProvisionRequest {
+            alias: "gp-cloud-1".into(),
+            label: "Cloud Box".into(),
+            kind: "ephemeral_cloud".into(),
+            size: "small".into(),
+            region: "us-east".into(),
+            idle_destroy_after_s: 3600,
+            estimated_hourly_cents: 12,
+        })
+        .map(|view| view.id);
+    let calls = cloud.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        calls, 0,
+        "the provisioner was called {calls} time(s) off platform: {refused:?}"
+    );
+    let error = refused.expect_err("a provision off platform is refused");
+    assert_eq!(
+        error.code(),
+        Some(Code::PlatformUnsupported),
+        "{}",
+        error.message()
+    );
+    assert!(
+        error.message().contains(super::service::os_label()),
+        "{}",
+        error.message()
+    );
+    assert!(service.provision_budget_status().unwrap().vms.is_empty());
+}
+
+#[test]
+fn a_platform_without_remote_runners_refuses_every_runner_entry_point_by_name() {
+    let w = World::new();
+    w.service.force_platform_unsupported();
+    assert_entry_points_refused_off_platform(&w);
+}
+
+#[test]
+fn a_platform_without_remote_runners_never_asks_the_cloud_for_a_vm() {
+    let dir = TempDir::new().unwrap();
+    let (service, cloud) = cloud_service(dir.path());
+    service.force_platform_unsupported();
+    assert_provision_refused_off_platform(&service, &cloud);
+}
+
+// The real platform, nothing forced: the contract a Windows CI run pins.
+#[cfg(not(unix))]
+#[test]
+fn off_unix_every_runner_entry_point_is_refused_naming_the_platform() {
+    assert!(!super::service::platform_supported());
+    let w = World::new();
+    assert_entry_points_refused_off_platform(&w);
+    #[cfg(windows)]
+    {
+        let error = w.service.add("mini", None, None).unwrap_err();
+        assert!(error.message().contains("Windows"), "{}", error.message());
+    }
+    let dir = TempDir::new().unwrap();
+    let (service, cloud) = cloud_service(dir.path());
+    assert_provision_refused_off_platform(&service, &cloud);
 }
 
 // ---------------------------------------------------------------- adding, probing
@@ -1686,7 +1921,7 @@ fn an_unknown_runner_or_session_is_named() {
     let repo = laptop();
     assert_eq!(
         code_of(w.service.probe("r-000000000000")),
-        Code::UnknownRunner
+        where_runners_run(Code::UnknownRunner)
     );
     assert_eq!(
         code_of(w.service.start(
@@ -1702,19 +1937,19 @@ fn an_unknown_runner_or_session_is_named() {
             },
             &Recorder::new()
         )),
-        Code::UnknownRunner
+        where_runners_run(Code::UnknownRunner)
     );
     assert_eq!(
         code_of(w.service.bring_back("0123456789abcdef")),
-        Code::UnknownSession
+        where_runners_run(Code::UnknownSession)
     );
     assert_eq!(
         code_of(w.service.cleanup("0123456789abcdef")),
-        Code::UnknownSession
+        where_runners_run(Code::UnknownSession)
     );
     assert_eq!(
         code_of(w.service.reconnect("0123456789abcdef", &Recorder::new())),
-        Code::UnknownSession
+        where_runners_run(Code::UnknownSession)
     );
 }
 

@@ -165,6 +165,11 @@ struct Shared {
     starting: Mutex<BTreeSet<String>>,
     /// The task attempts a start is running for now: one start per attempt.
     attempts: Mutex<BTreeSet<String>>,
+    /// A test's stand-in for an OS that does not run remote runners, so the
+    /// refusal is exercised on the platforms that do. Shared by every clone of
+    /// the service, so a command run off the test's thread sees it too.
+    #[cfg(test)]
+    platform_forced_off: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -173,6 +178,26 @@ pub struct RunnerService {
 }
 
 static SERVICE: OnceLock<RunnerService> = OnceLock::new();
+
+/// Whether remote runners run on this OS: only on Unix, where their contract
+/// holds (an OpenSSH client, POSIX shell scripts on both ends, unix sockets for
+/// connection sharing, and local paths [`ssh::is_recorded_path`] accepts, which
+/// refuses a backslash). The one owner of the answer: [`RunnerService::status`]
+/// reports it and every entry point that would reach or create a runner is
+/// refused on it. Lift it here if Windows support lands.
+pub const fn platform_supported() -> bool {
+    cfg!(unix)
+}
+
+/// This OS as a person names it, for a refusal that says where it ran.
+pub(crate) fn os_label() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    }
+}
 
 /// What a test answers [`RunnerService::global`] with, so code that asks the
 /// process's service (an attempt's preparation) can be driven against a fake
@@ -474,8 +499,32 @@ impl RunnerService {
                 in_flight: Mutex::new(BTreeSet::new()),
                 starting: Mutex::new(BTreeSet::new()),
                 attempts: Mutex::new(BTreeSet::new()),
+                #[cfg(test)]
+                platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
         }
+    }
+
+    /// [`platform_supported`] for this service.
+    fn runs_here(&self) -> bool {
+        #[cfg(test)]
+        if self
+            .shared
+            .platform_forced_off
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        platform_supported()
+    }
+
+    /// Makes this service (and its clones) answer as if on an OS that does not
+    /// run remote runners.
+    #[cfg(test)]
+    pub(crate) fn force_platform_unsupported(&self) {
+        self.shared
+            .platform_forced_off
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether a start in this process is still running for session `sid`, or
@@ -566,8 +615,27 @@ impl RunnerService {
         }
     }
 
+    /// Refuses on an OS that does not run remote runners ([`platform_supported`]),
+    /// before ssh is looked for, anything is read from a host or a VM is asked
+    /// for, so the refusal names the platform rather than whatever would have
+    /// failed first.
+    fn gate_platform(&self) -> Result<(), RunnerRefusal> {
+        if self.runs_here() {
+            return Ok(());
+        }
+        Err(refuse(
+            Code::PlatformUnsupported,
+            format!(
+                "Remote runners are not supported on {}: they work from macOS and Linux. \
+                 Nothing was sent and nothing was created.",
+                os_label()
+            ),
+        ))
+    }
+
     fn gate(&self, snapshot_import: bool) -> Result<(), RunnerError> {
         self.gate_features(snapshot_import)?;
+        self.gate_platform()?;
         self.gate_ssh()?;
         Ok(())
     }
@@ -765,7 +833,7 @@ impl RunnerService {
             build: "present",
             primary: true,
             problem,
-            platform_supported: cfg!(unix),
+            platform_supported: self.runs_here(),
             multiplexing,
             multiplexing_note: if multiplexing {
                 None
@@ -1324,6 +1392,9 @@ impl RunnerService {
         req: provision::ProvisionRequest,
     ) -> Result<RunnerView, RunnerError> {
         self.gate_cloud_vms()?;
+        // A VM made here could never be used (or even registered: its pinned
+        // files would be backslash paths), and it would bill until torn down.
+        self.gate_platform()?;
         provision::validate_provision_request(&req)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
 

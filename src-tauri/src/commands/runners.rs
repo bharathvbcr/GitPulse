@@ -440,4 +440,50 @@ mod runner_command_tests {
         assert_eq!(cfg.monthly_budget_cap_cents, 5000);
         assert!(run(cmd_get_cloud_vms_config()).unwrap().configured);
     }
+
+    /// `platform_supported` as the Runners panel reads it: through
+    /// `cmd_runner_status` and the JSON key the webview gets, not the constant.
+    fn status_wire_platform_supported() -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = stub_service(dir.path());
+        let _guard = RunnerService::override_global(&svc);
+        let status = run(cmd_runner_status()).unwrap();
+        serde_json::to_value(&status).unwrap()["platform_supported"].clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_the_runner_status_command_reports_the_platform_supported() {
+        assert_eq!(status_wire_platform_supported(), serde_json::json!(true));
+    }
+
+    // What the panel's "SSH transport unsupported on this OS" chip reads on a
+    // Windows CI run, where the 110 `#[cfg(unix)]` runner tests do not run.
+    #[cfg(not(unix))]
+    #[test]
+    fn off_unix_the_runner_status_command_reports_the_platform_unsupported() {
+        assert_eq!(status_wire_platform_supported(), serde_json::json!(false));
+    }
+
+    /// The status the command answers and the refusal of the entry points have
+    /// one owner: forcing the platform off flips both, across `off_thread`.
+    #[test]
+    fn the_runner_status_command_and_the_entry_points_share_the_platform_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = stub_service(dir.path());
+        svc.force_platform_unsupported();
+        let _guard = RunnerService::override_global(&svc);
+        let status = run(cmd_runner_status()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&status).unwrap()["platform_supported"],
+            serde_json::json!(false)
+        );
+        let refused = run(cmd_runner_probe("r-000000000000".into()))
+            .expect_err("a probe off platform is refused");
+        assert!(
+            refused.message.contains("[platform_unsupported]"),
+            "{}",
+            refused.message
+        );
+    }
 }

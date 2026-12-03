@@ -5,7 +5,8 @@
 // `identity_file` that `CloudConfig::validate` requires to be a `/`-rooted path
 // of `is_recorded_path` characters (a Windows temp path is neither), and whose
 // helper is a POSIX shell script. Remote runners are unsupported on Windows
-// (`RunnerService::status`: `platform_supported: cfg!(unix)`). Everything that
+// (`service::platform_supported`; a provision there is refused before the
+// helper runs, pinned in `runner_tests`). Everything that
 // builds an `Fx` is gated, so on Windows its helpers are unused.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
