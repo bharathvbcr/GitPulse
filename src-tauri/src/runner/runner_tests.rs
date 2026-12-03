@@ -1147,22 +1147,54 @@ fn ssh_missing_is_ssh_unavailable_and_status_never_errors() {
 // they refuse, never that they work. The forced variants run the same checks on
 // the platforms that do run runners, so the refusal is exercised everywhere.
 
+/// What the entry points are called with: a runner, a live session, a session
+/// waiting to be stopped and an approval. In a world with a runner they name
+/// real records, so an entry point that reached the runner before refusing
+/// would show in the ssh log; in an empty world they name nothing.
+struct Targets<'a> {
+    runner: &'a str,
+    live: &'a str,
+    pending: &'a str,
+    approval: &'a str,
+}
+
+/// Placeholder ids, for a world with no runner (off Unix, where none can be
+/// added).
+#[cfg(not(unix))]
+const NO_TARGETS: Targets<'static> = Targets {
+    runner: "r-000000000000",
+    live: "0123456789abcdef",
+    pending: "fedcba9876543210",
+    approval: "00000000000000000000000000000000",
+};
+
 /// Each entry point that reaches a runner, on a service whose platform does not
-/// run them: a `platform_unsupported` refusal naming the OS, no ssh call, no
-/// question asked, nothing registered. The local reads still answer, so the
-/// Runners panel can say why.
-fn assert_entry_points_refused_off_platform(w: &World) {
+/// run them: a `platform_unsupported` refusal naming the OS, with no ssh or
+/// tmux call made by that entry point, no question asked and nothing
+/// registered or ended. The local reads still answer, so the Runners panel can
+/// say why.
+fn assert_entry_points_refused_off_platform(w: &World, t: &Targets<'_>) {
     let mut went_ahead = Vec::new();
-    let mut check = |what: &str, result: Result<String, super::RunnerError>| match result {
-        Err(error)
-            if error.code() == Some(Code::PlatformUnsupported)
-                && error.message().contains(super::service::os_label()) => {}
-        Err(error) => went_ahead.push(format!(
-            "{what}: answered {:?} {:?}",
-            error.code(),
-            error.message()
-        )),
-        Ok(value) => went_ahead.push(format!("{what}: succeeded with {value}")),
+    let runners_before = w.registry().runners.len();
+    let asked_before = w.asked().len();
+    let mut seen = w.log().len();
+    let mut check = |what: &str, result: Result<String, super::RunnerError>| {
+        match result {
+            Err(error)
+                if error.code() == Some(Code::PlatformUnsupported)
+                    && error.message().contains(super::service::os_label()) => {}
+            Err(error) => went_ahead.push(format!(
+                "{what}: answered {:?} {:?}",
+                error.code(),
+                error.message()
+            )),
+            Ok(value) => went_ahead.push(format!("{what}: succeeded with {value}")),
+        }
+        let log = w.log();
+        if log.len() > seen {
+            went_ahead.push(format!("{what}: ran ssh first: {:?}", &log[seen..]));
+        }
+        seen = log.len();
     };
     fn shown<T: std::fmt::Debug>(
         result: Result<T, super::RunnerError>,
@@ -1170,9 +1202,6 @@ fn assert_entry_points_refused_off_platform(w: &World) {
         result.map(|value| format!("{value:?}"))
     }
     let repo = laptop();
-    let runner = "r-000000000000";
-    let session = "0123456789abcdef";
-    let approval = "0".repeat(32);
     check("add", shown(w.service.add("mini", Some("Mac mini"), None)));
     check(
         "add_with_pins",
@@ -1185,10 +1214,10 @@ fn assert_entry_points_refused_off_platform(w: &World) {
             },
         )),
     );
-    check("probe", shown(w.service.probe(runner)));
+    check("probe", shown(w.service.probe(t.runner)));
     check(
         "check_target",
-        shown(w.service.check_target(runner, "claude", "ask")),
+        shown(w.service.check_target(t.runner, "claude", "ask")),
     );
     check(
         "start",
@@ -1196,7 +1225,7 @@ fn assert_entry_points_refused_off_platform(w: &World) {
             StartRequest {
                 signin_account: None,
                 repo_path: repo_text(&repo),
-                runner_id: runner,
+                runner_id: t.runner,
                 launcher: "claude",
                 permission_mode: None,
                 acknowledged: true,
@@ -1208,41 +1237,42 @@ fn assert_entry_points_refused_off_platform(w: &World) {
     );
     check(
         "reconnect",
-        shown(w.service.reconnect(session, &Recorder::new())),
+        shown(w.service.reconnect(t.live, &Recorder::new())),
     );
-    check("stop", shown(w.service.stop(session)));
-    check("bring_back", shown(w.service.bring_back(session)));
-    check("cleanup", shown(w.service.cleanup(session)));
+    check("stop", shown(w.service.stop(t.live)));
+    check("stop (pending)", shown(w.service.stop(t.pending)));
+    check("bring_back", shown(w.service.bring_back(t.live)));
+    check("cleanup", shown(w.service.cleanup(t.live)));
     check("approval_list", shown(w.service.approval_list(None)));
     check(
         "approval_grant",
-        shown(w.service.approval_grant(runner, Tier::Host, None)),
-    );
-    check(
-        "approval_revoke",
-        shown(w.service.approval_revoke(&approval)),
+        shown(w.service.approval_grant(t.runner, Tier::Host, None)),
     );
     check(
         "approval_set_mac_signin",
-        shown(w.service.approval_set_mac_signin(&approval, true, None)),
+        shown(w.service.approval_set_mac_signin(t.approval, false, None)),
+    );
+    check(
+        "approval_revoke",
+        shown(w.service.approval_revoke(t.approval)),
     );
     assert!(
         went_ahead.is_empty(),
-        "entry points not refused for the platform:\n{}",
+        "entry points not refused for the platform before reaching a runner:\n{}",
         went_ahead.join("\n")
     );
-    assert!(w.log().is_empty(), "an ssh call was made: {:?}", w.log());
-    assert!(
-        w.asked().is_empty(),
+    assert_eq!(
+        w.asked().len(),
+        asked_before,
         "a question was asked: {:?}",
         w.asked()
     );
-    assert!(w.registry().runners.is_empty());
+    assert_eq!(w.registry().runners.len(), runners_before);
     let status = w.service.status();
     assert!(!status.platform_supported);
     assert!(status.primary);
-    assert_eq!(w.service.list().unwrap(), vec![]);
-    assert!(w.service.sessions(None).unwrap().is_empty());
+    assert_eq!(w.service.list().unwrap().len(), runners_before);
+    w.service.sessions(None).unwrap();
 }
 
 /// Counts every call the service makes into the cloud, and creates nothing.
@@ -1326,11 +1356,36 @@ fn assert_provision_refused_off_platform(service: &RunnerService, cloud: &Counti
     assert!(service.provision_budget_status().unwrap().vms.is_empty());
 }
 
+// A runner with its Mac sign-in switch on, a live session and one waiting to
+// be stopped: every entry point names real records, so one that asked the
+// runner anything before refusing shows in the ssh log. Only the POSIX fakes
+// can make that runner; off Unix the unforced test below runs the same checks.
+#[cfg(unix)]
 #[test]
 fn a_platform_without_remote_runners_refuses_every_runner_entry_point_by_name() {
-    let w = World::new();
+    let (mut w, runner, approval) = signed_in_world();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
+    let (repo, other) = (laptop(), laptop());
+    let (pending, live) = ("5555555555555555", "6666666666666666");
+    w.inject_session(&runner.id, pending, repo.path(), SessionState::StopPending);
+    w.inject_session(&runner.id, live, other.path(), SessionState::Active);
+    w.make_live("mini", pending);
+    w.make_live("mini", live);
     w.service.force_platform_unsupported();
-    assert_entry_points_refused_off_platform(&w);
+    assert_entry_points_refused_off_platform(
+        &w,
+        &Targets {
+            runner: &runner.id,
+            live,
+            pending,
+            approval: &approval,
+        },
+    );
+    assert_eq!(w.session_state(live), Some(SessionState::Active));
+    assert_eq!(w.session_state(pending), Some(SessionState::StopPending));
+    assert!(w.is_live("mini", live) && w.is_live("mini", pending));
 }
 
 #[test]
@@ -1403,7 +1458,7 @@ fn a_platform_without_remote_runners_keeps_the_local_reads_off_ssh() {
 fn off_unix_every_runner_entry_point_is_refused_naming_the_platform() {
     assert!(!super::service::platform_supported());
     let w = World::new();
-    assert_entry_points_refused_off_platform(&w);
+    assert_entry_points_refused_off_platform(&w, &NO_TARGETS);
     #[cfg(windows)]
     {
         let error = w.service.add("mini", None, None).unwrap_err();
