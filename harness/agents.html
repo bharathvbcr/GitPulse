@@ -168,13 +168,16 @@
         cmd_inbox_read: (args) => {
           if (t5InboxHandler) return t5InboxHandler.read(args);
           const sender = "08ed0464-1cc2-4f66-a87e-107731d5f268";
+          // Longer than the thread column in any monospace face: 35 characters
+          // overflowed SF Mono on macOS but fit Consolas on Windows (192/192px).
+          const LONG_THREAD_KEY = "s08-w4-coordination-with-a-long-key-that-outruns-the-thread-column";
           const note = (seq) => ({
             seq, from_agent: sender, to_agent: "claude:52d6abcd-6965-454b-a465-56a4a88526e7", kind: "note",
             body: `Cards I hold: ft-a8a6e589 — internal/search/{europe_pmc_fulltext,oa_locate,openalex,abstract_lookup,openalex_work_lookup_with_a_long_name}.go ${seq}`,
-            created_at_ms: Date.now() - 30_000, thread_key: "s08-w4-coordination-with-a-long-key",
+            created_at_ms: Date.now() - 30_000, thread_key: LONG_THREAD_KEY,
           });
           const thread = {
-            thread_key: "s08-w4-coordination-with-a-long-key",
+            thread_key: LONG_THREAD_KEY,
             title: "From session 08ed0464 (desktop, \"s08\"), working the same backlog in parallel",
             status: "settled", ask_type: null, latest_msg: note(2), messages: [note(1), note(2)],
             from_agent: sender, to_agent: "claude:52d6abcd-6965-454b-a465-56a4a88526e7", updated_at_ms: Date.now() - 30_000,

@@ -2547,6 +2547,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           tabs()[0].click(); await wait(250);
           root.style.maxWidth = "1300px"; await wait(360);
           let mark = resizeLog.length;
+          // The grid the PTY held at the start of the gesture, and the screen that drew it.
+          // The settled tell is checked against these, not a fixed column count: a cell is
+          // 6 px in Consolas on Windows and wider on macOS, so a count tuned on one is
+          // wrong on the other.
+          const startPanel = shownPanels()[0];
+          const startScreen = boxOf(startPanel).querySelector(".xterm-screen").offsetWidth;
           const started = performance.now();
           let frames = 0;
           for (let x = 1300; x >= 700; x -= 12) {
@@ -2558,8 +2564,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await wait(300);
           const told = since(mark);
           check(`a window live-resize tells no PTY while it is moving (${during} resizes in ${frames} frames, ${Math.round(performance.now() - started)} ms)`, () => during === 0);
-          const settledBox = boxOf(shownPanels()[0]);
-          check(`and tells the visible session once, after it settles (${JSON.stringify(told)}; box ${settledBox.clientWidth}px, screen ${settledBox.querySelector(".xterm-screen")?.offsetWidth}px, font ${getComputedStyle(settledBox.querySelector(".xterm-rows") ?? settledBox).fontFamily.split(",")[0]})`, () => told.length === 1 && told[0].cols < 100);
+          const settledScreen = boxOf(shownPanels()[0]).querySelector(".xterm-screen").offsetWidth;
+          const startCols = told.length ? resizeLog.slice(0, mark).filter((row) => row.id === told[0].id).at(-1)?.cols : undefined;
+          const expectedCols = startCols && startScreen ? startCols * settledScreen / startScreen : NaN;
+          check(`and tells the visible session once, after it settles, at the settled width (${JSON.stringify(told)}; ${startCols} cols on a ${startScreen}px screen at the start, so ${expectedCols.toFixed(1)} on the settled ${settledScreen}px)`, () => told.length === 1 && Math.abs(told[0].cols - expectedCols) <= 1.5);
           const box = boxOf(shownPanels()[0]), screen = box.querySelector(".xterm-screen");
           check(`the last width of the live-resize is fitted at its end (gap ${(box.clientWidth - screen.offsetWidth).toFixed(1)} px)`, () => box.clientWidth - screen.offsetWidth < 30);
           restoreRoot(); await wait(360);
