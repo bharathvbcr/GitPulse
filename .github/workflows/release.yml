@@ -33,7 +33,7 @@ env:
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
   DEVMAP_REV: a5eb0997d89114fd7952af077a1d313016fe0070
-  MANVI_REV: abb2a72276269c63f6300a59a26e774a0383a8ab
+  MANVI_REV: bf0fd31ef6aecbf68a612c6f6414ab38369349a1
 
 jobs:
   preflight:
