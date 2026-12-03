@@ -22,6 +22,7 @@ function createHarness(overrides: Partial<BootStepDeps> = {}) {
     restoreWorkspace: async () => {
       log.push("restore-workspace");
     },
+    safeMode: async () => false,
     openRepo: async (path) => {
       log.push(`open-repo:${path}`);
     },
@@ -110,6 +111,26 @@ describe("runBootSequence", () => {
     expect(h.tracked).toHaveLength(2);
     h.tracked[1]?.();
     expect(h.log).toContain("unlisten-repo-changed");
+  });
+
+  it("safe mode leaves the saved session alone but still finishes boot", async () => {
+    const h = createHarness({ safeMode: async () => true });
+    await runBootSequence(h.deps, [...RECENTS], {} as never);
+    expect(h.log).not.toContain("restore-workspace");
+    expect(h.log).toContain("listen-repo-changed");
+    expect(h.errors).toEqual([]);
+  });
+
+  it("a failed safe-mode check is reported, and the session is still restored", async () => {
+    const boom = new Error("no ipc");
+    const h = createHarness({
+      safeMode: async () => {
+        throw boom;
+      },
+    });
+    await runBootSequence(h.deps, [], {} as never);
+    expect(h.errors).toEqual([{ step: "workspace-restore", err: boom }]);
+    expect(h.log).toContain("restore-workspace");
   });
 
   it("a listen rejection is reported and nothing throws out of the sequence", async () => {

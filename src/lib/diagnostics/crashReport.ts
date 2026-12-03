@@ -28,15 +28,65 @@ export interface CrashMarker {
   message: string;
   location: string;
   backtrace: string[];
+  /** Short commit, "-dirty" for a modified tree, and the target triple; "" in an older marker. */
+  build_id: string;
+  /** The process outlived the failure and later quit normally. */
+  recovered: boolean;
 }
 
 /** Mirrors `CrashReportView` in the same file. */
 export interface CrashReportView {
   marker: CrashMarker;
+  /** The same crash in any release: what duplicates are found by. */
   signature: string;
+  /** One report: what a retried post is found by. */
+  report_id: string;
   home_dir: string;
   log_tail: string[];
   log_note: string | null;
+}
+
+/** Mirrors `IssueHit` in src-tauri/src/github/upstream.rs. */
+export interface IssueHit {
+  number: number;
+  title: string;
+  url: string;
+  state: string;
+}
+
+/** Mirrors `DuplicateCheck`: "unavailable" is never "none". */
+export type DuplicateStatus = "found" | "none" | "unavailable";
+
+export interface DuplicateCheck {
+  status: DuplicateStatus;
+  hits: IssueHit[];
+  reason: string | null;
+}
+
+/** Mirrors `Preflight`: what the confirmation step shows before posting. */
+export interface Preflight {
+  identity: string | null;
+  identity_error: string | null;
+  duplicates: DuplicateCheck;
+  blocked: string | null;
+}
+
+/** Mirrors `PostOutcome`. */
+export interface PostOutcome {
+  url: string;
+  already_posted: boolean;
+}
+
+/** Mirrors `CrashBundle`. */
+export interface CrashBundle {
+  path: string;
+  redacted_count: number;
+}
+
+/** Mirrors `SafeModeStatus`. */
+export interface SafeModeStatus {
+  active: boolean;
+  reason: string | null;
 }
 
 /** The whole encoded issue URL stays under this, well inside what GitHub and browsers accept. */
@@ -126,9 +176,13 @@ function fenced(text: string): string {
   return fence + "\n" + text + "\n" + fence;
 }
 
+/** What a crash is called: a panic the process survived is not "quit unexpectedly". */
+type Describable = Pick<CrashMarker, "kind" | "recovered">;
+
 /** The dialog's headline for each kind of crash. */
-export function crashHeadline(kind: CrashKind): string {
-  switch (kind) {
+export function crashHeadline(marker: Describable): string {
+  if (marker.recovered && marker.kind === "panic") return "Waylode recovered from an internal error";
+  switch (marker.kind) {
     case "panic":
       return "Waylode quit unexpectedly";
     case "web_content":
@@ -139,8 +193,11 @@ export function crashHeadline(kind: CrashKind): string {
 }
 
 /** What happened, in a sentence, for the top of the dialog. */
-export function crashSummary(kind: CrashKind): string {
-  switch (kind) {
+export function crashSummary(marker: Describable): string {
+  if (marker.recovered && marker.kind === "panic") {
+    return "Waylode hit an internal error, kept running, and has since quit normally. Nothing has been sent. Review and edit the report below, then choose what to do with it.";
+  }
+  switch (marker.kind) {
     case "panic":
       return "The last session ended in an internal error. Nothing has been sent. Review and edit the report below, then choose what to do with it.";
     case "web_content":
@@ -148,6 +205,24 @@ export function crashSummary(kind: CrashKind): string {
     case "unclean_exit":
       return "The last session ended without the normal quit path, for example after a force quit, a power loss, or the system ending the process. Nothing has been sent.";
   }
+}
+
+/** Whether the dialog stays a small notice until the person asks to review it. */
+export function isQuietCrash(marker: Describable): boolean {
+  return marker.kind === "unclean_exit" || marker.recovered;
+}
+
+/**
+ * Why Post is unavailable for this crash, or null. A debug or uncommitted
+ * build's crash is a developer's own, and its commit id names no code anyone
+ * else has. The backend refuses the same crashes; the browser path stays open.
+ */
+export function postBlockedReason(marker: Pick<CrashMarker, "build" | "build_id">): string | null {
+  if (marker.build === "debug") return "That crash is from a debug build, which does not post reports.";
+  if (marker.build_id.includes("-dirty")) {
+    return "That crash is from a build with uncommitted changes, which does not post reports.";
+  }
+  return null;
 }
 
 function utcStamp(epochSecs: number): string {
@@ -159,10 +234,37 @@ function firstLine(text: string): string {
   return text.split(/\r?\n/, 1)[0]?.trim() ?? "";
 }
 
+const FOOTER_LINE = /^Crash-(?:Report-Id|Signature): .*$/;
+
+/**
+ * The two lines that make a report findable: the signature (the same crash in
+ * any release, what duplicates are searched by) and the id (this one report,
+ * what a retried post is matched by). The backend refuses a body without them.
+ */
+export function footerLines(view: Pick<CrashReportView, "signature" | "report_id">): string[] {
+  return [`Crash-Report-Id: ${view.report_id}`, `Crash-Signature: ${view.signature}`];
+}
+
+/** Separates any signature or id lines from the rest of a report. */
+export function splitFooter(text: string): { footer: string[]; rest: string } {
+  const footer: string[] = [];
+  const kept: string[] = [];
+  for (const line of text.split("\n")) {
+    if (FOOTER_LINE.test(line.trimEnd())) footer.push(line.trimEnd());
+    else kept.push(line);
+  }
+  return { footer, rest: kept.join("\n").trim() };
+}
+
+/** The issue search that finds earlier reports of this crash, for the browser path. */
+export function similarReportsUrl(view: Pick<CrashReportView, "signature">): string {
+  return `${REPOSITORY_URL}/issues?q=${encodeURIComponent(`"${view.signature}" in:body`)}`;
+}
+
 /** The issue title: single line, bounded, and the template's own `bug: ` prefix. */
 export function issueTitle(marker: CrashMarker): string {
   const subject = firstLine(sanitizeForIssue(marker.message));
-  const base = `bug: ${crashHeadline(marker.kind)}`;
+  const base = `bug: ${crashHeadline(marker)}`;
   const full = marker.kind === "panic" && subject ? `${base}: ${subject}` : base;
   const clean = sanitizeForIssue(full).replace(/\s+/g, " ").trim();
   const cut = truncateCodePoints(clean, MAX_TITLE_CHARS);
@@ -189,11 +291,16 @@ export function defaultTitle(view: CrashReportView): string {
 /**
  * The report text exactly as it will leave: credential-shaped text redacted
  * once more (the Rust side did it before the person could edit), invisible
- * characters removed, within the posted size limit. The clipboard, the link
- * and the post all carry this, so they agree with each other.
+ * characters removed, and the signature and id lines present whatever was
+ * edited, all within the posted size limit. The clipboard, the link and the
+ * post carry this text, so they agree with each other.
  */
-export function outgoingText(text: string): string {
-  return truncateUtf8(sanitizeForIssue(redactDiagnosticText(text)), MAX_BODY_BYTES);
+export function outgoingText(view: CrashReportView, text: string): string {
+  const { rest } = splitFooter(sanitizeForIssue(redactDiagnosticText(text)));
+  // Any id line in the text is replaced by the real one, so an edited or
+  // pasted line can never leave next to (or instead of) the genuine pair.
+  const tail = "\n\n" + footerLines(view).join("\n");
+  return truncateUtf8(rest, MAX_BODY_BYTES - utf8Length(tail)).trimEnd() + tail;
 }
 
 /** The recent-log section on its own, so the checkbox can add and remove it exactly. */
@@ -225,11 +332,12 @@ export function buildReport(view: CrashReportView, options: { includeLogs: boole
   const { marker } = view;
   const scrub = (text: string) => sanitizeForIssue(scrubHomeDir(text, view.home_dir));
   const parts: string[] = [
-    `Waylode crash report: ${crashHeadline(marker.kind)}`,
+    `Waylode crash report: ${crashHeadline(marker)}`,
     [
       `Version: v${marker.version} (${marker.channel}, ${marker.build} build)`,
+      `Build: ${marker.build_id || "unknown"}`,
       `OS: ${marker.os} ${marker.arch}`,
-      `Kind: ${marker.kind}`,
+      `Kind: ${marker.kind}${marker.recovered ? " (recovered: the app kept running)" : ""}`,
       `${marker.kind === "unclean_exit" ? "Session started" : "When"}: ${utcStamp(marker.at_secs)}`,
     ].join("\n"),
   ];
@@ -239,6 +347,7 @@ export function buildReport(view: CrashReportView, options: { includeLogs: boole
     parts.push("Backtrace:\n" + fenced(scrub(marker.backtrace.join("\n"))));
   }
   if (options.includeLogs) parts.push(logsSection(view));
+  parts.push(footerLines(view).join("\n"));
   return truncateUtf8(parts.join("\n\n"), MAX_BODY_BYTES);
 }
 
@@ -277,7 +386,7 @@ export function payloadProblem(payload: IssuePayload): string | null {
 
 /** The exact title and body that a post would send, made safe to send. */
 export function postPayload(view: CrashReportView, title: string, text: string): IssuePayload {
-  return { title: cleanTitle(title, view.home_dir), body: outgoingText(text) };
+  return { title: cleanTitle(title, view.home_dir), body: outgoingText(view, text) };
 }
 
 export interface IssueUrl {
@@ -287,7 +396,7 @@ export interface IssueUrl {
 }
 
 function summaryField(marker: CrashMarker): string {
-  return `${crashHeadline(marker.kind)}. The full crash report is in the diagnostics field below.`;
+  return `${crashHeadline(marker)}. The full crash report is in the diagnostics field below.`;
 }
 
 function reproductionField(): string {
@@ -306,11 +415,12 @@ function reproductionField(): string {
  * fits `budget`, with a note saying it was cut. The clipboard carries the rest.
  */
 export function buildIssueUrl(
-  marker: CrashMarker,
+  view: CrashReportView,
   title: string,
   report: string,
   budget: number = MAX_ISSUE_URL_CHARS,
 ): IssueUrl {
+  const { marker } = view;
   const base = `${REPOSITORY_URL}/issues/new`;
   const fixed = (diagnostics: string): string => {
     const query = [
@@ -325,7 +435,10 @@ export function buildIssueUrl(
       .join("&");
     return `${base}?${query}`;
   };
-  const clean = outgoingText(report);
+  // The signature and id lines go first: a link is cut from its end, and the
+  // lines that find a duplicate must survive the cut.
+  const { footer, rest } = splitFooter(outgoingText(view, report));
+  const clean = [...footer, `Similar reports: ${similarReportsUrl(view)}`].join("\n") + "\n\n" + rest;
   const whole = fixed(clean);
   if (whole.length <= budget) return { url: whole, truncated: false };
   const room = budget - fixed("").length - encodedLength(URL_TRUNCATION_NOTE);
@@ -352,7 +465,12 @@ export function buildIssueUrl(
 export interface CrashDeps {
   pending: () => Promise<CrashReportView | null>;
   resolve: (args: { signature: string; dontAskAgain: boolean }) => Promise<void>;
-  post: (args: { signature: string; title: string; body: string }) => Promise<string>;
+  preflight: (args: { signature: string }) => Promise<Preflight>;
+  post: (args: { signature: string; title: string; body: string }) => Promise<PostOutcome>;
+  comment: (args: { signature: string; issueNumber: number; body: string }) => Promise<string>;
+  bundle: (args: { signature: string }) => Promise<CrashBundle>;
+  safeMode: () => Promise<SafeModeStatus>;
+  clearSafeMode: () => Promise<void>;
   copy: (text: string) => Promise<boolean>;
   open: (url: string) => Promise<void>;
 }
@@ -372,37 +490,72 @@ export async function resolveCrash(deps: CrashDeps, view: CrashReportView, dontA
 }
 
 /**
+ * What the confirmation step shows. A backend failure is a failed check, said
+ * so: it is never turned into "no duplicates" or an account that is not there.
+ */
+export async function loadPreflight(deps: CrashDeps, view: CrashReportView): Promise<Preflight> {
+  try {
+    return await deps.preflight({ signature: view.signature });
+  } catch (failure) {
+    const reason = failure instanceof Error ? failure.message : String(failure);
+    return {
+      identity: null,
+      identity_error: reason,
+      duplicates: { status: "unavailable", hits: [], reason },
+      blocked: postBlockedReason(view.marker),
+    };
+  }
+}
+
+/**
  * "Open in browser": the whole report to the clipboard, then the prefilled
  * form. The crash is only forgotten once the browser was actually asked to
- * open; a failed open leaves it for another try.
+ * open; a failed open leaves it for another try. `recorded` is false when the
+ * browser opened but the answer could not be written down, so the caller can
+ * close the dialog and say why.
  */
 export async function openInBrowser(
   deps: CrashDeps,
   view: CrashReportView,
   title: string,
   text: string,
-): Promise<{ copied: boolean; truncated: boolean }> {
-  const report = outgoingText(text);
+): Promise<{ copied: boolean; truncated: boolean; recorded: boolean }> {
+  const report = outgoingText(view, text);
   const copied = await deps.copy(report);
-  const { url, truncated } = buildIssueUrl(view.marker, cleanTitle(title, view.home_dir), report);
+  const { url, truncated } = buildIssueUrl(view, cleanTitle(title, view.home_dir), report);
   await deps.open(url);
-  await resolveCrash(deps, view, false);
-  return { copied, truncated };
+  try {
+    await resolveCrash(deps, view, false);
+    return { copied, truncated, recorded: true };
+  } catch {
+    return { copied, truncated, recorded: false };
+  }
 }
 
 /**
  * "Post with my GitHub account": the exact payload the person confirmed,
  * checked again here, and posted by the backend as their own `gh` user.
- * Resolves to the issue URL.
  */
 export async function postToUpstream(
   deps: CrashDeps,
   view: CrashReportView,
   title: string,
   text: string,
-): Promise<string> {
+): Promise<PostOutcome> {
   const payload = postPayload(view, title, text);
   const problem = payloadProblem(payload);
   if (problem) throw new Error(problem);
   return deps.post({ signature: view.signature, title: payload.title, body: payload.body });
+}
+
+/** The short comment added to an issue that already reports this crash. */
+export function plusOneComment(view: CrashReportView): string {
+  const { marker } = view;
+  const line = `Another occurrence: v${marker.version} (${marker.channel}, ${marker.build_id || "unknown"}) on ${marker.os} ${marker.arch}.`;
+  return outgoingText(view, line + "\n\n" + footerLines(view).join("\n"));
+}
+
+/** "Add a +1 comment" on one of the issues the duplicate search listed. */
+export async function commentOnIssue(deps: CrashDeps, view: CrashReportView, issueNumber: number): Promise<string> {
+  return deps.comment({ signature: view.signature, issueNumber, body: plusOneComment(view) });
 }

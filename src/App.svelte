@@ -111,6 +111,7 @@
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
   import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
   import Skeleton from "./lib/components/Skeleton.svelte";
@@ -1382,6 +1383,7 @@
         subscribeNativeShell,
         takePendingOpen,
         restoreWorkspace: () => repoStore.restoreWorkspace(),
+        safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
         syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),
         handleRepoChanged: (path, change) => {

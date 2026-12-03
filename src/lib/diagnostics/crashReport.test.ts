@@ -10,7 +10,16 @@ import {
   issueTitle,
   cleanTitle,
   defaultTitle,
+  commentOnIssue,
+  crashHeadline,
+  footerLines,
+  isQuietCrash,
+  loadPreflight,
   outgoingText,
+  plusOneComment,
+  postBlockedReason,
+  similarReportsUrl,
+  splitFooter,
   loadPendingCrash,
   logsSection,
   openInBrowser,
@@ -43,14 +52,22 @@ function marker(overrides: Partial<CrashMarker> = {}): CrashMarker {
     message: "index out of bounds: the len is 3 but the index is 7",
     location: "src/graph/lanes.rs:210:17",
     backtrace: ["   0: waylode_lib::graph::lanes::assign", "             at /Users/ann/work/src/lanes.rs:210"],
+    build_id: "0123456789ab-aarch64-apple-darwin",
+    recovered: false,
     ...overrides,
   };
 }
 
+const SIG = "c103b7e27fb93ffb";
+const RID = "0123456789abcdef0123456789abcdef";
+const FOOTER = `Crash-Report-Id: ${RID}\nCrash-Signature: ${SIG}`;
+const OUTCOME = { url: "https://github.com/bharathvbcr/GitPulse/issues/1", already_posted: false };
+
 function view(overrides: Partial<CrashReportView> = {}): CrashReportView {
   return {
     marker: marker(),
-    signature: "00000000000000aa",
+    signature: SIG,
+    report_id: RID,
     home_dir: "/Users/ann",
     log_tail: ["2026-01-01T00:00:00Z INFO [git] opened /Users/ann/repo", "2026-01-01T00:00:01Z ERROR [x] boom"],
     log_note: null,
@@ -64,7 +81,17 @@ function deps(overrides: Partial<Mocked> = {}): Mocked {
   return {
     pending: vi.fn().mockResolvedValue(null),
     resolve: vi.fn().mockResolvedValue(undefined),
-    post: vi.fn().mockResolvedValue("https://github.com/bharathvbcr/GitPulse/issues/1"),
+    preflight: vi.fn().mockResolvedValue({
+      identity: "ann",
+      identity_error: null,
+      duplicates: { status: "none", hits: [], reason: null },
+      blocked: null,
+    }),
+    post: vi.fn().mockResolvedValue(OUTCOME),
+    comment: vi.fn().mockResolvedValue("https://github.com/bharathvbcr/GitPulse/issues/1#issuecomment-1"),
+    bundle: vi.fn().mockResolvedValue({ path: "/tmp/b.zip", redacted_count: 0 }),
+    safeMode: vi.fn().mockResolvedValue({ active: false, reason: null }),
+    clearSafeMode: vi.fn().mockResolvedValue(undefined),
     copy: vi.fn().mockResolvedValue(true),
     open: vi.fn().mockResolvedValue(undefined),
     ...overrides,
@@ -202,25 +229,30 @@ describe("the recent-logs checkbox", () => {
 
 describe("the prefilled issue link", () => {
   it("targets the project's new-issue page with the bug form and its documented field ids", () => {
-    const { url, truncated } = buildIssueUrl(marker(), issueTitle(marker()), "short report");
+    const { url, truncated } = buildIssueUrl(view(), issueTitle(marker()), "short report");
     expect(truncated).toBe(false);
     expect(url.startsWith(`${REPOSITORY_URL}/issues/new?template=bug_report.yml&title=`)).toBe(true);
     const params = new URL(url).searchParams;
     expect([...params.keys()]).toEqual(["template", "title", "what-happened", "reproduction", "version", "diagnostics"]);
     expect(params.get("version")).toBe("0.2.0-beta.1");
-    expect(params.get("diagnostics")).toBe("short report");
+    const diagnostics = params.get("diagnostics") ?? "";
+    expect(diagnostics.startsWith(FOOTER)).toBe(true);
+    expect(diagnostics).toContain(`Similar reports: ${similarReportsUrl(view())}`);
+    expect(diagnostics.endsWith("short report")).toBe(true);
     expect(params.has("labels")).toBe(false);
   });
 
   it("fits the budget for any size, cutting at a character boundary and saying so", () => {
     for (const unit of ["é", "日", "🦀", "a", "&=% "]) {
       for (const size of [10, 2000, 100_000]) {
-        const { url, truncated } = buildIssueUrl(marker(), issueTitle(marker()), unit.repeat(size));
+        const { url, truncated } = buildIssueUrl(view(), issueTitle(marker()), unit.repeat(size));
         expect(url.length).toBeLessThanOrEqual(MAX_ISSUE_URL_CHARS);
         const diagnostics = new URL(url).searchParams.get("diagnostics") ?? "";
         expect(() => decodeURIComponent(url.slice(url.indexOf("?")))).not.toThrow();
         if (truncated) expect(diagnostics.endsWith(URL_TRUNCATION_NOTE)).toBe(true);
-        else expect(diagnostics).toBe(unit.repeat(size));
+        else expect(diagnostics).toContain(unit.repeat(size).trim());
+        // The lines that find a duplicate lead the field, so no cut loses them.
+        expect(diagnostics.startsWith(FOOTER)).toBe(true);
       }
     }
   });
@@ -228,20 +260,22 @@ describe("the prefilled issue link", () => {
   it("cuts on every budget boundary around an astral character without throwing", () => {
     const report = "x" + "🦀".repeat(3000);
     for (let budget = 700; budget < 760; budget += 1) {
-      const { url } = buildIssueUrl(marker(), issueTitle(marker()), report, budget);
+      const { url } = buildIssueUrl(view(), issueTitle(marker()), report, budget);
       expect(url.length).toBeLessThanOrEqual(budget);
     }
   });
 
   it("drops the report entirely, still reporting the cut, when even the fixed part does not fit", () => {
-    const { url, truncated } = buildIssueUrl(marker(), issueTitle(marker()), "report", 100);
+    const { url, truncated } = buildIssueUrl(view(), issueTitle(marker()), "report", 100);
     expect(truncated).toBe(true);
     expect(new URL(url).searchParams.get("diagnostics")).toBe("");
   });
 
   it("sends nothing derived from a lone surrogate or control character", () => {
-    const { url } = buildIssueUrl(marker(), issueTitle(marker()), "a\uD800b\u0000c");
-    expect(new URL(url).searchParams.get("diagnostics")).toBe("a\uFFFDbc");
+    const { url } = buildIssueUrl(view(), issueTitle(marker()), "a\uD800b\u0000c");
+    const diagnostics = new URL(url).searchParams.get("diagnostics") ?? "";
+    expect(diagnostics).toContain("a\uFFFDbc");
+    expect(diagnostics).not.toContain("\u0000");
   });
 });
 
@@ -249,7 +283,7 @@ describe("the posted payload", () => {
   it("is what the confirmation shows: a single-line title and a sanitized body", () => {
     const payload = postPayload(view(), issueTitle(marker()), "body\u0000 with \u202E bidi");
     expect(payload.title).toBe(issueTitle(marker()));
-    expect(payload.body).toBe("body with  bidi");
+    expect(payload.body).toBe("body with  bidi\n\n" + FOOTER);
     expect(payloadProblem(payload)).toBeNull();
   });
 
@@ -270,13 +304,13 @@ describe("the actions", () => {
     expect(await loadPendingCrash(d as CrashDeps, false)).toBeNull();
     expect(d.pending).not.toHaveBeenCalled();
     d.pending.mockResolvedValueOnce(view());
-    expect((await loadPendingCrash(d as CrashDeps, true))?.signature).toBe("00000000000000aa");
+    expect((await loadPendingCrash(d as CrashDeps, true))?.signature).toBe(SIG);
   });
 
   it("don't-ask-again resolves with the flag and the shown signature", async () => {
     const d = deps();
     await resolveCrash(d as CrashDeps, view(), true);
-    expect(d.resolve).toHaveBeenCalledWith({ signature: "00000000000000aa", dontAskAgain: true });
+    expect(d.resolve).toHaveBeenCalledWith({ signature: SIG, dontAskAgain: true });
   });
 
   it("open in browser copies the whole report, opens the form, then forgets the crash, in that order", async () => {
@@ -289,9 +323,9 @@ describe("the actions", () => {
     const text = "x".repeat(20_000);
     const outcome = await openInBrowser(d as CrashDeps, view(), "T", text);
     expect(order).toEqual(["copy", "open", "resolve"]);
-    expect(d.copy).toHaveBeenCalledWith(text);
-    expect(d.resolve).toHaveBeenCalledWith({ signature: "00000000000000aa", dontAskAgain: false });
-    expect(outcome).toEqual({ copied: true, truncated: true });
+    expect(d.copy).toHaveBeenCalledWith(outgoingText(view(), text));
+    expect(d.resolve).toHaveBeenCalledWith({ signature: SIG, dontAskAgain: false });
+    expect(outcome).toEqual({ copied: true, truncated: true, recorded: true });
     expect(d.open.mock.calls[0][0] as string).toMatch(/^https:\/\/github\.com\/bharathvbcr\/GitPulse\/issues\/new\?/);
   });
 
@@ -308,18 +342,18 @@ describe("the actions", () => {
 
   it("posting sends the confirmed title and body and the signature, nothing else", async () => {
     const d = deps();
-    const url = await postToUpstream(d as CrashDeps, view(), defaultTitle(view()), "the report");
-    expect(url).toMatch(/issues\/1$/);
+    const outcome = await postToUpstream(d as CrashDeps, view(), defaultTitle(view()), "the report");
+    expect(outcome.url).toMatch(/issues\/1$/);
     expect(d.post).toHaveBeenCalledWith({
-      signature: "00000000000000aa",
+      signature: SIG,
       title: "bug: Waylode quit unexpectedly: index out of bounds: the len is 3 but the index is 7",
-      body: "the report",
+      body: "the report\n\n" + FOOTER,
     });
   });
 
   it("refuses to post a payload the backend would refuse, without calling it", async () => {
     const d = deps();
-    await expect(postToUpstream(d as CrashDeps, view(), "T", "   ")).rejects.toThrow(/empty/);
+    await expect(postToUpstream(d as CrashDeps, view(), "\u0000", "report")).rejects.toThrow(/empty/);
     expect(d.post).not.toHaveBeenCalled();
   });
 
@@ -336,7 +370,7 @@ describe("what the person edits is what leaves, scrubbed once more", () => {
     const d = deps();
     await postToUpstream(d as CrashDeps, view(), "Crash when opening my repo", "report");
     expect(d.post.mock.calls[0][0].title).toBe("Crash when opening my repo");
-    const { url } = buildIssueUrl(marker(), "Crash when opening my repo", "report");
+    const { url } = buildIssueUrl(view(), "Crash when opening my repo", "report");
     expect(new URL(url).searchParams.get("title")).toBe("Crash when opening my repo");
   });
 
@@ -359,7 +393,7 @@ describe("what the person edits is what leaves, scrubbed once more", () => {
   it("a credential typed or pasted into the report never reaches the clipboard, the link or the post", async () => {
     const d = deps();
     const text = "my note, token is " + token;
-    expect(outgoingText(text)).not.toContain(token);
+    expect(outgoingText(view(), text)).not.toContain(token);
     await postToUpstream(d as CrashDeps, view(), "T", text);
     expect(d.post.mock.calls[0][0].body).not.toContain(token);
     await openInBrowser(d as CrashDeps, view(), "T", text);
@@ -370,5 +404,86 @@ describe("what the person edits is what leaves, scrubbed once more", () => {
   it("the default title is the generated one with the home folder scrubbed", () => {
     const v = view({ marker: marker({ message: "cannot open /Users/ann/repo" }) });
     expect(defaultTitle(v)).toBe("bug: Waylode quit unexpectedly: cannot open ~/repo");
+  });
+});
+
+describe("the signature and id lines", () => {
+  it("survive the redactor and end every outgoing body, whatever was edited", () => {
+    const edited = "my note\nCrash-Signature: deadbeefdeadbeef\nCrash-Report-Id: 00\nmore";
+    const text = outgoingText(view(), edited);
+    expect(text).toBe("my note\nmore\n\n" + FOOTER);
+    expect(splitFooter(text)).toEqual({ footer: footerLines(view()), rest: "my note\nmore" });
+    expect(outgoingText(view(), "")).toBe("\n\n" + FOOTER);
+  });
+
+  it("are in the report as first built, and never cut by the size limit", () => {
+    expect(buildReport(view(), { includeLogs: false }).endsWith(FOOTER)).toBe(true);
+    expect(outgoingText(view(), "é".repeat(MAX_BODY_BYTES)).endsWith(FOOTER)).toBe(true);
+    expect(utf8Length(outgoingText(view(), "é".repeat(MAX_BODY_BYTES)))).toBeLessThanOrEqual(MAX_BODY_BYTES);
+  });
+
+  it("name the same crash in any release: the link searches by signature", () => {
+    expect(decodeURIComponent(similarReportsUrl(view()))).toContain(`"${SIG}" in:body`);
+    expect(similarReportsUrl(view())).not.toContain("0.2.0");
+  });
+
+  it("show the build in the header", () => {
+    expect(buildReport(view(), { includeLogs: false })).toContain("Build: 0123456789ab-aarch64-apple-darwin");
+  });
+});
+
+describe("recovered panics and blocked posts", () => {
+  it("a survived panic is a quiet notice with its own headline", () => {
+    expect(crashHeadline({ kind: "panic", recovered: true })).toBe("Waylode recovered from an internal error");
+    expect(crashHeadline({ kind: "panic", recovered: false })).toBe("Waylode quit unexpectedly");
+    expect(isQuietCrash({ kind: "panic", recovered: true })).toBe(true);
+    expect(isQuietCrash({ kind: "unclean_exit", recovered: false })).toBe(true);
+    expect(isQuietCrash({ kind: "panic", recovered: false })).toBe(false);
+  });
+
+  it("debug and dirty builds cannot post, release builds can", () => {
+    expect(postBlockedReason(marker({ build: "debug" }))).toMatch(/debug build/);
+    expect(postBlockedReason(marker({ build_id: "0123456789ab-dirty-aarch64" }))).toMatch(/uncommitted/);
+    expect(postBlockedReason(marker())).toBeNull();
+  });
+});
+
+describe("closing never depends on bookkeeping", () => {
+  it("a browser that opened but a resolve that failed says it was not recorded", async () => {
+    const d = deps({ resolve: vi.fn().mockRejectedValue(new Error("signature mismatch")) });
+    const outcome = await openInBrowser(d as CrashDeps, view(), "T", "report");
+    expect(outcome.recorded).toBe(false);
+    expect(d.open).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failed resolve is thrown to the dialog, which closes locally and says why", async () => {
+    const d = deps({ resolve: vi.fn().mockRejectedValue(new Error("signature mismatch")) });
+    await expect(resolveCrash(d as CrashDeps, view(), false)).rejects.toThrow("signature mismatch");
+  });
+});
+
+describe("the confirmation step", () => {
+  it("a failed lookup is 'unavailable', never 'none found' and never an account", async () => {
+    const d = deps({ preflight: vi.fn().mockRejectedValue(new Error("gh missing")) });
+    const answer = await loadPreflight(d as CrashDeps, view());
+    expect(answer.identity).toBeNull();
+    expect(answer.identity_error).toBe("gh missing");
+    expect(answer.duplicates.status).toBe("unavailable");
+    expect(answer.duplicates.hits).toEqual([]);
+  });
+
+  it("keeps the blocked reason when the lookup failed", async () => {
+    const d = deps({ preflight: vi.fn().mockRejectedValue(new Error("x")) });
+    const answer = await loadPreflight(d as CrashDeps, view({ marker: marker({ build: "debug" }) }));
+    expect(answer.blocked).toMatch(/debug build/);
+  });
+
+  it("a +1 comment carries the ids and the build, and goes through the comment command", async () => {
+    const comment = plusOneComment(view());
+    expect(comment).toContain("0123456789ab-aarch64-apple-darwin");
+    expect(comment.endsWith(FOOTER)).toBe(true);
+    const d = deps();
+    await commentOnIssue(d as CrashDeps, view(), 42);
+    expect(d.comment).toHaveBeenCalledWith({ signature: SIG, issueNumber: 42, body: comment });
   });
 });

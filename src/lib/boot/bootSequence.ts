@@ -20,6 +20,8 @@ export interface BootStepDeps {
   subscribeNativeShell(handlers: NativeShellHandlers): Promise<() => void>;
   takePendingOpen(): Promise<string | null>;
   restoreWorkspace(): Promise<void>;
+  /** True when a crash loop put this launch in safe mode: the saved session is left alone. */
+  safeMode(): Promise<boolean>;
   /** openFromExternal — applies a pending external open intent. */
   openRepo(path: string): Promise<void>;
   syncRecentMenu(paths: string[]): Promise<unknown>;
@@ -66,7 +68,20 @@ export async function runBootSequence(
   await guarded("pending-open", async () => {
     pending = await deps.takePendingOpen();
   });
-  await guarded("workspace-restore", () => deps.restoreWorkspace());
+  await guarded("workspace-restore", async () => {
+    // Safe mode skips the saved tabs and terminals, which are the likeliest
+    // thing to crash again. A check that fails is reported, not read as "no
+    // safe mode" silently; the person's saved session is then restored, since
+    // losing it on a failed check would be the worse mistake.
+    let safe = false;
+    try {
+      safe = await deps.safeMode();
+    } catch (err) {
+      deps.onError("workspace-restore", err);
+    }
+    if (safe) return;
+    await deps.restoreWorkspace();
+  });
   await guarded("open-pending", async () => {
     if (pending) await deps.openRepo(pending);
   });

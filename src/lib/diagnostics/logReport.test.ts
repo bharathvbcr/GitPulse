@@ -26,21 +26,41 @@ describe("scrubHomeDir", () => {
     expect(scrubHomeDir(text, "/Users/ann")).toBe("open ~/Code/x failed; log ~/Library/Logs/a.log; again ~");
   });
 
-  it("does not eat a longer account name that merely starts the same", () => {
-    expect(scrubHomeDir("/Users/annabel/x and /Users/ann/x", "/Users/ann")).toBe("/Users/annabel/x and ~/x");
+  it("does not eat a longer name that merely starts the same", () => {
+    expect(scrubHomeDir("/data/annabel/x and /data/ann/x", "/data/ann")).toBe("/data/annabel/x and ~/x");
+  });
+
+  it("scrubs another account's home too, even when the real home is known", () => {
+    expect(scrubHomeDir("/Users/annabel/x and /Users/ann/x", "/Users/ann")).toBe("~/x and ~/x");
+    expect(scrubHomeDir("/home/runner/work and /Users/bob/x", "/Users/ann")).toBe("~/work and ~/x");
+  });
+
+  it("matches a Windows home in any letter case, and a Unix one only as written", () => {
+    expect(scrubHomeDir("c:\\users\\ANN\\x", "C:\\Users\\Ann")).toBe("~\\x");
+    expect(scrubHomeDir("/data/ANN/x", "/data/ann")).toBe("/data/ANN/x");
+  });
+
+  it("scrubs the doubled backslashes a debug-printed Rust string holds", () => {
+    expect(scrubHomeDir('path: "C:\\\\Users\\\\Ann\\\\work"', "C:\\Users\\Ann")).toBe('path: "~\\\\work"');
+  });
+
+  it("applies the generic home shapes when the real home is unknown", () => {
+    expect(scrubHomeDir("D:/Users/Carol/x E:\\users\\dave", "")).toBe("~/x ~");
+    expect(scrubHomeDir("/Users/bob/Code/y", "")).toBe("~/Code/y");
+    expect(scrubHomeDir("/Users /homes/x /usr/local", "")).toBe("/Users /homes/x /usr/local");
   });
 
   it("covers both separators of a Windows home and a trailing slash", () => {
     expect(scrubHomeDir("C:\\Users\\ann\\a and C:/Users/ann/b", "C:\\Users\\ann\\")).toBe("~\\a and ~/b");
   });
 
-  it("leaves text alone when the home is unknown or only a root", () => {
+  it("leaves non-home text alone when the home is unknown or only a root", () => {
     expect(scrubHomeDir("/a/b", "")).toBe("/a/b");
     expect(scrubHomeDir("/a/b", "/")).toBe("/a/b");
   });
 
   it("treats regex characters in the home literally", () => {
-    expect(scrubHomeDir("/home/a.b+c/x /home/aXb+c/x", "/home/a.b+c")).toBe("~/x /home/aXb+c/x");
+    expect(scrubHomeDir("/srv/a.b+c/x /srv/aXb+c/x", "/srv/a.b+c")).toBe("~/x /srv/aXb+c/x");
   });
 });
 
@@ -112,7 +132,7 @@ describe("buildIssueReport", () => {
     expect(text).toContain("local paths are shortened to ~");
   });
 
-  it("says plainly when the log folder could not be read and paths could not be shortened", () => {
+  it("says plainly when the log folder could not be read and only account-shaped paths could be shortened", () => {
     const text = buildIssueReport({
       ...base,
       logs: null,
@@ -120,8 +140,10 @@ describe("buildIssueReport", () => {
       report: "failed at /Users/ann/x",
     });
     expect(text).toContain("Log folder: unavailable (no such command)");
-    expect(text).toContain("local paths were NOT shortened");
-    expect(text).toContain("/Users/ann/x");
+    expect(text).toContain("only account-shaped paths");
+    expect(text).toContain("other local paths may still show");
+    expect(text).not.toContain("/Users/ann/x");
+    expect(text).toContain("failed at ~/x");
   });
 
   it("carries capped and detailed state into the header", () => {
