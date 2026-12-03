@@ -5,6 +5,7 @@
     <div id="app"></div>
     <button id="checks" disabled style="position:fixed;bottom:8px;right:8px;z-index:100">Run coverage checks</button>
     <pre id="result" style="position:fixed;bottom:40px;right:8px;max-height:30vh;overflow:auto;font:11px monospace;background:#141a29;color:#e9edf8;z-index:100"></pre>
+    <script src="./hostOverrides.js"></script>
     <script type="module">
       import { mockIPC } from "@tauri-apps/api/mocks";
 import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
@@ -159,7 +160,6 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         checks.disabled = true;
         const results = [];
         const check = (name, pass) => { results.push({ name, pass: !!pass }); document.querySelector("#result").textContent = JSON.stringify(results, null, 2); if (!pass) throw new Error(name); };
-        const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
         const originalExec = document.execCommand;
         const slots = [];
         let copiedText = "";
@@ -175,7 +175,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             (document.querySelector("[data-coverage-header]")?.textContent ?? "").includes("no report found for javascript"));
           document.querySelector("summary").click(); await tick();
           check("preview is read-only and visible", document.querySelector("textarea").readOnly && document.querySelector("textarea").getBoundingClientRect().height > 0);
-          Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => { copiedText = text; } } });
+          window.__gpStubs.set("clipboard", { writeText: async text => { copiedText = text; } });
           button("Copy agent prompt").click(); await wait();
           check("copy equals preview", copiedText === prompt());
           check("copy success is visible", !!button("Agent prompt copied"));
@@ -225,7 +225,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           button("Failed scan").click(); button("Rescan coverage artifacts").click(); await until(() => prompt().includes("last scan failed"));
           check("failed scan retains previous snapshot", prompt().includes("62.5%"));
           check("failed scan keeps actions available", !button("Run in Claude Code").disabled);
-          Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async () => { throw new Error("fixture denied"); } } });
+          window.__gpStubs.set("clipboard", { writeText: async () => { throw new Error("fixture denied"); } });
           document.execCommand = () => false;
           button("Copy agent prompt").click(); await until(() => document.body.textContent.includes("Couldn't copy the prompt.") && document.body.textContent.includes("Select and copy it from the preview."));
           check("failed copy exposes manual preview", document.querySelector("details").open && !button("Copy agent prompt").disabled);
@@ -399,7 +399,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           checks.textContent = `Coverage checks FAILED: ${error.message}`;
         } finally {
           slots.forEach(slot => slot.release());
-          if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard); else delete navigator.clipboard;
+          window.__gpStubs.clear("clipboard");
           document.execCommand = originalExec;
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors }));
           const reportPath = new URL(location.href).searchParams.get("report");

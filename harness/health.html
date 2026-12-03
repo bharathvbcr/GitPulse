@@ -8,6 +8,7 @@
     <div id="app" style="width:1280px;height:820px;overflow:hidden"></div>
     <button id="checks" disabled style="position:fixed;bottom:8px;right:8px;z-index:100">Run health checks</button>
     <pre id="result" style="position:fixed;bottom:40px;right:8px;max-height:30vh;overflow:auto;font:11px monospace;background:#141a29;color:#e9edf8;z-index:100"></pre>
+    <script src="./hostOverrides.js"></script>
     <script type="module">
       import { mockIPC } from "@tauri-apps/api/mocks";
       import "../src/app.css";

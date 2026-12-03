@@ -1,22 +1,5 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GitPulse · Tasks</title><style>html,body{height:100%;margin:0}#app{height:100vh;display:flex;flex-direction:column}#verdict{position:fixed;bottom:4px;left:12px;font:11px system-ui;z-index:100;max-height:22vh;overflow:auto}</style></head>
 <body><div id="app"></div><output id="verdict"></output>
-<script>
-  // The background check makes the page hidden, which it cannot really be. Redefining
-  // `document.hidden` mid-run is not enough: WebKit's JIT keeps reading the real value in code it
-  // has already optimised (harness/terminal.html's window size hit this). So `hidden` is
-  // overridable from the start: one accessor, installed before any module runs, that answers the
-  // real value unless a check set `__gpDocumentHidden`. It never changes shape again.
-  window.__gpDocumentHidden = null;
-  {
-    let owner = document, real;
-    while (owner && !(real = Object.getOwnPropertyDescriptor(owner, "hidden"))) owner = Object.getPrototypeOf(owner);
-    if (!real?.get) throw new Error("no getter for document.hidden to wrap");
-    Object.defineProperty(document, "hidden", {
-      configurable: true,
-      enumerable: real.enumerable,
-      get() { return window.__gpDocumentHidden ?? real.get.call(document); },
-    });
-  }
-</script>
+<script src="./hostOverrides.js"></script>
 <script type="module" src="./tasksChecks.js"></script></body></html>

@@ -1,6 +1,7 @@
 <!doctype html>
 <html><head><meta charset="utf-8"><title>GitPulse Markdown checks</title></head>
 <body><div id="app"></div><pre id="result"></pre>
+<script src="./hostOverrides.js"></script>
 <script type="module">
   /*
    * Drives the explorer's Markdown viewer and the commit-message body with
@@ -53,7 +54,7 @@
     },
     transformCallback: cb => cb,
   };
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => { copied.push(text); } } });
+  window.__gpStubs.set("clipboard", { writeText: async text => { copied.push(text); } });
 
   const { repoStore } = await import("../src/lib/stores/repoStore.ts");
   const sleep = ms => new Promise(r => setTimeout(r, ms));
