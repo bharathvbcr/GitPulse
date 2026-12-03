@@ -106,6 +106,6 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# tauri-build and its four codegen crates are pinned to the tauri-v2.12.1
+# tauri-build and its four codegen crates are pinned to the tauri-v2.13.0
 # revision the local Tauri ports were taken from.
 allow-git = ["https://github.com/tauri-apps/tauri"]

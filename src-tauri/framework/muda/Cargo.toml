@@ -11,9 +11,9 @@
 
 [package]
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.92"
 name = "muda"
-version = "0.20.0"
+version = "0.22.0"
 build = "build.rs"
 include = [
     "README.md",
@@ -40,15 +40,24 @@ categories = ["gui"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/tauri-apps/muda"
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = [
+    "--cfg",
+    "docsrs",
+]
+
 [features]
 common-controls-v6 = []
-default = [
-    "libxdo",
-    "gtk3",
+default = ["gtk3"]
+gtk3 = [
+    "dep:gtk",
+    "dep:libc",
 ]
-gtk3 = ["dep:gtk"]
-gtk4 = ["dep:gtk4"]
-libxdo = ["dep:libxdo"]
+gtk4 = [
+    "dep:gtk4",
+    "dep:libc",
+]
 serde = [
     "dep:serde",
     "dpi/serde",
@@ -69,9 +78,6 @@ version = "0.1"
 [dependencies.keyboard-types]
 version = "0.8"
 
-[dependencies.once_cell]
-version = "1"
-
 [dependencies.serde]
 version = "1"
 optional = true
@@ -85,13 +91,13 @@ features = ["png"]
 default-features = false
 
 [dev-dependencies.tao]
-version = "0.36"
+version = "0.38"
 
 [dev-dependencies.winit]
 version = "0.30"
 
 [dev-dependencies.wry]
-version = "0.56"
+version = "0.58"
 
 [target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))'.dependencies.gtk]
 version = "0.19"
@@ -102,8 +108,8 @@ version = "0.11"
 features = ["v4_12"]
 optional = true
 
-[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))'.dependencies.libxdo]
-version = "0.6.0"
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))'.dependencies.libc]
+version = "0.2"
 optional = true
 
 [target.'cfg(target_os = "macos")'.dependencies.objc2]
@@ -117,9 +123,7 @@ features = [
     "NSApplication",
     "NSAttributedString",
     "NSCell",
-    "NSColor",
     "NSEvent",
-    "NSFont",
     "NSImage",
     "NSMenu",
     "NSMenuItem",
@@ -147,7 +151,6 @@ features = [
     "NSData",
     "NSDictionary",
     "NSGeometry",
-    "NSRange",
     "NSString",
     "NSThread",
 ]

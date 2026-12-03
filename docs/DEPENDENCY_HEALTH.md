@@ -75,17 +75,20 @@ ports those consumers together, including JavaScriptCore and the optional
 AppIndicator chain, so all their native `links` dependencies and Rust types agree.
 The application continues using GTK3 and WebKitGTK 4.1.
 
-`src-tauri/framework/` contains eleven local consumer snapshots (thirteen
-until 2026-10-08, when javascriptcore-rs 2.0.0 let its two ports retire), with
+`src-tauri/framework/` contains eight local snapshots (eleven until
+2026-12-02, when Tauri 2.13's GTK 0.19 line let the webkit2gtk,
+webkit2gtk-sys and libappindicator ports retire; thirteen until 2026-10-08, when
+javascriptcore-rs 2.0.0 let its two ports retire), with
 upstream revisions/archive checksums, changed-file provenance, licenses and
 full file hashes in `PATCHES.json`. `changes.patch` presents the reviewable port
-after Tauri's workspace inheritance is resolved: **587 lines added / 113
-removed** across the port, within **556** retained framework files. The eight
-registry archives were verified against their crates.io checksums and copied
-source; the three Tauri snapshots were checked against their pinned Git objects.
+after Tauri's workspace inheritance is resolved: **643 lines added / 128
+removed** across the port, within **449** retained framework files. The five
+registry archives (wry, tao, muda, libappindicator-sys, notify) were verified
+against their crates.io checksums and copied source; the three Tauri snapshots
+were rebuilt from the pinned Git objects.
 
-The ported Tauri crates are at the `tauri-v2.12.1` tag,
-`30da1fd6e17de6107ecc850c95dfb16b5729f2dd`, on WRY 0.57.0 and Muda 0.20.0, and
+The ported Tauri crates are at the `tauri-v2.13.0` tag,
+`9379ff12ec0d87b969bb3e845acc5e34f19f5b31`, on WRY 0.58.2, TAO 0.38.0 and Muda 0.22.0, and
 the five unchanged Tauri family crates use the same revision. Registry plugins
 and patched crates share one Tauri runtime, and the npm `@tauri-apps/*` packages
 stay on the same major/minor as their crates, which `tauri build` requires. The
@@ -288,20 +291,28 @@ ordinary unit tests.
 
 ### Framework port removal criteria
 
-Re-checked against crates.io on 2026-10-08. A port can retire once its
-latest upstream release accepts GTK 0.19 / GLib 0.22, or for notify a release
-carrying the FSEvents fixes.
+Re-checked against crates.io and the Tauri tags on 2026-12-02. A port can retire
+once its latest upstream release accepts GTK 0.19 / GLib 0.22, or for notify a
+release carrying the FSEvents fixes.
 
 | Port | Latest upstream | Upstream requires | Result |
 | --- | --- | --- | --- |
-| tauri, tauri-runtime, tauri-runtime-wry | 2.12.1 | `gtk ^0.18` | keep |
-| wry | 0.57.0 | `gtk ^0.18`, `soup3 ^0.5` | keep |
-| tao | 0.37.1 | `gtk ^0.18` | keep |
-| muda | 0.21.1 | `gtk ^0.18` | keep |
-| webkit2gtk, webkit2gtk-sys | 2.0.2 | `gtk ^0.18`, `glib ^0.18` | keep |
-| libappindicator, libappindicator-sys | 0.9.0 (2023) | `gtk ^0.18` | keep |
+| tauri, tauri-runtime, tauri-runtime-wry | 2.13.0 | `gtk ^0.19`, `webkit2gtk ^3` | keep as source snapshots (urlpattern 0.6 line, mock-runtime fix), no GTK port |
+| wry | 0.58.2 | `gtk ^0.19`, `soup3 ^0.9` | keep (lint allows, wasm removal), GTK port **retired** |
+| tao | 0.38.0 | `gtk ^0.19`, `async-channel ^2` | keep (Linux receiver adapter, macOS lint allow), GTK port and `C-unwind` patch **retired** |
+| muda | 0.22.0 | `gtk ^0.19` | **retired** (pristine archive) |
+| webkit2gtk, webkit2gtk-sys | 3.1.0 | `gtk ^0.19`, `glib ^0.22` | **retired** |
+| libappindicator | 0.10.0 | `gtk ^0.19` | **retired** |
+| libappindicator-sys | 0.10.0 | `gtk-sys ^0.19` | keep: still 40 null-pointer layout probes (CodeQL) |
 | notify | 8.2.0, our patched version | — | keep: no release carries the fixes |
 | javascriptcore-rs, javascriptcore-rs-sys | 2.0.0 (2026-09-22) | `glib ^0.22` | **retired** |
+
+The Tauri 2.13 move retired every GTK 0.18 -> 0.19 port because the upstream
+crates adopted that line themselves (tao c89d64c51, wry 86b11273c, muda
+9aa867da3, libappindicator-rs 1fef6b3). `Cargo.lock` still holds one GLib
+(0.22.9), one GTK (0.19.0), `urlpattern 0.6.0`, and neither `proc-macro-error`
+crate. Cargo resolved `webkit2gtk` 3.0.0 in the lock although 3.1.0 is
+published; both satisfy `^3`.
 
 javascriptcore-rs 2.0.0 matches the retired port except for regenerated
 bindings: its `ContextExt` is no longer sealed, and it uses system-deps 9,

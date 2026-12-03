@@ -10,7 +10,7 @@ mod hermetic_env;
 #[path = "../framework/tao/src/platform_impl/linux/main_context_channel.rs"]
 mod main_context_channel;
 
-use gtk::glib::{ControlFlow, MainContext, Priority};
+use gtk::glib::{ControlFlow, MainContext};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -33,8 +33,8 @@ fn dispatch_preserves_order_thread_affinity_and_closed_channel_errors() {
     let main_thread = std::thread::current().id();
     let seen = Rc::new(RefCell::new(Vec::new()));
     let received = seen.clone();
-    let (tx, rx) = main_context_channel::channel(Priority::DEFAULT);
-    let source = rx.attach(Some(&context), move |value| {
+    let (tx, rx) = async_channel::unbounded();
+    let source = main_context_channel::attach(&context, rx, move |value| {
         assert_eq!(std::thread::current().id(), main_thread);
         received.borrow_mut().push(value);
         if value == 127 {
@@ -46,21 +46,21 @@ fn dispatch_preserves_order_thread_affinity_and_closed_channel_errors() {
     let worker = tx.clone();
     std::thread::spawn(move || {
         for value in 0..128 {
-            worker.send(value).unwrap();
+            worker.try_send(value).unwrap();
         }
     })
     .join()
     .unwrap();
     pump_until(&context, || seen.borrow().len() == 128);
     assert_eq!(*seen.borrow(), (0..128).collect::<Vec<_>>());
-    assert_eq!(tx.send(999).unwrap_err().0, 999);
+    assert_eq!(tx.try_send(999).unwrap_err().into_inner(), 999);
     drop(source);
 
-    let (tx, rx) = main_context_channel::channel(Priority::DEFAULT);
-    tx.send("queued").unwrap();
-    let source = rx.attach(Some(&context), |_| panic!("cancelled source dispatched"));
+    let (tx, rx) = async_channel::unbounded();
+    tx.try_send("queued").unwrap();
+    let source = main_context_channel::attach(&context, rx, |_| panic!("cancelled source dispatched"));
     drop(source);
-    assert_eq!(tx.send("after drop").unwrap_err().0, "after drop");
+    assert_eq!(tx.try_send("after drop").unwrap_err().into_inner(), "after drop");
     context.iteration(false);
 }
 
@@ -70,11 +70,11 @@ fn continuous_messages_yield_to_other_main_context_sources() {
     let _owner = context.acquire().unwrap();
     let count = Rc::new(Cell::new(0));
     let dispatched = count.clone();
-    let (tx, rx) = main_context_channel::channel(Priority::DEFAULT);
+    let (tx, rx) = async_channel::unbounded();
     for value in 0..512 {
-        tx.send(value).unwrap();
+        tx.try_send(value).unwrap();
     }
-    let source = rx.attach(Some(&context), move |_| {
+    let source = main_context_channel::attach(&context, rx, move |_| {
         dispatched.set(dispatched.get() + 1);
         ControlFlow::Continue
     });

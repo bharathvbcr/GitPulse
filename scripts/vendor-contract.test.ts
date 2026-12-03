@@ -267,6 +267,19 @@ unsafe_code = "forbid"
     expect(text).toContain(`unsafe_code = "forbid"`);
   });
 
+  it("resolves a target-specific build-dependency inherited from the workspace", () => {
+    // Tauri 2.13 declares `[target.'cfg(false)'.build-dependencies] tauri-build =
+    // { workspace = true }` so apps resolve a compatible tauri-build. Only
+    // `[dependencies]` and `*.dependencies` were recognised, so the refresh threw
+    // "unresolved workspace reference" on the first release that used it.
+    const { text, rewrites } = resolveManifest(
+      `[package]\nname = "a"\nversion.workspace = true\n\n[target.'cfg(false)'.build-dependencies]\nanyhow = { workspace = true }\n`,
+      workspace,
+    );
+    expect(text).toContain(`anyhow = { version = "1.0" }`);
+    expect(rewrites).toContain("target.'cfg(false)'.build-dependencies.anyhow from the workspace");
+  });
+
   it("drops dev-dependencies, which is why tests are not vendored either", () => {
     const { text, rewrites } = resolveManifest(
       `[package]\nname = "a"\nversion.workspace = true\n\n[dev-dependencies]\nsomething = { path = "../not-vendored" }\n`,
