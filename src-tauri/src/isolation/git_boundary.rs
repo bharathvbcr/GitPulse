@@ -984,7 +984,10 @@ mod tests {
         std::fs::write(sub.join(".git/info/attributes"), "* filter=evil\n").unwrap();
 
         // Same-size edits, so git has to hash the files to see the change.
-        std::fs::write(clone_dir.join("README.md"), "bAse\n").unwrap();
+        // A different length, not only different bytes: a same-size rewrite in the
+        // same timestamp tick as the checkout is invisible to Git's stat check
+        // (racy-clean), which made this test flaky on Windows CI.
+        std::fs::write(clone_dir.join("README.md"), "base, then edited\n").unwrap();
         std::fs::write(sub.join("f.txt"), "y\n").unwrap();
 
         let report = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
@@ -1015,7 +1018,10 @@ mod tests {
             &clone_dir.join(".git/config"),
             &format!("[core]\n\tworktree = {}\n", config_path(&decoy)),
         );
-        std::fs::write(clone_dir.join("README.md"), "bAse\n").unwrap();
+        // A different length, not only different bytes: a same-size rewrite in the
+        // same timestamp tick as the checkout is invisible to Git's stat check
+        // (racy-clean), which made this test flaky on Windows CI.
+        std::fs::write(clone_dir.join("README.md"), "base, then edited\n").unwrap();
 
         let report = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
         assert_eq!(
