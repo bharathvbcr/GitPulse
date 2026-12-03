@@ -741,11 +741,14 @@ mod tests {
         assert!(matches!(p.teardown("vm-1"), Teardown::Failed(_)));
     }
 
+    // Used only by the `#[cfg(unix)]` provisioning test below.
+    #[cfg(unix)]
     struct MockProvisioner {
         pinned_key: String,
         teardown_fail: std::sync::Mutex<Option<String>>,
     }
 
+    #[cfg(unix)]
     impl Provisioner for MockProvisioner {
         fn kind(&self) -> &'static str {
             "mock_cloud"
@@ -774,6 +777,10 @@ mod tests {
         }
     }
 
+    // Windows: pinning a known_hosts file refuses a backslash path
+    // (`is_recorded_path`), and remote runners are unsupported there
+    // (`RunnerService::status`: `platform_supported: cfg!(unix)`).
+    #[cfg(unix)]
     #[test]
     fn provision_works_without_sign_in_and_enforces_budget_and_teardown_guards() {
         use crate::runner::error::Code;

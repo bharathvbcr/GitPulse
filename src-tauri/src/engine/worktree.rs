@@ -7292,6 +7292,36 @@ fn delete_dir_tree_with(
 /// because another delete has not finished with it.
 const DELETE_PENDING_BACKOFF: Duration = Duration::from_millis(50);
 
+/// Looks at `path` the way [`delete_dir_tree_with`] deletes it: an answer
+/// that may only be another delete finishing ([`is_vanishing_walk`] other than
+/// NotFound, so on Windows a delete-pending entry's "Access is denied") is
+/// asked again after [`DELETE_PENDING_BACKOFF`], up to
+/// [`VANISHED_WALK_RETRIES`] times, and then returned as it came. NotFound and
+/// every other answer are returned at once.
+fn settled_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    settle_vanishing(|| std::fs::symlink_metadata(path), DELETE_PENDING_BACKOFF)
+}
+
+fn settle_vanishing<T>(
+    mut look: impl FnMut() -> std::io::Result<T>,
+    backoff: Duration,
+) -> std::io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        match look() {
+            Err(e)
+                if e.kind() != std::io::ErrorKind::NotFound
+                    && is_vanishing_walk(&e)
+                    && attempt < VANISHED_WALK_RETRIES =>
+            {
+                attempt += 1;
+                std::thread::sleep(backoff);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Whether a failed delete may only be another delete of the same tree
 /// finishing. Unix says so with NotFound. Windows keeps a deleted entry in a
 /// delete-pending state until its last handle closes, and says "Access is
@@ -7563,7 +7593,9 @@ fn sweep_teardown_asides_from(
         {
             continue;
         }
-        match std::fs::symlink_metadata(&target) {
+        // A concurrent sweep may be deleting this very aside: on Windows the
+        // entry then answers "Access is denied" until that delete finishes.
+        match settled_metadata(&target) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(marker) = &marker {
                     let _ = std::fs::remove_file(marker);
@@ -16321,6 +16353,66 @@ some-future-field whatever
         }
         assert!(!is_vanishing_walk(&Error::other("disk on fire")));
         assert!(!is_vanishing_walk(&Error::from(ErrorKind::TimedOut)));
+    }
+
+    /// The sweep's look at an aside a concurrent sweep is deleting waits out
+    /// the same answers the delete does: on Windows a delete-pending entry says
+    /// "Access is denied" until it is gone (CI: the concurrent-sweeps test,
+    /// round 25, "could not look at …: Access is denied. (os error 5)").
+    /// Elsewhere, and for any other error, the first answer stands, and a
+    /// denial that never settles is returned after a bounded number of looks.
+    #[test]
+    fn a_look_at_an_aside_another_delete_is_finishing_waits_for_the_answer() {
+        use std::cell::Cell;
+        use std::io::{Error, ErrorKind};
+        let calls = Cell::new(0);
+        let settled: std::io::Result<()> = settle_vanishing(
+            || {
+                calls.set(calls.get() + 1);
+                Err(Error::from(if calls.get() < 3 {
+                    ErrorKind::PermissionDenied
+                } else {
+                    ErrorKind::NotFound
+                }))
+            },
+            Duration::ZERO,
+        );
+        let (kind, looks) = if cfg!(windows) {
+            (ErrorKind::NotFound, 3)
+        } else {
+            (ErrorKind::PermissionDenied, 1)
+        };
+        assert_eq!(settled.unwrap_err().kind(), kind);
+        assert_eq!(calls.get(), looks);
+
+        let calls = Cell::new(0);
+        let stuck: std::io::Result<()> = settle_vanishing(
+            || {
+                calls.set(calls.get() + 1);
+                Err(Error::from(ErrorKind::PermissionDenied))
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(stuck.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            calls.get(),
+            if cfg!(windows) {
+                VANISHED_WALK_RETRIES + 1
+            } else {
+                1
+            }
+        );
+
+        let calls = Cell::new(0);
+        let other: std::io::Result<()> = settle_vanishing(
+            || {
+                calls.set(calls.get() + 1);
+                Err(Error::other("disk on fire"))
+            },
+            Duration::ZERO,
+        );
+        assert!(other.is_err());
+        assert_eq!(calls.get(), 1);
     }
 
     /// 1. The other sweep deletes children while this one walks the tree, so
