@@ -2829,7 +2829,6 @@ mod sys {
         // from the exit code alone, so this reports "already gone" rather than
         // inventing an error.
         let mut command = Command::new("taskkill");
-        crate::engine::process::apply_no_window(&mut command);
         command
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())

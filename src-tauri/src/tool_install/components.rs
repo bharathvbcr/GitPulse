@@ -230,7 +230,6 @@ fn probe_dir() -> std::path::PathBuf {
 
 fn run_probe(path: &str, id: &str, args: &[&str]) -> Result<(bool, String), String> {
     let mut cmd = Command::new(path);
-    crate::engine::process::apply_no_window(&mut cmd);
     cmd.args(args);
     cmd.current_dir(probe_dir());
     // A component probe is a status line, not a command's error.

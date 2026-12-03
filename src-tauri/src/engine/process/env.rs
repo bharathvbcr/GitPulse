@@ -745,7 +745,6 @@ pub(crate) fn build_capture_command_in(
 ) -> Command {
     let resolved = resolve_spawn_program_in(program, path_var, home, source);
     let mut cmd = Command::new(&resolved);
-    crate::engine::process::apply_no_window(&mut cmd);
     // The same environment [`git_command`] gives git ([`pin_git_environment`]):
     // captured tools shell out to git themselves (`gh pr checkout` fetches and
     // merges in the repo; npm/go/cargo read git config), and CI-style inherited

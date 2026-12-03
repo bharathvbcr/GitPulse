@@ -330,7 +330,6 @@ impl CodexAppServerClient {
     /// and starts the background NDJSON JSON-RPC reader task.
     pub fn spawn(config: CodexLaunchConfig) -> Result<Self, CodexError> {
         let mut cmd = Command::new(&config.program);
-        crate::engine::process::apply_no_window(&mut cmd);
         cmd.args(&config.args)
             .current_dir(&config.cwd)
             .stdin(Stdio::piped())

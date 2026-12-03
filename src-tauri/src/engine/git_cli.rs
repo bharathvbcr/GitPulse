@@ -959,7 +959,6 @@ fn git_command_with_env(
         )
     });
     let mut cmd = Command::new(program.as_deref().unwrap_or_else(|| Path::new("git")));
-    crate::engine::process::apply_no_window(&mut cmd);
     // The pinned config goes ahead of the caller's arguments, so a `-c` the
     // caller passes itself still wins; `--no-ext-diff` goes right after the
     // subcommand of a patch-printing command.
