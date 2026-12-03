@@ -641,6 +641,18 @@ impl RunnerService {
         ))
     }
 
+    /// The gate of the calls exempt from the platform refusal, as teardown is:
+    /// the approvals list (a local read) and revoking (which only narrows
+    /// access). Where runners run they still need ssh, as before; off platform
+    /// they answer from local state and never ask a host.
+    fn gate_local(&self) -> Result<(), RunnerError> {
+        self.gate_features(false)?;
+        if self.runs_here() {
+            self.gate_ssh()?;
+        }
+        Ok(())
+    }
+
     fn gate(&self, snapshot_import: bool) -> Result<(), RunnerError> {
         self.gate_features(snapshot_import)?;
         self.gate_platform()?;
@@ -899,10 +911,6 @@ impl RunnerService {
             .filter(|record| record.runner_id == runner.id);
         if !approval::wants_mac_signin(own.clone()) {
             return SigninState::Off;
-        }
-        // Off platform the host is not asked: on, but not verified just now.
-        if !self.runs_here() {
-            return SigninState::Unverified;
         }
         match self.current_identity_within(runner, timeout) {
             Err(_) => SigninState::Unverified,
@@ -2196,6 +2204,10 @@ impl RunnerService {
         runner: &Runner,
         timeout: Duration,
     ) -> Result<approval::Current, RunnerRefusal> {
+        // Every read of who a host is now comes through here: the runners
+        // list, the approvals list and the sign-in checks. Off platform the
+        // host is never asked, so its approvals stay unverified.
+        self.gate_platform()?;
         let env = self.env_for(runner);
         let config = ssh::run(
             &env,
@@ -2333,7 +2345,7 @@ impl RunnerService {
     /// that is no longer the approved one has its approvals ended and named in
     /// `ended`.
     pub fn approval_list(&self, runner_id: Option<&str>) -> Result<ApprovalList, RunnerError> {
-        self.gate(false)?;
+        self.gate_local()?;
         let file = self.load()?;
         let store = self.approvals()?;
         let now = self.now_ms();
@@ -2447,7 +2459,7 @@ impl RunnerService {
 
     /// Takes an approval back. It turns the Mac sign-in off with it.
     pub fn approval_revoke(&self, approval_id: &str) -> Result<(), RunnerError> {
-        self.gate(false)?;
+        self.gate_local()?;
         self.approvals()?
             .revoke(approval_id)
             .map(|_| ())

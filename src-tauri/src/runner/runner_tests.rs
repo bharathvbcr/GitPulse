@@ -1243,7 +1243,6 @@ fn assert_entry_points_refused_off_platform(w: &World, t: &Targets<'_>) {
     check("stop (pending)", shown(w.service.stop(t.pending)));
     check("bring_back", shown(w.service.bring_back(t.live)));
     check("cleanup", shown(w.service.cleanup(t.live)));
-    check("approval_list", shown(w.service.approval_list(None)));
     check(
         "approval_grant",
         shown(w.service.approval_grant(t.runner, Tier::Host, None)),
@@ -1252,14 +1251,29 @@ fn assert_entry_points_refused_off_platform(w: &World, t: &Targets<'_>) {
         "approval_set_mac_signin",
         shown(w.service.approval_set_mac_signin(t.approval, false, None)),
     );
-    check(
-        "approval_revoke",
-        shown(w.service.approval_revoke(t.approval)),
-    );
     assert!(
         went_ahead.is_empty(),
         "entry points not refused for the platform before reaching a runner:\n{}",
         went_ahead.join("\n")
+    );
+    // Exempt, like teardown: the approvals list is a local read. Off platform
+    // no host is asked who it is now, so every approval is unverified and none
+    // is ended for a change nobody looked at.
+    let listed = w
+        .service
+        .approval_list(None)
+        .map_err(|e| e.message().to_string());
+    let log = w.log();
+    assert_eq!(
+        log.len(),
+        seen,
+        "the approvals list ran ssh: {:?}",
+        &log[seen.min(log.len())..]
+    );
+    let listed = listed.expect("the approvals list answers off platform");
+    assert!(
+        listed.approvals.iter().all(|a| a.status == "unverified") && listed.ended.is_empty(),
+        "{listed:?}"
     );
     assert_eq!(
         w.asked().len(),
@@ -1386,6 +1400,16 @@ fn a_platform_without_remote_runners_refuses_every_runner_entry_point_by_name() 
     assert_eq!(w.session_state(live), Some(SessionState::Active));
     assert_eq!(w.session_state(pending), Some(SessionState::StopPending));
     assert!(w.is_live("mini", live) && w.is_live("mini", pending));
+    let listed = w.service.approval_list(None).unwrap();
+    assert_eq!(listed.approvals.len(), 1, "{listed:?}");
+
+    // Exempt, like teardown: revoking only narrows access, and needs no host.
+    let seen = w.log().len();
+    w.service
+        .approval_revoke(&approval)
+        .expect("revoking an approval answers off platform");
+    assert!(w.service.approval_list(None).unwrap().approvals.is_empty());
+    assert_eq!(w.log().len(), seen, "revoking ran ssh");
 }
 
 #[test]
