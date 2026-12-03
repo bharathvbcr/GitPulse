@@ -58,9 +58,13 @@ fn dispatch_preserves_order_thread_affinity_and_closed_channel_errors() {
 
     let (tx, rx) = async_channel::unbounded();
     tx.try_send("queued").unwrap();
-    let source = main_context_channel::attach(&context, rx, |_| panic!("cancelled source dispatched"));
+    let source =
+        main_context_channel::attach(&context, rx, |_| panic!("cancelled source dispatched"));
     drop(source);
-    assert_eq!(tx.try_send("after drop").unwrap_err().into_inner(), "after drop");
+    assert_eq!(
+        tx.try_send("after drop").unwrap_err().into_inner(),
+        "after drop"
+    );
     context.iteration(false);
 }
 

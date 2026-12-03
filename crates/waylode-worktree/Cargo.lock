@@ -6981,6 +6981,7 @@ dependencies = [
  "url",
  "vt100",
  "waylode-protocol",
+ "windows-sys 0.61.2",
  "wry",
  "zeroize",
 ]
