@@ -5692,7 +5692,13 @@ pub fn usage() -> String {
          \x20      waylode-hook --version | --help\n\n\
          Subcommands:\n",
     );
-    for name in SUBCOMMANDS.iter().chain(&BINARY_MODES) {
+    // The lease wrapper is unix-only (`maybe_run` is compiled out elsewhere), so
+    // it is listed only where `waylode-hook lease` works. `identity()` still
+    // advertises it everywhere, as it always has.
+    for name in SUBCOMMANDS
+        .iter()
+        .chain(BINARY_MODES.iter().filter(|_| cfg!(unix)))
+    {
         text.push_str(&format!("  {name:<18} {}\n", summary(name)));
     }
     text
@@ -13191,7 +13197,10 @@ done
     #[test]
     fn usage_lists_every_subcommand_and_mode_with_a_description() {
         let text = usage();
-        for name in SUBCOMMANDS.iter().chain(&BINARY_MODES) {
+        for name in SUBCOMMANDS
+            .iter()
+            .chain(BINARY_MODES.iter().filter(|_| cfg!(unix)))
+        {
             let line = text
                 .lines()
                 .find(|line| line.trim_start().starts_with(name))
@@ -13200,6 +13209,11 @@ done
             assert!(line.contains(summary(name)), "{line}");
         }
         assert!(text.contains("--version"));
+        assert_eq!(
+            text.contains("lease"),
+            cfg!(unix),
+            "lease is listed only where it works"
+        );
         assert!(serde_json::from_str::<serde_json::Value>(text.trim()).is_err());
     }
 
