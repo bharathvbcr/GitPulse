@@ -805,14 +805,33 @@ pub trait LockedSpawn {
 
 /// `Command::spawn` under the lock, with the creation flags exactly as the
 /// caller left them. `spawn_locked` is this after `sys::hide_console`; a
-/// caller that builds its own Windows flags word (`spawn_outliving`) spawns
-/// here, because `hide_console` would replace it.
+/// caller that builds its own Windows flags word spawns through
+/// [`spawn_locked_with_flags`], because `hide_console` would replace it.
 #[allow(clippy::disallowed_methods)]
 fn spawn_under_lock(cmd: &mut Command) -> io::Result<Child> {
     with_inheritance_lock(|| cmd.spawn())
 }
 
+/// [`LockedSpawn::spawn_locked`] for a caller with creation flags of its own
+/// (`CREATE_BREAKAWAY_FROM_JOB`, `DETACHED_PROCESS`): spawns `cmd` under the
+/// lock with `flags` plus the seam's console flag.
+///
+/// `spawn_locked` owns the whole flags word (`std` has no getter, so the seam
+/// cannot read back what a caller set and `creation_flags` replaces it), and
+/// a `creation_flags` call before it is silently discarded. This is the one
+/// place a caller's flags and `sys::console_flags` are composed; the flags
+/// stay on `cmd` afterwards, like any `creation_flags` call.
+#[cfg(windows)]
+pub fn spawn_locked_with_flags(cmd: &mut Command, flags: u32) -> io::Result<Child> {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(flags | sys::console_flags());
+    spawn_under_lock(cmd)
+}
+
 impl LockedSpawn for Command {
+    /// Owns the creation flags on Windows: they are reset to the console flag
+    /// alone, so a caller with flags of its own uses
+    /// [`spawn_locked_with_flags`] instead.
     fn spawn_locked(&mut self) -> io::Result<Child> {
         sys::hide_console(self);
         spawn_under_lock(self)
@@ -2717,7 +2736,7 @@ mod sys {
     /// The creation flags that keep a console child from opening a window:
     /// `CREATE_NO_WINDOW` for a process that has no console, nothing for one
     /// that has. See [`hide_console`].
-    fn console_flags() -> u32 {
+    pub(super) fn console_flags() -> u32 {
         if has_console() {
             0
         } else {
@@ -2772,8 +2791,8 @@ mod sys {
     /// it would replace flags a caller had set. The seam's own flags
     /// (`CREATE_SUSPENDED` in [`prepare`], `CREATE_BREAKAWAY_FROM_JOB` in
     /// [`spawn_outliving`]) are therefore built from [`console_flags`] in the
-    /// same call, and a caller that needs flags of its own must add the
-    /// console flag itself.
+    /// same call, and a caller that needs flags of its own spawns through
+    /// [`spawn_locked_with_flags`], which adds the console flag to them.
     pub(super) fn hide_console(cmd: &mut Command) {
         cmd.creation_flags(console_flags());
     }
@@ -2857,16 +2876,14 @@ mod sys {
     /// job this process is in; a job that forbids breakaway refuses the spawn
     /// with access denied, and the child is then started inside it.
     pub(super) fn spawn_outliving(cmd: &mut Command) -> io::Result<Child> {
-        cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB | console_flags());
-        match super::spawn_under_lock(cmd) {
+        match super::spawn_locked_with_flags(cmd, CREATE_BREAKAWAY_FROM_JOB) {
             Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
                 log::warn!(
                     target: "procguard",
                     "this process is in a job that forbids breakaway ({error}); starting the \
                      detached child inside it, so it ends when that job does"
                 );
-                cmd.creation_flags(console_flags());
-                super::spawn_under_lock(cmd)
+                super::spawn_locked_with_flags(cmd, 0)
             }
             spawned => spawned,
         }

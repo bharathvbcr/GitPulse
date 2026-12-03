@@ -24,7 +24,6 @@ mod hermetic_env;
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -314,11 +313,13 @@ fn role_child() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if behaviour == "breakaway" {
+    let started = if behaviour == "breakaway" {
         // What a launcher that means to outlive its parent's job asks for.
-        grandchild.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
-    }
-    let grandchild = match grandchild.spawn_locked() {
+        procguard::spawn_locked_with_flags(&mut grandchild, CREATE_BREAKAWAY_FROM_JOB)
+    } else {
+        grandchild.spawn_locked()
+    };
+    let grandchild = match started {
         Ok(grandchild) => grandchild,
         Err(error) => {
             publish(
@@ -542,8 +543,8 @@ fn role_pty_child() {
     let mut detached = role("role_sleeper");
     quiet(&mut detached);
     // No console at all: what a GUI program, or a tool that detaches, has.
-    detached.creation_flags(DETACHED_PROCESS);
-    match (attached.spawn_locked(), detached.spawn_locked()) {
+    let detached = procguard::spawn_locked_with_flags(&mut detached, DETACHED_PROCESS);
+    match (attached.spawn_locked(), detached) {
         (Ok(attached), Ok(detached)) => publish(
             &dir,
             "pty-pids",
@@ -673,13 +674,11 @@ fn a_descendant_that_asks_to_break_away_survives() {
 fn a_child_that_cannot_join_a_job_still_runs_and_is_reported_uncontained() {
     let fixture = Fixture::new();
     let mut command = fixture.helper("role_owner", "ui-jailed", "hold");
-    command.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
-    let owner = match command.spawn_locked() {
+    let owner = match procguard::spawn_locked_with_flags(&mut command, CREATE_BREAKAWAY_FROM_JOB) {
         Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
             // The runner's job forbids breakaway; the helper will say whether
             // it could build the precondition from inside it.
-            command.creation_flags(0);
-            command.spawn_locked()
+            procguard::spawn_locked_with_flags(&mut command, 0)
         }
         started => started,
     }

@@ -786,10 +786,11 @@ fn creation_flags_are_set_only_by_procguard() {
     const SETTERS: &[(&str, usize, &str)] = &[
         (
             "src/procguard/mod.rs",
-            4,
+            3,
             "the seam: `hide_console` (CREATE_NO_WINDOW when there is no console), `prepare`'s \
-             owned-child word (that | CREATE_SUSPENDED), and `spawn_detached`'s breakaway word \
-             (that | CREATE_BREAKAWAY_FROM_JOB) with its retry without the breakaway",
+             owned-child word (that | CREATE_SUSPENDED), and `spawn_locked_with_flags`, the one \
+             place a caller's own flags (`spawn_outliving`'s CREATE_BREAKAWAY_FROM_JOB and its \
+             retry without it, a test's DETACHED_PROCESS) are composed with the console flag",
         ),
         (
             "src/runner/transport/mod.rs",
@@ -832,7 +833,8 @@ fn creation_flags_are_set_only_by_procguard() {
         found, expected,
         "a new `creation_flags` call: it replaces the flags the seam relies on. Spawn \
          through `procguard::spawn` or `procguard::LockedSpawn`, whose seams \
-         (`sys::hide_console`, `sys::prepare`) own the creation flags"
+         (`sys::hide_console`, `sys::prepare`) own the creation flags, or, to add \
+         flags of your own, through `procguard::spawn_locked_with_flags`"
     );
 }
 
