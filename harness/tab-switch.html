@@ -166,6 +166,9 @@
         cmd_list_worktrees: (a) => DATA[a.repoPath]?.worktrees ?? [],
         cmd_get_language_stats: () => langStats(),
         cmd_apple_intelligence_status: () => ({ compiled: false, state: "unsupported_os", reason: "not_compiled", detail: "Not in this build." }),
+        // The crash dialog's two mount-time reads: nothing pending, not in safe mode.
+        cmd_crash_report_pending: () => null,
+        cmd_crash_safe_mode_status: () => ({ active: false, reason: null }),
         cmd_commit: () => null,
         // The app-level interrupted-agents notice reads the session ledger on mount.
         cmd_terminal_session_ledger: () => ({ offers: [], reopenable_count: 0, unreadable_count: 0 }),

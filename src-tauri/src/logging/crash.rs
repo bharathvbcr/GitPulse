@@ -855,14 +855,12 @@ pub fn begin_session() {
         }
     }
     let (dir, session) = (armed.dir.clone(), armed.session_id.clone());
-    let spawned = std::thread::Builder::new()
-        .name("crash-uptime".to_string())
-        .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(CLEAN_UPTIME_SECS));
-            if let Err(error) = mark_launch_clean_in(&dir, &session) {
-                log::warn!(target: "crash", "could not record a lasting launch: {error}");
-            }
-        });
+    let spawned = crate::supervisor::spawn_once("crash-uptime", "crash uptime check", move || {
+        std::thread::sleep(std::time::Duration::from_secs(CLEAN_UPTIME_SECS));
+        if let Err(error) = mark_launch_clean_in(&dir, &session) {
+            log::warn!(target: "crash", "could not record a lasting launch: {error}");
+        }
+    });
     if let Err(error) = spawned {
         log::warn!(target: "crash", "could not start the uptime check: {error}");
     }
@@ -2615,7 +2613,7 @@ mod tests {
         let mut m = marker(CrashKind::Panic, "1-1", &huge, "a.rs:1:1");
         m = m.sanitized();
         assert!(m.message.len() <= MAX_MESSAGE_BYTES);
-        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(30)));
         assert_eq!(prefix_for_redaction("short", 10), "short");
         assert_eq!(
             prefix_for_redaction(&"y".repeat(100), 1),

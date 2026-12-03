@@ -19,15 +19,7 @@ fn main() {
 fn emit_build_id() {
     println!("cargo:rerun-if-env-changed=WAYLODE_BUILD_ID");
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown-target".to_string());
-    let git = |args: &[&str]| -> Option<String> {
-        // A build script is its own single-threaded process, which cannot link
-        // the crate it builds and has no other thread to inherit a pipe from.
-        #[allow(clippy::disallowed_methods)]
-        let out = std::process::Command::new("git").args(args).output().ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
+    let git = |args: &[&str]| tool_output("git", args);
     // The files git moves when the commit or the index changes, so the id is
     // recomputed after a commit or an edit without a clean rebuild.
     for name in ["HEAD", "index"] {
@@ -277,18 +269,24 @@ fn compile_apple_intelligence() {
     println!("cargo:rustc-cfg=apple_intelligence");
 }
 
-/// One `xcrun` lookup, or None when the toolchain cannot answer.
-fn xcrun(args: &[&str]) -> Option<String> {
+/// Runs a build-host tool and returns its trimmed stdout, or None when it
+/// cannot be started, exits non-zero or prints non-UTF-8. The one place this
+/// script captures a child's output (the other spawn is the swiftc compile).
+fn tool_output(program: &str, args: &[&str]) -> Option<String> {
     // A build script is its own single-threaded process, which cannot link
     // the crate it builds and has no other thread to inherit a pipe from.
     #[allow(clippy::disallowed_methods)]
-    let output = std::process::Command::new("xcrun")
+    let output = std::process::Command::new(program)
         .args(args)
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    (!value.is_empty()).then_some(value)
+    Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
+}
+
+/// One `xcrun` lookup, or None when the toolchain cannot answer.
+fn xcrun(args: &[&str]) -> Option<String> {
+    tool_output("xcrun", args).filter(|value| !value.is_empty())
 }

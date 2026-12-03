@@ -1849,19 +1849,18 @@ mod tests {
         );
 
         let mut ours = None;
-        for attempt in 0..50 {
+        // The hook is process-wide, so another test's panic can replace ours
+        // between the arm and the read; each attempt is a fresh arm, retried
+        // until the marker is the one this panic wrote.
+        crate::test_support::wait_until(std::time::Duration::from_secs(10), || {
             let dir = tempfile::tempdir().expect("tempdir");
             crash::arm_for_tests(dir.path().to_path_buf(), "4242-1");
             let _ = std::panic::catch_unwind(|| panic!("armed-probe-7c1e"));
             crash::disarm_for_tests();
-            if let Some(marker) = crash::current_for_tests(dir.path()) {
-                if marker.message == "armed-probe-7c1e" {
-                    ours = Some(marker);
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20 * (attempt % 5 + 1)));
-        }
+            ours = crash::current_for_tests(dir.path())
+                .filter(|marker| marker.message == "armed-probe-7c1e");
+            ours.is_some()
+        });
         std::panic::set_hook(original);
 
         let marker = ours.expect("the armed hook never wrote its own panic's marker");

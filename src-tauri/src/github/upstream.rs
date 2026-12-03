@@ -454,7 +454,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.message().contains("timed out"), "{}", error.message());
-        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(20)));
         let pid: u32 = std::fs::read_to_string(&pidfile)
             .unwrap()
             .trim()
