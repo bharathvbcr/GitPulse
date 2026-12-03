@@ -597,6 +597,14 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
         "the definition: `run_captured` with the child marked as a person's",
     ),
     (
+        "src/engine/process/no_window.rs",
+        "tokio::process::Command",
+        2,
+        Outside::Definition,
+        "the signatures of `apply_no_window_tokio` (Windows and elsewhere), which spawn \
+         nothing; no production code builds a tokio command today",
+    ),
+    (
         "src/harness/hosted.rs",
         ".spawn_locked(",
         1,
@@ -662,6 +670,10 @@ const OUTSIDE_TOKENS: &[&str] = &[
     ".spawn_locked(",
     ".output_locked(",
     ".status_locked(",
+    // `clippy.toml` bans the `std` spawn methods only, so a tokio child would
+    // reach neither the ban nor the seam. None exists; naming the type keeps
+    // the first one from arriving unclassified.
+    "tokio::process::Command",
 ];
 
 #[test]
