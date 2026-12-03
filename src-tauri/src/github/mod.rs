@@ -1,7 +1,8 @@
 use crate::analyzer::deps::severity_rank;
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::process::{
-    capture_command, classify_tool_probe, run_command_in, CapturedOutput, RunError, ToolProbe,
+    capture_command, classify_tool_probe, run_command_in, run_command_in_env, CapturedOutput,
+    RunError, ToolProbe,
 };
 use crate::ipc_error::CommandError;
 pub mod actions;
@@ -2369,6 +2370,52 @@ pub fn create_issue(
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
+/// The one repository a crash report may be posted to: the project's own
+/// tracker, fixed at compile time. Nothing the user types or the webview sends
+/// can change it; `create_upstream_issue` takes a title and a body and no slug.
+const UPSTREAM_SLUG: &str = "bharathvbcr/GitPulse";
+
+pub(crate) fn upstream_repo() -> GitHubRepoRef {
+    let (owner, name) = UPSTREAM_SLUG.split_once('/').unwrap_or((UPSTREAM_SLUG, ""));
+    GitHubRepoRef {
+        host: "github.com".to_string(),
+        owner: owner.to_string(),
+        name: name.to_string(),
+    }
+}
+
+/// Creates an issue on [`upstream_repo`] as the user's own signed-in `gh`.
+///
+/// Security impact: this is the one issue-creation route with no repository
+/// checkout behind it, so there is no repository trust to judge and
+/// `guard(&repo_path, …)` has no repo to guard. What stands in for the gate is
+/// (1) the slug is the compile-time constant above and is passed through the
+/// same `issue_create_argv` builder as every other issue, (2) `GH_HOST` is pinned
+/// to github.com so an ambient host cannot redirect the post, (3) the payload
+/// goes through `validate_issue_payload` like any issue and carries no
+/// labels, (4) the only caller, `cmd_crash_report_post`, runs on an explicit
+/// click after the dialog showed the exact title and body, and only while a
+/// crash with that signature is pending. The post is made with the user's own
+/// `gh` credentials; the app embeds and reads no token. The child runs in the
+/// temp directory so no repository's git config is involved.
+pub fn create_upstream_issue(title: &str, body: &str) -> Result<String, CommandError> {
+    validate_issue_payload(title, body, &[])?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let args = issue_create_argv(&upstream_repo(), title, body, &[]);
+    let refs: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let stdout = run_command_in_env(
+        "gh",
+        &refs,
+        Duration::from_secs(90),
+        Some(&std::env::temp_dir()),
+        &[("GH_HOST", "github.com")],
+    )
+    .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GhMutationOutcome {
     Applied(IssueDetail),
@@ -4445,6 +4492,41 @@ mod tests {
         }]);
         let (issues, _) = parse_issue_list(issue_list.to_string().as_bytes(), 50).unwrap();
         assert_eq!(issues[0].title, "Issue list");
+    }
+
+    /// The crash-report route has no checkout to read a remote from, so its
+    /// repository is a constant. It must be the project's own tracker (the one
+    /// Cargo.toml names), always github.com, and the argv it renders must carry
+    /// exactly that repository and no labels.
+    #[test]
+    fn upstream_issue_target_is_the_constant_project_tracker() {
+        let upstream = upstream_repo();
+        assert_eq!(
+            upstream.html_url(),
+            env!("CARGO_PKG_REPOSITORY"),
+            "the crash-report slug must be the repository Cargo.toml declares"
+        );
+        let argv = issue_create_argv(&upstream, "Crash", "Body", &[]);
+        assert_eq!(
+            argv,
+            vec![
+                "gh",
+                "issue",
+                "create",
+                "--title",
+                "Crash",
+                "--body",
+                "Body",
+                "--repo",
+                "bharathvbcr/GitPulse"
+            ]
+        );
+        assert!(
+            create_upstream_issue("", "Body").is_err()
+                && create_upstream_issue("multi\nline", "Body").is_err()
+                && create_upstream_issue("Crash", "bad \u{0} body").is_err(),
+            "the upstream route validates like every other issue before gh runs"
+        );
     }
 
     /// Both gated executors render their line from one shared builder that

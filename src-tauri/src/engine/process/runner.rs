@@ -103,7 +103,18 @@ pub fn run_command_in(
     timeout: Duration,
     cwd: Option<&Path>,
 ) -> Result<Vec<u8>, CommandError> {
-    let output = capture_command(program, args, cwd, timeout, &[])?;
+    run_command_in_env(program, args, timeout, cwd, &[])
+}
+
+/// [`run_command_in`] with extra environment variables for the child.
+pub fn run_command_in_env(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    cwd: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> Result<Vec<u8>, CommandError> {
+    let output = capture_command(program, args, cwd, timeout, extra_env)?;
     if output.success {
         return Ok(output.stdout);
     }
