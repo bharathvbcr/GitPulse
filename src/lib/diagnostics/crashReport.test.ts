@@ -446,6 +446,12 @@ describe("recovered panics and blocked posts", () => {
     expect(postBlockedReason(marker({ build_id: "0123456789ab-dirty-aarch64" }))).toMatch(/uncommitted/);
     expect(postBlockedReason(marker())).toBeNull();
   });
+
+  it("a build that does not know its own commit cannot post either", () => {
+    for (const build_id of ["unknown", "unknown-aarch64-apple-darwin", "", "  "]) {
+      expect(postBlockedReason(marker({ build_id })), JSON.stringify(build_id)).toMatch(/own commit/);
+    }
+  });
 });
 
 describe("closing never depends on bookkeeping", () => {

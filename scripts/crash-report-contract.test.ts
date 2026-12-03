@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { filesUnder } from "../src/lib/stores/sourceScan";
+import { outgoingText, type CrashMarker, type CrashReportView } from "../src/lib/diagnostics/crashReport";
 
 /**
  * Where the crash report's Rust hooks sit, pinned as source text.
@@ -88,5 +89,20 @@ describe("crash marker writers", () => {
   it("a terminated web content process leaves a marker unless it was already suppressed", () => {
     const handler = bodyOf(read("src-tauri/src/desktop/webcrash.rs"), "pub fn on_terminated");
     expect(handler).toContain("crate::logging::crash::record_web_content(");
+  });
+});
+describe("the report body both sides handle", () => {
+  it("the frontend leaves the shared fixture exactly as the Rust gate expects it", () => {
+    const id = "0123456789abcdef0123456789abcdef";
+    const sig = "c103b7e27fb93ffb";
+    const fixture = read("src-tauri/src/logging/crash_report_body.fixture.txt")
+      .replace("{{ID}}", id)
+      .replace("{{SIG}}", sig);
+    const marker = { build: "release", build_id: "0123456789ab-aarch64-apple-darwin" } as CrashMarker;
+    const view = { marker, signature: sig, report_id: id, home_dir: "/Users/ann" } as CrashReportView;
+    // Redaction, sanitising, footer handling: nothing changes in a body that
+    // is already what the frontend sends, and the Rust test asserts the same
+    // text passes its secret check unchanged.
+    expect(outgoingText(view, fixture)).toBe(fixture);
   });
 });

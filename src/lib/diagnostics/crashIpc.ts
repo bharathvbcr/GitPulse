@@ -32,7 +32,7 @@ export const crashDeps: CrashDeps = {
   comment: (args) => invoke<string>(CRASH_COMMENT_COMMAND, args),
   bundle: (args) => invoke<CrashBundle>(CRASH_BUNDLE_COMMAND, args),
   safeMode: () => invoke<SafeModeStatus>(CRASH_SAFE_MODE_COMMAND),
-  clearSafeMode: () => invoke<void>(CRASH_SAFE_MODE_CLEAR_COMMAND),
+  clearSafeMode: () => invoke<SafeModeStatus>(CRASH_SAFE_MODE_CLEAR_COMMAND),
   copy: copyText,
   open: openExternal,
 };

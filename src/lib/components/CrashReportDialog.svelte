@@ -217,7 +217,14 @@
 
   async function startNormally() {
     try {
-      await deps.clearSafeMode();
+      const after = await deps.clearSafeMode();
+      if (after.active) {
+        // Safe mode the person asked for (a flag or WAYLODE_SAFE_MODE) is not
+        // this button's to end; the backend left it on and says why.
+        safeMode = after;
+        toastStore.info(after.reason ?? "Safe mode was requested at launch and stays on until Waylode is restarted without it.");
+        return;
+      }
       await modStore.setSafeMode(false);
       safeMode = { active: false, reason: null };
       toastStore.info("Safe mode is off. Restart Waylode to bring back everything that was skipped.");

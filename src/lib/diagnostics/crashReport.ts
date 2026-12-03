@@ -222,6 +222,10 @@ export function postBlockedReason(marker: Pick<CrashMarker, "build" | "build_id"
   if (marker.build_id.includes("-dirty")) {
     return "That crash is from a build with uncommitted changes, which does not post reports.";
   }
+  const id = marker.build_id.trim();
+  if (id === "" || id.startsWith("unknown")) {
+    return "That crash is from a build that does not know its own commit, which does not post reports.";
+  }
   return null;
 }
 
@@ -470,7 +474,8 @@ export interface CrashDeps {
   comment: (args: { signature: string; issueNumber: number; body: string }) => Promise<string>;
   bundle: (args: { signature: string }) => Promise<CrashBundle>;
   safeMode: () => Promise<SafeModeStatus>;
-  clearSafeMode: () => Promise<void>;
+  /** Leaves a crash-loop safe mode; says whether safe mode the person asked for is still on. */
+  clearSafeMode: () => Promise<SafeModeStatus>;
   copy: (text: string) => Promise<boolean>;
   open: (url: string) => Promise<void>;
 }
