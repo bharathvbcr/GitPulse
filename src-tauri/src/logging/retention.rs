@@ -561,25 +561,7 @@ pub(crate) fn scrub_home_dir(text: &str, home: &str) -> String {
     let home = home.trim().trim_end_matches(['/', '\\']);
     let mut scrubbed = text.to_string();
     if home.len() >= 2 {
-        let windows = home.chars().nth(1) == Some(':') || home.contains('\\');
-        let forward = home.replace('\\', "/");
-        let back = home.replace('/', "\\");
-        let doubled = back.replace('\\', "\\\\");
-        let mut seen: Vec<&str> = Vec::new();
-        for variant in [home, forward.as_str(), back.as_str(), doubled.as_str()] {
-            if seen.contains(&variant) {
-                continue;
-            }
-            seen.push(variant);
-            // No look-ahead in this engine: take the next character if it
-            // continues a name, and leave such a match alone.
-            let pattern = format!("{}([A-Za-z0-9_-])?", regex::escape(variant));
-            let Ok(re) = regex::RegexBuilder::new(&pattern)
-                .case_insensitive(windows)
-                .build()
-            else {
-                continue;
-            };
+        for re in home_patterns(home).iter() {
             scrubbed = re
                 .replace_all(&scrubbed, |caps: &regex::Captures<'_>| {
                     if caps.get(1).is_some() {
@@ -592,6 +574,92 @@ pub(crate) fn scrub_home_dir(text: &str, home: &str) -> String {
         }
     }
     GENERIC_HOME.replace_all(&scrubbed, "~").into_owned()
+}
+
+type HomePatterns = std::sync::Arc<Vec<regex::Regex>>;
+
+/// The patterns for one home directory, compiled once and reused: the home does
+/// not change while the process runs, and the crash path scrubs several fields.
+fn home_patterns(home: &str) -> HomePatterns {
+    static CACHE: Mutex<Option<(String, HomePatterns)>> = Mutex::new(None);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((cached_for, patterns)) = cache.as_ref() {
+        if cached_for == home {
+            return patterns.clone();
+        }
+    }
+    let windows = home.chars().nth(1) == Some(':') || home.contains('\\');
+    let forward = home.replace('\\', "/");
+    let back = home.replace('/', "\\");
+    let doubled = back.replace('\\', "\\\\");
+    let mut seen: Vec<&str> = Vec::new();
+    let mut compiled = Vec::new();
+    for variant in [home, forward.as_str(), back.as_str(), doubled.as_str()] {
+        if seen.contains(&variant) {
+            continue;
+        }
+        seen.push(variant);
+        // No look-ahead in this engine: take the next character if it
+        // continues a name, and leave such a match alone.
+        let pattern = format!("{}([A-Za-z0-9_-])?", regex::escape(variant));
+        if let Ok(re) = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(windows)
+            .build()
+        {
+            compiled.push(re);
+        }
+    }
+    let patterns = std::sync::Arc::new(compiled);
+    *cache = Some((home.to_string(), patterns.clone()));
+    patterns
+}
+
+/// How many diagnostics bundles the crash folder keeps, and for how long.
+pub(crate) const CRASH_BUNDLES_KEPT: usize = 3;
+pub(crate) const CRASH_BUNDLE_MAX_AGE_SECS: u64 = 14 * DAY_SECS;
+
+/// Removes `diagnostics-*.zip` files from the crash folder: all but the newest
+/// `keep`, and any older than `max_age_secs`. Only regular files with those
+/// names are candidates (judged by `symlink_metadata`, so a link is not). Returns
+/// what could not be removed.
+pub(crate) fn prune_crash_bundles(
+    dir: &Path,
+    now_secs: u64,
+    keep: usize,
+    max_age_secs: u64,
+) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut bundles: Vec<(u64, String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("diagnostics-") && name.ends_with(".zip")) {
+                return None;
+            }
+            let metadata = fs::symlink_metadata(entry.path()).ok()?;
+            metadata
+                .is_file()
+                .then(|| (modified_secs(&metadata), name, entry.path()))
+        })
+        .take(MAX_LISTED_FILES)
+        .collect();
+    // Newest first; the name breaks ties so the order is stable.
+    bundles.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+    let mut errors = Vec::new();
+    for (index, (modified, name, path)) in bundles.into_iter().enumerate() {
+        if index >= keep || now_secs.saturating_sub(modified) > max_age_secs {
+            if let Err(error) = fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(format!("{name}: {error}"));
+                }
+            }
+        }
+    }
+    errors
 }
 
 pub(super) fn home_dir() -> String {
@@ -1072,5 +1140,88 @@ mod tests {
             "/Users/mellow/logs"
         );
         assert_eq!(display_dir(Path::new("/var/log"), ""), "/var/log");
+    }
+
+    fn bundle(dir: &Path, name: &str, age_secs: u64, now: u64) {
+        let path = dir.join(name);
+        fs::write(&path, b"zip").unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(
+            std::time::UNIX_EPOCH + Duration::from_secs(now.saturating_sub(age_secs)),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn crash_bundles_keep_the_newest_three_and_nothing_older_than_two_weeks() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 100 * DAY_SECS;
+        for (name, age) in [
+            ("diagnostics-a.zip", 60),
+            ("diagnostics-b.zip", 120),
+            ("diagnostics-c.zip", 180),
+            ("diagnostics-d.zip", 240),
+            ("diagnostics-e.zip", 15 * DAY_SECS),
+        ] {
+            bundle(dir.path(), name, age, now);
+        }
+        // Not bundles: another file, and a link named like one.
+        fs::write(dir.path().join("pending.json"), b"{}").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("pending.json", dir.path().join("diagnostics-link.zip"))
+            .unwrap();
+        let errors = prune_crash_bundles(
+            dir.path(),
+            now,
+            CRASH_BUNDLES_KEPT,
+            CRASH_BUNDLE_MAX_AGE_SECS,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut left: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let mut expected = vec![
+            "diagnostics-a.zip",
+            "diagnostics-b.zip",
+            "diagnostics-c.zip",
+            "pending.json",
+        ];
+        #[cfg(unix)]
+        expected.insert(3, "diagnostics-link.zip");
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn an_old_bundle_goes_even_when_fewer_than_three_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 100 * DAY_SECS;
+        bundle(dir.path(), "diagnostics-new.zip", 60, now);
+        bundle(dir.path(), "diagnostics-old.zip", 20 * DAY_SECS, now);
+        prune_crash_bundles(
+            dir.path(),
+            now,
+            CRASH_BUNDLES_KEPT,
+            CRASH_BUNDLE_MAX_AGE_SECS,
+        );
+        assert!(dir.path().join("diagnostics-new.zip").exists());
+        assert!(!dir.path().join("diagnostics-old.zip").exists());
+        assert!(prune_crash_bundles(Path::new("/nonexistent/crash"), now, 3, 1).is_empty());
+    }
+
+    #[test]
+    fn the_home_patterns_are_compiled_once_per_home_and_switch_when_it_changes() {
+        for _ in 0..3 {
+            assert_eq!(scrub_home_dir("/data/ann/x", "/data/ann"), "~/x");
+        }
+        assert_eq!(
+            scrub_home_dir("/data/bob/x /data/ann/x", "/data/bob"),
+            "~/x /data/ann/x"
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &home_patterns("/data/bob"),
+            &home_patterns("/data/bob")
+        ));
     }
 }

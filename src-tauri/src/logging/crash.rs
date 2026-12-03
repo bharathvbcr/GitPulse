@@ -28,7 +28,7 @@ use crate::github::upstream::{
     comment_with, create_issue_with, identity_with, search_with, GhRun, IssueHit,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -161,7 +161,7 @@ impl CrashMarker {
     fn sanitized(mut self) -> Self {
         let home = super::retention::home_dir();
         let clean = |text: &str, max: usize| {
-            let redacted = crate::ledger::redact::text(text);
+            let redacted = crate::ledger::redact::text(prefix_for_redaction(text, max));
             super::bound_utf8(&super::retention::scrub_home_dir(&redacted, &home), max)
         };
         self.session_id = super::bound_utf8(&self.session_id, MAX_FIELD_BYTES);
@@ -178,6 +178,22 @@ impl CrashMarker {
             *frame = clean(frame.trim_end(), MAX_FRAME_BYTES);
         }
         self
+    }
+}
+
+/// The part of a field worth redacting: at most eight times its final budget,
+/// cut back to a whitespace boundary so a token is never cut in two (half a
+/// credential would not match any pattern and would survive). The panic hook
+/// runs this per field, so a hostile multi-megabyte message costs bounded work.
+fn prefix_for_redaction(text: &str, max_bytes: usize) -> &str {
+    let limit = max_bytes.saturating_mul(8);
+    if text.len() <= limit {
+        return text;
+    }
+    let head = &text[..text.floor_char_boundary(limit)];
+    match head.rfind(char::is_whitespace) {
+        Some(end) => &head[..end],
+        None => "",
     }
 }
 
@@ -548,6 +564,28 @@ fn record_launch(dir: &Path, session_id: &str, now: u64) -> Result<bool, String>
     Ok(looping)
 }
 
+/// Records the launch of a session that crashed before it recorded itself, from
+/// its marker. A launch already on the list is left as it is.
+fn backfill_launch(dir: &Path, marker: &CrashMarker) -> Result<(), String> {
+    let mut list: Launches = load_state(dir, LAUNCHES_FILE);
+    if list
+        .launches
+        .iter()
+        .any(|l| l.session_id == marker.session_id)
+    {
+        return Ok(());
+    }
+    list.launches.push(LaunchEntry {
+        session_id: marker.session_id.clone(),
+        at: marker.at_secs,
+        clean: false,
+    });
+    list.launches.sort_by_key(|l| l.at);
+    let excess = list.launches.len().saturating_sub(MAX_LAUNCHES);
+    list.launches.drain(..excess);
+    save_state(dir, LAUNCHES_FILE, &list)
+}
+
 fn mark_launch_clean_in(dir: &Path, session_id: &str) -> Result<(), String> {
     let mut list: Launches = load_state(dir, LAUNCHES_FILE);
     let mut changed = false;
@@ -606,12 +644,22 @@ fn begin_session_in(dir: &Path, session_id: &str, now_secs: u64) -> Result<Launc
         };
         (read(CURRENT_FILE), read(SESSION_FILE), read(MARKER_FILE))
     };
+    // A panic is "recovered" only on the evidence that the session went on to
+    // end well: its launch is on record as clean. A session that never reached
+    // `begin_session` has no launch at all, so a panic before that point (plugin
+    // setup, migration) is fatal, whatever else is on disk.
+    let known: Launches = load_state(dir, LAUNCHES_FILE);
+    let ended_cleanly = |id: &str| known.launches.iter().any(|l| l.session_id == id && l.clean);
     let candidate = match (current, sentinel) {
         (Some(mut marker), None) => {
-            marker.recovered = true;
+            marker.recovered = ended_cleanly(&marker.session_id);
             Some(marker)
         }
-        (Some(mut marker), Some(sentinel)) if marker.session_id == sentinel.session_id => {
+        (Some(mut marker), Some(sentinel))
+            if marker.session_id == sentinel.session_id || !ended_cleanly(&marker.session_id) =>
+        {
+            // The session that wrote it was still running (or never got as far
+            // as writing a sentinel) when it ended: a real crash, never stale.
             marker.recovered = false;
             Some(marker)
         }
@@ -630,6 +678,13 @@ fn begin_session_in(dir: &Path, session_id: &str, now_secs: u64) -> Result<Launc
     if let Some(marker) = &candidate {
         store(dir, MARKER_FILE, marker)?;
         remove(dir, CURRENT_FILE)?;
+        if !marker.recovered {
+            // A launch that died before it could record itself still counts
+            // toward a crash loop.
+            if let Err(error) = backfill_launch(dir, marker) {
+                notes.push(format!("the launch list: {error}"));
+            }
+        }
     }
     let safe_mode = match record_launch(dir, session_id, now_secs) {
         Ok(looping) => looping,
@@ -673,7 +728,14 @@ fn clean_exit_in(dir: &Path, session_id: &str) -> Result<(), String> {
 /// session is already there. Equal rank replaces only when `replace_equal`.
 fn record_in(dir: &Path, marker: &CrashMarker, replace_equal: bool) -> Result<(), String> {
     if let Loaded::Present(existing) = load(dir, CURRENT_FILE) {
-        if existing.session_id == marker.session_id {
+        if existing.session_id != marker.session_id {
+            // A marker no launch ever promoted: its session died before it
+            // recorded itself and this one is about to overwrite the only trace.
+            // Keep the fact of that launch for the crash-loop count.
+            if let Err(error) = backfill_launch(dir, &existing) {
+                log::warn!(target: "crash", "could not keep an earlier launch: {error}");
+            }
+        } else {
             let (old, new) = (existing.kind.rank(), marker.kind.rank());
             if old > new || (old == new && !replace_equal) {
                 return Ok(());
@@ -776,6 +838,7 @@ pub fn begin_session() {
                     previous.version
                 );
             }
+            prune_bundles(&armed.dir, armed.started);
             if launch.safe_mode {
                 SAFE_MODE.store(true, Ordering::SeqCst);
                 // Mods exist only in the app; the headless binaries never start a session.
@@ -802,6 +865,20 @@ pub fn begin_session() {
         });
     if let Err(error) = spawned {
         log::warn!(target: "crash", "could not start the uptime check: {error}");
+    }
+}
+
+/// Keeps the crash folder's diagnostics bundles to the newest few, and none older
+/// than two weeks (the retention rules live in `retention.rs`).
+fn prune_bundles(dir: &Path, now_secs: u64) {
+    let errors = super::retention::prune_crash_bundles(
+        dir,
+        now_secs,
+        super::retention::CRASH_BUNDLES_KEPT,
+        super::retention::CRASH_BUNDLE_MAX_AGE_SECS,
+    );
+    for error in errors {
+        log::warn!(target: "crash", "could not remove an old diagnostics bundle: {error}");
     }
 }
 
@@ -1042,8 +1119,17 @@ pub fn post_block_reason(marker: &CrashMarker) -> Option<String> {
     if marker.build == "debug" {
         return Some("That crash is from a debug build, which does not post reports.".to_string());
     }
-    marker.build_id.contains("-dirty").then(|| {
-        "That crash is from a build with uncommitted changes, which does not post reports."
+    if marker.build_id.contains("-dirty") {
+        return Some(
+            "That crash is from a build with uncommitted changes, which does not post reports."
+                .to_string(),
+        );
+    }
+    // A build that could not name its commit (no git at build time, or a
+    // marker from before build ids) names no code a maintainer can check out.
+    let id = marker.build_id.trim();
+    (id.is_empty() || id.starts_with("unknown")).then(|| {
+        "That crash is from a build that does not know its own commit, which does not post reports."
             .to_string()
     })
 }
@@ -1058,9 +1144,9 @@ struct Gated {
 
 /// The one gate every send goes through. The webview is not trusted to have
 /// done any of this: the crash must be a previous session's pending one with
-/// the signature shown, redaction is applied again to the exact text, a text
-/// that still looks like a credential is refused, and the report must carry
-/// its own id and signature lines (which make a retry findable and a
+/// the signature shown, the home folder is scrubbed from the exact text again,
+/// a text that looks like a credential is refused (not rewritten), and the
+/// report must carry its own id and signature lines (which make a retry findable and a
 /// duplicate recognisable).
 fn gate_in(
     dir: &Path,
@@ -1082,9 +1168,15 @@ fn gate_in(
     if let Some(reason) = post_block_reason(&marker) {
         return Err(reason);
     }
-    // Refused, not rewritten: the person confirmed this exact text, and a
-    // redaction the dialog's own pass missed means the two disagree about it.
-    if crate::ledger::redact::carries_secret(title) || crate::ledger::redact::carries_secret(body) {
+    // The home folder is scrubbed here again (the webview's own pass is not
+    // trusted), so what is sent never names the account. A credential is
+    // refused, not rewritten: the person confirmed this exact text, and a
+    // secret the dialog's redaction missed means the two disagree about it.
+    let home = super::retention::home_dir();
+    let title = super::retention::scrub_home_dir(title, &home);
+    let body = super::retention::scrub_home_dir(body, &home);
+    if crate::ledger::redact::carries_secret(&title) || crate::ledger::redact::carries_secret(&body)
+    {
         return Err(
             "the report still looks like it holds a credential, so it was not sent".to_string(),
         );
@@ -1099,8 +1191,8 @@ fn gate_in(
     }
     Ok(Gated {
         marker,
-        title: title.to_string(),
-        body: body.to_string(),
+        title,
+        body,
     })
 }
 
@@ -1189,7 +1281,33 @@ fn post_in(
     })
 }
 
-/// Adds a comment (the "+1") to an issue the duplicate search found.
+/// Issues each pending report's duplicate search returned, held here and not in
+/// the webview: a comment may go only to one of these.
+static OFFERED: Mutex<BTreeMap<String, BTreeSet<u64>>> = Mutex::new(BTreeMap::new());
+
+fn offer_issues(key: String, numbers: BTreeSet<u64>) {
+    let mut offered = OFFERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if numbers.is_empty() {
+        offered.remove(&key);
+    } else {
+        offered.insert(key, numbers);
+    }
+}
+
+fn was_offered(key: &str, number: u64) -> bool {
+    OFFERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .is_some_and(|numbers| numbers.contains(&number))
+}
+
+/// Adds a comment (the "+1") to an issue this report's own duplicate search
+/// returned. It goes through the same gate and in-flight guard as a post, and
+/// carries the report's id line; the marker is consumed once the comment is
+/// confirmed, so the same report cannot be added twice.
 fn comment_in(
     ctx: &SendCtx<'_>,
     signature_shown: &str,
@@ -1197,9 +1315,16 @@ fn comment_in(
     body: &str,
 ) -> Result<String, String> {
     let gated = gate_in(ctx.dir, ctx.session, signature_shown, "comment", body)?;
-    let _flight = InFlight::acquire(ctx.flight_key(&gated.marker))?;
+    let key = ctx.flight_key(&gated.marker);
+    let _flight = InFlight::acquire(key.clone())?;
+    if !was_offered(&key, number) {
+        return Err(format!(
+            "issue #{number} was not found by this report's duplicate search, so no comment was added"
+        ));
+    }
     let url = comment_with(ctx.run, ctx.scratch, number, &gated.body)
         .map_err(|e| e.message().to_string())?;
+    offer_issues(key, BTreeSet::new());
     consume(ctx.dir, &gated.marker);
     Ok(url)
 }
@@ -1258,6 +1383,12 @@ fn preflight_in(ctx: &SendCtx<'_>, signature_shown: &str) -> Result<Preflight, S
             reason: Some(reason),
         },
     };
+    // Only these issues may later receive a "+1" for this report: the number
+    // the webview sends is checked against what this search returned.
+    offer_issues(
+        ctx.flight_key(&marker),
+        duplicates.hits.iter().map(|hit| hit.number).collect(),
+    );
     Ok(Preflight {
         identity,
         identity_error,
@@ -1374,6 +1505,7 @@ pub async fn cmd_crash_report_bundle(
             Some(&path.to_string_lossy()),
         )
         .map_err(|e| e.message().to_string())?;
+        prune_bundles(&dir, super::now_epoch_secs());
         crate::desktop::shell::open_owned_directory(&app, &dir)?;
         Ok(CrashBundle {
             path: path.to_string_lossy().into_owned(),
@@ -1381,6 +1513,20 @@ pub async fn cmd_crash_report_bundle(
         })
     })
     .await?
+}
+
+/// "Start normally": forgets the crash loop. Safe mode the person asked for
+/// (`--safe-mode`, `--no-mods`, `WAYLODE_SAFE_MODE`) is theirs to end, not this
+/// button's, so it stays on and the answer says so.
+fn leave_crash_safe_mode(
+    dir: &Path,
+    user_requested: Option<&str>,
+) -> Result<SafeModeStatus, String> {
+    clear_launches_in(dir)?;
+    Ok(SafeModeStatus {
+        active: user_requested.is_some(),
+        reason: user_requested.map(|why| format!("{why}. Restart without it to start normally.")),
+    })
 }
 
 /// Whether this launch is a crash-loop safe-mode launch.
@@ -1405,13 +1551,16 @@ pub fn cmd_crash_safe_mode_status() -> SafeModeStatus {
 /// was skipped at startup comes back at the next launch.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
-pub async fn cmd_crash_safe_mode_clear() -> Result<(), String> {
+pub async fn cmd_crash_safe_mode_clear() -> Result<SafeModeStatus, String> {
     super::on_blocking_pool(|| {
-        clear_launches_in(&pending_dir()?)?;
-        if SAFE_MODE.swap(false, Ordering::SeqCst) {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let requested = crate::mods::safe_mode_requested_in_env_or_args(&args);
+        let crash_loop = SAFE_MODE.swap(false, Ordering::SeqCst);
+        let status = leave_crash_safe_mode(&pending_dir()?, requested.as_deref())?;
+        if crash_loop && !status.active {
             crate::mods::set_safe_mode(false, None);
         }
-        Ok(())
+        Ok(status)
     })
     .await?
 }
@@ -1542,8 +1691,12 @@ mod tests {
     #[test]
     fn a_leftover_marker_from_another_session_never_takes_the_blame_for_a_force_kill() {
         let d = dir();
-        // An old session's survived panic that was never promoted, and then a
-        // later session that was force-killed.
+        // An old session's survived panic whose launch is on record as clean
+        // (it was never promoted), and then a later session that was
+        // force-killed. A marker from a session with no launch on record is a
+        // different case, and fatal: see the early-panic tests below.
+        launch(d.path(), "1-1", 1);
+        mark_launch_clean_in(d.path(), "1-1").unwrap();
         store(
             d.path(),
             CURRENT_FILE,
@@ -2338,18 +2491,207 @@ mod tests {
         );
     }
 
+    const HIT_7: &str = r#"[{"number":7,"title":"t","url":"https://github.com/bharathvbcr/GitPulse/issues/7","state":"OPEN"}]"#;
+
     #[test]
     fn a_plus_one_comment_goes_through_the_same_gate_and_consumes_the_marker() {
         let (d, s, m) = ready();
-        let gh = Gh::new();
+        let mut gh = Gh::new();
+        gh.search = Box::new(|| Ok(HIT_7.as_bytes().to_vec()));
         let run = |a: &[&str], t| gh.run(a, t);
         let context = ctx(&d, &s, &run, "2-2");
+        preflight_in(&context, &signature(&m)).unwrap();
+        let before = gh.calls.borrow().len();
         assert!(comment_in(&context, &signature(&m), 7, "no ids").is_err());
         assert!(comment_in(&context, &signature(&m), 0, &body_for(&m)).is_err());
-        assert_eq!(gh.calls.borrow().len(), 0);
+        assert_eq!(gh.calls.borrow().len(), before, "refused before gh");
         comment_in(&context, &signature(&m), 7, &body_for(&m)).unwrap();
-        assert_eq!(gh.calls.borrow()[0][..3], ["issue", "comment", "7"]);
+        assert_eq!(gh.calls.borrow()[before][..3], ["issue", "comment", "7"]);
         assert_eq!(pending(d.path()), Loaded::Absent);
+    }
+
+    #[test]
+    fn a_comment_goes_only_to_an_issue_this_reports_own_search_returned() {
+        let (d, s, m) = ready();
+        let mut gh = Gh::new();
+        gh.search = Box::new(|| Ok(HIT_7.as_bytes().to_vec()));
+        let run = |a: &[&str], t| gh.run(a, t);
+        let context = ctx(&d, &s, &run, "2-2");
+        let comments = |gh: &Gh| gh.calls.borrow().iter().filter(|c| c[0] == "issue").count();
+        // Before any preflight nothing has been offered.
+        let early = comment_in(&context, &signature(&m), 7, &body_for(&m)).unwrap_err();
+        assert!(early.contains("duplicate search"), "{early}");
+        preflight_in(&context, &signature(&m)).unwrap();
+        // An arbitrary number the webview sends is refused; no gh call is made.
+        let other = comment_in(&context, &signature(&m), 8, &body_for(&m)).unwrap_err();
+        assert!(other.contains("#8"), "{other}");
+        assert_eq!(comments(&gh), 0);
+        // The in-flight guard covers a comment too.
+        let held = InFlight::acquire(context.flight_key(&m)).unwrap();
+        let busy = comment_in(&context, &signature(&m), 7, &body_for(&m)).unwrap_err();
+        assert!(busy.contains("already being sent"), "{busy}");
+        drop(held);
+        comment_in(&context, &signature(&m), 7, &body_for(&m)).unwrap();
+        assert_eq!(comments(&gh), 1);
+        // Confirmed once: the marker is gone and the offer with it, so a repeat
+        // cannot add the same report a second time.
+        assert!(comment_in(&context, &signature(&m), 7, &body_for(&m)).is_err());
+        assert_eq!(comments(&gh), 1);
+    }
+
+    #[test]
+    fn the_gate_scrubs_the_home_folder_again_and_still_refuses_a_credential() {
+        let (d, _s, m) = ready();
+        let sig = signature(&m);
+        let body = format!(
+            "crashed in /Users/ann/secret-repo and C:\\Users\\Bob\\x\n{}",
+            body_for(&m)
+        );
+        let gated = gate_in(d.path(), "2-2", &sig, "bug at /home/runner/work", &body).unwrap();
+        assert!(!gated.body.contains("/Users/ann") && !gated.body.contains("Bob"));
+        assert!(gated.body.contains("~/secret-repo"));
+        assert_eq!(gated.title, "bug at ~/work");
+        let token = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+        assert!(gate_in(d.path(), "2-2", &sig, "t", &format!("{body}\nkey {token}")).is_err());
+    }
+
+    /// A body built by `outgoingText` in `crashReport.ts` (the fixture is also
+    /// asserted against it in `scripts/crash-report-contract.test.ts`) passes the
+    /// Rust gate unchanged: the two redactors agree about a real report.
+    #[test]
+    fn a_body_the_frontend_builds_passes_the_rust_secret_check() {
+        let (d, _s, m) = ready();
+        let body = include_str!("crash_report_body.fixture.txt")
+            .replace("{{ID}}", &report_id(&m))
+            .replace("{{SIG}}", &signature(&m));
+        assert!(!crate::ledger::redact::carries_secret(&body), "{body}");
+        let gated = gate_in(d.path(), "2-2", &signature(&m), "bug: boom", &body).unwrap();
+        assert_eq!(gated.body, body, "nothing in it needed rewriting");
+    }
+
+    #[test]
+    fn builds_that_cannot_name_their_commit_cannot_post_either() {
+        for build_id in ["unknown", "unknown-aarch64-apple-darwin", "", "  "] {
+            let mut m = marker(CrashKind::Panic, "1-1", "boom", "a.rs:1:1");
+            m.build_id = build_id.to_string();
+            let reason = post_block_reason(&m).unwrap_or_default();
+            assert!(reason.contains("own commit"), "{build_id:?}: {reason}");
+        }
+        let mut known = marker(CrashKind::Panic, "1-1", "boom", "a.rs:1:1");
+        known.build_id = "0123456789ab-aarch64-apple-darwin".to_string();
+        assert!(post_block_reason(&known).is_none());
+    }
+
+    #[test]
+    fn starting_normally_does_not_end_a_safe_mode_the_person_asked_for() {
+        let d = dir();
+        launch(d.path(), "1-1", 1);
+        let loop_only = leave_crash_safe_mode(d.path(), None).unwrap();
+        assert!(!loop_only.active);
+        let list: Launches = load_state(d.path(), LAUNCHES_FILE);
+        assert!(
+            list.launches.iter().all(|l| l.clean),
+            "the loop is forgotten"
+        );
+        let asked = leave_crash_safe_mode(d.path(), Some("Started with --safe-mode")).unwrap();
+        assert!(asked.active);
+        assert!(asked.reason.unwrap().contains("--safe-mode"));
+    }
+
+    #[test]
+    fn a_hostile_field_costs_bounded_work_and_never_exposes_half_a_token() {
+        let token = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+        let filler = "x ".repeat(MAX_MESSAGE_BYTES * 4 - 10);
+        // A credential that straddles the 8x prefix limit.
+        let text = format!("{filler}{token} tail");
+        let prefix = prefix_for_redaction(&text, MAX_MESSAGE_BYTES);
+        assert!(prefix.len() <= MAX_MESSAGE_BYTES * 8);
+        assert!(
+            !prefix.contains("ghp_"),
+            "cut before the token, not through it"
+        );
+        let huge = "word ".repeat(4_000_000);
+        let started = std::time::Instant::now();
+        let mut m = marker(CrashKind::Panic, "1-1", &huge, "a.rs:1:1");
+        m = m.sanitized();
+        assert!(m.message.len() <= MAX_MESSAGE_BYTES);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(prefix_for_redaction("short", 10), "short");
+        assert_eq!(
+            prefix_for_redaction(&"y".repeat(100), 1),
+            "",
+            "no boundary, no text"
+        );
+    }
+
+    // ---- launches that died before they recorded themselves ---------------
+
+    /// A session that panicked before `begin_session`: only its marker exists.
+    fn early_panic(dir: &Path, session: &str, at: u64) {
+        let mut m = marker(CrashKind::Panic, session, "early", "src/lib.rs:1:1");
+        m.at_secs = at;
+        record_in(dir, &m, true).unwrap();
+    }
+
+    #[test]
+    fn a_panic_before_the_sentinel_is_a_real_crash_not_a_recovery() {
+        let d = dir();
+        early_panic(d.path(), "7-7", 100);
+        let l = launch(d.path(), "8-8", 200);
+        let previous = l.previous.expect("reported");
+        assert_eq!(previous.kind, CrashKind::Panic);
+        assert_eq!(previous.session_id, "7-7");
+        assert!(!previous.recovered, "no clean launch is on record for it");
+    }
+
+    #[test]
+    fn a_panic_before_the_sentinel_is_not_discarded_as_stale_beside_an_older_sentinel() {
+        let d = dir();
+        launch(d.path(), "1-1", 10); // dies unclean: its sentinel stays
+        early_panic(d.path(), "7-7", 100);
+        let l = launch(d.path(), "8-8", 200);
+        let previous = l.previous.expect("reported");
+        assert_eq!(
+            previous.kind,
+            CrashKind::Panic,
+            "the panic, not the old sentinel"
+        );
+        assert_eq!(previous.session_id, "7-7");
+        assert!(!previous.recovered);
+    }
+
+    #[test]
+    fn a_survived_panic_is_recovered_only_when_its_launch_ended_clean() {
+        let d = dir();
+        launch(d.path(), "1-1", 1);
+        record_in(
+            d.path(),
+            &marker(CrashKind::Panic, "1-1", "boom", "a.rs:1:1"),
+            true,
+        )
+        .unwrap();
+        clean_exit_in(d.path(), "1-1").unwrap();
+        assert!(launch(d.path(), "2-2", 50).previous.unwrap().recovered);
+    }
+
+    #[test]
+    fn three_launches_that_panic_before_setup_trip_safe_mode() {
+        let d = dir();
+        let t = 10_000;
+        for (i, at) in [t, t + 30, t + 60].into_iter().enumerate() {
+            early_panic(d.path(), &format!("e{i}-{i}"), at);
+        }
+        let l = launch(d.path(), "next-1", t + 90);
+        assert!(
+            l.safe_mode,
+            "three early panics inside five minutes are a loop"
+        );
+        // The same three, spread over more than the window, are not.
+        let d = dir();
+        for (i, at) in [t, t + 400, t + 800].into_iter().enumerate() {
+            early_panic(d.path(), &format!("e{i}-{i}"), at);
+        }
+        assert!(!launch(d.path(), "next-2", t + 900).safe_mode);
     }
 
     #[test]

@@ -1,0 +1,24 @@
+Waylode crash report: Waylode quit unexpectedly
+
+Version: v0.2.0-beta.1 (beta, release build)
+Build: 0123456789ab-aarch64-apple-darwin
+OS: macos aarch64
+Kind: panic
+When: 2023-11-14T22:13:20Z
+
+Message:
+```
+index out of bounds: the len is 3 but the index is 7
+```
+
+Location: src/graph/lanes.rs:210:17
+
+Backtrace:
+```
+   0: waylode_lib::graph::lanes::assign
+             at ~/work/src/lanes.rs:210
+   1: waylode_lib::commands::cmd_graph
+```
+
+Crash-Report-Id: {{ID}}
+Crash-Signature: {{SIG}}
