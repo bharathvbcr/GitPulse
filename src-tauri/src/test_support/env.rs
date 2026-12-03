@@ -344,6 +344,11 @@ const ROOT_MARKER: &str = "GITPULSE_TEST_HERMETIC_ROOT";
 const REAL_HOME_MARKER: &str = "GITPULSE_TEST_REAL_HOME";
 /// The pid whose constructor has already started the disk-write guard.
 const GUARDED_MARKER: &str = "GITPULSE_TEST_GUARDED_PID";
+/// Prefix of the markers that keep the inherited desktop session
+/// ([`hermetic::DESKTOP_SESSION`]) aside after the constructor removes it:
+/// `GITPULSE_TEST_DESKTOP_DISPLAY` holds what `DISPLAY` was, and so on. Only
+/// [`hermetic::restore_desktop_session`] reads them.
+const DESKTOP_MARKER_PREFIX: &str = "GITPULSE_TEST_DESKTOP_";
 /// The process that created the root, and so the only one that removes it.
 const OWNER_MARKER: &str = "GITPULSE_TEST_HERMETIC_OWNER";
 
@@ -451,6 +456,35 @@ pub(crate) mod hermetic {
         "VISUAL",
         "EDITOR",
     ];
+
+    /// The desktop-session variables in `SCRUBBED`. Removing them keeps a test's
+    /// alert off the developer's screen, but a test that drives a real toolkit
+    /// needs the display CI started for it (Xvfb, a headless Weston, the
+    /// session bus from `dbus-run-session`). The constructor keeps each value
+    /// under `DESKTOP_MARKER_PREFIX`, and only such a test puts them back, by
+    /// calling [`restore_desktop_session`]; every other test still sees none.
+    pub(crate) const DESKTOP_SESSION: &[&str] = &[
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+    ];
+
+    /// Puts back the desktop session the constructor removed, for a test that
+    /// needs a real display (`gtk_runtime`, `native_menu_main_thread`). It
+    /// writes the process environment, so call it first in a `harness = false`
+    /// `main`, before any thread starts. A variable that was not set when the
+    /// process started stays unset.
+    pub(crate) fn restore_desktop_session() {
+        for key in DESKTOP_SESSION {
+            if let Some(value) = std::env::var_os(format!("{}{key}", super::DESKTOP_MARKER_PREFIX))
+            {
+                // SAFETY: documented above: called before the test starts any
+                // thread, so nothing reads the environment concurrently.
+                unsafe { std::env::set_var(key, value) };
+            }
+        }
+    }
 
     /// Name prefixes whose inherited values are removed: every variable a
     /// GitPulse, Manvi, lappi or portless process could export to override
@@ -706,6 +740,11 @@ pub(crate) mod hermetic {
         // SAFETY: as above.
         unsafe {
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+            for key in DESKTOP_SESSION {
+                if let Some(value) = std::env::var_os(key) {
+                    std::env::set_var(format!("{}{key}", super::DESKTOP_MARKER_PREFIX), value);
+                }
+            }
             for key in SCRUBBED {
                 std::env::remove_var(key);
             }

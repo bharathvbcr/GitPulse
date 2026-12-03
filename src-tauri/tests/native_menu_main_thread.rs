@@ -153,7 +153,12 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
-    gtk::init().expect("native menu tests require a display (use xvfb-run)");
+    {
+        // The constructor removed the display CI started for this test; put it
+        // back before GTK, and before any thread exists.
+        hermetic_env::hermetic::restore_desktop_session();
+        gtk::init().expect("native menu tests require a display (use xvfb-run)");
+    }
     let mut failures: Vec<String> = Vec::new();
     let app = mock_app();
 
