@@ -110,7 +110,7 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
   import Skeleton from "./lib/components/Skeleton.svelte";
@@ -1864,6 +1864,9 @@
   <!-- Global Toast Notification Queue -->
   <ToastContainer />
   <LazyMount load={loadInterruptedAgentsNotice} name="The interrupted-agents notice" />
+  {#if !isPopoutMode}
+    <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />
+  {/if}
   <NativeNotificationBridge />
   <SessionNotificationBridge />
   <MaviBridge />

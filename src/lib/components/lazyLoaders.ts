@@ -17,6 +17,8 @@ export const loadNativeNotificationBridge: MountLoader = () => import("./NativeN
  * the ledger code (and the notice) load after first paint instead of before it.
  */
 export const loadInterruptedAgentsNotice: MountLoader = () => import("./InterruptedAgentsNotice.svelte");
+/** Draws only after a crash, and asks the backend itself once mounted. */
+export const loadCrashReportDialog: MountLoader = () => import("./CrashReportDialog.svelte");
 export const loadViewGuideArt: MountLoader = () => import("./ViewGuideArt.svelte");
 export const loadHostLoadSegment: MountLoader = () => import("./HostLoadSegment.svelte");
 export const loadRepoLogoBrowser: MountLoader = () => import("./RepoLogoBrowser.svelte");

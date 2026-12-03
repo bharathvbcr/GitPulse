@@ -1811,7 +1811,7 @@
                     <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle"])}>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
                   <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
                     <div>
                       <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
@@ -1831,6 +1831,15 @@
                   </div>
                   <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
                     <DiagnosticsBundleCard />
+                  </div>
+                  <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
+                    <SettingToggle
+                      label="Offer to report crashes"
+                      description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
+                      ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
+                      checked={$interfaceStore.offerCrashReports}
+                      onchange={(next) => interfaceStore.setOfferCrashReports(next)}
+                    />
                   </div>
                 </section>
                 <div data-setting="manvi-policy" hidden={!shown("manvi-policy")}>
