@@ -20,31 +20,29 @@ pub(crate) struct AttachedReceiver(glib::JoinHandle<()>);
 /// Runs `callback` on `context` for every value received, until it returns
 /// `ControlFlow::Break` or every sender is gone.
 pub(crate) fn attach<T: 'static>(
-    context: &MainContext,
-    receiver: async_channel::Receiver<T>,
-    mut callback: impl FnMut(T) -> ControlFlow + 'static,
+  context: &MainContext,
+  receiver: async_channel::Receiver<T>,
+  mut callback: impl FnMut(T) -> ControlFlow + 'static,
 ) -> AttachedReceiver {
-    AttachedReceiver(
-        context.spawn_local_with_priority(Priority::DEFAULT, async move {
-            let mut dispatched = 0;
-            while let Ok(value) = receiver.recv().await {
-                if callback(value) == ControlFlow::Break {
-                    break;
-                }
-                dispatched += 1;
-                // A continuous producer must not monopolize the GTK main context.
-                if dispatched == 64 {
-                    glib::timeout_future_with_priority(Priority::DEFAULT, Duration::ZERO).await;
-                    dispatched = 0;
-                }
-            }
-        }),
-    )
+  AttachedReceiver(context.spawn_local_with_priority(Priority::DEFAULT, async move {
+    let mut dispatched = 0;
+    while let Ok(value) = receiver.recv().await {
+      if callback(value) == ControlFlow::Break {
+        break;
+      }
+      dispatched += 1;
+      // A continuous producer must not monopolize the GTK main context.
+      if dispatched == 64 {
+        glib::timeout_future_with_priority(Priority::DEFAULT, Duration::ZERO).await;
+        dispatched = 0;
+      }
+    }
+  }))
 }
 
 impl Drop for AttachedReceiver {
-    fn drop(&mut self) {
-        // A GLib `JoinHandle` alone detaches on drop.
-        self.0.abort();
-    }
+  fn drop(&mut self) {
+    // A GLib `JoinHandle` alone detaches on drop.
+    self.0.abort();
+  }
 }

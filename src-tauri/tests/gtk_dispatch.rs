@@ -7,6 +7,9 @@
 #[path = "../src/test_support/env.rs"]
 mod hermetic_env;
 
+// Vendored TAO source, kept byte-for-byte (scripts/vendor-contract.test.ts):
+// rustfmt must not rewrite it through this module.
+#[rustfmt::skip]
 #[path = "../framework/tao/src/platform_impl/linux/main_context_channel.rs"]
 mod main_context_channel;
 
