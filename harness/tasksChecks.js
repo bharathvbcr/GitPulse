@@ -2562,8 +2562,8 @@ if (params.has("check")) {
     // in this scope" underneath a header badge reading 34 is a check that
     // could not run reporting the same result as one that ran and passed.
     archiveToggle().click(); await settle();
-    const realHidden = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
-    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    // Through the accessor tasks.html installed before any module ran (`__gpDocumentHidden`).
+    window.__gpDocumentHidden = true;
     document.dispatchEvent(new Event("visibilitychange"));
     archiveToggle().click(); await settle(250);
     check("a backgrounded window never reports an unread archive as an empty one",
@@ -2573,7 +2573,7 @@ if (params.has("check")) {
       && archiveSummaryText().includes("have not loaded yet")
       && archiveSummaryText().includes("Paused while this window is in the background")
       && archiveToggle().textContent.trim() === String(expected - 2));
-    Object.defineProperty(document, "hidden", realHidden);
+    window.__gpDocumentHidden = null;
     document.dispatchEvent(new Event("visibilitychange"));
     await wait(() => archiveRows().length > 0);
     check("returning to the foreground loads the archive without a manual refresh",
