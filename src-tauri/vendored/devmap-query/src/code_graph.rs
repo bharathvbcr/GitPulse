@@ -657,7 +657,19 @@ pub(crate) fn unwired_candidates(
 /// Counters the artifact reports about its own completeness.
 #[derive(Default)]
 struct GraphProvenance {
+    /// Every node id dropped because an earlier node already held it, symbol
+    /// and route alike.
     duplicate_node_ids_dropped: usize,
+    /// Route nodes written from `ext.routes`. They are the one node kind the
+    /// index does not count as a symbol, so a reader comparing this artifact's
+    /// node count with the index's symbol count has to take them out first; it
+    /// cannot find them by kind, because a symbol of kind Route or Endpoint is
+    /// labelled `route` too.
+    route_nodes: usize,
+    /// The part of `duplicate_node_ids_dropped` that was route ids, for the same
+    /// comparison: only a dropped symbol is a symbol the index holds and the
+    /// artifact does not.
+    duplicate_route_ids_dropped: usize,
     duplicate_edges_dropped: usize,
     /// Edges with at least one endpoint that names no node.
     ///
@@ -920,6 +932,7 @@ fn graph_core(
                 // The same method and path declared twice in one file. Two
                 // nodes sharing an id is worse than one, exactly as above.
                 provenance.duplicate_node_ids_dropped += 1;
+                provenance.duplicate_route_ids_dropped += 1;
                 continue;
             }
 
@@ -978,6 +991,7 @@ fn graph_core(
 
             let kind = node_kind_label(SymbolKind::Route);
             node_index.insert(id.clone(), (line, kind));
+            provenance.route_nodes += 1;
             nodes.push(json!({
                 "id": id,
                 "kind": kind,
@@ -1341,6 +1355,11 @@ pub fn build_code_graph_value(
                 "dead_code_without_node": provenance.dead_code_without_node,
                 "dead_code_duplicates_dropped": provenance.dead_code_duplicates_dropped,
                 "duplicate_node_ids_dropped": provenance.duplicate_node_ids_dropped,
+                // Route nodes are not symbols in the index: a consumer checking
+                // that this artifact and the index describe the same tree
+                // (repomap.DisagreementsWith) compares symbols with symbols.
+                "route_nodes": provenance.route_nodes,
+                "duplicate_route_ids_dropped": provenance.duplicate_route_ids_dropped,
                 "duplicate_edges_dropped": provenance.duplicate_edges_dropped,
                 "edge_endpoints_without_node": provenance.edge_endpoints_without_node,
                 "distinct_edge_endpoints_without_node":
@@ -3372,6 +3391,49 @@ mod tests {
             value["meta"]["devmap_rust"]["duplicate_node_ids_dropped"],
             json!(0)
         );
+        assert_eq!(value["meta"]["devmap_rust"]["route_nodes"], json!(2));
+        assert_eq!(
+            value["meta"]["devmap_rust"]["duplicate_route_ids_dropped"],
+            json!(0)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A route declared twice in one file is one node, and the artifact says
+    /// which of its discards were routes.
+    ///
+    /// The index counts symbols and never routes, so a reader checking that
+    /// this artifact came from that index (repomap.DisagreementsWith) needs
+    /// the route nodes written and the route ids dropped, apart from the
+    /// symbols. Without them every repository with a route read as DIVERGED.
+    #[test]
+    #[cfg(feature = "parse")]
+    fn a_route_declared_twice_in_one_file_is_counted_as_a_route_discard() {
+        let source = "@app.get(\"/health\")\ndef ping():\n    return 1\n\n\
+                      @app.get(\"/health\")\ndef pong():\n    return 2\n";
+        let dir = tmp_source_dir("a.py", source);
+        let extractions = [extract_file("a.py", source)];
+
+        let json = generate_code_graph_json(
+            &extractions,
+            &empty_analysis(),
+            &[],
+            &freshness(),
+            Some(dir.to_str().unwrap()),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        let routes = value["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|node| node["kind"] == "route")
+            .count();
+        assert_eq!(routes, 1, "one node for one verb and path in one file");
+        let meta = &value["meta"]["devmap_rust"];
+        assert_eq!(meta["route_nodes"], json!(1));
+        assert_eq!(meta["duplicate_route_ids_dropped"], json!(1));
+        assert_eq!(meta["duplicate_node_ids_dropped"], json!(1));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

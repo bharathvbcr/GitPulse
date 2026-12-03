@@ -656,7 +656,9 @@ fn plugin_and_registration_together_are_reported_as_two_servers() {
 #[test]
 fn a_different_registration_shows_the_commands_that_switch_it() {
     let fx = fixture();
-    let mcp = fx.bundle.join("waylode-mcp").to_string_lossy().into_owned();
+    // The commands are shell text, so the path is quoted the way `shell_quote`
+    // quotes it: a Windows path (backslashes, a drive colon) needs the quotes.
+    let mcp = shell_quote(&fx.bundle.join("waylode-mcp").to_string_lossy());
     let codex_json = r#"{"name":"waylode","transport":{"type":"stdio","command":"/Users/me/.cargo/bin/waylode-mcp","args":[]}}"#;
     let runner = FakeRunner::new(vec![
         (

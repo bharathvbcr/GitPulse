@@ -644,7 +644,8 @@ mod tests {
         assert!(res.exists);
         assert_eq!(res.file_name.as_deref(), Some("draft 1.md"));
 
-        let uri = format!("file://{}", file.to_string_lossy().replace(' ', "%20"));
+        // A file URI is `file:///C:/dir/f` on Windows, `file:///dir/f` elsewhere.
+        let uri = url::Url::from_file_path(&file).unwrap().to_string();
         let uri_res = resolve_path_target(&uri, None).expect("file URI");
         assert!(uri_res.exists);
         assert_eq!(uri_res.canonical_path, res.canonical_path);

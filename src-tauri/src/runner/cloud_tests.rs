@@ -1,12 +1,21 @@
 //! The AWS adapter against a fake `gitpulse-cloud` (`cloud_testdata/`), never a
 //! real AWS call.
 
+// Windows: the `#[cfg(unix)]` tests build `Fx`, whose `cloud-vms.json` names a
+// `identity_file` that `CloudConfig::validate` requires to be a `/`-rooted path
+// of `is_recorded_path` characters (a Windows temp path is neither), and whose
+// helper is a POSIX shell script. Remote runners are unsupported on Windows
+// (`RunnerService::status`: `platform_supported: cfg!(unix)`). Everything that
+// builds an `Fx` is gated, so on Windows its helpers are unused.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use super::*;
 use crate::runner::error::Code;
 use crate::runner::provision::BudgetCapConfig;
 use crate::runner::registry::{self, RunnersFile};
 use crate::runner::service::{Deps, RunnerService};
 use crate::runner::ssh::SshEnv;
+#[cfg(unix)]
 use std::time::Instant;
 use tempfile::TempDir;
 
@@ -154,6 +163,7 @@ fn sizes_map_through_an_allowlist() {
     assert!(instance_type("small", "riscv").is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn config_is_checked_field_by_field() {
     let fx = Fx::new();
@@ -197,6 +207,7 @@ fn config_is_checked_field_by_field() {
     ok.validate().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn config_round_trips_and_an_unusable_file_is_an_error_not_absence() {
     let fx = Fx::new();
@@ -211,6 +222,7 @@ fn config_round_trips_and_an_unusable_file_is_an_error_not_absence() {
     assert!(save_config(&path, &bad).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn helper_resolution_prefers_the_explicit_path_and_never_falls_back_from_it() {
     let fx = Fx::new();
@@ -244,6 +256,7 @@ fn helper_resolution_prefers_the_explicit_path_and_never_falls_back_from_it() {
     assert_eq!(resolve_helper(None, None), None);
 }
 
+#[cfg(unix)]
 #[test]
 fn it_is_configured_only_with_a_helper_a_state_dir_and_a_valid_config() {
     let fx = Fx::new();
@@ -271,6 +284,7 @@ fn it_is_configured_only_with_a_helper_a_state_dir_and_a_valid_config() {
     assert!(configured(Some(&fx.state), Some(fx.helper.clone())).is_some());
 }
 
+#[cfg(unix)]
 #[test]
 fn provision_sends_the_contract_request_and_maps_the_registration() {
     let fx = Fx::new();
@@ -331,6 +345,7 @@ fn provision_sends_the_contract_request_and_maps_the_registration() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn two_provisions_never_share_a_launch_token() {
     let fx = Fx::new();
@@ -344,6 +359,7 @@ fn two_provisions_never_share_a_launch_token() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn provision_without_a_cap_or_in_another_region_never_runs_the_helper() {
     let fx = Fx::new();
@@ -370,6 +386,7 @@ fn provision_without_a_cap_or_in_another_region_never_runs_the_helper() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_missing_public_key_stops_before_the_helper() {
     let fx = Fx::new();
@@ -379,6 +396,7 @@ fn a_missing_public_key_stops_before_the_helper() {
     assert!(fx.requests().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn helper_errors_surface_with_the_instance_that_may_still_bill() {
     let fx = Fx::new();
@@ -415,6 +433,7 @@ fn helper_errors_surface_with_the_instance_that_may_still_bill() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn an_unusable_helper_answer_is_a_failure_never_a_registration() {
     let fx = Fx::new();
@@ -467,6 +486,7 @@ fn an_unusable_helper_answer_is_a_failure_never_a_registration() {
         .contains("different VM"));
 }
 
+#[cfg(unix)]
 #[test]
 fn an_oversized_answer_is_refused() {
     let fx = Fx::new();
@@ -478,6 +498,7 @@ fn an_oversized_answer_is_refused() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_helper_is_killed_at_its_deadline() {
     let fx = Fx::new();
@@ -497,6 +518,7 @@ fn the_helper_is_killed_at_its_deadline() {
     assert!(error.contains("did not finish"), "{error}");
 }
 
+#[cfg(unix)]
 #[test]
 fn teardown_runs_in_the_region_the_vm_is_in_and_maps_the_answer() {
     let fx = Fx::new();
@@ -535,6 +557,7 @@ fn teardown_runs_in_the_region_the_vm_is_in_and_maps_the_answer() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn teardown_of_a_foreign_resource_id_runs_nothing() {
     let fx = Fx::new();
@@ -556,6 +579,7 @@ fn teardown_of_a_foreign_resource_id_runs_nothing() {
     assert_eq!(fx.requests().len(), before);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_helper_never_sees_gitpulse_variables() {
     let fx = Fx::new();
@@ -583,6 +607,7 @@ fn service(fx: &Fx) -> RunnerService {
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn provision_and_teardown_through_the_service() {
     let fx = Fx::new();
@@ -606,6 +631,7 @@ fn provision_and_teardown_through_the_service() {
     assert_eq!(sent.last().unwrap()["op"], "teardown");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_vm_that_cannot_be_registered_is_destroyed_not_left_billing() {
     let fx = Fx::new();
@@ -630,6 +656,7 @@ fn a_vm_that_cannot_be_registered_is_destroyed_not_left_billing() {
     assert!(!error.message().contains("could not be destroyed"));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_cleanup_is_said_aloud() {
     let fx = Fx::new();
@@ -644,6 +671,7 @@ fn a_failed_cleanup_is_said_aloud() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn unified_cloud_vms_config_accepts_both_schemas_and_reconciles_instance_type_with_arch() {
     // 1. UI-saved schema (with provider, monthly_budget_cap_cents, instance_type, idle_destroy_after_s, max_lifetime_s)
@@ -689,6 +717,7 @@ fn unified_cloud_vms_config_accepts_both_schemas_and_reconciles_instance_type_wi
 
 /// The hourly figure the budget counts comes from the instance type the
 /// request resolves to, not from what the caller typed.
+#[cfg(unix)]
 #[test]
 fn the_hourly_estimate_comes_from_the_resolved_instance_type() {
     let fx = Fx::new();
@@ -712,6 +741,7 @@ fn the_hourly_estimate_comes_from_the_resolved_instance_type() {
 
 /// An instance type outside the table is refused unless the caller supplies an
 /// estimate: it is never priced at a default.
+#[cfg(unix)]
 #[test]
 fn an_unpriced_instance_type_needs_the_callers_estimate() {
     let fx = Fx::new();

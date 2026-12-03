@@ -33,9 +33,9 @@ pub(crate) struct Repaired {
     pub(crate) kind: &'static str,
 }
 
-/// Maximum repair passes per file so cascading grammar quirks (e.g. `&raw`
-/// hiding a `#[cfg(...)]` struct-pattern error on the next line) are uncovered
-/// and fixed in bounded time.
+/// Maximum repair passes per file so cascading grammar quirks (one repaired
+/// error uncovering another on the next line) are found and fixed in bounded
+/// time.
 const MAX_REPAIR_ROUNDS: usize = 4;
 
 /// Try to reduce grammar-gap parse errors for TypeScript/TSX, Rust, Go, or
@@ -600,64 +600,19 @@ fn skip_go_non_code(text: &[u8], i: usize) -> Option<usize> {
 
 // ------------------------------------------------------------------------ Rust
 
-/// Repair `tree-sitter-rust` 0.23.3 grammar gaps in place:
+/// Repair the `tree-sitter-rust` 0.24.2 grammar gap in place: `#[cfg(...)]`
+/// attributes on struct destructuring pattern fields
+/// (`let S { #[cfg(...)] field } = x;`). The grammar does not accept
+/// `attribute_item` inside `struct_pattern`.
 ///
-/// 1. Rust 2024 `unsafe extern ["ABI"] { ... }` blocks: `tree-sitter-rust`
-///    0.23.3 predates RFC 3484 and misparses `unsafe extern` as an
-///    `unsafe_block`. Blanking `unsafe` before `extern ["ABI"] {` lets the
-///    `foreign_mod_item` and all enclosed declarations parse cleanly at their
-///    exact original byte spans.
-/// 2. `&raw` borrowing a variable named `raw` when NOT followed by `const` or
-///    `mut`: `tree-sitter-rust` 0.23.3 greedily lexes `&raw` as a raw-borrow
-///    prefix. Rewriting `raw` → `rax` near an error lets the reference parse
-///    while the extractor still reads `"raw"` from the original source.
-/// 3. `#[cfg(...)]` attributes on struct destructuring pattern fields
-///    (`let S { #[cfg(...)] field } = x;`): `tree-sitter-rust` 0.23.3 does not
-///    accept `attribute_item` inside `struct_pattern`. Blanking `#[cfg(...)]`
+/// 0.23.3 also misparsed Rust 2024 `unsafe extern ["ABI"] { ... }` blocks and
+/// `&raw` borrowing a variable named `raw`; 0.24.2 parses both natively, so
+/// the repairs for them are gone. Blanking `#[cfg(...)]`
 ///    when an error starts on it lets the destructured fields parse cleanly;
 ///    item-level `#[cfg(...)]` never produces an error and is untouched.
 fn repair_rust(text: &mut [u8], error_spans: &[(usize, usize)]) -> usize {
     let mut edits = 0usize;
     let len = text.len();
-
-    // Pass 1: `unsafe extern ["ABI"] {` and `&raw` (non-`const`/`mut`).
-    let mut i = 0usize;
-    while i < len {
-        if let Some(next) = skip_rust_non_code(text, i) {
-            i = next;
-            continue;
-        }
-        // `unsafe extern ["ABI"] {`
-        if text[i..].starts_with(b"unsafe")
-            && (i == 0 || !is_rust_ident_byte(text[i - 1]))
-            && text.get(i + 6).is_some_and(u8::is_ascii_whitespace)
-            && is_unsafe_extern_block(text, i)
-        {
-            blank_preserving_newlines(&mut text[i..i + 6]);
-            edits += 1;
-            i += 6;
-            continue;
-        }
-        // `&raw` where `raw` is not followed by `const` or `mut`.
-        if text[i] == b'&' {
-            let mut k = i + 1;
-            while k < len && text[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if text[k..].starts_with(b"raw")
-                && text.get(k + 3).is_none_or(|&b| !is_rust_ident_byte(b))
-                && !followed_by_rust_word(text, k + 3, b"const")
-                && !followed_by_rust_word(text, k + 3, b"mut")
-                && near_error(error_spans, i, k + 3, 12)
-            {
-                text[k + 2] = b'x';
-                edits += 1;
-                i = k + 3;
-                continue;
-            }
-        }
-        i += 1;
-    }
 
     // Pass 2: `#[cfg(...)]` attributes causing parse errors in struct
     // destructuring patterns (`let S { a, #[cfg(unix)] b } = x;` or
@@ -694,53 +649,6 @@ fn repair_rust(text: &mut [u8], error_spans: &[(usize, usize)]) -> usize {
     }
 
     edits
-}
-
-/// Whether `unsafe` at `at` starts an `unsafe extern ["ABI"] {` block (and NOT
-/// `unsafe extern "C" fn`).
-fn is_unsafe_extern_block(text: &[u8], at: usize) -> bool {
-    let len = text.len();
-    let mut j = at + 6;
-    while j < len && text[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    if !text[j..].starts_with(b"extern") || text.get(j + 6).is_some_and(|&b| is_rust_ident_byte(b))
-    {
-        return false;
-    }
-    j += 6;
-    while j < len && text[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    // Optional ABI string literal `"C"`, `"system"`, etc.
-    if text.get(j) == Some(&b'"') {
-        j += 1;
-        while j < len {
-            if text[j] == b'\\' {
-                j = (j + 2).min(len);
-            } else if text[j] == b'"' {
-                j += 1;
-                break;
-            } else {
-                j += 1;
-            }
-        }
-        while j < len && text[j].is_ascii_whitespace() {
-            j += 1;
-        }
-    }
-    text.get(j) == Some(&b'{')
-}
-
-fn followed_by_rust_word(text: &[u8], at: usize, word: &[u8]) -> bool {
-    let mut k = at;
-    while k < text.len() && text[k].is_ascii_whitespace() {
-        k += 1;
-    }
-    text[k..].starts_with(word)
-        && text
-            .get(k + word.len())
-            .is_none_or(|&b| !is_rust_ident_byte(b))
 }
 
 /// Starting at `#[`, find the index just past the matching `]`, respecting

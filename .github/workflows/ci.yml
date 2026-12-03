@@ -23,7 +23,7 @@ env:
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: a5eb0997d89114fd7952af077a1d313016fe0070
+  DEVMAP_REV: 8f8a2a3c356f35f2e6936e7666d0edf693559014
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
   MANVI_REV: abb2a72276269c63f6300a59a26e774a0383a8ab
@@ -175,8 +175,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run build
 
+      # The three multi-line steps below run under bash on every leg. Windows
+      # defaults to pwsh, which neither continues a line ending in "\" (the E2E
+      # step then ran the whole E2E config, local-only stress suites included)
+      # nor stops at a failing line: only the last command's exit code decides,
+      # so a failed typecheck before a passing test read as green.
       - name: Core Package Typecheck & Tests (waylode-core)
         if: ${{ !cancelled() }}
+        shell: bash
         run: |
           bun install --frozen-lockfile --cwd packages/waylode-core
           bun --cwd packages/waylode-core typecheck
@@ -184,6 +190,7 @@ jobs:
 
       - name: Mobile App Typecheck & Tests (apps/mobile)
         if: ${{ !cancelled() }}
+        shell: bash
         run: |
           bun install --frozen-lockfile --cwd apps/mobile
           bun --cwd apps/mobile typecheck
@@ -193,6 +200,7 @@ jobs:
       # checkouts (DevCouncil), so hosted CI runs the portable tier2..tier5 E2E suites.
       - name: E2E Portable Suites (Vitest)
         if: ${{ !cancelled() }}
+        shell: bash
         run: |
           bun x vitest run --config vitest.e2e.config.ts \
             tests/e2e/tier2-boundary-corner.test.ts \

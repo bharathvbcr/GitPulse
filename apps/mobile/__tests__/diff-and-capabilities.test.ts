@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { computeWordDiff, parseUnifiedDiffToFlatLines } from "../src/diff/mobileDiff";
+import { assertSecureRelayUrl } from "../src/client/noiseRelayTransport";
 import {
   deriveCapabilityBadges,
   parsePairingQrPayload,
@@ -160,6 +161,38 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
       ["bad safety code", { safety_code: "hello" }, /safety_code/],
     ])("rejects %s", (_name, over, re) => {
       expect(() => parse(over)).toThrow(re);
+    });
+
+    // The parser owns the pairing rule (wss only, no credentials) and refuses
+    // with its own field-naming reason. That rule is stricter than the
+    // transport's assertSecureRelayUrl, which also allows cleartext loopback
+    // for development: a pairing code never may.
+    it.each([
+      "https://relay.example.dev",
+      "http://localhost:8080",
+      "ws://127.0.0.1:8080/v1/tunnel/ws",
+      "ws://[::1]:8080/v1/tunnel/ws",
+      "ws://evil.example/v1/tunnel/ws",
+      "wss://u:p@relay.example.dev/x",
+      "wss://",
+      "not a url",
+    ])("refuses relay %s with the parser's own reason", (relay) => {
+      expect(() => parse({ relay_url: relay })).toThrow(/Invalid pairing QR payload: "relay_url"/);
+      expect(() => parse({ relay_url: relay })).not.toThrow(/SECURITY VIOLATION/);
+    });
+
+    // Every relay the parser accepts also clears the transport's floor, so a
+    // second assertSecureRelayUrl inside the parser could never refuse one.
+    it.each([
+      "wss://relay.example.dev",
+      "wss://relay.example.dev:8443/v1/tunnel/ws",
+      "wss://relay.example.dev/v1/tunnel/ws?region=eu",
+      "WSS://RELAY.EXAMPLE.DEV/v1/tunnel/ws",
+      "wss://relay.example.dev/v1/tunnel/ws ",
+      "wss://[2001:db8::1]:443/v1/tunnel/ws",
+    ])("an accepted relay %s also clears assertSecureRelayUrl", (relay) => {
+      const accepted = parse({ relay_url: relay });
+      expect(() => assertSecureRelayUrl(accepted.relay_url)).not.toThrow();
     });
   });
 
