@@ -478,7 +478,9 @@ fn adv_a_background_child_settles_into_the_band_on_every_thread_class() {
         for _ in 0..n {
             let mut cmd = Command::new("/bin/sleep");
             cmd.arg("5").stdin(Stdio::null()).stdout(Stdio::null());
-            let (mut child, guard) = spawn_background(&mut cmd, "adv-band").expect("spawn");
+            let (mut child, guard) =
+                spawn_background(&mut cmd, "adv-band", crate::procguard::Ownership::Owned)
+                    .expect("spawn");
             let mut last = -1;
             let mut settled = false;
             for _ in 0..SETTLE_READS {

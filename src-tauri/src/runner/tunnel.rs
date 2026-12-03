@@ -295,11 +295,15 @@ impl TunnelTransport for SshTunnelTransport {
             }
         }
 
-        let (mut child, registration) = procguard::spawn(&mut cmd, "waylode-remote-daemon-ssh")
-            .map_err(|e| TunnelError::Transport {
-                message: format!("failed to spawn strict ssh tunnel: {e}"),
-                transient: false,
-            })?;
+        let (mut child, registration) = procguard::spawn(
+            &mut cmd,
+            "waylode-remote-daemon-ssh",
+            crate::procguard::Ownership::Owned,
+        )
+        .map_err(|e| TunnelError::Transport {
+            message: format!("failed to spawn strict ssh tunnel: {e}"),
+            transient: false,
+        })?;
 
         let Some(stdin) = child.stdin.take() else {
             reap_ssh_child(&mut child, &registration);

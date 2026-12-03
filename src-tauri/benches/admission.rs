@@ -177,7 +177,8 @@ mod bench {
     /// One admitted child, run to its end and reaped through its registration.
     fn spawn_admitted(program: &Path, cwd: Option<&Path>) -> io::Result<()> {
         let mut cmd = command(program, cwd);
-        let (mut child, registration) = procguard::spawn(&mut cmd, "bench")?;
+        let (mut child, registration) =
+            procguard::spawn(&mut cmd, "bench", waylode_lib::procguard::Ownership::Owned)?;
         let status = registration.reap(|| child.wait())?;
         assert!(status.success(), "git --version failed: {status}");
         Ok(())

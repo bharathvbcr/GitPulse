@@ -503,6 +503,321 @@ fn no_production_code_signals_a_process_outside_the_guarded_primitive() {
     assert!(scanned > 10_000, "read only {scanned} production lines");
 }
 
+/// How a child created outside `procguard::spawn` relates to this process's
+/// lifetime. Nothing here is held in a Job Object on Windows; the class says
+/// why that is right for the site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outside {
+    /// A PTY child: `portable-pty` builds the process, so its tree relies on
+    /// pseudoconsole teardown (the owner accepted that on 2026-12-02).
+    Pty,
+    /// The OS opener (`ShellExecuteExW` in-process on Windows): what a person
+    /// opened, which must stay.
+    Opener,
+    /// Meant to outlive this process: `procguard::spawn_detached` (which asks
+    /// to break away from an outer job on Windows), or a Unix `setsid` child.
+    Detached,
+    /// `procguard::run_passthrough`: shares the terminal of the person who
+    /// ran the CLI and is waited for.
+    Passthrough,
+    /// The one way to start a child through the seam as a person's:
+    /// `run_person_launch`, or the ownership it produces.
+    PersonLaunch,
+    /// Not registered with procguard because it has a teardown of its own
+    /// that the seam cannot give it, on a platform with no Job Object.
+    OwnTeardown,
+    /// The seam itself: where one of the above is defined, or read.
+    Definition,
+}
+
+/// Every production line that creates a child outside `procguard::spawn`, or
+/// marks one as a person's: `(file, token, how many lines, class, why)`.
+///
+/// `procguard::spawn` puts each `Ownership::Owned` child in a kill-on-close
+/// Job Object of its own (Windows), so these are the sites where a child can
+/// outlive Waylode, by design or by omission. A new one fails here until it is
+/// classified, and so does a listed one that has moved or gone.
+///
+/// **What this cannot see.** It reads tokens. A new `run_captured` call that
+/// starts a GUI program is not on any line this scans: it is `Owned`, and
+/// what it opens dies with Waylode. A launcher for something a person keeps
+/// must be written as `run_person_launch`; review is the only catch.
+const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
+    (
+        "src/cli/open.rs",
+        "spawn_detached(",
+        1,
+        Outside::Detached,
+        "`waylode open` starts the desktop app from a terminal and exits; the app must stay",
+    ),
+    (
+        "src/cli/worktree.rs",
+        "run_passthrough(",
+        1,
+        Outside::Passthrough,
+        "the `waylode worktree` passthrough: inherited stdio, waited for, and ended by the \
+         same Ctrl+C as the CLI because it shares the person's console",
+    ),
+    (
+        "src/desktop/awake/sleep_guard.rs",
+        ".spawn_locked(",
+        1,
+        Outside::OwnTeardown,
+        "macOS only: `sudo -n pmset`, which must never be killed mid-write, so it is bounded \
+         by `wait_privileged_child` and signalled only through `procguard::signal`",
+    ),
+    (
+        "src/desktop/editor.rs",
+        "run_person_launch(",
+        1,
+        Outside::PersonLaunch,
+        "`run_launcher`: the editor a person chose to open a file in stays open when Waylode \
+         quits",
+    ),
+    (
+        "src/desktop/shell.rs",
+        ".opener()",
+        4,
+        Outside::Opener,
+        "open a path or URL with the OS default app, and reveal in the file manager: \
+         in-process `ShellExecuteExW` on Windows, so there is no child of ours to hold",
+    ),
+    (
+        "src/engine/process/runner.rs",
+        "Ownership::PersonLaunched",
+        1,
+        Outside::PersonLaunch,
+        "`run_person_launch` builds it from its caller's reason; nothing else may",
+    ),
+    (
+        "src/engine/process/runner.rs",
+        "run_person_launch(",
+        1,
+        Outside::Definition,
+        "the definition: `run_captured` with the child marked as a person's",
+    ),
+    (
+        "src/harness/hosted.rs",
+        ".spawn_locked(",
+        1,
+        Outside::Detached,
+        "Unix only (`setsid` in `pre_exec`): the hosted Manvi is meant to outlive this app, \
+         and is kept out of procguard so the quit sweep never reaches it",
+    ),
+    (
+        "src/procguard/mod.rs",
+        ".spawn_locked(",
+        6,
+        Outside::Definition,
+        "`LockedSpawn`'s `output_locked` and `status_locked` bodies, `spawn_outliving` \
+         behind `spawn_detached` (one on Unix; on Windows the breakaway try and its retry), \
+         and the Windows `taskkill` helper, which is bounded, killed and reaped in place",
+    ),
+    (
+        "src/procguard/mod.rs",
+        ".status_locked(",
+        1,
+        Outside::Definition,
+        "the body of `run_passthrough`",
+    ),
+    (
+        "src/procguard/mod.rs",
+        "Ownership::PersonLaunched",
+        1,
+        Outside::Definition,
+        "the Windows seam reading the ownership: such a child is put in no job",
+    ),
+    (
+        "src/procguard/mod.rs",
+        "run_passthrough(",
+        1,
+        Outside::Definition,
+        "the definition of the CLI passthrough",
+    ),
+    (
+        "src/procguard/mod.rs",
+        "spawn_detached(",
+        1,
+        Outside::Definition,
+        "the definition of the detached spawn",
+    ),
+    (
+        "src/terminal/mod.rs",
+        ".spawn_command(",
+        1,
+        Outside::Pty,
+        "the terminal session's shell: `portable-pty` builds the process and its attribute \
+         list, so no job is attached; console clients end with the pseudoconsole, and a \
+         descendant that left that console survives a crash of the owner",
+    ),
+];
+
+const OUTSIDE_TOKENS: &[&str] = &[
+    ".spawn_command(",
+    ".opener()",
+    "spawn_detached(",
+    "run_passthrough(",
+    "run_person_launch(",
+    "Ownership::PersonLaunched",
+    ".spawn_locked(",
+    ".output_locked(",
+    ".status_locked(",
+];
+
+#[test]
+fn every_child_creator_outside_the_seam_is_classified() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs(&root, &mut files);
+    assert!(files.len() > 50, "only found {} files", files.len());
+    let test_only = test_only_files(&root, &files);
+    assert!(!test_only.is_empty(), "no test-only module files resolved");
+
+    let mut found: BTreeMap<(String, &str), Vec<usize>> = BTreeMap::new();
+    let mut scanned = 0usize;
+    for file in &files {
+        if test_only.contains(file) {
+            continue;
+        }
+        let rel = file
+            .trim_prefix(env!("CARGO_MANIFEST_DIR"))
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(file).expect("read source");
+        let production = strip_test_items(&text);
+        scanned += production.len();
+        for (line_no, line) in &production {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for token in OUTSIDE_TOKENS {
+                if line.contains(token) {
+                    found
+                        .entry((rel.clone(), token))
+                        .or_default()
+                        .push(*line_no);
+                }
+            }
+        }
+    }
+    assert!(scanned > 10_000, "read only {scanned} production lines");
+
+    let mut listed: BTreeMap<(String, &str), usize> = BTreeMap::new();
+    for (file, token, count, class, why) in OUTSIDE_THE_SEAM {
+        assert!(
+            OUTSIDE_TOKENS.contains(token),
+            "{file}: {token} is not a token this scan looks for"
+        );
+        assert!(
+            why.len() > 20,
+            "{file} {token} ({class:?}) is listed without a reason"
+        );
+        assert!(
+            listed.insert((file.to_string(), token), *count).is_none(),
+            "{file} {token} is listed twice"
+        );
+    }
+    let unlisted: Vec<String> = found
+        .iter()
+        .filter(|(site, _)| !listed.contains_key(*site))
+        .map(|((file, token), lines)| format!("{file} {token} at lines {lines:?}"))
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "these create a child outside `procguard::spawn`, or mark one as a person's, and \
+         are not classified in OUTSIDE_THE_SEAM. Route the child through the seam as \
+         `Ownership::Owned`, or list the site with the reason it may outlive Waylode:\n{}",
+        unlisted.join("\n")
+    );
+    let drifted: Vec<String> = listed
+        .iter()
+        .filter_map(|((file, token), count)| {
+            let lines = found
+                .get(&(file.clone(), *token))
+                .map_or(&[][..], Vec::as_slice);
+            (lines.len() != *count).then(|| {
+                format!(
+                    "{file} {token}: listed {count}, found {} at {lines:?}",
+                    lines.len()
+                )
+            })
+        })
+        .collect();
+    assert!(
+        drifted.is_empty(),
+        "OUTSIDE_THE_SEAM no longer matches the source (a site was added, moved out or \
+         removed; a listed site that no longer exists must be deleted):\n{}",
+        drifted.join("\n")
+    );
+    // The one producer of a person's child is the runner; everything else
+    // that says so is the seam reading it.
+    let producers: Vec<&str> = OUTSIDE_THE_SEAM
+        .iter()
+        .filter(|(file, token, ..)| {
+            *token == "Ownership::PersonLaunched" && *file != "src/procguard/mod.rs"
+        })
+        .map(|(file, ..)| *file)
+        .collect();
+    assert_eq!(producers, ["src/engine/process/runner.rs"]);
+}
+
+/// `creation_flags` is a setter, not an OR: a second call anywhere replaces
+/// `CREATE_NO_WINDOW`, or the `CREATE_SUSPENDED` the seam sets while it puts an
+/// owned child in its job. So only the no-window helper and procguard may call
+/// it, on `std` or `tokio` commands alike.
+#[test]
+fn creation_flags_are_set_only_by_the_no_window_helper_and_procguard() {
+    const SETTERS: &[(&str, usize, &str)] = &[
+        (
+            "src/engine/process/no_window.rs",
+            2,
+            "`apply_no_window` and its tokio twin: CREATE_NO_WINDOW and nothing else",
+        ),
+        (
+            "src/procguard/mod.rs",
+            4,
+            "the seam: CREATE_NO_WINDOW | CREATE_SUSPENDED for an owned child's spawn and \
+             CREATE_NO_WINDOW restored after it, and `spawn_detached`'s breakaway and its \
+             retry without",
+        ),
+    ];
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs(&root, &mut files);
+    assert!(files.len() > 50, "only found {} files", files.len());
+    let test_only = test_only_files(&root, &files);
+    let mut found: BTreeMap<String, usize> = BTreeMap::new();
+    for file in &files {
+        if test_only.contains(file) {
+            continue;
+        }
+        let rel = file
+            .trim_prefix(env!("CARGO_MANIFEST_DIR"))
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(file).expect("read source");
+        let count = strip_test_items(&text)
+            .iter()
+            .filter(|(_, line)| {
+                !line.trim_start().starts_with("//") && line.contains(".creation_flags(")
+            })
+            .count();
+        if count > 0 {
+            found.insert(rel, count);
+        }
+    }
+    let expected: BTreeMap<String, usize> = SETTERS
+        .iter()
+        .map(|(file, count, _)| (file.to_string(), *count))
+        .collect();
+    assert_eq!(
+        found, expected,
+        "a new `creation_flags` call: it replaces the flags the seam relies on. Build the \
+         command through `engine::process::apply_no_window` and let `procguard::spawn` own \
+         the rest"
+    );
+}
+
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;

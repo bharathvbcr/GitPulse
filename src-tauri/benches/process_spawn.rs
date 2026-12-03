@@ -251,7 +251,12 @@ fn background_band(resident: &[u8]) {
                 timed(&mut || {
                     let mut cmd = Command::new("/usr/bin/true");
                     trivial_in(&mut cmd);
-                    let (child, registration) = procguard::spawn(&mut cmd, "bench").expect("spawn");
+                    let (child, registration) = procguard::spawn(
+                        &mut cmd,
+                        "bench",
+                        waylode_lib::procguard::Ownership::Owned,
+                    )
+                    .expect("spawn");
                     (child, Some(registration))
                 })
             }),
@@ -286,8 +291,12 @@ fn background_band(resident: &[u8]) {
                 timed(&mut || {
                     let mut cmd = Command::new("/usr/bin/true");
                     trivial_in(&mut cmd);
-                    let (child, registration) =
-                        procguard::spawn_background(&mut cmd, "bench").expect("spawn");
+                    let (child, registration) = procguard::spawn_background(
+                        &mut cmd,
+                        "bench",
+                        waylode_lib::procguard::Ownership::Owned,
+                    )
+                    .expect("spawn");
                     (child, Some(registration))
                 })
             }),

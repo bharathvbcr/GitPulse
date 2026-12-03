@@ -2041,7 +2041,11 @@ fn spawn_with_profile(
     }
     // Its own process group, and registered, so this long-lived child dies
     // with us rather than outliving the app that started it.
-    let started = crate::procguard::spawn(&mut command, "manvi serve");
+    let started = crate::procguard::spawn(
+        &mut command,
+        "manvi serve",
+        crate::procguard::Ownership::Owned,
+    );
     // The parent's copy of the key's pipe closes here, the child having its own.
     drop(command);
     let (mut child, guard) = match started {
@@ -3923,8 +3927,12 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (mut child, guard) =
-            crate::procguard::spawn(&mut command, "shutdown fixture").expect("spawn fixture");
+        let (mut child, guard) = crate::procguard::spawn(
+            &mut command,
+            "shutdown fixture",
+            crate::procguard::Ownership::Owned,
+        )
+        .expect("spawn fixture");
         let stdin = child.stdin.take().expect("piped stdin");
         (child, guard, stdin)
     }
@@ -4033,8 +4041,12 @@ mod tests {
             .stderr(Stdio::piped());
         // Through the same seam production uses, so the helper cannot drift
         // into testing a child shape that never ships.
-        let (mut child, guard) = crate::procguard::spawn(&mut command, "scripted sidecar")
-            .expect("spawn scripted sidecar");
+        let (mut child, guard) = crate::procguard::spawn(
+            &mut command,
+            "scripted sidecar",
+            crate::procguard::Ownership::Owned,
+        )
+        .expect("spawn scripted sidecar");
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -5389,7 +5401,11 @@ done
                 }),
                 "round {round}: no unrelated child ran while the key's pipe was open"
             );
-            let started = crate::procguard::spawn(&mut command, "fake manvi");
+            let started = crate::procguard::spawn(
+                &mut command,
+                "fake manvi",
+                crate::procguard::Ownership::Owned,
+            );
             drop(command);
             let (mut child, _guard) = started.unwrap();
             let status = wait_bounded(&mut child, 20);
@@ -6149,7 +6165,12 @@ while IFS= read -r line; do handle "$line" & done
         let scratch = ScratchDir::new(dir.clone());
         let mut command = Command::new("sleep");
         command.arg("30");
-        let (mut child, guard) = crate::procguard::spawn(&mut command, "abandon test").unwrap();
+        let (mut child, guard) = crate::procguard::spawn(
+            &mut command,
+            "abandon test",
+            crate::procguard::Ownership::Owned,
+        )
+        .unwrap();
         let pid = child.id();
         let error = abandon_spawn(&mut child, &guard, &scratch, "no handles");
         assert!(matches!(error, HarnessError::Unavailable(_)));

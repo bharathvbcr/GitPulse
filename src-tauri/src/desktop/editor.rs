@@ -687,15 +687,20 @@ fn open_with_repo(
 /// Runs the launcher through the bounded process runner. A launcher whose
 /// editor keeps its pipes open after it exits comes back with a cut stderr
 /// rather than an error, which is right: the launch itself succeeded.
+///
+/// A person asked for this editor and expects it to stay, so the launcher is
+/// started as theirs: on Windows neither it nor the editor it starts is held
+/// in a kill-on-close job, and quitting Waylode leaves the editor open.
 fn run_launcher(launcher: &Path, args: &[String]) -> Result<Launch, CommandError> {
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    match process::run_captured(
+    match process::run_person_launch(
         &launcher.to_string_lossy(),
         &argv,
         None,
         LAUNCH_TIMEOUT,
         &[],
         STDERR_TAIL_BYTES,
+        "an editor the person chose to open a file in",
     )? {
         RunOutcome::Finished(run) => Ok(Launch::Finished {
             success: run.success,

@@ -399,8 +399,11 @@ fn run_claude_summary(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let (mut child, registration) = crate::procguard::spawn(&mut cmd, "mavi summary")
-        .map_err(|e| CommandError::plain(format!("Could not start Claude to summarize: {e}")))?;
+    let (mut child, registration) =
+        crate::procguard::spawn(&mut cmd, "mavi summary", crate::procguard::Ownership::Owned)
+            .map_err(|e| {
+                CommandError::plain(format!("Could not start Claude to summarize: {e}"))
+            })?;
 
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();

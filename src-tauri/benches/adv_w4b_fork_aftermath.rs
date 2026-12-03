@@ -77,9 +77,9 @@ fn main() {
         let mut cmd = trivial();
         let started = Instant::now();
         let (mut child, registration) = if background && !no_bg {
-            procguard::spawn_background(&mut cmd, "bench")
+            procguard::spawn_background(&mut cmd, "bench", waylode_lib::procguard::Ownership::Owned)
         } else {
-            procguard::spawn(&mut cmd, "bench")
+            procguard::spawn(&mut cmd, "bench", waylode_lib::procguard::Ownership::Owned)
         }
         .expect("spawn");
         let spawned = started.elapsed();
