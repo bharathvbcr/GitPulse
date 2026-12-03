@@ -154,6 +154,29 @@ describe("failure reporting a CI reader can see", () => {
     expect(off).toBeLessThan(ci.indexOf("run: bun run test:webkit:all"));
   });
 
+  // The windows-latest image has client-area animation off and a 1024x768
+  // screen. WebView2 matched prefers-reduced-motion, so every exit and outro
+  // check saw "0 animate calls", and the 1400x1000 window was shrunk to fit,
+  // so every check written for that viewport measured the wrong layout. The
+  // native runner refuses either host with the reason, and e2e-desktop.yml
+  // fixes both before the WebView2 step.
+  it("never measures a WebView2 host that reduces motion or cannot hold the window", () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const runner = readFileSync(path.join(here, "..", "src-tauri", "examples", "webview_regressions.rs"), "utf8");
+    expect(runner).toContain('matchMedia("(prefers-reduced-motion: reduce)").matches');
+    expect(runner).toMatch(/with_initialization_script_for_main_only\(HOST_PROBE, true\)\s*\.with_ipc_handler/);
+    expect(runner).toContain("LogicalSize::new(VIEWPORT.0, VIEWPORT.1)");
+    const ci = readFileSync(path.join(here, "..", ".github", "workflows", "e2e-desktop.yml"), "utf8");
+    const native = ci.indexOf("- name: Native WebView2 UI Regressions");
+    const animation = ci.indexOf("SystemParametersInfo(0x1043, 0, [IntPtr]1, 3)");
+    const screen = ci.indexOf("Set-DisplayResolution -Width 1920 -Height 1080 -Force");
+    expect(native).toBeGreaterThan(-1);
+    expect(animation).toBeGreaterThan(-1);
+    expect(screen).toBeGreaterThan(-1);
+    expect(animation).toBeLessThan(native);
+    expect(screen).toBeLessThan(native);
+  });
+
   // WebKit matches :focus only in a key window; on the runner a window that is
   // never activated never becomes key, so the focus-edge check in tab-switch
   // saw the resting edge. CI lets the runner take focus; a local run does not.
