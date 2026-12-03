@@ -598,6 +598,7 @@ pub fn resolved_target_hash(config_stdout: &[u8]) -> Result<String, RunnerRefusa
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::procguard::LockedSpawn as _;
 
     fn env(control: Option<&str>, config: Option<&str>) -> SshEnv {
@@ -750,6 +751,8 @@ mod tests {
         }
     }
 
+    // Windows: the round trip runs `/bin/sh`, which is not there.
+    #[cfg(unix)]
     #[test]
     fn quote_for_script_round_trips_through_a_real_shell() {
         for text in [

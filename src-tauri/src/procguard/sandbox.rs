@@ -533,6 +533,15 @@ pub fn wrap_command(
 mod tests {
     use super::*;
 
+    // The three tests marked `#[cfg(unix)]` build seatbelt and bwrap profiles for
+    // POSIX fixture paths (`/workspace/repo`). Both backends are Unix-only:
+    // `probe_sandbox_support_with` reports `SandboxBackend::Unsupported` for
+    // every other OS (see the `not(any(macos, linux))` arm of
+    // `probe_sandbox_support`), so no profile is ever built on Windows, and the
+    // builders' `Path::is_absolute` check rightly refuses `/workspace/repo`
+    // there.
+
+    #[cfg(unix)]
     #[test]
     fn seatbelt_profile_escapes_special_chars_and_denies_sensitive_dirs() {
         let mut cfg = SandboxConfig::new(r#"/tmp/work"tree\dir"#);
@@ -574,6 +583,7 @@ mod tests {
         assert!(build_seatbelt_profile(&rel_cfg).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn bwrap_args_bind_worktree_git_target_and_leave_sensitive_dirs_unmapped() {
         let mut cfg = SandboxConfig::new("/workspace/repo/wt-1");
@@ -605,6 +615,7 @@ mod tests {
         assert_eq!(&args[tail_idx + 1..], ["cargo", "test"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn bwrap_masks_denied_path_when_nested_inside_writable_bind() {
         let mut cfg = SandboxConfig::new("/workspace/repo");
