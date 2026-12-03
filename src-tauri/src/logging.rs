@@ -42,6 +42,7 @@ impl Drop for InsideLogger {
     }
 }
 
+pub(crate) mod crash;
 pub(crate) mod forward;
 pub(crate) mod performance;
 pub(crate) mod retention;
@@ -1345,8 +1346,18 @@ pub(crate) fn install_panic_hook_for(logger: Arc<RingLogger>) {
         // every reader of this log — the ring, the file, the report — treats a
         // line as an entry, and an embedded newline would forge entries that
         // no longer parse.
-        for line in backtrace_lines(PANIC_BACKTRACE_LINES) {
-            logger.write_entry(Level::Error, "panic", &line);
+        let frames = backtrace_lines(PANIC_BACKTRACE_LINES);
+        for line in &frames {
+            logger.write_entry(Level::Error, "panic", line);
+        }
+        // The same capture, for the next launch to offer as a crash report.
+        // Armed by the app alone; a no-op in every other binary.
+        if let Err(error) = crash::record_panic(&payload, &location, &frames) {
+            logger.write_entry(
+                Level::Warn,
+                "panic",
+                &format!("crash marker not written: {error}"),
+            );
         }
     }));
 }
@@ -1804,6 +1815,50 @@ mod tests {
         assert!(
             lines.iter().any(|l| l.contains("panic at ")),
             "hook must record a location: {lines:?}"
+        );
+    }
+
+    /// The hook is also the crash marker's only writer. Unarmed (every binary but
+    /// the app) it leaves nothing; armed, a panic is what the next launch
+    /// is offered, with the same backtrace the log got.
+    #[test]
+    fn panic_hook_writes_the_crash_marker_only_when_the_app_armed_it() {
+        let _guard = HOOK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = std::panic::take_hook();
+        let logger = Arc::new(RingLogger::new(LevelFilter::Trace));
+        install_panic_hook_for(logger.clone());
+
+        crash::disarm_for_tests();
+        let _ = std::panic::catch_unwind(|| panic!("unarmed-probe"));
+        assert!(
+            crash::pending_for_tests(dir.path()).is_none(),
+            "unarmed panic wrote a marker"
+        );
+
+        crash::arm_for_tests(dir.path().to_path_buf(), "4242-1");
+        let _ = std::panic::catch_unwind(|| panic!("root-cause-probe"));
+        crash::disarm_for_tests();
+        std::panic::set_hook(original);
+
+        let marker = crash::pending_for_tests(dir.path()).expect("armed panic wrote a marker");
+        assert_eq!(marker.kind, crash::CrashKind::Panic);
+        assert_eq!(marker.session_id, "4242-1");
+        // The hook is process-global, so a concurrent test's panic may share the
+        // window; the burst rule has its own deterministic test in crash.rs.
+        assert!(
+            marker.message.contains("probe"),
+            "message: {}",
+            marker.message
+        );
+        assert!(
+            marker.location.contains("logging.rs"),
+            "location: {}",
+            marker.location
+        );
+        assert!(
+            !marker.backtrace.is_empty(),
+            "the marker carries the backtrace the log got"
         );
     }
 

@@ -128,6 +128,8 @@ use desktop::{
     cmd_take_pending_open, cmd_webview_idle_hint,
 };
 #[cfg(feature = "gui")]
+use logging::crash::{cmd_crash_report_pending, cmd_crash_report_post, cmd_crash_report_resolve};
+#[cfg(feature = "gui")]
 use logging::{
     cmd_diagnostic_log_files, cmd_diagnostic_log_forward, cmd_diagnostic_log_tail,
     cmd_diagnostic_persisted_log, cmd_diagnostic_reveal_logs, cmd_diagnostic_set_detailed,
@@ -359,6 +361,9 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            // This launch owns the app now: read how the last one ended, then
+            // mark this one as running (cleared by `teardown::run`).
+            logging::crash::begin_session();
             // A signal exit stops what procguard does not own; the normal exit
             // reaches the same teardown from `RunEvent::Exit`.
             {
@@ -940,6 +945,9 @@ pub fn run() {
             cmd_diagnostic_log_forward,
             cmd_diagnostic_set_detailed,
             cmd_diagnostic_reveal_logs,
+            cmd_crash_report_pending,
+            cmd_crash_report_resolve,
+            cmd_crash_report_post,
             cmd_ledger_tail,
             cmd_ledger_status,
             cmd_task_view,

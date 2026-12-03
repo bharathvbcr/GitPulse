@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 176 contracts over
- * 452 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 177 contracts over
+ * 454 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -369,6 +369,9 @@ export const CONTRACTS = Object.freeze([
   // fields that must not drift: drop either and a record cut short by the size
   // cap, or a prune that could not run, reads as a full seven days.
   { label: "log-files", rustPath: rust("logging", "retention.rs"), tsPath: ts("diagnostics", "logFiles.ts"), structs: ["LogFileInfo", "LogPruneSummary", "LogFilesReport"] },
+  // A crash marker is shown, edited and posted from what these fields say: a
+  // dropped field would silently send a report without its message or build.
+  { label: "crash-report", rustPath: rust("logging", "crash.rs"), tsPath: ts("diagnostics", "crashReport.ts"), structs: ["CrashMarker", "CrashReportView"] },
   { label: "log-forward", rustPath: rust("logging", "forward.rs"), tsPath: ts("diagnostics", "logFiles.ts"), structs: ["ForwardOutcome"] },
   // A degraded subsystem and a mismatched daemon are only ever shown, so a
   // dropped field would silently stop saying so.

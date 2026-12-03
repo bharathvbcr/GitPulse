@@ -410,8 +410,9 @@ describe("annotated but unregistered commands", () => {
     // (cmd_best_of_n_list, _start, _promote), cmd_transcript_fts_search,
     // cmd_mcp_inspector_recent, cmd_custom_launchers_list/_save and
     // cmd_workspace_import_preview. 416 + 49 = 465.
+    // 468 with cmd_crash_report_pending, _resolve and _post (the crash dialog).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(465);
+    expect(found.size).toBe(468);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

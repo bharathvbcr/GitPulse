@@ -31,6 +31,9 @@ pub fn run(terminals: &TerminalSessions) {
                 log::warn!(target: "shutdown", "{}", sweep.describe());
             }
         });
+        // Last: everything above ran, so this exit was a clean one. A crash
+        // or kill before this line leaves the sentinel for the next launch.
+        crate::logging::crash::mark_clean_exit();
     });
 }
 

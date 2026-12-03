@@ -543,7 +543,7 @@ pub fn start_log_pruner() {
 
 // ---- report ---------------------------------------------------------------
 
-fn home_dir() -> String {
+pub(super) fn home_dir() -> String {
     #[cfg(windows)]
     let var = "USERPROFILE";
     #[cfg(not(windows))]

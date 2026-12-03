@@ -80,6 +80,7 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
         );
         return;
     }
+    crate::logging::crash::record_web_content(&label);
     let (count, delay) = {
         let mut breakers = BREAKERS
             .lock()
