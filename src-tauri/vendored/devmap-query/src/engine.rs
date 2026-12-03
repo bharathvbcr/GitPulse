@@ -4240,7 +4240,18 @@ pub fn clone_path_scope(raw: &str, repo_root: Option<&str>) -> Result<String, St
              repository-relative file or directory"
         )
     };
-    let relative = if Path::new(raw).is_absolute() {
+    // `is_absolute` alone misses a rooted path without a drive on Windows
+    // (`/etc/passwd`, `\\x`) and a drive-relative one (`C:x`): neither is
+    // repository-relative, so each is placed under the root like any
+    // absolute path, and refused when it is not under it.
+    let path = Path::new(raw);
+    let rooted = path.is_absolute()
+        || path.has_root()
+        || matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        );
+    let relative = if rooted {
         let Some(root) = repo_root else {
             return Err(format!(
                 "clone path {raw:?} is absolute, and this index records no repository root to \
