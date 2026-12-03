@@ -410,9 +410,14 @@ fn a_lock_free_read_never_sees_nul_bytes_or_a_terminated_bad_line() {
         1 + ok.len() * ROWS,
         "rows that no Ok append wrote"
     );
+    // A lock wait that expires is the caller being told, not a loss, but on a
+    // healthy store it is rare: past one batch in ten, appends are being
+    // refused under contention, which a person would see as claims refused.
     assert!(
-        ok.len() * 2 >= CHILDREN_LF * BATCHES,
-        "fewer than half the batches got the lock, so the run checked little: {timeouts:?}"
+        timeouts.len() * 10 <= CHILDREN_LF * BATCHES,
+        "{} of {} batches timed out on the claim lock: {timeouts:?}",
+        timeouts.len(),
+        CHILDREN_LF * BATCHES
     );
 }
 
