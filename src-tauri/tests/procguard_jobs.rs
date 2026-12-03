@@ -394,6 +394,10 @@ fn role_owner() {
         // The child has exited and left a helper; then the kill path runs.
         "stop-after-exit" => {
             let exited = hermetic_env::wait_until(READY_WAIT, || registration.exited(&mut child));
+            // The test opens the helper before the job closes: a pid read from
+            // `pids` could otherwise already be gone, and cannot be opened.
+            let go = dir.join("go");
+            hermetic_env::wait_until(READY_WAIT, || go.exists());
             let status = registration.stop_and_reap(&mut child, Duration::ZERO);
             publish(&dir, "stopped", &format!("exited={exited} {status:?}"));
         }
@@ -676,6 +680,9 @@ fn stop_and_reap_takes_a_helper_an_exited_child_left_behind() {
     );
     let pids = fixture.pids("pids");
     let grandchild = Held::open(pids[1], "the helper an exited child left");
+    // Only now may the owner end the job: until the helper is held by handle it
+    // could die first and its pid would no longer open (os error 87).
+    publish(fixture.path(), "go", "");
     let stopped = fixture.read("stopped");
     grandchild.must_die(
         &format!("stop_and_reap ran after its parent exited ({stopped})"),
