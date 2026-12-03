@@ -654,6 +654,13 @@ impl DepsScanner {
 
 fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTargets), CommandError> {
     let (listed, file_limit) = list_repo_files(repo)?;
+    // `testdata` holds fixtures: inputs to a test, never built or installed,
+    // which the Go tool skips by the same name. Their manifests have no
+    // lockfile by design and their modules are not the repository's
+    // dependencies, so every pass below sees the list without them.
+    let (listed, testdata): (Vec<String>, Vec<String>) = listed
+        .into_iter()
+        .partition(|rel| !rel.split('/').any(|seg| seg == "testdata"));
     let mut limit_notices = file_limit.into_iter().collect::<Vec<_>>();
     let mut other: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut issues = Vec::new();
@@ -661,16 +668,7 @@ fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTarge
     let mut targets = ScanTargets::default();
     let mut npm_manifest_candidates = 0usize;
 
-    let mut testdata_skipped = 0usize;
     for rel in &listed {
-        // `testdata` holds fixtures: inputs to a test, never built or
-        // shipped, which the Go tool skips by the same name. Their manifests
-        // have no lockfile by design, and their modules are not the
-        // repository's dependencies. Counted, and reported below, not hidden.
-        if rel.split('/').any(|seg| seg == "testdata") {
-            testdata_skipped += 1;
-            continue;
-        }
         let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
         if let Some(family) = LanguageDetector::ecosystem_hint(rel) {
             if family != "npm" {
@@ -703,13 +701,19 @@ fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTarge
             ),
         }
     }
+    // Counted, and reported, not hidden: only the skipped files a scan would
+    // otherwise have read, not every fixture source file.
+    let testdata_skipped = testdata
+        .iter()
+        .filter(|rel| is_dependency_input(rel))
+        .count();
     if testdata_skipped > 0 {
         push_issue(
             &mut issues,
             "info",
             "testdata_skipped",
             format!(
-                "{testdata_skipped} manifest(s) under testdata/ were not scanned: testdata holds test fixtures, which are never built or installed."
+                "{testdata_skipped} dependency manifest(s) or lockfile(s) under testdata/ were not scanned: testdata holds test fixtures, which are never built or installed."
             ),
             None,
         );
@@ -1004,10 +1008,24 @@ fn collect_side_target(name: &str, rel: &str, targets: &mut ScanTargets) {
         targets.gemfile_locks.push(rel.to_string());
         return;
     }
-    // requirements.txt, requirements-dev.txt, requirements/production.txt …
-    if name.starts_with("requirements") && name.ends_with(".txt") || name == "constraints.txt" {
+    if is_py_requirements_name(name) {
         targets.py_requirements.push(rel.to_string());
     }
+}
+
+/// requirements.txt, requirements-dev.txt, requirements/production.txt …
+fn is_py_requirements_name(name: &str) -> bool {
+    name.starts_with("requirements") && name.ends_with(".txt") || name == "constraints.txt"
+}
+
+/// Whether the tracked-file walk would read `rel` as a dependency manifest,
+/// lockfile or audit input: an ecosystem file, a pip requirements file, or a
+/// Python file recorded as unaudited.
+fn is_dependency_input(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    LanguageDetector::ecosystem_hint(rel).is_some()
+        || is_py_requirements_name(name)
+        || python_unaudited_name(name)
 }
 
 fn cap_target_list(
@@ -7269,8 +7287,30 @@ exit 0
             "testdata/go.mod",
             "module fixture\n\ngo 1.26.4\n",
         );
-        git_add(repo.path(), "tools/linker/testdata/workspace/package.json");
-        git_add(repo.path(), "testdata/go.mod");
+        write(
+            repo.path(),
+            "tools/linker/testdata/py/requirements-dev.txt",
+            "requests==2.0.0\n",
+        );
+        write(
+            repo.path(),
+            "tools/linker/testdata/py/uv.lock",
+            "version = 1\n",
+        );
+        write(
+            repo.path(),
+            "tools/linker/testdata/input.txt",
+            "not a manifest\n",
+        );
+        for rel in [
+            "tools/linker/testdata/workspace/package.json",
+            "testdata/go.mod",
+            "tools/linker/testdata/py/requirements-dev.txt",
+            "tools/linker/testdata/py/uv.lock",
+            "tools/linker/testdata/input.txt",
+        ] {
+            git_add(repo.path(), rel);
+        }
 
         let report = DepsScanner::scan_with(
             repo.path().to_str().unwrap(),
@@ -7298,10 +7338,18 @@ exit 0
             .filter(|i| i.code == "testdata_skipped")
             .collect();
         assert_eq!(skipped.len(), 1, "{:?}", report.issues);
+        // Four dependency inputs; the plain fixture file is not counted.
         assert!(
-            skipped[0].message.starts_with("2 manifest(s)"),
+            skipped[0].message.starts_with("4 dependency manifest(s)"),
             "{:?}",
             skipped[0]
+        );
+        // No other part of the report reaches into a fixture tree either,
+        // including the unaudited-Python inventory.
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(
+            !json.contains("linker/testdata") && !json.contains("\"testdata/go.mod"),
+            "{json}"
         );
     }
 
