@@ -1701,7 +1701,6 @@ fn attach_claude_key(
 /// and `manvi use`.
 pub(crate) fn manvi_probe_command(binary: &str, args: &[&str]) -> Command {
     let mut probe = Command::new(binary);
-    crate::engine::process::apply_no_window(&mut probe);
     probe.args(args).env_clear();
     for (name, value) in sidecar_ambient_env(std::env::vars_os()) {
         probe.env(name, value);
@@ -1914,7 +1913,6 @@ fn sidecar_command(
         }
         _ => Command::new(binary),
     };
-    crate::engine::process::apply_no_window(&mut command);
     command.env_clear();
     for (name, value) in sidecar_ambient_env(std::env::vars_os()) {
         command.env(name, value);
@@ -2195,7 +2193,6 @@ fn handshake_sidecar(
 #[cfg(unix)]
 pub(crate) fn serve_usage(binary: &str, deadline: Duration) -> Result<String, String> {
     let mut command = Command::new(binary);
-    crate::engine::process::apply_no_window(&mut command);
     command.args(["serve", "--help"]).env_clear();
     for (name, value) in sidecar_ambient_env(std::env::vars_os()) {
         command.env(name, value);

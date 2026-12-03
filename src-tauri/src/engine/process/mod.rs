@@ -9,7 +9,6 @@ mod clock;
 pub(crate) mod deferral_retry;
 mod env;
 mod gate;
-mod no_window;
 #[cfg(unix)]
 mod pipe_drain;
 mod qos;
@@ -62,7 +61,6 @@ pub(in crate::engine::process) use env::{
 };
 #[cfg(target_os = "macos")]
 pub(crate) use env::{developer_dirs, past_xcrun_git_shim, REAL_GIT_DIRS};
-pub use no_window::{apply_no_window, apply_no_window_tokio, CREATE_NO_WINDOW};
 
 #[cfg(not(test))]
 pub use gate::run_process_with_shared_spawn_budget;

@@ -92,6 +92,14 @@
 //! attributes, so a terminal's tree relies on pseudoconsole teardown (the
 //! owner's ConPTY handles close with it, and console-attached clients end). A
 //! descendant that detached from that console survives a crash of the owner.
+//!
+//! Both seams, [`spawn`] and [`LockedSpawn`], also start a console child of a
+//! process that has no console (the release app) with `CREATE_NO_WINDOW`, so
+//! that each `git` does not open a console window of its own. A process that
+//! has a console keeps its children on it, so they still get its Ctrl+C. An
+//! owned child's flags are that word plus `CREATE_SUSPENDED` for the spawn
+//! (see [`spawn`]), and a detached child's are that word plus
+//! `CREATE_BREAKAWAY_FROM_JOB` (see [`spawn_detached`]).
 
 pub mod sandbox;
 #[cfg(unix)]
@@ -795,10 +803,19 @@ pub trait LockedSpawn {
     fn status_locked(&mut self) -> io::Result<std::process::ExitStatus>;
 }
 
+/// `Command::spawn` under the lock, with the creation flags exactly as the
+/// caller left them. `spawn_locked` is this after `sys::hide_console`; a
+/// caller that builds its own Windows flags word (`spawn_outliving`) spawns
+/// here, because `hide_console` would replace it.
+#[allow(clippy::disallowed_methods)]
+fn spawn_under_lock(cmd: &mut Command) -> io::Result<Child> {
+    with_inheritance_lock(|| cmd.spawn())
+}
+
 impl LockedSpawn for Command {
-    #[allow(clippy::disallowed_methods)]
     fn spawn_locked(&mut self) -> io::Result<Child> {
-        with_inheritance_lock(|| self.spawn())
+        sys::hide_console(self);
+        spawn_under_lock(self)
     }
 
     fn output_locked(&mut self) -> io::Result<std::process::Output> {
@@ -975,8 +992,9 @@ pub fn inherit_fd_at(cmd: &mut Command, fd: std::os::fd::OwnedFd, target: std::o
 /// outside the job; it is never handed back suspended. A child that cannot be
 /// put in a job (an outer job that forbids nesting) still runs, and is counted
 /// in [`containment`]. For that the seam owns the creation flags of an owned
-/// child: it sets `CREATE_NO_WINDOW | CREATE_SUSPENDED` for the spawn and
-/// leaves `CREATE_NO_WINDOW`, which every seam builder sets anyway.
+/// child: it sets `CREATE_SUSPENDED` (plus `CREATE_NO_WINDOW` when this
+/// process has no console) for the spawn, and takes `CREATE_SUSPENDED` off
+/// again afterwards.
 pub fn spawn(
     cmd: &mut Command,
     label: &str,
@@ -2221,6 +2239,10 @@ mod sys {
         cmd.process_group(0);
     }
 
+    /// A child here shares our terminal or has none; there is no console
+    /// window to keep from appearing. See the Windows arm.
+    pub(super) fn hide_console(_cmd: &mut Command) {}
+
     /// `Ok(true)` when the signal reached a live member of the group,
     /// `Ok(false)` when there was nothing left in it to signal.
     ///
@@ -2512,11 +2534,7 @@ fn run_tree_killer(cmd: &mut Command, timeout: Duration) -> io::Result<bool> {
 
 #[cfg(windows)]
 mod sys {
-    use super::{
-        ConsoleEvent, ConsoleHost, JobSupport, LockedSpawn, OuterJob, Ownership, SignalGuard,
-        LEDGER,
-    };
-    use crate::engine::process::CREATE_NO_WINDOW;
+    use super::{ConsoleEvent, ConsoleHost, JobSupport, OuterJob, Ownership, SignalGuard, LEDGER};
     use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::{ChildExt, CommandExt};
@@ -2696,14 +2714,27 @@ mod sys {
         }
     }
 
+    /// The creation flags that keep a console child from opening a window:
+    /// `CREATE_NO_WINDOW` for a process that has no console, nothing for one
+    /// that has. See [`hide_console`].
+    fn console_flags() -> u32 {
+        if has_console() {
+            0
+        } else {
+            CREATE_NO_WINDOW
+        }
+    }
+
     /// No `setpgid` here. An owned child starts suspended, so it can be put
     /// in its job before it runs an instruction: `git.exe` is a shim that
     /// starts its real child at once, and a child started before the assign
-    /// would be outside the job for good. `creation_flags` replaces, and every
-    /// seam builder sets `CREATE_NO_WINDOW`, so that is carried here.
+    /// would be outside the job for good. `creation_flags` replaces the whole
+    /// word, so the console flag is carried with `CREATE_SUSPENDED` in one call.
     pub(super) fn prepare(cmd: &mut Command, ownership: Ownership) {
         if ownership.is_contained() {
-            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+            cmd.creation_flags(console_flags() | CREATE_SUSPENDED);
+        } else {
+            hide_console(cmd);
         }
     }
 
@@ -2711,8 +2742,40 @@ mod sys {
     /// reused `Command` must never start a child nobody will resume.
     pub(super) fn after_spawn(cmd: &mut Command, ownership: Ownership) {
         if ownership.is_contained() {
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            hide_console(cmd);
         }
+    }
+
+    /// `CREATE_NO_WINDOW` from `<winbase.h>`.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Keeps a console child of a process without a console from opening a
+    /// console window.
+    ///
+    /// The release app is a GUI-subsystem process (`windows_subsystem =
+    /// "windows"` in `main.rs`), so it has no console. Windows then gives each
+    /// console-subsystem child it starts (every `git`, `gh`, `devmap`) a new
+    /// console, and shows it: a window opened and closed for every call, which
+    /// on a repository's first load and on every status poll was a stream of
+    /// them (issue #17). `CREATE_NO_WINDOW` gives the child its console
+    /// without a window. Its standard handles are whatever the caller set, so
+    /// piped output is captured and inherited output still reaches the
+    /// caller's handles, as before.
+    ///
+    /// A process that has a console (a debug build, `waylode-mcp`,
+    /// `wayloded`) is left alone. Its children share that console, which shows
+    /// no new window, and they still get its Ctrl+C. Giving them a console of
+    /// their own would keep Ctrl+C from reaching them, and a `git` interrupted
+    /// with its CLI caller would be left running.
+    ///
+    /// Sets the whole creation-flags word, which `std` cannot read back, so
+    /// it would replace flags a caller had set. The seam's own flags
+    /// (`CREATE_SUSPENDED` in [`prepare`], `CREATE_BREAKAWAY_FROM_JOB` in
+    /// [`spawn_outliving`]) are therefore built from [`console_flags`] in the
+    /// same call, and a caller that needs flags of its own must add the
+    /// console flag itself.
+    pub(super) fn hide_console(cmd: &mut Command) {
+        cmd.creation_flags(console_flags());
     }
 
     /// Why an owned child is in no job.
@@ -2794,19 +2857,29 @@ mod sys {
     /// job this process is in; a job that forbids breakaway refuses the spawn
     /// with access denied, and the child is then started inside it.
     pub(super) fn spawn_outliving(cmd: &mut Command) -> io::Result<Child> {
-        cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
-        match cmd.spawn_locked() {
+        cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB | console_flags());
+        match super::spawn_under_lock(cmd) {
             Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
                 log::warn!(
                     target: "procguard",
                     "this process is in a job that forbids breakaway ({error}); starting the \
                      detached child inside it, so it ends when that job does"
                 );
-                cmd.creation_flags(0);
-                cmd.spawn_locked()
+                cmd.creation_flags(console_flags());
+                super::spawn_under_lock(cmd)
             }
             spawned => spawned,
         }
+    }
+
+    fn has_console() -> bool {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        // SAFETY: takes no arguments and only reads this process's console
+        // attachment.
+        !unsafe { GetConsoleWindow() }.is_null()
     }
 
     pub(super) fn request_stop(_pid: u32, _who: &str) -> io::Result<bool> {
@@ -2829,7 +2902,6 @@ mod sys {
         // from the exit code alone, so this reports "already gone" rather than
         // inventing an error.
         let mut command = Command::new("taskkill");
-        crate::engine::process::apply_no_window(&mut command);
         command
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())

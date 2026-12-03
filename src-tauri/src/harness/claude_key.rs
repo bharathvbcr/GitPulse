@@ -585,7 +585,6 @@ impl Keychain {
         secret: &str,
     ) -> Result<(bool, Zeroizing<String>, String, i32), CommandError> {
         let mut command = Command::new(&self.program);
-        crate::engine::process::apply_no_window(&mut command);
         command.args(args).env_clear();
         // `security` finds the login keychain through the user's home.
         for name in ["HOME", "USER", "LOGNAME", "TMPDIR"] {

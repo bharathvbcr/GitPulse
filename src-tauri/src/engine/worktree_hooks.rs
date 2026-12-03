@@ -526,7 +526,6 @@ fn execute_worktree_hooks_within(
         #[cfg(not(target_os = "windows"))]
         child.args(["-c", trimmed]);
 
-        crate::engine::process::apply_no_window(&mut child);
         child.current_dir(worktree_dir);
 
         for (k, v) in extra_env {
