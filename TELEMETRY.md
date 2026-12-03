@@ -23,6 +23,15 @@ This notice explains both what Waylode **never transmits** off your machine and 
 
 ---
 
+## 2a. User-Initiated Crash Report
+
+- **Default:** the dialog is **on** (Settings → Offer to report crashes) but it is local: Waylode writes a small crash marker to its own log folder (`crash/`), and the next launch shows it to you. Nothing is sent automatically, so the "no automatic crash reporting" statement above stays true.
+- **What the marker holds:** the panic message, source location, a trimmed backtrace, the version, channel, OS and architecture of the build that crashed, and a record that the session did not end cleanly. Recent log lines are added to the report only if you tick **Include recent logs**.
+- **When anything leaves the device:** only when you press **Open in browser** (opens the project's prefilled new-issue page and copies the full report to your clipboard) or **Post with my GitHub account** (runs your own `gh` to create the issue on `bharathvbcr/GitPulse`, after showing the exact title and body). Both act as you, and the destination is fixed in the build.
+- **Opting out:** turn the setting off, or choose **Don't send** or **Don't ask again for this crash** in the dialog.
+
+---
+
 ## 3. Local-Only Operational Metrics (On-Device Only)
 
 Certain features in the Waylode codebase use the word *"telemetry"* or *"metrics"* in internal type names. All of these are strictly **on-device** operational signals and are never uploaded or reported to Waylode:
