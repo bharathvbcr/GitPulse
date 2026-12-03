@@ -1022,19 +1022,25 @@ mod tests {
         std::fs::create_dir_all(&repo_b).unwrap();
         std::fs::create_dir_all(&repo_c).unwrap();
 
+        // Paths go into JSON/TOML text as quoted, escaped strings: a Windows
+        // path holds backslashes, which are escapes in both formats.
+        let json_string = |text: &str| serde_json::to_string(text).unwrap();
+        let quoted = |path: &Path| json_string(&path.to_string_lossy());
+
         // 1. VS Code .code-workspace + storage.json
         let ws_file = repos.path().join("team.code-workspace");
         let ws_raw = format!(
-            "{{\n  // Team workspace\n  \"folders\": [\n    {{ \"path\": \"./repo-a\", \"name\": \"Alpha\" }},\n    {{ \"path\": \"{}\", }},\n  ],\n}}",
-            repo_b.display()
+            "{{\n  // Team workspace\n  \"folders\": [\n    {{ \"path\": \"./repo-a\", \"name\": \"Alpha\" }},\n    {{ \"path\": {}, }},\n  ],\n}}",
+            quoted(&repo_b)
         );
         std::fs::write(&ws_file, &ws_raw).unwrap();
 
         let vscode_global = home.path().join(".config/Code/User/globalStorage");
         std::fs::create_dir_all(&vscode_global).unwrap();
         let vscode_storage = format!(
-            r#"{{ "openedPathsList": {{ "workspaces3": ["file://{}"] }} }}"#,
-            ws_file.display()
+            r#"{{ "openedPathsList": {{ "workspaces3": [{}] }} }}"#,
+            // `file:///C:/...` on Windows, `file:///tmp/...` elsewhere.
+            json_string(url::Url::from_file_path(&ws_file).unwrap().as_str())
         );
         std::fs::write(vscode_global.join("storage.json"), &vscode_storage).unwrap();
 
@@ -1052,9 +1058,9 @@ mod tests {
         let gk_profile = home.path().join(".gitkraken/profiles/work");
         std::fs::create_dir_all(&gk_profile).unwrap();
         let gk_cfg = format!(
-            r#"{{ "profileName": "Work", "recentRepos": ["{}", {{ "path": "{}" }}] }}"#,
-            repo_b.display(),
-            repo_c.display()
+            r#"{{ "profileName": "Work", "recentRepos": [{}, {{ "path": {} }}] }}"#,
+            quoted(&repo_b),
+            quoted(&repo_c)
         );
         std::fs::write(gk_profile.join("config"), &gk_cfg).unwrap();
 
@@ -1063,18 +1069,18 @@ mod tests {
             r#"{{
                 "mcpServers": {{ "devmap": {{ "command": "devmap", "args": ["mcp"] }} }},
                 "projects": {{
-                    "{}": {{ "mcpServers": {{ "local": {{ "command": "node", "args": ["srv.js"] }} }} }}
+                    {}: {{ "mcpServers": {{ "local": {{ "command": "node", "args": ["srv.js"] }} }} }}
                 }}
             }}"#,
-            repo_a.display()
+            quoted(&repo_a)
         );
         std::fs::write(home.path().join(".claude.json"), &claude_cfg).unwrap();
 
         // 5. Codex ~/.codex/config.toml
         std::fs::create_dir_all(home.path().join(".codex")).unwrap();
         let codex_cfg = format!(
-            "[projects.\"{}\"]\ntrust_level = \"trusted\"\n\n[mcp_servers.waylode]\ncommand = \"waylode-mcp\"\nargs = [\"--read-only\"]\n",
-            repo_c.display()
+            "[projects.{}]\ntrust_level = \"trusted\"\n\n[mcp_servers.waylode]\ncommand = \"waylode-mcp\"\nargs = [\"--read-only\"]\n",
+            quoted(&repo_c)
         );
         std::fs::write(home.path().join(".codex/config.toml"), &codex_cfg).unwrap();
 

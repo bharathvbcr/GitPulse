@@ -321,7 +321,10 @@ pub fn start_script(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the `#[cfg(unix)]` tests spawn `/bin/sh` and `mkfifo`.
+    #[cfg(unix)]
     use crate::procguard::LockedSpawn as _;
+    #[cfg(unix)]
     use std::process::{Command, Stdio};
 
     fn tools() -> Tools {
@@ -443,6 +446,8 @@ mod tests {
         );
     }
 
+    // Windows: runs the script under `/bin/sh`, which is not there.
+    #[cfg(unix)]
     #[test]
     fn the_prompt_is_never_on_a_command_line() {
         // `start_script` takes no prompt text at all: it can only name the file.
@@ -729,6 +734,8 @@ mod tests {
     /// pipe nobody writes to, and the wait shortened to one second: it must
     /// leave by itself, closed, with the message, and never start the agent. On
     /// the unbounded script this test never finishes, so it polls a deadline.
+    // Windows: needs `/bin/sh` and `/usr/bin/mkfifo`.
+    #[cfg(unix)]
     #[test]
     fn a_mac_that_never_writes_ends_the_wait_and_never_starts_the_agent() {
         let mut t = scrub_tools();
