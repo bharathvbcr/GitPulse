@@ -1,6 +1,19 @@
 [advisories]
 ignore = [
+    # zvariant / zbus_names / zvariant_derive were merged into zbus 6; upstream
+    # tauri plugins still require zbus 5 (same entries as src-tauri/deny.toml).
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
+    # bincode 1.3.3 is unmaintained (no vulnerability). Reached only through
+    # syntect's built-in syntax dump, decoded from bytes compiled into the
+    # binary; the same reasoned exception is in src-tauri/deny.toml.
+    "RUSTSEC-2025-0141",
+    # chrono is unmaintained (no patched version). It is never compiled: it is
+    # in the lockfiles only because serde_with (via tauri-utils) names it in
+    # weak features ("chrono_0_4?/alloc"), which Cargo records in Cargo.lock
+    # without activating; `cargo tree -i chrono --target all --all-features`
+    # prints nothing, and cargo-deny, which checks the built graph, does not
+    # report it. Revisit if anything starts depending on chrono directly.
+    "RUSTSEC-2026-0543",
 ]

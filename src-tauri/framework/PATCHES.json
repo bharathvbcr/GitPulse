@@ -35,7 +35,7 @@
         "build.rs": "f200c32732e051cb1c8280b0cee7050bf3da2c190de35f5ed9e44974b430ca96",
         "mobile/android-codegen/TauriActivity.kt": "0881197f172825d4d591f3805cc0b51f07d5a59e483f27e87a86cc122783a65f",
         "mobile/android/.gitignore": "5c3174b74edc6f2b9e0743594b8bd3c7f31e4f4405758cc9872b3fe1de1d28b4",
-        "mobile/android/build.gradle.kts": "7cd902e29c3d5e495600f98669fb67a2b7983d58e69e627fc7d8778be58802d4",
+        "mobile/android/build.gradle.kts": "f50eb90e8e29b3a80ee9400081ba1644db12b2f7a22a796028174994ba59f9f6",
         "mobile/android/consumer-rules.pro": "07ae2ffe37f0f484c46401f510ef003e1bbe9f708d1d2597546c729eb9956cca",
         "mobile/android/src/androidTest/java/app/tauri/ExampleInstrumentedTest.kt": "1e7c0c6f613431962750a2f80dcf8a0c231c4b5fb2f569bfd55b5fa0e80f2e7d",
         "mobile/android/src/debug/AndroidManifest.xml": "475567a6e2249ba842e8864bb3ed6424027a513163e0753f6fa74b6d60e7e559",
@@ -174,6 +174,10 @@
         "Cargo.toml": {
           "upstream": "44948b49e130088fb1ea731e3f60d09a8d8a69e592d1053780e89149d255a03a",
           "patched": "9e5337cc46dbc483d1a5e483d223caa8f96d5c2f915f5c400320dfc1c82a82b9"
+        },
+        "mobile/android/build.gradle.kts": {
+          "upstream": "7cd902e29c3d5e495600f98669fb67a2b7983d58e69e627fc7d8778be58802d4",
+          "patched": "f50eb90e8e29b3a80ee9400081ba1644db12b2f7a22a796028174994ba59f9f6"
         },
         "rustfmt.toml": {
           "upstream": null,

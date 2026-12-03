@@ -94,6 +94,16 @@ not published upstream releases.
   both build without warnings in debug and release without them. Retire the
   remaining allow when a published TAO adopts the current bindings.
 
+- Tauri's Android library (`tauri/mobile/android/build.gradle.kts`) moves
+  `jackson-databind` and `jackson-datatype-json-org` from 2.15.3 to 2.18.12,
+  the newest release of the 2.18 line. 2.15.3 is affected by GitHub advisories
+  GHSA-cxp5-3px4-pw24, GHSA-wv8q-qhhj-9h54, GHSA-q4xh-88c3-wmh7,
+  GHSA-rmj7-2vxq-3g9f and GHSA-j3rv-43j4-c7qm (high) and seven moderate ones,
+  all fixed by 2.18.11; upstream `dev` still pins 2.15.3. Dependency audits do
+  not read Gradle files, so this was checked by hand against the advisory
+  database. Waylode ships no Tauri Android build today; the library is only
+  compiled when one is made. Retire this change when upstream moves past it.
+
 The GTK bindings require Rust 1.92 or later. No new native system library is
 required by this migration. Ubuntu 22.04 is the native build baseline under
 test; release verification is recorded in `docs/DEPENDENCY_HEALTH.md`.
