@@ -661,7 +661,16 @@ fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTarge
     let mut targets = ScanTargets::default();
     let mut npm_manifest_candidates = 0usize;
 
+    let mut testdata_skipped = 0usize;
     for rel in &listed {
+        // `testdata` holds fixtures: inputs to a test, never built or
+        // shipped, which the Go tool skips by the same name. Their manifests
+        // have no lockfile by design, and their modules are not the
+        // repository's dependencies. Counted, and reported below, not hidden.
+        if rel.split('/').any(|seg| seg == "testdata") {
+            testdata_skipped += 1;
+            continue;
+        }
         let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
         if let Some(family) = LanguageDetector::ecosystem_hint(rel) {
             if family != "npm" {
@@ -693,6 +702,17 @@ fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTarge
                 Some(rel.clone()),
             ),
         }
+    }
+    if testdata_skipped > 0 {
+        push_issue(
+            &mut issues,
+            "info",
+            "testdata_skipped",
+            format!(
+                "{testdata_skipped} manifest(s) under testdata/ were not scanned: testdata holds test fixtures, which are never built or installed."
+            ),
+            None,
+        );
     }
 
     if npm_manifest_candidates > MAX_MANIFESTS {
@@ -2221,27 +2241,38 @@ fn enrich_go(
                 continue;
             }
         };
+        // `GOTOOLCHAIN=local` is the same rule as composer's
+        // `--no-plugins`: a scan reads dependency metadata, so the
+        // checkout must not get to choose what runs. Loading packages
+        // reads the module's own `go` and `toolchain` lines, and under the
+        // default `auto` the go command downloads and executes the
+        // toolchain those lines name — so a `toolchain` line alone turns a
+        // Health scan into fetching and running a binary the repository
+        // picked. `local` pins the installed toolchain; a module that
+        // genuinely needs a newer one now fails loudly as
+        // `govulncheck_failed` instead of quietly switching.
+        let mut go_env = vec![
+            ("GOFLAGS", "-mod=readonly"),
+            ("GO111MODULE", "on"),
+            ("GOTOOLCHAIN", "local"),
+        ];
+        // A module that no go.work in the checkout lists is scanned on its own.
+        // Under the default lookup the go command still finds the nearest
+        // go.work above it, and `./...` then fails with "directory prefix .
+        // does not contain modules listed in go.work": the module was never
+        // audited. A go.work above the checkout is not the repository's, so it
+        // does not decide either. Unreadable go.work: the default lookup, as
+        // before, and its failure is reported.
+        if matches!(listed_in_repo_go_work(repo, &dir), Ok(false)) {
+            go_env.push(("GOWORK", "off"));
+        }
         let out = capture_scanner_command(
             env,
             govulncheck_program(),
             &["-json", "./..."],
             Some(&cwd),
             AUDIT_TIMEOUT,
-            // `GOTOOLCHAIN=local` is the same rule as composer's
-            // `--no-plugins`: a scan reads dependency metadata, so the
-            // checkout must not get to choose what runs. Loading packages
-            // reads the module's own `go` and `toolchain` lines, and under the
-            // default `auto` the go command downloads and executes the
-            // toolchain those lines name — so a `toolchain` line alone turns a
-            // Health scan into fetching and running a binary the repository
-            // picked. `local` pins the installed toolchain; a module that
-            // genuinely needs a newer one now fails loudly as
-            // `govulncheck_failed` instead of quietly switching.
-            &[
-                ("GOFLAGS", "-mod=readonly"),
-                ("GO111MODULE", "on"),
-                ("GOTOOLCHAIN", "local"),
-            ],
+            &go_env,
         );
         // `-json` exits 0 whether or not it finds anything; a non-zero exit
         // (killed, build failure, timeout) leaves a stream that may stop on a
@@ -2288,6 +2319,91 @@ fn enrich_go(
         }
     }
     ran
+}
+
+/// Whether the nearest `go.work` at or above `mod_dir` (repository-relative,
+/// `""` for the root), inside the checkout, lists that module in a `use`
+/// directive. `Ok(false)` when no go.work in the checkout governs it.
+fn listed_in_repo_go_work(repo: &Path, mod_dir: &str) -> Result<bool, String> {
+    let mut dir = mod_dir.to_string();
+    loop {
+        let work = if dir.is_empty() {
+            "go.work".to_string()
+        } else {
+            format!("{dir}/go.work")
+        };
+        if let Some(bytes) = read_manifest_bytes(repo, &work)? {
+            let text = String::from_utf8_lossy(&bytes);
+            return Ok(go_work_uses(&text)
+                .iter()
+                .any(|used| join_rel(&dir, used).as_deref() == Some(mod_dir)));
+        }
+        if dir.is_empty() {
+            return Ok(false);
+        }
+        dir = dir_of(&dir);
+    }
+}
+
+/// The paths of a go.work file's `use` directives, single-line
+/// (`use ./a`) and block (`use ( ./a ./b )`), with `//` comments and
+/// quotes removed.
+fn go_work_uses(text: &str) -> Vec<String> {
+    let unquote = |s: &str| s.trim().trim_matches(|c| c == '"' || c == '`').to_string();
+    let mut uses = Vec::new();
+    let mut in_block = false;
+    for raw in text.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if in_block {
+            if line.starts_with(')') {
+                in_block = false;
+            } else if !line.is_empty() {
+                uses.push(unquote(line));
+            }
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("use") else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace() || c == '(') {
+            continue;
+        }
+        let rest = rest.trim();
+        if let Some(inner) = rest.strip_prefix('(') {
+            let inner = inner.trim();
+            if let Some(one_line) = inner.strip_suffix(')') {
+                uses.extend(one_line.split_whitespace().map(unquote));
+            } else {
+                in_block = true;
+                if !inner.is_empty() {
+                    uses.push(unquote(inner));
+                }
+            }
+        } else if !rest.is_empty() {
+            uses.push(unquote(rest));
+        }
+    }
+    uses
+}
+
+/// `base` (repository-relative directory) joined with a slash-separated
+/// relative `path`, `.` and `..` resolved lexically. `None` for an
+/// absolute path or one that climbs out of the repository.
+fn join_rel(base: &str, path: &str) -> Option<String> {
+    if path.starts_with('/') || path.contains('\\') || path.get(1..2) == Some(":") {
+        return None;
+    }
+    let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// Runs `composer audit --locked` against every composer.lock directory.
@@ -7045,6 +7161,147 @@ mod tests {
         assert!(
             seen.contains("GOTOOLCHAIN=local"),
             "the module's own toolchain line still decides what runs: {seen}"
+        );
+    }
+
+    /// A module no go.work in the checkout lists is scanned with `GOWORK=off`.
+    /// Under the default lookup the go command picks up the root go.work and
+    /// `./...` fails for the unlisted module ("directory prefix . does not
+    /// contain modules listed in go.work"), so it was never audited. A listed
+    /// module keeps the default so the workspace still resolves.
+    #[cfg(unix)]
+    #[test]
+    fn a_go_module_outside_the_checkouts_go_work_is_scanned_without_it() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "go.work",
+            "go 1.26.4\n\nuse (\n\t./listed // in the workspace\n)\n",
+        );
+        write(
+            repo.path(),
+            "listed/go.mod",
+            "module example.com/listed\n\ngo 1.26.4\n",
+        );
+        write(
+            repo.path(),
+            "loner/go.mod",
+            "module example.com/loner\n\ngo 1.26.4\n",
+        );
+        for rel in ["go.work", "listed/go.mod", "loner/go.mod"] {
+            git_add(repo.path(), rel);
+        }
+
+        let stubs = TempDir::new().unwrap();
+        let env_log = stubs.path().join("govulncheck-env");
+        write_exec(
+            stubs.path(),
+            "govulncheck",
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = -version ]; then echo 'govulncheck v1.8.0'; exit 0; fi
+echo "$(basename "$PWD") GOWORK=${{GOWORK-<unset>}}" >> {log}
+echo '{{"config":{{"scanner_name":"govulncheck"}}}}'
+exit 0
+"#,
+                log = env_log.display()
+            ),
+        );
+        let path_var =
+            std::env::join_paths([stubs.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+
+        DepsScanner::scan_with(
+            repo.path().to_str().unwrap(),
+            ScanOptions {
+                run_cli: true,
+                path_var: Some(path_var),
+                home: None,
+            },
+        )
+        .expect("scan");
+
+        let seen = fs::read_to_string(&env_log).expect("govulncheck recorded no invocation");
+        let mut lines: Vec<&str> = seen.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            vec!["listed GOWORK=<unset>", "loner GOWORK=off"],
+            "each module must be audited under the workspace that governs it: {seen}"
+        );
+    }
+
+    #[test]
+    fn go_work_use_directives_parse_in_every_form() {
+        let text = "go 1.26.4\n\nuse ./a // trailing comment\nuse (\n\t./b\n\t\"./c d\"\n\n\t// ./commented\n)\nuse (./e ./f)\nuser ./not-a-directive\nreplace x => ./g\n";
+        assert_eq!(
+            go_work_uses(text),
+            vec!["./a", "./b", "./c d", "./e", "./f"]
+        );
+    }
+
+    #[test]
+    fn go_work_paths_join_lexically_and_never_leave_the_checkout() {
+        assert_eq!(join_rel("", "./a").as_deref(), Some("a"));
+        assert_eq!(join_rel("", ".").as_deref(), Some(""));
+        assert_eq!(
+            join_rel("tools/work", "../mod").as_deref(),
+            Some("tools/mod")
+        );
+        assert_eq!(join_rel("w", "./x/../y/").as_deref(), Some("w/y"));
+        assert_eq!(join_rel("", "../outside"), None);
+        assert_eq!(join_rel("", "/abs/mod"), None);
+        assert_eq!(join_rel("", "C:/mod"), None);
+    }
+
+    /// testdata holds fixtures. A package.json there has no lockfile by
+    /// design; reporting it as `missing_lockfile` blames the repository for a
+    /// test input. The skip is counted in an info issue, not hidden.
+    #[test]
+    fn manifests_under_testdata_are_counted_not_audited() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "tools/linker/testdata/workspace/package.json",
+            r#"{"name":"fixture","dependencies":{"left-pad":"^1.3.0"}}"#,
+        );
+        write(
+            repo.path(),
+            "testdata/go.mod",
+            "module fixture\n\ngo 1.26.4\n",
+        );
+        git_add(repo.path(), "tools/linker/testdata/workspace/package.json");
+        git_add(repo.path(), "testdata/go.mod");
+
+        let report = DepsScanner::scan_with(
+            repo.path().to_str().unwrap(),
+            ScanOptions {
+                run_cli: false,
+                path_var: None,
+                home: None,
+            },
+        )
+        .expect("scan");
+
+        assert!(
+            !report.manifests.iter().any(|m| m.path.contains("testdata")),
+            "testdata fixtures must not be inventoried: {:?}",
+            report.manifests
+        );
+        assert!(
+            !report.issues.iter().any(|i| i.code == "missing_lockfile"),
+            "a fixture's missing lockfile is not the repository's: {:?}",
+            report.issues
+        );
+        let skipped: Vec<_> = report
+            .issues
+            .iter()
+            .filter(|i| i.code == "testdata_skipped")
+            .collect();
+        assert_eq!(skipped.len(), 1, "{:?}", report.issues);
+        assert!(
+            skipped[0].message.starts_with("2 manifest(s)"),
+            "{:?}",
+            skipped[0]
         );
     }
 
