@@ -126,6 +126,15 @@ fn handle_ping(started: Instant) -> Result<Value, RpcError> {
     serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
 }
 
+/// Whether `raw` has a `..` segment, split at every separator a path of this
+/// platform uses. `Path::components` alone is not enough on Windows: it does
+/// not split a verbatim path (`\\?\C:\repo/../other`, what `canonicalize`
+/// returns) at `/`, so the `..` behind a canonical prefix is never seen.
+fn has_parent_segment(raw: &str, windows: bool) -> bool {
+    raw.split(|c| c == '/' || (windows && c == '\\'))
+        .any(|segment| segment == "..")
+}
+
 /// Validates and canonicalizes a repository path, strictly refusing traversal
 /// segments (`..`), relative paths, control characters, and untrusted repos.
 pub fn resolve_trusted_repo(
@@ -150,7 +159,9 @@ pub fn resolve_trusted_repo(
                     "repository path '{raw}' must be absolute"
                 )));
             }
-            if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            if has_parent_segment(raw, cfg!(windows))
+                || p.components().any(|c| matches!(c, Component::ParentDir))
+            {
                 return Err(RpcError::path_traversal_refused(format!(
                     "repository path '{raw}' contains forbidden '..' traversal component"
                 )));
@@ -551,5 +562,42 @@ fn level_str(level: sysload::Level) -> String {
         sysload::Level::Normal => "normal".to_string(),
         sysload::Level::Warn => "warn".to_string(),
         sysload::Level::Critical => "critical".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod parent_segment_tests {
+    use super::has_parent_segment;
+
+    #[test]
+    fn a_parent_segment_is_found_behind_a_windows_verbatim_prefix() {
+        // What `canonicalize` returns on Windows, then `/../` appended with a
+        // forward slash: `Path::components` sees no `..` in it.
+        assert!(has_parent_segment(
+            r"\\?\C:\repos\trusted/../untrusted",
+            true
+        ));
+        assert!(has_parent_segment(r"C:\repos\trusted\..\untrusted", true));
+        assert!(has_parent_segment("/repos/trusted/../untrusted", true));
+        assert!(has_parent_segment("/repos/trusted/../untrusted", false));
+    }
+
+    #[test]
+    fn a_backslash_is_a_separator_only_where_the_platform_says_so() {
+        // On Unix a backslash is an ordinary file name character.
+        assert!(!has_parent_segment(r"/repos/a\..\b", false));
+        assert!(has_parent_segment(r"C:\repos\a\..\b", true));
+    }
+
+    #[test]
+    fn names_that_merely_contain_dots_are_not_traversal() {
+        for ok in [
+            "/repos/..hidden",
+            "/repos/a..b",
+            "/repos/...",
+            "C:\\repos\\.git",
+        ] {
+            assert!(!has_parent_segment(ok, true), "{ok}");
+        }
     }
 }
