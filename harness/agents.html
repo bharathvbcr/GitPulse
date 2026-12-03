@@ -613,7 +613,8 @@
           pane.scrollWidth <= pane.clientWidth + 1 && inside(card()));
         check("the card's status chip and time stay inside the column", () =>
           inside(card().querySelector(".thread-card-header > .gp-chip")) && inside(card().querySelector(".thread-time")));
-        check("a long sender and key truncate on one line rather than wrap", () => {
+        const truncation = (node) => node ? `${node.scrollWidth}/${node.clientWidth}px in ${getComputedStyle(node).fontFamily.split(",")[0]}, ${node.getClientRects().length} line(s)` : "missing";
+        check(`a long sender and key truncate on one line rather than wrap (sender ${truncation(card().querySelector(".agent-name-text"))}; key ${truncation(card().querySelector(".thread-slug"))})`, () => {
           const sender = card().querySelector(".agent-name-text");
           const key = card().querySelector(".thread-slug");
           return sender && sender.scrollWidth > sender.clientWidth && sender.getClientRects().length === 1

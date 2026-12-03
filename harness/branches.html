@@ -197,7 +197,7 @@ if(params.has("check")) {
     // ellipsis, which is the ordinary way line two degrades.
     const busy = lines(navRow)[1];
     const authorEl = [...busy.querySelectorAll("span")].find(el => el.title.startsWith("Last commit by"));
-    check("at 320px line two fits by shortening the author, not by clipping",
+    check(`at 320px line two fits by shortening the author, not by clipping (line ${busy.scrollWidth}/${busy.clientWidth}px, author ${authorEl.scrollWidth}/${authorEl.clientWidth}px in ${getComputedStyle(authorEl).fontFamily.split(",")[0]})`,
       busy.scrollWidth <= busy.clientWidth && authorEl.scrollWidth > authorEl.clientWidth);
     // Clipping is the last resort and it must cost the attribution first,
     // never a count — a half-drawn "+27" reads as a smaller number. Line two
