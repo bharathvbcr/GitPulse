@@ -2534,10 +2534,7 @@ fn run_tree_killer(cmd: &mut Command, timeout: Duration) -> io::Result<bool> {
 
 #[cfg(windows)]
 mod sys {
-    use super::{
-        ConsoleEvent, ConsoleHost, JobSupport, LockedSpawn, OuterJob, Ownership, SignalGuard,
-        LEDGER,
-    };
+    use super::{ConsoleEvent, ConsoleHost, JobSupport, OuterJob, Ownership, SignalGuard, LEDGER};
     use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::{ChildExt, CommandExt};

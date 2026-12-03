@@ -783,13 +783,22 @@ fn every_child_creator_outside_the_seam_is_classified() {
 /// commands alike.
 #[test]
 fn creation_flags_are_set_only_by_procguard() {
-    const SETTERS: &[(&str, usize, &str)] = &[(
-        "src/procguard/mod.rs",
-        4,
-        "the seam: `hide_console` (CREATE_NO_WINDOW when there is no console), `prepare`'s \
-         owned-child word (that | CREATE_SUSPENDED), and `spawn_detached`'s breakaway word \
-         (that | CREATE_BREAKAWAY_FROM_JOB) with its retry without the breakaway",
-    )];
+    const SETTERS: &[(&str, usize, &str)] = &[
+        (
+            "src/procguard/mod.rs",
+            4,
+            "the seam: `hide_console` (CREATE_NO_WINDOW when there is no console), `prepare`'s \
+             owned-child word (that | CREATE_SUSPENDED), and `spawn_detached`'s breakaway word \
+             (that | CREATE_BREAKAWAY_FROM_JOB) with its retry without the breakaway",
+        ),
+        (
+            "src/runner/transport/mod.rs",
+            1,
+            "the SSH runner's own `apply_no_window` (CREATE_NO_WINDOW, unconditionally), which \
+             predates the seam's `hide_console`; the seam sets the word again at the spawn, so \
+             this one adds nothing and is only kept so the SSH runner's builders are unchanged",
+        ),
+    ];
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs(&root, &mut files);
