@@ -1,6 +1,6 @@
 # Waylode Mobile (`apps/mobile`)
 
-Single cross-platform **iOS + Android** mobile companion for the Waylode Unified Control Plane, built on **Expo SDK 55 (React Native 0.83 New Architecture: Fabric + TurboModules)** + `@waylode/core` + shared Rust **`src-tauri/crates/waylode-protocol`** (UniFFI `XCFramework` / Android `.so`).
+Single cross-platform **iOS + Android** mobile companion for the Waylode Unified Control Plane, built on **Expo SDK 58 (React Native 0.88 New Architecture: Fabric + TurboModules)** + `@waylode/core` + shared Rust **`src-tauri/crates/waylode-protocol`** (UniFFI `XCFramework` / Android `.so`).
 
 ## Security Architecture (Opus M1–M5 & P0-4 / P0-7)
 
@@ -19,7 +19,7 @@ Single cross-platform **iOS + Android** mobile companion for the Waylode Unified
 ## Commands
 
 ```bash
-# Install real Expo SDK 55 / React Native / @waylode/core dependencies
+# Install real Expo SDK 58 / React Native / @waylode/core dependencies
 bun install
 
 # Type-check against real React Native / Expo / @waylode/core types & run unit/security-invariant tests
@@ -66,7 +66,7 @@ Generated native build directories (`node_modules/`, `.expo/`, `ios/`, `android/
 
 Verified on macOS (`arm64-apple-darwin`) with:
 
-- **JS / TypeScript / Expo:** `bun 1.4.4`, `node v26.13.1`, `typescript 5.9.3`, `vitest 3.2.7`, `expo 55.0.32`, `react 19.2.0`, `react-native 0.83.0`, `expo-router 55.0.18`, `@shopify/flash-list 2.3.3`, `expo-updates 55.0.33`, `expo-notifications 55.0.27`, `@waylode/core` (`file:../../packages/waylode-core`).
+- **JS / TypeScript / Expo:** `bun 1.4.4`, `node v26.13.1`, `typescript 6.0.3`, `vitest 5.1.2`, `expo 58.1.1`, `react 19.3.0`, `react-native 0.88.1`, `expo-router 58.0.34`, `@shopify/flash-list 2.3.3`, `expo-updates 58.0.23`, `expo-notifications 58.1.11`, `@waylode/core` (`file:../../packages/waylode-core`).
   - `tsc --noEmit`: 0 errors (zero React/RN/Expo ambient shims).
   - `vitest run --config vitest.config.ts`: all unit, security-invariant, and `with-nse` plugin execution tests passing.
   - `expo prebuild --platform ios --no-install` & `--platform android --no-install`: verified end-to-end with an ephemeral public test cert (`plutil -lint` OK on generated NSE `Info.plist` and `.entitlements`; `AndroidManifest.xml` emits non-exported FCM service/receiver and `USE_FULL_SCREEN_INTENT` `tools:node="remove"`).
