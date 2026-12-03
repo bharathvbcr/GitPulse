@@ -1182,14 +1182,23 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        let mut expected = vec![
-            "diagnostics-a.zip",
-            "diagnostics-b.zip",
-            "diagnostics-c.zip",
-            "pending.json",
-        ];
-        #[cfg(unix)]
-        expected.insert(3, "diagnostics-link.zip");
+        // The symlinked bundle is only made where symlinks need no privilege.
+        let expected: &[&str] = if cfg!(unix) {
+            &[
+                "diagnostics-a.zip",
+                "diagnostics-b.zip",
+                "diagnostics-c.zip",
+                "diagnostics-link.zip",
+                "pending.json",
+            ]
+        } else {
+            &[
+                "diagnostics-a.zip",
+                "diagnostics-b.zip",
+                "diagnostics-c.zip",
+                "pending.json",
+            ]
+        };
         assert_eq!(left, expected);
     }
 
