@@ -1950,3 +1950,103 @@ mod diskio_guard {
         );
     }
 }
+
+/// Waits until another process holds the write lock on the SQLite database at
+/// `db`. The probe takes the lock and gives it straight back, and only a busy
+/// or locked answer counts as "held".
+///
+/// The fixtures that hand the lock to an `sqlite3` child used to sleep a fixed
+/// 800 ms and assume the child had it by then. On a slow runner (Windows CI)
+/// the child had not started yet. The mcp test then failed its own "lock is
+/// held" check, and the ledger test, which has no such check, measured an
+/// unlocked ledger and passed without testing anything. Waiting for the lock
+/// itself removes the race.
+#[cfg(test)]
+pub(crate) fn wait_for_foreign_write_lock(db: &Path, within: std::time::Duration) {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let probe = rusqlite::Connection::open(db).expect("open the lock probe");
+        probe
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .expect("set the lock probe's busy timeout");
+        match probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(
+                    e.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                return;
+            }
+            Err(other) => panic!("the lock probe on {} failed: {other}", db.display()),
+            Ok(()) => {}
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no other process took the write lock on {} within {within:?}",
+            db.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod foreign_write_lock_tests {
+    use super::wait_for_foreign_write_lock;
+    use crate::procguard::LockedSpawn;
+    use std::io::Write;
+    use std::time::Duration;
+
+    fn ledger_like_db(dir: &std::path::Path) -> std::path::PathBuf {
+        let db = dir.join("probe.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, ts_utc TEXT); INSERT INTO events VALUES (1, 'x');")
+            .unwrap();
+        db
+    }
+
+    // The old fixtures slept 800 ms and assumed the holder was in. A holder
+    // that starts 1.5 s late is what a slow runner looks like: the old sleep
+    // probes an unlocked database, and this wait must not return until the
+    // holder really has the lock.
+    #[test]
+    fn a_holder_that_starts_late_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ledger_like_db(dir.path());
+        let mut holder = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 1.5; exec sqlite3 \"$1\"")
+            .arg("sh")
+            .arg(&db)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn_locked()
+            .expect("sh and sqlite3 on PATH");
+        {
+            let stdin = holder.stdin.as_mut().unwrap();
+            stdin
+                .write_all(b".timeout 5000\nBEGIN IMMEDIATE;\nUPDATE events SET ts_utc = ts_utc WHERE id = 1;\n")
+                .unwrap();
+            stdin.flush().unwrap();
+        }
+        wait_for_foreign_write_lock(&db, Duration::from_secs(30));
+        let probe = rusqlite::Connection::open(&db).unwrap();
+        probe.busy_timeout(Duration::from_millis(100)).unwrap();
+        let held = probe.execute("UPDATE events SET ts_utc = ts_utc WHERE id = 1", []);
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert!(
+            held.is_err(),
+            "the wait returned before the holder had the lock: {held:?}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no other process took the write lock")]
+    fn a_lock_nobody_takes_fails_within_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ledger_like_db(dir.path());
+        wait_for_foreign_write_lock(&db, Duration::from_millis(300));
+    }
+}
