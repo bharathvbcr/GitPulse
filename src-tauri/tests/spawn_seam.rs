@@ -597,14 +597,6 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
         "the definition: `run_captured` with the child marked as a person's",
     ),
     (
-        "src/engine/process/no_window.rs",
-        "tokio::process::Command",
-        2,
-        Outside::Definition,
-        "the signatures of `apply_no_window_tokio` (Windows and elsewhere), which spawn \
-         nothing; no production code builds a tokio command today",
-    ),
-    (
         "src/terminal/host/client.rs",
         "LockedSpawn::spawn_locked(",
         1,
@@ -623,11 +615,12 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
     (
         "src/procguard/mod.rs",
         ".spawn_locked(",
-        6,
+        4,
         Outside::Definition,
         "`LockedSpawn`'s `output_locked` and `status_locked` bodies, `spawn_outliving` \
-         behind `spawn_detached` (one on Unix; on Windows the breakaway try and its retry), \
-         and the Windows `taskkill` helper, which is bounded, killed and reaped in place",
+         behind `spawn_detached` on Unix (Windows spawns it through `spawn_under_lock`, \
+         which keeps its own flags word), and the Windows `taskkill` helper, which is \
+         bounded, killed and reaped in place",
     ),
     (
         "src/procguard/mod.rs",
@@ -786,24 +779,17 @@ fn every_child_creator_outside_the_seam_is_classified() {
 
 /// `creation_flags` is a setter, not an OR: a second call anywhere replaces
 /// `CREATE_NO_WINDOW`, or the `CREATE_SUSPENDED` the seam sets while it puts an
-/// owned child in its job. So only the no-window helper and procguard may call
-/// it, on `std` or `tokio` commands alike.
+/// owned child in its job. So only procguard may call it, on `std` or `tokio`
+/// commands alike.
 #[test]
-fn creation_flags_are_set_only_by_the_no_window_helper_and_procguard() {
-    const SETTERS: &[(&str, usize, &str)] = &[
-        (
-            "src/engine/process/no_window.rs",
-            2,
-            "`apply_no_window` and its tokio twin: CREATE_NO_WINDOW and nothing else",
-        ),
-        (
-            "src/procguard/mod.rs",
-            4,
-            "the seam: CREATE_NO_WINDOW | CREATE_SUSPENDED for an owned child's spawn and \
-             CREATE_NO_WINDOW restored after it, and `spawn_detached`'s breakaway and its \
-             retry without",
-        ),
-    ];
+fn creation_flags_are_set_only_by_procguard() {
+    const SETTERS: &[(&str, usize, &str)] = &[(
+        "src/procguard/mod.rs",
+        4,
+        "the seam: `hide_console` (CREATE_NO_WINDOW when there is no console), `prepare`'s \
+         owned-child word (that | CREATE_SUSPENDED), and `spawn_detached`'s breakaway word \
+         (that | CREATE_BREAKAWAY_FROM_JOB) with its retry without the breakaway",
+    )];
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs(&root, &mut files);
@@ -835,9 +821,9 @@ fn creation_flags_are_set_only_by_the_no_window_helper_and_procguard() {
         .collect();
     assert_eq!(
         found, expected,
-        "a new `creation_flags` call: it replaces the flags the seam relies on. Build the \
-         command through `engine::process::apply_no_window` and let `procguard::spawn` own \
-         the rest"
+        "a new `creation_flags` call: it replaces the flags the seam relies on. Spawn \
+         through `procguard::spawn` or `procguard::LockedSpawn`, whose seams \
+         (`sys::hide_console`, `sys::prepare`) own the creation flags"
     );
 }
 
