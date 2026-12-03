@@ -175,8 +175,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run build
 
+      # The three multi-line steps below run under bash on every leg. Windows
+      # defaults to pwsh, which neither continues a line ending in "\" (the E2E
+      # step then ran the whole E2E config, local-only stress suites included)
+      # nor stops at a failing line: only the last command's exit code decides,
+      # so a failed typecheck before a passing test read as green.
       - name: Core Package Typecheck & Tests (waylode-core)
         if: ${{ !cancelled() }}
+        shell: bash
         run: |
           bun install --frozen-lockfile --cwd packages/waylode-core
           bun --cwd packages/waylode-core typecheck
@@ -184,6 +190,7 @@ jobs:
 
       - name: Mobile App Typecheck & Tests (apps/mobile)
         if: ${{ !cancelled() }}
+        shell: bash
         run: |
           bun install --frozen-lockfile --cwd apps/mobile
           bun --cwd apps/mobile typecheck
@@ -193,6 +200,7 @@ jobs:
       # checkouts (DevCouncil), so hosted CI runs the portable tier2..tier5 E2E suites.
       - name: E2E Portable Suites (Vitest)
         if: ${{ !cancelled() }}
+        shell: bash
         run: |
           bun x vitest run --config vitest.e2e.config.ts \
             tests/e2e/tier2-boundary-corner.test.ts \

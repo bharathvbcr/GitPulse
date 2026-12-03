@@ -14,6 +14,9 @@ fn main() {
     if nextest_list::answer_list("gtk_runtime", true) {
         return;
     }
+    // The constructor removed the display CI started for this test (Xvfb or a
+    // headless Weston); put it back before GTK, and before any thread exists.
+    hermetic_env::hermetic::restore_desktop_session();
     use gtk::glib::variant::ToVariant;
     use gtk::prelude::GtkWindowExt;
     use std::sync::{
