@@ -21,6 +21,7 @@
   <body>
     <div id="stage"><div id="bar"><div id="barRow"></div></div></div>
     <pre id="result">Loading…</pre>
+    <script src="./hostOverrides.js"></script>
     <script type="module">
       import "../src/app.css";
 
@@ -558,7 +559,7 @@
           // Copy path goes through the shared clipboard seam and says so when it fails.
           const writes = [];
           const stubClipboard = (writeText, exec) => {
-            Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+            window.__gpStubs.set("clipboard", { writeText });
             document.execCommand = exec;
           };
           stubClipboard(async (text) => { writes.push(text); throw new Error("denied"); }, () => false);

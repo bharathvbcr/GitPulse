@@ -15,6 +15,7 @@
     <div id="app"></div>
     <div id="motion-probe" class="gp-view"></div>
     <pre id="tab-probe">&#9;x</pre>
+    <script src="./hostOverrides.js"></script>
     <script type="module">
       window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
 
@@ -585,7 +586,7 @@
           const btn = (scope, label) => [...scope.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
           const prompt = () => document.querySelector('[role="dialog"][aria-label="Connect your agent?"]');
           const clipboardWrites = [];
-          Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text) => { clipboardWrites.push(text); } } });
+          window.__gpStubs.set("clipboard", { writeText: async (text) => { clipboardWrites.push(text); } });
           check("Connect your agent renders its plan summary", await until(() => connectText().includes("2 changes to make")));
           check("every planned action gets a row", connect().querySelectorAll('[data-testid="connect-action"]').length === 4);
           const rows = [...connect().querySelectorAll('[data-testid="connect-action"]')];

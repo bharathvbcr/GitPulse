@@ -223,3 +223,53 @@ describe("the stress harness can arm what it claims to stress", () => {
     expect(missing, `stress.html selects ${missing.join(", ")}, which TerminalPanel.svelte never renders`).toEqual([]);
   });
 });
+
+/**
+ * WebKit's JIT keeps reading the real value of a DOM accessor in code it has
+ * already optimised, even after a harness redefines the property mid-run. That
+ * is how terminal.html's zoom check came to fail on every WKWebView run once
+ * svelte 5.59 changed what was hot. So a page fakes a host value only through
+ * `harness/hostOverrides.js`, a classic script that installs one accessor per
+ * property before any module runs. It never redefines the property itself.
+ */
+describe("harness pages fake host values only through hostOverrides.js", () => {
+  const dir = fileURLToPath(new URL("../harness/", import.meta.url));
+  const files = readdirSync(dir).filter((name) => /\.(html|js|ts)$/.test(name) && name !== "hostOverrides.js");
+  const code = (name: string) => readFileSync(dir + name, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/[^\n]*/g, "$1");
+  const users = files.filter((name) => code(name).includes("__gpStubs"));
+
+  it("finds the pages that fake a host value", () => {
+    // A rename that emptied this list would leave the checks below checking nothing.
+    expect(users).toEqual(expect.arrayContaining(["terminal.html", "tasksChecks.js", "settings.html", "svg-preview.html"]));
+  });
+
+  it("redefines no navigator, window or document property mid-run", () => {
+    const offenders = files.filter((name) => /Object\.defineProperty\(\s*(?:window\.)?(?:navigator|window|document)\s*,/.test(code(name)));
+    expect(offenders).toEqual([]);
+  });
+
+  it("loads hostOverrides.js as a classic script before the first module on every page that uses it", () => {
+    const html = files.filter((name) => name.endsWith(".html"));
+    // A page uses the stubs itself or through a checks module it loads.
+    const usesStubs = (page: string) => users.some((user) => user === page || code(page).includes(`./${user}`));
+    const pages = html.filter(usesStubs);
+    expect(pages.length).toBeGreaterThan(10);
+    const late = pages.filter((page) => {
+      const text = code(page);
+      const tag = text.search(/<script src="\.\/hostOverrides\.js"><\/script>/);
+      const firstScript = text.search(/<script\b/);
+      return tag === -1 || tag !== firstScript;
+    });
+    expect(late, `${late.join(", ")} use __gpStubs without loading hostOverrides.js first`).toEqual([]);
+  });
+
+  it("wraps each property it is asked to fake, and refuses a key it does not know", () => {
+    const shared = readFileSync(dir + "hostOverrides.js", "utf8");
+    for (const [target, name] of [["window", "innerWidth"], ["window", "innerHeight"], ["document", "hidden"], ["navigator", "clipboard"], ["window", "ClipboardItem"]]) {
+      expect(shared).toContain(`wrap(${target}, "${name}", "${name}")`);
+    }
+    const keys = new Set([...files.map(code).join("\n").matchAll(/__gpStubs\.(?:set|clear)\("(\w+)"/g)].map((m) => m[1]));
+    const unknown = [...keys].filter((key) => !shared.includes(`"${key}")`));
+    expect(unknown).toEqual([]);
+  });
+});

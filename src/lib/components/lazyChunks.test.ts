@@ -40,8 +40,13 @@ function sourceFiles(dir: string): string[] {
 // matter once a mod is installed, and the language mix is a status-bar readout,
 // so none is needed to paint: the slot hosts load as the bars mount, the mods
 // store after the first paint (lib/mods/boot, below).
+//
+// The workspace actions (fetch/pull all, the work-in-progress roll-up) were moved
+// out when Vite 8.4.0 (Dependabot #69) took the entry chunk from 638946 to 641004
+// bytes against the 640000 budget: they draw only with a second repository open.
 const DEFERRED = [
   "HostLoadSegment",
+  "WorkspaceActions",
   "LanguageSegment",
   "mods/SlotHost",
   "RepoLogoBrowser",

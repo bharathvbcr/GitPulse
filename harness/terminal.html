@@ -6,6 +6,7 @@
     <button id="stress" disabled style="position:fixed;top:30px;right:4px;z-index:100">Run input stress checks</button>
     <button id="checks" disabled style="position:fixed;top:4px;right:4px;z-index:100">Run terminal checks</button>
     <pre id="result" style="position:fixed;bottom:0;right:0;font:11px monospace;z-index:100;background:#141a29;color:#e9edf8;margin:0;padding:4px"></pre>
+    <script src="./hostOverrides.js"></script>
     <script type="module">
       import { mockIPC } from "@tauri-apps/api/mocks";
 import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
@@ -2580,11 +2581,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // report used to tell the PTY (71x38 -> 98x38 -> 98x47), two repaints of every program.
           tabs()[0].click(); await wait(250);
           root.style.maxWidth = "700px"; await wait(500);
-          // The page cannot resize its window, so the zoom stubs innerWidth/innerHeight; the real
-          // descriptors are put back afterwards (an own accessor in Chrome, so `delete` would
-          // leave the later sections reading undefined), even when a check below throws.
-          const widthDescriptor = Object.getOwnPropertyDescriptor(window, "innerWidth");
-          const heightDescriptor = Object.getOwnPropertyDescriptor(window, "innerHeight");
+          // The page cannot resize its window, so the zoom overrides innerWidth/innerHeight through
+          // harness/hostOverrides.js (loaded before any module); the real size is back afterwards,
+          // even when a check below throws.
           try {
             const rowsBefore = { ...(resizeLog.filter((row) => !row.attach).at(-1) ?? { cols: 0, rows: 0 }) };
             const zoom = async (width, height) => {
@@ -2600,8 +2599,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 probe.observe(box);
                 // A window Zoom changes the window's size, which the session reads to know a
                 // window event can follow; the page cannot resize its own window, so it says so.
-                Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
-                Object.defineProperty(window, "innerHeight", { configurable: true, value: height + 400 });
+                window.__gpStubs.set("innerWidth", width);
+                window.__gpStubs.set("innerHeight", height + 400);
                 root.style.maxWidth = `${width}px`;
               });
               await frame(); await frame();
@@ -2618,9 +2617,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const back = await zoom(700, 400);
             check(`and so does the restore (${JSON.stringify(back)})`, () => back.length === 1 && perPane(back) === 1 && back[0].rows < out[0].rows && back[0].cols < out[0].cols);
           } finally {
-            for (const [name, descriptor] of [["innerWidth", widthDescriptor], ["innerHeight", heightDescriptor]]) {
-              if (descriptor) Object.defineProperty(window, name, descriptor); else delete window[name];
-            }
+            window.__gpStubs.clear("innerWidth");
+            window.__gpStubs.clear("innerHeight");
           }
           check(`the real window size is back after the zoom (${window.innerWidth}x${window.innerHeight})`, () => Number.isFinite(window.innerWidth) && Number.isFinite(window.innerHeight));
           interfaceStore.setTerminalDockHeight(400);

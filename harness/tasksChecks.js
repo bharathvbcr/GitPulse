@@ -24,7 +24,7 @@ const ipcMethods = [];
 // marks. Empty until the checks for those marks fill them.
 let boardRuns = [], boardDecisions = [], boardRunsFail = false;
 const copies = [];
-Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text) => { copies.push(text); } } });
+window.__gpStubs.set("clipboard", { writeText: async (text) => { copies.push(text); } });
 const preparedRuns = [], appleDrafts = [];
 // Off, the store refuses every preparation. On, it accepts one and starts a
 // managed attempt, which is the only way a handoff's success path — the host
@@ -2562,8 +2562,8 @@ if (params.has("check")) {
     // in this scope" underneath a header badge reading 34 is a check that
     // could not run reporting the same result as one that ran and passed.
     archiveToggle().click(); await settle();
-    const realHidden = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
-    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    // Through harness/hostOverrides.js, which tasks.html loads before any module.
+    window.__gpStubs.set("hidden", true);
     document.dispatchEvent(new Event("visibilitychange"));
     archiveToggle().click(); await settle(250);
     check("a backgrounded window never reports an unread archive as an empty one",
@@ -2573,7 +2573,7 @@ if (params.has("check")) {
       && archiveSummaryText().includes("have not loaded yet")
       && archiveSummaryText().includes("Paused while this window is in the background")
       && archiveToggle().textContent.trim() === String(expected - 2));
-    Object.defineProperty(document, "hidden", realHidden);
+    window.__gpStubs.clear("hidden");
     document.dispatchEvent(new Event("visibilitychange"));
     await wait(() => archiveRows().length > 0);
     check("returning to the foreground loads the archive without a manual refresh",

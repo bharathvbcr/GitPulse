@@ -3,6 +3,7 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Diff viewer checks</title>
 <style>body{margin:0}#preview{display:flex;height:520px;width:900px}#result{position:fixed;bottom:8px;right:8px;max-height:30vh;overflow:auto;font:11px monospace;background:#141a29;color:#e9edf8;z-index:100;white-space:pre}</style></head>
 <body><div id="preview"></div><pre id="result"></pre>
+<script src="./hostOverrides.js"></script>
 <script type="module">
 /**
  * The diff viewer, rendered.
@@ -281,7 +282,7 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  check("a truncation with no stated cause still discloses the prefix",()=>text().includes("is incomplete"));
  // --- copy patch ------------------------------------------------------------
  const clips=[];
- Object.defineProperty(navigator,"clipboard",{value:{writeText:async t=>{clips.push(t);}},configurable:true});
+ window.__gpStubs.set("clipboard",{writeText:async t=>{clips.push(t);}});
  const copyButton=()=>[...preview.querySelectorAll("button")].find(b=>/^Copy (partial )?patch/.test(b.textContent.trim()));
  await open({text:twoHunks(),truncated:false});
  check("a whole diff offers 'Copy patch' and says it copies the whole patch",()=>copyButton()?.textContent.trim()==="Copy patch"&&copyButton().title.includes("whole patch"));
