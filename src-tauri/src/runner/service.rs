@@ -634,8 +634,8 @@ impl RunnerService {
         Err(refuse(
             Code::PlatformUnsupported,
             format!(
-                "Remote runners are not supported on {}: they work from macOS and Linux. \
-                 Nothing was sent and nothing was created.",
+                "Remote runners are not supported on {}: they work from Unix-like systems \
+                 such as macOS and Linux. Nothing was sent and nothing was created.",
                 os_label()
             ),
         ))
@@ -654,8 +654,8 @@ impl RunnerService {
     }
 
     fn gate(&self, snapshot_import: bool) -> Result<(), RunnerError> {
-        self.gate_features(snapshot_import)?;
         self.gate_platform()?;
+        self.gate_features(snapshot_import)?;
         self.gate_ssh()?;
         Ok(())
     }
@@ -1411,10 +1411,10 @@ impl RunnerService {
         &self,
         req: provision::ProvisionRequest,
     ) -> Result<RunnerView, RunnerError> {
-        self.gate_cloud_vms()?;
         // A VM made here could never be used (or even registered: its pinned
         // files would be backslash paths), and it would bill until torn down.
         self.gate_platform()?;
+        self.gate_cloud_vms()?;
         provision::validate_provision_request(&req)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
 
