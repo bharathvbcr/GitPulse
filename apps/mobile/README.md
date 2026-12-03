@@ -75,6 +75,7 @@ Verified on macOS (`arm64-apple-darwin`) with:
   - `cargo clippy --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --all-targets --locked -- -D warnings`: 0 warnings.
   - `cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked`: 11/11 KAT tests passing.
   - Note: mobile cross-targets (`aarch64-apple-ios*`, `*-linux-android`), `cargo-ndk`, and `uniffi-bindgen` are not pre-installed on this host, so iOS `.xcframework` and Android `.so` cross-compilation was not executed here.
+- **Native module checks below were run against Expo SDK 55 and NOT re-run for SDK 58** (Android SDK, `kotlinc` and a pod install are absent on the SDK 58 upgrade host). SDK 58 was verified by `expo prebuild --no-install` (iOS and Android), `expo-modules-autolinking resolve` finding `waylode-crypto` on both platforms, and a grep of the module sources for the APIs removed in expo-modules-core 58.
 - **iOS Swift:** `Xcode 27.2`, `swiftc 6.4.2`, `iPhoneSimulator27.2.sdk`.
   - `swiftc -parse` passed on all 5 Swift files.
   - `xcrun --sdk iphonesimulator swiftc -typecheck -warnings-as-errors -target arm64-apple-ios16.0-simulator` passed on `NotificationService.swift` standalone, on all 4 `WaylodeCrypto` module Swift files against SDK 55 `ExpoModulesCore` API signatures, and on the `#if canImport(WaylodeProtocol)` branches.

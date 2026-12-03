@@ -6,8 +6,9 @@ plugins {
 group = 'com.gitpulse.crypto'
 version = '0.1.0'
 
-// expo-module-gradle-plugin supplies compileSdk, the Kotlin plugin (AGP 9 has built-in Kotlin, so
-// `kotlin-android` must not be applied), the JVM target and the expo-modules-core dependency.
+// expo-module-gradle-plugin supplies compileSdk, the Kotlin plugin (only while AGP 9's built-in
+// Kotlin is off, as in Expo's template; `kotlin-android` must not be applied on top of it) and the
+// expo-modules-core dependency.
 android {
   namespace "com.gitpulse.crypto"
 
