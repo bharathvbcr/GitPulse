@@ -950,7 +950,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// leaves the wrapper's own `clone`/`as_ref` off the operand, and a local
 /// bound by `x.clone()` or `Arc::clone(&x)` carries `x.clone()` as its hint.
 /// A v107 row types such a field as the wrapper and misses those kernels.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "108";
+///
+/// v109 is tree-sitter-rust 0.24.2 (from 0.23.3; ABI 14 to 15). A variable
+/// named `raw` borrowed as `&raw` and a Rust 2024 `unsafe extern { .. }`
+/// block parse natively, so the same-width repairs `parse_repair` made for
+/// them are removed. The grammar identity in the cache key already moves
+/// with the crate; the number moves too because the repair pass a v108 row
+/// went through no longer exists.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
