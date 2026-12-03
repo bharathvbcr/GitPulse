@@ -605,6 +605,14 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
          nothing; no production code builds a tokio command today",
     ),
     (
+        "src/terminal/host/client.rs",
+        "LockedSpawn::spawn_locked(",
+        1,
+        Outside::Detached,
+        "Unix only (`setsid` in `pre_exec`): the terminal host, waylode-ptyd, is started once and \
+         meant to outlive this app with the terminals it holds, so it is kept out of procguard",
+    ),
+    (
         "src/harness/hosted.rs",
         ".spawn_locked(",
         1,
@@ -668,6 +676,9 @@ const OUTSIDE_TOKENS: &[&str] = &[
     "run_person_launch(",
     "Ownership::PersonLaunched",
     ".spawn_locked(",
+    // The path-style call (`LockedSpawn::spawn_locked(&mut command)`) has no
+    // leading dot, so the method token above never sees it.
+    "LockedSpawn::spawn_locked(",
     ".output_locked(",
     ".status_locked(",
     // `clippy.toml` bans the `std` spawn methods only, so a tokio child would
