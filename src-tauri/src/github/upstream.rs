@@ -186,6 +186,11 @@ fn valid_needle(needle: &str) -> bool {
 /// Issues of [`upstream_repo`] whose body holds `needle`. An answer of "none"
 /// is only ever returned for a search that ran and found nothing; a search that
 /// could not run is an error.
+///
+/// Limit: GitHub's search index lags a new issue by seconds to minutes, so a
+/// retry made immediately after a timed-out post may not find the issue the
+/// first attempt made, and a second one can be filed. The `Crash-Report-Id`
+/// line in both bodies lets a maintainer spot and close the duplicate.
 pub(crate) fn search_with(run: GhRun<'_>, needle: &str) -> Result<Vec<IssueHit>, String> {
     if !valid_needle(needle) {
         return Err("the search token is not a lowercase hex id".to_string());
@@ -209,9 +214,19 @@ pub(crate) fn search_with(run: GhRun<'_>, needle: &str) -> Result<Vec<IssueHit>,
     let hits: Vec<IssueHit> = serde_json::from_slice(&out)
         .map_err(|e| format!("gh search printed something unexpected: {e}"))?;
     let prefix = format!("{}/issues/", upstream_repo().html_url());
+    // A hit outside the project's tracker means the answer cannot be trusted:
+    // that is a failed check, never an empty (or shorter) list.
+    if let Some(stray) = hits
+        .iter()
+        .find(|hit| hit.number == 0 || !hit.url.starts_with(&prefix))
+    {
+        return Err(format!(
+            "gh search returned an issue outside the project's tracker ({})",
+            stray.url.chars().take(80).collect::<String>()
+        ));
+    }
     Ok(hits
         .into_iter()
-        .filter(|hit| hit.number > 0 && hit.url.starts_with(&prefix))
         .take(MAX_HITS)
         .map(|mut hit| {
             hit.title = hit.title.chars().take(MAX_HIT_TITLE_CHARS).collect();
@@ -367,18 +382,12 @@ mod tests {
     fn a_search_asks_for_the_token_in_bodies_of_the_fixed_repo_only() {
         let rec = Recorder::new(|| {
             Ok(br#"[
-              {"number":7,"title":"Crash","url":"https://github.com/bharathvbcr/GitPulse/issues/7","state":"OPEN"},
-              {"number":8,"title":"Elsewhere","url":"https://github.com/someone/else/issues/8","state":"OPEN"},
-              {"number":0,"title":"Zero","url":"https://github.com/bharathvbcr/GitPulse/issues/0","state":"OPEN"}
+              {"number":7,"title":"Crash","url":"https://github.com/bharathvbcr/GitPulse/issues/7","state":"OPEN"}
             ]"#
             .to_vec())
         });
         let hits = search_with(&|a, t| rec.run(a, t), "0123456789abcdef").unwrap();
-        assert_eq!(
-            hits.len(),
-            1,
-            "a hit outside the project tracker is dropped"
-        );
+        assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].number, 7);
         let calls = rec.calls.borrow();
         let argv = &calls[0].0;
@@ -388,6 +397,73 @@ mod tests {
             .any(|w| w == ["--repo", "bharathvbcr/GitPulse"]));
         assert!(argv.windows(2).any(|w| w == ["--match", "body"]));
         assert_eq!(argv.last().map(String::as_str), Some("0123456789abcdef"));
+    }
+
+    #[test]
+    fn a_hit_outside_the_project_tracker_fails_the_check_instead_of_shrinking_it() {
+        for stray in [
+            r#"{"number":8,"title":"Elsewhere","url":"https://github.com/someone/else/issues/8","state":"OPEN"}"#,
+            r#"{"number":0,"title":"Zero","url":"https://github.com/bharathvbcr/GitPulse/issues/0","state":"OPEN"}"#,
+        ] {
+            let body = format!(
+                r#"[{{"number":7,"title":"Crash","url":"https://github.com/bharathvbcr/GitPulse/issues/7","state":"OPEN"}},{stray}]"#
+            );
+            let rec = Recorder::new(move || Ok(body.clone().into_bytes()));
+            let error = search_with(&|a, t| rec.run(a, t), "0123456789abcdef").unwrap_err();
+            assert!(error.contains("outside the project's tracker"), "{error}");
+        }
+        // The only stray hit must not turn into "none found" either.
+        let only = Recorder::new(|| {
+            Ok(br#"[{"number":8,"title":"x","url":"https://github.com/someone/else/issues/8","state":"OPEN"}]"#.to_vec())
+        });
+        assert!(search_with(&|a, t| only.run(a, t), "0123456789abcdef").is_err());
+    }
+
+    /// The real runner kills a `gh` that outlives its deadline: a fake `gh` on
+    /// an explicit PATH records its pid and sleeps, and is gone once the call
+    /// returns its timeout error. (The deadline itself is
+    /// `run_bounded` in `engine/process/runner.rs`, reaped by `stop_and_reap`.)
+    #[cfg(unix)]
+    #[test]
+    fn a_gh_that_outlives_its_deadline_is_killed() {
+        use crate::engine::process::{capture_command_with_env, PathSource};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let fake = dir.path().join("gh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 60\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().as_os_str().to_owned();
+        let started = std::time::Instant::now();
+        let error = capture_command_with_env(
+            "gh",
+            &["api", "user"],
+            Some(dir.path()),
+            Duration::from_secs(1),
+            &[("GH_HOST", "github.com")],
+            Some(path.as_os_str()),
+            None,
+            PathSource::Explicit,
+        )
+        .unwrap_err();
+        assert!(error.message().contains("timed out"), "{}", error.message());
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let pid: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !crate::test_support::process_alive(pid),
+            "gh {pid} outlived its deadline"
+        );
     }
 
     #[test]
