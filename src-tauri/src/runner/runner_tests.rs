@@ -1341,6 +1341,62 @@ fn a_platform_without_remote_runners_never_asks_the_cloud_for_a_vm() {
     assert_provision_refused_off_platform(&service, &cloud);
 }
 
+// Needs a runner and its sessions to exist, which only the POSIX fakes can
+// make; off Unix no runner can be added (the refusals above), so this is the
+// forced form only.
+#[cfg(unix)]
+#[test]
+fn a_platform_without_remote_runners_keeps_the_local_reads_off_ssh() {
+    // A runner whose Mac sign-in switch is on, with a live session and one
+    // waiting to be stopped: where runners run, the list, the sessions, the
+    // tick and remove each ask ssh about it.
+    let (mut w, runner, approval) = signed_in_world();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
+    let (repo, other) = (laptop(), laptop());
+    let (pending, live) = ("5555555555555555", "6666666666666666");
+    w.inject_session(&runner.id, pending, repo.path(), SessionState::StopPending);
+    w.inject_session(&runner.id, live, other.path(), SessionState::Active);
+    w.make_live("mini", pending);
+    w.make_live("mini", live);
+    w.service.force_platform_unsupported();
+    let mut ran_ssh = Vec::new();
+    let mut seen = w.log().len();
+    let mut step = |what: &str, w: &World| {
+        let log = w.log();
+        if log.len() > seen {
+            ran_ssh.push(format!("{what}: {:?}", &log[seen..]));
+        }
+        seen = log.len();
+    };
+
+    assert_eq!(w.service.list().unwrap().len(), 1);
+    step("list", &w);
+    assert_eq!(w.service.sessions(None).unwrap().len(), 2);
+    step("sessions", &w);
+    let report = w.service.tick_once();
+    step("tick_once", &w);
+    w.yes.store(true, Ordering::SeqCst);
+    let removed = w
+        .service
+        .remove(&runner.id)
+        .map_err(|e| e.message().to_string());
+    step("remove", &w);
+
+    assert!(
+        ran_ssh.is_empty(),
+        "ssh was run off platform:\n{}",
+        ran_ssh.join("\n")
+    );
+    // The stop waits for a platform that can make it; nothing was read wrong.
+    assert_eq!((report.stopped, report.unusable), (0, None));
+    // Unasked, the runner cannot say its sessions are live: remove goes by the
+    // record and the person's answer, as it does when ssh is missing.
+    assert_eq!(removed, Ok(()));
+    assert!(w.registry().runners.is_empty());
+}
+
 // The real platform, nothing forced: the contract a Windows CI run pins.
 #[cfg(not(unix))]
 #[test]

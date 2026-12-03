@@ -603,6 +603,14 @@ impl RunnerService {
         refusal.into()
     }
 
+    /// Whether ssh may be run at all: on a platform that runs remote runners,
+    /// with an ssh binary. The local reads (the list, the sessions, the tick,
+    /// remove) look at a runner only when this holds, and otherwise answer from
+    /// the record, as they do when ssh is missing.
+    fn ssh_usable(&self) -> bool {
+        self.runs_here() && self.deps().ssh.available()
+    }
+
     fn gate_ssh(&self) -> Result<(), RunnerRefusal> {
         if self.deps().ssh.available() {
             Ok(())
@@ -891,6 +899,10 @@ impl RunnerService {
             .filter(|record| record.runner_id == runner.id);
         if !approval::wants_mac_signin(own.clone()) {
             return SigninState::Off;
+        }
+        // Off platform the host is not asked: on, but not verified just now.
+        if !self.runs_here() {
+            return SigninState::Unverified;
         }
         match self.current_identity_within(runner, timeout) {
             Err(_) => SigninState::Unverified,
@@ -2006,7 +2018,7 @@ impl RunnerService {
             .into());
         }
         let asked = runner.tools.is_some()
-            && self.deps().ssh.available()
+            && self.ssh_usable()
             && self.refresh_liveness(runner_id)?.is_some();
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?.clone();
@@ -3460,7 +3472,7 @@ impl RunnerService {
         let mut views = Vec::new();
         let ids: Vec<String> = self.load()?.runners.iter().map(|r| r.id.clone()).collect();
         for id in ids {
-            let listed = if self.deps().ssh.available() {
+            let listed = if self.ssh_usable() {
                 self.refresh_liveness(&id).unwrap_or(None)
             } else {
                 None
@@ -3727,7 +3739,7 @@ impl RunnerService {
                     && !holds(&self.shared.starting, &s.id)
                     && now.saturating_sub(s.created_at) >= STARTUP_GRACE_MS
             });
-            if orphaned && self.deps().ssh.available() {
+            if orphaned && self.ssh_usable() {
                 if let Err(error) = self.refresh_liveness(&runner.id) {
                     log::warn!(target: "runner", "could not ask {} about a start that did not finish: {}", runner.alias, error.message);
                 }
@@ -3735,7 +3747,7 @@ impl RunnerService {
             let env = self.env_for(runner);
             for session in &runner.sessions {
                 let wanted = matches!(session.state, SessionState::StopPending);
-                if !wanted || !self.deps().ssh.available() {
+                if !wanted || !self.ssh_usable() {
                     continue;
                 }
                 let outcome = match self.stop_one(&env, &runner.alias, tools, &session.id) {
