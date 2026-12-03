@@ -1622,7 +1622,7 @@ fn console_guard(armed: Result<(), String>) -> SignalGuard {
 
 /// How long a shutdown's hook may run on Windows, where CTRL_CLOSE,
 /// CTRL_LOGOFF and CTRL_SHUTDOWN allow the whole process about five seconds.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 const CONSOLE_HOOK_DEADLINE: Duration = Duration::from_secs(2);
 
 /// How a spawned child relates to this process's lifetime.
@@ -1861,7 +1861,7 @@ pub fn wake_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
 
 #[cfg(unix)]
 mod sys {
-    use super::{reap_all, SignalGuard, CHILD_GRACE};
+    use super::SignalGuard;
     use std::io;
     use std::os::unix::io::FromRawFd;
     use std::os::unix::process::CommandExt;
