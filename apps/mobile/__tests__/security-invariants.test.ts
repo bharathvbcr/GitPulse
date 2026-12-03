@@ -416,9 +416,9 @@ describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermission
           expires_at_ms: 1_900_000_000_000,
         }),
       ),
-      // The pairing parser owns this refusal and names the field: a cleartext
-      // relay is turned away before any other check runs, so the reason is
-      // pinned rather than any error at all.
+      // The pairing parser owns this refusal and names the field. Its relay
+      // check runs before the host key and token checks, so this payload's
+      // malformed key never answers first; pinning the reason keeps it that way.
     ).toThrow(/"relay_url" must be a wss:\/\/ URL/);
   });
 });
