@@ -1962,32 +1962,30 @@ mod diskio_guard {
 /// unlocked ledger and passed without testing anything. Waiting for the lock
 /// itself removes the race.
 #[cfg(test)]
-pub(crate) fn wait_for_foreign_write_lock(db: &Path, within: std::time::Duration) {
-    let deadline = std::time::Instant::now() + within;
-    loop {
+pub(crate) fn wait_for_foreign_write_lock(db: &Path, within: Duration) {
+    let held = wait_until(within, || {
         let probe = rusqlite::Connection::open(db).expect("open the lock probe");
         probe
-            .busy_timeout(std::time::Duration::from_millis(50))
+            .busy_timeout(Duration::ZERO)
             .expect("set the lock probe's busy timeout");
         match probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
+            Ok(()) => false,
             Err(rusqlite::Error::SqliteFailure(e, _))
                 if matches!(
                     e.code,
                     rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
                 ) =>
             {
-                return;
+                true
             }
             Err(other) => panic!("the lock probe on {} failed: {other}", db.display()),
-            Ok(()) => {}
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no other process took the write lock on {} within {within:?}",
-            db.display()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    });
+    assert!(
+        held,
+        "no other process took the write lock on {} within {within:?}",
+        db.display()
+    );
 }
 
 #[cfg(all(test, unix))]
