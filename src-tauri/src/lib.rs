@@ -128,7 +128,11 @@ use desktop::{
     cmd_take_pending_open, cmd_webview_idle_hint,
 };
 #[cfg(feature = "gui")]
-use logging::crash::{cmd_crash_report_pending, cmd_crash_report_post, cmd_crash_report_resolve};
+use logging::crash::{
+    cmd_crash_report_bundle, cmd_crash_report_comment, cmd_crash_report_pending,
+    cmd_crash_report_post, cmd_crash_report_preflight, cmd_crash_report_resolve,
+    cmd_crash_safe_mode_clear, cmd_crash_safe_mode_status,
+};
 #[cfg(feature = "gui")]
 use logging::{
     cmd_diagnostic_log_files, cmd_diagnostic_log_forward, cmd_diagnostic_log_tail,
@@ -273,6 +277,11 @@ pub fn run() {
     if let desktop::launch::Launch::Exit = desktop::launch::establish() {
         return;
     }
+    // From here a panic is this app's own: record it for the next launch, even
+    // in plugin setup, profile migration or window creation, which all run
+    // before `begin_session` below.
+    #[cfg(not(test))]
+    logging::crash::arm_early();
     // Carry over legacy GitPulse/ -> Waylode/ profile data ONLY after
     // single-instance ownership is established and gated to the shipped bundle
     // identifier so `tauri dev` / unbundled binaries never touch real user data.
@@ -468,6 +477,14 @@ pub fn run() {
                     terminals.session_ledger().emit_view(app.handle());
                 }
                 let ledger_app = app.handle().clone();
+                // Safe mode (a crash loop) leaves what an earlier session held
+                // alone: the terminal host is not reconnected, so no earlier run
+                // is adopted or released, until the person starts normally.
+                let restore_runs = !logging::crash::safe_mode();
+                if !restore_runs {
+                    log::warn!(target: "terminal", "safe mode: the terminal host is not reconnected and earlier task runs are left alone");
+                }
+                if restore_runs {
                 if let Err(error) = supervisor::spawn_once(
                     "task-run-reconcile",
                     "task run reconcile",
@@ -500,6 +517,7 @@ pub fn run() {
                     })
                 {
                     log::warn!(target: "workbench", "task run reconciliation did not start: {error}");
+                }
                 }
             }
             // Session notifications share the notification centre installed
@@ -948,6 +966,11 @@ pub fn run() {
             cmd_crash_report_pending,
             cmd_crash_report_resolve,
             cmd_crash_report_post,
+            cmd_crash_report_comment,
+            cmd_crash_report_preflight,
+            cmd_crash_report_bundle,
+            cmd_crash_safe_mode_status,
+            cmd_crash_safe_mode_clear,
             cmd_ledger_tail,
             cmd_ledger_status,
             cmd_task_view,

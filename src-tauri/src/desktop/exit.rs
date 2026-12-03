@@ -317,6 +317,8 @@ fn reply_to_appkit<R: Runtime>(app: &AppHandle<R>, approve: bool) {
     if let Err(error) = replied {
         // The event loop is gone; nothing is left to keep alive.
         log::error!(target: "desktop", "could not answer AppKit's quit request: {error}");
+        // A quit nobody can stop: it leaves without teardown, but it is not a crash.
+        crate::logging::crash::mark_clean_exit();
         std::process::exit(0);
     }
 }

@@ -27,30 +27,62 @@ function bodyOf(source: string, signature: string): string {
   return (end < 0 ? rest : rest.slice(0, end)).replace(/\/\/.*$/gm, "");
 }
 
+/** Calls are matched by name only: renaming a local or an argument is not a behaviour change. */
+const call = (name: string): RegExp => new RegExp(String.raw`\b${name}\s*\(`);
+const code = (source: string): string => source.replace(/\/\/.*$/gm, "");
+
 describe("crash marker writers", () => {
   it("the one panic hook records the crash marker after it has logged", () => {
-    const logging = read("src-tauri/src/logging.rs");
-    expect(logging).toMatch(/crash::record_panic\(&payload, &location, &frames\)/);
-    expect(logging.indexOf("crash::record_panic(")).toBeGreaterThan(logging.indexOf("std::panic::set_hook("));
+    const logging = code(read("src-tauri/src/logging.rs"));
+    const hook = logging.indexOf("std::panic::set_hook(");
+    expect(hook).toBeGreaterThanOrEqual(0);
+    expect(logging.indexOf("crash::record_panic(", hook)).toBeGreaterThan(hook);
   });
 
   it("no other non-test code installs a panic hook", () => {
     const offenders = filesUnder(path.join(ROOT, "src-tauri/src"), (name) => name.endsWith(".rs"))
       .filter((file) => !file.endsWith(path.join("src", "logging.rs")))
-      .filter((file) => /set_hook\(/.test(readFileSync(file, "utf8").replace(/\/\/.*$/gm, "")));
+      .filter((file) => /set_hook\(/.test(code(readFileSync(file, "utf8"))));
     expect(offenders.map((file) => path.relative(ROOT, file))).toEqual([]);
   });
 
-  it("the app arms the marker once, in setup, and only the app does", () => {
-    const lib = read("src-tauri/src/lib.rs");
-    expect(lib.match(/logging::crash::begin_session\(\)/g)).toHaveLength(1);
-    const bins = filesUnder(path.join(ROOT, "src-tauri/src/bin"), (name) => name.endsWith(".rs"));
-    for (const file of bins) expect(readFileSync(file, "utf8")).not.toContain("begin_session");
+  it("the app arms the writer as soon as the crash folder resolves, before plugins and setup", () => {
+    const lib = code(read("src-tauri/src/lib.rs"));
+    const early = lib.search(call("logging::crash::arm_early"));
+    const session = lib.search(call("logging::crash::begin_session"));
+    expect(early).toBeGreaterThanOrEqual(0);
+    expect(session).toBeGreaterThan(early);
+    // Plugin registration and the setup closure both come after the early arm.
+    expect(lib.search(/\.setup\(/)).toBeGreaterThan(early);
+    expect(lib.search(/tauri::Builder::default\(/)).toBeGreaterThan(early);
+    expect(lib.match(/logging::crash::begin_session\s*\(/g)).toHaveLength(1);
   });
 
-  it("a clean exit clears the sentinel inside the single teardown run", () => {
+  it("only the app arms the writer", () => {
+    const bins = filesUnder(path.join(ROOT, "src-tauri/src/bin"), (name) => name.endsWith(".rs"));
+    for (const file of bins) {
+      const source = readFileSync(file, "utf8");
+      expect(source).not.toContain("begin_session");
+      expect(source).not.toContain("arm_early");
+    }
+  });
+
+  it("a clean exit is recorded as the quit begins, before any teardown step can wedge", () => {
     const run = bodyOf(read("src-tauri/src/teardown.rs"), "pub fn run(");
-    expect(run).toContain("crate::logging::crash::mark_clean_exit()");
+    const mark = run.search(call("crate::logging::crash::mark_clean_exit"));
+    expect(mark).toBeGreaterThanOrEqual(0);
+    expect(mark).toBeLessThan(run.search(call("steps")));
+  });
+
+  it("the macOS reply path that calls process::exit records the clean exit first", () => {
+    const exit = code(read("src-tauri/src/desktop/exit.rs"));
+    const bare = [...exit.matchAll(/process::exit\(0\)/g)];
+    expect(bare.length).toBeGreaterThan(0);
+    for (const hit of bare) {
+      expect(exit.slice(0, hit.index).lastIndexOf("mark_clean_exit(")).toBeGreaterThan(
+        exit.slice(0, hit.index).lastIndexOf("fn "),
+      );
+    }
   });
 
   it("a terminated web content process leaves a marker unless it was already suppressed", () => {

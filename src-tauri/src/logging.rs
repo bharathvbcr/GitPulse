@@ -42,6 +42,10 @@ impl Drop for InsideLogger {
     }
 }
 
+/// The marker writers belong to every build, the dialog and the send path only
+/// to the app (the headless binaries link the library without its commands),
+/// so the half the commands use is unused there.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) mod crash;
 pub(crate) mod forward;
 pub(crate) mod performance;
@@ -1819,38 +1823,50 @@ mod tests {
     }
 
     /// The hook is also the crash marker's only writer. Unarmed (every binary but
-    /// the app) it leaves nothing; armed, a panic is what the next launch
-    /// is offered, with the same backtrace the log got.
+    /// the app) it leaves nothing; armed, a panic is what the next launch is
+    /// offered, with the same backtrace the log got.
+    ///
+    /// The hook is process-global, so an unrelated test's panic can land in the
+    /// armed window and win the burst rule. The probe is unique and the arming
+    /// is retried on a fresh directory until the marker is ours, so the test
+    /// asserts the hook's behaviour and not the scheduler's.
     #[test]
     fn panic_hook_writes_the_crash_marker_only_when_the_app_armed_it() {
         let _guard = HOOK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        let dir = tempfile::tempdir().expect("tempdir");
         let original = std::panic::take_hook();
         let logger = Arc::new(RingLogger::new(LevelFilter::Trace));
         install_panic_hook_for(logger.clone());
 
+        // Armed on a directory and then disarmed: the hook has a directory it
+        // could write to and must still leave it empty.
+        let unarmed = tempfile::tempdir().expect("tempdir");
+        crash::arm_for_tests(unarmed.path().to_path_buf(), "1-1");
         crash::disarm_for_tests();
-        let _ = std::panic::catch_unwind(|| panic!("unarmed-probe"));
+        let _ = std::panic::catch_unwind(|| panic!("unarmed-probe-7c1e"));
         assert!(
-            crash::pending_for_tests(dir.path()).is_none(),
+            crash::current_for_tests(unarmed.path()).is_none(),
             "unarmed panic wrote a marker"
         );
 
-        crash::arm_for_tests(dir.path().to_path_buf(), "4242-1");
-        let _ = std::panic::catch_unwind(|| panic!("root-cause-probe"));
-        crash::disarm_for_tests();
+        let mut ours = None;
+        for attempt in 0..50 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            crash::arm_for_tests(dir.path().to_path_buf(), "4242-1");
+            let _ = std::panic::catch_unwind(|| panic!("armed-probe-7c1e"));
+            crash::disarm_for_tests();
+            if let Some(marker) = crash::current_for_tests(dir.path()) {
+                if marker.message == "armed-probe-7c1e" {
+                    ours = Some(marker);
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20 * (attempt % 5 + 1)));
+        }
         std::panic::set_hook(original);
 
-        let marker = crash::pending_for_tests(dir.path()).expect("armed panic wrote a marker");
+        let marker = ours.expect("the armed hook never wrote its own panic's marker");
         assert_eq!(marker.kind, crash::CrashKind::Panic);
         assert_eq!(marker.session_id, "4242-1");
-        // The hook is process-global, so a concurrent test's panic may share the
-        // window; the burst rule has its own deterministic test in crash.rs.
-        assert!(
-            marker.message.contains("probe"),
-            "message: {}",
-            marker.message
-        );
         assert!(
             marker.location.contains("logging.rs"),
             "location: {}",

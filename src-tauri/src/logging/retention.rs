@@ -543,6 +543,57 @@ pub fn start_log_pruner() {
 
 // ---- report ---------------------------------------------------------------
 
+/// Any account-shaped home path, with or without the real home known: macOS
+/// `/Users/<name>`, Linux `/home/<name>` and Windows `<drive>:\Users\<name>` in
+/// every spelling a log can hold. Mirrors `GENERIC_HOME` in
+/// `src/lib/diagnostics/logReport.ts`; both are tested against the same cases.
+static GENERIC_HOME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)(?:[A-Za-z]:[\\/]+Users[\\/]+|/Users/|/home/)[^\\/\s"'`:;,)\]}<>|]+"#)
+        .expect("static home-path regex must compile")
+});
+
+/// Writes the home directory as `~` wherever it appears: the real home in every
+/// separator style (case-insensitively for a Windows path, at a path boundary
+/// only), then any account-shaped home path, known or not. A root-length home
+/// is ignored, since it would replace every slash. Mirrors `scrubHomeDir` in
+/// `src/lib/diagnostics/logReport.ts`.
+pub(crate) fn scrub_home_dir(text: &str, home: &str) -> String {
+    let home = home.trim().trim_end_matches(['/', '\\']);
+    let mut scrubbed = text.to_string();
+    if home.len() >= 2 {
+        let windows = home.chars().nth(1) == Some(':') || home.contains('\\');
+        let forward = home.replace('\\', "/");
+        let back = home.replace('/', "\\");
+        let doubled = back.replace('\\', "\\\\");
+        let mut seen: Vec<&str> = Vec::new();
+        for variant in [home, forward.as_str(), back.as_str(), doubled.as_str()] {
+            if seen.contains(&variant) {
+                continue;
+            }
+            seen.push(variant);
+            // No look-ahead in this engine: take the next character if it
+            // continues a name, and leave such a match alone.
+            let pattern = format!("{}([A-Za-z0-9_-])?", regex::escape(variant));
+            let Ok(re) = regex::RegexBuilder::new(&pattern)
+                .case_insensitive(windows)
+                .build()
+            else {
+                continue;
+            };
+            scrubbed = re
+                .replace_all(&scrubbed, |caps: &regex::Captures<'_>| {
+                    if caps.get(1).is_some() {
+                        caps[0].to_string()
+                    } else {
+                        "~".to_string()
+                    }
+                })
+                .into_owned();
+        }
+    }
+    GENERIC_HOME.replace_all(&scrubbed, "~").into_owned()
+}
+
 pub(super) fn home_dir() -> String {
     #[cfg(windows)]
     let var = "USERPROFILE";
@@ -629,6 +680,55 @@ fn report_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same cases as `scrubHomeDir`'s tests in `logReport.test.ts`.
+    #[test]
+    fn home_scrubbing_matches_the_frontends_cases() {
+        let s = scrub_home_dir;
+        assert_eq!(
+            s(
+                "open /Users/ann/Code/x failed; log /Users/ann/Library/a.log; again /Users/ann",
+                "/Users/ann"
+            ),
+            "open ~/Code/x failed; log ~/Library/a.log; again ~"
+        );
+        assert_eq!(
+            s("/data/annabel/x and /data/ann/x", "/data/ann"),
+            "/data/annabel/x and ~/x"
+        );
+        assert_eq!(
+            s("/Users/annabel/x and /Users/ann/x", "/Users/ann"),
+            "~/x and ~/x"
+        );
+        assert_eq!(
+            s("C:\\Users\\ann\\a and C:/Users/ann/b", "C:\\Users\\ann\\"),
+            "~\\a and ~/b"
+        );
+        assert_eq!(s("/a/b", ""), "/a/b");
+        assert_eq!(s("/a/b", "/"), "/a/b");
+        assert_eq!(
+            s("/srv/a.b+c/x /srv/aXb+c/x", "/srv/a.b+c"),
+            "~/x /srv/aXb+c/x"
+        );
+        // A Windows home matches in any letter case; a Unix one does not.
+        assert_eq!(s("c:\\users\\ANN\\x", "C:\\Users\\Ann"), "~\\x");
+        assert_eq!(s("/data/ANN/x", "/data/ann"), "/data/ANN/x");
+        // The doubled backslashes a debug-printed string holds.
+        assert_eq!(
+            s("path: \"C:\\\\Users\\\\Ann\\\\work\"", "C:\\Users\\Ann"),
+            "path: \"~\\\\work\""
+        );
+        // Generic shapes, with the real home known or not.
+        assert_eq!(
+            s("/home/runner/work and /Users/bob/x", "/Users/ann"),
+            "~/work and ~/x"
+        );
+        assert_eq!(s("D:/Users/Carol/x E:\\users\\dave", ""), "~/x ~");
+        assert_eq!(
+            s("/Users /homes/x /usr/local", ""),
+            "/Users /homes/x /usr/local"
+        );
+    }
     use std::fs::File;
     use std::time::SystemTime;
 

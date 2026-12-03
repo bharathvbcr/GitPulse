@@ -4,9 +4,51 @@ mod app_commands;
 
 fn main() {
     emit_engine_label();
+    emit_build_id();
     embed_test_manifest();
     compile_apple_intelligence();
     build_tauri();
+}
+
+/// Names the build for crash reports: `WAYLODE_BUILD_ID` is the short commit,
+/// `-dirty` when the tree has uncommitted changes, and the target triple. It
+/// never comes out empty: when git is missing, this is not a checkout, or the
+/// command fails, the commit part is the word `unknown` (and a build made
+/// that way is not "clean" for any purpose). `WAYLODE_BUILD_ID` in the
+/// environment overrides it, for builds from an exported source tree.
+fn emit_build_id() {
+    println!("cargo:rerun-if-env-changed=WAYLODE_BUILD_ID");
+    let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown-target".to_string());
+    let git = |args: &[&str]| -> Option<String> {
+        // A build script is its own single-threaded process, which cannot link
+        // the crate it builds and has no other thread to inherit a pipe from.
+        #[allow(clippy::disallowed_methods)]
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    // The files git moves when the commit or the index changes, so the id is
+    // recomputed after a commit or an edit without a clean rebuild.
+    for name in ["HEAD", "index"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", name]) {
+            if std::path::Path::new(&path).exists() {
+                println!("cargo:rerun-if-changed={path}");
+            }
+        }
+    }
+    let id = std::env::var("WAYLODE_BUILD_ID")
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| {
+            let commit = git(&["rev-parse", "--short=12", "HEAD"])
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            let dirty = git(&["status", "--porcelain", "--untracked-files=no"])
+                .is_some_and(|status| !status.is_empty());
+            format!("{commit}{} {target}", if dirty { "-dirty" } else { "" })
+        });
+    println!("cargo:rustc-env=WAYLODE_BUILD_ID={}", id.trim());
 }
 
 /// Derives `leak_scan::ENGINE` from the vendored tree, so the label cannot be
