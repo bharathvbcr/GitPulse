@@ -193,6 +193,11 @@ describe("failure reporting a CI reader can see", () => {
     const recorder = page.slice(page.indexOf("const pillEvents = []"), at);
     for (const type of ['"scroll"', '"resize"', '"blur"', '"focusout"']) expect(recorder).toContain(type);
     expect(recorder.indexOf("addEventListener")).toBeLessThan(recorder.indexOf("pillSearch.focus()"));
+    // The dismissal came at a different step on different runs (the search, then Shift+Enter), so the
+    // recorder spans all of G5b and the Shift+Enter failure reads it too.
+    const launch = page.slice(page.indexOf("G5b: expected claude launch on Shift+Enter") - 400, page.indexOf("G5b: expected claude launch on Shift+Enter"));
+    expect(launch).toContain("events: pillEvents");
+    expect(page.indexOf('markPill("before Shift+Enter")')).toBeGreaterThan(at);
     for (const field of ["menuShown", "menusInDom", "menuConnected", "liveMenuIsCapturedMenu", "searchConnected", "searchValue", "liveSearchValue", "cards", "liveCards", "hasFocus", "events"]) {
       expect(state).toContain(field);
     }
