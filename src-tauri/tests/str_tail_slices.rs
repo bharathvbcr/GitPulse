@@ -52,6 +52,7 @@ const VENDORED_ALLOWED: &[(&str, usize, &str)] = &[
     ("devmap-extract/src/kotlinsemi.rs", 3, "upstream DevCouncil: all three cut a &[u8], not a str (`last_char` decodes the tail itself); `saturating_sub(4)`, `len - 1` after `last_char` returned Some, and `stem.len() - 1` after `stem.last()` matched"),
     ("devmap-extract/src/frameworks.rs", 2,"upstream DevCouncil: guarded, `[1..len - 1]` after the first char is an ASCII quote and ends_with(open); and a slice of a Vec<(usize, &str)>"),
     ("devmap-extract/src/languages.rs", 2, "upstream DevCouncil: both slice a &[&str] of path segments (`segments`, `directories`) with `saturating_sub(1)`, not a str"),
+    ("devmap-extract/src/lib.rs", 1, "upstream DevCouncil: slices a Vec<PathBuf> (`target.chain`, the ignore walk's directory chain) with `saturating_sub(1)`, not a str"),
     ("devmap-extract/src/markup.rs", 1, "upstream DevCouncil: guarded, first byte b'[' and ends_with(']')"),
     ("devmap-extract/src/rustsig.rs", 1, "upstream DevCouncil: guarded, `matching_close` returned the index of an ASCII close bracket equal to len - 1"),
     ("devmap-query/src/doc_drift.rs", 4, "upstream DevCouncil: three slice a Vec (`segments`, `owners` twice, the last after `owners.len() >= qualifier.len()`); `span_content` cuts `[1..len - 1]` only after len >= 2, starts_with(' ') and ends_with(' '), both ASCII"),
