@@ -248,7 +248,10 @@ fn adv_a_reader_against_a_ledger_locked_by_a_writer_is_bounded_and_says_why() {
             .unwrap();
         stdin.flush().unwrap();
     }
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    crate::test_support::wait_for_foreign_write_lock(
+        &ledger_path(&repo),
+        std::time::Duration::from_secs(30),
+    );
 
     let started = Instant::now();
     let f = freshness_readonly_at(&repo, ids::now_millis());
