@@ -4015,6 +4015,17 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               if (!(pillSearch instanceof HTMLInputElement)) {
                 throw new Error("G5b: missing terminal-pill-search input");
               }
+              // What dismissed the menu, if something does: popover.ts closes it on any scroll outside it
+              // or any resize, pinned by focus or not, and TerminalPill hides it on focus loss.
+              const pillEvents = [];
+              const pillEventsAt = Date.now();
+              const describeTarget = (target) => (target instanceof Element ? `${target.tagName.toLowerCase()}${target.getAttribute("data-testid") ? `[${target.getAttribute("data-testid")}]` : target.className ? `.${String(target.className.baseVal ?? target.className).split(" ")[0]}` : ""}` : target === window ? "window" : target === document ? "document" : String(target));
+              const recordPillEvent = (event) => {
+                if (pillEvents.length < 12) pillEvents.push(`+${Date.now() - pillEventsAt}ms ${event.type} ${describeTarget(event.target)}`);
+              };
+              const pillEventTypes = ["scroll", "resize", "blur", "focusout", "visibilitychange", "pointerdown"];
+              for (const type of pillEventTypes) window.addEventListener(type, recordPillEvent, true);
+              document.addEventListener("visibilitychange", recordPillEvent, true);
               pillSearch.focus();
               pillMenu?.dispatchEvent(new PointerEvent("pointerleave", { bubbles: true }));
               await wait(300);
@@ -4045,9 +4056,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                   active: active ? `${active.tagName.toLowerCase()}${active.getAttribute("data-testid") ? `[${active.getAttribute("data-testid")}]` : ""}` : null,
                   cards: describeCards(pillMenu),
                   liveCards: liveMenu === pillMenu ? null : describeCards(liveMenu),
+                  hasFocus: document.hasFocus(),
+                  events: pillEvents,
                 };
+                for (const type of pillEventTypes) window.removeEventListener(type, recordPillEvent, true);
+                document.removeEventListener("visibilitychange", recordPillEvent, true);
                 throw new Error(`G5b: sidebar search did not narrow to matching agent session (${JSON.stringify(where)})`);
               }
+              for (const type of pillEventTypes) window.removeEventListener(type, recordPillEvent, true);
+              document.removeEventListener("visibilitychange", recordPillEvent, true);
               if (!matchedCard?.querySelector("mark")?.textContent?.toLowerCase().includes("sidebar")) {
                 throw new Error(`G5b: expected highlighted <mark> for sidebar match, got ${matchedCard?.innerHTML}`);
               }

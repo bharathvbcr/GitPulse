@@ -188,7 +188,12 @@ describe("failure reporting a CI reader can see", () => {
     const message = page.slice(at, at + 200);
     expect(message).toContain("JSON.stringify(where)");
     const state = page.slice(page.lastIndexOf("const describeCards", at), at);
-    for (const field of ["menuShown", "menusInDom", "menuConnected", "liveMenuIsCapturedMenu", "searchConnected", "searchValue", "liveSearchValue", "cards", "liveCards"]) {
+    // popover.ts dismisses the menu on an outside scroll or any resize, and TerminalPill on focus loss,
+    // so the recorder has to be listening for those from before the search box is focused.
+    const recorder = page.slice(page.indexOf("const pillEvents = []"), at);
+    for (const type of ['"scroll"', '"resize"', '"blur"', '"focusout"']) expect(recorder).toContain(type);
+    expect(recorder.indexOf("addEventListener")).toBeLessThan(recorder.indexOf("pillSearch.focus()"));
+    for (const field of ["menuShown", "menusInDom", "menuConnected", "liveMenuIsCapturedMenu", "searchConnected", "searchValue", "liveSearchValue", "cards", "liveCards", "hasFocus", "events"]) {
       expect(state).toContain(field);
     }
   });
