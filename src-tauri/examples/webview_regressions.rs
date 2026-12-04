@@ -360,20 +360,40 @@ mod tests {
 
     #[test]
     fn a_host_that_reduces_motion_is_refused_with_the_reason() {
-        let why = host_refusal(r#"{"kind":"gp-host-probe","reduce":true,"width":1400,"height":1000}"#, "WebView2").unwrap();
+        let why = host_refusal(
+            r#"{"kind":"gp-host-probe","reduce":true,"width":1400,"height":1000}"#,
+            "WebView2",
+        )
+        .unwrap();
         assert!(why.contains("prefers-reduced-motion: reduce"), "{why}");
     }
 
     #[test]
     fn a_viewport_the_screen_shrank_is_refused_with_its_size() {
-        let why = host_refusal(r#"{"kind":"gp-host-probe","reduce":false,"width":1028,"height":737}"#, "WebView2").unwrap();
+        let why = host_refusal(
+            r#"{"kind":"gp-host-probe","reduce":false,"width":1028,"height":737}"#,
+            "WebView2",
+        )
+        .unwrap();
         assert!(why.contains("1028x737"), "{why}");
     }
 
     #[test]
     fn a_full_viewport_with_motion_on_runs() {
-        assert_eq!(host_refusal(r#"{"kind":"gp-host-probe","reduce":false,"width":1400,"height":1000}"#, "WebView2"), None);
-        assert_eq!(host_refusal(r#"{"kind":"gp-host-probe","reduce":false,"width":1400.4,"height":999.6}"#, "WebView2"), None);
+        assert_eq!(
+            host_refusal(
+                r#"{"kind":"gp-host-probe","reduce":false,"width":1400,"height":1000}"#,
+                "WebView2"
+            ),
+            None
+        );
+        assert_eq!(
+            host_refusal(
+                r#"{"kind":"gp-host-probe","reduce":false,"width":1400.4,"height":999.6}"#,
+                "WebView2"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -384,6 +404,9 @@ mod tests {
     #[test]
     fn messages_that_are_not_the_probe_are_ignored() {
         assert_eq!(host_refusal("not json", "WebView2"), None);
-        assert_eq!(host_refusal(r#"{"kind":"other","reduce":true}"#, "WebView2"), None);
+        assert_eq!(
+            host_refusal(r#"{"kind":"other","reduce":true}"#, "WebView2"),
+            None
+        );
     }
 }
