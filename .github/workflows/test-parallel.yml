@@ -30,7 +30,7 @@ env:
   DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
-  MANVI_REV: abb2a72276269c63f6300a59a26e774a0383a8ab
+  MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
 
 jobs:
   rust-parallel:

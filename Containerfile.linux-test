@@ -19,7 +19,7 @@ ARG NEXTEST_VERSION=0.9.150
 ARG TAURI_DRIVER_VERSION=2.0.5
 ARG GO_VERSION=1.27.4
 ARG DEVMAP_REV=50c59247868fa3ffa0a9958ffefe97ce8e29e918
-ARG MANVI_REV=abb2a72276269c63f6300a59a26e774a0383a8ab
+ARG MANVI_REV=1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

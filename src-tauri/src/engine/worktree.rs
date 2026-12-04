@@ -16858,17 +16858,27 @@ some-future-field whatever
     ///    has not run yet; it runs after the delete.
     #[test]
     fn adv_lock_released_before_delete_branch_deleted_under_it_hooks_after() {
+        // Hooks run through `sh -c`, or `cmd /C` on Windows. The Windows
+        // command gate admits only plain words and `& && | ||` / `> >> <`: no
+        // `:`, `\`, quotes or built-ins like `type`. So the Windows hook names
+        // its marker relative to the hook's working directory, which is the
+        // repository root (`run_repo_hooks(&repo, &repo, ..)`): the main
+        // checkout, which neither the branch delete nor the lane's removal
+        // touches. The marker is read from the same place.
         let marker_dir = tempfile::tempdir().unwrap();
-        let ran = marker_dir.path().join("hook-ran");
-        // Hooks run through `sh -c`, or `cmd /C` on Windows, which has no
-        // `touch` and whose paths hold backslashes the JSON must escape.
+        let unix_ran = marker_dir.path().join("hook-ran");
         let command = if cfg!(windows) {
-            format!("type nul > {}", ran.display())
+            "echo ran> hook-ran".to_string()
         } else {
-            format!("touch {}", ran.display())
+            format!("touch {}", unix_ran.display())
         };
         let hooks = serde_json::json!({"worktree": {"post_merge": [command]}}).to_string();
         let (dir, wt) = teardown_fixture(Some(&hooks));
+        let ran = if cfg!(windows) {
+            dir.path().join("hook-ran")
+        } else {
+            unix_ran
+        };
         let other = second_lane(dir.path());
         let mut observed = None;
         let result = merge_and_teardown_with_seams(
@@ -16896,6 +16906,43 @@ some-future-field whatever
             "{result:?}"
         );
         assert!(ran.exists(), "the post-merge hook never ran");
+    }
+
+    /// Windows hooks run through `cmd /C`, and the command gate refuses an
+    /// absolute drive path (`:`, `\`) and the `type` built-in. The refusal is
+    /// reported after the merge and teardown it follows, and names the
+    /// character it holds (the gate scans characters before command words, so
+    /// `:` is named); the hook did not run. Tracked as a DevCouncil model
+    /// extension (see CHANGELOG).
+    #[cfg(windows)]
+    #[test]
+    fn a_post_merge_hook_outside_the_admitted_cmd_subset_is_refused_after_the_merge() {
+        let marker_dir = tempfile::tempdir().unwrap();
+        let ran = marker_dir.path().join("hook-ran");
+        let command = format!("type nul > {}", ran.display());
+        let hooks = serde_json::json!({"worktree": {"post_merge": [command]}}).to_string();
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let result = merge_and_teardown_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut allow_all,
+        )
+        .expect("merged");
+        assert!(
+            result.merged && result.worktree_removed && result.branch_deleted,
+            "{result:?}"
+        );
+        let hook = result.hook_error.expect("the refused hook was reported");
+        assert!(
+            hook.contains("post_merge")
+                && hook.contains("was refused")
+                && hook.contains("holds `:`"),
+            "{hook}"
+        );
+        assert!(!ran.exists(), "a refused hook ran");
     }
 
     /// 5. Two removals of the same lane at once: one wins, the other is
