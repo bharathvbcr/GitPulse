@@ -25,14 +25,15 @@ import {
 /**
  * Linting the whole committed tree is the one heavy thing these tests do, and
  * two of them do it: "passes the strict gate on this tree" and the baseline's
- * fresh run. Measured per test: about 1.3 s on an ordinary macOS run,
- * 1.8-3.3 s on the CI runners, 5.3 s once under coverage on CI, and 7.1-11.3 s
- * on a Windows laptop (i7-12700H, four runs, 2026-12-04) whose Defender
- * real-time scan reads every file the lint opens. vitest's flat 5 s default
- * failed that laptop 4 runs in 4, so both tests share this budget, scaled
- * under coverage like every other wall-clock limit (`wallClock.ts`).
+ * fresh run. Measured per test: about 1.3 s on an ordinary run, 1.8-3.3 s on
+ * the CI runners, 5.3 s once under coverage on CI. On a Windows laptop
+ * (i7-12700H, 2026-12-04) a warm run took 7.1-11.3 s over four runs, and an
+ * earlier measurement of the first lint in a freshly created worktree took
+ * 20.9 s; vitest's flat 5 s default failed the baseline test there 4 runs in 4.
+ * Both tests share this budget, which covers that first read, scaled under
+ * coverage like every other wall-clock limit (`wallClock.ts`).
  */
-const WHOLE_TREE_LINT_MS = wallClockBudget(15_000);
+const WHOLE_TREE_LINT_MS = wallClockBudget(30_000);
 
 const FIXTURES = fileURLToPath(new URL("./fixtures/design-lint/", import.meta.url));
 
