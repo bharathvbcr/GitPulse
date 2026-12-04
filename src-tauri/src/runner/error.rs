@@ -27,6 +27,8 @@ pub enum Code {
     BudgetRequired,
     BudgetExceeded,
     ProvisionFailed,
+    /// This OS does not run remote runners (`service::platform_supported`).
+    PlatformUnsupported,
 }
 
 impl Code {
@@ -53,6 +55,7 @@ impl Code {
             Self::BudgetRequired => "budget_required",
             Self::BudgetExceeded => "budget_exceeded",
             Self::ProvisionFailed => "provision_failed",
+            Self::PlatformUnsupported => "platform_unsupported",
         }
     }
 }

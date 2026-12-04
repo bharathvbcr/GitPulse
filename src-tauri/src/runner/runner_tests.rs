@@ -11,16 +11,20 @@
 // `testdata/fake-ssh`, `fake-tmux` and friends, which are POSIX shell scripts
 // that Windows cannot execute (os error 193), and through folders whose paths
 // `ssh::is_recorded_path` refuses by design (no backslash). Remote runners are
-// declared unsupported on Windows: `RunnerService::status` reports
-// `platform_supported: cfg!(unix)` and the Runners panel says "SSH transport
-// unsupported on this OS". What still runs on Windows is the tests that need no
-// fake machine. Without the gated tests the helpers and imports below are
-// unused there.
+// declared unsupported on Windows: `service::platform_supported` is false there,
+// `RunnerService::status` reports it, the Runners panel says "SSH transport
+// unsupported on this OS", and every entry point that would reach a runner is
+// refused with `platform_unsupported`. What still runs on Windows is the tests
+// that need no fake machine, including the ones that pin that refusal
+// ("unsupported platforms" below). Without the gated tests the helpers and
+// imports below are unused there.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
+use super::approval::Tier;
 use super::error::Code;
+use super::provision::{ProvisionOutcome, ProvisionRequest, Provisioner, Teardown};
 use super::registry::{self, Origin, Runner, RunnersFile, Session, SessionState, SshRef};
-use super::service::{Deps, RunnerService, StartRequest, TabSpawner, TabSpec};
+use super::service::{AddPins, Deps, RunnerService, StartRequest, TabSpawner, TabSpec};
 use super::ssh::SshEnv;
 use super::types::{CheckStatus, RunnerView};
 use crate::engine::git_cli::validate_repo;
@@ -513,6 +517,18 @@ fn laptop() -> TempDir {
 
 fn repo_text(repo: &TempDir) -> &str {
     repo.path().to_str().unwrap()
+}
+
+/// What an entry point that reaches a runner answers here: `code` where remote
+/// runners run, and the platform refusal, which comes before anything else,
+/// where they do not (see "unsupported platforms" below). The Unix expectation
+/// is the one the test always had.
+fn where_runners_run(code: Code) -> Code {
+    if cfg!(unix) {
+        code
+    } else {
+        Code::PlatformUnsupported
+    }
 }
 
 fn code_of(result: Result<impl std::fmt::Debug, super::RunnerError>) -> Code {
@@ -1099,7 +1115,7 @@ fn primary_runner_works_signed_out_and_an_unusable_registry_is_not_an_empty_one(
     assert_eq!(code_of(w.service.list()), Code::StateUnusable);
     assert_eq!(
         code_of(w.service.add("mini", None, None)),
-        Code::StateUnusable
+        where_runners_run(Code::StateUnusable)
     );
     let status = w.service.status();
     assert!(status.primary);
@@ -1111,7 +1127,7 @@ fn ssh_missing_is_ssh_unavailable_and_status_never_errors() {
     let w = World::build(ALL_ON, false);
     assert_eq!(
         code_of(w.service.add("mini", None, None)),
-        Code::SshUnavailable
+        where_runners_run(Code::SshUnavailable)
     );
     let status = w.service.status();
     assert_eq!(status.build, "present");
@@ -1121,6 +1137,360 @@ fn ssh_missing_is_ssh_unavailable_and_status_never_errors() {
         status.multiplexing_note.as_deref(),
         Some("not used by the tests")
     );
+}
+
+// ------------------------------------------------------------ unsupported platforms
+//
+// Off Unix every entry point that would reach a runner or create one is refused
+// by name. The 110 `#[cfg(unix)]` runner and sandbox tests (PR #70) do not run
+// there, so these are what a green Windows run says about remote runners: that
+// they refuse, never that they work. The forced variants run the same checks on
+// the platforms that do run runners, so the refusal is exercised everywhere.
+
+/// What the entry points are called with: a runner, a live session, a session
+/// waiting to be stopped and an approval. In a world with a runner they name
+/// real records, so an entry point that reached the runner before refusing
+/// would show in the ssh log; in an empty world they name nothing.
+struct Targets<'a> {
+    runner: &'a str,
+    live: &'a str,
+    pending: &'a str,
+    approval: &'a str,
+}
+
+/// Placeholder ids, for a world with no runner (off Unix, where none can be
+/// added).
+#[cfg(not(unix))]
+const NO_TARGETS: Targets<'static> = Targets {
+    runner: "r-000000000000",
+    live: "0123456789abcdef",
+    pending: "fedcba9876543210",
+    approval: "00000000000000000000000000000000",
+};
+
+/// Each entry point that reaches a runner, on a service whose platform does not
+/// run them: a `platform_unsupported` refusal naming the OS, with no ssh or
+/// tmux call made by that entry point, no question asked and nothing
+/// registered or ended. The local reads still answer, so the Runners panel can
+/// say why.
+fn assert_entry_points_refused_off_platform(w: &World, t: &Targets<'_>) {
+    let mut went_ahead = Vec::new();
+    let runners_before = w.registry().runners.len();
+    let asked_before = w.asked().len();
+    let mut seen = w.log().len();
+    let mut check = |what: &str, result: Result<String, super::RunnerError>| {
+        match result {
+            Err(error)
+                if error.code() == Some(Code::PlatformUnsupported)
+                    && error.message().contains(super::service::os_label()) => {}
+            Err(error) => went_ahead.push(format!(
+                "{what}: answered {:?} {:?}",
+                error.code(),
+                error.message()
+            )),
+            Ok(value) => went_ahead.push(format!("{what}: succeeded with {value}")),
+        }
+        let log = w.log();
+        if log.len() > seen {
+            went_ahead.push(format!("{what}: ran ssh first: {:?}", &log[seen..]));
+        }
+        seen = log.len();
+    };
+    fn shown<T: std::fmt::Debug>(
+        result: Result<T, super::RunnerError>,
+    ) -> Result<String, super::RunnerError> {
+        result.map(|value| format!("{value:?}"))
+    }
+    let repo = laptop();
+    check("add", shown(w.service.add("mini", Some("Mac mini"), None)));
+    check(
+        "add_with_pins",
+        shown(w.service.add_with_pins(
+            "mini",
+            None,
+            AddPins {
+                host_public_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample"),
+                host_ca_line: None,
+            },
+        )),
+    );
+    check("probe", shown(w.service.probe(t.runner)));
+    check(
+        "check_target",
+        shown(w.service.check_target(t.runner, "claude", "ask")),
+    );
+    check(
+        "start",
+        shown(w.service.start(
+            StartRequest {
+                signin_account: None,
+                repo_path: repo_text(&repo),
+                runner_id: t.runner,
+                launcher: "claude",
+                permission_mode: None,
+                acknowledged: true,
+                prompt: None,
+                attempt: None,
+            },
+            &Recorder::new(),
+        )),
+    );
+    check(
+        "reconnect",
+        shown(w.service.reconnect(t.live, &Recorder::new())),
+    );
+    check("stop", shown(w.service.stop(t.live)));
+    check("stop (pending)", shown(w.service.stop(t.pending)));
+    check("bring_back", shown(w.service.bring_back(t.live)));
+    check("cleanup", shown(w.service.cleanup(t.live)));
+    check(
+        "approval_grant",
+        shown(w.service.approval_grant(t.runner, Tier::Host, None)),
+    );
+    check(
+        "approval_set_mac_signin",
+        shown(w.service.approval_set_mac_signin(t.approval, false, None)),
+    );
+    assert!(
+        went_ahead.is_empty(),
+        "entry points not refused for the platform before reaching a runner:\n{}",
+        went_ahead.join("\n")
+    );
+    // Exempt, like teardown: the approvals list is a local read. Off platform
+    // no host is asked who it is now, so every approval is unverified and none
+    // is ended for a change nobody looked at.
+    let listed = w
+        .service
+        .approval_list(None)
+        .map_err(|e| e.message().to_string());
+    let log = w.log();
+    assert_eq!(
+        log.len(),
+        seen,
+        "the approvals list ran ssh: {:?}",
+        &log[seen.min(log.len())..]
+    );
+    let listed = listed.expect("the approvals list answers off platform");
+    assert!(
+        listed.approvals.iter().all(|a| a.status == "unverified") && listed.ended.is_empty(),
+        "{listed:?}"
+    );
+    assert_eq!(
+        w.asked().len(),
+        asked_before,
+        "a question was asked: {:?}",
+        w.asked()
+    );
+    assert_eq!(w.registry().runners.len(), runners_before);
+    let status = w.service.status();
+    assert!(!status.platform_supported);
+    assert!(status.primary);
+    assert_eq!(w.service.list().unwrap().len(), runners_before);
+    w.service.sessions(None).unwrap();
+}
+
+/// Counts every call the service makes into the cloud, and creates nothing.
+struct CountingProvisioner {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Provisioner for CountingProvisioner {
+    fn kind(&self) -> &'static str {
+        "counting"
+    }
+
+    fn provision(&self, _req: &ProvisionRequest) -> Result<ProvisionOutcome, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err("the counting provisioner creates nothing".to_string())
+    }
+
+    fn teardown(&self, _resource_id: &str) -> Teardown {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Teardown::Destroyed
+    }
+}
+
+/// A service with a budget set and [`CountingProvisioner`] as its cloud.
+fn cloud_service(dir: &Path) -> (RunnerService, Arc<CountingProvisioner>) {
+    let provisioner = Arc::new(CountingProvisioner {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = RunnerService::new(Deps {
+        state_path: Some(dir.join(registry::FILE_NAME)),
+        ssh: SshEnv {
+            ssh: dir.join("ssh"),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_: &str, _: &str| true),
+        clock: Arc::new(|| NOW_MS),
+        max_bundle_bytes: super::service::MAX_BUNDLE_BYTES,
+        provisioner: Some(Arc::clone(&provisioner) as Arc<dyn Provisioner>),
+        tokens: Arc::new(super::mac_signin::NoTokens),
+    });
+    service
+        .set_provision_budget(10_000)
+        .expect("a budget is local state");
+    (service, provisioner)
+}
+
+/// A provision off platform is refused by name before the cloud is asked for
+/// anything: no VM is created (and billed) only to fail to register.
+fn assert_provision_refused_off_platform(service: &RunnerService, cloud: &CountingProvisioner) {
+    let refused = service
+        .provision_vm(ProvisionRequest {
+            alias: "gp-cloud-1".into(),
+            label: "Cloud Box".into(),
+            kind: "ephemeral_cloud".into(),
+            size: "small".into(),
+            region: "us-east".into(),
+            idle_destroy_after_s: 3600,
+            estimated_hourly_cents: 12,
+        })
+        .map(|view| view.id);
+    let calls = cloud.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        calls, 0,
+        "the provisioner was called {calls} time(s) off platform: {refused:?}"
+    );
+    let error = refused.expect_err("a provision off platform is refused");
+    assert_eq!(
+        error.code(),
+        Some(Code::PlatformUnsupported),
+        "{}",
+        error.message()
+    );
+    assert!(
+        error.message().contains(super::service::os_label()),
+        "{}",
+        error.message()
+    );
+    assert!(service.provision_budget_status().unwrap().vms.is_empty());
+}
+
+// A runner with its Mac sign-in switch on, a live session and one waiting to
+// be stopped: every entry point names real records, so one that asked the
+// runner anything before refusing shows in the ssh log. Only the POSIX fakes
+// can make that runner; off Unix the unforced test below runs the same checks.
+#[cfg(unix)]
+#[test]
+fn a_platform_without_remote_runners_refuses_every_runner_entry_point_by_name() {
+    let (mut w, runner, approval) = signed_in_world();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
+    let (repo, other) = (laptop(), laptop());
+    let (pending, live) = ("5555555555555555", "6666666666666666");
+    w.inject_session(&runner.id, pending, repo.path(), SessionState::StopPending);
+    w.inject_session(&runner.id, live, other.path(), SessionState::Active);
+    w.make_live("mini", pending);
+    w.make_live("mini", live);
+    w.service.force_platform_unsupported();
+    assert_entry_points_refused_off_platform(
+        &w,
+        &Targets {
+            runner: &runner.id,
+            live,
+            pending,
+            approval: &approval,
+        },
+    );
+    assert_eq!(w.session_state(live), Some(SessionState::Active));
+    assert_eq!(w.session_state(pending), Some(SessionState::StopPending));
+    assert!(w.is_live("mini", live) && w.is_live("mini", pending));
+    let listed = w.service.approval_list(None).unwrap();
+    assert_eq!(listed.approvals.len(), 1, "{listed:?}");
+
+    // Exempt, like teardown: revoking only narrows access, and needs no host.
+    let seen = w.log().len();
+    w.service
+        .approval_revoke(&approval)
+        .expect("revoking an approval answers off platform");
+    assert!(w.service.approval_list(None).unwrap().approvals.is_empty());
+    assert_eq!(w.log().len(), seen, "revoking ran ssh");
+}
+
+#[test]
+fn a_platform_without_remote_runners_never_asks_the_cloud_for_a_vm() {
+    let dir = TempDir::new().unwrap();
+    let (service, cloud) = cloud_service(dir.path());
+    service.force_platform_unsupported();
+    assert_provision_refused_off_platform(&service, &cloud);
+}
+
+// Needs a runner and its sessions to exist, which only the POSIX fakes can
+// make; off Unix no runner can be added (the refusals above), so this is the
+// forced form only.
+#[cfg(unix)]
+#[test]
+fn a_platform_without_remote_runners_keeps_the_local_reads_off_ssh() {
+    // A runner whose Mac sign-in switch is on, with a live session and one
+    // waiting to be stopped: where runners run, the list, the sessions, the
+    // tick and remove each ask ssh about it.
+    let (mut w, runner, approval) = signed_in_world();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .unwrap();
+    let (repo, other) = (laptop(), laptop());
+    let (pending, live) = ("5555555555555555", "6666666666666666");
+    w.inject_session(&runner.id, pending, repo.path(), SessionState::StopPending);
+    w.inject_session(&runner.id, live, other.path(), SessionState::Active);
+    w.make_live("mini", pending);
+    w.make_live("mini", live);
+    w.service.force_platform_unsupported();
+    let mut ran_ssh = Vec::new();
+    let mut seen = w.log().len();
+    let mut step = |what: &str, w: &World| {
+        let log = w.log();
+        if log.len() > seen {
+            ran_ssh.push(format!("{what}: {:?}", &log[seen..]));
+        }
+        seen = log.len();
+    };
+
+    assert_eq!(w.service.list().unwrap().len(), 1);
+    step("list", &w);
+    assert_eq!(w.service.sessions(None).unwrap().len(), 2);
+    step("sessions", &w);
+    let report = w.service.tick_once();
+    step("tick_once", &w);
+    w.yes.store(true, Ordering::SeqCst);
+    let removed = w
+        .service
+        .remove(&runner.id)
+        .map_err(|e| e.message().to_string());
+    step("remove", &w);
+
+    assert!(
+        ran_ssh.is_empty(),
+        "ssh was run off platform:\n{}",
+        ran_ssh.join("\n")
+    );
+    // The stop waits for a platform that can make it; nothing was read wrong.
+    assert_eq!((report.stopped, report.unusable), (0, None));
+    // Unasked, the runner cannot say its sessions are live: remove goes by the
+    // record and the person's answer, as it does when ssh is missing.
+    assert_eq!(removed, Ok(()));
+    assert!(w.registry().runners.is_empty());
+}
+
+// The real platform, nothing forced: the contract a Windows CI run pins.
+#[cfg(not(unix))]
+#[test]
+fn off_unix_every_runner_entry_point_is_refused_naming_the_platform() {
+    assert!(!super::service::platform_supported());
+    let w = World::new();
+    assert_entry_points_refused_off_platform(&w, &NO_TARGETS);
+    #[cfg(windows)]
+    {
+        let error = w.service.add("mini", None, None).unwrap_err();
+        assert!(error.message().contains("Windows"), "{}", error.message());
+    }
+    let dir = TempDir::new().unwrap();
+    let (service, cloud) = cloud_service(dir.path());
+    assert_provision_refused_off_platform(&service, &cloud);
 }
 
 // ---------------------------------------------------------------- adding, probing
@@ -1686,7 +2056,7 @@ fn an_unknown_runner_or_session_is_named() {
     let repo = laptop();
     assert_eq!(
         code_of(w.service.probe("r-000000000000")),
-        Code::UnknownRunner
+        where_runners_run(Code::UnknownRunner)
     );
     assert_eq!(
         code_of(w.service.start(
@@ -1702,19 +2072,19 @@ fn an_unknown_runner_or_session_is_named() {
             },
             &Recorder::new()
         )),
-        Code::UnknownRunner
+        where_runners_run(Code::UnknownRunner)
     );
     assert_eq!(
         code_of(w.service.bring_back("0123456789abcdef")),
-        Code::UnknownSession
+        where_runners_run(Code::UnknownSession)
     );
     assert_eq!(
         code_of(w.service.cleanup("0123456789abcdef")),
-        Code::UnknownSession
+        where_runners_run(Code::UnknownSession)
     );
     assert_eq!(
         code_of(w.service.reconnect("0123456789abcdef", &Recorder::new())),
-        Code::UnknownSession
+        where_runners_run(Code::UnknownSession)
     );
 }
 
