@@ -507,7 +507,7 @@ export function parseArgs(argv) {
     else throw new Error(`unexpected positional argument: ${arg}`);
   }
 
-  if (version === null) throw new Error("missing target version (e.g. 0.2.0-beta.2 or 0.2.0)");
+  if (version === null) throw new Error("missing target version (expected X.Y.Z or X.Y.Z-beta.N)");
   return { root, version, dryRun, promoteChangelog: promote, date, json };
 }
 

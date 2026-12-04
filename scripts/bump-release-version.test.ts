@@ -8,9 +8,11 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   bumpReleaseVersion,
   main,
+  parseArgs,
   promoteChangelog,
   rewriteCargoLockVersion,
   rewriteCargoTomlVersion,
+  usage,
   validateTargetVersion,
 } from "./bump-release-version.mjs";
 import {
@@ -325,5 +327,21 @@ describe("bump-release-version", () => {
     expect(parsed.version).toBe("0.4.0");
 
     expect(main(["--bogus"])).toBe(2);
+  });
+
+  it("names no concrete version in its usage or missing-version error", () => {
+    // A concrete example version equals the real one the moment a release is
+    // bumped to it, and version-source-contract.test.ts then fails the bump
+    // commit. The shape (X.Y.Z) is the example; a real number never is.
+    const semver = /\d+\.\d+\.\d+/;
+    let message = "";
+    try {
+      parseArgs([]);
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toContain("missing target version");
+    expect(message).not.toMatch(semver);
+    expect(usage()).not.toMatch(semver);
   });
 });
