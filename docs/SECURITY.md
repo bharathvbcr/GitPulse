@@ -738,6 +738,13 @@ flowchart TD
 - Lifecycle commands run with the user's permissions and are strictly gated on
   explicit repository trust. Untrusted checkouts unconditionally refuse to
   execute lifecycle hooks.
+- On Windows, hooks run through `cmd /C` and the command gate admits only plain
+  words joined by `&`, `&&`, `|`, `||` with the redirections `>`, `>>`, `<`,
+  `N>&M`. It refuses, hard, `:` (so absolute drive paths), `\`, quotes, `%`
+  expansions and built-ins it does not model (`type`, `set`, `start`). Use
+  paths relative to the hook's working directory (the repository root for
+  `post_merge`) and `echo x> file` instead of `type nul > C:\...`. Tracked in a
+  DevCouncil issue (link pending).
 - Hooks are bounded: each command has a 15-minute wall-clock deadline, keeps at
   most 1 MiB of its output, and has its whole process tree killed at the
   deadline, so a hung hook cannot hang worktree creation. The deadline limits

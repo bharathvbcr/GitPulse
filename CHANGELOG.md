@@ -195,6 +195,18 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **Windows hook and setup commands stay in the plain-word subset.** A hook
+  (`post_create`, `pre_merge`, `post_merge`) or setup command that runs through
+  `cmd /C` is judged by the command gate, which admits only plain words joined
+  by `&`, `&&`, `|` and `||`, with the redirections `>`, `>>`, `<` and `N>&M`.
+  It refuses, hard, `:` (so any absolute drive path), `\`, quotes, `%`
+  expansions and the built-ins it does not model (`type`, `set`, `start`). A
+  refused `post_merge` hook is reported in `hook_error` after the merge and
+  teardown have landed, naming the character. Use paths relative to the hook's
+  working directory (the repository root for `post_merge`) and `echo x> file`
+  instead of `type nul > C:\...`. The gate's model of `cmd` is to be extended
+  in a DevCouncil issue (link pending).
+
 - **The app's name is Waylode.** The window title, in-app text, README and
   docs use it. The binaries are `waylode`, `waylode-mcp`, `waylode-hook`,
   `waylode-ptyd` and `wayloded`, and the old `gitpulse*` names remain as
