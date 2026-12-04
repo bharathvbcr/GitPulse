@@ -1015,6 +1015,16 @@ jobs:
           path: ~/.cache/gitpulse-ci/manvi
           key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
+      # The library's unit-test binary, built on its own before nextest builds
+      # the rest. Built in one nextest invocation, rustc compiled the `waylode`
+      # lib and its test harness side by side, and that build took 51-101 min on
+      # 23 of 26 macos-latest runners (2026-12-03/04, cache hit or miss alike) and
+      # 5-7 min on the other 3, which put most shards past the 120-minute limit.
+      # The extras job, building the same targets one cargo step at a time on the
+      # same runners, took 8-19 min a step. Builds only; the shard runs below.
+      - name: Build the library's unit tests first
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
+
       # This shard's bucket of the suite. `--profile ci` is one test at a time
       # and writes target/nextest/ci/junit.xml, which the completeness job reads.
       - name: Rust Unit & Integration Tests (nextest shard)

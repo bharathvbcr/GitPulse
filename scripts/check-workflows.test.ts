@@ -235,7 +235,8 @@ describe("check:workflows", () => {
         fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)),
         "utf8",
       );
-      const lines = source.split("\n").filter((line) => line.includes("cargo test --manifest-path"));
+      // A `--no-run` line only builds, so it starts no test threads.
+      const lines = source.split("\n").filter((line) => line.includes("cargo test --manifest-path") && !/--no-run\b/.test(line));
       expect(lines.length, name).toBeGreaterThan(0);
       for (const line of lines) {
         expect(line, name).toContain("--test-threads=1");

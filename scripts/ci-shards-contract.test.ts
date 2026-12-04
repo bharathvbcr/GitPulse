@@ -95,8 +95,18 @@ export function shardProblems(ci: string, nextest: string): string[] {
   // The completeness job never skips on its own: a skipped job reads as a pass to release-state.mjs.
   if (/^    if:/m.test(complete)) problems.push("rust-test-complete has a job-level `if`, which can skip it and leave the run green");
 
-  for (const line of ci.split("\n").filter((l) => /\bcargo test --manifest-path src-tauri\/Cargo\.toml --locked/.test(l))) {
+  // A `--no-run` line only builds, so it has no test threads to bound.
+  for (const line of ci.split("\n").filter((l) => /\bcargo test --manifest-path src-tauri\/Cargo\.toml --locked/.test(l) && !/--no-run\b/.test(l))) {
     if (!line.includes("--test-threads=1")) problems.push("a `cargo test` gate line lost `--test-threads=1`");
+  }
+
+  // The macOS shards build the library's unit tests in a step of their own
+  // before the nextest run: in one build they took 51-101 min on most runners.
+  const macShards = jobText(ci, "rust-test-macos");
+  const preBuild = macShards.search(/\n\s+run: cargo test --manifest-path src-tauri\/Cargo\.toml --locked --lib --no-run\n/);
+  const macRun = macShards.search(/\bcargo nextest run\b/);
+  if (preBuild < 0 || macRun < 0 || preBuild > macRun) {
+    problems.push("rust-test-macos: no step builds the library's unit tests before the nextest run, which then builds the lib and its test harness side by side");
   }
 
   const profile = /\n\[profile\.ci\]\n([^[]*)/.exec(nextest)?.[1] ?? "";
@@ -190,6 +200,12 @@ describe("ci shards contract", () => {
     });
     it("a completeness job that no longer waits for one OS's extras", () => {
       has(broken(", rust-test-windows-extras", ""), "does not need both rust-test-windows and rust-test-windows-extras");
+    });
+    it("a macOS shard that builds everything in the nextest run", () => {
+      has(broken(/\n      - name: Build the library's unit tests first\n        run: [^\n]*\n/, "\n"), "no step builds the library's unit tests");
+    });
+    it("a pre-build that runs tests instead of only building", () => {
+      has(broken("--locked --lib --no-run", "--locked --lib"), "lost `--test-threads=1`");
     });
     it("a profile that is no longer serial", () => {
       has(shardProblems(ci, nextest.replace(/(\[profile\.ci\]\ntest-threads = )1/, "$14")), "test-threads = 1");
