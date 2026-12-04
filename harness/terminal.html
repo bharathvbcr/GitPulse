@@ -231,7 +231,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               livePty.set(args.sessionId, { rows: args.rows, cols: args.cols });
               if (was && was.rows === args.rows && was.cols === args.cols) { showReport(); return null; }
             }
-            resizeLog.push({ id: args.sessionId, rows: args.rows, cols: args.cols });
+            resizeLog.push({ id: args.sessionId, rows: args.rows, cols: args.cols, t: Math.round(performance.now()) });
             if (sessions.has(args.sessionId)) void output(args.sessionId, `\r\u001b[2K${sessions.get(args.sessionId)} $ `);
             showReport(); return null;
           case "cmd_terminal_set_split_child_grid":
@@ -2587,16 +2587,27 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const heightDescriptor = Object.getOwnPropertyDescriptor(window, "innerHeight");
           try {
             const rowsBefore = { ...(resizeLog.filter((row) => !row.attach).at(-1) ?? { cols: 0, rows: 0 }) };
-            const zoom = async (width, height) => {
+            const zoom = async (width, height, stallMs = 0) => {
               const mark = resizeLog.length;
+              const t0 = performance.now();
               // The release app reported the new width through the resize observer first. A
               // ResizeObserver callback is delivered a frame before the session's own `observed()`
               // runs (observeResize.ts), so the probe resolving does not mean the session has been
-              // told: wait two frames, then send the window's event. Chrome and WebKit then replay
-              // the observer-first order every time; at a fixed few ms they raced.
+              // told. That callback is registered in the delivery the probe's own callback runs in,
+              // after the session's, so a `frame()` requested here runs behind it in the same frame:
+              // send the window's event then. Waiting a second frame made the gap between the two
+              // reports a whole frame, which is not bounded: on a slow macOS runner it passed the
+              // fit scheduler's 100 ms budget (FIT_OBSERVER_DEFER_MS), the deferred fit told the PTY
+              // the width with the old height, and the event's fit told it again (15 rows, then 20).
+              // `stallMs` makes that frame long on purpose, so the check does not rely on the host's.
               const box = boxOf(shownPanels()[0]);
               await new Promise((resolve) => {
-                const probe = new ResizeObserver(() => { probe.disconnect(); resolve(); });
+                const probe = new ResizeObserver(() => {
+                  probe.disconnect();
+                  // Registered in the delivery that told the session, so it runs in the frame after it, behind the session's.
+                  if (stallMs) requestAnimationFrame(() => { for (const end = performance.now() + stallMs; performance.now() < end;); });
+                  resolve();
+                });
                 probe.observe(box);
                 // A window Zoom changes the window's size, which the session reads to know a
                 // window event can follow; the page cannot resize its own window, so it says so.
@@ -2604,19 +2615,30 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 Object.defineProperty(window, "innerHeight", { configurable: true, value: height + 400 });
                 root.style.maxWidth = `${width}px`;
               });
-              await frame(); await frame();
+              const tProbe = performance.now();
+              await frame();
+              const tHeight = performance.now();
               interfaceStore.setTerminalDockHeight(height);
               window.dispatchEvent(new Event("resize"));
+              const tEvent = performance.now();
               await wait(500);
+              zoomTrace = { probe: Math.round(tProbe - t0), height: Math.round(tHeight - t0), event: Math.round(tEvent - t0), told: since(mark).map((row) => Math.round(row.t - t0)) };
               return since(mark);
             };
+            let zoomTrace = null;
             const out = await zoom(1300, 480);
             const perPane = (rows) => Math.max(0, ...[...new Set(rows.map((row) => row.id))].map((id) => rows.filter((row) => row.id === id).length));
-            check(`a window zoom (width, then height and the window event) tells each visible pane once (${JSON.stringify(out)})`, () => out.length === 1 && perPane(out) === 1);
+            check(`a window zoom (width, then height and the window event) tells each visible pane once (${JSON.stringify(out)}; ms since the width change ${JSON.stringify(zoomTrace)})`, () => out.length === 1 && perPane(out) === 1);
             const before = rowsBefore;
             check(`and tells it the final grid: wider and taller (${before.cols}x${before.rows} -> ${out[0]?.cols}x${out[0]?.rows})`, () => out.length === 1 && out[0].cols > before.cols && out[0].rows > before.rows);
             const back = await zoom(700, 400);
             check(`and so does the restore (${JSON.stringify(back)})`, () => back.length === 1 && perPane(back) === 1 && back[0].rows < out[0].rows && back[0].cols < out[0].cols);
+            // The frame between the observer's report and the window's event takes 150 ms (a busy
+            // host, a heavy repaint): still one report, because the event is sent in the frame the
+            // session was told in, not a frame later. Pre-fix (two frames) the deferred fit won.
+            const slow = await zoom(1300, 480, 150);
+            check(`a window zoom whose frame runs 150 ms long still tells each visible pane once (${JSON.stringify(slow)}; ms since the width change ${JSON.stringify(zoomTrace)})`, () => slow.length === 1 && perPane(slow) === 1 && slow[0].rows === out[0].rows && slow[0].cols === out[0].cols);
+            await zoom(700, 400);
           } finally {
             for (const [name, descriptor] of [["innerWidth", widthDescriptor], ["innerHeight", heightDescriptor]]) {
               if (descriptor) Object.defineProperty(window, name, descriptor); else delete window[name];
