@@ -1305,6 +1305,7 @@ fn main() {
     // log rather than assumed.
     let signals = waylode_lib::procguard::install_signal_handlers();
     signals.log_setup();
+    waylode_lib::procguard::containment().log_setup();
 
     if let Some(args) = command {
         exit_reaping(run_one_shot(&args));

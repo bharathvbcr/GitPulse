@@ -586,7 +586,12 @@ export function resolveManifest(text, workspace) {
 
 /** @param {string} section */
 function isDependencySection(section) {
-  return section === "dependencies" || section === "build-dependencies" || section.endsWith(".dependencies");
+  return (
+    section === "dependencies" ||
+    section === "build-dependencies" ||
+    section.endsWith(".dependencies") ||
+    section.endsWith(".build-dependencies")
+  );
 }
 
 /**

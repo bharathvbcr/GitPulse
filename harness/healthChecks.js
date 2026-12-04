@@ -32,8 +32,7 @@ export async function runHealthChecks(ctx) {
   const { check, root, section, has, flat, wait, until, button, header, agentBar, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
 
   const copied = [];
-  const setClipboard = writeText => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const setClipboard = writeText => window.__gpStubs.set("clipboard", { writeText });
   setClipboard(async text => { copied.push(text); });
   const journal = kind => {
     harnessStore.activateRepository(REPO);
@@ -551,7 +550,7 @@ export async function runHealthChecks(ctx) {
       setMode("findings");
     }
   } finally {
-    if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+    window.__gpStubs.clear("clipboard");
     reset();
   }
 }

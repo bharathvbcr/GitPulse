@@ -338,8 +338,12 @@ impl CodexAppServerClient {
 
         // Started through procguard, like every long-lived child: trust
         // admission, its own process group, and the quit sweep.
-        let (mut child, registration) = procguard::spawn(&mut cmd, "codex app-server")
-            .map_err(|e| CodexError::SpawnFailed(format!("{}: {e}", config.program.display())))?;
+        let (mut child, registration) = procguard::spawn(
+            &mut cmd,
+            "codex app-server",
+            crate::procguard::Ownership::Owned,
+        )
+        .map_err(|e| CodexError::SpawnFailed(format!("{}: {e}", config.program.display())))?;
         let Some(stdin) = child.stdin.take() else {
             reap(&mut child, &registration);
             return Err(CodexError::SpawnFailed("child stdin unavailable".into()));

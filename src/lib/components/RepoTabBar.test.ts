@@ -65,7 +65,7 @@ describe("RepoTabBar", () => {
     const zone = source.indexOf("data-drag-zone");
     const open = source.indexOf('data-testid="open-repo-tab"');
     const menu = source.indexOf('data-testid="open-repo-menu"');
-    const actions = source.indexOf("<WorkspaceActions");
+    const actions = source.indexOf("<LazyMount load={loadWorkspaceActions}");
     expect(tabs).toBeGreaterThan(-1);
     expect(zone).toBeGreaterThan(tabs);
     expect(open).toBeGreaterThan(zone);

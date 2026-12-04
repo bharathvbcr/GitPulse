@@ -614,7 +614,7 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), St
             .lock()
             .map_err(|error| error.to_string())?;
         if *glyph != Some(variant) {
-            tray.set_icon_with_as_template(Some(pulse_icon(variant)), true)
+            tray.set_icon_templated(Some(pulse_icon(variant)))
                 .map_err(|error| error.to_string())?;
             *glyph = Some(variant);
         }
@@ -623,8 +623,7 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), St
             .map_err(|error| error.to_string())?;
     } else {
         tauri::tray::TrayIconBuilder::with_id(TRAY_ID)
-            .icon(pulse_icon(variant))
-            .icon_as_template(true)
+            .icon_templated(pulse_icon(variant))
             .tooltip(tooltip)
             .show_menu_on_left_click(false)
             .on_tray_icon_event(|tray, event| {

@@ -99,11 +99,18 @@ window.orderFrontRegardless()
 // window that is never activated never becomes key (probed on the macos-26
 // runner: passive gave hasFocus false and no `:focus` match; activating gave
 // both). CI asks for it; a run on a developer's Mac stays passive.
+var pageURL = url
 if ProcessInfo.processInfo.environment["GITPULSE_WEBKIT_TAKE_FOCUS"] == "1" {
     app.activate(ignoringOtherApps: true)
     window.makeKeyAndOrderFront(nil)
+    // The page is told focus was asked for, so a check that needs a key window
+    // fails when it did not get one instead of taking its no-key-window path.
+    if var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+        parts.queryItems = (parts.queryItems ?? []) + [URLQueryItem(name: "focusRequested", value: "1")]
+        pageURL = parts.url ?? url
+    }
 }
-webview.load(URLRequest(url: url))
+webview.load(URLRequest(url: pageURL))
 Timer.scheduledTimer(withTimeInterval: deadline, repeats: false) { _ in
     fputs("WebKit regression deadline expired\n", stderr)
     exit(1)

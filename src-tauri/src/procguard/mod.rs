@@ -58,13 +58,48 @@
 //!
 //! # Windows
 //!
-//! There is no `setpgid`, and the OS delivers no SIGTERM — a console control
-//! handler or a Job Object is the equivalent, and both need a Windows-specific
-//! dependency this crate does not have. So on Windows the registry and
-//! [`reap_all`] still work, backed by the `taskkill /T /F` tree kill the
-//! timeout path already used, and [`install_signal_handlers`] reports plainly
-//! that it armed nothing rather than returning the same value as a successful
-//! install.
+//! There is no `setpgid`, and the OS delivers no SIGTERM. The registry and
+//! [`reap_all`] work on top of the `taskkill /T /F` tree kill the timeout path
+//! already used, and the two Windows equivalents of the Unix guarantees are:
+//!
+//! * [`install_signal_handlers`] arms a console control handler
+//!   (`SetConsoleCtrlHandler`) for CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF
+//!   and CTRL_SHUTDOWN. It only records the event and wakes the shutdown
+//!   thread, which runs the same hook, sweep and exit the Unix signals run.
+//!   Which of the five can reach this process is a property of the process,
+//!   and the guard reports only those: one with no console attached (the
+//!   release desktop app is a GUI-subsystem process) is delivered none, and
+//!   its logoff and shutdown reach it as `WM_ENDSESSION`, which `tao` answers
+//!   with `process::exit(0)`; one that has loaded `user32.dll` or `gdi32.dll`
+//!   is not delivered CTRL_LOGOFF or CTRL_SHUTDOWN (Microsoft's
+//!   `SetConsoleCtrlHandler` remarks, stated for Windows 7 through 10).
+//! * [`spawn`] gives each [`Ownership::Owned`] child a Job Object of its own
+//!   that kills its members when the last handle closes. The handle lives in
+//!   the child's registry entry, as the process group does on Unix, so a
+//!   crash, a force-kill or that `process::exit` closes it and takes the
+//!   child's whole tree, whatever the sweep managed. A child reaped after a
+//!   normal exit has kill-on-close cleared first, so what it left running
+//!   stays running, as on Unix. No Waylode process is itself put in a job:
+//!   what is not routed through [`spawn`] as `Owned` is uncontained by
+//!   construction, which is what lets a program a person opened
+//!   ([`Ownership::PersonLaunched`], the opener, a terminal) outlive the app.
+//!
+//! Either can fail (a console-less host, an outer job that forbids nesting),
+//! and both say so in the log rather than being assumed: [`containment`]
+//! counts the children that could not be put in a job.
+//!
+//! Not held by a job: PTY children. `portable-pty` builds its own process
+//! attributes, so a terminal's tree relies on pseudoconsole teardown (the
+//! owner's ConPTY handles close with it, and console-attached clients end). A
+//! descendant that detached from that console survives a crash of the owner.
+//!
+//! Both seams, [`spawn`] and [`LockedSpawn`], also start a console child of a
+//! process that has no console (the release app) with `CREATE_NO_WINDOW`, so
+//! that each `git` does not open a console window of its own. A process that
+//! has a console keeps its children on it, so they still get its Ctrl+C. An
+//! owned child's flags are that word plus `CREATE_SUSPENDED` for the spawn
+//! (see [`spawn`]), and a detached child's are that word plus
+//! `CREATE_BREAKAWAY_FROM_JOB` (see [`spawn_detached`]).
 
 pub mod sandbox;
 #[cfg(unix)]
@@ -97,7 +132,6 @@ pub fn set_shutdown_hook(hook: impl Fn() + Send + Sync + 'static) {
 /// Runs the registered hook, giving up on it after [`HOOK_DEADLINE`]. Returns
 /// whether there was no hook or it finished; a hook that outlives its deadline
 /// is abandoned, not waited for, so the sweep and the exit still happen.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn run_shutdown_hook(deadline: Duration) -> bool {
     let Some(hook) = lock(&SHUTDOWN_HOOK).clone() else {
         return true;
@@ -184,6 +218,11 @@ struct Entry {
     /// full pid-space wrap in under the slack, and the retry is still only
     /// delivered through the group guard.
     born: (u64, u64),
+    /// Windows: the kill-on-close Job Object holding this child's tree, when
+    /// it is [`Ownership::Owned`] and could be put in one. Dropping the entry
+    /// closes the handle, which kills the tree; a normal reap releases it
+    /// first. A unit elsewhere, where the process group does this.
+    job: sys::JobSlot,
 }
 
 /// Slack on each side of an [`Entry::born`] window.
@@ -310,6 +349,8 @@ impl Registration {
         let outcome = f();
         if matches!(outcome, Ok(Some(_))) {
             *pid = None;
+            // It exited by itself: what it left running is not ours to end.
+            self.slot.job.release();
         }
         outcome
     }
@@ -325,6 +366,9 @@ impl Registration {
         let mut pid = lock(&self.slot.pid);
         let out = f();
         *pid = None;
+        // A no-op after a kill, which already closed the job with its
+        // kill-on-close intact; after a plain wait this is the normal exit.
+        self.slot.job.release();
         out
     }
 
@@ -353,6 +397,11 @@ impl Registration {
         force: impl FnOnce(u32, &str) -> io::Result<bool>,
     ) -> KillOutcome {
         let pid = lock(&self.slot.pid);
+        // Every arm below is a kill: the job closes with kill-on-close intact,
+        // after the tree kill, so what the tree walk missed dies too. That
+        // includes a child `exited` already reaped, whose helpers the walk can
+        // no longer find.
+        let _closes_job = CloseJobOnDrop(&self.slot.job);
         match *pid {
             Some(pid) => {
                 match force(pid, &self.slot.label) {
@@ -572,9 +621,10 @@ impl Registration {
             // There is no zombie to preserve here: a pid stays valid while
             // this process holds the child's handle, so reaping it now does
             // not make the tree kill that follows unsafe the way it would on
-            // Unix. What Windows cannot do either way is find a helper the
-            // child already abandoned — `taskkill /T` walks the live tree, and
-            // an exited parent has no children left to walk to.
+            // Unix. The job is deliberately not released here: this reap is
+            // a step of a stop, and a helper the child already abandoned is
+            // out of `taskkill /T`'s reach (an exited parent has no children
+            // left to walk to), so the job closing is what ends it.
             match child.try_wait() {
                 Ok(Some(_)) => {
                     *pid = None;
@@ -595,6 +645,16 @@ impl Registration {
     #[cfg(all(test, unix))]
     fn slot(&self) -> Slot {
         Arc::clone(&self.slot)
+    }
+}
+
+/// Closes an entry's job, kill-on-close intact, when the kill path that made
+/// it returns.
+struct CloseJobOnDrop<'a>(&'a sys::JobSlot);
+
+impl Drop for CloseJobOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.kill();
     }
 }
 
@@ -743,10 +803,38 @@ pub trait LockedSpawn {
     fn status_locked(&mut self) -> io::Result<std::process::ExitStatus>;
 }
 
+/// `Command::spawn` under the lock, with the creation flags exactly as the
+/// caller left them. `spawn_locked` is this after `sys::hide_console`; a
+/// caller that builds its own Windows flags word spawns through
+/// [`spawn_locked_with_flags`], because `hide_console` would replace it.
+#[allow(clippy::disallowed_methods)]
+fn spawn_under_lock(cmd: &mut Command) -> io::Result<Child> {
+    with_inheritance_lock(|| cmd.spawn())
+}
+
+/// [`LockedSpawn::spawn_locked`] for a caller with creation flags of its own
+/// (`CREATE_BREAKAWAY_FROM_JOB`, `DETACHED_PROCESS`): spawns `cmd` under the
+/// lock with `flags` plus the seam's console flag.
+///
+/// `spawn_locked` owns the whole flags word (`std` has no getter, so the seam
+/// cannot read back what a caller set and `creation_flags` replaces it), and
+/// a `creation_flags` call before it is silently discarded. This is the one
+/// place a caller's flags and `sys::console_flags` are composed; the flags
+/// stay on `cmd` afterwards, like any `creation_flags` call.
+#[cfg(windows)]
+pub fn spawn_locked_with_flags(cmd: &mut Command, flags: u32) -> io::Result<Child> {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(flags | sys::console_flags());
+    spawn_under_lock(cmd)
+}
+
 impl LockedSpawn for Command {
-    #[allow(clippy::disallowed_methods)]
+    /// Owns the creation flags on Windows: they are reset to the console flag
+    /// alone, so a caller with flags of its own uses
+    /// [`spawn_locked_with_flags`] instead.
     fn spawn_locked(&mut self) -> io::Result<Child> {
-        with_inheritance_lock(|| self.spawn())
+        sys::hide_console(self);
+        spawn_under_lock(self)
     }
 
     fn output_locked(&mut self) -> io::Result<std::process::Output> {
@@ -777,13 +865,19 @@ pub fn run_passthrough(
 
 /// Spawns `program` detached (null stdio, unregistered from the quit sweep)
 /// under the inheritance lock and returns its PID. Used by `waylode open`.
+///
+/// Meant to outlive this process. Nothing here puts it in a job, but the
+/// terminal `waylode open` was run from may itself be inside someone's job, so
+/// on Windows the child asks to break away from it and, where that job forbids
+/// breakaway (the spawn is refused with access denied), starts inside it
+/// instead: starting contained beats not starting.
 pub fn spawn_detached(program: &std::path::Path, args: &[std::ffi::OsString]) -> io::Result<u32> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let child = cmd.spawn_locked()?;
+    let child = sys::spawn_outliving(&mut cmd)?;
     Ok(child.id())
 }
 
@@ -909,7 +1003,22 @@ pub fn inherit_fd_at(cmd: &mut Command, fd: std::os::fd::OwnedFd, target: std::o
 /// snapshot. A child caught by the second check is killed and reaped here
 /// rather than handed back, because its caller is about to be told the spawn
 /// did not happen.
-pub fn spawn(cmd: &mut Command, label: &str) -> io::Result<(Child, Registration)> {
+///
+/// `ownership` has no default, on purpose: whether a child dies with this
+/// process is a decision each caller makes. On Windows an
+/// [`Ownership::Owned`] child starts suspended, is assigned to a kill-on-close
+/// Job Object of its own and is then resumed, so nothing it starts can be
+/// outside the job; it is never handed back suspended. A child that cannot be
+/// put in a job (an outer job that forbids nesting) still runs, and is counted
+/// in [`containment`]. For that the seam owns the creation flags of an owned
+/// child: it sets `CREATE_SUSPENDED` (plus `CREATE_NO_WINDOW` when this
+/// process has no console) for the spawn, and takes `CREATE_SUSPENDED` off
+/// again afterwards.
+pub fn spawn(
+    cmd: &mut Command,
+    label: &str,
+    ownership: Ownership,
+) -> io::Result<(Child, Registration)> {
     if shutting_down() {
         return Err(refused(label));
     }
@@ -918,7 +1027,7 @@ pub fn spawn(cmd: &mut Command, label: &str) -> io::Result<(Child, Registration)
     // back to the path it was checked against.
     let _admitted = crate::repository_trust::check_command(cmd)
         .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, TrustRefused(error)))?;
-    sys::prepare(cmd);
+    sys::prepare(cmd, ownership);
     // The seam every production child passes through: the one call to
     // `Command::spawn` that `clippy.toml` permits outside `LockedSpawn`.
     #[allow(clippy::disallowed_methods)]
@@ -927,12 +1036,17 @@ pub fn spawn(cmd: &mut Command, label: &str) -> io::Result<(Child, Registration)
         let spawned = cmd.spawn();
         ((before, wall_us()), spawned)
     });
+    // Before the `?`: a spawn that failed must not leave a reused command
+    // starting its next child suspended.
+    sys::after_spawn(cmd, ownership);
     let mut child = spawned?;
+    let job = sys::adopt(&mut child, label, ownership)?;
     let slot: Slot = Arc::new(Entry {
         label: label.to_string(),
         pid: Mutex::new(Some(child.id())),
         kill_failures: AtomicU32::new(0),
         born,
+        job,
     });
     let key = next_key();
     lock(registry()).insert(key, Arc::clone(&slot));
@@ -1015,14 +1129,22 @@ pub fn spawn(cmd: &mut Command, label: &str) -> io::Result<(Child, Registration)
 /// cannot carry a `posix_spawnattr_t` at all, so using one would mean a second,
 /// hand-written spawn seam beside this one.
 #[cfg(target_os = "macos")]
-pub fn spawn_background(cmd: &mut Command, label: &str) -> io::Result<(Child, Registration)> {
-    spawn_with_band_hook(cmd, label, band_hook())
+pub fn spawn_background(
+    cmd: &mut Command,
+    label: &str,
+    ownership: Ownership,
+) -> io::Result<(Child, Registration)> {
+    spawn_with_band_hook(cmd, label, ownership, band_hook())
 }
 
 /// [`spawn_background`] on a platform with no background band.
 #[cfg(not(target_os = "macos"))]
-pub fn spawn_background(cmd: &mut Command, label: &str) -> io::Result<(Child, Registration)> {
-    spawn(cmd, label)
+pub fn spawn_background(
+    cmd: &mut Command,
+    label: &str,
+    ownership: Ownership,
+) -> io::Result<(Child, Registration)> {
+    spawn(cmd, label, ownership)
 }
 
 /// What the child runs to enter the band, as the errno it failed with. A plain
@@ -1083,6 +1205,7 @@ pub(crate) fn with_band_hook<T>(hook: BandHook, body: impl FnOnce() -> T) -> T {
 fn spawn_with_band_hook(
     cmd: &mut Command,
     label: &str,
+    ownership: Ownership,
     hook: BandHook,
 ) -> io::Result<(Child, Registration)> {
     use std::os::unix::process::CommandExt;
@@ -1095,7 +1218,7 @@ fn spawn_with_band_hook(
             hook().map_err(|errno| io::Error::from_raw_os_error(BAND_ERRNO_TAG | errno))
         });
     }
-    spawn(cmd, label).map_err(explain_band_failure)
+    spawn(cmd, label, ownership).map_err(explain_band_failure)
 }
 
 /// The band refusal carried inside the `io::Error` of a spawn whose child could
@@ -1170,6 +1293,11 @@ pub struct Sweep {
     /// pid was forgotten. The child may still be running; this is the record
     /// that it is no longer being retried. Each is also listed in `failed`.
     pub abandoned: Vec<String>,
+    /// Owned children this process started, over its whole life, that could
+    /// not be put in a Job Object (Windows). The sweep still reached the ones
+    /// that were registered; this is how many trees a crash would have
+    /// orphaned. Always 0 where process groups do the containing.
+    pub never_contained: u64,
 }
 
 impl Sweep {
@@ -1198,6 +1326,12 @@ impl Sweep {
                 self.abandoned.join(", ")
             ));
         }
+        if self.never_contained > 0 {
+            parts.push(format!(
+                "{} children were never contained",
+                self.never_contained
+            ));
+        }
         parts.join("; ")
     }
 }
@@ -1216,7 +1350,9 @@ impl Sweep {
 pub fn reap_all(grace: Duration) -> Sweep {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
     let slots: Vec<Slot> = lock(registry()).values().cloned().collect();
-    sweep(&slots, grace)
+    let mut swept = sweep(&slots, grace);
+    swept.never_contained = LEDGER.uncontained.load(Ordering::Relaxed);
+    swept
 }
 
 /// One slot's outcome from the ask pass, carried into the kill pass so nothing
@@ -1334,7 +1470,11 @@ fn attempt_kill(slot: &Entry, pid: u32) -> Attempt {
             return Attempt::Abandoned(entry);
         }
     }
-    let error = match sys::force_kill(pid, label) {
+    let killed = sys::force_kill(pid, label);
+    // The job closes with kill-on-close intact whatever the tree kill said:
+    // it is the one kill here that does not depend on finding the pid.
+    slot.job.kill();
+    let error = match killed {
         Ok(signalled) => return Attempt::Done(signalled),
         Err(error) => error,
     };
@@ -1500,9 +1640,396 @@ fn try_lock_for(pid: &Mutex<Option<u32>>, budget: Duration) -> Option<MutexGuard
     }
 }
 
-/// Whether this platform delivers termination signals that
-/// [`install_signal_handlers`] can arm.
-pub const SIGNALS_SUPPORTED: bool = cfg!(unix);
+/// Whether this platform delivers termination events that
+/// [`install_signal_handlers`] can arm: Unix signals, or Windows console
+/// control events. A start that arms nothing here has lost a guarantee another
+/// start could have had.
+pub const SIGNALS_SUPPORTED: bool = cfg!(any(unix, windows));
+
+/// Console control events, as the numbers `SetConsoleCtrlHandler` passes its
+/// routine. Spelt out here so the mapping is testable on every host;
+/// `sys::tests` on Windows pins them to `windows-sys`.
+const CTRL_C_EVENT: u32 = 0;
+const CTRL_BREAK_EVENT: u32 = 1;
+const CTRL_CLOSE_EVENT: u32 = 2;
+const CTRL_LOGOFF_EVENT: u32 = 5;
+const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
+/// One console control event, as the shutdown path sees it.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConsoleEvent {
+    name: &'static str,
+    /// The signal number the same event would be on Unix, so the exit status
+    /// (`128 + signo`) means the same thing to a supervisor on both.
+    signo: i32,
+    /// Windows ends the process as soon as the routine returns for these (and
+    /// after a few seconds regardless), so the routine must not return before
+    /// the shutdown has run. CTRL_C and CTRL_BREAK carry no such deadline.
+    must_finish: bool,
+}
+
+/// Every event [`install_signal_handlers`] arms on Windows, in the order it
+/// reports them.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const CONSOLE_EVENTS: [(u32, ConsoleEvent); 5] = [
+    (
+        CTRL_C_EVENT,
+        ConsoleEvent {
+            name: "CTRL_C",
+            signo: 2,
+            must_finish: false,
+        },
+    ),
+    // SIGBREAK is 21 in the Windows C runtime.
+    (
+        CTRL_BREAK_EVENT,
+        ConsoleEvent {
+            name: "CTRL_BREAK",
+            signo: 21,
+            must_finish: false,
+        },
+    ),
+    (
+        CTRL_CLOSE_EVENT,
+        ConsoleEvent {
+            name: "CTRL_CLOSE",
+            signo: 1,
+            must_finish: true,
+        },
+    ),
+    (
+        CTRL_LOGOFF_EVENT,
+        ConsoleEvent {
+            name: "CTRL_LOGOFF",
+            signo: 15,
+            must_finish: true,
+        },
+    ),
+    (
+        CTRL_SHUTDOWN_EVENT,
+        ConsoleEvent {
+            name: "CTRL_SHUTDOWN",
+            signo: 15,
+            must_finish: true,
+        },
+    ),
+];
+
+/// The event `ctrl_type` names, or `None` for one this process does not
+/// handle (which the routine must report as not handled).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn console_event(ctrl_type: u32) -> Option<ConsoleEvent> {
+    CONSOLE_EVENTS
+        .iter()
+        .find(|(code, _)| *code == ctrl_type)
+        .map(|(_, event)| *event)
+}
+
+/// What decides which console control events Windows delivers to a process,
+/// read once when the handler is installed.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConsoleHost {
+    /// A console is attached. A process with none (a GUI-subsystem program, a
+    /// `DETACHED_PROCESS` child) is delivered no console control event at all.
+    attached: bool,
+    /// `user32.dll` or `gdi32.dll` is loaded, which makes Windows treat the
+    /// process as a windowed application and not deliver CTRL_LOGOFF or
+    /// CTRL_SHUTDOWN to its routine. A library loaded after the install is not
+    /// seen: this is what was true when the handler was armed.
+    windowed: bool,
+}
+
+/// What a Windows install reports: the console events this process can be
+/// delivered, or nothing, with the reason. A failed install must not describe
+/// itself like a working one, and an event Windows will not deliver to this
+/// process must not be listed as one that runs the sweep.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn console_guard(armed: Result<(), String>, host: ConsoleHost) -> SignalGuard {
+    if let Err(why) = armed {
+        return SignalGuard {
+            installed: Vec::new(),
+            skipped: vec![format!("console control handler: {why}")],
+        };
+    }
+    if !host.attached {
+        return SignalGuard {
+            installed: Vec::new(),
+            skipped: vec![
+                "console control events (no console attached, so Windows delivers none; a \
+                 windowed process is ended through WM_ENDSESSION instead)"
+                    .to_string(),
+            ],
+        };
+    }
+    let undelivered = |event: &ConsoleEvent| {
+        host.windowed && matches!(event.name, "CTRL_LOGOFF" | "CTRL_SHUTDOWN")
+    };
+    let installed: Vec<&'static str> = CONSOLE_EVENTS
+        .iter()
+        .filter(|(_, event)| !undelivered(event))
+        .map(|(_, event)| event.name)
+        .collect();
+    let lost: Vec<&'static str> = CONSOLE_EVENTS
+        .iter()
+        .filter(|(_, event)| undelivered(event))
+        .map(|(_, event)| event.name)
+        .collect();
+    let skipped = if lost.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "{} (user32.dll or gdi32.dll is loaded, and Windows does not deliver these to \
+             such a process)",
+            lost.join(", ")
+        )]
+    };
+    SignalGuard { installed, skipped }
+}
+
+/// How long a shutdown's hook may run on Windows, where CTRL_CLOSE,
+/// CTRL_LOGOFF and CTRL_SHUTDOWN allow the whole process about five seconds.
+#[cfg_attr(not(windows), allow(dead_code))]
+const CONSOLE_HOOK_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Whose child this is, which decides whether it may outlive this process.
+///
+/// Every [`spawn`] names one; there is no default. On Unix both get a process
+/// group of their own and the difference is only what a reader is told; on
+/// Windows it decides whether the child's tree is held in a kill-on-close Job
+/// Object.
+///
+/// **What nothing checks.** `tests/spawn_seam.rs` pins the sites that say
+/// `PersonLaunched`, but it reads tokens: it cannot tell that a new
+/// `run_captured` call starts a GUI program. A launcher written that way is
+/// `Owned`, and what it opens dies with Waylode (or sooner, if the launcher
+/// itself is killed on a timeout). Review is the only catch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ownership {
+    /// Ours: its tree dies with this process. `git`, the tools, the agent
+    /// hosts. This includes what a long-lived owned agent starts, so a browser
+    /// it opens for a login dies with Waylode unless its launcher asks to
+    /// break away (the owner accepted that on 2026-12-02).
+    Owned,
+    /// A person opened it and expects it to stay: an editor launcher. Still
+    /// registered and reaped as a launcher, never placed in a job. Carries the
+    /// reason, which is logged.
+    PersonLaunched(&'static str),
+}
+
+impl Ownership {
+    /// Whether the child's tree is to be held so it cannot outlive this
+    /// process. The one question the Windows seam asks of an ownership.
+    pub fn is_contained(self) -> bool {
+        matches!(self, Ownership::Owned)
+    }
+}
+
+/// Whether this platform can hold a child's tree in a Job Object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobSupport {
+    /// A job could be made (and was closed again).
+    Available,
+    /// The platform has no Job Object; process groups do this job.
+    NotApplicable,
+    /// A job could not be made, and why. No owned child can be contained.
+    Unavailable(String),
+}
+
+/// The job this process itself was started in, which is somebody else's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OuterJob {
+    /// This process is in no job.
+    None,
+    /// It is in one (an IDE terminal, a CI runner, a service host), with these
+    /// two of its limits.
+    Present {
+        kill_on_close: bool,
+        breakaway_ok: bool,
+    },
+    /// Whether it is in one, or that job's limits, could not be read.
+    Unreadable(String),
+}
+
+/// What [`containment`] found: whether owned children can be contained, and
+/// how many were and were not so far. A count, so that "could not be
+/// contained" never reads like "was".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Containment {
+    pub jobs: JobSupport,
+    pub outer: OuterJob,
+    /// Owned children placed in a job of their own.
+    pub contained: u64,
+    /// Owned children that run outside any job of ours: a crash or force-kill
+    /// of this process orphans their trees.
+    pub uncontained: u64,
+    /// Children started [`Ownership::PersonLaunched`], left out on purpose.
+    pub person_launched: u64,
+    /// Why the most recent uncontained child could not be contained.
+    pub last_error: Option<String>,
+}
+
+impl Containment {
+    /// True when owned children are being contained: jobs can be made and no
+    /// spawn so far went without one.
+    pub fn is_active(&self) -> bool {
+        self.jobs == JobSupport::Available && self.uncontained == 0
+    }
+
+    /// A warning only where the guarantee is absent, for all children or for
+    /// some, or where an outer job will take what a person opened; the rest is
+    /// information.
+    pub fn log_level(&self) -> log::Level {
+        let outer_kills = matches!(
+            self.outer,
+            OuterJob::Present {
+                kill_on_close: true,
+                breakaway_ok: false
+            }
+        );
+        if matches!(self.jobs, JobSupport::Unavailable(_)) || self.uncontained > 0 || outer_kills {
+            log::Level::Warn
+        } else {
+            log::Level::Info
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        match &self.jobs {
+            JobSupport::NotApplicable => {
+                return "no job object on this platform; spawned children are process-group leaders"
+                    .to_string();
+            }
+            JobSupport::Available => parts.push(format!(
+                "each owned child gets a kill-on-close job object of its own, so its tree dies \
+                 with this process ({} contained so far, {} opened for a person and left out)",
+                self.contained, self.person_launched
+            )),
+            JobSupport::Unavailable(why) => parts.push(format!(
+                "owned children are NOT contained, so a crash or force-kill of this process \
+                 orphans them: {why}"
+            )),
+        }
+        if self.uncontained > 0 {
+            parts.push(format!(
+                "{} owned children are NOT contained (last: {})",
+                self.uncontained,
+                self.last_error.as_deref().unwrap_or("no reason recorded")
+            ));
+        }
+        match &self.outer {
+            OuterJob::None => {}
+            OuterJob::Present {
+                kill_on_close: true,
+                breakaway_ok: false,
+            } => parts.push(
+                "this process is itself in a job that kills its members on close and forbids \
+                 breakaway: programs a person opens from here die with that outer job, and \
+                 Waylode cannot prevent it"
+                    .to_string(),
+            ),
+            OuterJob::Present {
+                kill_on_close,
+                breakaway_ok,
+            } => parts.push(format!(
+                "this process is itself in a job (kill on close: {kill_on_close}, breakaway \
+                 allowed: {breakaway_ok})"
+            )),
+            OuterJob::Unreadable(why) => {
+                parts.push(format!(
+                    "whether this process is itself in a job is unknown: {why}"
+                ));
+            }
+        }
+        parts.join("; ")
+    }
+
+    /// Logs [`Self::describe`] under the `setup` target at [`Self::log_level`],
+    /// except where there is nothing to contain with.
+    pub fn log_setup(&self) {
+        if self.jobs != JobSupport::NotApplicable {
+            log::log!(target: "setup", self.log_level(), "{}", self.describe());
+        }
+    }
+}
+
+/// What the seam has done about containment since this process started.
+struct ContainmentLedger {
+    contained: AtomicU64,
+    uncontained: AtomicU64,
+    person_launched: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+static LEDGER: ContainmentLedger = ContainmentLedger::new();
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl ContainmentLedger {
+    const fn new() -> Self {
+        Self {
+            contained: AtomicU64::new(0),
+            uncontained: AtomicU64::new(0),
+            person_launched: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    fn note_contained(&self, label: &str) {
+        self.contained.fetch_add(1, Ordering::Relaxed);
+        log::debug!(target: "procguard", "{label} is held in a kill-on-close job of its own");
+    }
+
+    fn note_person_launched(&self, label: &str, reason: &str) {
+        self.person_launched.fetch_add(1, Ordering::Relaxed);
+        log::info!(
+            target: "procguard",
+            "{label} was opened for a person ({reason}): in no job, so it outlives this process"
+        );
+    }
+
+    /// Loud once: the first uncontained child is the news, and a host that
+    /// forbids nesting refuses every one after it the same way.
+    fn note_uncontained(&self, label: &str, why: &str) {
+        let so_far = self.uncontained.fetch_add(1, Ordering::Relaxed) + 1;
+        *lock(&self.last_error) = Some(format!("{label}: {why}"));
+        if so_far == 1 {
+            log::warn!(
+                target: "procguard",
+                "{label} is NOT contained, so a crash or force-kill of this process orphans its \
+                 tree: {why}"
+            );
+        } else {
+            log::debug!(
+                target: "procguard",
+                "{label} is not contained ({so_far} so far): {why}"
+            );
+        }
+    }
+
+    fn report(&self, jobs: JobSupport, outer: OuterJob) -> Containment {
+        Containment {
+            jobs,
+            outer,
+            contained: self.contained.load(Ordering::Relaxed),
+            uncontained: self.uncontained.load(Ordering::Relaxed),
+            person_launched: self.person_launched.load(Ordering::Relaxed),
+            last_error: lock(&self.last_error).clone(),
+        }
+    }
+}
+
+/// Whether owned children can be held in Job Objects here, and how the spawns
+/// so far have gone.
+///
+/// Makes and closes one job to find out, and reads the job this process was
+/// itself started in. It puts this process in nothing, and [`spawn`] works
+/// without it: call it from `main` to put the answer in the log.
+pub fn containment() -> Containment {
+    let (jobs, outer) = sys::probe_containment();
+    LEDGER.report(jobs, outer)
+}
 
 /// What [`install_signal_handlers`] actually armed.
 ///
@@ -1524,10 +2051,9 @@ impl SignalGuard {
     /// The level [`Self::describe`] is logged at.
     ///
     /// A warning means this start lost a guarantee another start could have
-    /// had. Where no termination signal exists to handle (Windows) nothing is
-    /// lost by this start in particular: the gap is stated at information
-    /// level instead, in every log that records setup. As a warning it went to
-    /// the stderr of every one-shot `gitpulse-mcp call`, beside the answer.
+    /// had. Where termination events cannot be handled at all
+    /// ([`SIGNALS_SUPPORTED` false]) nothing is lost by this start in
+    /// particular, and the gap is stated at information level instead.
     pub fn log_level(&self) -> log::Level {
         if self.is_armed() || !SIGNALS_SUPPORTED {
             log::Level::Info
@@ -1552,6 +2078,21 @@ impl SignalGuard {
         } else {
             format!("{armed}; not handled: {}", self.skipped.join(", "))
         }
+    }
+}
+
+/// What a caught signal does before the process ends, on every platform: the
+/// registered hook, then the sweep, each reported under the `shutdown` target.
+/// The caller ends the process with its own status.
+fn run_signal_shutdown(name: &str, hook_deadline: Duration) {
+    if !run_shutdown_hook(hook_deadline) {
+        log::warn!(target: "shutdown", "{name}: the shutdown hook did not finish in time");
+    }
+    let sweep = reap_all(CHILD_GRACE);
+    if sweep.is_complete() {
+        log::info!(target: "shutdown", "{name}: {}", sweep.describe());
+    } else {
+        log::warn!(target: "shutdown", "{name}: {}", sweep.describe());
     }
 }
 
@@ -1627,11 +2168,11 @@ pub fn wake_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
 
 #[cfg(unix)]
 mod sys {
-    use super::{reap_all, SignalGuard, CHILD_GRACE};
+    use super::{JobSupport, LockedSpawn, OuterJob, Ownership, SignalGuard};
     use std::io;
     use std::os::unix::io::FromRawFd;
     use std::os::unix::process::CommandExt;
-    use std::process::Command;
+    use std::process::{Child, Command};
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
     /// Unix can ask a child to stop before insisting.
@@ -1640,6 +2181,41 @@ mod sys {
     /// Unix can read a process's start time, so a kept pid can be confirmed
     /// to be the same process before it is retried.
     pub(super) const CAN_CONFIRM_IDENTITY: bool = true;
+
+    /// Process groups do what a Job Object does on Windows, so there is
+    /// nothing to hold: the entry's slot is a unit.
+    pub(super) struct JobSlot;
+
+    impl JobSlot {
+        pub(super) const fn none() -> Self {
+            JobSlot
+        }
+
+        pub(super) fn release(&self) {}
+
+        pub(super) fn kill(&self) {}
+    }
+
+    pub(super) fn probe_containment() -> (JobSupport, OuterJob) {
+        (JobSupport::NotApplicable, OuterJob::None)
+    }
+
+    /// Nothing to undo: [`prepare`] sets nothing a later spawn must not keep.
+    pub(super) fn after_spawn(_cmd: &mut Command, _ownership: Ownership) {}
+
+    /// The process group was made by the spawn itself.
+    pub(super) fn adopt(
+        _child: &mut Child,
+        _label: &str,
+        _ownership: Ownership,
+    ) -> io::Result<JobSlot> {
+        Ok(JobSlot::none())
+    }
+
+    /// A child no process group or session of ours holds on to.
+    pub(super) fn spawn_outliving(cmd: &mut Command) -> io::Result<Child> {
+        cmd.spawn_locked()
+    }
 
     /// Signals whose default action ends the process and which a supervisor, a
     /// shell or a terminal actually sends.
@@ -1678,9 +2254,13 @@ mod sys {
     /// plain spawn, and `pre_exec` cost between 35% and 95% more per spawn
     /// across runs — on the seam every `git` GitPulse runs goes through. It
     /// also needs no `unsafe`.
-    pub(super) fn prepare(cmd: &mut Command) {
+    pub(super) fn prepare(cmd: &mut Command, _ownership: Ownership) {
         cmd.process_group(0);
     }
+
+    /// A child here shares our terminal or has none; there is no console
+    /// window to keep from appearing. See the Windows arm.
+    pub(super) fn hide_console(_cmd: &mut Command) {}
 
     /// `Ok(true)` when the signal reached a live member of the group,
     /// `Ok(false)` when there was nothing left in it to signal.
@@ -1917,15 +2497,7 @@ mod sys {
             .map(|(_, n)| *n)
             .unwrap_or("signal");
 
-        if !super::run_shutdown_hook(super::HOOK_DEADLINE) {
-            log::warn!(target: "shutdown", "{name}: the shutdown hook did not finish in time");
-        }
-        let sweep = reap_all(CHILD_GRACE);
-        if sweep.is_complete() {
-            log::info!(target: "shutdown", "{name}: {}", sweep.describe());
-        } else {
-            log::warn!(target: "shutdown", "{name}: {}", sweep.describe());
-        }
+        super::run_signal_shutdown(name, super::HOOK_DEADLINE);
         // 128 + signo is what a shell reports for a signalled process, and what
         // a supervisor watching our exit status expects to see.
         std::process::exit(128 + signo);
@@ -1981,10 +2553,27 @@ fn run_tree_killer(cmd: &mut Command, timeout: Duration) -> io::Result<bool> {
 
 #[cfg(windows)]
 mod sys {
-    use super::SignalGuard;
+    use super::{ConsoleEvent, ConsoleHost, JobSupport, OuterJob, Ownership, SignalGuard, LEDGER};
     use std::io;
-    use std::process::{Command, Stdio};
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::{ChildExt, CommandExt};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::{Condvar, Mutex, PoisonError};
     use std::time::Duration;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, STILL_ACTIVE};
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, SetConsoleCtrlHandler};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetExitCodeProcess, ResumeThread, CREATE_BREAKAWAY_FROM_JOB,
+        CREATE_SUSPENDED,
+    };
 
     /// `taskkill` without `/F` sends WM_CLOSE, which a console `git` never
     /// sees, so there is no graceful step to take.
@@ -1994,8 +2583,321 @@ mod sys {
     /// told from a reused one and is not kept for a retry.
     pub(super) const CAN_CONFIRM_IDENTITY: bool = false;
 
-    /// No `setpgid` here; the tree is walked at kill time by pid instead.
-    pub(super) fn prepare(_cmd: &mut Command) {}
+    /// A Job Object that kills its members when its last handle closes, made
+    /// for one child. Dropping it closes the handle, which is the kill.
+    struct Job(HANDLE);
+
+    // SAFETY: the handle names a kernel object, not memory of this process; the
+    // job calls made on it are safe from any thread, and it is closed exactly
+    // once, by `Drop`.
+    unsafe impl Send for Job {}
+    // SAFETY: as above; no call here takes the handle by exclusive reference.
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        /// An unnamed job nobody inherits, that kills on close and lets a
+        /// member that asks for `CREATE_BREAKAWAY_FROM_JOB` leave: the
+        /// analogue of `setsid` on Unix. Never `SILENT_BREAKAWAY_OK`, which
+        /// would hold the direct child and nothing it starts.
+        fn new() -> io::Result<Job> {
+            // SAFETY: null attributes and name ask for an unnamed job with
+            // default security and a handle children do not inherit.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("CreateJobObjectW: {error}"),
+                ));
+            }
+            let job = Job(handle);
+            job.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
+            Ok(job)
+        }
+
+        fn set_limits(&self, flags: u32) -> io::Result<()> {
+            // SAFETY: an all-zero `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is the
+            // documented "no limits" value; the flags are set next.
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            limits.BasicLimitInformation.LimitFlags = flags;
+            // SAFETY: `limits` is live and its size is passed with it.
+            let set = unsafe {
+                SetInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::addr_of!(limits).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if set == 0 {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("SetInformationJobObject: {error}"),
+                ));
+            }
+            Ok(())
+        }
+
+        /// Closes the job without killing what is still in it: the child
+        /// exited by itself, and what it left running is not ours to end. If
+        /// kill-on-close cannot be cleared the close kills, and says so.
+        fn release(self) {
+            if let Err(error) = self.set_limits(JOB_OBJECT_LIMIT_BREAKAWAY_OK) {
+                log::warn!(
+                    target: "procguard",
+                    "could not clear kill-on-close on a finished child's job, so closing it \
+                     ends what the child left running: {error}"
+                );
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle was made by `CreateJobObjectW` and is closed
+            // nowhere else.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// The job holding one registered child's tree, if it has one.
+    pub(super) struct JobSlot(Mutex<Option<Job>>);
+
+    impl JobSlot {
+        pub(super) const fn none() -> Self {
+            JobSlot(Mutex::new(None))
+        }
+
+        fn holding(job: Job) -> Self {
+            JobSlot(Mutex::new(Some(job)))
+        }
+
+        /// The child exited by itself: its leftovers survive.
+        pub(super) fn release(&self) {
+            if let Some(job) = super::lock(&self.0).take() {
+                job.release();
+            }
+        }
+
+        /// A kill path: the close takes the whole tree.
+        pub(super) fn kill(&self) {
+            drop(super::lock(&self.0).take());
+        }
+    }
+
+    /// Whether a job can be made here, and what job this process is itself in.
+    pub(super) fn probe_containment() -> (JobSupport, OuterJob) {
+        let jobs = match Job::new() {
+            Ok(_made_and_closed) => JobSupport::Available,
+            Err(error) => JobSupport::Unavailable(error.to_string()),
+        };
+        (jobs, outer_job())
+    }
+
+    fn outer_job() -> OuterJob {
+        let mut inside = 0;
+        // SAFETY: the pseudo-handle of this process needs no closing; a null
+        // job asks "in any job", and `inside` is live.
+        if unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut inside) } == 0 {
+            return OuterJob::Unreadable(format!("IsProcessInJob: {}", io::Error::last_os_error()));
+        }
+        if inside == 0 {
+            return OuterJob::None;
+        }
+        // SAFETY: all-zero is a valid value of this plain-data struct.
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a null job handle is documented to mean the immediate job of
+        // the calling process; `limits` is live and its size is passed.
+        let read = unsafe {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of_mut!(limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if read == 0 {
+            return OuterJob::Unreadable(format!(
+                "QueryInformationJobObject: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let flags = limits.BasicLimitInformation.LimitFlags;
+        OuterJob::Present {
+            kill_on_close: flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0,
+            breakaway_ok: flags
+                & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
+                != 0,
+        }
+    }
+
+    /// The creation flags that keep a console child from opening a window:
+    /// `CREATE_NO_WINDOW` for a process that has no console, nothing for one
+    /// that has. See [`hide_console`].
+    pub(super) fn console_flags() -> u32 {
+        if has_console() {
+            0
+        } else {
+            CREATE_NO_WINDOW
+        }
+    }
+
+    /// No `setpgid` here. An owned child starts suspended, so it can be put
+    /// in its job before it runs an instruction: `git.exe` is a shim that
+    /// starts its real child at once, and a child started before the assign
+    /// would be outside the job for good. `creation_flags` replaces the whole
+    /// word, so the console flag is carried with `CREATE_SUSPENDED` in one call.
+    pub(super) fn prepare(cmd: &mut Command, ownership: Ownership) {
+        if ownership.is_contained() {
+            cmd.creation_flags(console_flags() | CREATE_SUSPENDED);
+        } else {
+            hide_console(cmd);
+        }
+    }
+
+    /// Takes `CREATE_SUSPENDED` off again, whether or not the spawn worked: a
+    /// reused `Command` must never start a child nobody will resume.
+    pub(super) fn after_spawn(cmd: &mut Command, ownership: Ownership) {
+        if ownership.is_contained() {
+            hide_console(cmd);
+        }
+    }
+
+    /// `CREATE_NO_WINDOW` from `<winbase.h>`.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Keeps a console child of a process without a console from opening a
+    /// console window.
+    ///
+    /// The release app is a GUI-subsystem process (`windows_subsystem =
+    /// "windows"` in `main.rs`), so it has no console. Windows then gives each
+    /// console-subsystem child it starts (every `git`, `gh`, `devmap`) a new
+    /// console, and shows it: a window opened and closed for every call, which
+    /// on a repository's first load and on every status poll was a stream of
+    /// them (issue #17). `CREATE_NO_WINDOW` gives the child its console
+    /// without a window. Its standard handles are whatever the caller set, so
+    /// piped output is captured and inherited output still reaches the
+    /// caller's handles, as before.
+    ///
+    /// A process that has a console (a debug build, `waylode-mcp`,
+    /// `wayloded`) is left alone. Its children share that console, which shows
+    /// no new window, and they still get its Ctrl+C. Giving them a console of
+    /// their own would keep Ctrl+C from reaching them, and a `git` interrupted
+    /// with its CLI caller would be left running.
+    ///
+    /// Sets the whole creation-flags word, which `std` cannot read back, so
+    /// it would replace flags a caller had set. The seam's own flags
+    /// (`CREATE_SUSPENDED` in [`prepare`], `CREATE_BREAKAWAY_FROM_JOB` in
+    /// [`spawn_outliving`]) are therefore built from [`console_flags`] in the
+    /// same call, and a caller that needs flags of its own spawns through
+    /// [`spawn_locked_with_flags`], which adds the console flag to them.
+    pub(super) fn hide_console(cmd: &mut Command) {
+        cmd.creation_flags(console_flags());
+    }
+
+    /// Why an owned child is in no job.
+    enum NotContained {
+        /// It had already ended when the assign was refused: nothing to hold.
+        ChildGone(String),
+        Failed(String),
+    }
+
+    /// Makes a job and puts the (suspended) child in it.
+    fn contain(child: &Child) -> Result<Job, NotContained> {
+        let job = Job::new().map_err(|error| NotContained::Failed(error.to_string()))?;
+        let process: HANDLE = child.as_raw_handle();
+        // SAFETY: both handles are live: the job was just made, and `child`
+        // owns its process handle.
+        if unsafe { AssignProcessToJobObject(job.0, process) } != 0 {
+            return Ok(job);
+        }
+        let error = io::Error::last_os_error();
+        // Access denied is what both a process that has ended and an outer
+        // job that forbids nesting answer, so ask which.
+        let mut code = 0u32;
+        // SAFETY: `process` is live and `code` is a live out-parameter.
+        let read = unsafe { GetExitCodeProcess(process, &mut code) } != 0;
+        if read && code != STILL_ACTIVE as u32 {
+            return Err(NotContained::ChildGone(format!(
+                "AssignProcessToJobObject: {error} (the child had already exited with {code})"
+            )));
+        }
+        Err(NotContained::Failed(format!(
+            "AssignProcessToJobObject: {error} (this process is probably inside a job that \
+             does not allow nesting)"
+        )))
+    }
+
+    /// Puts an owned child in a job of its own and lets it run. Fails open on
+    /// containment (a `git` that cannot be contained must still run, and is
+    /// counted) and closed on the resume: a child that cannot be resumed is
+    /// killed and reaped here, never handed back suspended.
+    pub(super) fn adopt(
+        child: &mut Child,
+        label: &str,
+        ownership: Ownership,
+    ) -> io::Result<JobSlot> {
+        if let Ownership::PersonLaunched(reason) = ownership {
+            // Never suspended, never in a job.
+            LEDGER.note_person_launched(label, reason);
+            return Ok(JobSlot::none());
+        }
+        let slot = match contain(child) {
+            Ok(job) => {
+                LEDGER.note_contained(label);
+                JobSlot::holding(job)
+            }
+            Err(NotContained::ChildGone(why)) => {
+                log::debug!(target: "procguard", "{label} is in no job: {why}");
+                JobSlot::none()
+            }
+            Err(NotContained::Failed(why)) => {
+                LEDGER.note_uncontained(label, &why);
+                JobSlot::none()
+            }
+        };
+        let thread: HANDLE = child.main_thread_handle().as_raw_handle();
+        // SAFETY: `child` owns its main thread's handle, which is live.
+        if unsafe { ResumeThread(thread) } == u32::MAX {
+            let error = io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{label} was started suspended and could not be resumed: {error}"),
+            ));
+        }
+        Ok(slot)
+    }
+
+    /// Starts a child meant to outlive this process. It asks to leave whatever
+    /// job this process is in; a job that forbids breakaway refuses the spawn
+    /// with access denied, and the child is then started inside it.
+    pub(super) fn spawn_outliving(cmd: &mut Command) -> io::Result<Child> {
+        match super::spawn_locked_with_flags(cmd, CREATE_BREAKAWAY_FROM_JOB) {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                log::warn!(
+                    target: "procguard",
+                    "this process is in a job that forbids breakaway ({error}); starting the \
+                     detached child inside it, so it ends when that job does"
+                );
+                super::spawn_locked_with_flags(cmd, 0)
+            }
+            spawned => spawned,
+        }
+    }
+
+    fn has_console() -> bool {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        // SAFETY: takes no arguments and only reads this process's console
+        // attachment.
+        !unsafe { GetConsoleWindow() }.is_null()
+    }
 
     pub(super) fn request_stop(_pid: u32, _who: &str) -> io::Result<bool> {
         Ok(false)
@@ -2031,20 +2933,224 @@ mod sys {
         false
     }
 
-    /// Nothing is ever caught here, so [`super::exit`] is a plain exit.
-    pub(super) fn caught_signal() -> Option<i32> {
-        None
+    /// The signal number of the console event that started the shutdown, 0
+    /// while none has. Read by [`super::exit`] so a normal return cannot
+    /// overtake the watcher.
+    static CAUGHT: AtomicI32 = AtomicI32::new(0);
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    /// What the control routine tells the shutdown thread.
+    enum Wake {
+        Event(ConsoleEvent),
+        /// The routine could not be installed; the thread has nothing to wait for.
+        Retire,
     }
 
+    /// The one-slot channel between the routine and the watcher. A mutex and
+    /// a condvar rather than a pipe: the routine runs on a thread Windows
+    /// creates for it, not in signal context, so it may lock.
+    static WAKE: (Mutex<Option<Wake>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+    pub(super) fn caught_signal() -> Option<i32> {
+        match CAUGHT.load(Ordering::SeqCst) {
+            0 => None,
+            signo => Some(signo),
+        }
+    }
+
+    /// What decides which events reach this process, as it is right now.
+    pub(super) fn console_host() -> ConsoleHost {
+        let mut one = [0u32; 1];
+        // SAFETY: the buffer is live and its length is passed with it. The
+        // call answers 0 when no console is attached.
+        let attached = unsafe { GetConsoleProcessList(one.as_mut_ptr(), 1) } != 0;
+        let loaded = |name: &str| {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` is a live, NUL-terminated UTF-16 string. The
+            // call only looks the module up; it takes no reference on it.
+            !unsafe { GetModuleHandleW(wide.as_ptr()) }.is_null()
+        };
+        ConsoleHost {
+            attached,
+            windowed: loaded("user32.dll") || loaded("gdi32.dll"),
+        }
+    }
+
+    /// Installs [`on_console_event`] and the thread that does the work it
+    /// asks for. The thread exists before the routine does: a routine with
+    /// nobody to wake would swallow Ctrl+C and leave the process unkillable.
     pub(super) fn install_signal_handlers() -> SignalGuard {
-        SignalGuard {
-            installed: Vec::new(),
-            skipped: vec![
-                "Windows delivers no SIGTERM; a console control handler or a \
-                 Job Object needs a Windows-specific dependency this crate \
-                 does not have"
-                    .to_string(),
-            ],
+        if INSTALLED.swap(true, Ordering::SeqCst) {
+            let mut guard = super::console_guard(Ok(()), console_host());
+            guard
+                .skipped
+                .push("(handlers were already installed)".to_string());
+            return guard;
+        }
+        if let Err(error) = std::thread::Builder::new()
+            .name("procguard-shutdown".to_string())
+            .spawn(watch)
+        {
+            INSTALLED.store(false, Ordering::SeqCst);
+            return super::console_guard(
+                Err(format!("shutdown watcher could not start: {error}")),
+                console_host(),
+            );
+        }
+        // SAFETY: `on_console_event` matches `PHANDLER_ROUTINE` and lives for
+        // the whole process.
+        if unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) } == 0 {
+            let why = io::Error::last_os_error();
+            *super::lock(&WAKE.0) = Some(Wake::Retire);
+            WAKE.1.notify_one();
+            INSTALLED.store(false, Ordering::SeqCst);
+            return super::console_guard(Err(why.to_string()), console_host());
+        }
+        super::console_guard(Ok(()), console_host())
+    }
+
+    /// The control routine. It records the event and wakes [`watch`]; the work
+    /// happens there, never here. For the events Windows ends the process
+    /// after, it then holds the process open so the shutdown can finish: the
+    /// watcher's `process::exit` is what ends it, and the OS's own deadline is
+    /// the backstop if that is slow.
+    unsafe extern "system" fn on_console_event(ctrl_type: u32) -> i32 {
+        let Some(event) = super::console_event(ctrl_type) else {
+            return 0;
+        };
+        if CAUGHT
+            .compare_exchange(0, event.signo, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            *super::lock(&WAKE.0) = Some(Wake::Event(event));
+            WAKE.1.notify_one();
+        }
+        if event.must_finish {
+            std::thread::sleep(FINISH_WAIT);
+        }
+        1
+    }
+
+    /// Longer than the process is allowed to live after these events (5 s by
+    /// default for CTRL_CLOSE, CTRL_LOGOFF and CTRL_SHUTDOWN, per the
+    /// HandlerRoutine timeouts table), so the routine never returns before the
+    /// OS ends the process on its own terms.
+    const FINISH_WAIT: Duration = Duration::from_secs(10);
+
+    /// Waits for [`on_console_event`], then runs the shutdown every platform
+    /// runs and exits with the status the Unix signal would have given.
+    fn watch() {
+        let wake = {
+            let mut slot = super::lock(&WAKE.0);
+            loop {
+                if let Some(wake) = slot.take() {
+                    break wake;
+                }
+                slot = WAKE.1.wait(slot).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let Wake::Event(event) = wake else { return };
+        super::run_signal_shutdown(event.name, super::CONSOLE_HOOK_DEADLINE);
+        std::process::exit(128 + event.signo);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        use windows_sys::Win32::System::Console as console;
+
+        #[test]
+        fn the_event_numbers_are_the_ones_windows_passes() {
+            assert_eq!(super::super::CTRL_C_EVENT, console::CTRL_C_EVENT);
+            assert_eq!(super::super::CTRL_BREAK_EVENT, console::CTRL_BREAK_EVENT);
+            assert_eq!(super::super::CTRL_CLOSE_EVENT, console::CTRL_CLOSE_EVENT);
+            assert_eq!(super::super::CTRL_LOGOFF_EVENT, console::CTRL_LOGOFF_EVENT);
+            assert_eq!(
+                super::super::CTRL_SHUTDOWN_EVENT,
+                console::CTRL_SHUTDOWN_EVENT
+            );
+        }
+
+        #[test]
+        fn the_no_window_flag_the_seam_carries_is_the_one_windows_defines() {
+            assert_eq!(
+                CREATE_NO_WINDOW,
+                windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
+            );
+        }
+
+        #[test]
+        fn an_event_nobody_armed_is_reported_as_not_handled() {
+            // SAFETY: the routine only reads its argument for an unknown event.
+            assert_eq!(unsafe { on_console_event(99) }, 0);
+            assert_eq!(
+                caught_signal(),
+                None,
+                "an unhandled event started a shutdown"
+            );
+        }
+
+        /// What is armed depends on this process: a runner with no console is
+        /// delivered nothing, and a test binary that has loaded user32 is not
+        /// delivered logoff or shutdown. So the install is held to what the
+        /// probe says this process can receive, not to all five.
+        #[test]
+        fn installing_reports_what_this_process_can_receive_and_a_second_call_agrees() {
+            let first = install_signal_handlers();
+            let expected = super::super::console_guard(Ok(()), console_host());
+            assert_eq!(first.installed, expected.installed, "{}", first.describe());
+            assert_eq!(first.is_armed(), console_host().attached);
+            let second = install_signal_handlers();
+            assert_eq!(second.installed, first.installed);
+            assert!(
+                second
+                    .skipped
+                    .iter()
+                    .any(|why| why.contains("already installed")),
+                "{}",
+                second.describe()
+            );
+            assert!(
+                second.skipped.len() > first.skipped.len(),
+                "the second call dropped what the first could not arm: {}",
+                second.describe()
+            );
+        }
+
+        #[test]
+        fn the_job_handle_is_not_inheritable() {
+            let job = Job::new().expect("a job can be made on this host");
+            let mut flags = 0u32;
+            // SAFETY: the job's handle is live and `flags` is a live out-parameter.
+            assert_ne!(unsafe { GetHandleInformation(job.0, &mut flags) }, 0);
+            assert_eq!(
+                flags & HANDLE_FLAG_INHERIT,
+                0,
+                "a child that inherited the job handle would keep the job open past its owner"
+            );
+        }
+
+        #[test]
+        fn a_job_can_be_made_here_and_the_probe_says_so() {
+            let (jobs, outer) = probe_containment();
+            assert_eq!(jobs, JobSupport::Available);
+            assert!(
+                !matches!(outer, OuterJob::Unreadable(_)),
+                "the outer job could not be read: {outer:?}"
+            );
+        }
+
+        #[test]
+        fn a_released_slot_and_a_killed_slot_are_both_empty_afterwards() {
+            for close in [JobSlot::release as fn(&JobSlot), JobSlot::kill] {
+                let slot = JobSlot::holding(Job::new().expect("job"));
+                close(&slot);
+                assert!(super::super::lock(&slot.0).is_none());
+                // A second close of either kind finds nothing to close.
+                slot.release();
+                slot.kill();
+            }
         }
     }
 }
@@ -2067,6 +3173,7 @@ fn slot_spawned_at(label: &str, pid: u32, at: u64) -> Slot {
         pid: Mutex::new(Some(pid)),
         kill_failures: AtomicU32::new(0),
         born: (at, at),
+        job: sys::JobSlot::none(),
     })
 }
 
@@ -2149,7 +3256,7 @@ mod tests {
     fn a_spawned_child_leads_a_process_group_of_its_own() {
         let mut cmd = Command::new("sleep");
         cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
-        let (mut child, guard) = spawn(&mut cmd, "sleep").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "sleep", Ownership::Owned).expect("spawn");
         let pid = child.id();
         let pgid = unsafe { libc::getpgid(pid as i32) };
         assert_eq!(
@@ -2177,10 +3284,12 @@ mod tests {
     fn a_background_band_child_is_demoted_and_a_sibling_is_not() {
         let mut cmd = Command::new("sleep");
         cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
-        let (mut demoted, demoted_guard) = spawn_background(&mut cmd, "sleep").expect("spawn");
+        let (mut demoted, demoted_guard) =
+            spawn_background(&mut cmd, "sleep", Ownership::Owned).expect("spawn");
         let mut plain = Command::new("sleep");
         plain.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
-        let (mut ordinary, ordinary_guard) = spawn(&mut plain, "sleep").expect("spawn");
+        let (mut ordinary, ordinary_guard) =
+            spawn(&mut plain, "sleep", Ownership::Owned).expect("spawn");
 
         let mut demoted_priority = i32::MAX;
         for _ in 0..200 {
@@ -2216,7 +3325,7 @@ mod tests {
         let mut cmd = Command::new("true");
         cmd.stdin(Stdio::null()).stdout(Stdio::null());
         let error = with_band_hook(band_refused_with_eperm, || {
-            spawn_background(&mut cmd, "true").err()
+            spawn_background(&mut cmd, "true", Ownership::Owned).err()
         })
         .expect("a child that could not enter the band must not be handed back");
         assert!(
@@ -2250,7 +3359,7 @@ mod tests {
         let mut cmd = Command::new("true");
         cmd.stdin(Stdio::null()).stdout(Stdio::null());
         let refused = with_band_hook(band_refused_with_enoent, || {
-            spawn_background(&mut cmd, "true").err()
+            spawn_background(&mut cmd, "true", Ownership::Owned).err()
         })
         .expect("spawn must fail");
         assert!(band_refusal(&refused), "{refused:?}");
@@ -2258,7 +3367,7 @@ mod tests {
 
         let mut missing = Command::new("/nonexistent/gitpulse-w4b-no-such-program");
         missing.stdin(Stdio::null()).stdout(Stdio::null());
-        let Err(absent) = spawn_background(&mut missing, "missing") else {
+        let Err(absent) = spawn_background(&mut missing, "missing", Ownership::Owned) else {
             panic!("spawn must fail");
         };
         assert!(!band_refusal(&absent), "{absent:?}");
@@ -2274,7 +3383,8 @@ mod tests {
         cmd.arg("banded")
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
-        let (mut child, guard) = spawn_background(&mut cmd, "echo").expect("spawn");
+        let (mut child, guard) =
+            spawn_background(&mut cmd, "echo", Ownership::Owned).expect("spawn");
         let mut out = String::new();
         std::io::Read::read_to_string(&mut child.stdout.take().expect("stdout"), &mut out)
             .expect("read");
@@ -2293,7 +3403,7 @@ mod tests {
             .arg("sleep 30 & echo $!; sleep 30")
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
-        let (mut child, guard) = spawn(&mut cmd, "sh").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "sh", Ownership::Owned).expect("spawn");
         let grandchild = announced_pid(&mut child);
         assert!(process_alive(grandchild), "fixture never started");
 
@@ -2322,7 +3432,7 @@ mod tests {
             .arg("sleep 30 & echo $!; exit 0")
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
-        let (mut child, guard) = spawn(&mut cmd, "sh").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "sh", Ownership::Owned).expect("spawn");
         let helper = announced_pid(&mut child);
         assert!(process_alive(helper), "fixture never started its helper");
 
@@ -2356,7 +3466,7 @@ mod tests {
     fn a_reaped_child_is_forgotten() {
         let mut cmd = Command::new("true");
         cmd.stdin(Stdio::null()).stdout(Stdio::null());
-        let (mut child, guard) = spawn(&mut cmd, "true").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "true", Ownership::Owned).expect("spawn");
         assert!(guard.pid().is_some(), "registered while running");
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -2379,7 +3489,7 @@ mod tests {
     fn dropping_a_registration_kills_a_child_nothing_reaped() {
         let mut cmd = Command::new("sleep");
         cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
-        let (mut child, guard) = spawn(&mut cmd, "sleep").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "sleep", Ownership::Owned).expect("spawn");
         drop(guard);
         let status = reap_within(&mut child, Duration::from_secs(5));
         assert_eq!(
@@ -2394,7 +3504,7 @@ mod tests {
     fn dropping_a_registration_removes_its_registry_entry() {
         let mut cmd = Command::new("sleep");
         cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
-        let (mut child, guard) = spawn(&mut cmd, "sleep").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "sleep", Ownership::Owned).expect("spawn");
         // By key, not by count: other tests spawn concurrently, and a count
         // would be asserting on their timing rather than on this entry.
         let key = guard.key;
@@ -2422,7 +3532,7 @@ mod tests {
     fn the_sweep_asks_before_it_insists() {
         let mut cmd = Command::new("sleep");
         cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
-        let (mut child, guard) = spawn(&mut cmd, "polite").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "polite", Ownership::Owned).expect("spawn");
         let guard = Arc::new(guard);
         let slot = guard.slot();
 
@@ -2453,7 +3563,7 @@ mod tests {
     #[test]
     fn the_sweep_force_kills_a_child_that_ignores_the_ask() {
         let mut cmd = stubborn();
-        let (mut child, guard) = spawn(&mut cmd, "stubborn").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "stubborn", Ownership::Owned).expect("spawn");
         wait_for_ready(&mut child);
 
         let started = Instant::now();
@@ -2483,7 +3593,7 @@ mod tests {
     fn an_entry_the_sweep_cannot_lock_is_reported_not_counted() {
         let mut cmd = Command::new("sleep");
         cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
-        let (mut child, guard) = spawn(&mut cmd, "held").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "held", Ownership::Owned).expect("spawn");
         let slot = guard.slot();
 
         let (ready, held) = mpsc::channel();
@@ -2540,7 +3650,7 @@ mod tests {
     fn a_kill_aimed_at_an_unreaped_corpse_is_not_a_failure() {
         let mut cmd = Command::new("sleep");
         cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
-        let (mut child, guard) = spawn(&mut cmd, "corpse").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "corpse", Ownership::Owned).expect("spawn");
         let pid = guard.pid().expect("registered");
 
         assert!(sys::force_kill(pid, "test").expect("first kill"));
@@ -2571,6 +3681,7 @@ mod tests {
             pid: Mutex::new(Some(pid)),
             kill_failures: AtomicU32::new(0),
             born: window_around(pid),
+            job: sys::JobSlot::none(),
         })
     }
 
@@ -2653,7 +3764,7 @@ mod tests {
     fn a_group_with_nothing_left_to_signal_clears_the_pid() {
         let mut cmd = Command::new("true");
         cmd.stdin(Stdio::null()).stdout(Stdio::null());
-        let (mut child, guard) = spawn(&mut cmd, "gone").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "gone", Ownership::Owned).expect("spawn");
         let pid = guard.pid().expect("registered");
         let _ = child.wait().expect("reap");
         // Reaped behind the registration's back: its group no longer exists.
@@ -2698,10 +3809,263 @@ mod tests {
             unarmed.describe()
         );
         assert_eq!(armed.log_level(), log::Level::Info);
-        // Where a handler could have been armed, failing to is a warning.
-        if SIGNALS_SUPPORTED {
-            assert_eq!(unarmed.log_level(), log::Level::Warn);
+        // Handlers can be armed on every platform this ships on, so failing
+        // to is a warning on every one.
+        assert_eq!(unarmed.log_level(), log::Level::Warn);
+    }
+
+    #[test]
+    fn each_console_event_maps_to_its_unix_equivalent_and_unknown_ones_to_nothing() {
+        let names: Vec<_> = CONSOLE_EVENTS.iter().map(|(_, e)| e.name).collect();
+        assert_eq!(
+            names,
+            [
+                "CTRL_C",
+                "CTRL_BREAK",
+                "CTRL_CLOSE",
+                "CTRL_LOGOFF",
+                "CTRL_SHUTDOWN"
+            ]
+        );
+        let c = console_event(CTRL_C_EVENT).expect("CTRL_C");
+        assert_eq!((c.signo, c.must_finish), (2, false), "{c:?}");
+        let close = console_event(CTRL_CLOSE_EVENT).expect("CTRL_CLOSE");
+        assert_eq!((close.signo, close.must_finish), (1, true), "{close:?}");
+        for logoff_or_shutdown in [CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT] {
+            let event = console_event(logoff_or_shutdown).expect("armed");
+            assert_eq!((event.signo, event.must_finish), (15, true), "{event:?}");
         }
+        // The event Windows sends for none of these (and any number outside
+        // the set) is not ours to answer.
+        assert_eq!(console_event(3), None);
+        assert_eq!(console_event(u32::MAX), None);
+        // Only the events that carry a deadline make the routine wait.
+        let waits: Vec<_> = CONSOLE_EVENTS
+            .iter()
+            .filter(|(_, e)| e.must_finish)
+            .map(|(_, e)| e.name)
+            .collect();
+        assert_eq!(waits, ["CTRL_CLOSE", "CTRL_LOGOFF", "CTRL_SHUTDOWN"]);
+    }
+
+    const CONSOLE_PROCESS: ConsoleHost = ConsoleHost {
+        attached: true,
+        windowed: false,
+    };
+
+    #[test]
+    fn the_guard_names_only_events_this_process_can_receive() {
+        // A console program that has loaded neither windowing library: all five.
+        let armed = console_guard(Ok(()), CONSOLE_PROCESS);
+        assert!(armed.is_armed());
+        assert_eq!(
+            armed.describe(),
+            "spawned children reaped on CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN"
+        );
+        assert_eq!(armed.log_level(), log::Level::Info);
+
+        // user32 or gdi32 loaded: Windows keeps logoff and shutdown from the
+        // routine, so they are not listed as armed.
+        let windowed = console_guard(
+            Ok(()),
+            ConsoleHost {
+                attached: true,
+                windowed: true,
+            },
+        );
+        assert_eq!(windowed.installed, ["CTRL_C", "CTRL_BREAK", "CTRL_CLOSE"]);
+        assert_eq!(windowed.skipped.len(), 1, "{:?}", windowed.skipped);
+        assert!(
+            windowed.skipped[0].starts_with("CTRL_LOGOFF, CTRL_SHUTDOWN (")
+                && windowed.skipped[0].contains("user32.dll"),
+            "{}",
+            windowed.describe()
+        );
+        assert!(windowed.is_armed());
+
+        // No console: none of the five can arrive, whatever else is loaded,
+        // and a handler that installed is not a handler that will be called.
+        for windowed in [false, true] {
+            let detached = console_guard(
+                Ok(()),
+                ConsoleHost {
+                    attached: false,
+                    windowed,
+                },
+            );
+            assert!(!detached.is_armed(), "{}", detached.describe());
+            assert!(
+                detached.describe().contains("no console attached"),
+                "{}",
+                detached.describe()
+            );
+            for (_, event) in CONSOLE_EVENTS {
+                assert!(
+                    !detached.describe().contains(event.name),
+                    "{} is claimed with no console: {}",
+                    event.name,
+                    detached.describe()
+                );
+            }
+            assert_eq!(detached.log_level(), log::Level::Warn);
+        }
+
+        // A failed install says so, whatever the host could have received.
+        let failed = console_guard(Err("access denied".to_string()), CONSOLE_PROCESS);
+        assert!(!failed.is_armed());
+        assert_eq!(
+            failed.describe(),
+            "no termination signal is handled; not handled: console control handler: access denied"
+        );
+        assert!(
+            !failed.describe().contains("Windows delivers no SIGTERM"),
+            "the old claim that nothing can be armed came back: {}",
+            failed.describe()
+        );
+        assert_eq!(failed.log_level(), log::Level::Warn);
+    }
+
+    #[test]
+    fn ownership_decides_containment_and_nothing_else_does() {
+        assert!(Ownership::Owned.is_contained());
+        assert!(!Ownership::PersonLaunched("an editor the person asked for").is_contained());
+        // The reason is carried for the log; it never changes the answer.
+        assert!(!Ownership::PersonLaunched("").is_contained());
+        // Whatever the ownership, a child is registered, so the exit sweep and
+        // a dropped registration still reach it: being left out of a job is
+        // not being left out of the registry.
+        #[cfg(unix)]
+        for ownership in [Ownership::Owned, Ownership::PersonLaunched("test")] {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30");
+            let (mut child, registration) =
+                spawn(&mut cmd, "ownership-test", ownership).expect("spawn");
+            assert_eq!(registration.pid(), Some(child.id()), "{ownership:?}");
+            registration
+                .stop_and_reap(&mut child, Duration::ZERO)
+                .expect("reap");
+            assert_eq!(registration.pid(), None, "{ownership:?}");
+        }
+    }
+
+    #[test]
+    fn containment_reports_uncontained_spawns_and_is_loud_only_then() {
+        // A ledger of its own, so the process-wide one other tests spawn
+        // through is neither read nor written here.
+        let ledger = ContainmentLedger::new();
+        let clean = ledger.report(JobSupport::Available, OuterJob::None);
+        assert!(clean.is_active());
+        assert_eq!(clean.log_level(), log::Level::Info);
+        assert_eq!((clean.contained, clean.uncontained), (0, 0));
+
+        ledger.note_contained("git status");
+        ledger.note_person_launched("code", "test");
+        let working = ledger.report(JobSupport::Available, OuterJob::None);
+        assert!(working.is_active());
+        assert_eq!(working.log_level(), log::Level::Info);
+        assert_eq!(
+            (
+                working.contained,
+                working.uncontained,
+                working.person_launched
+            ),
+            (1, 0, 1)
+        );
+        assert!(
+            !working.describe().contains("NOT contained"),
+            "{}",
+            working.describe()
+        );
+
+        ledger.note_uncontained("git fetch", "AssignProcessToJobObject: access denied");
+        ledger.note_uncontained("git log", "AssignProcessToJobObject: still denied");
+        let partial = ledger.report(JobSupport::Available, OuterJob::None);
+        assert!(
+            !partial.is_active(),
+            "an uncontained child read as contained"
+        );
+        assert_eq!(partial.log_level(), log::Level::Warn);
+        assert_eq!((partial.contained, partial.uncontained), (1, 2));
+        assert_eq!(
+            partial.last_error.as_deref(),
+            Some("git log: AssignProcessToJobObject: still denied")
+        );
+        assert!(
+            partial
+                .describe()
+                .contains("2 owned children are NOT contained")
+                && partial.describe().contains("still denied"),
+            "{}",
+            partial.describe()
+        );
+        assert_ne!(partial.describe(), working.describe());
+
+        // No job can be made at all: every owned child is uncontained, and
+        // that is a warning before the first one is even spawned.
+        let absent = ContainmentLedger::new().report(
+            JobSupport::Unavailable("CreateJobObjectW: denied".to_string()),
+            OuterJob::None,
+        );
+        assert!(!absent.is_active());
+        assert_eq!(absent.log_level(), log::Level::Warn);
+        assert!(
+            absent.describe().contains("NOT contained") && absent.describe().contains("denied"),
+            "{}",
+            absent.describe()
+        );
+
+        // An outer job that kills on close and forbids breakaway takes what a
+        // person opened, and nothing here can stop it: said, at warn.
+        let trapped = ContainmentLedger::new().report(
+            JobSupport::Available,
+            OuterJob::Present {
+                kill_on_close: true,
+                breakaway_ok: false,
+            },
+        );
+        assert_eq!(trapped.log_level(), log::Level::Warn);
+        assert!(
+            trapped.describe().contains("Waylode cannot prevent it"),
+            "{}",
+            trapped.describe()
+        );
+        let nested = ContainmentLedger::new().report(
+            JobSupport::Available,
+            OuterJob::Present {
+                kill_on_close: true,
+                breakaway_ok: true,
+            },
+        );
+        assert_eq!(nested.log_level(), log::Level::Info);
+        assert!(!nested.describe().contains("cannot prevent"));
+
+        // Process groups are the Unix equivalent; this host's answer is one of
+        // the two, never "unavailable".
+        if cfg!(unix) {
+            let here = containment();
+            assert_eq!(here.jobs, JobSupport::NotApplicable);
+            assert_eq!(here.outer, OuterJob::None);
+            assert_eq!(here.uncontained, 0);
+            assert!(!here.is_active());
+            assert!(here.describe().contains("process-group leaders"));
+        }
+    }
+
+    #[test]
+    fn a_sweep_says_how_many_children_were_never_contained_and_only_then() {
+        let clean = Sweep::default();
+        assert!(!clean.describe().contains("never contained"));
+        let leaky = Sweep {
+            never_contained: 3,
+            ..Sweep::default()
+        };
+        assert!(
+            leaky
+                .describe()
+                .ends_with("3 children were never contained"),
+            "{}",
+            leaky.describe()
+        );
     }
 
     /// The descriptors one child was handed, as it sees them.
@@ -2721,7 +4085,8 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (mut child, guard) = spawn(&mut cmd, "descriptor probe").expect("spawn");
+        let (mut child, guard) =
+            spawn(&mut cmd, "descriptor probe", Ownership::Owned).expect("spawn");
         // Read to end before reaping: a probe that stole a sibling's write end
         // blocks here until the thief exits, which is exactly the production
         // symptom and must not be short-circuited into a passing read.
@@ -2899,7 +4264,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let started = Instant::now();
-        let (mut child, guard) = spawn(&mut cmd, "gated").expect("spawn");
+        let (mut child, guard) = spawn(&mut cmd, "gated", Ownership::Owned).expect("spawn");
         let waited = started.elapsed();
         let _ = guard.reap(|| child.wait());
         holder.join().expect("holder");
@@ -3016,7 +4381,8 @@ mod tests {
                 .arg(script)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped());
-            let (mut child, guard) = spawn(&mut cmd, "teardown-stress").expect("spawn");
+            let (mut child, guard) =
+                spawn(&mut cmd, "teardown-stress", Ownership::Owned).expect("spawn");
             let helper = (index % 2 == 0).then(|| announced_pid(&mut child));
             started.push((child, guard, helper));
         }
@@ -3060,7 +4426,7 @@ mod tests {
         let mut bystander = Bystander::start();
         let mut cmd = Command::new("sleep");
         cmd.arg("60").stdin(Stdio::null()).stdout(Stdio::null());
-        let (child, guard) = spawn(&mut cmd, "closers").expect("spawn");
+        let (child, guard) = spawn(&mut cmd, "closers", Ownership::Owned).expect("spawn");
         let child = Mutex::new(child);
         std::thread::scope(|scope| {
             for _ in 0..16 {
@@ -3113,18 +4479,32 @@ mod tests {
         assert!(status.success(), "{status:?}");
     }
 
-    /// Windows is the case where nothing can be armed. It must say so, not
-    /// return the value a working install returns.
+    /// Windows installs a console control handler and reports what this
+    /// process can be delivered. Which events those are depends on the runner
+    /// (a console attached, user32 loaded), so the test holds the report to the
+    /// probe and to never describing a failed install.
     #[cfg(windows)]
     #[test]
-    fn windows_reports_that_it_armed_nothing() {
+    fn windows_installs_the_console_control_handler_and_reports_what_it_can_receive() {
         let guard = install_signal_handlers();
-        assert!(!guard.is_armed());
-        assert!(guard
-            .describe()
-            .contains("no termination signal is handled"));
-        // Every start is the same here, so it is not a warning about this one.
-        assert_eq!(guard.log_level(), log::Level::Info);
+        assert!(
+            !guard.describe().contains("console control handler:"),
+            "the install failed: {}",
+            guard.describe()
+        );
+        let host = sys::console_host();
+        assert_eq!(guard.is_armed(), host.attached, "{}", guard.describe());
+        if host.attached {
+            assert!(guard.describe().contains("CTRL_C"), "{}", guard.describe());
+            assert_eq!(
+                guard.describe().contains("CTRL_SHUTDOWN, ")
+                    || guard.describe().ends_with("CTRL_SHUTDOWN"),
+                !host.windowed,
+                "{}",
+                guard.describe()
+            );
+            assert_eq!(guard.log_level(), log::Level::Info);
+        }
     }
 }
 
@@ -3142,6 +4522,7 @@ mod adv_keep_pid_tests {
             pid: Mutex::new(Some(pid)),
             kill_failures: AtomicU32::new(0),
             born: window_around(pid),
+            job: sys::JobSlot::none(),
         })
     }
 
@@ -3535,6 +4916,7 @@ mod adv_keep_pid_tests {
             pid: Mutex::new(None),
             kill_failures: AtomicU32::new(0),
             born: (0, 0),
+            job: sys::JobSlot::none(),
         });
         let registration = Registration {
             key: next_key(),
@@ -3557,7 +4939,7 @@ mod adv_keep_pid_tests {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(script).stdin(Stdio::null());
         cmd.stdout(if piped { Stdio::piped() } else { Stdio::null() });
-        spawn(&mut cmd, label).expect("spawn")
+        spawn(&mut cmd, label, Ownership::Owned).expect("spawn")
     }
 
     /// Blocks (no polling, no sleep) until `pid` changes state in the way
@@ -4009,7 +5391,7 @@ mod adv_keep_pid_tests {
         for _ in 0..200 {
             let mut cmd = Command::new("sleep");
             cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
-            let (child, guard) = spawn(&mut cmd, "window").expect("spawn");
+            let (child, guard) = spawn(&mut cmd, "window", Ownership::Owned).expect("spawn");
             let (before, after) = guard.slot().born;
             let start = identity_of(child.id() as i32).expect("start time");
             lowest_start_before = lowest_start_before.min(start as i64 - before as i64);

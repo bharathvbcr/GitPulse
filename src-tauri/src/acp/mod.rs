@@ -463,8 +463,9 @@ impl AcpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let (mut child, registration) = procguard::spawn(&mut cmd, "acp agent")
-            .map_err(|e| AcpError::SpawnFailed(format!("{}: {e}", config.program)))?;
+        let (mut child, registration) =
+            procguard::spawn(&mut cmd, "acp agent", crate::procguard::Ownership::Owned)
+                .map_err(|e| AcpError::SpawnFailed(format!("{}: {e}", config.program)))?;
 
         let Some(stdin) = child.stdin.take() else {
             let _ = registration.stop_and_reap(&mut child, Duration::ZERO);

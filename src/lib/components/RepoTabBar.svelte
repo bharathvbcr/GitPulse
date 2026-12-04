@@ -86,12 +86,11 @@
   import { markEnter, markExit, popupEnter, tabEnter, tabExit } from "../ui/headerMotion";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import WorkspaceActions from "./WorkspaceActions.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import RepoLogo from "./RepoLogo.svelte";
   import RepoGroupPicker from "./RepoGroupPicker.svelte";
   import LazyMount from "./LazyMount.svelte";
-  import { loadRepoLogoBrowser, loadRepoLogoChoices } from "./lazyLoaders";
+  import { loadRepoLogoBrowser, loadRepoLogoChoices, loadWorkspaceActions } from "./lazyLoaders";
   import { taskChrome } from "../workbench/taskTabs";
 
   let {
@@ -1996,8 +1995,9 @@
 
     <!-- Workspace-wide actions live here rather than in a view: they act on
          every open repository, so they belong to the title bar that owns
-         them. Hidden with a single tab open, where they say nothing new. -->
-    <WorkspaceActions />
+         them. Hidden with a single tab open, where they say nothing new, and
+         loaded as their own chunk (lazyLoaders.ts) rather than in the entry one. -->
+    <LazyMount load={loadWorkspaceActions} name="Workspace actions" />
     <div class="sr-only" role="status" aria-live="polite" data-move-announcement>{moveAnnouncement}</div>
   </div>
 

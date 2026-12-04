@@ -5,8 +5,8 @@ use dbus::{
   message::MatchRule,
   Error,
 };
-use gtk::glib::{ControlFlow, Priority};
-use super::main_context_channel::{channel, AttachedReceiver, Sender};
+use super::main_context_channel::{attach, AttachedReceiver};
+use gtk::glib::{ControlFlow, MainContext};
 use log::warn;
 use std::{thread, time::Duration};
 
@@ -32,10 +32,12 @@ pub fn theme() -> Result<Theme, Error> {
   Ok(color_scheme_to_theme(result.0 .0 .0))
 }
 
-pub fn receive_theme_changed(window_tx: Sender<(WindowId, WindowRequest)>) -> Result<AttachedReceiver, Error> {
+pub fn receive_theme_changed(
+  window_tx: async_channel::Sender<(WindowId, WindowRequest)>,
+) -> Result<AttachedReceiver, Error> {
   let conn = SyncConnection::new_session()?;
   let match_rule = MatchRule::new_signal("org.freedesktop.portal.Settings", "SettingChanged");
-  let (tx, rx) = channel(Priority::DEFAULT);
+  let (tx, rx) = async_channel::unbounded();
 
   conn.add_match(match_rule, move |_: (), _, msg| {
     let mut iter = msg.iter_init();
@@ -44,15 +46,16 @@ pub fn receive_theme_changed(window_tx: Sender<(WindowId, WindowRequest)>) -> Re
       iter.read::<&str>(),         // Key
       iter.read::<Variant<u32>>(), // Value
     ) {
-      if let Err(e) = tx.send(color_scheme_to_theme(value.0)) {
+      if let Err(e) = tx.send_blocking(color_scheme_to_theme(value.0)) {
         warn!("Failed to send theme change via channel: {}", e);
       }
     }
     true
   })?;
 
-  let source = rx.attach(None, move |theme| {
-    if let Err(e) = window_tx.send((WindowId::dummy(), WindowRequest::SetTheme(Some(theme)))) {
+  let source = attach(&MainContext::default(), rx, move |theme| {
+    // The window-request channel is unbounded, so this never waits.
+    if let Err(e) = window_tx.try_send((WindowId::dummy(), WindowRequest::SetTheme(Some(theme)))) {
       warn!("Failed to send theme change request: {}", e);
       ControlFlow::Break
     } else {

@@ -49,7 +49,12 @@ fn where_did_it_run(cwd: &Path) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let (mut child, registration) = procguard::spawn(&mut cmd, "admission-stress").ok()?;
+    let (mut child, registration) = procguard::spawn(
+        &mut cmd,
+        "admission-stress",
+        waylode_lib::procguard::Ownership::Owned,
+    )
+    .ok()?;
     let mut out = String::new();
     if let Some(mut pipe) = child.stdout.take() {
         let _ = pipe.read_to_string(&mut out);
@@ -244,10 +249,14 @@ fn admission_survives_a_path_at_and_beyond_the_component_limit() {
     if std::fs::create_dir_all(&past).is_ok() {
         let mut cmd = Command::new("/bin/pwd");
         cmd.current_dir(&past).stdout(Stdio::null());
-        let refusal = procguard::spawn(&mut cmd, "too-deep")
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+        let refusal = procguard::spawn(
+            &mut cmd,
+            "too-deep",
+            waylode_lib::procguard::Ownership::Owned,
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
         assert!(
             refusal.contains("depth limit"),
             "an over-deep path was not refused by the limit: {refusal:?}"
@@ -337,7 +346,12 @@ fn landed_in_decoy(cwd: &Path) -> Option<bool> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let (mut child, registration) = procguard::spawn(&mut cmd, "admission-rename-stress").ok()?;
+    let (mut child, registration) = procguard::spawn(
+        &mut cmd,
+        "admission-rename-stress",
+        waylode_lib::procguard::Ownership::Owned,
+    )
+    .ok()?;
     let mut out = String::new();
     if let Some(mut pipe) = child.stdout.take() {
         let _ = pipe.read_to_string(&mut out);

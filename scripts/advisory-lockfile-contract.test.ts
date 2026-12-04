@@ -184,9 +184,22 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
       expect(block).toContain('source = "registry+https://github.com/rust-lang/crates.io-index"');
     }
 
-    const webkit = readFileSync(join(framework, "webkit2gtk", "src", "lib.rs"), "utf8");
-    expect(webkit).not.toMatch(/feature = "cargo-clippy"/);
-    expect(webkit).toMatch(/^#!\[allow\(unexpected_cfgs\)\]/m);
+    // webkit2gtk 3, webkit2gtk-sys 3 and libappindicator 0.10 published the GTK
+    // 0.19 / GLib 0.22 line (Tauri 2.13 requires webkit2gtk 3), so those ports
+    // were retired too: the registry crates are capped by --cap-lints, and the
+    // lint fixes the ports carried no longer apply. libappindicator-sys stays
+    // patched for the CodeQL offset_of fix above.
+    for (const [name, major] of [
+      ["webkit2gtk", 3],
+      ["webkit2gtk-sys", 3],
+      ["libappindicator", 0],
+    ] as const) {
+      expect(existsSync(join(framework, name)), `${name} port is retired`).toBe(false);
+      const block = LOCK.split("[[package]]\n").find((entry) => entry.startsWith(`name = "${name}"\n`));
+      expect(block, `${name} is in Cargo.lock`).toBeDefined();
+      expect(block).toMatch(major === 0 ? /^version = "0\.1\d\.\d+"$/m : new RegExp(`^version = "${major}\\.\\d+\\.\\d+"$`, "m"));
+      expect(block).toContain('source = "registry+https://github.com/rust-lang/crates.io-index"');
+    }
 
     const wryToml = readFileSync(join(framework, "wry", "Cargo.toml"), "utf8");
     expect(wryToml).toMatch(/cfg\(feature, values\(\\?"v2_42\\?"\)\)/);

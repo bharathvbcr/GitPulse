@@ -2,6 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GitPulse · Branch merge preview</title>
 <style>html,body{margin:0;height:100%}body{background:var(--color-background);color:var(--color-textPrimary);font:13px system-ui}main{display:flex;height:100%;gap:36px}#sidebar{width:320px;flex-shrink:0;padding:18px 8px;box-sizing:border-box;background:var(--color-surface)}article{padding:40px 20px;max-width:440px}article h1{font-size:26px}article p{line-height:1.7;color:var(--color-textMuted)}#verdict{position:fixed;bottom:4px;right:6px;z-index:100;font:11px system-ui;background:#132b25;color:#a7f3d0;padding:4px 8px;border-radius:6px}#verdict:empty{display:none}</style></head>
 <body><main><div id="sidebar"></div><article><h1>Branch merging</h1><p>Copy a full branch name from the sidebar, or choose Merge to review a local or remote source and its destination. Branch actions also open the review with a source selected.</p><p>This preview uses fixture repositories. Merge actions here do not change a real repository.</p></article></main><div id="toasts"></div><output id="verdict"></output>
+<script src="./hostOverrides.js"></script>
 <script type="module">
 import "../src/app.css";
 import { mount, unmount, tick } from "svelte";
@@ -106,7 +107,7 @@ const fixture = {
 };
 window.__TAURI_INTERNALS__ = {invoke:async(cmd,args) => {if(fixture[cmd])return fixture[cmd](args);if(cmd.startsWith("plugin:event|"))return 1;unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);},transformCallback:cb=>cb};
 if(params.has("check")) {
-  Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{if(copyFailed)throw Error("Fixture clipboard denied");copies.push(text);}}});
+  window.__gpStubs.set("clipboard",{writeText:async text=>{if(copyFailed)throw Error("Fixture clipboard denied");copies.push(text);}});
   document.execCommand = () => false;
 }
 window.addEventListener("error",event=>crashes.push(event.message));

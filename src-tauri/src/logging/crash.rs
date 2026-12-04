@@ -934,7 +934,9 @@ fn record_panic_for(
 }
 
 /// The macOS web-content handler's call: the window's renderer died and the app
-/// lived. Not a panic, so it never replaces one.
+/// lived. Not a panic, so it never replaces one. Gated like its only caller,
+/// `desktop::webcrash`, which exists on macOS alone.
+#[cfg(target_os = "macos")]
 pub(crate) fn record_web_content(label: &str) {
     let Some(armed) = armed() else { return };
     let mut marker = CrashMarker::for_this_build(

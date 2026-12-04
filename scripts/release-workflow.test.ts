@@ -128,8 +128,8 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2",
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2",
     "tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1",
-    "taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2",
-    "anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3",
+    "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2",
+    "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
   ]) {
     expect(workflow).toContain(`uses: ${pin}`);
   }
@@ -290,7 +290,7 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("needs: [preflight, prepare, release, publish]");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain(
-    "uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3",
+    "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
   );
   expect(attest).toContain("upload-release-assets: false");
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
@@ -316,6 +316,18 @@ it("gives preflight headroom for the serial Rust suite and installs pinned devma
   expect(installManvi).toBeGreaterThan(-1);
   expect(rustTests).toBeGreaterThan(installDevmap);
   expect(rustTests).toBeGreaterThan(installManvi);
+});
+
+it("never lets a manual dispatch write the Rust cache from a tagged commit it built", () => {
+  // A workflow_dispatch run belongs to the default branch's cache scope, so a cache saved
+  // while building an arbitrary tag would be restored by CI on main (CodeQL
+  // actions/cache-poisoning/poisonable-step). Only a tag push, scoped to its own ref, saves.
+  const steps = workflow.split("uses: Swatinem/rust-cache@").slice(1);
+  expect(steps.length).toBeGreaterThanOrEqual(2);
+  for (const step of steps) {
+    const block = step.split("\n      - name:")[0];
+    expect(block).toContain("save-if: ${{ github.event_name == 'push' }}");
+  }
 });
 
 it("verifies per-leg installer names, macOS app bundle integrity, release waylode-ptyd symbols, and preserves Rust cache on failure", () => {

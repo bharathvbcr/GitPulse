@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import MaviApproval from "./MaviApproval.svelte";
 import MaviChanges from "./MaviChanges.svelte";
 import MaviRail from "./MaviRail.svelte";
 import type { ThreadState, ToolItem } from "../../mavi/types";
+import { fallbackHostPlatform, type HostOS } from "../../platform";
+import { resetHostPlatformForTests } from "../../stores/platformStore";
 
 describe("MaviApproval keyboard triage", () => {
   const sampleTool: ToolItem = {
@@ -27,7 +29,17 @@ describe("MaviApproval keyboard triage", () => {
     startedAt: null,
   };
 
-  it("renders guarded modifier keycaps for Allow and Deny", () => {
+  afterEach(() => resetHostPlatformForTests());
+
+  // The keycaps follow the host platform, so each OS is pinned rather than
+  // inherited from whatever machine runs the suite: a Linux runner reads
+  // "Ctrl+↵", which a macOS-only expectation never saw.
+  it.each<[HostOS, string, string]>([
+    ["macos", "⌘↵", "⌘⌫"],
+    ["linux", "Ctrl+↵", "Ctrl+⌫"],
+    ["windows", "Ctrl+↵", "Ctrl+⌫"],
+  ])("renders guarded modifier keycaps for Allow and Deny on %s", (os, allowKeys, denyKeys) => {
+    resetHostPlatformForTests({ ...fallbackHostPlatform(), os });
     const { body } = render(MaviApproval, {
       props: {
         tool: sampleTool,
@@ -37,7 +49,8 @@ describe("MaviApproval keyboard triage", () => {
     });
     expect(body).toContain("Allow");
     expect(body).toContain("Deny");
-    expect(body.includes("⌘↵") || body.includes("Enter")).toBe(true);
+    expect(body).toContain(allowKeys);
+    expect(body).toContain(denyKeys);
   });
 
   it("guards keyboard answers behind Cmd/Ctrl chords in source", () => {
