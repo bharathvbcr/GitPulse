@@ -380,7 +380,7 @@ fn adv_every_mcp_read_path_on_a_ledger_locked_by_another_process_is_bounded() {
             .unwrap();
         stdin.flush().unwrap();
     }
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    crate::test_support::wait_for_foreign_write_lock(&db, std::time::Duration::from_secs(30));
     {
         let probe = rusqlite::Connection::open(&db).unwrap();
         probe
