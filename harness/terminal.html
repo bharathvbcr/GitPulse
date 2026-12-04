@@ -4029,7 +4029,24 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               await waitFor(() => pillMenu?.querySelectorAll('[data-testid="terminal-pill-session"]').length === 1);
               const matchedCard = pillMenu?.querySelector('[data-testid="terminal-pill-session"]');
               if (!matchedCard?.textContent?.includes("Improve sidebar navigation")) {
-                throw new Error("G5b: sidebar search did not narrow to matching agent session");
+                // waitFor returns quietly at its deadline, so say what was on screen when it gave up:
+                // the cards still listed, whether the menu and input we typed into are still the ones on the page.
+                const describeCards = (menu) => [...(menu?.querySelectorAll('[data-testid="terminal-pill-session"]') ?? [])].map((c) => `${c.querySelector('[data-testid="terminal-pill-session-checkout"]')?.textContent?.trim() ?? "?"}|${c.querySelector('[data-testid="terminal-pill-session-title"]')?.textContent?.replace(/^Switch to\s*/, "").trim() ?? "?"}`);
+                const liveMenu = visible('[data-testid="terminal-pill-menu"]')[0] ?? null;
+                const active = document.activeElement;
+                const where = {
+                  menuShown: visible('[data-testid="terminal-pill-menu"]').length,
+                  menusInDom: document.querySelectorAll('[data-testid="terminal-pill-menu"]').length,
+                  menuConnected: pillMenu?.isConnected ?? null,
+                  liveMenuIsCapturedMenu: liveMenu === pillMenu,
+                  searchConnected: pillSearch.isConnected,
+                  searchValue: pillSearch.value,
+                  liveSearchValue: liveMenu?.querySelector('[data-testid="terminal-pill-search"]')?.value ?? null,
+                  active: active ? `${active.tagName.toLowerCase()}${active.getAttribute("data-testid") ? `[${active.getAttribute("data-testid")}]` : ""}` : null,
+                  cards: describeCards(pillMenu),
+                  liveCards: liveMenu === pillMenu ? null : describeCards(liveMenu),
+                };
+                throw new Error(`G5b: sidebar search did not narrow to matching agent session (${JSON.stringify(where)})`);
               }
               if (!matchedCard?.querySelector("mark")?.textContent?.toLowerCase().includes("sidebar")) {
                 throw new Error(`G5b: expected highlighted <mark> for sidebar match, got ${matchedCard?.innerHTML}`);

@@ -177,6 +177,22 @@ describe("failure reporting a CI reader can see", () => {
     expect(screen).toBeLessThan(native);
   });
 
+  // waitFor returns quietly at its deadline, so a G5b that gave up said only
+  // "did not narrow". Run 47274061351 failed there once on WebView2 with no way to
+  // tell a stale menu from a slow filter from an extra matching card.
+  it("says what the terminal pill showed when the G5b sidebar search did not narrow", () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const page = readFileSync(path.join(here, "..", "harness", "terminal.html"), "utf8");
+    const at = page.indexOf("G5b: sidebar search did not narrow to matching agent session");
+    expect(at).toBeGreaterThan(-1);
+    const message = page.slice(at, at + 200);
+    expect(message).toContain("JSON.stringify(where)");
+    const state = page.slice(page.lastIndexOf("const describeCards", at), at);
+    for (const field of ["menuShown", "menusInDom", "menuConnected", "liveMenuIsCapturedMenu", "searchConnected", "searchValue", "liveSearchValue", "cards", "liveCards"]) {
+      expect(state).toContain(field);
+    }
+  });
+
   // WebKit matches :focus only in a key window; on the runner a window that is
   // never activated never becomes key, so the focus-edge check in tab-switch
   // saw the resting edge. CI lets the runner take focus; a local run does not.
