@@ -283,6 +283,23 @@ describe("check:workflows", () => {
     expect(coverage).toMatch(/toolchain:\s*nightly-\d{4}-\d{2}-\d{2}/);
   });
 
+  // The release gate refuses a commit unless this job is green on its push run, so a
+  // limit the job can overrun is a limit nothing can release through. Measured on
+  // 15 runs on 2026-12-03/04 that reached the Rust step: 8 finished green in 77-89
+  // minutes and 7 were cancelled by the old 90-minute limit, so the old limit sat
+  // inside the distribution it was meant to bound.
+  it("gives the coverage job a timeout above the longest measured green run", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(coverage)?.[1]);
+    const longestGreenMinutes = 89.2;
+    expect(limit, "coverage job has no timeout-minutes").toBeGreaterThan(0);
+    expect(limit).toBeGreaterThanOrEqual(Math.ceil(longestGreenMinutes * 1.3));
+    expect(limit).toBeLessThanOrEqual(360);
+  });
+
   // The MANVI gate tests drive a real `manvi`; no runner has one, so they failed
   // with "No MANVI harness is installed" on every job that runs the lib suite.
   it("builds the pinned manvi before every job that runs the lib suite", () => {
