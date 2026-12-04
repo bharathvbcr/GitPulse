@@ -4853,6 +4853,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           appRoot = document.querySelector(".h-screen");
           rootStyle = { maxWidth: appRoot.style.maxWidth, width: appRoot.style.width };
           appRoot.style.maxWidth = ""; appRoot.style.width = "";
+          // One pixel short of the window, so the layout-event check below has room to grow into.
+          const roomyWidth = appRoot.clientWidth - 1;
+          appRoot.style.maxWidth = `${roomyWidth}px`;
           await adoptDetachedSessions();
           await repoStore.openRepo(REPO);
           repoStore.setTerminalOpen(true);
@@ -4864,13 +4867,26 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const parentCalls = () => splitHintCalls.filter((c) => c.id === PARENT);
           await until(() => parentCalls().filter((c) => !c.known).length >= 2, 6000);
           await wait(2500);
-          // Layout events that leave the grids as they were (a pixel of width) must not send a refused session again.
-          appRoot.style.maxWidth = `${appRoot.clientWidth - 1}px`;
+          // Layout events that leave the grids as they were must not send a refused session again.
+          // The fit reads its box through parseInt, so a move that keeps every pane's box inside the
+          // same whole pixel changes no grid, whatever the cell. A whole pixel is not safe: at 6 px
+          // Consolas cells on Windows one pixel narrower dropped every pane from 108 to 107 columns,
+          // a real layout change the app is right to send. So the page grows by half of what is left
+          // of the pixel every pane's box already sits in (the setup took one pixel off to make room).
+          const screens = () => visible(".xterm-screen").map((s) => s.offsetWidth).join(",");
+          const gridBefore = screens();
+          const hosts = () => visible(".xterm-screen").map((s) => s.closest(".xterm").parentElement.getBoundingClientRect().width.toFixed(3)).join(",");
+          const hostsBefore = hosts();
+          const headroom = Math.min(...visible(".xterm-screen").map((s) => { const w = s.closest(".xterm").parentElement.getBoundingClientRect().width; return 1 - (w - Math.floor(w)); }));
+          const grow = headroom / 2;
+          appRoot.style.maxWidth = `${roomyWidth + grow}px`;
           await wait(600);
-          appRoot.style.maxWidth = "";
+          const gridDuring = screens();
+          const hostsDuring = hosts();
+          appRoot.style.maxWidth = `${roomyWidth}px`;
           await wait(600);
           const [firstRefused, secondRefused] = parentCalls();
-          check("a refused report is sent again once, on a timer, and then waits: no resend per layout event", () => parentCalls().length === 2 && firstRefused && secondRefused && !firstRefused.known && !secondRefused.known && JSON.stringify(firstRefused.grids) === JSON.stringify(secondRefused.grids) && secondRefused.t - firstRefused.t >= 900, () => JSON.stringify(parentCalls().slice(0, 6)));
+          check(`a refused report is sent again once, on a timer, and then waits: no resend per layout event (the page grew ${grow.toFixed(3)} px: boxes ${hostsBefore} -> ${hostsDuring}, screens ${gridBefore} -> ${gridDuring})`, () => grow >= 1 / 64 && hostsDuring !== hostsBefore && gridDuring === gridBefore && parentCalls().length === 2 && firstRefused && secondRefused && !firstRefused.known && !secondRefused.known && JSON.stringify(firstRefused.grids) === JSON.stringify(secondRefused.grids) && secondRefused.t - firstRefused.t >= 900, () => JSON.stringify(parentCalls().slice(0, 6)));
           // A changed layout is a new key and is sent: narrow the page, then give it back.
           appRoot.style.maxWidth = `${Math.max(600, appRoot.clientWidth - 240)}px`;
           await wait(600);
