@@ -121,6 +121,10 @@ export function shardProblems(ci: string, nextest: string): string[] {
     problems.push("rust-test-macos: the nextest run does not run the archive extracted at src-tauri/target, where its compile-time binary paths point");
   }
   if (/Swatinem\/rust-cache|\bcargo (test|build)\b/.test(macShards)) problems.push("rust-test-macos: a shard builds or restores a Rust cache, though it runs a prebuilt suite");
+  // The build job is the one macOS job still building the whole suite; it keeps room past
+  // the shards' 120 minutes in case a slow runner slows the stepwise build too.
+  const buildLimit = Number(/\n    timeout-minutes: (\d+)\n/.exec(macBuild)?.[1]);
+  if (!(buildLimit > 120)) problems.push(`rust-build-macos: timeout-minutes is ${buildLimit}, no more than the 120 the one-shot shard builds ran out of`);
   const pin = (text: string) => /tool: cargo-nextest@(\d+\.\d+\.\d+)/.exec(text)?.[1];
   if (!pin(macBuild) || pin(macBuild) !== pin(macShards)) problems.push("rust-build-macos and rust-test-macos pin different cargo-nextest versions");
 
@@ -230,6 +234,9 @@ describe("ci shards contract", () => {
     });
     it("a macOS archive extracted away from where its binary paths point", () => {
       has(broken("--extract-to src-tauri ", ""), "extracted at src-tauri/target");
+    });
+    it("a macOS build held to the limit the one-shot builds ran out of", () => {
+      has(broken("    timeout-minutes: 180\n", "    timeout-minutes: 120\n"), "no more than the 120");
     });
     it("a macOS build whose archive is never uploaded", () => {
       has(broken("          name: nextest-archive-macos\n          path:", "          name: nextest-archive\n          path:"), "does not upload nextest-archive-macos");

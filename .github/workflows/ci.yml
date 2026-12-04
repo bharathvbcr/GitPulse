@@ -877,7 +877,12 @@ jobs:
   rust-build-macos:
     name: Rust Tests (macOS, build for the shards)
     runs-on: macos-latest
-    timeout-minutes: 120
+    # The one macOS job that still builds the whole suite. Its steps are what
+    # took 8-19 min each in the extras job, but one-shot builds of the same
+    # targets ran 51-101 min on most runners, so it gets room past 120 in case
+    # a slow runner slows the stepwise build too. The shards keep 120: they
+    # only run tests (23-39 min in the logs).
+    timeout-minutes: 180
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
