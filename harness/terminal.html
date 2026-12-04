@@ -4044,8 +4044,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 if (pillEvents.length < 30) pillEvents.push(`+${Date.now() - pillEventsAt}ms ${event.type} ${describeTarget(event.target)}`);
               };
               // Step markers, so an event reads as "dismissed between these two steps".
-              const markPill = (step) => { if (pillEvents.length < 30) pillEvents.push(`+${Date.now() - pillEventsAt}ms step:${step} menu=${visible('[data-testid="terminal-pill-menu"]').length}`); };
-              const pillEventTypes = ["scroll", "resize", "blur", "focusout", "visibilitychange", "pointerdown"];
+              const markPill = (step) => { if (pillEvents.length < 30) pillEvents.push(`+${Date.now() - pillEventsAt}ms step:${step} menu=${visible('[data-testid="terminal-pill-menu"]').length} active=${describeTarget(document.activeElement)} key=${document.hasFocus()}`); };
+              // focusin names what took focus when a focusout or blur says only that it left.
+              const pillEventTypes = ["scroll", "resize", "blur", "focusout", "focusin", "visibilitychange", "pointerdown"];
               for (const type of pillEventTypes) window.addEventListener(type, recordPillEvent, true);
               document.addEventListener("visibilitychange", recordPillEvent, true);
               pillSearch.focus();
@@ -4054,7 +4055,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               await wait(300);
               markPill("after pointerleave");
               if (visible('[data-testid="terminal-pill-menu"]').length === 0) {
-                throw new Error("G5b: hover menu closed on pointerleave while search input was focused");
+                // Say what dismissed it. The recorder above has run since the focus; without it
+                // this failure (macOS CI, PR #85, run 47349645372) named nothing to go on.
+                const active = document.activeElement;
+                const where = {
+                  active: describeTarget(active),
+                  activeInMenu: Boolean(active?.closest?.("[data-terminal-pill-menu]")),
+                  menusInDom: document.querySelectorAll('[data-testid="terminal-pill-menu"]').length,
+                  menuConnected: pillMenu?.isConnected ?? null,
+                  searchConnected: pillSearch.isConnected,
+                  hasFocus: document.hasFocus(),
+                  events: pillEvents,
+                };
+                throw new Error(`G5b: hover menu closed on pointerleave while search input was focused (${JSON.stringify(where)})`);
               }
               const setPillSearch = (next) => {
                 pillSearch.value = next;
