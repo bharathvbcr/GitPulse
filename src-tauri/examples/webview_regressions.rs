@@ -287,6 +287,8 @@ fn main() {
         .with_incognito(true)
         .with_initialization_script_for_main_only(HOST_PROBE, true)
         .with_ipc_handler(|request| {
+            // On stderr, so a run that passed shows the probe ran rather than never arrived.
+            eprintln!("host probe: {}", request.body());
             if let Some(reason) = host_refusal(request.body(), engine_label()) {
                 eprintln!("{reason}");
                 process::exit(3);

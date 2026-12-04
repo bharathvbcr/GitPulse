@@ -4060,7 +4060,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 unsubLaunch();
               }
               if (capturedLaunch?.launcher !== "claude") {
-                throw new Error(`G5b: expected claude launch on Shift+Enter, got ${JSON.stringify(capturedLaunch)}`);
+                // waitFor returns quietly at its deadline, so say what was on screen when it gave up.
+                let pending = null;
+                terminalLaunchRequests.subscribe((req) => { pending = req ? { repoPath: req.repoPath, launcher: req.launcher } : null; })();
+                const active = document.activeElement;
+                const where = { menuShown: visible('[data-testid="terminal-pill-menu"]').length, searchConnected: pillSearch.isConnected, searchValue: pillSearch.value, active: active ? `${active.tagName.toLowerCase()}${active.getAttribute("data-testid") ? `[${active.getAttribute("data-testid")}]` : ""}` : null, launchRow: pillMenu?.querySelector('[data-testid="terminal-pill-launch"]')?.textContent?.trim() ?? null, pendingRequest: pending };
+                throw new Error(`G5b: expected claude launch on Shift+Enter, got ${JSON.stringify(capturedLaunch)} (${JSON.stringify(where)})`);
               }
               check("G5b: TerminalPill hover search pins on focus, highlights filtered agents, offers quick-start pills, clears on Esc, and launches via Shift+Enter", () => true);
             } finally {

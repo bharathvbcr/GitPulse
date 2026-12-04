@@ -582,6 +582,8 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
     const verdict = await Promise.race([completed, exited]);
     // Where each page's time goes, so a deadline is set from a measurement.
     console.log(`${verdict} [timing: server listening ${listening}s; first beat ${progress.first || "none"}; verdict ${since()}s of ${seconds}s]`);
+    // The native runner's own report of the host it measured (examples/webview_regressions.rs).
+    if (engine === "webview") console.log(stderr.match(/^host probe: .*$/m)?.[0] ?? "host probe: not received before the verdict");
   } finally {
     clearTimeout(deadline);
     // A browser ended by a signal has no exit code; waiting for its `close`
