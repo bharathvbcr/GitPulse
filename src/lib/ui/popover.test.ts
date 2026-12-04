@@ -193,6 +193,33 @@ describe("popover dismissal", () => {
     handle.destroy();
   });
 
+  it("keeps a panel open on an incidental scroll or resize while its text field has focus", () => {
+    // A menu being typed into is not a menu being left. On the WebView2 runner
+    // the terminal pill's menu (search box focused) was closed by a scroll
+    // somewhere else on the page between two keystrokes, taking the box and
+    // what was typed with it.
+    const win = fakeWindow();
+    const field = { nodeType: 1, tagName: "INPUT", type: "text" };
+    const button = { nodeType: 1, tagName: "BUTTON" };
+    const checkbox = { nodeType: 1, tagName: "INPUT", type: "checkbox" };
+    const node = fakeNode({ width: 100, height: 50 }, [field, button, checkbox]);
+    let active: unknown = field;
+    vi.stubGlobal("document", { get activeElement() { return active; } });
+    const { seen, options } = dismissals({ dismiss: { scroll: true, resize: true } });
+    const handle = popover(node, options as PopoverOptions);
+    win.dispatch("scroll", { target: { nodeType: 1 } }, true);
+    win.dispatch("resize", {});
+    expect(seen).toEqual([]);
+    // Pointer and Escape still close it: only the passive reasons are held back.
+    for (const unfocused of [button, checkbox, { nodeType: 1, tagName: "BODY" }, null]) {
+      active = unfocused;
+      win.dispatch("scroll", { target: { nodeType: 1 } }, true);
+      win.dispatch("resize", {});
+    }
+    expect(seen).toEqual(["scroll", "resize", "scroll", "resize", "scroll", "resize", "scroll", "resize"]);
+    handle.destroy();
+  });
+
   it("reports which reason closed it", () => {
     const win = fakeWindow();
     const { seen, options } = dismissals({

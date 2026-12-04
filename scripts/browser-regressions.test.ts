@@ -154,6 +154,55 @@ describe("failure reporting a CI reader can see", () => {
     expect(off).toBeLessThan(ci.indexOf("run: bun run test:webkit:all"));
   });
 
+  // The windows-latest image has client-area animation off and a 1024x768
+  // screen. WebView2 matched prefers-reduced-motion, so every exit and outro
+  // check saw "0 animate calls", and the 1400x1000 window was shrunk to fit,
+  // so every check written for that viewport measured the wrong layout. The
+  // native runner refuses either host with the reason, and e2e-desktop.yml
+  // fixes both before the WebView2 step.
+  it("never measures a WebView2 host that reduces motion or cannot hold the window", () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const runner = readFileSync(path.join(here, "..", "src-tauri", "examples", "webview_regressions.rs"), "utf8");
+    expect(runner).toContain('matchMedia("(prefers-reduced-motion: reduce)").matches');
+    expect(runner).toMatch(/with_initialization_script_for_main_only\(HOST_PROBE, true\)\s*\.with_ipc_handler/);
+    expect(runner).toContain("LogicalSize::new(VIEWPORT.0, VIEWPORT.1)");
+    const ci = readFileSync(path.join(here, "..", ".github", "workflows", "e2e-desktop.yml"), "utf8");
+    const native = ci.indexOf("- name: Native WebView2 UI Regressions");
+    const animation = ci.indexOf("SystemParametersInfo(0x1043, 0, [IntPtr]1, 3)");
+    const screen = ci.indexOf("Set-DisplayResolution -Width 1920 -Height 1080 -Force");
+    expect(native).toBeGreaterThan(-1);
+    expect(animation).toBeGreaterThan(-1);
+    expect(screen).toBeGreaterThan(-1);
+    expect(animation).toBeLessThan(native);
+    expect(screen).toBeLessThan(native);
+  });
+
+  // waitFor returns quietly at its deadline, so a G5b that gave up said only
+  // "did not narrow". Run 47274061351 failed there once on WebView2 with no way to
+  // tell a stale menu from a slow filter from an extra matching card.
+  it("says what the terminal pill showed when the G5b sidebar search did not narrow", () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const page = readFileSync(path.join(here, "..", "harness", "terminal.html"), "utf8");
+    const at = page.indexOf("G5b: sidebar search did not narrow to matching agent session");
+    expect(at).toBeGreaterThan(-1);
+    const message = page.slice(at, at + 200);
+    expect(message).toContain("JSON.stringify(where)");
+    const state = page.slice(page.lastIndexOf("const describeCards", at), at);
+    // popover.ts dismisses the menu on an outside scroll or any resize, and TerminalPill on focus loss,
+    // so the recorder has to be listening for those from before the search box is focused.
+    const recorder = page.slice(page.indexOf("const pillEvents = []"), at);
+    for (const type of ['"scroll"', '"resize"', '"blur"', '"focusout"']) expect(recorder).toContain(type);
+    expect(recorder.indexOf("addEventListener")).toBeLessThan(recorder.indexOf("pillSearch.focus()"));
+    // The dismissal came at a different step on different runs (the search, then Shift+Enter), so the
+    // recorder spans all of G5b and the Shift+Enter failure reads it too.
+    const launch = page.slice(page.indexOf("G5b: expected claude launch on Shift+Enter") - 400, page.indexOf("G5b: expected claude launch on Shift+Enter"));
+    expect(launch).toContain("events: pillEvents");
+    expect(page.indexOf('markPill("before Shift+Enter")')).toBeGreaterThan(at);
+    for (const field of ["menuShown", "menusInDom", "menuConnected", "liveMenuIsCapturedMenu", "searchConnected", "searchValue", "liveSearchValue", "cards", "liveCards", "hasFocus", "events"]) {
+      expect(state).toContain(field);
+    }
+  });
+
   // WebKit matches :focus only in a key window; on the runner a window that is
   // never activated never becomes key, so the focus-edge check in tab-switch
   // saw the resting edge. CI lets the runner take focus; a local run does not.

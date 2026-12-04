@@ -2547,6 +2547,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           tabs()[0].click(); await wait(250);
           root.style.maxWidth = "1300px"; await wait(360);
           let mark = resizeLog.length;
+          // The grid the PTY held at the start of the gesture, and the screen that drew it.
+          // The settled tell is checked against these, not a fixed column count: a cell is
+          // 6 px in Consolas on Windows and wider on macOS, so a count tuned on one is
+          // wrong on the other.
+          const startPanel = shownPanels()[0];
+          const startScreen = boxOf(startPanel).querySelector(".xterm-screen").offsetWidth;
           const started = performance.now();
           let frames = 0;
           for (let x = 1300; x >= 700; x -= 12) {
@@ -2558,7 +2564,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await wait(300);
           const told = since(mark);
           check(`a window live-resize tells no PTY while it is moving (${during} resizes in ${frames} frames, ${Math.round(performance.now() - started)} ms)`, () => during === 0);
-          check(`and tells the visible session once, after it settles (${JSON.stringify(told)})`, () => told.length === 1 && told[0].cols < 100);
+          const settledScreen = boxOf(shownPanels()[0]).querySelector(".xterm-screen").offsetWidth;
+          const startCols = told.length ? resizeLog.slice(0, mark).filter((row) => row.id === told[0].id).at(-1)?.cols : undefined;
+          const expectedCols = startCols && startScreen ? startCols * settledScreen / startScreen : NaN;
+          check(`and tells the visible session once, after it settles, at the settled width (${JSON.stringify(told)}; ${startCols} cols on a ${startScreen}px screen at the start, so ${expectedCols.toFixed(1)} on the settled ${settledScreen}px)`, () => told.length === 1 && Math.abs(told[0].cols - expectedCols) <= 1.5);
           const box = boxOf(shownPanels()[0]), screen = box.querySelector(".xterm-screen");
           check(`the last width of the live-resize is fitted at its end (gap ${(box.clientWidth - screen.offsetWidth).toFixed(1)} px)`, () => box.clientWidth - screen.offsetWidth < 30);
           restoreRoot(); await wait(360);
@@ -4028,9 +4037,24 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               if (!(pillSearch instanceof HTMLInputElement)) {
                 throw new Error("G5b: missing terminal-pill-search input");
               }
+              // What dismissed the menu, if something does: popover.ts closes it on any scroll outside it
+              // or any resize, pinned by focus or not, and TerminalPill hides it on focus loss.
+              const pillEvents = [];
+              const pillEventsAt = Date.now();
+              const describeTarget = (target) => (target instanceof Element ? `${target.tagName.toLowerCase()}${target.getAttribute("data-testid") ? `[${target.getAttribute("data-testid")}]` : target.className ? `.${String(target.className.baseVal ?? target.className).split(" ")[0]}` : ""}` : target === window ? "window" : target === document ? "document" : String(target));
+              const recordPillEvent = (event) => {
+                if (pillEvents.length < 30) pillEvents.push(`+${Date.now() - pillEventsAt}ms ${event.type} ${describeTarget(event.target)}`);
+              };
+              // Step markers, so an event reads as "dismissed between these two steps".
+              const markPill = (step) => { if (pillEvents.length < 30) pillEvents.push(`+${Date.now() - pillEventsAt}ms step:${step} menu=${visible('[data-testid="terminal-pill-menu"]').length}`); };
+              const pillEventTypes = ["scroll", "resize", "blur", "focusout", "visibilitychange", "pointerdown"];
+              for (const type of pillEventTypes) window.addEventListener(type, recordPillEvent, true);
+              document.addEventListener("visibilitychange", recordPillEvent, true);
               pillSearch.focus();
+              markPill("focused");
               pillMenu?.dispatchEvent(new PointerEvent("pointerleave", { bubbles: true }));
               await wait(300);
+              markPill("after pointerleave");
               if (visible('[data-testid="terminal-pill-menu"]').length === 0) {
                 throw new Error("G5b: hover menu closed on pointerleave while search input was focused");
               }
@@ -4042,8 +4066,28 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               await waitFor(() => pillMenu?.querySelectorAll('[data-testid="terminal-pill-session"]').length === 1);
               const matchedCard = pillMenu?.querySelector('[data-testid="terminal-pill-session"]');
               if (!matchedCard?.textContent?.includes("Improve sidebar navigation")) {
-                throw new Error("G5b: sidebar search did not narrow to matching agent session");
+                // waitFor returns quietly at its deadline, so say what was on screen when it gave up:
+                // the cards still listed, whether the menu and input we typed into are still the ones on the page.
+                const describeCards = (menu) => [...(menu?.querySelectorAll('[data-testid="terminal-pill-session"]') ?? [])].map((c) => `${c.querySelector('[data-testid="terminal-pill-session-checkout"]')?.textContent?.trim() ?? "?"}|${c.querySelector('[data-testid="terminal-pill-session-title"]')?.textContent?.replace(/^Switch to\s*/, "").trim() ?? "?"}`);
+                const liveMenu = visible('[data-testid="terminal-pill-menu"]')[0] ?? null;
+                const active = document.activeElement;
+                const where = {
+                  menuShown: visible('[data-testid="terminal-pill-menu"]').length,
+                  menusInDom: document.querySelectorAll('[data-testid="terminal-pill-menu"]').length,
+                  menuConnected: pillMenu?.isConnected ?? null,
+                  liveMenuIsCapturedMenu: liveMenu === pillMenu,
+                  searchConnected: pillSearch.isConnected,
+                  searchValue: pillSearch.value,
+                  liveSearchValue: liveMenu?.querySelector('[data-testid="terminal-pill-search"]')?.value ?? null,
+                  active: active ? `${active.tagName.toLowerCase()}${active.getAttribute("data-testid") ? `[${active.getAttribute("data-testid")}]` : ""}` : null,
+                  cards: describeCards(pillMenu),
+                  liveCards: liveMenu === pillMenu ? null : describeCards(liveMenu),
+                  hasFocus: document.hasFocus(),
+                  events: pillEvents,
+                };
+                throw new Error(`G5b: sidebar search did not narrow to matching agent session (${JSON.stringify(where)})`);
               }
+              markPill("narrowed");
               if (!matchedCard?.querySelector("mark")?.textContent?.toLowerCase().includes("sidebar")) {
                 throw new Error(`G5b: expected highlighted <mark> for sidebar match, got ${matchedCard?.innerHTML}`);
               }
@@ -4051,12 +4095,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               await waitFor(() => pillMenu?.querySelector('[data-testid="terminal-pill-empty"]'));
               pillSearch.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
               await waitFor(() => pillSearch.value === "" && visible('[data-testid="terminal-pill-menu"]').length > 0);
+              markPill("after Escape");
               // Shift+Enter launches a new Claude session directly even while matching Claude sessions are listed above it.
               setPillSearch("claude");
               await waitFor(() =>
                 (pillMenu?.querySelectorAll('[data-testid="terminal-pill-session"]').length ?? 0) >= 2 &&
                 pillMenu?.querySelector('[data-testid="terminal-pill-launch"]')?.textContent?.includes("New Claude session")
               );
+              markPill("before Shift+Enter");
               let capturedLaunch = null;
               const unsubLaunch = terminalLaunchRequests.subscribe((req) => {
                 if (!req) return;
@@ -4073,8 +4119,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 unsubLaunch();
               }
               if (capturedLaunch?.launcher !== "claude") {
-                throw new Error(`G5b: expected claude launch on Shift+Enter, got ${JSON.stringify(capturedLaunch)}`);
+                // waitFor returns quietly at its deadline, so say what was on screen when it gave up.
+                let pending = null;
+                terminalLaunchRequests.subscribe((req) => { pending = req ? { repoPath: req.repoPath, launcher: req.launcher } : null; })();
+                const active = document.activeElement;
+                const where = { menuShown: visible('[data-testid="terminal-pill-menu"]').length, searchConnected: pillSearch.isConnected, searchValue: pillSearch.value, active: active ? `${active.tagName.toLowerCase()}${active.getAttribute("data-testid") ? `[${active.getAttribute("data-testid")}]` : ""}` : null, launchRow: pillMenu?.querySelector('[data-testid="terminal-pill-launch"]')?.textContent?.trim() ?? null, pendingRequest: pending, hasFocus: document.hasFocus(), events: pillEvents };
+                throw new Error(`G5b: expected claude launch on Shift+Enter, got ${JSON.stringify(capturedLaunch)} (${JSON.stringify(where)})`);
               }
+              for (const type of pillEventTypes) window.removeEventListener(type, recordPillEvent, true);
+              document.removeEventListener("visibilitychange", recordPillEvent, true);
               check("G5b: TerminalPill hover search pins on focus, highlights filtered agents, offers quick-start pills, clears on Esc, and launches via Shift+Enter", () => true);
             } finally {
               await unmountComp(mountedPill);
@@ -4866,6 +4919,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           appRoot = document.querySelector(".h-screen");
           rootStyle = { maxWidth: appRoot.style.maxWidth, width: appRoot.style.width };
           appRoot.style.maxWidth = ""; appRoot.style.width = "";
+          // One pixel short of the window, so the layout-event check below has room to grow into.
+          const roomyWidth = appRoot.clientWidth - 1;
+          appRoot.style.maxWidth = `${roomyWidth}px`;
           await adoptDetachedSessions();
           await repoStore.openRepo(REPO);
           repoStore.setTerminalOpen(true);
@@ -4877,13 +4933,26 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const parentCalls = () => splitHintCalls.filter((c) => c.id === PARENT);
           await until(() => parentCalls().filter((c) => !c.known).length >= 2, 6000);
           await wait(2500);
-          // Layout events that leave the grids as they were (a pixel of width) must not send a refused session again.
-          appRoot.style.maxWidth = `${appRoot.clientWidth - 1}px`;
+          // Layout events that leave the grids as they were must not send a refused session again.
+          // The fit reads its box through parseInt, so a move that keeps every pane's box inside the
+          // same whole pixel changes no grid, whatever the cell. A whole pixel is not safe: at 6 px
+          // Consolas cells on Windows one pixel narrower dropped every pane from 108 to 107 columns,
+          // a real layout change the app is right to send. So the page grows by half of what is left
+          // of the pixel every pane's box already sits in (the setup took one pixel off to make room).
+          const screens = () => visible(".xterm-screen").map((s) => s.offsetWidth).join(",");
+          const gridBefore = screens();
+          const hosts = () => visible(".xterm-screen").map((s) => s.closest(".xterm").parentElement.getBoundingClientRect().width.toFixed(3)).join(",");
+          const hostsBefore = hosts();
+          const headroom = Math.min(...visible(".xterm-screen").map((s) => { const w = s.closest(".xterm").parentElement.getBoundingClientRect().width; return 1 - (w - Math.floor(w)); }));
+          const grow = headroom / 2;
+          appRoot.style.maxWidth = `${roomyWidth + grow}px`;
           await wait(600);
-          appRoot.style.maxWidth = "";
+          const gridDuring = screens();
+          const hostsDuring = hosts();
+          appRoot.style.maxWidth = `${roomyWidth}px`;
           await wait(600);
           const [firstRefused, secondRefused] = parentCalls();
-          check("a refused report is sent again once, on a timer, and then waits: no resend per layout event", () => parentCalls().length === 2 && firstRefused && secondRefused && !firstRefused.known && !secondRefused.known && JSON.stringify(firstRefused.grids) === JSON.stringify(secondRefused.grids) && secondRefused.t - firstRefused.t >= 900, () => JSON.stringify(parentCalls().slice(0, 6)));
+          check(`a refused report is sent again once, on a timer, and then waits: no resend per layout event (the page grew ${grow.toFixed(3)} px: boxes ${hostsBefore} -> ${hostsDuring}, screens ${gridBefore} -> ${gridDuring})`, () => grow >= 1 / 64 && hostsDuring !== hostsBefore && gridDuring === gridBefore && parentCalls().length === 2 && firstRefused && secondRefused && !firstRefused.known && !secondRefused.known && JSON.stringify(firstRefused.grids) === JSON.stringify(secondRefused.grids) && secondRefused.t - firstRefused.t >= 900, () => JSON.stringify(parentCalls().slice(0, 6)));
           // A changed layout is a new key and is sent: narrow the page, then give it back.
           appRoot.style.maxWidth = `${Math.max(600, appRoot.clientWidth - 240)}px`;
           await wait(600);

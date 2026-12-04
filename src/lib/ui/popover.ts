@@ -203,6 +203,21 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   const fire = (reason: DismissReason) => config.onDismiss?.(reason);
 
   /**
+   * A text field inside the panel has focus. Scroll and resize are passive:
+   * nothing the reader did, and a menu they are typing into is not one they
+   * are leaving. Closing it on one took the field and the typed text with it.
+   * Pointer, context menu and Escape are the reader's own act and still close.
+   * Duck-typed like the rest of this file, so it runs where `document` is a stub.
+   */
+  const isTyping = (): boolean => {
+    const active = typeof document === "undefined" ? null : (document.activeElement as unknown);
+    if (!isNodeLike(active) || !node.contains(active)) return false;
+    const field = active as { tagName?: string; type?: string; isContentEditable?: boolean };
+    if (field.isContentEditable === true || field.tagName === "TEXTAREA") return true;
+    return field.tagName === "INPUT" && !/^(checkbox|radio|button|submit|reset|image|file|range|color)$/i.test(field.type ?? "text");
+  };
+
+  /**
    * Inside by the site's own selector when it named one — that is how a
    * trigger outside the panel's subtree still counts as inside — and by
    * plain containment otherwise.
@@ -229,10 +244,14 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
    */
   const onScroll = (event: Event) => {
     if (isNodeLike(event.target) && node.contains(event.target)) return;
+    if (isTyping()) return;
     fire("scroll");
   };
 
-  const onResize = () => fire("resize");
+  const onResize = () => {
+    if (isTyping()) return;
+    fire("resize");
+  };
 
   const onKey = (event: KeyboardEvent) => {
     if (event.key !== "Escape") return;

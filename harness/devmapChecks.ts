@@ -183,6 +183,17 @@ export async function runDevmapChecks(
   await click('input[aria-label="Hide notes & Markdown"]');
   setLoad({...notes,path:"/fixture/notes-other"}); await settle();
   // The scope change closes the popover; reopen it so the box is read, not absent.
+  // Wait for the close itself, not a count of frames. The switch is applied a few
+  // frames later on a slow host (a WebView2 CI runner), and until then the popover
+  // still open is the old one, whose box is still ticked.
+  {
+    const end = performance.now() + 2000;
+    const closed = () => document.querySelector('[data-testid="map-filters-toggle"]')?.getAttribute("aria-expanded") === "false" && !document.querySelector(".map-filters");
+    while (!closed()) {
+      if (performance.now() > end) throw new Error("the repository switch did not close the Filters popover within 2 s");
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    }
+  }
   await openFilters();
   check("a repository switch resets the notes filter", () => document.querySelector<HTMLInputElement>('input[aria-label="Hide notes & Markdown"]')?.checked === false);
   setLoad({available: true, kind: "code_graph", payload: JSON.parse('{"nodes":[null,{"id":"a","name":12,"language":{}},{"id":"b","name":"B"},{"id":"bad"},{"id":"bad"}],"links":[null,{"source":"a","target":"b"},{"source":"bad","target":"b"}]}')});

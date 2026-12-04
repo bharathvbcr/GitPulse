@@ -197,13 +197,25 @@ if(params.has("check")) {
     // ellipsis, which is the ordinary way line two degrades.
     const busy = lines(navRow)[1];
     const authorEl = [...busy.querySelectorAll("span")].find(el => el.title.startsWith("Last commit by"));
-    check("at 320px line two fits by shortening the author, not by clipping",
+    // A narrower face (Segoe UI on Windows) leaves room at 320px and the author
+    // never has to give way. So take away the room this font left, plus half
+    // the author, and check the line degrades through the author's ellipsis.
+    const sidebarEl = document.getElementById("sidebar");
+    const authorRoom = () => {
+      if (authorEl.scrollWidth > authorEl.clientWidth) return 0;
+      const gap = parseFloat(getComputedStyle(busy).columnGap) || 0;
+      const used = [...busy.children].reduce((n, c) => n + c.getBoundingClientRect().width, 0) + gap * (busy.children.length - 1);
+      return Math.ceil(Math.max(0, busy.clientWidth - used) + authorEl.scrollWidth / 2);
+    };
+    const squeeze = authorRoom();
+    if (squeeze) sidebarEl.style.width = `${sidebarEl.getBoundingClientRect().width - squeeze}px`;
+    check(`at 320px${squeeze ? ` less the ${squeeze}px this font left` : ""} line two fits by shortening the author, not by clipping (line ${busy.scrollWidth}/${busy.clientWidth}px, author ${authorEl.scrollWidth}/${authorEl.clientWidth}px in ${getComputedStyle(authorEl).fontFamily.split(",")[0]})`,
       busy.scrollWidth <= busy.clientWidth && authorEl.scrollWidth > authorEl.clientWidth);
+    sidebarEl.style.width = "";
     // Clipping is the last resort and it must cost the attribution first,
     // never a count — a half-drawn "+27" reads as a smaller number. Line two
     // has the full row now, so this fixture only overflows on a narrower
     // sidebar: measure there, then put the 320px stage back.
-    const sidebarEl = document.getElementById("sidebar");
     sidebarEl.style.width = "280px";
     const paintedWidth = (el,line) => {
       const b = el.getBoundingClientRect(), edge = line.getBoundingClientRect().right;

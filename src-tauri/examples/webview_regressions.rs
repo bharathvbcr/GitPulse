@@ -110,6 +110,61 @@ fn validate_deadline(raw: Option<&str>) -> Result<f64, String> {
     Ok(secs)
 }
 
+/// The window the checks are written for, in CSS pixels.
+const VIEWPORT: (f64, f64) = (1400.0, 1000.0);
+
+/// Reports, from inside the page, what the checks depend on but cannot set:
+/// whether the engine asks for reduced motion, and the viewport it got.
+const HOST_PROBE: &str = r#"(() => {
+  const report = () => window.ipc.postMessage(JSON.stringify({
+    kind: "gp-host-probe",
+    reduce: matchMedia("(prefers-reduced-motion: reduce)").matches,
+    width: innerWidth,
+    height: innerHeight,
+  }));
+  if (document.readyState === "complete") requestAnimationFrame(report);
+  else addEventListener("load", () => requestAnimationFrame(report), { once: true });
+})();"#;
+
+/// Why this host cannot run the checks, or `None` when it can.
+///
+/// A host with reduced motion on makes the engine match
+/// `prefers-reduced-motion: reduce`. The app then draws no transitions, so
+/// every check that measures one fails with "0 animate calls". A screen
+/// smaller than the window makes the OS shrink the window, so every check
+/// written for a 1400px or 1000px viewport measures the wrong layout. In both
+/// cases the run says nothing about the product. So the runner refuses the
+/// host and says why, instead of reporting those as failures. The windows-latest
+/// image has both problems: client-area animation off and a 1024x768 screen.
+/// e2e-desktop.yml fixes both before the WebView2 step.
+fn host_refusal(probe: &str, engine: &str) -> Option<String> {
+    let value: serde_json::Value = match serde_json::from_str(probe) {
+        Ok(value) => value,
+        Err(_) => return None,
+    };
+    if value.get("kind").and_then(serde_json::Value::as_str) != Some("gp-host-probe") {
+        return None;
+    }
+    if value.get("reduce").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Some(format!(
+            "This host asks for reduced motion, so {engine} reports prefers-reduced-motion: reduce and the pages animate nothing to measure. \
+             Turn animation back on (Windows: Settings > Accessibility > Visual effects > Animation effects, which is SPI_SETCLIENTAREAANIMATION; \
+             GNOME: org.gnome.desktop.interface enable-animations) to run the native regressions."
+        ));
+    }
+    let width = value.get("width").and_then(serde_json::Value::as_f64);
+    let height = value.get("height").and_then(serde_json::Value::as_f64);
+    match (width, height) {
+        (Some(w), Some(h)) if w + 0.5 < VIEWPORT.0 || h + 0.5 < VIEWPORT.1 => Some(format!(
+            "The {engine} viewport is {w}x{h}, smaller than the {}x{} window the checks are written for. The screen is too small to hold it \
+             (the windows-latest image starts at 1024x768). Give the display at least 1920x1080 to run the native regressions.",
+            VIEWPORT.0, VIEWPORT.1
+        )),
+        (Some(_), Some(_)) => None,
+        _ => Some(format!("{engine} reported its host without a viewport size: {probe}")),
+    }
+}
+
 fn engine_label() -> &'static str {
     #[cfg(target_os = "linux")]
     {
@@ -216,7 +271,7 @@ fn main() {
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title("GitPulse native webview regression test")
-        .with_inner_size(LogicalSize::new(1400.0, 1000.0))
+        .with_inner_size(LogicalSize::new(VIEWPORT.0, VIEWPORT.1))
         .with_focused(take_focus)
         .build(&event_loop)
         .unwrap_or_else(|error| {
@@ -229,7 +284,16 @@ fn main() {
     let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(url)
         .with_focused(take_focus)
-        .with_incognito(true);
+        .with_incognito(true)
+        .with_initialization_script_for_main_only(HOST_PROBE, true)
+        .with_ipc_handler(|request| {
+            // On stderr, so a run that passed shows the probe ran rather than never arrived.
+            eprintln!("host probe: {}", request.body());
+            if let Some(reason) = host_refusal(request.body(), engine_label()) {
+                eprintln!("{reason}");
+                process::exit(3);
+            }
+        });
 
     #[cfg(target_os = "windows")]
     {
@@ -288,4 +352,61 @@ fn main() {
             *control_flow = ControlFlow::Exit;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_refusal;
+
+    #[test]
+    fn a_host_that_reduces_motion_is_refused_with_the_reason() {
+        let why = host_refusal(
+            r#"{"kind":"gp-host-probe","reduce":true,"width":1400,"height":1000}"#,
+            "WebView2",
+        )
+        .unwrap();
+        assert!(why.contains("prefers-reduced-motion: reduce"), "{why}");
+    }
+
+    #[test]
+    fn a_viewport_the_screen_shrank_is_refused_with_its_size() {
+        let why = host_refusal(
+            r#"{"kind":"gp-host-probe","reduce":false,"width":1028,"height":737}"#,
+            "WebView2",
+        )
+        .unwrap();
+        assert!(why.contains("1028x737"), "{why}");
+    }
+
+    #[test]
+    fn a_full_viewport_with_motion_on_runs() {
+        assert_eq!(
+            host_refusal(
+                r#"{"kind":"gp-host-probe","reduce":false,"width":1400,"height":1000}"#,
+                "WebView2"
+            ),
+            None
+        );
+        assert_eq!(
+            host_refusal(
+                r#"{"kind":"gp-host-probe","reduce":false,"width":1400.4,"height":999.6}"#,
+                "WebView2"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_probe_with_no_size_is_refused_rather_than_trusted() {
+        assert!(host_refusal(r#"{"kind":"gp-host-probe","reduce":false}"#, "WebView2").is_some());
+    }
+
+    #[test]
+    fn messages_that_are_not_the_probe_are_ignored() {
+        assert_eq!(host_refusal("not json", "WebView2"), None);
+        assert_eq!(
+            host_refusal(r#"{"kind":"other","reduce":true}"#, "WebView2"),
+            None
+        );
+    }
 }
