@@ -205,7 +205,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   teardown have landed, naming the character. Use paths relative to the hook's
   working directory (the repository root for `post_merge`) and `echo x> file`
   instead of `type nul > C:\...`. The gate's model of `cmd` is to be extended
-  in a DevCouncil issue (link pending).
+  in a DevCouncil issue #71 (https://github.com/bharathvbcr/DevCouncil/issues/71).
 
 - **The app's name is Waylode.** The window title, in-app text, README and
   docs use it. The binaries are `waylode`, `waylode-mcp`, `waylode-hook`,

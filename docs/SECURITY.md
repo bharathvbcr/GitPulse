@@ -744,7 +744,7 @@ flowchart TD
   expansions and built-ins it does not model (`type`, `set`, `start`). Use
   paths relative to the hook's working directory (the repository root for
   `post_merge`) and `echo x> file` instead of `type nul > C:\...`. Tracked in a
-  DevCouncil issue (link pending).
+  DevCouncil issue #71 (https://github.com/bharathvbcr/DevCouncil/issues/71).
 - Hooks are bounded: each command has a 15-minute wall-clock deadline, keeps at
   most 1 MiB of its output, and has its whole process tree killed at the
   deadline, so a hung hook cannot hang worktree creation. The deadline limits
