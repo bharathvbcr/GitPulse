@@ -128,6 +128,12 @@ export function ControlPlaneProvider({
   }, []);
 
   // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve)
+  //
+  // No setNotificationHandler on purpose: since expo-notifications 58 an approval
+  // that arrives while the app is open is presented (banner, list, sound) instead
+  // of being dropped. Approvals expire within minutes, Android's
+  // WaylodeMessagingService already posts them in the foreground, and the banner
+  // carries the same Deny-only categories as the lock screen.
   useEffect(() => {
     assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
     let subRemove: (() => void) | undefined;
