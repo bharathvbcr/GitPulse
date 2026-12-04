@@ -22,8 +22,18 @@ import {
   type Violation,
 } from "./design-lint.mjs";
 
-/** The strict gate over the whole tree (see "passes the strict gate on this tree"). */
-const STRICT_TREE_SCAN_MS = wallClockBudget(15_000);
+/**
+ * Linting the whole committed tree is the one heavy thing these tests do, and
+ * two of them do it: "passes the strict gate on this tree" and the baseline's
+ * fresh run. Measured per test: about 1.3 s on an ordinary run, 1.8-3.3 s on
+ * the CI runners, 5.3 s once under coverage on CI. On a Windows laptop
+ * (i7-12700H, 2026-12-04) a warm run took 7.1-11.3 s over four runs, and an
+ * earlier measurement of the first lint in a freshly created worktree took
+ * 20.9 s; vitest's flat 5 s default failed the baseline test there 4 runs in 4.
+ * Both tests share this budget, which covers that first read, scaled under
+ * coverage like every other wall-clock limit (`wallClock.ts`).
+ */
+const WHOLE_TREE_LINT_MS = wallClockBudget(30_000);
 
 const FIXTURES = fileURLToPath(new URL("./fixtures/design-lint/", import.meta.url));
 
@@ -901,15 +911,6 @@ describe("design-lint gate (--strict) against a scratch repository", () => {
   });
 });
 
-/**
- * Linting the whole committed tree is the one heavy thing these tests do:
- * about 1.3 s on an ordinary run, 2.3-2.5 s under v8 coverage on an idle
- * host, and past vitest's default 5 s on a loaded coverage runner. The
- * ordinary-run limit stays the default 5 s; a coverage run scales it the
- * way every other wall-clock limit does (`wallClock.ts`).
- */
-const WHOLE_TREE_LINT_MS = wallClockBudget(5_000);
-
 describe("the committed gate config", () => {
   const repoRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
   const configFile = path.join(repoRoot, "scripts", "design-lint.config.json");
@@ -936,9 +937,7 @@ describe("the committed gate config", () => {
     ]);
   });
 
-  // Lints every file in the tree: 1.8-3.3 s on the CI runners, 5.3 s once under
-  // coverage instrumentation, which vitest's flat 5 s default called a failure.
-  // The budget is the scan's, scaled under coverage like every wall-clock limit.
+  // Lints every file in the tree; see WHOLE_TREE_LINT_MS for the measured times.
   it("passes the strict gate on this tree", () => {
     const logs: string[] = [];
     const spy = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void logs.push(a.join(" ")));
@@ -948,7 +947,7 @@ describe("the committed gate config", () => {
       spy.mockRestore();
     }
     expect(logs.join("\n")).toContain("allowed (");
-  }, STRICT_TREE_SCAN_MS);
+  }, WHOLE_TREE_LINT_MS);
 });
 
 describe("the committed baseline", () => {
