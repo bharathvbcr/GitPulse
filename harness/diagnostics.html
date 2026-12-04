@@ -2,6 +2,7 @@
 <html><head><meta charset="utf-8"><title>GitPulse diagnostics stress</title>
 <style>body{font:14px system-ui;background:#141821;color:#dae2ef}#app{height:700px;width:1200px;overflow:auto}button,input{margin:4px}#result{white-space:pre-wrap}</style></head>
 <body><pre id="result">Running…</pre><div id="app"></div>
+<script src="./hostOverrides.js"></script>
 <script>
   (() => {
     let finished = false;
@@ -143,10 +144,9 @@
     await click("Refresh index");
     check("build failure remains visible after status reload",target.textContent.includes("BUILD-FAILURE-DETAIL"),`refresh calls ${calls.get("cmd_devmap_refresh")??0}; button disabled=${refreshButton()?.disabled} title=${JSON.stringify(refreshButton()?.title)}; ${describeForeground()}; text: ${target.textContent.slice(-300)}`);
     const copiedLogs = [];
-    const clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     const originalExecCommand = document.execCommand;
     try {
-      Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{copiedLogs.push(text);}}});
+      window.__gpStubs.set("clipboard",{writeText:async text=>{copiedLogs.push(text);}});
       fixture.cmd_diagnostic_log_tail = () => ["now INFO [devmap] native build failure", "now INFO [git] unrelated git log"];
       await click("Copy code map logs");
       check("map copies native logs and retained failure context",copiedLogs.at(-1)?.includes("native build failure")&&copiedLogs.at(-1)?.includes("BUILD-FAILURE-DETAIL")&&!copiedLogs.at(-1)?.includes("unrelated git log")&&target.textContent.includes("Code map logs copied."));
@@ -156,11 +156,11 @@
       await click("Copy code map logs");
       check("map logs remain copyable during a running build",copiedLogs.at(-1)?.includes('"building": true'));
       building.resolve({ok:false,binary:"/fixture/devmap",lookup:"test_override",stdout:"",stderr:"BUILD-FAILURE-DETAIL",exit_code:1,timed_out:false});await settle();
-      Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async()=>{throw Error("clipboard denied");}}});
+      window.__gpStubs.set("clipboard",{writeText:async()=>{throw Error("clipboard denied");}});
       document.execCommand=()=>false;
       await click("Copy code map logs");
       check("clipboard denial is visible without claiming success",target.textContent.includes("Couldn't copy the code map logs.")&&!target.textContent.includes("Code map logs copied."));
-      Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{copiedLogs.push(text);}}});
+      window.__gpStubs.set("clipboard",{writeText:async text=>{copiedLogs.push(text);}});
       fixture.cmd_diagnostic_log_tail = a => defer("copy-log",a);
       await click("Copy code map logs");
       const staleCopy = take("copy-log"), copiedBefore = copiedLogs.length;
@@ -173,7 +173,7 @@
       await click("Copy code map logs");
       check("map logs remain copyable when DevMap is unavailable",copiedLogs.at(-1)?.includes("DevMap missing"));
     } finally {
-      if(clipboardDescriptor)Object.defineProperty(navigator,"clipboard",clipboardDescriptor);else delete navigator.clipboard;
+      window.__gpStubs.clear("clipboard");
       document.execCommand=originalExecCommand;
       fixture.cmd_devmap_status=()=>({available:true,reason:null,status:null});
       fixture.cmd_diagnostic_log_tail=()=>[];

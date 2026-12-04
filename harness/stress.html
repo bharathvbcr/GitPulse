@@ -10,6 +10,7 @@
   </head>
   <body>
     <div id="app"></div>
+    <script src="./hostOverrides.js"></script>
     <script type="module">
       // rAF never fires while the pane is hidden.
       window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
@@ -25,9 +26,9 @@
       const DIRTY = Number(q.get("dirty") ?? 0);
 
       if (q.has("health-evidence")) {
-        Object.defineProperty(navigator, "clipboard", { value: {
+        window.__gpStubs.set("clipboard", {
           async writeText(text) { document.documentElement.setAttribute("data-gp-copied", text); },
-        } });
+        });
       }
 
       // `?css=1` loads the real stylesheet, for looking at a component rather

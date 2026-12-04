@@ -61,7 +61,7 @@ export async function runCoverageChecks(ctx) {
     await until(idle);
   };
   const copied = [];
-  const setClipboard = writeText => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const setClipboard = writeText => window.__gpStubs.set("clipboard", { writeText });
   const captureClipboard = () => setClipboard(async text => { copied.push(text); });
   const originalExec = document.execCommand;
   const resetKnobs = () => {

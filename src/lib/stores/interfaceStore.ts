@@ -428,6 +428,12 @@ export interface InterfacePrefs extends AppearancePrefs {
   checkForUpdates: boolean;
   /** Epoch ms of the last completed automatic check; 0 means never. */
   lastUpdateCheckAt: number;
+  /**
+   * Whether the next launch after a crash offers a crash report. On by
+   * default: the dialog only ever shows a local, editable preview, and nothing
+   * is sent until a send button is pressed.
+   */
+  offerCrashReports: boolean;
   /** Version whose update notice the user dismissed ("" means none). */
   dismissedUpdateVersion: string;
   /**
@@ -727,6 +733,7 @@ const DEFAULTS: InterfacePrefs = {
   seenCoachMarks: {},
   checkForUpdates: false,
   lastUpdateCheckAt: 0,
+  offerCrashReports: true,
   dismissedUpdateVersion: "",
   includeBetaUpdates: false,
   autoRunCoverage: false,
@@ -1007,6 +1014,8 @@ function readPrefs(): InterfacePrefs {
       // Anything other than an explicit `true` leaves the check off. A
       // corrupt or partially-written value must never opt a user in.
       checkForUpdates: parsed.checkForUpdates === true,
+      // The one opt-out here: only an explicit `false` turns the offer off.
+      offerCrashReports: parsed.offerCrashReports !== false,
       // Same rule: only an explicit `true` puts a user on the beta channel.
       includeBetaUpdates: parsed.includeBetaUpdates === true,
       // Same rule, and it matters more here: this one runs the repository's
@@ -1384,6 +1393,7 @@ function createInterfaceStore() {
       patch({ terminalDockHeight: clampTerminalDockHeight(px) }),
     setCommitPaneHeight: (px: number) =>
       patch({ commitPaneHeight: clampPaneHeight(px, COMMIT_PANE_BOUNDS) }),
+    setOfferCrashReports: (enabled: boolean) => patch({ offerCrashReports: enabled }),
     setCheckForUpdates: (enabled: boolean) =>
       // Turning the check off also clears the dismissal, so re-enabling it
       // later reports honestly instead of staying silent about a version

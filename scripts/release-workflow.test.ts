@@ -318,6 +318,18 @@ it("gives preflight headroom for the serial Rust suite and installs pinned devma
   expect(rustTests).toBeGreaterThan(installManvi);
 });
 
+it("never lets a manual dispatch write the Rust cache from a tagged commit it built", () => {
+  // A workflow_dispatch run belongs to the default branch's cache scope, so a cache saved
+  // while building an arbitrary tag would be restored by CI on main (CodeQL
+  // actions/cache-poisoning/poisonable-step). Only a tag push, scoped to its own ref, saves.
+  const steps = workflow.split("uses: Swatinem/rust-cache@").slice(1);
+  expect(steps.length).toBeGreaterThanOrEqual(2);
+  for (const step of steps) {
+    const block = step.split("\n      - name:")[0];
+    expect(block).toContain("save-if: ${{ github.event_name == 'push' }}");
+  }
+});
+
 it("verifies per-leg installer names, macOS app bundle integrity, release waylode-ptyd symbols, and preserves Rust cache on failure", () => {
   const prepare = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  release:"));
   const prepareTimeout = Number(/timeout-minutes:\s*(\d+)/.exec(prepare)?.[1]);

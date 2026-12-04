@@ -7,9 +7,9 @@
 //! from inside the child and go looking for it afterwards, which is what the
 //! `git` shim here is for.
 //!
-//! Unix only. Windows delivers no SIGTERM, and `src/procguard` says so rather
-//! than pretending otherwise — a test that silently passed there would be
-//! asserting nothing.
+//! Unix only: these send signals. Windows has no SIGTERM; what holds a child
+//! there is a Job Object per owned child, and `tests/procguard_jobs.rs` asserts
+//! that against real processes.
 #![cfg(unix)]
 
 // The hermetic test environment: a per-process home, git config and trust

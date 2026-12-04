@@ -1,10 +1,14 @@
 # Framework consumer ports and native lifecycle fixes
 
-Ten of these eleven crates carry the GitPulse port of Tauri's Linux GTK consumers;
-the eleventh is the patched `notify`.
-The application continues to use GTK3 and WebKitGTK 4.1. GTK, GLib, GDK and
-Soup come from published maintained releases; this directory contains their
-consumers whose upstream manifests still require GTK 0.18.
+These eight crates are the application's local copies of Tauri's native stack:
+`tauri`, `tauri-runtime` and `tauri-runtime-wry` (rebuilt from Tauri's Git tag),
+`wry`, `tao` and `muda` (crates.io archives), and `libappindicator-sys` and
+`notify`, which carry fixes of their own. Tauri 2.13 and the WRY, TAO, Muda and
+AppIndicator releases it requires are built on GTK 0.19 / GLib 0.22 upstream, so
+the GTK consumer ports this directory used to carry, and the `webkit2gtk`,
+`webkit2gtk-sys` and `libappindicator` ports, are retired. The application
+continues to use GTK3 and WebKitGTK 4.1. GTK, GLib, GDK and Soup come from
+published maintained releases.
 
 `PATCHES.json` records each upstream revision or crate archive SHA-256, the
 standalone manifest rewrites, the original and patched hashes of changed files,
@@ -35,44 +39,70 @@ not published upstream releases.
   retained but are not automatically run as part of GitPulse's suite. Remove
   this patch when a released notify includes the fixes and passes those probes.
 
-- Tauri, its runtime crates, TAO, Muda, WRY, WebKitGTK, and AppIndicator agree
-  on GTK 0.19 / GLib 0.22. WebKitGTK and WRY use Soup 0.9. JavaScriptCore comes
-  from crates.io: `javascriptcore-rs` 2.0.0 published the GLib 0.22 line, so its
-  two ports were retired and WebKitGTK and WRY require `2` instead of `=1.1`.
-- Removed GLib trait re-exports are imported from the prelude. WRY uses the
-  current `glib::clone!` syntax while retaining weak-reference semantics.
-- TAO's removed GLib channels use `async-channel` 2.5, already present in the
-  application graph. GTK callbacks remain on their owning main context.
-  Dispatch yields every 64 messages; dropping the event loop aborts its
-  receiver tasks and closes their channels. The previous unbounded,
-  nonblocking, ordered send contract is retained.
-- The ported Tauri crates are at the `tauri-v2.12.1` tag
-  (`30da1fd6e17de6107ecc850c95dfb16b5729f2dd`), on WRY 0.57.0 and Muda 0.20.0.
-  The five Tauri crates that need no GTK changes use the same revision. Keep the
-  npm `@tauri-apps/*` packages on the same major/minor as their crates: `tauri
-  build` refuses a mismatch, and `scripts/advisory-lockfile-contract.test.ts`
-  checks the pairs from both lockfiles. Cargo patches both the
-  registry and Git source so registry plugins share the same runtime types.
-- On macOS, TAO's application and window `sendEvent:` overrides use the
-  `C-unwind` ABI so native AppKit exceptions can reach AppKit's event handler.
-  `native_event_unwind` exercises both real callbacks with injected Objective-C
-  exceptions, normal forwarding, and subsequent dispatch. See
+- Tauri, its runtime crates, TAO, Muda, WRY, WebKitGTK 3 and AppIndicator 0.10
+  agree on GTK 0.19 / GLib 0.22 as published. WebKitGTK and WRY use Soup 0.9
+  and JavaScriptCore comes from crates.io (`javascriptcore-rs` 2.0.0), so the
+  graph holds one GLib (0.22.9), one GTK (0.19.0) and neither `proc-macro-error`
+  crate with no GTK port of our own. The upstream moves that retired the ports:
+  tao [c89d64c51](https://github.com/tauri-apps/tao/commit/c89d64c51) (GTK 0.19,
+  and with it `async-channel` in place of the removed GLib channels), wry
+  [86b11273c](https://github.com/tauri-apps/wry/commit/86b11273c), muda
+  [9aa867da3](https://github.com/tauri-apps/muda/commit/9aa867da3) and
+  libappindicator
+  [1fef6b3](https://github.com/tauri-apps/libappindicator-rs/commit/1fef6b3b8cb4eb1bb3fd287f897826eb397c3165).
+- TAO's Linux receivers keep two properties its bare `spawn_local` loops lack:
+  `main_context_channel::attach` yields to the main context every 64 messages,
+  and dropping the event loop aborts its receiver tasks, which closes their
+  channels while a window or portal thread still holds a sender. TAO's own
+  `async_channel` queues and senders are unchanged; only the three receivers
+  (device events, window requests, the portal theme signal) go through the
+  adapter. `src-tauri/tests/gtk_dispatch.rs` compiles that same file.
+- The ported Tauri crates are at the `tauri-v2.13.0` tag
+  (`9379ff12ec0d87b969bb3e845acc5e34f19f5b31`), on WRY 0.58.2, TAO 0.38.0 and
+  Muda 0.22.0. The five Tauri crates that need no changes use the same revision.
+  Keep the npm `@tauri-apps/*` packages on the same major/minor as their crates:
+  `tauri build` refuses a mismatch, and `scripts/advisory-lockfile-contract.test.ts`
+  checks the pairs from both lockfiles. Cargo patches both the registry and Git
+  source so registry plugins share the same runtime types.
+- `tauri`'s mock runtime returns `Error::WindowNotFound` from `gtk_window` and
+  `default_vbox` instead of `unimplemented!()`, because callers already treat an
+  error as "no GTK window" and the panic aborted every Linux mock app that built
+  a window with a menu.
+- WRY keeps its GTK lint allows (`#![allow(deprecated)]` in `webkitgtk/mod.rs` and
+  `synthetic_mouse_events.rs`, the two `check-cfg` entries in `Cargo.toml`), its
+  `wkwebview/download.rs` `unused_variables` allow (a release build sees `error`
+  unused), an `unused_imports` allow on the `NSObject` import in
+  `wkwebview/mod.rs` (only the `mac-proxy` feature and the debug inspector probe
+  name it, so a default release build warns), and the removal of the `wasm.wasm` example binary and the lines of
+  the example script that load it.
+- On macOS, TAO 0.38 declares `TaoApp` and `TaoWindow` with `define_class!`, and
+  its `sendEvent:` overrides let Objective-C exceptions unwind to AppKit's
+  handler: tao
+  [8423382b6](https://github.com/tauri-apps/tao/commit/8423382b6) ("let
+  Objective-C exceptions unwind through ObjC callbacks") is the upstream form of
+  the `C-unwind` patch this directory carried, so that patch is retired.
+  `native_event_unwind` still exercises both real callbacks with injected
+  Objective-C exceptions and passes against the unpatched sources. See
   [DIAGNOSTICS_HARDENING.md](https://github.com/bharathvbcr/GitPulse/blob/16483b7de2b5c74003c7e7af046f7142ece7699b/docs/archive/DIAGNOSTICS_HARDENING.md)
   (archived at commit 16483b7d) for the crash evidence and limits.
-- The macOS platform modules of WRY and TAO carry the same scoped lint
-  allows the GTK consumers already had. Muda 0.20 adopted the current bindings
-  and builds without warnings in both profiles, so its allow was retired with
-  the 0.20 update. Current `objc2-app-kit` marks safe what
-  these revisions wrap in `unsafe`, and deprecates constants they still name;
-  neither is a defect, and neither can be "fixed" without changing behaviour,
-  because `NSFilenamesPboardType` and the `NS*KeyMask` constants are the
-  drag-and-drop and modifier contracts the code implements. TAO's macOS module
-  also allows `dead_code`, which is upstream's own API surface rather than
-  anything this consumer left behind. The allows sit at the Apple-gated module
-  roots, so no Linux or Windows lint is suppressed, and the two imports that no
-  cfg uses at all were deleted rather than allowed. Removing the `unsafe`
-  blocks instead would pin the port to one bindings version; retire the allows
-  when a published WRY and TAO adopt the current bindings.
+- TAO's macOS module still allows `deprecated` and `dead_code` at the Apple-gated
+  module root: current `objc2-app-kit` deprecates `NSKeyUp`,
+  `NSWindowFullScreenButton` and `NSFilenamesPboardType`, which are the
+  keyboard and drag-and-drop contracts the code implements, and the badge
+  setters, `util::yes` and the icon field are upstream's own API surface. The
+  `unused_unsafe` allows and WRY's macOS allows were retired with 0.38 / 0.58:
+  both build without warnings in debug and release without them. Retire the
+  remaining allow when a published TAO adopts the current bindings.
+
+- Tauri's Android library (`tauri/mobile/android/build.gradle.kts`) moves
+  `jackson-databind` and `jackson-datatype-json-org` from 2.15.3 to 2.18.12,
+  the newest release of the 2.18 line. 2.15.3 is affected by GitHub advisories
+  GHSA-cxp5-3px4-pw24, GHSA-wv8q-qhhj-9h54, GHSA-q4xh-88c3-wmh7,
+  GHSA-rmj7-2vxq-3g9f and GHSA-j3rv-43j4-c7qm (high) and seven moderate ones,
+  all fixed by 2.18.11; upstream `dev` still pins 2.15.3. Dependency audits do
+  not read Gradle files, so this was checked by hand against the advisory
+  database. Waylode ships no Tauri Android build today; the library is only
+  compiled when one is made. Retire this change when upstream moves past it.
 
 The GTK bindings require Rust 1.92 or later. No new native system library is
 required by this migration. Ubuntu 22.04 is the native build baseline under

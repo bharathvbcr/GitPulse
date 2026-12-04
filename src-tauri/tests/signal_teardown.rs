@@ -37,6 +37,7 @@ fn child_role(dir: PathBuf) -> ! {
     let (mut sleeper, registration) = procguard::spawn(
         Command::new("sleep").arg("300").stdin(Stdio::null()),
         "sleeper",
+        procguard::Ownership::Owned,
     )
     .expect("spawn");
     let pid = sleeper.id();

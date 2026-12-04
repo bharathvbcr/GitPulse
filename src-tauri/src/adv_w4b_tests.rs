@@ -198,7 +198,12 @@ fn adv_w4b_every_hook_errno_round_trips_as_a_band_refusal() {
         let mut cmd = Command::new("/usr/bin/true");
         cmd.stdin(Stdio::null()).stdout(Stdio::null());
         let error = with_band_hook(hook_failing_with_the_chosen_errno, || {
-            spawn_background(&mut cmd, "adv-w4b-errno").err()
+            spawn_background(
+                &mut cmd,
+                "adv-w4b-errno",
+                crate::procguard::Ownership::Owned,
+            )
+            .err()
         });
         let expected = format!(
             "could not enter the background band: {}",
@@ -246,7 +251,8 @@ fn adv_w4b_real_spawn_errors_are_never_band_refusals() {
     ];
     for (name, mut cmd, errno) in cases {
         cmd.stdin(Stdio::null()).stdout(Stdio::null());
-        let Err(error) = spawn_background(&mut cmd, name) else {
+        let Err(error) = spawn_background(&mut cmd, name, crate::procguard::Ownership::Owned)
+        else {
             panic!("{name}: the spawn must fail");
         };
         assert!(!band_refusal(&error), "{name}: {error:?}");
@@ -288,11 +294,15 @@ fn adv_w4b_hook_survives_fork_beside_allocating_threads() {
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let (mut child, guard) =
-                spawn_background(&mut cmd, "adv-w4b-hammer").unwrap_or_else(|e| {
-                    stop.store(true, Ordering::Relaxed);
-                    panic!("round {round}: {e}")
-                });
+            let (mut child, guard) = spawn_background(
+                &mut cmd,
+                "adv-w4b-hammer",
+                crate::procguard::Ownership::Owned,
+            )
+            .unwrap_or_else(|e| {
+                stop.store(true, Ordering::Relaxed);
+                panic!("round {round}: {e}")
+            });
             let status = guard.reap(|| child.wait()).expect("reap");
             assert!(status.success());
         }
@@ -308,14 +318,24 @@ fn adv_w4b_hook_survives_fork_beside_allocating_threads() {
 fn adv_w4b_the_band_hook_stays_on_a_reused_command() {
     let mut cmd = probe_command();
     cmd.stdout(Stdio::piped());
-    let (mut first, first_guard) = spawn_background(&mut cmd, "adv-w4b-first").expect("spawn");
+    let (mut first, first_guard) = spawn_background(
+        &mut cmd,
+        "adv-w4b-first",
+        crate::procguard::Ownership::Owned,
+    )
+    .expect("spawn");
     let mut out = String::new();
     std::io::Read::read_to_string(&mut first.stdout.take().expect("stdout"), &mut out)
         .expect("read");
     first_guard.reap(|| first.wait()).expect("reap");
     assert_eq!(self_band(out.as_bytes()), 1);
 
-    let (mut second, second_guard) = procguard::spawn(&mut cmd, "adv-w4b-plain").expect("spawn");
+    let (mut second, second_guard) = procguard::spawn(
+        &mut cmd,
+        "adv-w4b-plain",
+        crate::procguard::Ownership::Owned,
+    )
+    .expect("spawn");
     let mut out = String::new();
     std::io::Read::read_to_string(&mut second.stdout.take().expect("stdout"), &mut out)
         .expect("read");

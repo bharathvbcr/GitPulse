@@ -5,7 +5,7 @@
       "name": "tauri",
       "origin": {
         "repo": "https://github.com/tauri-apps/tauri",
-        "commit": "30da1fd6e17de6107ecc850c95dfb16b5729f2dd",
+        "commit": "9379ff12ec0d87b969bb3e845acc5e34f19f5b31",
         "path": "crates/tauri"
       },
       "rewrites": [
@@ -15,30 +15,32 @@
         "package.categories = [\"gui\", \"web-programming\"]",
         "package.license = \"Apache-2.0 OR MIT\"",
         "package.edition = \"2024\"",
-        "package.rust-version = \"1.90\"",
+        "package.rust-version = \"1.92\"",
         "dependencies.tauri-runtime from the workspace",
         "dependencies.tauri-macros from the workspace",
         "dependencies.tauri-utils from the workspace",
         "dependencies.tauri-runtime-wry from the workspace",
-        "build-dependencies.tauri-build from the workspace",
         "build-dependencies.tauri-utils from the workspace",
+        "target.'cfg(false)'.build-dependencies.tauri-build from the workspace",
         "dropped [dev-dependencies]",
         "inlined [lints] from the workspace",
         "omitted external workspace examples"
       ],
       "files": {
-        "CHANGELOG.md": "5e2738380513b83a3c6a7021a4359bf2c4483597c59e7384f3d752f36440ce16",
-        "Cargo.toml": "354ad499ed0033d6307874831b958240bd1d907e2afcd0e2c8e0c0155e317a41",
+        "CHANGELOG.md": "57591b369384e5e0793e3e92813998b13d3c02b3db6cf5451f0f414ebfd8e3c5",
+        "Cargo.toml": "9e5337cc46dbc483d1a5e483d223caa8f96d5c2f915f5c400320dfc1c82a82b9",
         "LICENSE-APACHE-2.0": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
         "LICENSE-MIT": "9dd42ea92cff2ede5cd477cbfcce051b2d0115c0ac7f368ee88cb545055dff1d",
         "README.md": "d53737b76e569ea9d7af01d69be6fb729959b97bc08d0564a421c3917b584070",
-        "build.rs": "98109a67415599af635edd9c041ccdd9b92525556d012369e59cb4b4df25ca29",
+        "build.rs": "f200c32732e051cb1c8280b0cee7050bf3da2c190de35f5ed9e44974b430ca96",
+        "mobile/android-codegen/TauriActivity.kt": "0881197f172825d4d591f3805cc0b51f07d5a59e483f27e87a86cc122783a65f",
         "mobile/android/.gitignore": "5c3174b74edc6f2b9e0743594b8bd3c7f31e4f4405758cc9872b3fe1de1d28b4",
-        "mobile/android/build.gradle.kts": "7cd902e29c3d5e495600f98669fb67a2b7983d58e69e627fc7d8778be58802d4",
+        "mobile/android/build.gradle.kts": "f50eb90e8e29b3a80ee9400081ba1644db12b2f7a22a796028174994ba59f9f6",
         "mobile/android/consumer-rules.pro": "07ae2ffe37f0f484c46401f510ef003e1bbe9f708d1d2597546c729eb9956cca",
         "mobile/android/src/androidTest/java/app/tauri/ExampleInstrumentedTest.kt": "1e7c0c6f613431962750a2f80dcf8a0c231c4b5fb2f569bfd55b5fa0e80f2e7d",
+        "mobile/android/src/debug/AndroidManifest.xml": "475567a6e2249ba842e8864bb3ed6424027a513163e0753f6fa74b6d60e7e559",
         "mobile/android/src/main/AndroidManifest.xml": "8ef94a6aec2218c5fd02408d018f6d52602c0ef4473dd1c115c5c6964f1e63e1",
-        "mobile/android/src/main/java/app/tauri/AppPlugin.kt": "087ae5fb739031d886365aeed1c27bde043c5f7d00f892050662bc602e7451b4",
+        "mobile/android/src/main/java/app/tauri/AppPlugin.kt": "38087483770c76263ddea51a609fad1138670f1ae100bf1ff1d705821bc13ae7",
         "mobile/android/src/main/java/app/tauri/FsUtils.kt": "217851c9539c6171c46354fb24c8af9501babd045a122e239f01009794d122c9",
         "mobile/android/src/main/java/app/tauri/JniMethod.kt": "ece2f2b7179edeb9cf0a62acb116390f53c23a32e51520b6e4c2d7601a581a88",
         "mobile/android/src/main/java/app/tauri/Logger.kt": "771fa4822dec7cc95aab726ee1c176c17970c4ffee737ad53959fea1fa26ef7d",
@@ -53,39 +55,38 @@
         "mobile/android/src/main/java/app/tauri/annotation/TauriPlugin.kt": "361783a7baf30a33192c22f922f50fb2c97d8a7d9ae9dc774d8b637f9eeea04a",
         "mobile/android/src/main/java/app/tauri/plugin/Channel.kt": "f6f5c2dcc442b9e81165f55f80d363129bc91b130586abb8489cd3006af00011",
         "mobile/android/src/main/java/app/tauri/plugin/InvalidPluginMethodException.kt": "90d2dddfb918447ed8fd35c44be7f00e41b89fcd586eeca995e0ead56c38b6c4",
-        "mobile/android/src/main/java/app/tauri/plugin/Invoke.kt": "05cadb94907dbd3979d8c7eaad7bd8f540c38cc9d988a5513777eadd18330028",
+        "mobile/android/src/main/java/app/tauri/plugin/Invoke.kt": "7a57fb204e19b6626327de42d6b522d1b153c01d569dacd2be70afbe3c5af292",
         "mobile/android/src/main/java/app/tauri/plugin/JSArray.kt": "fca8b72a6bf357b6cc57aa21ac787dbe3d69fca27f927b0c3f598567dc17f52f",
         "mobile/android/src/main/java/app/tauri/plugin/JSObject.kt": "234a9afa4da858b3dbd8d5a688209a640984166482e040ab908b34ed577726b5",
-        "mobile/android/src/main/java/app/tauri/plugin/Plugin.kt": "c5dc0d1b59ac2024399afd0893f1182ae583b4d4f2cc88a5ba7864d365f77f7c",
-        "mobile/android/src/main/java/app/tauri/plugin/PluginHandle.kt": "628b69f19d03b861765a2f7f3140e5b6a79bd991966019bb250bf7ae79bfd301",
-        "mobile/android/src/main/java/app/tauri/plugin/PluginManager.kt": "053958be1e83d8633d26348ded26bbd6d4ab21121e662985194fa3342eef1e95",
+        "mobile/android/src/main/java/app/tauri/plugin/Plugin.kt": "eebc207afe72be578d83683b3d21d9e594cb2d4ab569689cd227a735a23e6a92",
+        "mobile/android/src/main/java/app/tauri/plugin/PluginHandle.kt": "8702cd161bae59c3ae253780cdd834a2a3da7c9726f13cef4dcaeb5b7af29171",
+        "mobile/android/src/main/java/app/tauri/plugin/PluginManager.kt": "510f3e8c9a83cec1444b7ab7ac72da3d93f0d0960e6f7f9ae2083d642377d66c",
         "mobile/android/src/main/java/app/tauri/plugin/PluginMethodData.kt": "c3024eb23b038fdd1566e69db725c8c5d39fb66909baf45d258ccfe8449daedf",
         "mobile/android/src/main/java/app/tauri/plugin/PluginResult.kt": "437f44a6ccf5354a5ec1a3a3c894609f6df90999f397e52dfaafb6e74d30c006",
-        "mobile/android-codegen/TauriActivity.kt": "575a5890676bcc363294d2e3ec6ebe0a3943358fac4bc168e7ea2df0b7bc3640",
         "mobile/ios-api/.gitignore": "bc9466a4cd82cf38d2a4471c15c5c6b8153182f361a72c9926a9f422d966e3b0",
-        "mobile/ios-api/Package.swift": "bd322622d84f3538b512646267fcf063734ad3dcede35480950cfd95c2ed392a",
+        "mobile/ios-api/Package.swift": "d2d922090185ea571cddd4a1d88d353225aceae99fdbc52a8995080809a3add2",
         "mobile/ios-api/README.md": "a06a181db430708640f970ac98611e3feea64430d5b4ab82c15d778604937591",
         "mobile/ios-api/Sources/Tauri/Channel.swift": "850e8239ccb561ea7177f0f66b33d5b63e97faeefcb79b60640007934c3894a4",
-        "mobile/ios-api/Sources/Tauri/Invoke.swift": "afc9ee63daafe1754969b6dfd104d49d2ca09fd41e7c6343063c13d9e56f7d3e",
+        "mobile/ios-api/Sources/Tauri/Invoke.swift": "3357937ec8be2812919065aa125a8f4e916c801771431d67d17a8fd5219cfe65",
         "mobile/ios-api/Sources/Tauri/JSTypes.swift": "bce9da78d74d495a2d05176cb0b68bd9a40ebfcac8c8e9cb1678d4ca142bd653",
         "mobile/ios-api/Sources/Tauri/JsonValue.swift": "a22a4bad5788132955a63160bda00eeb62a6e138993d46504f6f96e2fb94246d",
         "mobile/ios-api/Sources/Tauri/Logger.swift": "9624719792f6ce0baf6df0aaf2928efc8c0aef77972a3fb638ce67e3a6dfb918",
         "mobile/ios-api/Sources/Tauri/Plugin/Plugin.swift": "e5d2e0e6f6c178b0ea2745dcd88f68b6a142154c3b245845bb6b9026b3a76d69",
-        "mobile/ios-api/Sources/Tauri/Tauri.swift": "4c7aa0b830e17851784fd14ca6941d2d53bd3b902e0477e7416f90da4488333c",
+        "mobile/ios-api/Sources/Tauri/Tauri.swift": "15c89dc3a8f1f927cb17704f3c2c9844e0381e3a5c19441ec77f1459ed22d9e6",
         "mobile/ios-api/Sources/Tauri/UiUtils.swift": "c12b2a5a3bde289c45dd6c348cc41d7072c81a1559eac76339ea061c4fa5d89c",
         "mobile/ios-api/Tests/TauriTests/TauriTests.swift": "ef1e10dafc147b1d6b145f19ab0a81cb44eb80d7b989abfae4e2447209a88a34",
         "mobile/proguard-tauri.pro": "9f6f2555912c6b984ab9be8e4766da646b175dd33c3a193a4d72c4a56a1b6a2c",
-        "permissions/app/autogenerated/reference.md": "f8e0917f509f1607e16d6bbdc6218a96c69fc7113f143a0df03d943251268a84",
+        "permissions/app/autogenerated/reference.md": "8d78254643d76cc5701408cb00e7c834eb64c1ec2708e31625170842e3c8dc41",
         "permissions/event/autogenerated/reference.md": "018766e1817884ed384b525480e58e63d1860994441c114d1a2517967a267d49",
         "permissions/image/autogenerated/reference.md": "e3fe93fbb7e62c0139592f4b030d50254c1fbbcc518785bb98ab1f037e251e5c",
         "permissions/menu/autogenerated/reference.md": "4bed65930223d505c3fc3295d299f07165d5b355b7a5ba910501fc089b2f0044",
-        "permissions/path/autogenerated/reference.md": "8be6a806aaaf1a081fe25aadabf253b74337c5f31b5f356c078ce43ddd47a098",
+        "permissions/path/autogenerated/reference.md": "997636f029684581778d62bb2f3cf152b95a07ed147623b0b28d1a3c73799526",
         "permissions/resources/autogenerated/reference.md": "593941263d28df065d95a9db260220fad053d4c5aca3b74a9d58977199127210",
-        "permissions/tray/autogenerated/reference.md": "f17969a556be8c3788821cc5eaffa3a2604ab78f647aaae294305a93b67c0178",
+        "permissions/tray/autogenerated/reference.md": "4484c86d4e77dac66c603b11f0be6a2b34a2a17e847c8ad39fc9e1538f50c243",
         "permissions/webview/autogenerated/reference.md": "5ee143504a878ca35dcd1277310c152fc93668da50573c1acfab051fa9cfe8ec",
         "permissions/window/autogenerated/reference.md": "9c688eabe29028b8e183b656fdcefd06a0d43f0903607c80a61886f38015483b",
         "rustfmt.toml": "bd24b6f4d810a380d3ed87bcbaddb245b8497a48bceb0a84fbf5fdd07537918c",
-        "scripts/bundle.global.js": "a5354c0a20fdc756bd5357695aac0620964a42241cd397530437fb8991c5bd74",
+        "scripts/bundle.global.js": "81587d9c9e61909b879e37e1b6ee04d32339e86e23267d95d6ef6660def85887",
         "scripts/core.js": "71056442a732cca1f03572ccae96d68e16104c3a591c64de9618cd304e063070",
         "scripts/freeze_prototype.js": "599745f0da51f0ba6c7dcbb7c770d6f538f337f6df7f1bf420e4043b9e4b6bf9",
         "scripts/init.js": "2a062abc65bc99ac458dd9a78701a8a9e3f473aa1f25afa64dc810036932f973",
@@ -94,100 +95,97 @@
         "scripts/isolation.js": "58e79828ba6d68c79eceb276d62f766710f77df70c5fec1f79176bd6aa6d0ae1",
         "scripts/pattern.js": "149570459687f1636c02e41ede8b40efe52378965eeddb6dbfebc0c525a3551b",
         "scripts/process-ipc-message-fn.js": "d51917f89e4d3d318d63f1f4f5a7ac7ea1399a5b85c81a840c4d606597f29132",
-        "src/app/plugin.rs": "68ae251a4c9abbbef89d618784ce81e6557396a0f1e0fcdc9b5c0653e3782c6d",
-        "src/app.rs": "ef71e5c2da6696f9bef817f5f32d34c7710b678ca7ec8a00e539527bca5ad1d4",
+        "src/app.rs": "3d32393f62a9ac530422f2f85688b1fbecbaabb0b98c6c11ca6d14305929360e",
+        "src/app/plugin.rs": "66a9cbf50a522b4ae8ece61a983421741b6a4c7f494e60a6010c585f8ac7ef82",
         "src/async_runtime.rs": "2e46673c2b396b34cc70e8a09cabce4ea9ef0eb517b782d1825299d2e998209c",
-        "src/error.rs": "dfe50c5983d770d846d88ea3b0b83d156d36fb8ae1636fbb90d8f5bf481bc8b7",
+        "src/error.rs": "e6d4bf871ae5a1b15e6aa82d173a896798cd0b4586f603219aa2130cea72d4b4",
         "src/event/event-system-spec.md": "ca15ed691a62d531b790f1fab1d3b07f6e5dad3711c14e6c821d64b802038e02",
         "src/event/event_name.rs": "982908c70b4d51378d2298f8446fbbf1dbb253856b46c591c680303affd4765e",
         "src/event/init.js": "8946488895cc9879f2bf8fee98be454d0f21949b946c264b47d2a2fc84eb1df0",
-        "src/event/listener.rs": "e42359ff576ae46fc6c09c31574155aff4bdb880c166182330469deee37ae6b8",
-        "src/event/mod.rs": "dad05d91113bb2c932318db93a2dcf534d995c49039cd24cc66463690c82d6d3",
+        "src/event/listener.rs": "12c73565a9ce0bb9ceea819650b21a2711063a9b6dd191502feb07521d3dae5b",
+        "src/event/mod.rs": "d56c92f9e9ee0f0c2a24a884114dc96e31b3550a452d5605d66fbe337cea8151",
         "src/event/plugin.rs": "32f3b01840e02b21b34e8ec7e35fdc27123717ee4a27d44f26c6814e7df44f0f",
         "src/image/mod.rs": "3ea357f4b38c35bb48007fa10fb9180f90dd4a072995c84f4b6e8dae5d431334",
         "src/image/plugin.rs": "921e0dc65f9923fd742c7d431162ca2166aa43994eb454d9cc9ae8f534daa60e",
-        "src/ios.rs": "c5dec514616e24eb39419985f48de428449eb9a4e46884a98130c6c35f938c05",
+        "src/ios.rs": "689ccaedc2a07e6c783a69ee8cb1e6e9cf05c23bb3bb16031cf91ebd7126c84c",
         "src/ipc/authority.rs": "e0d98da404549cc74fe4c5a7b038a3b45f8886fe11a38fb690e9a13e0ce5e6d8",
         "src/ipc/capability_builder.rs": "835d94cfb7d021a7cdacb1210bf4e01eb587c4d71317878ebde40080f72a28cd",
         "src/ipc/channel.rs": "9d20fad897f8377484c7bd7f63b030653501a08b36f03def9cc5123c2a98623e",
         "src/ipc/command.rs": "f5ee670a88bb1ac69e51c2c7ca22d82b11dc183d447c74720a7354a9b9e37fd2",
         "src/ipc/format_callback.rs": "e9de68956b9437f440291d37292bb9544b6c0b180029e6d2772685aa768a494d",
-        "src/ipc/mod.rs": "6aa3624871ec604883e799e728346e6f474808589ab5b67c1db7bc600ef0068b",
-        "src/ipc/protocol.rs": "e4b16a8800a249011753665eb28a004d8d6712af66c2fedbff094bc4fb99515e",
-        "src/lib.rs": "fda874d750f7ce7959b5914707257ebd49b4a619d2e1c23c74b52821371c2bd0",
-        "src/manager/menu.rs": "3bb2b10650ed22166eaf28f8d7dbee1333a9f2a1908be4532d3fd4e621b9603d",
-        "src/manager/mod.rs": "6e39aff7d45d40f163a26f2b9484f1aab6977209762204a0650b9d3ad9636793",
+        "src/ipc/mod.rs": "336018604369dde7613b29a48623350498b256683dc0cfef3441581ec9738ea8",
+        "src/ipc/protocol.rs": "bf93dc095490db290d5d3fc2a3c81fa0778ca8142911a7c2f97dcbcc98b3be97",
+        "src/lib.rs": "c0d9ed2cb5c2620d6dcd5b1d9f7d33e3a91f52a790ad52a9db562688e056ae00",
+        "src/manager/menu.rs": "24e2a26545deb1fc31d6e474e2614b037ccf69b944cd98cb93a28944971af0da",
+        "src/manager/mod.rs": "4db514bcf6086c5d4e78694cb62b12f50d85928e09f59bc0a2b8f3cad08c27ee",
         "src/manager/tray.rs": "b84c32a8921e5a9da80ff388d6c529e45713a5f7fc8f6be1b09795748a04edc7",
-        "src/manager/webview.rs": "3bfb8bba5dbd61d08ec5ff4ce2fa882997df78666b840a8f13b30aea2c2e7381",
+        "src/manager/webview.rs": "8ba6301bc385295ed0bd84ba5bd28bd00965a973d7a51e136f9e47a2b703b1ae",
         "src/manager/window.rs": "01afc333b4d626650a3e23cd526018bb6dd01e7dab8b45680b9f99404dc63b25",
-        "src/menu/builders/check.rs": "b50d23149fbf6ef12f9ef126f0c9e6ec759bb0126ef2f5b669069c44fc07cb74",
-        "src/menu/builders/icon.rs": "5acb00bab97cf8ed585d2c0a97872a4a8fc7f170272e5ef77262b9b9aefb43f2",
-        "src/menu/builders/menu.rs": "270946a7cd242bd14ce993ffe2df8faa08e2984dc6a362ba882c20b019632716",
-        "src/menu/builders/mod.rs": "8e47f079550864a58a0a9b3e0dcce452ccc210ac303861bb91b92b7553b497ea",
-        "src/menu/builders/normal.rs": "2b93c00d50b9bf4f01dea4be90bbe902997cc6319f9a01e201ca324f61dce783",
+        "src/menu/builders/check.rs": "8b2f8a50ae54ee072db837472ad4284e2f1e5e4cbe7d3871b6e4bacc63cafdea",
+        "src/menu/builders/icon.rs": "a9606610005cc1c5cbc6685b78cccd3c341b6698d0954142c33b6532585bd3c1",
+        "src/menu/builders/menu.rs": "22576fa5a84ff5be0831e15ad947dfde20ac9dfb16451015c84334a04f8e759c",
+        "src/menu/builders/mod.rs": "ee3aae20df2595e87b1165c79e1e46084713ac479e036d05ff878ce22da796cc",
+        "src/menu/builders/normal.rs": "d14621acd945806998c7b5debaee526cddbf8358b0b9afd9c5abfe7bbaea5802",
         "src/menu/check.rs": "c18429d823a153631295ea1b7abf206ca7be5e3d273f87d3b3dbf4a4e844d03a",
-        "src/menu/icon.rs": "b9e556a6387dadc723d3db1b66cfea035134dd3aab6323cb2e73c01d78b0a830",
-        "src/menu/menu.rs": "c0b07c3f251c98be5afe843c014909105034281029dcd46d205f9ec044889502",
-        "src/menu/mod.rs": "17e8cecf17829fe106f6e8ee60c8b9ac2fd50d8d4f7d9cc2b04fcf07af6bbf6b",
+        "src/menu/icon.rs": "126ce6ab0bb5d3c2bff17cef2c0e7eb3206d0dc26be76eb364c88eb222dffd35",
+        "src/menu/menu.rs": "dc892512d5718a15f994193a329d59301cbaeb545c00c0c4e1b74f4d7bc5d789",
+        "src/menu/mod.rs": "82fe7e77102900e3a7fd7751b4fbf2071dc8f1ae5563b5755467108d09a71d9b",
         "src/menu/normal.rs": "cd8243024d763935c0c3c8d521b6513c0b7a02eae029bdf83b3f0614c68f1485",
-        "src/menu/plugin.rs": "af225e605a40a4e360fecffaa3c2cf508ac7ada8a368ceadb5144e8f743162f0",
-        "src/menu/predefined.rs": "dd082dcd3b4f77bd3130c567856ab2cd575b3fcb3b502e554457115411a18a07",
-        "src/menu/submenu.rs": "5dd083a2f62642604f9fb075c2488b32178f0e3f004c70a3efd41ab0de90cb33",
+        "src/menu/plugin.rs": "0018e6b84d22d596779fdd0be5cdcda36bfa413ff0f2e66336f000994d09c242",
+        "src/menu/predefined.rs": "e832748df1a5ce3e31f5f2722d408c2eba79dbd9c1bb80211fd627785f3a4350",
+        "src/menu/submenu.rs": "6762d72a1265e6e5de31e6ad85e026d18628a735754de96dcd88c7b3e1b77377",
         "src/path/android.rs": "8d82a2cb98a062bc115f0f68fdcfff0ec7a12771c7278e5cd6fe549f9e282214",
-        "src/path/desktop.rs": "9fab956b1c533eff123146fd481bee169c3d6efc48a43dbce6dc74e5469d9c24",
+        "src/path/desktop.rs": "5da45b29ceeeb002e67e73bb8de84c8648dfb9f8efa4471d6ff40976729de477",
         "src/path/init.js": "6ecfef8c9078a591f04c5eb7ed355721efcba1eb820a0b5067be1dcca7748ef3",
-        "src/path/mod.rs": "342c7b8fe55de2284cad6667c5d86296f143539aa3c8b4dba645a449b26dcf05",
-        "src/path/plugin.rs": "b6e69d7dfe1490cd21125abef6aad35a5f56661a0a54484e5276a2ff1d436381",
+        "src/path/mod.rs": "e6b5fdac27e7626a1cba1dd5dbe38f05030bd43830b3da651c3d4dbcc3a05792",
+        "src/path/plugin.rs": "94bc39785b829eebd62ec8ad0d9edf7a863c028556fe9d6ef0f51d30b11a9637",
         "src/pattern.rs": "0d4a4f4c88fa93a590a3e9ce3e0438dd4263b42ab27cc2424bb83de7c8a56edd",
-        "src/plugin/mobile.rs": "5079199081a851b68a8caec5696f0703aecf79786497700ba5b62bfa2781013d",
-        "src/plugin.rs": "8c8a9c3cdb93d1d149f1f1822e5bf8cd5e454f1ce7f3e57a427b97ba59f52a9f",
-        "src/process.rs": "9f64dab90f86a47aa83f6e8cb449fa2b11a0e214038524a82f5da6cfc1d4ad4a",
-        "src/protocol/asset.rs": "37b792260b5eaee9367abfa59034ef4feb8d1db02362299a296a734fdced3264",
+        "src/plugin.rs": "713184013659eabe3ce8d4b8ad236344db845edac3b3d96e5c95121d8ffff621",
+        "src/plugin/mobile.rs": "fb3fe29d01f48dba3464a6d7eacfb823ed0e149ae9690c19eb83e50d75699e85",
+        "src/plugin/mobile_response.rs": "a1b57a83db8f505e732c6a05d6c7fefdc48966eed9ca4f21f0f971ae506d6f19",
+        "src/process.rs": "ec0edb952465426b8fba60d84fc624845c27b0779850ff6380822f719f85440f",
+        "src/protocol/asset.rs": "14a045e4d5d6eebaa9a334bca08726d078db13cea547bfc06676832c30a48bc2",
         "src/protocol/isolation.rs": "65ae247b18dd551e7ce9a1c535beb5114891d73f33ddef50f3c8c9d3de7062af",
-        "src/protocol/mod.rs": "4c5bffce1f2b4a493a0a8daca3c84551ccc78a3d06a1c8bbe17dcc1dfd7f31fa",
-        "src/protocol/tauri.rs": "c8c532b5a80e745fd8a99d52aaed9c4555351b7385b036361b25e75c56cf2be6",
+        "src/protocol/mod.rs": "417ebe4a78a83e936df8eabbfb25877f265e29f772cb3caddb54eea1ff4c9748",
+        "src/protocol/tauri.rs": "f272a813ba627804b068323f424989c71dfcf9d039a75f229652126b9ceffcd2",
         "src/resources/mod.rs": "c70407d96ebe8851ed7d269cdd7ee167c148d542dc08026086ddb8473f46a4ce",
         "src/resources/plugin.rs": "4aa9ad316ace48bf9821f4cfb7a88134f92f97ed5d73d9e7ff8e33b628ac0c6e",
         "src/scope/fs.rs": "13f7132cc2cb4c2985a97bb5a60bfb5551e712992eec0977445de861e7440c15",
         "src/scope/mod.rs": "f72963f21cdfddeac4a60dd6609765b699ec86cbde293314a55f09779c4583b1",
         "src/state.rs": "2a6982ffa78274c476d2af7af785c94f36a033de030fa382cd727b18595481b8",
-        "src/test/mock_runtime.rs": "04cb711b1081b3196d51083ee5b303c2b829b43309102ba1928c4299de19157f",
-        "src/test/mod.rs": "99dbbe5445c5a8619624b2a3d9ff90ca95d4f4bdcd431e1f5e11157d431c4618",
-        "src/tray/mod.rs": "ff073c5dec626463e013e133bed97553fce3f7b9fa1b007dd6e16a5886ced052",
-        "src/tray/plugin.rs": "b59e76ce21cb806037744997af9d15e13bc023aeb9a4755506429847f86aab43",
+        "src/test/mock_runtime.rs": "4fc7ffc88f36341f21319c9401435e3b938b43c3b94f66163f518bf62760337f",
+        "src/test/mod.rs": "7d5edf5d115ea5625fae4ef1aaa4880093cb49ebd2269eb899315e89eb319343",
+        "src/tray/mod.rs": "0302c72305afd0f528ee718938eeeed70adb187e65a88ded6211065772c04cf8",
+        "src/tray/plugin.rs": "792325a967d05aa960fa781e0a50cefc4ae3862acacc1189f577ae809d586121",
         "src/vibrancy/macos.rs": "053b272e9eeb4c99356486d3afe8ead9cc6f8827ed6894c1cfe875083add468f",
         "src/vibrancy/mod.rs": "dbf1cfbc0783cec7af0f8156bed76b9e737d80f17720ad0f46a8fa209fe95f40",
         "src/vibrancy/windows.rs": "7cc46026788b31a9d08f7820d73fe69957ed5289b7ef6e3692cea885a1245522",
-        "src/webview/mod.rs": "b5319b171c09a8e652d75585be39d92b387df370340ca90b58141b501c17009a",
+        "src/webview/mod.rs": "38ca64c7f6bd982df010d3bd7870711edb768c2673fe1ceb4b1d4eb65835f50e",
         "src/webview/plugin.rs": "5a7ac2c1401c8c06946e00b6bc8956d3efcdcb4f494aeb794e5ed7053ac0fc71",
         "src/webview/scripts/print.js": "2a7c344c3c7285cc30ae14b741484db1acf24f03a22bda6ffe6c6d16d8acbf0b",
         "src/webview/scripts/toggle-devtools.js": "433c08901992823a37396ce72a695636bd034c1b960364b7d9c75f261f771770",
         "src/webview/scripts/zoom-hotkey.js": "3a29990c1551bbb7bbca34e318dd6a044963c6d8b7cc14c1600db6e6f45fdc97",
-        "src/webview/webview_window.rs": "468b82dedcaaef01c229a686df25d17ba68a158533e1e84935938e29f7d17417",
-        "src/window/mod.rs": "fa16c502b633475d168b138ee1ff4e5a50b055318f4088dd841692fd17a42ba2",
-        "src/window/plugin.rs": "125ce6fffffdd5ba7aec2b0bd4c75fb83a4fad868e11f93cf725a2ec7b664eab",
+        "src/webview/webview_window.rs": "88e2bfef1beae4f51bf309f7e7f3570b275f1f5aede85652ecbb284ba7f517fc",
+        "src/window/mod.rs": "c8d9183161bbc4cf0cb175f55b720eac3019494719f1d805dbe4e38bdb26b020",
+        "src/window/plugin.rs": "4b9cfb98c736a4620e043a0544d2669f3d392dc8110f314203a9a704020a2d98",
         "src/window/scripts/drag.js": "2d47d2e302512024af4ded95b89f8b1f5c8d83530d287c252052112901a59888"
       },
       "changes": {
         "Cargo.toml": {
-          "upstream": "4403b34d20b4c790e117ecf4388b0244af1ab6b231e300f2d889a7bf36f93d79",
-          "patched": "354ad499ed0033d6307874831b958240bd1d907e2afcd0e2c8e0c0155e317a41"
+          "upstream": "44948b49e130088fb1ea731e3f60d09a8d8a69e592d1053780e89149d255a03a",
+          "patched": "9e5337cc46dbc483d1a5e483d223caa8f96d5c2f915f5c400320dfc1c82a82b9"
+        },
+        "mobile/android/build.gradle.kts": {
+          "upstream": "7cd902e29c3d5e495600f98669fb67a2b7983d58e69e627fc7d8778be58802d4",
+          "patched": "f50eb90e8e29b3a80ee9400081ba1644db12b2f7a22a796028174994ba59f9f6"
         },
         "rustfmt.toml": {
           "upstream": null,
           "patched": "bd24b6f4d810a380d3ed87bcbaddb245b8497a48bceb0a84fbf5fdd07537918c"
         },
         "src/test/mock_runtime.rs": {
-          "upstream": "ef04c3634879fd347d994c73666becbe85fe5001347e73ac5d35cde64dc05ee5",
-          "patched": "04cb711b1081b3196d51083ee5b303c2b829b43309102ba1928c4299de19157f"
-        },
-        "src/webview/webview_window.rs": {
-          "upstream": "5cf28b52b0ed7179926b1087df08d8765bf2c31805fb532f9260908a57422230",
-          "patched": "468b82dedcaaef01c229a686df25d17ba68a158533e1e84935938e29f7d17417"
-        },
-        "src/window/mod.rs": {
-          "upstream": "58734d4a9165cd270b021bee75310b897d7d3f4ad64644b1b574b898a48fa153",
-          "patched": "fa16c502b633475d168b138ee1ff4e5a50b055318f4088dd841692fd17a42ba2"
+          "upstream": "c356f12f8f4dd38aea78c081f170164338744c06befe291b2c24c3c13c9ef996",
+          "patched": "4fc7ffc88f36341f21319c9401435e3b938b43c3b94f66163f518bf62760337f"
         }
       }
     },
@@ -195,7 +193,7 @@
       "name": "tauri-runtime",
       "origin": {
         "repo": "https://github.com/tauri-apps/tauri",
-        "commit": "30da1fd6e17de6107ecc850c95dfb16b5729f2dd",
+        "commit": "9379ff12ec0d87b969bb3e845acc5e34f19f5b31",
         "path": "crates/tauri-runtime"
       },
       "rewrites": [
@@ -205,38 +203,34 @@
         "package.categories = [\"gui\", \"web-programming\"]",
         "package.license = \"Apache-2.0 OR MIT\"",
         "package.edition = \"2024\"",
-        "package.rust-version = \"1.90\"",
+        "package.rust-version = \"1.92\"",
         "dependencies.tauri-utils from the workspace",
         "inlined [lints] from the workspace",
         "omitted external workspace examples"
       ],
       "files": {
-        "CHANGELOG.md": "99ba7c20a205d43583caff7669c5267581e9a746b7c8bd07179bedfe5b27d287",
-        "Cargo.toml": "e2482f3ff32b4b1c6a46369b8ce5897f1bf0f0e990b689bd28293f6f9e430255",
+        "CHANGELOG.md": "e45f78ec6496d549dceb982994296a9341ebb0293e2c4a8284cf8557aff3e7d7",
+        "Cargo.toml": "a5ac922ac524c08f1339eb41ba1e3b7a526b58355e1bbc50e6a105659981c260",
         "LICENSE-APACHE-2.0": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
         "LICENSE-MIT": "9dd42ea92cff2ede5cd477cbfcce051b2d0115c0ac7f368ee88cb545055dff1d",
         "README.md": "28a88dafa1492da0f0819f2f88f019e9580d7c61331165904ce4cd6bf1818778",
         "build.rs": "68b2727346e58a9963803a75ac29695b500aaa7d0673e18551465502b60cbf11",
         "rustfmt.toml": "bd24b6f4d810a380d3ed87bcbaddb245b8497a48bceb0a84fbf5fdd07537918c",
         "src/dpi.rs": "06cbfeb4698b1508ddcb631efc55bc1fa6e0ecd9253f0c5314577e16f5aecfb5",
-        "src/lib.rs": "342ca282ca986355ca8a004b69482d975ba1e220705f596cbc7558df0236cf3b",
+        "src/lib.rs": "1b28672acfd1fe5cfc7289c37bb8433894398a1b4bd747e97720c5f853439311",
         "src/monitor.rs": "6dfa5598df36ab45c6f3730b530aa627ec1cd2c1ef744c756f8ffa16d0e91fdc",
-        "src/webview.rs": "70edc2ec5fd44b404996062b2d556d54a42ffc36378318af1ff5ab4792fc637a",
+        "src/webview.rs": "211f26a1e2194623d78a59322da733abf74cb4611c2ac0153c11b506a6903a2e",
         "src/webview_permissions.rs": "cf15e6db520eefb80753dbb416d4d23af882fd2bd76be528014dbc0af72abf1e",
-        "src/window.rs": "ed25f47b4f78e8f2203e7d613ce1e2090dba494c4e9886b1e188f5ccb31d3446"
+        "src/window.rs": "c9b5526177486567bd7ad8370ad25c9fa18503bc52854dd4fcca6c561764f23a"
       },
       "changes": {
         "Cargo.toml": {
-          "upstream": "46da2994d516549d82fa5c8dd33425bf69aaf3c197f165fcd167340d3b0c0f89",
-          "patched": "e2482f3ff32b4b1c6a46369b8ce5897f1bf0f0e990b689bd28293f6f9e430255"
+          "upstream": "51c025fe5b7d0124812837e02a40eacf799abcb1335581429fd9134c02827278",
+          "patched": "a5ac922ac524c08f1339eb41ba1e3b7a526b58355e1bbc50e6a105659981c260"
         },
         "rustfmt.toml": {
           "upstream": null,
           "patched": "bd24b6f4d810a380d3ed87bcbaddb245b8497a48bceb0a84fbf5fdd07537918c"
-        },
-        "src/window.rs": {
-          "upstream": "7f558a0d14fc9a7440ca5aacca70956494553fc2f10f94074a692b2be3c7fed7",
-          "patched": "ed25f47b4f78e8f2203e7d613ce1e2090dba494c4e9886b1e188f5ccb31d3446"
         }
       }
     },
@@ -244,7 +238,7 @@
       "name": "tauri-runtime-wry",
       "origin": {
         "repo": "https://github.com/tauri-apps/tauri",
-        "commit": "30da1fd6e17de6107ecc850c95dfb16b5729f2dd",
+        "commit": "9379ff12ec0d87b969bb3e845acc5e34f19f5b31",
         "path": "crates/tauri-runtime-wry"
       },
       "rewrites": [
@@ -254,15 +248,15 @@
         "package.categories = [\"gui\", \"web-programming\"]",
         "package.license = \"Apache-2.0 OR MIT\"",
         "package.edition = \"2024\"",
-        "package.rust-version = \"1.90\"",
+        "package.rust-version = \"1.92\"",
         "dependencies.tauri-runtime from the workspace",
         "dependencies.tauri-utils from the workspace",
         "inlined [lints] from the workspace",
         "omitted external workspace examples"
       ],
       "files": {
-        "CHANGELOG.md": "423bad83b541e542678be239216ab572d996a57b16a1dbdd04114541e008bd1d",
-        "Cargo.toml": "3259c76f214cd1387f5c0abd4fe0305a6180c038b64632917f5c303bd269a070",
+        "CHANGELOG.md": "95c28cd3f1fabf0d617bd652e98ee86d73b41978eb6b8fb1b1d622d7cb586523",
+        "Cargo.toml": "d019d968589c7380141a9e8ebc6f809fe30bef96f293dfe3c462cf54fbb9bfb8",
         "LICENSE-APACHE-2.0": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
         "LICENSE-MIT": "9dd42ea92cff2ede5cd477cbfcce051b2d0115c0ac7f368ee88cb545055dff1d",
         "README.md": "cf468efdcd6eb86ef6a2c0b1fbe6aca80f0df6a9d3016f77c0bfdb64dc4091c0",
@@ -270,32 +264,29 @@
         "rustfmt.toml": "bd24b6f4d810a380d3ed87bcbaddb245b8497a48bceb0a84fbf5fdd07537918c",
         "src/dialog/mod.rs": "ed391f94760a3f257ea7244fa62ad9b536e41f52f83b3994dedde23e5bbd287d",
         "src/dialog/windows.rs": "cb340da9de1e9688e281be9bab126cdb48ddd5802c8aabceb82170c8f1f00518",
-        "src/lib.rs": "0039aee60441859bfbed3a8a6936ba3805599d77b98d5af5b851ca0756ec7398",
+        "src/lib.rs": "254df9b354b89c8fc0112227b25a5dc7cd460cfb87c71663bf540697fdf48a44",
         "src/monitor/linux.rs": "ebf2b48ebe0fa8facd0457fc5d16dc3156842e65a6c6334b1e0e4daa439160b2",
         "src/monitor/macos.rs": "31bfae5bf45dff98c68a1f2f19d8787cba5e3f0575d7d13ec564e524d79abae8",
         "src/monitor/mod.rs": "f3a4161b3306afa32edb416d6c81773749d32f3068018eb83e32f055ae4c31c2",
         "src/monitor/windows.rs": "c177f8f1d7d7f40350076a89d495511c1fd24d79d2f44fb6a1efd0d7e1726657",
-        "src/undecorated_resizing.rs": "0405880958de0af6eb3260797059061aa934839c153095c9388c7dc4f107075d",
-        "src/util.rs": "209966a41556057e5f118189bf5c2037825848585171f66e370943be10ceceb0",
+        "src/undecorated_resizing.rs": "d0c25c1982c7eb3716c0b14f85faa5e26a3aca3faf50a36a0c1109f7a6728ab5",
+        "src/util.rs": "e62f698760e663b6d7204c1d48afa523487284e8be521992465353a9a66c428c",
         "src/webview.rs": "e38ffe02336ee9bd558b444b6c6efa6a6a9fdfbaebfa8b441e925a37ae1828c8",
+        "src/webview2_profile.rs": "4be82b378d2514b9a0902ec7162fe37e4dd055941268479a9dc640f9d4c59d68",
         "src/webview_permissions.rs": "84b1285e40854edb12286731cc2232955fd95ac3bc881f7d5ebb6376a3cab3f3",
-        "src/window/linux.rs": "8cae057b27bd9576aefada130cb68eb0e39ce0e73af3dad793bab7d03b269ce2",
+        "src/window/linux.rs": "03e69e4b7b8d05c227139eed03ef9ee24317338b07c228d35fa1832ab4fa6f17",
         "src/window/macos.rs": "23568a452b8e0da7b6627929e6ae05dd54b8bcec16cf91cff7ce2b1a7f818142",
-        "src/window/mod.rs": "8f61d6436681791f011367948eef559192e8bee441446525c76c4917f15e5185",
+        "src/window/mod.rs": "33f10cca3a85efa8101ce80a58a675e33973869e248679b77cf479005ff66647",
         "src/window/windows.rs": "87236e11e0e18c9a09a916072a5c6a599f0bda44d6416cbcf2ec7a17dd0f6c54"
       },
       "changes": {
         "Cargo.toml": {
-          "upstream": "b99320a84ed89c2537c0209b49dc2ea8b7cd4760f52df6ca6e4cdeb6274914c0",
-          "patched": "3259c76f214cd1387f5c0abd4fe0305a6180c038b64632917f5c303bd269a070"
+          "upstream": "cd9a10596f302cc1859b38d0f36d65a79ded1fac8b301f3a026d4f45cce38a26",
+          "patched": "d019d968589c7380141a9e8ebc6f809fe30bef96f293dfe3c462cf54fbb9bfb8"
         },
         "rustfmt.toml": {
           "upstream": null,
           "patched": "bd24b6f4d810a380d3ed87bcbaddb245b8497a48bceb0a84fbf5fdd07537918c"
-        },
-        "src/lib.rs": {
-          "upstream": "ec343fc347aff1fb5327100df2541992e47eb6be1ddb55102170e2253b9c6d59",
-          "patched": "0039aee60441859bfbed3a8a6936ba3805599d77b98d5af5b851ca0756ec7398"
         }
       }
     },
@@ -303,12 +294,12 @@
       "name": "wry",
       "origin": {
         "repo": "https://github.com/tauri-apps/wry",
-        "version": "0.57.0",
-        "archive": "https://static.crates.io/crates/wry/wry-0.57.0.crate",
-        "sha256": "a819957a01b3119af85e638a38d242af76dbc87d130dca67bfd0441072e21ff0",
+        "version": "0.58.2",
+        "archive": "https://static.crates.io/crates/wry/wry-0.58.2.crate",
+        "sha256": "a9fadb3ce0a4ec6f7acddf364af8bbf14f5a1e532e5d5eed3b8141cdd3b3a774",
         "vcs": {
           "git": {
-            "sha1": "792d0359ba6501a4fc360ece17de2ae42329a47c",
+            "sha1": "77a538dbd176c31ea3f354ff0c80d1b698862106",
             "dirty": true
           },
           "path_in_vcs": ""
@@ -316,13 +307,12 @@
       },
       "rewrites": [],
       "files": {
-        ".cargo/audit.toml": "26f5e627f768cce1687f4460d56a18b4725817d5ae392dfd154541ef39c40e3b",
         ".cargo/config.toml": "0c9559057a73238c99857c7bc3b58243306ebcfe3dcc4c90027da2502186eb11",
-        ".cargo_vcs_info.json": "3872a04ca66822e4380ce8990a6083485da861207577686ba9fae1da800ae577",
+        ".cargo_vcs_info.json": "eea24d7ba88cadd6bbb5bc427c7aeca758d318eaf24057ed7c8ba67892e926bb",
         ".gitignore": "dadf1c3dd73d49c9bce82d54a2a141e2712ab11df1d97b0d6ae99bb591ff440c",
         ".license_template": "9aca48869404894538e54a881bcc2ece2142a709b665ced1fd2d284ae7c44595",
-        "CHANGELOG.md": "0a90dc50dd6a32964a8a60f1693b0ca294285b99966d3627c56defe154592401",
-        "Cargo.toml": "12e2c5f3b96c90f02e86a2afd429d2a709db9845a0076def20a80d04d69234bc",
+        "CHANGELOG.md": "6a4c7445bdb32abeca99099f4c8954792d7042857fb60f096185fc038355a7c2",
+        "Cargo.toml": "580e4b28463c6cc2748e9e757ba579863bdfd0a8f13fc15fa9c611069211c810",
         "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
         "LICENSE-MIT": "ef88893533af22ffbb68ceef0724ba1389518df26165a34f3c99ad30b884df4f",
         "LICENSE.spdx": "26235c41e314fb0da35b33b2bb5bcbc4dd523839f8eeca52efcd43586f441fb5",
@@ -330,78 +320,78 @@
         "README.md": "cfa18c4d0e5a72d02b71e28c381de76d870d2adac8acf7b077071a5431ee536d",
         "SECURITY.md": "84ed305e72c0348770feb82dacd98478ad7fc024eedd29e9e9794025f8e04bfe",
         "build.rs": "689c618b57d95f2d9e4578744c8126615d93c5624d9b3747af20650e577ccb1b",
-        "examples/async_custom_protocol.rs": "7fcc3cb22197f41da43b18550a705690cac5fa4f07942f4cb36dcd279a7903b8",
+        "examples/async_custom_protocol.rs": "69304ca4cf9cf6e7ea513c62e14f2af06272c95fef76e920ecd0eff946239b27",
         "examples/cookies.rs": "ef2f4464f9fa5c536e17f3f9ff46f557e99ad6e3aa5e46e37d53ae96f50a412f",
+        "examples/custom_protocol.rs": "6b45e6ad1ba7b9b86a679065fd58a9339daa2a1d85760a95ad1cb8f52d80ed37",
         "examples/custom_protocol/index.html": "86a935667a25d8cc7d4ccbff68b6067c702efc6bc435dc62ce46a498a87678e7",
         "examples/custom_protocol/script.js": "6a3a30e57d94014cf53ce30be189b5c78c22b7830268275b11125fcc8ef6a6af",
         "examples/custom_protocol/subpage.html": "39a21e00664d114f7d6a0c841be473deb0c5e142712decb711377e86c48afd51",
-        "examples/custom_protocol.rs": "a36b0a6f50f23a09e3a452f21688ea6372f525f2bcf90a4228aea369a429613d",
-        "examples/custom_titlebar.rs": "40b62be794d0e2fd2d5ae548a1dfdc94f48290260c8f6d4fdab8920420614107",
-        "examples/gtk_multiwebview.rs": "38f818480c5710420d3a0f83ba575d2c3ac9b71255aa8475337c04696ab4a813",
-        "examples/gtk_opengl.rs": "c9f9e1319709264c90a98bd2238294b743537857dc2cb4d6df22c92c59aa30d5",
-        "examples/multiwebview.rs": "435326c3fc182084f774bd0924d7eadffe2ead8fad9c9c2656450ea7978710ca",
-        "examples/multiwindow.rs": "86a8dbe10e1913c5b67b0667998ca005886323cce13edc3ac65261b5c5d87723",
+        "examples/custom_titlebar.rs": "2cea5714dfcaefee33b1f189fe0f0caa5b8d646285ee1842e5be5691ac8806ba",
+        "examples/gtk_multiwebview.rs": "6f5f4b388e645db45a18f7ed9266b3bcf52a8fa083dbcd9e21b60ac36d35d806",
+        "examples/gtk_opengl.rs": "749fd3f3c1e9e8e2f36f23f056e0b54efc4341e4e9b0a424806dc37d57936c03",
+        "examples/multiwebview.rs": "ed7084e36721efa615a33533d454788896f98118f6019805333e865fa473ee81",
+        "examples/multiwindow.rs": "2bfdf4f95794af2de5929b78b464b4d08062bb3a10200ab5d945fee0e1ff2c44",
         "examples/permission_handler.rs": "4ce919e92462170937ef0b1f20f18e7e91f68c85160aad021b1449e00f19fc25",
         "examples/reparent.rs": "9ad2e4b46eeab665bee9cfb19f8407f5f5fd7cce34cb010d56e043ff36c6a534",
         "examples/simple.rs": "dd060533de836fae76add7185a6c41a7577271aed7cb38e6e55d612512a75c09",
+        "examples/streaming.rs": "2b7ba171bda541166aab6926601904cc49a43c63f894165e619249e501e8d122",
         "examples/streaming/index.html": "7eb6977535c62e269b91f85ea6fd5e2ac0da4e8afd33d925e6ffeebe2f1b31d3",
-        "examples/streaming.rs": "ab7e7e1559ebb22d2f40e06e98ccc40adbd209a2281facb36d56646a3bba36c3",
         "examples/transparent.rs": "0f1f428e5ae771725b886108fa595892b5d3303146d761e86c31d700920eee08",
-        "examples/wgpu.rs": "90f6b825602370c90ff5781a1e82f6b7a9e2d09e62be0249418f9a98935dbf88",
-        "examples/window_border.rs": "fa859ac7bdf738ec5f620c15aa3e3cec07409fcbc9d5ef72fa757635e83c1f53",
+        "examples/wgpu.rs": "af20bbceb87b097d66388895575322f6d709f7e0388cbd4c59cd6d61f5157a40",
+        "examples/window_border.rs": "3caaf470a8872c6bb3c3b37275f20a661df40f27873f59c0dfa4836331abe5e9",
         "examples/winit.rs": "fd1263474c2dd3057beeab2d3e582f6d35df8b049c37655d86a4ddba5c4b94cd",
         "renovate.json": "32cf3c60bb8d28e5bb05d6564f413edcf8440261de9c6d9e2882f948a61a26a2",
         "rustfmt.toml": "355f303583e15d1518e0c89eeaf2a4034bcc7c2a292087dfc17d00dc8173a5fd",
-        "src/android/binding.rs": "97afdd339a5d6736af1a767201d6ef0cfb7526bc4d5e35577842739447dad587",
-        "src/android/kotlin/Ipc.kt": "80232ae2df8264b7855ef21aafff772d8563aae6b2374c49394421cb085c0b10",
+        "src/android/binding.rs": "eff325977f9eec88ba41ae0d44273889371caabad2f338743b7228a227abb78d",
+        "src/android/kotlin/Ipc.kt": "02502f453b8b3749a4375d587c62837c1ce7f38bba8e259b9417dda8b23c258e",
         "src/android/kotlin/Logger.kt": "6ef1209ea4a45ef236fd4e2b0d1c2b086bc99ddb31a4e1d9da171f45c06a51fe",
         "src/android/kotlin/PermissionHelper.kt": "15fbd8ac2606c9f930cfd047a1074cedec286b7257e2a644e5caa45fdcab74e4",
-        "src/android/kotlin/Rust.kt": "ed069b83c5d9acfd6ce241ff25797362ba3d058cf7356a713165d5f5bc506deb",
+        "src/android/kotlin/Rust.kt": "2e3def5431e17a650c6813068e65efb755d92c7dc9fb18119e0d177aad1bc833",
         "src/android/kotlin/RustWebChromeClient.kt": "5e225fc1a85e769e4a666b7cd47946356e742190060803ecb31a12a68bf1ce06",
-        "src/android/kotlin/RustWebView.kt": "0c4e6e8bde658f0e2ac7563a0cc2c164d0d39af369998ddd7f5c8fd9745b4236",
-        "src/android/kotlin/RustWebViewClient.kt": "1e5ec43b3ae2315aeaa4d5721435076c3a26b84276ac9e83fe3b331f4277f4f8",
-        "src/android/kotlin/WryActivity.kt": "585a83565bfdf924600d0f0b40eda26bce76d2947653a4fec9a87b09e21dc11d",
-        "src/android/kotlin/proguard-wry.pro": "6b10700539fe7f2d20616387a79fc6c1ebfa729691031feb2952f368ade73f51",
-        "src/android/main_pipe.rs": "81fa4d9b38df667cc4a84f784ae3a9a990eec8a3bc0029ceb14a483bee982f40",
-        "src/android/mod.rs": "87136468504e92e0d1011c823ec7b3c9000cff13046b1513ee165d3109727028",
-        "src/custom_protocol_workaround.rs": "509ab2ad8c8aadc5746f277d97ae5588bbdd701a6f0bca32f674328d466768b5",
-        "src/error.rs": "d25cb6ee2aeb38fce037e02b1ab410aacfe4cd087ba58849cd109ae4fb838bba",
-        "src/inject_initialization_scripts.rs": "eff563eee5ff7b1f57fbf84268f8bc4a5853391ab64ed200a9ad60ca537b2f4b",
-        "src/lib.rs": "f5c9e28fbb1b6a4ddfed7ddface796a9e91689e8663457ed69b651ad00149ba7",
+        "src/android/kotlin/RustWebView.kt": "47fd957ed1c1d3f9e2ccb33b07499217710ada99bfc0bc6e9d0acb8535ec408b",
+        "src/android/kotlin/RustWebViewClient.kt": "72dd71d85fbed910a7273f12316b58260bd3c4e15619cfa5d2b2e65c3301c477",
+        "src/android/kotlin/WryActivity.kt": "89d95df3757008680ed0371ad0479c9246e6210699a62964201b80c63e36171a",
+        "src/android/kotlin/proguard-wry.pro": "4c56b98a0e741bb964b3daad163cfd80e713e7076f4ac6851e0a276c815d1887",
+        "src/android/main_pipe.rs": "6997df01a12a36d6eace24cc447ca3b9586f65c8da868018b847571876aad10c",
+        "src/android/mod.rs": "85efbb8eafb912b90f59858e46753205f05e4dc4eee97c6d3b45d0806457b39d",
+        "src/custom_protocol_workaround.rs": "935978a09fb1cef8ce8f02983289314cac0e6b0cb939368f354f9a7369baf5ff",
+        "src/error.rs": "249043dca8048eac1e16dcd4eaea4382023c7914aa74c28397a453927e254965",
+        "src/inject_initialization_scripts.rs": "841aa0089a7eac7734db8578910648beae018e0a4e2919a823d5ffdd12d2e587",
+        "src/lib.rs": "5f3eac316360056174fa9e7492a3628060dee53f9881bcf38934e368312d8336",
         "src/permissions.rs": "4d933418850508a0423cdbe45fd091d0f8eeb3ccab06c9ee70dbf354032552ea",
         "src/proxy.rs": "c72606d68787704fa91088d81f6b495fc05ce92ba77845339819b4d0c004a8f0",
         "src/util.rs": "5f1b64eab6c81dea1c6ce7f955d2a7888b368ef9fcbe574bb1187e4046135e98",
         "src/web_context.rs": "dd9912d669f3a5de10aeda7b8e1361751a1137a602385d31964439f101773aac",
         "src/webkitgtk/drag_drop.rs": "e3e52b6c32543c7e415244766a4a9da1decb028b50ccaaf3d981f8566acc8ed8",
-        "src/webkitgtk/mod.rs": "5409b0eaa7c83855fdc3934913fe0da88904c5403c136869ad2306327ebee27f",
-        "src/webkitgtk/synthetic_mouse_events.rs": "bfdb981c01442bcc972e844e61f8420eb174d9836e5287c9dc67bb1419a4da41",
-        "src/webkitgtk/web_context.rs": "5f1df21629f3e01cb84bb811986fa454e7402a6105243c6fd9b4c931b1627f50",
-        "src/webview2/drag_drop.rs": "ec03770d82dbbf47cbc3932a1b709bd8aed5a0914e20b6afdcc6629fed99c7ee",
-        "src/webview2/mod.rs": "4800257d9d251c59b5aa464814ade5f8f041a854f0e4498afbdb036eba5307b8",
-        "src/webview2/util.rs": "068edfbcda4060a789f9e1f6dea83ba748e560a33c17179aa7839425f52ade39",
-        "src/wkwebview/class/document_title_changed_observer.rs": "7e09f34f232f7838ecfa11c0d75d0361d32df91aa9ce9e041915e316f0784af8",
+        "src/webkitgtk/mod.rs": "9c1fdc5e3bab9f40d987408373654cb18e40b7a47f484666f00c18aef10d29a8",
+        "src/webkitgtk/synthetic_mouse_events.rs": "a8137c050317490b6da055370c7470521391f11a1b4345a35eea09483c77a148",
+        "src/webkitgtk/web_context.rs": "c501dfc6be57498ffb9679f9d381a9aff3c2833d3f6b8a6d5349b338c2ae4cf0",
+        "src/webview2/drag_drop.rs": "738203dca40ed827a8f66991a9fe679e12dd9a169b4e57a798da5edc5399f10e",
+        "src/webview2/mod.rs": "808cb3732fa06d0b274e042fed316fa035b4e27834117ccbc565d790cf61463e",
+        "src/webview2/util.rs": "f29ff3886dcf73982079e5bc56a6c2e3aa9788f5859834df6a7703ad9bcc7c21",
+        "src/wkwebview/class/document_title_changed_observer.rs": "1a549cb2ef34ed21b0c43b30b96494ebd270225df4fe46c256f1cdcccff15c28",
         "src/wkwebview/class/mod.rs": "f20048d06e0098d25eee0c549eb7fe26b20d041ada2fe1daf7771125fd44a7b8",
-        "src/wkwebview/class/url_scheme_handler.rs": "09a55a1804dbf40c0bc2ed2e19a53199136c53cc143c393bb6d0123736aa2af4",
-        "src/wkwebview/class/wry_download_delegate.rs": "d52460df67678eccb4c5d409c9d24a81d5c63ff04eee6a76e5558c9ccd341756",
-        "src/wkwebview/class/wry_navigation_delegate.rs": "e858a92f23ddb5d67d117ed5c64c31782a49e3d6234a96c364e0c06ab5e16cb6",
-        "src/wkwebview/class/wry_web_view.rs": "692b4420ace30fafece0707533d68b40b82c20ee7f5843eb17e04a7c6fcb4656",
-        "src/wkwebview/class/wry_web_view_delegate.rs": "97559a443b53682d98858effed722774b309b7d72aac1aacc573f1d989fae093",
-        "src/wkwebview/class/wry_web_view_parent.rs": "c405e3ea1d2e062a43847c6d7c91be6da36026f3230bf47f2661bddc6852012a",
-        "src/wkwebview/class/wry_web_view_ui_delegate.rs": "931ad3ca6e303963e4d2c4267e2cd9fb94a0eef1ac8af8e6602b30cdcc324cc3",
-        "src/wkwebview/download.rs": "3b9112fe3b3f6a043a155d12ab8df153366570004063b28e04b70944af4faf32",
-        "src/wkwebview/drag_drop.rs": "10bf1524a41d586810cae18d318629da3768e69a1b0ab59ad04dfd69840d83c7",
-        "src/wkwebview/ios/WKWebView.rs": "4ff8588c4d8773c244c228e5aa1cce3af8d62e4de1fb08cb80dfb31ae9a2dbb0",
+        "src/wkwebview/class/url_scheme_handler.rs": "cf844d0f14b676e59da898a68ec7098cdce5bd145993b8e16d4e6fe53e76d2cf",
+        "src/wkwebview/class/wry_download_delegate.rs": "4bccb4cbd037a5b704c1ce6633ef64614cf9340cb930285bccc63a6846dfe8dd",
+        "src/wkwebview/class/wry_navigation_delegate.rs": "910165f5234cef00bf32f2164423998473644d1e9af2d2624452af08cc5a6803",
+        "src/wkwebview/class/wry_web_view.rs": "22ce804dfaf482a3d1ff8d54b6b253206e4b2fac4547177971fb042eeeb1e24d",
+        "src/wkwebview/class/wry_web_view_delegate.rs": "c9b134859f730a9f7bf40657dd7ef021825b21dbb545f5add2be6341236dfc9b",
+        "src/wkwebview/class/wry_web_view_parent.rs": "bf92ae18560a56ee0821f4d74da543ac499f91b4fcaefa076225ed317437085a",
+        "src/wkwebview/class/wry_web_view_ui_delegate.rs": "763a973bee9d1f0004eb1d096556acc9e8ee1114975620f5d0660724c70fb7e1",
+        "src/wkwebview/download.rs": "39791ac318890e0fa5b9d9f569f664cf6a746a68ce29c5d552dc1a9003e4161b",
+        "src/wkwebview/drag_drop.rs": "d0ab5dea78c705133f17137fe570161abd45d978f0d3d9b1ed4ba0c191845cc0",
+        "src/wkwebview/ios/WKWebView.rs": "6948d0428e07f94c3a54192a450f64cea4b4d145adbf14cf4c918f1dc65c96cc",
         "src/wkwebview/ios/mod.rs": "03823ce7c572f1ed345ae4ef6ec63e8ce4df1f0a7d3ad0efebb36dd6a7c18dd1",
-        "src/wkwebview/mod.rs": "c1ac6bd2fe0c11a71da4d9d0882941b652e6dbbd063739b1a0a4bd18294efba6",
-        "src/wkwebview/navigation.rs": "1898665e051edf10124178aa596b02dd121b33e1ccf7bb48b54d859d46e73aae",
-        "src/wkwebview/proxy.rs": "f7ee208069b3d4d045540c46b842c71f0fa2bba905b20463e67679471f58ad20",
-        "src/wkwebview/synthetic_mouse_events.rs": "729487a4009431c29633c0ada6d78c513a18af148c118aefa9b0279c322c7cb2",
+        "src/wkwebview/mod.rs": "a39678166c42e6db85df70bba5e24b7fd71f2240a3fac93a58acb7cbaf1f5104",
+        "src/wkwebview/navigation.rs": "d8b300068ab5f3772ba61a2c3886693dfe022c5b547fae214b29c993e91eb153",
+        "src/wkwebview/proxy.rs": "af9b9ef830b2528d0be667ce899fd33997a615002f2904dafe90d3195ed821b9",
+        "src/wkwebview/synthetic_mouse_events.rs": "1a59d449b985266c58a296cb2bf40fb40fb1e37e27ccae40042253d7faad432b",
         "src/wkwebview/util.rs": "c7be7b4421d3d4ba06a61d39f4efc3ada0eb3e2d691078aa842c3ae76f95e755"
       },
       "changes": {
         "Cargo.toml": {
-          "upstream": "e67fe2036ffcbe811b4c682181efc8a8005ee51ab5b5f254d51639d00a8ee4fb",
-          "patched": "12e2c5f3b96c90f02e86a2afd429d2a709db9845a0076def20a80d04d69234bc"
+          "upstream": "eef6b19ea0b2840505da9325a9233626fe45a03496e74e5170836d32587df8f9",
+          "patched": "580e4b28463c6cc2748e9e757ba579863bdfd0a8f13fc15fa9c611069211c810"
         },
         "examples/custom_protocol/script.js": {
           "upstream": "6e08b96e8e1e0a3acb924a4ea63d45f45544ed82b253b8b9e33aace1e323656e",
@@ -412,24 +402,20 @@
           "patched": null
         },
         "src/webkitgtk/mod.rs": {
-          "upstream": "20a4064b352747b46d7e15ae6962922dfa85017660e109e87e255219c6ee2017",
-          "patched": "5409b0eaa7c83855fdc3934913fe0da88904c5403c136869ad2306327ebee27f"
-        },
-        "src/webkitgtk/web_context.rs": {
-          "upstream": "ef43edb59e19e60743c7858be846cac23ce8e7a188f77b12ac7e0a82a907628f",
-          "patched": "5f1df21629f3e01cb84bb811986fa454e7402a6105243c6fd9b4c931b1627f50"
+          "upstream": "a2b2640f34d99fdec40127a8f6f6386e1efd0bae8be772fadf749446d0ffd172",
+          "patched": "9c1fdc5e3bab9f40d987408373654cb18e40b7a47f484666f00c18aef10d29a8"
         },
         "src/webkitgtk/synthetic_mouse_events.rs": {
-          "upstream": "e534ed5d79d3b0e79a6341cefa57bb20438ec34db32983522bf6816bdbdab2b0",
-          "patched": "bfdb981c01442bcc972e844e61f8420eb174d9836e5287c9dc67bb1419a4da41"
+          "upstream": "e928ecad26924d354db0bd769d3d525da36cde17ed6cee95ca78029d9ee54c8d",
+          "patched": "a8137c050317490b6da055370c7470521391f11a1b4345a35eea09483c77a148"
         },
         "src/wkwebview/download.rs": {
-          "upstream": "3b67113c3d13a2082992d284a1e995e07c06a9b892b3ed2dae9b7370daa0f6c0",
-          "patched": "3b9112fe3b3f6a043a155d12ab8df153366570004063b28e04b70944af4faf32"
+          "upstream": "0d6ed2562fbf1fec2afe1a474a5a45c0bb4cbbdcecdb491a88efed5409a1f6d9",
+          "patched": "39791ac318890e0fa5b9d9f569f664cf6a746a68ce29c5d552dc1a9003e4161b"
         },
         "src/wkwebview/mod.rs": {
-          "upstream": "a466a6d6a5fa75013876492a2074c3693601bcac63716de0c9cc54bceab5bf6b",
-          "patched": "c1ac6bd2fe0c11a71da4d9d0882941b652e6dbbd063739b1a0a4bd18294efba6"
+          "upstream": "4924238c832e40ed132c8a04e5aeccf21fc2b6fcd2ea578a3126de6a1a5b0b42",
+          "patched": "a39678166c42e6db85df70bba5e24b7fd71f2240a3fac93a58acb7cbaf1f5104"
         }
       }
     },
@@ -437,12 +423,12 @@
       "name": "tao",
       "origin": {
         "repo": "https://github.com/tauri-apps/tao",
-        "version": "0.37.0",
-        "archive": "https://static.crates.io/crates/tao/tao-0.37.0.crate",
-        "sha256": "5d12c8607b01516c5d4a37e471a9cfb40b4a25cebce8fecbc6a559e125e51b6b",
+        "version": "0.38.0",
+        "archive": "https://static.crates.io/crates/tao/tao-0.38.0.crate",
+        "sha256": "018765afffb658648fbdfa825af8f117ceee0499296811802d8359663932e7b7",
         "vcs": {
           "git": {
-            "sha1": "2f9eecf236f4f6a8acfa03329c57039224a3ce99",
+            "sha1": "1a6ec5fe71df07ecf24603b2de0cb84c5915cb98",
             "dirty": true
           },
           "path_in_vcs": ""
@@ -450,8 +436,8 @@
       },
       "rewrites": [],
       "files": {
-        ".cargo_vcs_info.json": "607ab3081d8ee28f8ad92eb68ef5559d49b5c73e27ef685ff3cb1095fb0ebe64",
-        "Cargo.toml": "a3486c3bf1680e31cecc51df3e2f9d223bff5297e85eb9940be1d9318a3569de",
+        ".cargo_vcs_info.json": "a36df6da1842110f0ce513ad24f256472470ccf6d987b9c63d337dc6d4e26afd",
+        "Cargo.toml": "d17d70dc313733b3907785f6282bae3eb4cdab99ed5a04076b18f0872c3dee5e",
         "LICENSE": "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a",
         "LICENSE.spdx": "02b6448337b757772d90e5f31caaa0f9e6afaad2221c01771d0a3deaa4d4196c",
         "README.md": "4e146f3b5b6997cb709a97b417f69516f43ff0c35cbb636c55158160ecfa5090",
@@ -483,151 +469,111 @@
         "examples/transparent.rs": "4089ac549dd7b7a9b86b0c523d098e0df49d5a63c08739bf6d289c63c3cfa552",
         "examples/video_modes.rs": "4fcd9044f87a7cffad79c2164f5170150566fb8822739b7dbb8b8eb1a3676cc2",
         "examples/window.rs": "0d96bb2f48b2bf65074e988c6cf8d43c5b95d88d651d7545a090bbb466ec3fb8",
-        "examples/window_debug.rs": "7e3d6314ffd3e69967cc2b5a46e36aeb88e53aae02e55f42ccdc3dd9e6429201",
+        "examples/window_debug.rs": "233eddaac297b952499e19662de38792c8145730009d337f11ef3456e2db7aac",
         "examples/window_icon.rs": "19587bfe60a0589c09c30d694ffd439668fc1444c7370334b2788d6a4b731321",
         "examples/window_run_return.rs": "6c2590afafbabf64da2a2af31e3e91e54de53330b670a2421f738d7edf839493",
         "src/error.rs": "9b25813361acabf8db7244bb49a94c39c0cb8dd59162a82a3e490d4069bdedb5",
-        "src/event.rs": "c4e9f54b06dd5e67a2bbc0f2a1c6304e8a6e8bd0ded7c705c39216a2f6c25911",
+        "src/event.rs": "64daf53cf1413d45911208f4ddb6aa8d7c32fd81aeb791e96af3c7d8146c808b",
         "src/event_loop.rs": "ee258ba899e5b15746f2354c84cc62bc084e581e448eaba800af9a426cf45313",
         "src/icon.rs": "6f5295f2172fa8ff65907a6aa64da476848ca73d70c7737f6c45c4c0f9c54932",
         "src/keyboard.rs": "15d617134e6bf5baf499c7e68bb29d5c268649ade44976bc3a22cb50580fc584",
         "src/lib.rs": "f2a0b9d671520164a5b5d0f1f4473ec5d651cccd42ca6d9c2cd5d50ad8f9374f",
         "src/monitor.rs": "fd1e62c8ad8b559836e585c9d1c715f79d645e3ad81960fa479c0579e2b1740f",
-        "src/platform/android.rs": "5aefb7ab80d5a8e66c89aac44990fbb8ced82703146af0b2813e6f512e115454",
+        "src/platform/android.rs": "e9de0efe768b1fe9860c12bf7bd0585e1fbe12c67da0671d7110a67cdf5dc6e9",
         "src/platform/ios.rs": "b71729db5e5414e9b48cb299b6b9e65b7704677b04ca3378468b8aa4b328c065",
         "src/platform/linux.rs": "b9568e3b09217b00e1f5d2a01318e6f0b0da1a41d1c34aac94adba7ef1a61e95",
-        "src/platform/macos.rs": "bd9048137865927a11605ae2db566d1a6e40d25929ee42f4d427ff07abec759a",
+        "src/platform/macos.rs": "dc97d63ab87272a9b6ee11164ebcd2df3e3afbadff6d9fad80c806580943bf66",
         "src/platform/mod.rs": "95e29649dbd5cd6b78645380452e5521579c68b4bd51214dbfb0d09c754e617f",
         "src/platform/run_return.rs": "295b76e76b34211442248d1d610bdcadecc08b7837df4fd5927afaba97293d91",
-        "src/platform/unix.rs": "80e672239baf26b290e15bb50d851aeabe1b3a0d38c8df1a32b629ba4ef93cb5",
+        "src/platform/unix.rs": "d8cb22c4e649806ef8b421a7b180c19bc9db7322e05b930395463f68d30f31fe",
         "src/platform/windows.rs": "13447d0e84dfb76d472cba917975c8c31c8d2bf24f08e3ab98ac27e8906d5f03",
-        "src/platform_impl/android/mod.rs": "b7c9a384d064288386a6f7230d7f7d5f317aed7a90ae9cb6156fc5d3adf7b13e",
-        "src/platform_impl/android/ndk_glue.rs": "f9e59aaf1b2517a9ed02373b5c09fb56ba3a4fc45fbe1b59f3c09681a622c74f",
-        "src/platform_impl/ios/app_state.rs": "c5c61e80401a4e177420a49629af958b558e97dc8792ec86dda87e62455b5e06",
+        "src/platform_impl/android/mod.rs": "b5ed9d267e8b6cab2f4e6ab1ad27cd9cfd312e3c85bc04c278c2451aa75cef58",
+        "src/platform_impl/android/ndk_glue.rs": "f3ecef8f7690a5bebf29a67d014c1732cf6a6dc9a69db1af2707d4e91d8c50b3",
+        "src/platform_impl/ios/app_state.rs": "030cc4248f5823537f920bc907f62dfab2a49708f94e1ac66d0702dd1748e131",
         "src/platform_impl/ios/badge.rs": "958253e8ddce825dd2ff8edb7a69176818997e60437e23ced8f1abb91b6095d3",
-        "src/platform_impl/ios/event_loop.rs": "9982aa205ec0ceb338e13885a2bbecf3d6a41618be02ae469bd7bde0374051e1",
-        "src/platform_impl/ios/ffi.rs": "487ccc0de6f0e0d24fd4e71b170fb4e9bbe54321eca24884fba5d70d20f78bd6",
+        "src/platform_impl/ios/event_loop.rs": "9bcb9a20ec04b06ca97b7e21b5f86eb157bad56fd9416eb28ac4cde5e236c686",
+        "src/platform_impl/ios/ffi.rs": "faa94dd115e9cac7196332994e6f39906af8fcd44c5b11b851f6357979e48fe5",
         "src/platform_impl/ios/keycode.rs": "ea44358c77ec7ce425fd29f0568f564bb9d142af75d562ebced08c6a67da19af",
         "src/platform_impl/ios/mod.rs": "ccad41ab7e7f70bbcc69da70c7c6738da4d6fec2a29b98a64d29bb27a6ff5a78",
         "src/platform_impl/ios/monitor.rs": "cb15ddca19b76861bf88627ffc24b44c05c19583bb84c8f297cf3c47be288092",
-        "src/platform_impl/ios/scene.rs": "500e62b379dfed5941cd2266e91ebe97e61da875671757690588d44d06f2cf81",
-        "src/platform_impl/ios/view.rs": "047356f7d5b9464e430940b2a4042bee764374759ce517be6d8dc8cd7fbea190",
-        "src/platform_impl/ios/window.rs": "6f5e70b1515a836eeafe089c380ae225b515e7e51336c68d2dc043e2ae5416e5",
-        "src/platform_impl/linux/device.rs": "74b524efe38df033c41bec763fb96c93a1ff7c9cf0cca156fb0afc6b95df7554",
-        "src/platform_impl/linux/event_loop.rs": "f55a90aa03dd35fd38b6d376aecee473daa16a5b0b48a5ccbeb3f05c0f37c2f9",
+        "src/platform_impl/ios/scene.rs": "fe4fd63057e3feb677068fb25808db54ec34c34619585451cc71ac39d4a6c7ac",
+        "src/platform_impl/ios/view.rs": "642015aaf768bcf13467b7931c5f480f8839621e9ee8d3def840f7aec9994270",
+        "src/platform_impl/ios/window.rs": "ccdf43c91d3e2eeceb9e791fc4fd4f0bdc4cfbcf56f0fac8f587912b50eacc6f",
+        "src/platform_impl/linux/device.rs": "6eefafc4b0b751a67c268092c34b5a99c32a47475f21eb78bc48bba1cede2626",
+        "src/platform_impl/linux/event_loop.rs": "ac779fcb30db3bc91f490ecc24626258383da86d26d4360052655665d2218896",
         "src/platform_impl/linux/icon.rs": "543205aae66b9321b2f375f4516c5f6996b5a1ab875549bbb667d24be8eda0c8",
-        "src/platform_impl/linux/keyboard.rs": "c0e797f5962d44329db0ecb688b5e9cb00e7e273d4b04ee1aff8ef73c28f1709",
-        "src/platform_impl/linux/keycode.rs": "4da52c38ac623aef850d55a321a5890a7b3ae3211abd22b4f15b6b5454653041",
-        "src/platform_impl/linux/main_context_channel.rs": "a8e291d78619dd8784d9df32675d5f1315bbca9663aa0e8a6bf77040710ba2be",
+        "src/platform_impl/linux/keyboard.rs": "d6dd09d3fd3993aab5e9172dfe8bdde78e7771dbeabe31020ac55eb238621b53",
+        "src/platform_impl/linux/keycode.rs": "b163e9e753e17217d984366eee82fad0a38a59a87ff0669e35909b804d856de0",
+        "src/platform_impl/linux/main_context_channel.rs": "a31ee54ddcfb4a1eaefbf12ea78fec09e1a1f91550f0b51176a20b31279175c4",
         "src/platform_impl/linux/mod.rs": "3c4d7620193e1bf640fa4ea9793dfc344302fc7f3262873a294b5a08402a6257",
         "src/platform_impl/linux/monitor.rs": "e763bd0aa9e2168c2a3d93f2916fead57f2b6f4bddf965e10fd109037e1c4ce8",
-        "src/platform_impl/linux/portal.rs": "b8be00ce1ae76937e83051f57f507ae5912f48bcbdb00cb5d6ba3fa29331d20e",
+        "src/platform_impl/linux/portal.rs": "043e1e03863cfb132c0cb298867c63531a094c07ec60100cd2a811ee628100e3",
         "src/platform_impl/linux/taskbar.rs": "26ce8560338b6ee13020cd7a130ace367f7c3e1cf49cf27903c746012651c1a6",
         "src/platform_impl/linux/util.rs": "e9d6d473498d9cbdc95b30e5074d1ee6fb487471a9e741c131f37dbda8253e8b",
-        "src/platform_impl/linux/window.rs": "8566db23a604555c54ae2f10186139a5d00d6ee80b460074901b4cce3d10d0b3",
+        "src/platform_impl/linux/window.rs": "5cc68247833335684ee67edf16e0f606382c92e4e4a4f13d01e7e17511d65fab",
         "src/platform_impl/linux/x11/ffi.rs": "629a5aaf4973a8b7295623582b8c2c21ee1b13b8b5454f4e3c7a7de1be115f76",
         "src/platform_impl/linux/x11/mod.rs": "8f576518fe12bb21c7ac3db0e75b969babc1035288bfd618cc85d354b362f964",
         "src/platform_impl/linux/x11/xdisplay.rs": "fb64d39a851557b5f6a6e3e54c510473d62d13d3afd18c7be4d6f592824e9591",
-        "src/platform_impl/macos/app.rs": "aeb85caa9147860cda08d6392b68e2a25e4570c72298282f6791ca8e1d6676b5",
-        "src/platform_impl/macos/app_delegate.rs": "a66447b76f880b559042133ca939305df8a3dd71b1e5a30f530a2d0cb8d16da4",
-        "src/platform_impl/macos/app_state.rs": "493be209ef786af3e1d25d3631d18a3faaf96be210f83da2980a14dadfd60a7f",
-        "src/platform_impl/macos/badge.rs": "41943ee395e667104594d1e8c79515689e938a0b1dd0abdb7c4a8fe0d2dfc9ce",
-        "src/platform_impl/macos/dock.rs": "fb1a30c5e891465ecced4e1f78856e4e6b3b6a283032a48d378525242a4f5bea",
-        "src/platform_impl/macos/event.rs": "874e96604892fe63c1beda1627f2a12763573a3e5347fa6630c672b995fb56eb",
-        "src/platform_impl/macos/event_loop.rs": "53a6a0b315527a233cf02160e2eda94f1158f95481c1119367b159cfddea05d6",
+        "src/platform_impl/macos/app.rs": "b236cf9e999b4d6b78e88dd0aa37a0885f8df6d220003c3712f73754ba7bb71c",
+        "src/platform_impl/macos/app_delegate.rs": "d0fdd36a91422e8c8c197ef3ca5c591d6911a6174529be8f521d4435219d1d58",
+        "src/platform_impl/macos/app_state.rs": "6b40e51a58e614e9946319c2e86275a444a6b0c2ff1111bc6f2da8806dec2029",
+        "src/platform_impl/macos/badge.rs": "0b258372ebce93d3987313299c53fdd09aa188a583fc831858363ef2ddb37192",
+        "src/platform_impl/macos/dock.rs": "8d15cb7f45c2c2022781a46b1d16b6a169b2d193b3a315f3257ed2f58d7378d1",
+        "src/platform_impl/macos/event.rs": "51fa0a0c0ae623b90be7b76a228cddda0c4e26336a1e10b103e09f5fb1d82468",
+        "src/platform_impl/macos/event_loop.rs": "1e168937896c85f563bdd59b0a81841fd07d4b2daed0a42adbcbc8836502882d",
         "src/platform_impl/macos/ffi.rs": "6e85ece908839c2c9d58077ec32e2d7835f1cffad200969f871f05a0aacaae9c",
         "src/platform_impl/macos/icon.rs": "8f5a7f00f96462683b4378702a61d78a30814d538a3111bad24ef4c556f35627",
         "src/platform_impl/macos/keycode.rs": "f4ba5a8948ab839eec2515586c48c41c9acc967f1a65d8ed7680ef231d0c1b63",
-        "src/platform_impl/macos/mod.rs": "129888927595bd2c352c665bde7bbecd4537260bdf3ca7c15dfc6223f81649a6",
-        "src/platform_impl/macos/monitor.rs": "595fcdda6836184ac8ebe5319bae152ddfaedff4daec44e7b1ef4fd3da277f75",
-        "src/platform_impl/macos/observer.rs": "4d801f48b3badc805770b9cfe63114d4b03b8803d3b1f35eaf1538564516e52a",
-        "src/platform_impl/macos/progress_bar.rs": "baa49c76ca0b0914a5eadfab0b3b352f0f073d3daa6b1c933fa1d02a57470ed1",
-        "src/platform_impl/macos/util/async.rs": "9666c427876d51c403dd9d14e6e7b82a19dfdc4c086700da3b062de8d7bf56dd",
-        "src/platform_impl/macos/util/cursor.rs": "481fe6a34e1547449d8ee7b1a8a1cd93c304f15c2b62f6a6a71aba6d995b903d",
-        "src/platform_impl/macos/util/mod.rs": "e8df577333134debdc0731a5198f5876ffb41a70df75b10f1f732874daa8cc1a",
-        "src/platform_impl/macos/view.rs": "42b961529295790e6e9084c5a910c4116d1b6ac5f8f2af96a893b722d9dc59b2",
-        "src/platform_impl/macos/window.rs": "eb254ae034462b4ab42c463b095ba667efce0a6162ae68b0ddd1f7a979fa4bb5",
-        "src/platform_impl/macos/window_delegate.rs": "e03fdcefe8962a5f64147325782bb6ca1d0aaf51c239453d527a1c4a07a902b8",
+        "src/platform_impl/macos/mod.rs": "078cea66b11cd9979105ce9860f8a182848ef8f28a2e1e20a62f7b281621ad9f",
+        "src/platform_impl/macos/monitor.rs": "5b34187abbe5b8749df302067a14f6a65a0a188fb24507415bbc154bf2fedc86",
+        "src/platform_impl/macos/observer.rs": "01c2b461646a7a099579c88c96b5ebc74093b8a70d55304808d3b5e36fb43040",
+        "src/platform_impl/macos/progress_bar.rs": "c54b9339d97ec81172c42c9a689c126bd8414347b0fd9839641ddfe0af9b9927",
+        "src/platform_impl/macos/util/async.rs": "195edab63a50b998ec3f7016f4ec20201f7456b20c9c30985c71e18f70257d5b",
+        "src/platform_impl/macos/util/cursor.rs": "a9532865f710630ba09cb8e8eabf9fede04303a1d58e5511f83c9c9726e978b5",
+        "src/platform_impl/macos/util/mod.rs": "dc96a1fa01d77d624662cf588b45b702e4b88774cd394b37150d318b63c271a7",
+        "src/platform_impl/macos/view.rs": "088f549628ad1b0a80906c73aa3097c9af23c07d3500df5eeb97128823bd5705",
+        "src/platform_impl/macos/window.rs": "53eee3afeb43d5591ea1b99ee98ca53b4c4a4353e33c98bc205d987de1c05270",
+        "src/platform_impl/macos/window_delegate.rs": "dd39310220d3e757b14517ea829225b1faf70778862c9f7f2096c87ebeaf19a1",
         "src/platform_impl/mod.rs": "50486214dc0ed94d7b3e9e9b13016af8cdae8e2069f081081b2926602a99a81e",
-        "src/platform_impl/windows/dark_mode.rs": "820f7708dd7c853036d20a6f7f9b6abeb85ea8eb9837cca88fc3025f02595527",
+        "src/platform_impl/windows/dark_mode.rs": "f8dc0df5cec98e4a1bfc6debe75e639b555bb679007e53ec268eacaf5c19885b",
         "src/platform_impl/windows/dpi.rs": "506105d9b1b67f347947712033d5aaccfc5f306009ecacdca395f3f592130b92",
         "src/platform_impl/windows/drop_handler.rs": "b751798398859badaace1bda5820ae40b946d60f9c93c51c67cef525cb389395",
         "src/platform_impl/windows/event.rs": "5e658dbc39645a312c3939a2ecf649ed3abcd9e222ea5bad6bbbcad38826e664",
+        "src/platform_impl/windows/event_loop.rs": "1068a9cdffbb27d69379931a4db9b9a679317ff27d8e74cb2c2802233c07bedd",
         "src/platform_impl/windows/event_loop/runner.rs": "03851663144985dd22b249ff3fcc58a6582ae19620dd665ac0b7325c979f8ffc",
-        "src/platform_impl/windows/event_loop.rs": "776c6a223f0aba9c371a1f28d67d3a9a02b074d0180306749125af3fb6b5d6be",
         "src/platform_impl/windows/icon.rs": "f91b8e79954ab25bae80d16cc0fc20e0bd3dc2d84c9a1cc5e7fb5e78578724e4",
         "src/platform_impl/windows/ime.rs": "ddec49613d632f92ecade81ce0d5d4d9f2882bf04c295d910894bde818b3254b",
         "src/platform_impl/windows/keyboard.rs": "d938ba8f899fcf5d7af2c5ff92dcf578f4663f522ebaa3906844971fa368ed8a",
-        "src/platform_impl/windows/keyboard_layout.rs": "320781ef4cb6f7b45ae11e728b68d03edc822b6f507b43f42feb14917bb82d17",
+        "src/platform_impl/windows/keyboard_layout.rs": "ed705d28fcb76a1f499c03cf4673085e8f5e3167e15c130d59bfe697d8a99b9f",
         "src/platform_impl/windows/keycode.rs": "addf12a3ecc7f8075b18cadbf1f82823170d8567a4a71555ac9c6a5bc626c172",
         "src/platform_impl/windows/mod.rs": "3040f04ed6e832b1217f589864a0eae24d2143f3344c94a141a84cec7c67c431",
         "src/platform_impl/windows/monitor.rs": "b96a3f8db1c2ac6397be535831c6c4ca9341505370176b4c90dc872930f65051",
         "src/platform_impl/windows/raw_input.rs": "3fbd6ac35b1f068d1da2a30759a797d30af10e61d1ba7d1236d7afc75840466d",
-        "src/platform_impl/windows/util.rs": "6997aacb633b9f6c2660761077844fb75d8bcdc3ed1eab12ec8308a3e44d9f38",
-        "src/platform_impl/windows/window.rs": "94c412f81388b1737704d107b8b03d7ecdbd3dbaacabf7dd8a015a65d0b6cad9",
-        "src/platform_impl/windows/window_state.rs": "3360fcf3b7e4d323cd4c02dfd99f37f405570d64614ea20869fc203439c2db94",
-        "src/window.rs": "6b3c2ffff49fe87ddbf9919d1558082b32fb18d166cd84631dd2c7a170f590ee"
+        "src/platform_impl/windows/util.rs": "14ee56c1979e327b94a8f6f89a3ef8543344afe06ab9197274700a9d1650a2f7",
+        "src/platform_impl/windows/window.rs": "f7ad2d1038c6628daf10127cea95ba8f69c09191fda6fe48fdfee30f5666fa55",
+        "src/platform_impl/windows/window_state.rs": "5b9f76bd32b8895f8f1d071791bc95755cbcb04684d87b5ebf9e177894d1a7e5",
+        "src/window.rs": "ff149a0e90b0923ec9e15fd39e79bd27346cd8cde81ff39d466abb2d37a4e4b3"
       },
       "changes": {
-        "Cargo.toml": {
-          "upstream": "aee5bcfbf7e91bc3a92de122091756a9b079d613f620beaca6da2a9d1f04de8e",
-          "patched": "a3486c3bf1680e31cecc51df3e2f9d223bff5297e85eb9940be1d9318a3569de"
-        },
-        "src/platform/unix.rs": {
-          "upstream": "019fa7e1b4c891c442545f32921e8c66602cd27712c54329bc9a6608482e4be5",
-          "patched": "80e672239baf26b290e15bb50d851aeabe1b3a0d38c8df1a32b629ba4ef93cb5"
-        },
-        "src/platform_impl/linux/device.rs": {
-          "upstream": "28dcda6b173c92eb3673bd64b6a2aac38b78224c34cd7480a28a9258992a1097",
-          "patched": "74b524efe38df033c41bec763fb96c93a1ff7c9cf0cca156fb0afc6b95df7554"
-        },
         "src/platform_impl/linux/event_loop.rs": {
-          "upstream": "7c06809b11dc8fa5daa676766773e782a02d17fe769c5fface1907f354604722",
-          "patched": "f55a90aa03dd35fd38b6d376aecee473daa16a5b0b48a5ccbeb3f05c0f37c2f9"
+          "upstream": "a0d244b1d55b09b7e2ab8666c836ed02feef581b839bf26a1a9760bed50a75c8",
+          "patched": "ac779fcb30db3bc91f490ecc24626258383da86d26d4360052655665d2218896"
         },
         "src/platform_impl/linux/main_context_channel.rs": {
           "upstream": null,
-          "patched": "a8e291d78619dd8784d9df32675d5f1315bbca9663aa0e8a6bf77040710ba2be"
+          "patched": "a31ee54ddcfb4a1eaefbf12ea78fec09e1a1f91550f0b51176a20b31279175c4"
         },
         "src/platform_impl/linux/mod.rs": {
           "upstream": "151a497c996656eed00a12fda3c64973897edc2f78257fb4c5561f4ce9b19d9c",
           "patched": "3c4d7620193e1bf640fa4ea9793dfc344302fc7f3262873a294b5a08402a6257"
         },
         "src/platform_impl/linux/portal.rs": {
-          "upstream": "06d04bf56d22327874a8b10bd93d5b18ffda1560f5605c153e542df96f7d14cc",
-          "patched": "b8be00ce1ae76937e83051f57f507ae5912f48bcbdb00cb5d6ba3fa29331d20e"
-        },
-        "src/platform_impl/linux/util.rs": {
-          "upstream": "3deb2f4f4883b4698415f553a3a90116d404739960d25c89dfcc56ae096164e8",
-          "patched": "e9d6d473498d9cbdc95b30e5074d1ee6fb487471a9e741c131f37dbda8253e8b"
-        },
-        "src/platform_impl/linux/window.rs": {
-          "upstream": "0532977ea20321f19e205f7c58d51077995b4f52878ca4979c5865c517625092",
-          "patched": "8566db23a604555c54ae2f10186139a5d00d6ee80b460074901b4cce3d10d0b3"
-        },
-        "src/platform_impl/macos/app.rs": {
-          "upstream": "102c21b90c4d09a8c1831d47b8b4418b2844e1c758c159db11ae14d9921cfd43",
-          "patched": "aeb85caa9147860cda08d6392b68e2a25e4570c72298282f6791ca8e1d6676b5"
-        },
-        "src/platform_impl/macos/window.rs": {
-          "upstream": "d299bf58c503715c6aab15aee48194f566385e652b0003511ae34f7d5d60e0b0",
-          "patched": "eb254ae034462b4ab42c463b095ba667efce0a6162ae68b0ddd1f7a979fa4bb5"
+          "upstream": "f74bc523a9abd1fd06b73ae217fdae817d9638796f9f860687e0d05db41d03d2",
+          "patched": "043e1e03863cfb132c0cb298867c63531a094c07ec60100cd2a811ee628100e3"
         },
         "src/platform_impl/macos/mod.rs": {
-          "upstream": "a60a9bcf84c7bd51f744450674702e6bb88b3e17fc744751b4c4a202544423f8",
-          "patched": "129888927595bd2c352c665bde7bbecd4537260bdf3ca7c15dfc6223f81649a6"
-        },
-        "src/platform_impl/macos/monitor.rs": {
-          "upstream": "3ef62d6dc6902798fe31b8d57e07bfdfc0a530cdf9a321460e84e4dc62427963",
-          "patched": "595fcdda6836184ac8ebe5319bae152ddfaedff4daec44e7b1ef4fd3da277f75"
-        },
-        "src/platform_impl/macos/util/async.rs": {
-          "upstream": "f53f5c3a4ec989fbe4126a38553328d3c03286ab9f29376b7854fb6feafdc5c8",
-          "patched": "9666c427876d51c403dd9d14e6e7b82a19dfdc4c086700da3b062de8d7bf56dd"
-        },
-        "src/platform/macos.rs": {
-          "upstream": "d1993f47ff4958ff98ba35a8560d7b0230e0ee527e8d01d54f28f3cb3b6c8c42",
-          "patched": "bd9048137865927a11605ae2db566d1a6e40d25929ee42f4d427ff07abec759a"
+          "upstream": "e90a4f94bed924402ee4885b6ad3b1cc627d0e36c91825e9322408aabcd4c16d",
+          "patched": "078cea66b11cd9979105ce9860f8a182848ef8f28a2e1e20a62f7b281621ad9f"
         }
       }
     },
@@ -635,24 +581,24 @@
       "name": "muda",
       "origin": {
         "repo": "https://github.com/tauri-apps/muda",
-        "version": "0.20.0",
-        "archive": "https://static.crates.io/crates/muda/muda-0.20.0.crate",
-        "sha256": "cca139e57da4383727f189e43e66e84fa372347027fc996f9f1a007ec0a37996",
+        "version": "0.22.0",
+        "archive": "https://static.crates.io/crates/muda/muda-0.22.0.crate",
+        "sha256": "a775675be5389020a44c56efbdf3bbea8b97f47dfdd325e6c5c5213797a7e0aa",
         "vcs": {
           "git": {
-            "sha1": "87a3560b386243b50812cf0fa2836f3d07062a57"
+            "sha1": "0566c1e100f446f51434de0cbe129c935d2da317"
           },
           "path_in_vcs": ""
         }
       },
       "rewrites": [],
       "files": {
-        ".cargo_vcs_info.json": "4e8d5250c2a612340bb4c7ce8911c4e0fc20881e010a66f1a1895dcf30063d77",
-        "Cargo.toml": "6f5e9fdb933241aedab858c54ed0c65abeedf2873542b085494c5080c08b30dc",
+        ".cargo_vcs_info.json": "b5ad7234ddcd384c22e0da50bd4aeda5974fc10f06f1130f4ca6a6ee756e19af",
+        "Cargo.toml": "c8e8b5a3b6482746e4b063ee8ff7c030847933f2a5002da4f86ce04b958564a0",
         "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
         "LICENSE-MIT": "2ab5537b8c0cb1d475e2145b6a7994b04e7c71e6e5bd836f7f9c47c221a5ad9a",
         "LICENSE.spdx": "b99f9d43803f2ac979c50949df630bd8eeaf2fcd1b9fdb9093710d70f5dfb63d",
-        "README.md": "ce14086efff22f8056938bf11cb5eb7d4d643e30480d933f9d8e5170fe65e311",
+        "README.md": "916043fde9cd34058bc81f3044aeb1102896f5e52196aa3810d6a01a41b52a07",
         "build.rs": "087095c740ca659aba359144353dd34a592aea3f39cb5bc8524db36b925b0448",
         "src/about_metadata.rs": "61a15838ba4b789c277ca15332df5cf99e96cb651bb60e4cce0b6c886074c63b",
         "src/accelerator/gtk.rs": "d136d41135a2cb674985c54609d17fd5fa5243a544195cbd75f6da0a40f910ae",
@@ -660,279 +606,78 @@
         "src/accelerator/macos.rs": "6810d56aea3265e5e419d4e1371089c40d8ff2021f13b73c49c36bc435b92fc5",
         "src/accelerator/mod.rs": "7279016ebd2e8257c45687920011b98faf93deb08311806b6b2a92a459561516",
         "src/accelerator/windows.rs": "4ef8e28afb9b1b1d4f075f9d2ddeee4878f7e8d6274d0d831df7aa0e41ee31eb",
-        "src/builders/check.rs": "623b8116d8020ce09938adef9006468f7219cb1ed28ca302378cc9c0b1d3ab1d",
-        "src/builders/icon.rs": "6659aab314bb35f48a5482ad2b41f2a65329c18e4b3798ed6dbf46a2f337a2d0",
+        "src/builders/check.rs": "8048d99cf75d619aa7b576f4dabb717ef88a5f5a2b0ba49f518075d8ddeccdc1",
+        "src/builders/icon.rs": "03de3e83c8857ae4fb71e49376d9a97d04cf25899bdb08d7b0c6838bed71e9a2",
         "src/builders/mod.rs": "aa44d8c5efee060c1d8237740be4ebc8946faabb2465b1450c4a4f4d8dfa3dc8",
-        "src/builders/normal.rs": "6ad7f219520f41d01c43b7620be8c0b18d03497e316ecd5faeb5054a62582a5f",
-        "src/builders/submenu.rs": "44370d64187df4de4521d85e93a939bbd04ee8cf505d16b538628e7858f996ae",
-        "src/context_menu.rs": "da4773b478b3aae9e2bcd418c4c2b1e375c617446666dd79cb90d0164403c1c6",
+        "src/builders/normal.rs": "334c83c1272e487c5c67aecb3dee47fd28e1ef02149bb1439e0adb31bd105067",
+        "src/builders/submenu.rs": "9fde9b6a89688929b2728ed7c3aad671d1177dddd5962caeb4453dd0bb3a25b0",
+        "src/context_menu.rs": "525f993d39b7dd3445bd33728aae1208549a6e8d7bcb208d7172cc834f0d46b4",
         "src/error.rs": "c3200f77ed4bd763efe1f6fb6d697f076822dfb03bf2da578dfa4f13f4153154",
-        "src/icon.rs": "51d8e539c6ffb7105c8c79fe493b798704e7e44a1cfad51b6a17eaba16c53ddf",
-        "src/items/check.rs": "435df752b2f7aeedecfeeea2027201b9743f11221d08a0a39fc5c3bb2d381164",
-        "src/items/icon.rs": "46c0dbbbe61f8b84f79f7d43191c54cf1e5e24871188ede90694e7ae2127f117",
+        "src/icon.rs": "6bc132f32a9ea98c383db39289422ecc7485c6e4d23874c2ca61babd5d9c77f7",
+        "src/items/check.rs": "37f7f0a32a1af25cf482239b292f934eedeec54267228e3d749a28b9a2c2d832",
+        "src/items/icon.rs": "5f6c7e6cd595ecd7a83a043e71329725892342ce5baa63105c610b4f7c6b7c70",
         "src/items/menu.rs": "b95afa1388c498ca8fc595d9ce3c8789333631f2a4283291a3916b90d7dc6cbc",
-        "src/items/mod.rs": "1d5c6dadcdcc31a6fbcc4e15b0476432c84c5869da68cf3bcafad4481c005594",
-        "src/items/normal.rs": "6703de6afe70818f3b6267d48de563c0c7416255a1cd60fc79d4974b6a702dce",
-        "src/items/predefined.rs": "e8b9be0499dcfed6d8de71c10d8fac16c5a256055a637741d78e10a3f871af78",
-        "src/items/submenu.rs": "cc0cf6edd2ff747b32ffad3c07e4b65d3f8ab30ef539e5b817e03a01fb021148",
-        "src/lib.rs": "a4881e7a74f57dc89365f976f485e16b5d86fdd97ea72528d8146fe9273920dd",
-        "src/menu_event.rs": "bbab6051ff09b6e9665aa1121a78f768a5e95defe5709ea19656a366da2860e1",
+        "src/items/mod.rs": "58d651e7cc0cc22506c9b682656112ac1a6ddc5293679ae6331b231202d02b0b",
+        "src/items/normal.rs": "e94504bb981f58d48ccc300a7f3b417f6ff2c4c472f1138b1abda5140b63c7d0",
+        "src/items/predefined.rs": "5ae2f96cc128810f96d58df3d2d1cf020d6145926fe8c16f92bb57a66db8aa8b",
+        "src/items/submenu.rs": "9c5204f113a50ee5561564858d50319f23edfae930bfedb34b54fe410a34eed1",
+        "src/lib.rs": "6a0f4c4541750261a2810f69b33d4771d58c35ba8f633f0b8c1f221dc8c83932",
+        "src/menu_event.rs": "8ec89d05921c4e37d60284d1ee1cbe8baa167faa7a2867c86b0264dc525e2915",
         "src/menu_id.rs": "d94da5e89f7f03a84a9f4c02bb7fb1420022d6f0d9d3324bff59e123ef4b672f",
+        "src/platform_impl/gtk/edit_command.rs": "8d664cfea47b03247809d064dbad45201d08b3e587802b442b87cc50e892a7b1",
         "src/platform_impl/gtk/icon.rs": "71fbbf29f2aef2cbd6cebc093cf13a808d7d45dabfb883faa7198c43bb52e893",
         "src/platform_impl/gtk/mnemonic.rs": "adf07efb82783be5815a88c30d3dfb4f1d7a731612444bddf72f30bdf3628365",
-        "src/platform_impl/gtk/mod.rs": "02295b877c3df5aff7dc4e26c94b7b3dfa7def51c99633201758b4168a31744f",
+        "src/platform_impl/gtk/mod.rs": "a1d59d0a66ff14dfca4bfc18b141c7afe80404b6afadf178598544715294d726",
+        "src/platform_impl/gtk4/edit_command.rs": "8cfb3b3f10d69379bfdc1c64facb046a0c1c31fa228950a4b7ec6706700f427f",
         "src/platform_impl/gtk4/icon.rs": "1e4b1af16b51b8d7ec058b2d2487d2672b8e346cc45fce7cbcf8a44793e28bbc",
         "src/platform_impl/gtk4/icon_menu_item.rs": "27cd196ccbd0a544639951f513a205b64fa18550c55ed1780676f6a4cacdd651",
         "src/platform_impl/gtk4/mnemonic.rs": "cc8a11841b98ff54019eb7e4f6ab8e4f8e32b9a75fc8776cdb74d1965eb04e38",
-        "src/platform_impl/gtk4/mod.rs": "4464866e7970b7ab2570b39621fdf1eaef26a4f2bbb67bbaf8cb8dad318c510f",
-        "src/platform_impl/macos/icon.rs": "166500699cc2c34aebe329d25764888905358ac758ecfcee450b3386f61bfd94",
-        "src/platform_impl/macos/mod.rs": "bb44d6542eb040fd8f3ebc122c09edbef8411cfa5f96c2b312b12136454b1e9f",
-        "src/platform_impl/macos/ns_menu_item.rs": "7d986ef4436cb9582fab2557b8300bc9c521d98e663508fac87a685d4894626b",
+        "src/platform_impl/gtk4/mod.rs": "63cac7de25ceb5f46474ad67edaaa47d87ca4676908717767909888816763fe3",
+        "src/platform_impl/gtk4/shortcuts.rs": "155132b61d807a07fc091d691e30c4d2bcd546539ed6681e23b0fd1c5f7b7a87",
+        "src/platform_impl/gtk_common/mod.rs": "93a9c3e5da76cda945aaac4c0e193c51e2f75495d7983566a54fabeeb25159ea",
+        "src/platform_impl/gtk_common/webkit.rs": "d7f9950b8db97b403406c76417261b00c049467d7e8a06c025a5107206f20dcd",
+        "src/platform_impl/macos/icon.rs": "0da4a4cc30b46293f35eb158f04b14c9cb6f73bb471eed5335477b80f3c08420",
+        "src/platform_impl/macos/mod.rs": "b23d87d67883016ef77b586287e6df909e4609fda2012925d21fbeed70ae74a6",
+        "src/platform_impl/macos/ns_menu_item.rs": "de33daaa658a52a57b3536278d229ec5ef25087d133300f06f02d9f9a126133d",
         "src/platform_impl/macos/util.rs": "ec2fa524c0abc3844238246411a1e58ee81d5b36a7869177a6bb4b906ca509cb",
-        "src/platform_impl/mod.rs": "84e792e4781463d4e57da99aaeed0177acdf9fb48871a1ffd14ff1afb1009284",
-        "src/platform_impl/noop/mod.rs": "539998c280071fe171e550157e5a58ad4ef3da986de4dfa7a39bd17393b44397",
-        "src/platform_impl/windows/dark_menu_bar.rs": "0cdf0a4d1613c350424d26d9725f91b8033a327c251165a9c78e7522fc4cf41b",
+        "src/platform_impl/mod.rs": "44c6408f9305eae4006d3c4dcb88b60ed95debea72ae2630a961e5b5d76f55ea",
+        "src/platform_impl/noop/mod.rs": "118c1c5f16b3e9f77f65e5007f53bf80db5fd9b98d9b1bcbaea2c3fcbf76f1a6",
+        "src/platform_impl/windows/dark_menu_bar.rs": "08d40da47a1d83679b6517ec9128fdffc16093716f518f6aa3f5917f6933b410",
         "src/platform_impl/windows/icon.rs": "4561db3621f399c4f6ada903ee76c59c22b4772de710552b51d6e9f61f50365d",
-        "src/platform_impl/windows/mod.rs": "3203717dc02e1120905fc7024ab17ec46acc5640f6f6e6995cb9a7994c7bebc6",
-        "src/platform_impl/windows/util.rs": "27ddcf306b60872db4617c8cb5b4df6c7c814e7e095380b4ded6bdbf314de02a",
+        "src/platform_impl/windows/mod.rs": "f8c3068533e2b912c31467838b49a99038608ef98820c6d1c23e7317fea152fd",
+        "src/platform_impl/windows/util.rs": "8f32688a9263591591c5b8d0e2cb7d58e15ee996fe50bb748f8a606944d598a0",
         "src/sealed.rs": "0a89e5cef401d5b194a6c725f0f15dec2c25f443a92fac0b78c4a9876f2b4c7b",
-        "src/snapshot.rs": "2512aecdf801ea37ec495ae1a74ec67410cd3d3cc078a054da4efb7380ce74ea",
+        "src/snapshot.rs": "cc28ca4e95bf565bad2a41be96f7187e8b1cf7b44dd1c915d8ca69c41c73bb7d",
         "src/state_cell.rs": "0d2b1e73c76c2e0f95bbde6dead1677e15229ff5b8e41dec8182b1a0bad52b29",
         "src/util.rs": "8618b65ec01548bcc8ee920eb2939251d2d9aaca25aeeb34ec40026687001540"
       },
-      "changes": {
-        "Cargo.toml": {
-          "upstream": "3125d3dd97c81eb086fed0dafb34b0e698c5fa2668950bed8e1249f627ffd3b5",
-          "patched": "6f5e9fdb933241aedab858c54ed0c65abeedf2873542b085494c5080c08b30dc"
-        }
-      }
-    },
-    {
-      "name": "webkit2gtk",
-      "origin": {
-        "repo": "https://github.com/tauri-apps/webkit2gtk-rs",
-        "version": "2.0.2",
-        "archive": "https://static.crates.io/crates/webkit2gtk/webkit2gtk-2.0.2.crate",
-        "sha256": "a1027150013530fb2eaf806408df88461ae4815a45c541c8975e61d6f2fc4793",
-        "vcs": {
-          "git": {
-            "sha1": "8de4e245df5c08562a28348e77bcf51cb01e67ea"
-          },
-          "path_in_vcs": ""
-        }
-      },
-      "rewrites": [],
-      "files": {
-        ".cargo_vcs_info.json": "19c4b0edd6a82c60f6efb4d43f2deeb5969feed5af62d4934f265f7cc9a7a44f",
-        "CHANGELOG.md": "94d8bf5e43af8abd7f51779b193222a7d1ac543df10792e395976197a8b32221",
-        "Cargo.toml": "b3e654ac806921e386a410edccc9b2de5646013db7c27b0ae660f0ff6138d37f",
-        "LICENSE": "3f39c032be4639be635da96d77c4d0f4393c3595a164450ffd86f3d17701ec10",
-        "README.md": "d7af5b6d1a7209a418e944de95c620d559b9da423f7316fcb4952d76056bd468",
-        "src/auto/application_info.rs": "c9f57731d42353c723a7ea7c2221693b5bf2126417674bd5df9e4aba674c15d0",
-        "src/auto/authentication_request.rs": "0ce67caa2b8c6d61e5fdb277020fb1caaf71023a0c1b6126acde1865a5cc3819",
-        "src/auto/automation_session.rs": "7bd1b71ad9bc53674cefdf1103ba49cd7e2b47c2caa2b1fe7c02e7694e7c098c",
-        "src/auto/back_forward_list.rs": "21541b2bde2468b370281e07d4b7903bfe378f44ab2ac497f29948055603dec5",
-        "src/auto/back_forward_list_item.rs": "56adb1f26ac561089891b6964ac60c035ce301f70bc828b6e57c480273b75f5c",
-        "src/auto/color_chooser_request.rs": "4cd2ba6ecb518d276a764991e316414b1f34a134c94f65413517c49cd56530ea",
-        "src/auto/context_menu.rs": "cd84dbabac96297eebadb11b9249456ef335ed3bc70829fa8cf0d49d7f47d1c7",
-        "src/auto/context_menu_item.rs": "2e482ee363079183d3ec9d460661961ca10f4b6c70cb966d85d21510f3d362d2",
-        "src/auto/cookie_manager.rs": "e19b87ebcb2fe436a9ddc8ee0e9133dbb1dace4b2424d392814ea27f983a65d9",
-        "src/auto/credential.rs": "36ee25c73c753be3e6ed7e2155f6fd888a20c445c1e0030f3e69fd613af64c91",
-        "src/auto/device_info_permission_request.rs": "69a499201a98d8cbdfcb891dec9959a91f1916b8586f20b52975410af3c9ad56",
-        "src/auto/download.rs": "253f7a03e4b5b3755441c62fe4bd15e234af86dd02eaa376507350382c09baad",
-        "src/auto/editor_state.rs": "3d8fe5225f79d126e97f4d41cebc965f976981c69fe2e0dd7e2d29517a38b5af",
-        "src/auto/enums.rs": "12cb9417430390f7fa3cd52c9f678fdf6b2a8196db0d76e5a1679e5e753e517a",
-        "src/auto/favicon_database.rs": "d56b88e6c877e0ea67d05b64111969ebe59b9f5b173d527ebf4d18d94c4fa6c8",
-        "src/auto/file_chooser_request.rs": "2f21e602c5dc8082c95a1c76d7ea153598d796cb5b7386b154b63f0f11bb3213",
-        "src/auto/find_controller.rs": "082493ee3ea6c6ef6faa965ca15ae9699591611d7b27f25cc83dfab4819cd94c",
-        "src/auto/flags.rs": "0cc085f4d93fce413d291df825fa508939516dd83d5065b2b47b54706c3a20fa",
-        "src/auto/form_submission_request.rs": "1611fb22b94ba1346559c3036d60b7e614f25b962adeb09fa9b2ef0dcbf4d5aa",
-        "src/auto/geolocation_manager.rs": "859cc5d617a2e442d4c8cf0cd39376204919a7a296acb5b9ecefab7d8db19ce5",
-        "src/auto/geolocation_permission_request.rs": "fd49506a01999d239c111d362b83819d42d907a8177961e58ea6449fa167cea8",
-        "src/auto/geolocation_position.rs": "5bf31a0be2aed9e0d4dbaa57c690d96cc6ad775638d44f9058ed3126d1d7a673",
-        "src/auto/hit_test_result.rs": "3bf321fd1841158f3ac552510255edc56dc76cc3c23d18be5629f47a86ce3064",
-        "src/auto/input_method_context.rs": "f953f4d142528d6faa6edbb629fadaab080f8c6bc051721748e8079d3fcd45c3",
-        "src/auto/input_method_underline.rs": "08c05c26d9e57b7ee3fae836676a5002666e29e5fe1d55073b30784fcd778c8c",
-        "src/auto/install_missing_media_plugins_permission_request.rs": "3322e8d3057a5c20af76038b7f8ece319dfb330481a6d02a1288aba3ee2b04e9",
-        "src/auto/itp_first_party.rs": "1a105bc9b08e23825400445bf191e60d3deb49d1439b058a407d35b70e195b28",
-        "src/auto/itp_third_party.rs": "a853aa4a3447d46374b15d099df8294ed84f11aacdc81cd8fefdc3fafef32975",
-        "src/auto/javascript_result.rs": "99fc659243ac20f059a40a97b83af98db109ac4827df42dba6c4770669a5f627",
-        "src/auto/media_key_system_permission_request.rs": "0cfcd641ee7cddce67d80cfff3ec78aa407147ee59250d4205819f98166deee4",
-        "src/auto/memory_pressure_settings.rs": "d8fcd67b8631bebfa3a24dc8a9d5eada320754fac4ab48e3399e9cde3069994f",
-        "src/auto/mime_info.rs": "edbc809405f4ffe687266da63188f0d1a3e9f68fd66efeeedd63c3ac7ba52d8e",
-        "src/auto/mod.rs": "eae9b4c2d0ac832a70e8eaccf23b216d3628cfeebc7e47dea6738a3a46f623e4",
-        "src/auto/navigation_action.rs": "be3b9fd196204f19cf76613a1b03297d276885dbae7019bce690d54918883920",
-        "src/auto/navigation_policy_decision.rs": "9303122de93f215de53e8232fd172bba6a56e94723be2fb97d53cd7b9e847608",
-        "src/auto/network_proxy_settings.rs": "7ccc9633091d02e64a10f7403f5e5694d5b1d74bcddb79176194e63d755717e8",
-        "src/auto/notification.rs": "8e75e9e4972019e6eebf50354e4c09f47818103154b52eb6026e371f913a2b9d",
-        "src/auto/notification_permission_request.rs": "d0b3049c90775c3659f8a909474f1930307a84267f8d468c8c9c99d4d77443f5",
-        "src/auto/option_menu.rs": "b77642bd98f45f77e1bf3d05c035ab4c970404d9917e7e7b474fecb25caa618f",
-        "src/auto/option_menu_item.rs": "1286c778e9d9876a9c303af42d708cf4117fd4611f1a97bf8bca46d18db0fb3b",
-        "src/auto/permission_request.rs": "0ac1275debcf91ca8c8b1a45f6f875be31a96f779dd261f1f2929ebc18bdc9a7",
-        "src/auto/plugin.rs": "abd3e6ab5edd37c8a5324c9c37ff64281710a9e5ab0331997c2694d7fababc76",
-        "src/auto/pointer_lock_permission_request.rs": "b7898a398485c2a01dd51a843fde4a5fbb08dface45fb54f65f6b72f769cba94",
-        "src/auto/policy_decision.rs": "7ed7fface82bc00632252716a3c010902765ce3ee3e2e9a65d1b71a59537dfb2",
-        "src/auto/print_custom_widget.rs": "4b74c948d5c8686e20cdf15f6ecbc8b20fb37402aaa072119e6a5d6a19088246",
-        "src/auto/print_operation.rs": "f0c2559af4cde8a46cc59946f5689ee0bcd722c96fb4bd0ce91ecd32054bd649",
-        "src/auto/response_policy_decision.rs": "0bf6c18960849a0281c761a473071e0f03c6aebfe02961d871260171e208152d",
-        "src/auto/script_dialog.rs": "ea669e11935b72adb422144680be0e9f683951bfb4142f1644c7dc9c53800772",
-        "src/auto/security_manager.rs": "00b3239c89710defdfafa3c62e15fe4e8673f00d1c279cc4366ccaf9b316875d",
-        "src/auto/security_origin.rs": "a20ff6744e79af4b0381537063638d6b63ffd6308e1f27ed0c91b01d15e6c0c8",
-        "src/auto/settings.rs": "a9df4b0ca92bb1e76cf3e91e9f74411e8185e92b8ed4c4d4616c23e1edf97446",
-        "src/auto/uri_request.rs": "5c110566557be40feaff6c47634e06b6b14aed9f144620a44db7ef0377f1e18b",
-        "src/auto/uri_response.rs": "11974264dab38898443edb28e3e083aae69da97f252cdaab1a8bb1d4cd716882",
-        "src/auto/uri_scheme_request.rs": "98269c14fbfac53df5fe890a6ede06404ff58e8dc33ed49155c6540df56c0a85",
-        "src/auto/uri_scheme_response.rs": "c4c716ba7564acf30ad4e865622b685d99cd50e28337a3d1f87df066c53033da",
-        "src/auto/user_content_manager.rs": "7f255abb14a177de840ad4c5e818c18f74e9c1dd35669ebe72ab02e596563106",
-        "src/auto/user_media_permission_request.rs": "a8540c9715b18d72b0e5b7d7db94e01e4ff551701d1a09dc6703ea1ef4f29bce",
-        "src/auto/user_message.rs": "fab7c40528833810410f07ca652e7c7f2c12f58e64c52e5ad8f4e4475e1e758d",
-        "src/auto/user_script.rs": "95ab0e3104bb5de65fa6bfa15eeab248475acf29e4df736d1e8826a1de00ce11",
-        "src/auto/user_style_sheet.rs": "7175079d1f583abfd500c8098ecfc2ad21b989d4d8c6dcbfb48f3a9b69ff3e52",
-        "src/auto/web_context.rs": "2782277daa63a68d61fc3c4c5ed7d74b9ece31ed18e1a02d8a36138308c4a3b7",
-        "src/auto/web_inspector.rs": "38e532c709a91dd6fa6c77d2f3167779943692af76fdee03e6406eebec6b1630",
-        "src/auto/web_resource.rs": "3405d34fed0450615538bd644d73978bfa7af548c590c4bf15e7fa1c3355aee1",
-        "src/auto/web_view.rs": "d69acf9837d12be9021383254bb06dea3cb0450af1d8fae4e1dfaeee33b3b776",
-        "src/auto/web_view_base.rs": "ffeb3c89977db29e89e53f11dd946cf4501697b35476d35640ad15c809d23745",
-        "src/auto/web_view_session_state.rs": "ff9b62da07828e401fcf7c16a58855c2dff02c59a4347fd3b2a06a2f0221c1c8",
-        "src/auto/website_data.rs": "346c0b48fcf33e41880e1a46c5eecc107cdb3cfb6aa1383d9e1a513c84247f5f",
-        "src/auto/website_data_access_permission_request.rs": "677ca86a726ce7ad0b6e92a8808edc20fa312fb982b58180027599e566813d1f",
-        "src/auto/website_data_manager.rs": "795c857d60c713191fca9a2e58eafd77c62d4ddf2fbbd13181e3cc1adc180c74",
-        "src/auto/website_policies.rs": "9c6af48a880768294e37139455e161e83edb8af5ea102f1c2712adcb427662f2",
-        "src/auto/window_properties.rs": "84aaada208b440742b34b5bbad7e23c661a67dd2d64678d62e854d7728d0dc26",
-        "src/credential.rs": "ad4fb6bd28189a74b1eeeff512085e0aa68fa8b560980a7c3b633dcac01fe9e1",
-        "src/javascript_result.rs": "1fe75c47e09dc17bc876a72ec54767e4bf850927ad425f00b03e2e375758e269",
-        "src/lib.rs": "40fd1ef600087c0f676467b9686b0c5ac774f4e2e9de54281aa7a99b2158fddd",
-        "src/rt.rs": "dd949b1ec6c550f00d9326bf7150e2ff478e7566c9149fd042611bce8571529f",
-        "src/web_context.rs": "32da3aff512fa8dca6d818b1f2c6127c616a05030fff9b2556e036e402b691ba",
-        "src/web_view.rs": "85757fee84ae81ff8a3d130c41892f31c59291c05a2d83629024bef50df3598b",
-        "src/website_data_manager.rs": "42d145d773e1532a9df8a9c9ec04cbf39f55c33bfa2efe91cabc67e22f301a88"
-      },
-      "changes": {
-        "Cargo.toml": {
-          "upstream": "f22fa00693fc7db89921417b8fd9bfac08cae8b4649f0f942055996b3194e47d",
-          "patched": "b3e654ac806921e386a410edccc9b2de5646013db7c27b0ae660f0ff6138d37f"
-        },
-        "src/web_context.rs": {
-          "upstream": "f55cac812a5c157b2b7a008d9b2d11b50a0b47dd8731f85c7fb47ca07eb57ea7",
-          "patched": "32da3aff512fa8dca6d818b1f2c6127c616a05030fff9b2556e036e402b691ba"
-        },
-        "src/web_view.rs": {
-          "upstream": "e6c28d4bf31f7bad8bb3903b85c55f1595b37bb3a60b0b5f1040422d6a9b522a",
-          "patched": "85757fee84ae81ff8a3d130c41892f31c59291c05a2d83629024bef50df3598b"
-        },
-        "src/lib.rs": {
-          "upstream": "763b5c16d528bdf8f4534c1d85bf53b4d412a697d60ba70dcedf6e00e92b8f3a",
-          "patched": "40fd1ef600087c0f676467b9686b0c5ac774f4e2e9de54281aa7a99b2158fddd"
-        }
-      }
-    },
-    {
-      "name": "webkit2gtk-sys",
-      "origin": {
-        "repo": "https://github.com/tauri-apps/webkit2gtk-rs",
-        "version": "2.0.2",
-        "archive": "https://static.crates.io/crates/webkit2gtk-sys/webkit2gtk-sys-2.0.2.crate",
-        "sha256": "916a5f65c2ef0dfe12fff695960a2ec3d4565359fdbb2e9943c974e06c734ea5",
-        "vcs": {
-          "git": {
-            "sha1": "8de4e245df5c08562a28348e77bcf51cb01e67ea"
-          },
-          "path_in_vcs": "sys"
-        }
-      },
-      "rewrites": [],
-      "files": {
-        ".cargo_vcs_info.json": "e0ff0ece1dcbb3af8607d1434e000c912e49042c09d9a6c00d75c33003ff84f1",
-        "CHANGELOG.md": "7b57a0cf9bf874ad5dd4b118ac841959b2fb9a5dfdca9ddec6d0fd115d8bbdc6",
-        "Cargo.toml": "26058686cc3dfb2401d0db0b637cdecc2e549b2eb633fe05337dc31cfd20e794",
-        "LICENSE": "281b72cb008466810da31680e72005b9899c7e9d7705b909c86098260e12aa7d",
-        "build.rs": "e2cd089c2953b43e3d6ec4b9ef098110b6f093f1a6f8a9b3bd1e73051c05ae0b",
-        "src/lib.rs": "145720d11d2e76d2df456470c74c4edf527f79f7ec8128a95928be827b9e6eac"
-      },
-      "changes": {
-        "Cargo.toml": {
-          "upstream": "df606562f1939bb47f616e177193830cafbb4877d277ff3c8b207d906bf9387c",
-          "patched": "26058686cc3dfb2401d0db0b637cdecc2e549b2eb633fe05337dc31cfd20e794"
-        }
-      }
-    },
-    {
-      "name": "libappindicator",
-      "origin": {
-        "repo": "https://crates.io/crates/libappindicator",
-        "version": "0.9.0",
-        "archive": "https://static.crates.io/crates/libappindicator/libappindicator-0.9.0.crate",
-        "sha256": "03589b9607c868cc7ae54c0b2a22c8dc03dd41692d48f2d7df73615c6a95dc0a",
-        "vcs": {
-          "git": {
-            "sha1": "eafd1e3682a1247f595410266091e9684021cb6f"
-          },
-          "path_in_vcs": ""
-        }
-      },
-      "rewrites": [],
-      "files": {
-        ".cargo_vcs_info.json": "415a0343e684487048df8f40b710fd06e06860988d3b379821a574b19108b104",
-        ".changes/config.json": "ee9b18965998cca81faf9d6ee4b20f77329f5c4ba965b8e21d6606b70ee5da00",
-        ".changes/readme.md": "f362141d1ec0a1efc7c3da8056be9fa8cf104aecf5f6ec7ec64e4c06cef3c1aa",
-        ".github/CODEOWNERS": "1525064e12cb99794b0c8fa408bc337da725643d1576cfa076e91cb0e92fd4c0",
-        ".github/CODE_OF_CONDUCT.md": "4ab8117a3f99524999fee1689e9b620ad9eff48d7b3cf763fbeb349b922a49ba",
-        ".github/CONTRIBUTING.md": "765314dadfbdccd65b1b9c582c3528a69a1b8a1bb12340d69e3240fff398ec32",
-        ".github/FUNDING.yml": "79ce93ce40873a93be59032fd1c4290e0b0ed148ca39947d31a3e05705841986",
-        ".github/ISSUE_TEMPLATE/bug_report.md": "ee2095c589fd3d23d8032ed6be742ccd364841c03e1e4139acb596becef8781f",
-        ".github/ISSUE_TEMPLATE/feature_request.md": "987db993b91be765528958577552cc098142e7deb08b2de55bf98ec4948f0290",
-        ".github/PULL_REQUEST_TEMPLATE.md": "9c449da1f65070c03dcc6a00c74df4068553c748a67c7c2539b4b29403611145",
-        ".github/workflows/build.yml": "b941a5a8e7c0486eb1188bd644bffd293b0f9a2b85c0dcbf2cb1b6a0ef5b7f2b",
-        ".github/workflows/covector-status.yml": "06d3f703271706b3933c0c186242d735d783ea2206dcd664e9ef0230ef12524d",
-        ".github/workflows/covector-version-or-publish.yml": "b426d827453f9eb5b0f3ec5c84d8799fc5850a6f817581c849a38409c7de834d",
-        ".gitignore": "f9b1ca6ae27d1c18215265024629a8960c31379f206d9ed20f64e0b2dcf79805",
-        ".license_template": "9aca48869404894538e54a881bcc2ece2142a709b665ced1fd2d284ae7c44595",
-        "CHANGELOG.md": "9b3496d9231d61737ed228cc7ef0a67b1ae857dbc9baacae4b54e819dd4c3030",
-        "Cargo.toml": "c377ebb6ce9d8f03c7cf3024a80a40125fb294cec7c96a8fbbaddae28d80d2ff",
-        "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
-        "LICENSE-MIT": "eb227437252b2a7a9c1fc342c93ade1f3d7ce38cc6dd754f613db07d53ceff0b",
-        "README.md": "57f3c2133c3b3c388a96512c1a447c94118b22cf37c7099a65563b3d0c408383",
-        "examples/hello.rs": "72f817125f6adf90e27e7ede32ca246178b91f3bec8df9b0d0d84b4bae734944",
-        "examples/rust-logo.png": "f6839dffe09e69d1cf6b822dc87c1c6153b308bb888f63b24ebfa76d32c19503",
-        "rustfmt.toml": "355f303583e15d1518e0c89eeaf2a4034bcc7c2a292087dfc17d00dc8173a5fd",
-        "src/lib.rs": "a7ebb47555d628d88e2e048d7bda5977136d234604c00b37a9d27c01bb463c4b"
-      },
-      "changes": {
-        "Cargo.toml": {
-          "upstream": "ab35819c217045d7a83b724ed25f85c5aacd3927cc3cfe558886a1a794c351cf",
-          "patched": "c377ebb6ce9d8f03c7cf3024a80a40125fb294cec7c96a8fbbaddae28d80d2ff"
-        }
-      }
+      "changes": {}
     },
     {
       "name": "libappindicator-sys",
       "origin": {
         "repo": "https://crates.io/crates/libappindicator-sys",
-        "version": "0.9.0",
-        "archive": "https://static.crates.io/crates/libappindicator-sys/libappindicator-sys-0.9.0.crate",
-        "sha256": "6e9ec52138abedcc58dc17a7c6c0c00a2bdb4f3427c7f63fa97fd0d859155caf",
+        "version": "0.10.0",
+        "archive": "https://static.crates.io/crates/libappindicator-sys/libappindicator-sys-0.10.0.crate",
+        "sha256": "0b76d3d67eb285f611b14654cd097f52eb7e83acc2b59913147f8ac695b61149",
         "vcs": {
           "git": {
-            "sha1": "eafd1e3682a1247f595410266091e9684021cb6f"
+            "sha1": "d9cfa26a20f9f1f91869d0253acd7d5adeda9999"
           },
           "path_in_vcs": "sys"
         }
       },
       "rewrites": [],
       "files": {
-        ".cargo_vcs_info.json": "2eb6d78db3efbbb1c498618238bad1377e08f43f12e9ba7e1fb128a8aedfe2c5",
-        "CHANGELOG.md": "bdcb483931833f9e6a9ec584655212aa4e502b11541f330a186a284aae80647d",
-        "Cargo.toml": "5fd957472563fe9ec93d2c369b64e9a9767c988bd910e4fead6c6b6474665d26",
-        "src/lib.rs": "d151a63954ca92d751cd79ed1ff203db3388a4ae69b0103a475d8bbcbebd2a27"
+        ".cargo_vcs_info.json": "0874da553763e32546d902e9840638bee3e4160cc6dbd036cac3860452e09285",
+        "CHANGELOG.md": "f49a481e9cec6b3ab64a2901b550ed93549af845c2430f6eeac72850389fabcf",
+        "Cargo.toml": "dcd8e9ca63e059390ac24cab1194e4c37e75a935c7e2db9c67a8150a8cc7fc9e",
+        "src/lib.rs": "003e080cc3295fd0a3751ca5359ca8cc7210a28cde5635981fc40b9770ab0c77"
       },
       "changes": {
-        "Cargo.toml": {
-          "upstream": "5f1a49e786206ea35dca5d45a82b84cfb99839ecaff47f579ae3b63496586e86",
-          "patched": "5fd957472563fe9ec93d2c369b64e9a9767c988bd910e4fead6c6b6474665d26"
-        },
         "src/lib.rs": {
-          "upstream": "742a25cd2a4c09762f57c3dfaa8958e6c62c771e28916a58b45a85fae84aea6d",
-          "patched": "d151a63954ca92d751cd79ed1ff203db3388a4ae69b0103a475d8bbcbebd2a27"
+          "upstream": "6a556266b98e0ee94a942eaa123c4e316d35e65ff1c80d76c7b0230b910f3972",
+          "patched": "003e080cc3295fd0a3751ca5359ca8cc7210a28cde5635981fc40b9770ab0c77"
         }
       }
     },

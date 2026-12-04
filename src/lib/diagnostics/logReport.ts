@@ -19,22 +19,45 @@ function escapeRegExp(value: string): string {
 }
 
 /**
+ * Any account-shaped home path, whether or not the real home is known: macOS
+ * `/Users/<name>`, Linux `/home/<name>` and a Windows `<drive>:\Users\<name>` in
+ * every spelling a log can hold (backslashes, slashes, or the doubled
+ * backslashes a Rust `{:?}` prints). The name ends at a separator, a quote or
+ * whitespace.
+ */
+const GENERIC_HOME =
+  /(?:[A-Za-z]:[\\/]+Users[\\/]+|\/Users\/|\/home\/)[^\\/\s"'`:;,)\]}<>|]+/gi;
+
+/** A home that is spelled the Windows way, so a log may use any letter case. */
+function isWindowsHome(home: string): boolean {
+  return /^[A-Za-z]:/.test(home) || home.includes("\\");
+}
+
+/**
  * Writes every occurrence of the home directory as `~`, so a report that is
  * pasted into a public issue does not carry the person's account name.
  *
- * A match must end at a path boundary: `/Users/ann` is not the start of
- * `/Users/annabel`. Both separators of a Windows home are covered. An unknown
- * or root-length home is left alone rather than turning every `/` into `~`.
+ * Two passes. The real home, when known, is matched in every separator style
+ * (`\`, `/` and the doubled `\\` of a debug-printed string), case-insensitively
+ * when it is a Windows path, and only at a path boundary: `/Users/ann` is not
+ * the start of `/Users/annabel`. Then the generic home shapes are scrubbed
+ * even when the real home is known (a path from another account, a log
+ * line from a copied profile) and when it is not. A root-length home is
+ * never turned into `~`, which would replace every slash.
  */
 export function scrubHomeDir(text: string, homeDir: string): string {
   const home = homeDir.trim().replace(/[\\/]+$/, "");
-  if (home.length < 2) return text;
-  const variants = new Set([home, home.replace(/\\/g, "/"), home.replace(/\//g, "\\")]);
   let scrubbed = text;
-  for (const variant of variants) {
-    scrubbed = scrubbed.replace(new RegExp(`${escapeRegExp(variant)}(?![A-Za-z0-9_-])`, "g"), "~");
+  if (home.length >= 2) {
+    const flags = isWindowsHome(home) ? "gi" : "g";
+    const forward = home.replace(/\\/g, "/");
+    const back = home.replace(/\//g, "\\");
+    const variants = new Set([home, forward, back, back.replace(/\\/g, "\\\\")]);
+    for (const variant of variants) {
+      scrubbed = scrubbed.replace(new RegExp(`${escapeRegExp(variant)}(?![A-Za-z0-9_-])`, flags), "~");
+    }
   }
-  return scrubbed;
+  return scrubbed.replace(GENERIC_HOME, "~");
 }
 
 function scrubbedHome(logs: LogFilesReport | null): boolean {
@@ -120,7 +143,7 @@ export function buildIssueReport(input: IssueReportInput): string {
     "",
     scrubbedHome(logs)
       ? "Review before posting: local paths are shortened to ~, but command output may still name private repositories."
-      : "Review before posting: the home folder is unknown, so local paths were NOT shortened.",
+      : "Review before posting: the home folder is unknown, so only account-shaped paths (/Users/…, /home/…, C:\\Users\\…) were shortened to ~; other local paths may still show.",
     "",
   ].join("\n");
   return scrubHomeDir(`${header}\n${input.report}`, logs?.home_dir ?? "");

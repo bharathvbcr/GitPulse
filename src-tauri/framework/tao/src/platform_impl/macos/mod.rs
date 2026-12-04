@@ -2,13 +2,14 @@
 // Copyright 2021-2023 Tauri Programme within The Commons Conservancy
 // SPDX-License-Identifier: Apache-2.0
 
-// Same Apple-binding churn as wry's `wkwebview` tree: newer `objc2-app-kit`
-// marks safe what this revision wraps in `unsafe`, and deprecates constants it
-// still names. `dead_code` joins them because this module carries upstream's
-// full macOS surface — the badge setters, `util::yes`, and the window state
-// this consumer never reads are tao's API, not leftovers to delete. All three
+// Current `objc2-app-kit` deprecates constants this revision still names
+// (`NSKeyUp`, `NSWindowFullScreenButton`, `NSFilenamesPboardType`), and `dead_code`
+// joins them because this module carries upstream's full macOS surface — the
+// badge setters, `util::yes`, and the icon field this consumer never reads are
+// tao's API, not leftovers to delete. Neither can be "fixed" here without
+// changing behaviour: `NSFilenamesPboardType` is the drag-and-drop contract. Both
 // retire when a published tao adopts the current bindings.
-#![allow(deprecated, unused_unsafe, dead_code)]
+#![allow(deprecated, dead_code)]
 
 mod app;
 mod app_delegate;
@@ -28,7 +29,7 @@ mod view;
 mod window;
 mod window_delegate;
 
-use std::{fmt, ops::Deref, sync::Arc};
+use std::fmt;
 
 pub(crate) use self::event_loop::PlatformSpecificEventLoopAttributes;
 pub use self::{
@@ -38,11 +39,10 @@ pub use self::{
   keycode::{keycode_from_scancode, keycode_to_scancode},
   monitor::{MonitorHandle, VideoMode},
   progress_bar::set_progress_indicator,
-  window::{Id as WindowId, Parent, PlatformSpecificWindowBuilderAttributes, UnownedWindow},
+  window::{Id as WindowId, Window},
+  window_delegate::{Parent, PlatformSpecificWindowBuilderAttributes},
 };
-use crate::{
-  error::OsError as RootOsError, event::DeviceId as RootDeviceId, window::WindowAttributes,
-};
+use crate::event::DeviceId as RootDeviceId;
 pub(crate) use badge::set_badge_label;
 pub(crate) use dock::set_dock_visibility;
 pub(crate) use icon::PlatformIcon;
@@ -59,47 +59,16 @@ impl DeviceId {
 // Constant device ID; to be removed when if backend is updated to report real device IDs.
 pub(crate) const DEVICE_ID: RootDeviceId = RootDeviceId(DeviceId);
 
-pub struct Window {
-  window: Arc<UnownedWindow>,
-  // We keep this around so that it doesn't get dropped until the window does.
-  #[allow(dead_code)]
-  delegate: util::IdRef,
-}
-
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum OsError {
   CGError(core_graphics::base::CGError),
-  CreationError(&'static str),
-}
-
-unsafe impl Send for Window {}
-unsafe impl Sync for Window {}
-
-impl Deref for Window {
-  type Target = UnownedWindow;
-  #[inline]
-  fn deref(&self) -> &Self::Target {
-    &self.window
-  }
-}
-
-impl Window {
-  pub fn new<T: 'static>(
-    _window_target: &EventLoopWindowTarget<T>,
-    attributes: WindowAttributes,
-    pl_attribs: PlatformSpecificWindowBuilderAttributes,
-  ) -> Result<Self, RootOsError> {
-    let (window, delegate) = UnownedWindow::new(attributes, pl_attribs)?;
-    Ok(Window { window, delegate })
-  }
 }
 
 impl fmt::Display for OsError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      OsError::CGError(e) => f.pad(&format!("CGError {}", e)),
-      OsError::CreationError(e) => f.pad(e),
+      OsError::CGError(e) => f.pad(&format!("CGError {e}")),
     }
   }
 }

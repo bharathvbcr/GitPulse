@@ -31,7 +31,7 @@ use crate::github::{
     checkout_pull_request, create_issue, discover_github_remote, issue_create_argv,
     load_code_scanning_alerts, load_dependabot_alerts, load_github_context,
     load_workflow_runs_report, pr_checkout_argv, validate_issue_payload, CodeScanningReport,
-    DependabotReport, GitHubContext,
+    DependabotReport, GitHubContext, IssueBody,
 };
 use crate::graph::{
     mainline_chain_ids, simplify_history_reporting, LaneSolver, MainlineHint, RawCommitNode,

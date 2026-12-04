@@ -16,7 +16,7 @@ and builds on the following open-source projects:
    Copyright (c) 2020 - Present, Ngo Iok Ui (`wry`), Pierre Krieger & The Rust Windowing contributors (`tao`).
    Licensed under Apache-2.0 OR MIT (see individual LICENSE files under `src-tauri/framework/`).
 
-2. libappindicator-rs (`src-tauri/framework/libappindicator`)
+2. libappindicator-rs (`src-tauri/framework/libappindicator-sys`)
    https://github.com/qDot/libappindicator-rs
    Copyright (c) 2017 Kyle Machulis (qDot)
    Licensed under MIT OR Apache-2.0.
@@ -25,7 +25,8 @@ and builds on the following open-source projects:
    https://github.com/notify-rs/notify
    Copyright (c) Félix Saparelli and notify contributors (CC0-1.0 / Artistic-2.0).
 
-4. webkit2gtk-rs (`src-tauri/framework/webkit2gtk`)
+4. webkit2gtk-rs (`webkit2gtk`, `webkit2gtk-sys`; used from crates.io, no local copy
+   under `src-tauri/framework/` since the 2026-12-02 Tauri 2.13 update)
    https://github.com/tauri-apps/webkit2gtk-rs
    Copyright (c) 2015-2020 The Gtk-rs Project Developers, Antoni Boucher.
    Licensed under MIT.

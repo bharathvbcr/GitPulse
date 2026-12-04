@@ -20,6 +20,7 @@ use super::qos::QosTier;
 #[cfg(not(unix))]
 use super::thread_io;
 use crate::ipc_error::CommandError;
+use crate::procguard::Ownership;
 use std::cell::Cell;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -103,7 +104,18 @@ pub fn run_command_in(
     timeout: Duration,
     cwd: Option<&Path>,
 ) -> Result<Vec<u8>, CommandError> {
-    let output = capture_command(program, args, cwd, timeout, &[])?;
+    run_command_in_env(program, args, timeout, cwd, &[])
+}
+
+/// [`run_command_in`] with extra environment variables for the child.
+pub fn run_command_in_env(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    cwd: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> Result<Vec<u8>, CommandError> {
+    let output = capture_command(program, args, cwd, timeout, extra_env)?;
     if output.success {
         return Ok(output.stdout);
     }
@@ -247,9 +259,57 @@ pub fn run_captured(
     extra_env: &[(&str, &str)],
     tail_cap: usize,
 ) -> Result<RunOutcome, CommandError> {
+    run_captured_as(
+        program,
+        args,
+        cwd,
+        timeout,
+        extra_env,
+        tail_cap,
+        Ownership::Owned,
+    )
+}
+
+/// [`run_captured`] for a launcher a person asked for: an editor's CLI, which
+/// starts (or hands a file to) a program the person expects to keep. `reason`
+/// says what is being opened and is logged with the spawn.
+///
+/// The one production source of [`Ownership::PersonLaunched`]
+/// (`tests/spawn_seam.rs` pins that): on Windows the launcher and whatever it
+/// starts are placed in no Job Object, so they outlive Waylode. It is still
+/// bounded by `timeout`, registered, and reaped like any other child.
+pub fn run_person_launch(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+    tail_cap: usize,
+    reason: &'static str,
+) -> Result<RunOutcome, CommandError> {
+    run_captured_as(
+        program,
+        args,
+        cwd,
+        timeout,
+        extra_env,
+        tail_cap,
+        Ownership::PersonLaunched(reason),
+    )
+}
+
+fn run_captured_as(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+    tail_cap: usize,
+    ownership: Ownership,
+) -> Result<RunOutcome, CommandError> {
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let cmd = build_capture_command(
+    let mut cmd = build_capture_command(
         program,
         args,
         cwd,
@@ -257,11 +317,14 @@ pub fn run_captured(
         path_var.as_deref(),
         home.as_deref(),
     );
+    let mut options = RunOptions::new(timeout);
+    options.ownership = ownership;
     // Spawn/wait failures stay errors. The timeout is detected from the error
-    // `run_bounded` formats for exactly that case (see TIMEOUT_MARKER); the
-    // regression test below pins this contract so a rewording cannot silently
-    // turn timeouts into spawn errors again.
-    match run_bounded(cmd, program, timeout, None) {
+    // the bounded runner formats for exactly that case (see TIMEOUT_MARKER);
+    // the regression test below pins this contract so a rewording cannot
+    // silently turn timeouts into spawn errors again. This is `run_bounded`
+    // with the ownership carried.
+    match run_observed_with(&mut cmd, program, options, None, MAX_OUTPUT_BYTES, &mut ()) {
         Ok(out) => {
             // The drain's own reason wins: it describes the whole stream. The
             // display cap only says this VIEW is a tail, which is a weaker and
@@ -964,6 +1027,9 @@ pub struct RunOptions {
     pub drain_grace: Duration,
     pub qos: Option<QosTier>,
     pub keep_deadline_prefix: bool,
+    /// Whether the child dies with this process. [`Ownership::Owned`] unless
+    /// the caller is [`run_person_launch`].
+    pub ownership: Ownership,
 }
 
 impl RunOptions {
@@ -974,6 +1040,7 @@ impl RunOptions {
             drain_grace: DEFAULT_DRAIN_GRACE,
             qos: None,
             keep_deadline_prefix: false,
+            ownership: Ownership::Owned,
         }
     }
 }
@@ -1301,8 +1368,7 @@ fn validate_spawn_timeout(label: &str, timeout: Duration) -> Result<(), CommandE
 fn admit_and_spawn(
     cmd: &mut Command,
     label: &str,
-    timeout: Duration,
-    options_qos: Option<QosTier>,
+    options: RunOptions,
     observer: &dyn ProcessObserver,
     gate: &'static SpawnGate,
     on_admitted: &dyn Fn(),
@@ -1315,6 +1381,7 @@ fn admit_and_spawn(
     ),
     CommandError,
 > {
+    let (timeout, ownership) = (options.timeout, options.ownership);
     let queue_deadline = gate.clock.now() + timeout;
     default_child_path(cmd);
 
@@ -1338,11 +1405,11 @@ fn admit_and_spawn(
     on_admitted();
 
     let deadline = Instant::now() + timeout;
-    let in_band = QosTier::current(options_qos, class) == QosTier::Background;
+    let in_band = QosTier::current(options.qos, class) == QosTier::Background;
     let spawned = if in_band {
-        crate::procguard::spawn_background(cmd, label)
+        crate::procguard::spawn_background(cmd, label, ownership)
     } else {
-        crate::procguard::spawn(cmd, label)
+        crate::procguard::spawn(cmd, label, ownership)
     };
     #[cfg(all(test, target_os = "macos"))]
     if in_band {
@@ -1460,7 +1527,14 @@ pub(crate) fn spawn_streaming(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let result = admit_and_spawn(cmd, label, timeout, None, &(), spawn_gate(), &|| {});
+    let result = admit_and_spawn(
+        cmd,
+        label,
+        RunOptions::new(timeout),
+        &(),
+        spawn_gate(),
+        &|| {},
+    );
     match result {
         Ok((child, guard, permit, _deadline)) => Ok(StreamingChild {
             child,
@@ -1561,15 +1635,8 @@ fn run_admitted_inner(
     // `capture_command`, `run_bounded`, `run_bounded_capped` and `run_observed`
     // all end up in this function. A per-site fix would have to be remembered
     // by the next spawn someone adds; this one cannot be forgotten.
-    let (mut child, guard, permit, deadline) = admit_and_spawn(
-        cmd,
-        label,
-        timeout,
-        options.qos,
-        observer,
-        gate,
-        on_admitted,
-    )?;
+    let (mut child, guard, permit, deadline) =
+        admit_and_spawn(cmd, label, options, observer, gate, on_admitted)?;
     let _permit = Arc::new(permit);
 
     // On Unix the command waiter owns and drains both nonblocking pipes.

@@ -5653,6 +5653,57 @@ pub const INJECTED_SUBCOMMANDS: [&str; 2] = ["collision-guard", "command-gate"];
 /// The arguments that ask this binary who it is instead of running a hook.
 pub const IDENTITY_FLAGS: [&str; 2] = ["--version", "-V"];
 
+/// The arguments that ask this binary what it does instead of running a hook.
+/// Answered beside [`IDENTITY_FLAGS`], before the subcommand check and without
+/// reading stdin.
+pub const HELP_FLAGS: [&str; 2] = ["--help", "-h"];
+
+/// One line on what a subcommand does, for [`usage`]. Empty for a name this
+/// table does not know, which the `every_subcommand_is_described` test turns
+/// into a failure the moment a subcommand is added without one.
+fn summary(name: &str) -> &'static str {
+    match name {
+        "collision-guard" => "PreToolUse: warn or block an edit another worktree or session holds",
+        "command-gate" => "PreToolUse: judge a shell command against the command policy",
+        "session-brief" => "SessionStart: brief the agent on live worktrees, sessions and tasks",
+        "notify" => {
+            "Notification: forward an agent notification to the app (takes the matcher name)"
+        }
+        "deliver" => "Stop (asyncRewake): wake the agent with a message waiting for it (exit 2)",
+        "peer-inbox" => "Hand the agent the messages its peer sessions left for it",
+        "stop-or-notify" => "Stop: deliver a waiting message, else notify",
+        "permission-bridge" => "PermissionRequest: route the prompt to the app's permission queue",
+        "worktree-create" => {
+            "WorktreeCreate: make the worktree and print its path (exit 75: use plain git)"
+        }
+        "worktree-remove" => "WorktreeRemove: remove the worktree",
+        "lease" => "lease -- <program> [args]: run a build once a build slot is free",
+        _ => "",
+    }
+}
+
+/// What `waylode-hook --help` prints: every subcommand and mode, built from
+/// [`SUBCOMMANDS`] and [`BINARY_MODES`] so the list cannot drift from the
+/// dispatcher. Plain text for a person; a hook host never sends the flag.
+pub fn usage() -> String {
+    let mut text = String::from(
+        "waylode-hook: the hook executable agent hosts invoke.\n\n\
+         Usage: waylode-hook <subcommand> [args]   (hook JSON on stdin, decision on stdout)\n\
+         \x20      waylode-hook --version | --help\n\n\
+         Subcommands:\n",
+    );
+    // The lease wrapper is unix-only (`maybe_run` is compiled out elsewhere), so
+    // it is listed only where `waylode-hook lease` works. `identity()` still
+    // advertises it everywhere, as it always has.
+    for name in SUBCOMMANDS
+        .iter()
+        .chain(BINARY_MODES.iter().filter(|_| cfg!(unix)))
+    {
+        text.push_str(&format!("  {name:<18} {}\n", summary(name)));
+    }
+    text
+}
+
 /// This build's version, the same string `gitpulse-mcp` reports in its
 /// handshake.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -13141,6 +13192,40 @@ done
         #[cfg(unix)]
         assert_eq!(BINARY_MODES, [lease_wrapper::SUBCOMMAND]);
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn usage_lists_every_subcommand_and_mode_with_a_description() {
+        let text = usage();
+        for name in SUBCOMMANDS
+            .iter()
+            .chain(BINARY_MODES.iter().filter(|_| cfg!(unix)))
+        {
+            let line = text
+                .lines()
+                .find(|line| line.trim_start().starts_with(name))
+                .unwrap_or_else(|| panic!("usage omits {name}: {text}"));
+            assert!(!summary(name).is_empty(), "{name} has no description");
+            assert!(line.contains(summary(name)), "{line}");
+        }
+        assert!(text.contains("--version"));
+        assert_eq!(
+            text.contains("lease"),
+            cfg!(unix),
+            "lease is listed only where it works"
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(text.trim()).is_err());
+    }
+
+    #[test]
+    fn a_help_flag_is_never_mistaken_for_a_subcommand_or_identity() {
+        for flag in HELP_FLAGS {
+            assert!(!SUBCOMMANDS.contains(&flag), "{flag} is also a subcommand");
+            assert!(
+                !IDENTITY_FLAGS.contains(&flag),
+                "{flag} is also an identity flag"
+            );
+        }
     }
 
     #[test]

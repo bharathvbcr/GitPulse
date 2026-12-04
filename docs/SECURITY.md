@@ -1113,6 +1113,10 @@ new reasoned exception, RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend):
 release builds use the stable toolchain and set no AVX-512 cfg or target
 feature, so that backend is not compiled, and the 4.1.3 copy under `snow` uses
 only x-only X25519, which the advisory exempts (see `src-tauri/deny.toml`).
+On 2026-12-03, once the fixed 5.1.0 cleared the publish cooldown, the 5.x copy
+(under `ed25519-dalek` 3 and `x25519-dalek` 3) moved to it in every lockfile
+that carries it; the exception now covers only `snow`'s 4.1.3, for which no
+fixed 4.x release exists.
 `cookie` moved to 0.18.3 and its exception was removed. In `apps/mobile`,
 `overrides` pin `zod` to `^4.6.7`, `minimatch@^10` dependents to `11.0.9`,
 `cross-spawn@^7` to `7.1.0` (GHSA-ghv9-86vm-4v8m, first patched release) and

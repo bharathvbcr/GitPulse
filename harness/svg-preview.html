@@ -7,6 +7,7 @@
 <body>
 <div id="app"></div>
 <pre id="result"></pre>
+<script src="./hostOverrides.js"></script>
 <script type="module">
   import "../src/app.css";
   import { mount, tick } from "svelte";
@@ -643,18 +644,13 @@
     // 14. Copy Data URI and Copy as PNG rasterization
     const copiedTexts = [];
     const copiedItems = [];
-    const origClipboard = navigator.clipboard;
-    const origClipboardItem = window.ClipboardItem;
     class HarnessClipboardItem {
       constructor(entries) { this.entries = entries; }
     }
-    Object.defineProperty(window, "ClipboardItem", { value: HarnessClipboardItem, configurable: true });
-    Object.defineProperty(navigator, "clipboard", {
-      value: {
-        writeText: async (txt) => { copiedTexts.push(txt); },
-        write: async (items) => { copiedItems.push(...items); },
-      },
-      configurable: true,
+    window.__gpStubs.set("ClipboardItem", HarnessClipboardItem);
+    window.__gpStubs.set("clipboard", {
+      writeText: async (txt) => { copiedTexts.push(txt); },
+      write: async (items) => { copiedItems.push(...items); },
     });
     try {
       primaryHost().querySelector('[data-testid="svg-copy-data-uri"]').click();
@@ -669,8 +665,8 @@
         pngBlob.type === "image/png" &&
         pngBlob.size > 0);
     } finally {
-      Object.defineProperty(navigator, "clipboard", { value: origClipboard, configurable: true });
-      Object.defineProperty(window, "ClipboardItem", { value: origClipboardItem, configurable: true });
+      window.__gpStubs.clear("clipboard");
+      window.__gpStubs.clear("ClipboardItem");
     }
 
     // 15. Persisted preferences across remount, fromBase64 read-only mode, and hasNul error rendering

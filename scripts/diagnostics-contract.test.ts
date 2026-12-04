@@ -161,7 +161,11 @@ describe("every declared panel source actually reports", () => {
    * any less reported. Test files are excluded on purpose — a source named
    * only from a test would satisfy this contract while the app stayed silent.
    */
+  const io = { walks: 0 };
+  let reported: Set<string> | undefined;
   const used = (): Set<string> => {
+    if (reported) return reported;
+    io.walks++;
     const root = fileURLToPath(new URL("../src/lib/", import.meta.url));
     const found = new Set<string>();
     const walk = (dir: string): void => {
@@ -181,12 +185,22 @@ describe("every declared panel source actually reports", () => {
       }
     };
     walk(root);
+    reported = found;
     return found;
   };
 
   it("finds both sides of the comparison", () => {
     expect(declared().length).toBeGreaterThan(5);
     expect(used().size).toBeGreaterThan(5);
+  });
+
+  // Every comparison below asks `used()` once per source, so a walk that reads
+  // all of src/lib each call costs sources x files, which Windows file opens
+  // (Defender) stretch past vitest's 5 s default. Count the walks instead of
+  // timing them: the tree is read once however often it is asked.
+  it("reads the source tree once, however many sources are checked", () => {
+    for (let i = 0; i < 5; i++) used();
+    expect(io.walks).toBe(1);
   });
 
   it("leaves no panel source declared but silent", () => {

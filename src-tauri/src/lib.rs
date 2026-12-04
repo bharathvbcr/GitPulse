@@ -128,6 +128,12 @@ use desktop::{
     cmd_take_pending_open, cmd_webview_idle_hint,
 };
 #[cfg(feature = "gui")]
+use logging::crash::{
+    cmd_crash_report_bundle, cmd_crash_report_comment, cmd_crash_report_pending,
+    cmd_crash_report_post, cmd_crash_report_preflight, cmd_crash_report_resolve,
+    cmd_crash_safe_mode_clear, cmd_crash_safe_mode_status,
+};
+#[cfg(feature = "gui")]
 use logging::{
     cmd_diagnostic_log_files, cmd_diagnostic_log_forward, cmd_diagnostic_log_tail,
     cmd_diagnostic_persisted_log, cmd_diagnostic_reveal_logs, cmd_diagnostic_set_detailed,
@@ -271,6 +277,11 @@ pub fn run() {
     if let desktop::launch::Launch::Exit = desktop::launch::establish() {
         return;
     }
+    // From here a panic is this app's own: record it for the next launch, even
+    // in plugin setup, profile migration or window creation, which all run
+    // before `begin_session` below.
+    #[cfg(not(test))]
+    logging::crash::arm_early();
     // Carry over legacy GitPulse/ -> Waylode/ profile data ONLY after
     // single-instance ownership is established and gated to the shipped bundle
     // identifier so `tauri dev` / unbundled binaries never touch real user data.
@@ -305,6 +316,12 @@ pub fn run() {
     // commands the UI had in flight running against the user's repository.
     let signals = procguard::install_signal_handlers();
     signals.log_setup();
+    // The same logoff or force-kill that skips the signal sweep (the desktop
+    // app has no console, so on Windows it gets only `WM_ENDSESSION`, which
+    // ends it with `process::exit`) must not leave its children running. Each
+    // owned child is held in a job of its own by `procguard::spawn`; this only
+    // puts in the log whether that can work here.
+    procguard::containment().log_setup();
     let builder = tauri::Builder::default();
     // Registered before every other plugin, as this one requires: it decides
     // whether this process is the app or a message to the app, and nothing
@@ -359,6 +376,9 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            // This launch owns the app now: read how the last one ended, then
+            // mark this one as running (cleared by `teardown::run`).
+            logging::crash::begin_session();
             // A signal exit stops what procguard does not own; the normal exit
             // reaches the same teardown from `RunEvent::Exit`.
             {
@@ -463,6 +483,14 @@ pub fn run() {
                     terminals.session_ledger().emit_view(app.handle());
                 }
                 let ledger_app = app.handle().clone();
+                // Safe mode (a crash loop) leaves what an earlier session held
+                // alone: the terminal host is not reconnected, so no earlier run
+                // is adopted or released, until the person starts normally.
+                let restore_runs = !logging::crash::safe_mode();
+                if !restore_runs {
+                    log::warn!(target: "terminal", "safe mode: the terminal host is not reconnected and earlier task runs are left alone");
+                }
+                if restore_runs {
                 if let Err(error) = supervisor::spawn_once(
                     "task-run-reconcile",
                     "task run reconcile",
@@ -495,6 +523,7 @@ pub fn run() {
                     })
                 {
                     log::warn!(target: "workbench", "task run reconciliation did not start: {error}");
+                }
                 }
             }
             // Session notifications share the notification centre installed
@@ -940,6 +969,14 @@ pub fn run() {
             cmd_diagnostic_log_forward,
             cmd_diagnostic_set_detailed,
             cmd_diagnostic_reveal_logs,
+            cmd_crash_report_pending,
+            cmd_crash_report_resolve,
+            cmd_crash_report_post,
+            cmd_crash_report_comment,
+            cmd_crash_report_preflight,
+            cmd_crash_report_bundle,
+            cmd_crash_safe_mode_status,
+            cmd_crash_safe_mode_clear,
             cmd_ledger_tail,
             cmd_ledger_status,
             cmd_task_view,

@@ -42,6 +42,11 @@ impl Drop for InsideLogger {
     }
 }
 
+/// The marker writers belong to every build, the dialog and the send path only
+/// to the app (the headless binaries link the library without its commands),
+/// so the half the commands use is unused there.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub(crate) mod crash;
 pub(crate) mod forward;
 pub(crate) mod performance;
 pub(crate) mod retention;
@@ -1345,8 +1350,18 @@ pub(crate) fn install_panic_hook_for(logger: Arc<RingLogger>) {
         // every reader of this log — the ring, the file, the report — treats a
         // line as an entry, and an embedded newline would forge entries that
         // no longer parse.
-        for line in backtrace_lines(PANIC_BACKTRACE_LINES) {
-            logger.write_entry(Level::Error, "panic", &line);
+        let frames = backtrace_lines(PANIC_BACKTRACE_LINES);
+        for line in &frames {
+            logger.write_entry(Level::Error, "panic", line);
+        }
+        // The same capture, for the next launch to offer as a crash report.
+        // Armed by the app alone; a no-op in every other binary.
+        if let Err(error) = crash::record_panic(&payload, &location, &frames) {
+            logger.write_entry(
+                Level::Warn,
+                "panic",
+                &format!("crash marker not written: {error}"),
+            );
         }
     }));
 }
@@ -1804,6 +1819,61 @@ mod tests {
         assert!(
             lines.iter().any(|l| l.contains("panic at ")),
             "hook must record a location: {lines:?}"
+        );
+    }
+
+    /// The hook is also the crash marker's only writer. Unarmed (every binary but
+    /// the app) it leaves nothing; armed, a panic is what the next launch is
+    /// offered, with the same backtrace the log got.
+    ///
+    /// The hook is process-global, so an unrelated test's panic can land in the
+    /// armed window and win the burst rule. The probe is unique and the arming
+    /// is retried on a fresh directory until the marker is ours, so the test
+    /// asserts the hook's behaviour and not the scheduler's.
+    #[test]
+    fn panic_hook_writes_the_crash_marker_only_when_the_app_armed_it() {
+        let _guard = HOOK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let original = std::panic::take_hook();
+        let logger = Arc::new(RingLogger::new(LevelFilter::Trace));
+        install_panic_hook_for(logger.clone());
+
+        // Armed on a directory and then disarmed: the hook has a directory it
+        // could write to and must still leave it empty.
+        let unarmed = tempfile::tempdir().expect("tempdir");
+        crash::arm_for_tests(unarmed.path().to_path_buf(), "1-1");
+        crash::disarm_for_tests();
+        let _ = std::panic::catch_unwind(|| panic!("unarmed-probe-7c1e"));
+        assert!(
+            crash::current_for_tests(unarmed.path()).is_none(),
+            "unarmed panic wrote a marker"
+        );
+
+        let mut ours = None;
+        // The hook is process-wide, so another test's panic can replace ours
+        // between the arm and the read; each attempt is a fresh arm, retried
+        // until the marker is the one this panic wrote.
+        crate::test_support::wait_until(std::time::Duration::from_secs(10), || {
+            let dir = tempfile::tempdir().expect("tempdir");
+            crash::arm_for_tests(dir.path().to_path_buf(), "4242-1");
+            let _ = std::panic::catch_unwind(|| panic!("armed-probe-7c1e"));
+            crash::disarm_for_tests();
+            ours = crash::current_for_tests(dir.path())
+                .filter(|marker| marker.message == "armed-probe-7c1e");
+            ours.is_some()
+        });
+        std::panic::set_hook(original);
+
+        let marker = ours.expect("the armed hook never wrote its own panic's marker");
+        assert_eq!(marker.kind, crash::CrashKind::Panic);
+        assert_eq!(marker.session_id, "4242-1");
+        assert!(
+            marker.location.contains("logging.rs"),
+            "location: {}",
+            marker.location
+        );
+        assert!(
+            !marker.backtrace.is_empty(),
+            "the marker carries the backtrace the log got"
         );
     }
 

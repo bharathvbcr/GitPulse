@@ -10,6 +10,9 @@ pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
 pub mod pr_worktree;
+/// Used by the crash report's commands, which only the app registers.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub(crate) mod upstream;
 use outcome::RunOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2320,12 +2323,23 @@ pub fn validate_issue_payload(title: &str, body: &str, labels: &[String]) -> Res
     Ok(())
 }
 
+/// Where an issue's body travels to `gh`. A body is attacker-sized text (up to
+/// 64 KiB) and an argv entry is not: Windows `CreateProcess` caps the whole
+/// command line near 32K characters, so a long body belongs in a file.
+#[derive(Debug, Clone, Copy)]
+pub enum IssueBody<'a> {
+    /// `--body <text>`, what the command gate renders and judges.
+    Inline(&'a str),
+    /// `--body-file <path>`: the caller owns the file and its removal.
+    File(&'a Path),
+}
+
 /// The exact argv [`create_issue`] runs, program name included — the single
 /// source both the command gate and the executor render from.
 pub fn issue_create_argv(
     remote: &GitHubRepoRef,
     title: &str,
-    body: &str,
+    body: IssueBody<'_>,
     labels: &[String],
 ) -> Vec<String> {
     let mut args = vec![
@@ -2334,9 +2348,17 @@ pub fn issue_create_argv(
         "create".to_string(),
         "--title".to_string(),
         title.trim().to_string(),
-        "--body".to_string(),
-        body.to_string(),
     ];
+    match body {
+        IssueBody::Inline(text) => {
+            args.push("--body".to_string());
+            args.push(text.to_string());
+        }
+        IssueBody::File(path) => {
+            args.push("--body-file".to_string());
+            args.push(path.to_string_lossy().into_owned());
+        }
+    }
     for label in labels
         .iter()
         .map(|label| label.trim())
@@ -2362,7 +2384,7 @@ pub fn create_issue(
         return Err(reason.into());
     }
 
-    let args = issue_create_argv(remote, title, body, labels);
+    let args = issue_create_argv(remote, title, IssueBody::Inline(body), labels);
     let refs: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     let stdout = run_command_in("gh", &refs, Duration::from_secs(90), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
@@ -4458,7 +4480,7 @@ mod tests {
             name: "r".into(),
         };
         let labels = vec!["bug".to_string(), "  ".to_string(), "  ui ".to_string()];
-        let argv = issue_create_argv(&remote, "  Title  ", "Body", &labels);
+        let argv = issue_create_argv(&remote, "  Title  ", IssueBody::Inline("Body"), &labels);
         assert_eq!(argv.first().map(String::as_str), Some("gh"));
         assert_eq!(
             argv,

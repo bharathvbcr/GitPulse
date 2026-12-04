@@ -119,6 +119,9 @@ jobs:
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          # A manual dispatch runs in the default branch's cache scope while building
+          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
+          save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
 
       - name: Install Frontend Dependencies
@@ -368,6 +371,9 @@ jobs:
         with:
           workspaces: src-tauri
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          # A manual dispatch runs in the default branch's cache scope while building
+          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
+          save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
 
       - name: Install Frontend Dependencies

@@ -227,8 +227,12 @@ fn run(bin: &Path, args: &[&str], scratch: &Path, tag: &str) -> Result<Ran, Stri
         .stdin(Stdio::null())
         .stdout(open(&out_path)?)
         .stderr(open(&err_path)?);
-    let (mut child, registration) = crate::procguard::spawn(&mut cmd, "leak-scan recall oracle")
-        .map_err(|e| format!("could not start {}: {e}", bin.display()))?;
+    let (mut child, registration) = crate::procguard::spawn(
+        &mut cmd,
+        "leak-scan recall oracle",
+        crate::procguard::Ownership::Owned,
+    )
+    .map_err(|e| format!("could not start {}: {e}", bin.display()))?;
     let started = Instant::now();
     let status = loop {
         match registration.poll(|| child.try_wait()) {

@@ -23,6 +23,10 @@ pub const TERMINAL_DEADLINE: Duration = Duration::from_secs(8);
 pub fn run(terminals: &TerminalSessions) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // First: a quit has begun. Recorded now, not when teardown ends, because
+        // a terminal wait or a procguard hook that wedges and is then killed
+        // was still a quit somebody asked for, not a crash.
+        crate::logging::crash::mark_clean_exit();
         steps(terminals, TERMINAL_DEADLINE, || {
             let sweep = crate::procguard::reap_all(crate::procguard::CHILD_GRACE);
             if sweep.is_complete() {
