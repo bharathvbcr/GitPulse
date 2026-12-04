@@ -478,10 +478,12 @@ describe("remote release lifecycle", () => {
       conclusion: "success",
     }));
     const page1 = [...required.slice(0, 15), ...filler]; // 100 jobs
-    const page2 = required.slice(15); // remaining 7 required jobs -> total 107
+    const page2 = required.slice(15); // the remaining required jobs
+    const total = page1.length + page2.length; // past 100, so a second page
+    expect(total).toBeGreaterThan(100);
     const pagedOk = fixture({
       release: null,
-      ciJobPages: {"ci.yml": [{jobs: page1, total_count: 107}, {jobs: page2, total_count: 107}]},
+      ciJobPages: {"ci.yml": [{jobs: page1, total_count: total}, {jobs: page2, total_count: total}]},
     });
     expect(runReleaseStage({...options, stage: "ready"}, pagedOk.run).stage).toBe("ready");
     expect(pagedOk.calls.some(call => call.some(arg => arg.includes("actions/runs/100/jobs?filter=latest&per_page=100&page=2")))).toBe(true);
@@ -489,14 +491,14 @@ describe("remote release lifecycle", () => {
     const page2Failed = page2.map((job, idx) => (idx === 0 ? {...job, conclusion: "failure"} : job));
     const pagedFail = fixture({
       release: null,
-      ciJobPages: {"ci.yml": [{jobs: page1, total_count: 107}, {jobs: page2Failed, total_count: 107}]},
+      ciJobPages: {"ci.yml": [{jobs: page1, total_count: total}, {jobs: page2Failed, total_count: total}]},
     });
     expect(() => runReleaseStage({...options, stage: "ready"}, pagedFail.run)).toThrow(/did not succeed/);
 
     // Refuse when total_count mutates mid-pagination.
     const mutated = fixture({
       release: null,
-      ciJobPages: {"ci.yml": [{jobs: page1, total_count: 107}, {jobs: page2, total_count: 108}]},
+      ciJobPages: {"ci.yml": [{jobs: page1, total_count: total}, {jobs: page2, total_count: total + 1}]},
     });
     expect(() => runReleaseStage({...options, stage: "ready"}, mutated.run)).toThrow(/changed during pagination/);
 

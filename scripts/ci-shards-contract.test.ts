@@ -100,14 +100,29 @@ export function shardProblems(ci: string, nextest: string): string[] {
     if (!line.includes("--test-threads=1")) problems.push("a `cargo test` gate line lost `--test-threads=1`");
   }
 
-  // The macOS shards build the library's unit tests in a step of their own
-  // before the nextest run: in one build they took 51-101 min on most runners.
+  // The macOS shards run the suite rust-build-macos built, and build nothing:
+  // building it in every shard took 51-101 min on most runners, past the limit.
+  const macBuild = jobText(ci, "rust-build-macos");
   const macShards = jobText(ci, "rust-test-macos");
-  const preBuild = macShards.search(/\n\s+run: cargo test --manifest-path src-tauri\/Cargo\.toml --locked --lib --no-run\n/);
-  const macRun = macShards.search(/\bcargo nextest run\b/);
-  if (preBuild < 0 || macRun < 0 || preBuild > macRun) {
-    problems.push("rust-test-macos: no step builds the library's unit tests before the nextest run, which then builds the lib and its test harness side by side");
+  if (!macBuild) problems.push("ci.yml has no `rust-build-macos` job to build the macOS suite once");
+  const preBuild = macBuild.search(/\n\s+run: cargo test --manifest-path src-tauri\/Cargo\.toml --locked --lib --no-run\n/);
+  const archive = macBuild.search(/\n\s+run: cargo nextest archive --manifest-path src-tauri\/Cargo\.toml --locked --archive-file nextest-archive-macos\.tar\.zst\n/);
+  if (archive < 0) problems.push("rust-build-macos: no step packs the suite into nextest-archive-macos.tar.zst");
+  if (preBuild < 0 || (archive >= 0 && preBuild > archive)) {
+    problems.push("rust-build-macos: no step builds the library's unit tests before the archive, which then builds the lib and its test harness side by side");
   }
+  if (!/name: nextest-archive-macos\n\s+path: nextest-archive-macos\.tar\.zst\n\s+if-no-files-found: error/.test(macBuild)) {
+    problems.push("rust-build-macos: does not upload nextest-archive-macos, failing when there is nothing to upload");
+  }
+  if (!/\n    needs: rust-build-macos\n/.test(macShards)) problems.push("rust-test-macos: does not need rust-build-macos, so a shard can start before the suite is built");
+  if (!/name: nextest-archive-macos\n/.test(macShards)) problems.push("rust-test-macos: does not download nextest-archive-macos");
+  const macRunLine = macShards.split("\n").find((line) => /\bcargo nextest run\b/.test(line)) ?? "";
+  if (!/--archive-file nextest-archive-macos\.tar\.zst --extract-to src-tauri\b/.test(macRunLine)) {
+    problems.push("rust-test-macos: the nextest run does not run the archive extracted at src-tauri/target, where its compile-time binary paths point");
+  }
+  if (/Swatinem\/rust-cache|\bcargo (test|build)\b/.test(macShards)) problems.push("rust-test-macos: a shard builds or restores a Rust cache, though it runs a prebuilt suite");
+  const pin = (text: string) => /tool: cargo-nextest@(\d+\.\d+\.\d+)/.exec(text)?.[1];
+  if (!pin(macBuild) || pin(macBuild) !== pin(macShards)) problems.push("rust-build-macos and rust-test-macos pin different cargo-nextest versions");
 
   const profile = /\n\[profile\.ci\]\n([^[]*)/.exec(nextest)?.[1] ?? "";
   if (!/^test-threads\s*=\s*1\s*$/m.test(profile)) problems.push("[profile.ci] is not `test-threads = 1`");
@@ -201,11 +216,23 @@ describe("ci shards contract", () => {
     it("a completeness job that no longer waits for one OS's extras", () => {
       has(broken(", rust-test-windows-extras", ""), "does not need both rust-test-windows and rust-test-windows-extras");
     });
-    it("a macOS shard that builds everything in the nextest run", () => {
+    it("a macOS build that builds the lib and its test harness together", () => {
       has(broken(/\n      - name: Build the library's unit tests first\n        run: [^\n]*\n/, "\n"), "no step builds the library's unit tests");
     });
     it("a pre-build that runs tests instead of only building", () => {
       has(broken("--locked --lib --no-run", "--locked --lib"), "lost `--test-threads=1`");
+    });
+    it("a macOS shard that starts before the suite is built", () => {
+      has(broken("    needs: rust-build-macos\n", ""), "does not need rust-build-macos");
+    });
+    it("a macOS shard that builds its own suite again", () => {
+      has(broken("--archive-file nextest-archive-macos.tar.zst --extract-to src-tauri --extract-overwrite ", "--manifest-path src-tauri/Cargo.toml --locked "), "does not run the archive");
+    });
+    it("a macOS archive extracted away from where its binary paths point", () => {
+      has(broken("--extract-to src-tauri ", ""), "extracted at src-tauri/target");
+    });
+    it("a macOS build whose archive is never uploaded", () => {
+      has(broken("          name: nextest-archive-macos\n          path:", "          name: nextest-archive\n          path:"), "does not upload nextest-archive-macos");
     });
     it("a profile that is no longer serial", () => {
       has(shardProblems(ci, nextest.replace(/(\[profile\.ci\]\ntest-threads = )1/, "$14")), "test-threads = 1");

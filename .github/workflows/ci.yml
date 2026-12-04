@@ -868,11 +868,98 @@ jobs:
           path: nextest-list.json
           if-no-files-found: error
 
+  # The macOS suite's test binaries, built once for the three shards below.
+  # Each shard used to build the whole suite and then run a third of it, and
+  # that build took 51-101 min on most macos-latest runners (5-7 min on a few),
+  # which put most shards past their 120-minute limit. Built here one cargo step
+  # at a time, as the extras job builds the same targets in 8-19 min a step, and
+  # packed with `cargo nextest archive` for the shards to download and run.
+  rust-build-macos:
+    name: Rust Tests (macOS, build for the shards)
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      # `shared-key` names the cache for the OS alone, so this job and the
+      # extras job restore and save one cache.
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            src-tauri
+            crates/waylode-worktree
+            crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          shared-key: rust-test-${{ runner.os }}
+          cache-on-failure: true
+
+      # The same pin as the shards: an archive is read by the nextest that runs it.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      # The Rust build embeds ../dist (see rust-test-linux).
+      - name: Frontend Vite Build
+        run: bun run build
+
+      # The library's unit-test binary on its own first. Built in one nextest
+      # invocation, rustc compiled the `waylode` lib and its test harness side
+      # by side, the build that ran 51-101 min.
+      - name: Build the library's unit tests first
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
+
+      # Builds what is left (the lib, the app binary, the integration tests)
+      # and packs every test binary, the binaries the integration tests start
+      # (CARGO_BIN_EXE_*) and the build scripts' OUT_DIRs into one .tar.zst.
+      - name: Build and pack the suite
+        run: cargo nextest archive --manifest-path src-tauri/Cargo.toml --locked --archive-file nextest-archive-macos.tar.zst
+
+      # Already zstd, so the upload does not compress it again. A day is enough:
+      # only this run's shards read it.
+      - name: Upload the suite for the shards
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nextest-archive-macos
+          path: nextest-archive-macos.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
   # The macOS suite as three serial nextest shards. Three, because the macOS
   # runner allowance is five concurrent jobs and the frontend, lint and extras
   # jobs hold the rest.
   rust-test-macos:
     name: Rust Tests (macOS, shard ${{ matrix.shard }}/3)
+    # Runs the suite rust-build-macos built; a shard builds nothing.
+    needs: rust-build-macos
     runs-on: macos-latest
     timeout-minutes: 120
     strategy:
@@ -889,26 +976,6 @@ jobs:
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: '1.100.0'
-
-      - name: Key the Rust cache to this runner image
-        shell: bash
-        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
-
-      # `shared-key` names the cache for the OS alone, so the three shards and
-      # the extras job restore and save one cache. Without it the key carries the
-      # job id but no matrix value, which makes the shards collide the same way
-      # by accident.
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: |
-            src-tauri
-            crates/waylode-worktree
-            crates/waylode-gate-proxy
-            src-tauri/crates/waylode-vt
-          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
-          shared-key: rust-test-${{ runner.os }}
-          cache-on-failure: true
 
       # Pinned to the version this was written against (and ci:local runs), so a
       # nextest release cannot change the partition hash or the report between
@@ -1015,21 +1082,20 @@ jobs:
           path: ~/.cache/gitpulse-ci/manvi
           key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
-      # The library's unit-test binary, built on its own before nextest builds
-      # the rest. Built in one nextest invocation, rustc compiled the `waylode`
-      # lib and its test harness side by side, and that build took 51-101 min on
-      # 23 of 26 macos-latest runners (2026-12-03/04, cache hit or miss alike) and
-      # 5-7 min on the other 3, which put most shards past the 120-minute limit.
-      # The extras job, building the same targets one cargo step at a time on the
-      # same runners, took 8-19 min a step. Builds only; the shard runs below.
-      - name: Build the library's unit tests first
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
+      - name: Download the suite rust-build-macos built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive-macos
 
       # This shard's bucket of the suite. `--profile ci` is one test at a time
       # and writes target/nextest/ci/junit.xml, which the completeness job reads.
+      # `--extract-to src-tauri` unpacks the archive's target/ at
+      # src-tauri/target, where it was built: the integration tests carry the
+      # app binary's path from compile time (`env!("CARGO_BIN_EXE_waylode")`),
+      # and the checkout is at the same path on every runner.
       - name: Rust Unit & Integration Tests (nextest shard)
         if: ${{ !cancelled() }}
-        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/3
+        run: cargo nextest run --archive-file nextest-archive-macos.tar.zst --extract-to src-tauri --extract-overwrite --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/3
 
       # `if-no-files-found: error`: a shard that wrote no report must turn this
       # red, not leave the completeness job one report short without a word.
@@ -1150,7 +1216,8 @@ jobs:
           out="$(cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact procguard::tests::concurrent_spawns_never_inherit_a_siblings_descriptors --test-threads=1 2>&1 | tee /dev/stderr)"
           grep -q "test result: ok. 1 passed" <<<"$out"
 
-      # Builds nothing new: the test binaries are the ones just built.
+      # Builds the app binary and the integration tests, which the steps above
+      # did not, then lists every test in them.
       - name: List the whole Rust suite
         if: ${{ !cancelled() }}
         shell: bash
