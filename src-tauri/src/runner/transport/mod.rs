@@ -875,4 +875,32 @@ mod tests {
         assert!(validate_host_key_fingerprint("SHA256:short").is_err());
         assert!(validate_host_key_fingerprint("SHA256:%%%").is_err());
     }
+
+    // Not `#[cfg(unix)]`: the alphabet is the contract on every platform. A
+    // Windows path (backslash separators, a verbatim `\\?\` prefix, a UNC
+    // share) is outside it by design, which is one reason remote runners are
+    // declared unsupported off Unix (`service::platform_supported`). This runs
+    // on the Windows CI legs so that refusal stays pinned there too.
+    #[test]
+    fn a_recorded_path_never_holds_a_backslash() {
+        for good in [
+            "/Users/a/.ssh/id_ed25519",
+            "/home/a/.config/waylode/runner-known-hosts/r-0123456789ab.known_hosts",
+            "C:/Users/a/known_hosts",
+            "/srv/a b/c@d+e:f=g,h-i_j.k",
+        ] {
+            assert!(is_recorded_path(good), "{good:?}");
+            assert!(crate::runner::ssh::is_recorded_path(good), "{good:?}");
+        }
+        for bad in [
+            r"C:\Users\a\AppData\Roaming\waylode\runner-known-hosts\r-1.known_hosts",
+            r"\\?\C:\Users\a\AppData\Roaming\waylode\runners.json",
+            r"\\server\share\known_hosts",
+            r"/tmp/mixed\separator",
+            "\\",
+        ] {
+            assert!(!is_recorded_path(bad), "{bad:?}");
+            assert!(!crate::runner::ssh::is_recorded_path(bad), "{bad:?}");
+        }
+    }
 }

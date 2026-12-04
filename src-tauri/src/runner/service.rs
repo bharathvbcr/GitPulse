@@ -165,6 +165,11 @@ struct Shared {
     starting: Mutex<BTreeSet<String>>,
     /// The task attempts a start is running for now: one start per attempt.
     attempts: Mutex<BTreeSet<String>>,
+    /// A test's stand-in for an OS that does not run remote runners, so the
+    /// refusal is exercised on the platforms that do. Shared by every clone of
+    /// the service, so a command run off the test's thread sees it too.
+    #[cfg(test)]
+    platform_forced_off: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -173,6 +178,26 @@ pub struct RunnerService {
 }
 
 static SERVICE: OnceLock<RunnerService> = OnceLock::new();
+
+/// Whether remote runners run on this OS: only on Unix, where their contract
+/// holds (an OpenSSH client, POSIX shell scripts on both ends, unix sockets for
+/// connection sharing, and local paths [`ssh::is_recorded_path`] accepts, which
+/// refuses a backslash). The one owner of the answer: [`RunnerService::status`]
+/// reports it and every entry point that would reach or create a runner is
+/// refused on it. Lift it here if Windows support lands.
+pub const fn platform_supported() -> bool {
+    cfg!(unix)
+}
+
+/// This OS as a person names it, for a refusal that says where it ran.
+pub(crate) fn os_label() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    }
+}
 
 /// What a test answers [`RunnerService::global`] with, so code that asks the
 /// process's service (an attempt's preparation) can be driven against a fake
@@ -474,8 +499,32 @@ impl RunnerService {
                 in_flight: Mutex::new(BTreeSet::new()),
                 starting: Mutex::new(BTreeSet::new()),
                 attempts: Mutex::new(BTreeSet::new()),
+                #[cfg(test)]
+                platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
         }
+    }
+
+    /// [`platform_supported`] for this service.
+    fn runs_here(&self) -> bool {
+        #[cfg(test)]
+        if self
+            .shared
+            .platform_forced_off
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        platform_supported()
+    }
+
+    /// Makes this service (and its clones) answer as if on an OS that does not
+    /// run remote runners.
+    #[cfg(test)]
+    pub(crate) fn force_platform_unsupported(&self) {
+        self.shared
+            .platform_forced_off
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether a start in this process is still running for session `sid`, or
@@ -554,6 +603,14 @@ impl RunnerService {
         refusal.into()
     }
 
+    /// Whether ssh may be run at all: on a platform that runs remote runners,
+    /// with an ssh binary. The local reads (the list, the sessions, the tick,
+    /// remove) look at a runner only when this holds, and otherwise answer from
+    /// the record, as they do when ssh is missing.
+    fn ssh_usable(&self) -> bool {
+        self.runs_here() && self.deps().ssh.available()
+    }
+
     fn gate_ssh(&self) -> Result<(), RunnerRefusal> {
         if self.deps().ssh.available() {
             Ok(())
@@ -566,7 +623,38 @@ impl RunnerService {
         }
     }
 
+    /// Refuses on an OS that does not run remote runners ([`platform_supported`]),
+    /// before ssh is looked for, anything is read from a host or a VM is asked
+    /// for, so the refusal names the platform rather than whatever would have
+    /// failed first.
+    fn gate_platform(&self) -> Result<(), RunnerRefusal> {
+        if self.runs_here() {
+            return Ok(());
+        }
+        Err(refuse(
+            Code::PlatformUnsupported,
+            format!(
+                "Remote runners are not supported on {}: they work from Unix-like systems \
+                 such as macOS and Linux. Nothing was sent and nothing was created.",
+                os_label()
+            ),
+        ))
+    }
+
+    /// The gate of the calls exempt from the platform refusal, as teardown is:
+    /// the approvals list (a local read) and revoking (which only narrows
+    /// access). Where runners run they still need ssh, as before; off platform
+    /// they answer from local state and never ask a host.
+    fn gate_local(&self) -> Result<(), RunnerError> {
+        self.gate_features(false)?;
+        if self.runs_here() {
+            self.gate_ssh()?;
+        }
+        Ok(())
+    }
+
     fn gate(&self, snapshot_import: bool) -> Result<(), RunnerError> {
+        self.gate_platform()?;
         self.gate_features(snapshot_import)?;
         self.gate_ssh()?;
         Ok(())
@@ -765,7 +853,7 @@ impl RunnerService {
             build: "present",
             primary: true,
             problem,
-            platform_supported: cfg!(unix),
+            platform_supported: self.runs_here(),
             multiplexing,
             multiplexing_note: if multiplexing {
                 None
@@ -1323,6 +1411,9 @@ impl RunnerService {
         &self,
         req: provision::ProvisionRequest,
     ) -> Result<RunnerView, RunnerError> {
+        // A VM made here could never be used (or even registered: its pinned
+        // files would be backslash paths), and it would bill until torn down.
+        self.gate_platform()?;
         self.gate_cloud_vms()?;
         provision::validate_provision_request(&req)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
@@ -1935,7 +2026,7 @@ impl RunnerService {
             .into());
         }
         let asked = runner.tools.is_some()
-            && self.deps().ssh.available()
+            && self.ssh_usable()
             && self.refresh_liveness(runner_id)?.is_some();
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?.clone();
@@ -2113,6 +2204,10 @@ impl RunnerService {
         runner: &Runner,
         timeout: Duration,
     ) -> Result<approval::Current, RunnerRefusal> {
+        // Every read of who a host is now comes through here: the runners
+        // list, the approvals list and the sign-in checks. Off platform the
+        // host is never asked, so its approvals stay unverified.
+        self.gate_platform()?;
         let env = self.env_for(runner);
         let config = ssh::run(
             &env,
@@ -2250,7 +2345,7 @@ impl RunnerService {
     /// that is no longer the approved one has its approvals ended and named in
     /// `ended`.
     pub fn approval_list(&self, runner_id: Option<&str>) -> Result<ApprovalList, RunnerError> {
-        self.gate(false)?;
+        self.gate_local()?;
         let file = self.load()?;
         let store = self.approvals()?;
         let now = self.now_ms();
@@ -2364,7 +2459,7 @@ impl RunnerService {
 
     /// Takes an approval back. It turns the Mac sign-in off with it.
     pub fn approval_revoke(&self, approval_id: &str) -> Result<(), RunnerError> {
-        self.gate(false)?;
+        self.gate_local()?;
         self.approvals()?
             .revoke(approval_id)
             .map(|_| ())
@@ -3389,7 +3484,7 @@ impl RunnerService {
         let mut views = Vec::new();
         let ids: Vec<String> = self.load()?.runners.iter().map(|r| r.id.clone()).collect();
         for id in ids {
-            let listed = if self.deps().ssh.available() {
+            let listed = if self.ssh_usable() {
                 self.refresh_liveness(&id).unwrap_or(None)
             } else {
                 None
@@ -3656,7 +3751,7 @@ impl RunnerService {
                     && !holds(&self.shared.starting, &s.id)
                     && now.saturating_sub(s.created_at) >= STARTUP_GRACE_MS
             });
-            if orphaned && self.deps().ssh.available() {
+            if orphaned && self.ssh_usable() {
                 if let Err(error) = self.refresh_liveness(&runner.id) {
                     log::warn!(target: "runner", "could not ask {} about a start that did not finish: {}", runner.alias, error.message);
                 }
@@ -3664,7 +3759,7 @@ impl RunnerService {
             let env = self.env_for(runner);
             for session in &runner.sessions {
                 let wanted = matches!(session.state, SessionState::StopPending);
-                if !wanted || !self.deps().ssh.available() {
+                if !wanted || !self.ssh_usable() {
                     continue;
                 }
                 let outcome = match self.stop_one(&env, &runner.alias, tools, &session.id) {

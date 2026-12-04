@@ -779,7 +779,7 @@ mod tests {
 
     // Windows: pinning a known_hosts file refuses a backslash path
     // (`is_recorded_path`), and remote runners are unsupported there
-    // (`RunnerService::status`: `platform_supported: cfg!(unix)`).
+    // (`service::platform_supported`, and `provision_vm` refuses there).
     #[cfg(unix)]
     #[test]
     fn provision_works_without_sign_in_and_enforces_budget_and_teardown_guards() {
