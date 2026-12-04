@@ -741,10 +741,11 @@ flowchart TD
 - On Windows, hooks run through `cmd /C` and the command gate admits only plain
   words joined by `&`, `&&`, `|`, `||` with the redirections `>`, `>>`, `<`,
   `N>&M`. It refuses, hard, `:` (so absolute drive paths), `\`, quotes, `%`
-  expansions and built-ins it does not model (`type`, `set`, `start`). Use
-  paths relative to the hook's working directory (the repository root for
-  `post_merge`) and `echo x> file` instead of `type nul > C:\...`. Tracked in a
-  DevCouncil issue #71 (https://github.com/bharathvbcr/DevCouncil/issues/71).
+  expansions and built-ins it does not model (`type`, `set`, `start`). Name
+  files in the hook's working directory (the repository root for `post_merge`)
+  rather than by an absolute path, and create a marker file with `echo x> file`
+  (it writes `x`) instead of `type nul > C:\...`. Tracked in DevCouncil
+  issue #71 (https://github.com/bharathvbcr/DevCouncil/issues/71).
 - Hooks are bounded: each command has a 15-minute wall-clock deadline, keeps at
   most 1 MiB of its output, and has its whole process tree killed at the
   deadline, so a hung hook cannot hang worktree creation. The deadline limits

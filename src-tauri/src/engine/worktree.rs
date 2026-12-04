@@ -16911,7 +16911,8 @@ some-future-field whatever
     /// Windows hooks run through `cmd /C`, and the command gate refuses an
     /// absolute drive path (`:`, `\`) and the `type` built-in. The refusal is
     /// reported after the merge and teardown it follows, and names the
-    /// character; the hook did not run. Tracked as a DevCouncil model
+    /// character it holds (the gate scans characters before command words, so
+    /// `:` is named); the hook did not run. Tracked as a DevCouncil model
     /// extension (see CHANGELOG).
     #[cfg(windows)]
     #[test]
@@ -16936,7 +16937,9 @@ some-future-field whatever
         );
         let hook = result.hook_error.expect("the refused hook was reported");
         assert!(
-            hook.contains("post_merge") && hook.contains("was refused") && hook.contains("':'"),
+            hook.contains("post_merge")
+                && hook.contains("was refused")
+                && hook.contains("holds `:`"),
             "{hook}"
         );
         assert!(!ran.exists(), "a refused hook ran");
