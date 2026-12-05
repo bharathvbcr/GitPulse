@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
+import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 /**
  * No tracked file may carry the owner's home folder. The repository is
@@ -22,6 +23,18 @@ const OWNER = ["bha", "rath"].join("");
 const PATTERN = new RegExp(`[-/\\\\](users|home)[-/\\\\]{1,2}${OWNER}([^a-z0-9_]|$)`, "im");
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+/**
+ * Both tests are `git` spawns and no CPU work, so their time is the host's
+ * process-spawn cost, which a loaded runner multiplies. The fixture test is
+ * `git init`, `git add` and `git grep` over a fresh temporary repository; on
+ * the Windows runner, mid-suite, it took more than vitest's flat 5 s (CI run
+ * 47433392344, the file 6.2 s). 30 s is the limit the other spawn-bound
+ * contract tests use (check-ipc-contract, cli-json-contract): about five times
+ * that run, and still short enough that a `git` that hangs fails this test by
+ * name.
+ */
+const SCAN_TEST_TIMEOUT_MS = wallClockBudget(30_000);
 
 /**
  * Tracked files under `cwd` whose working-tree content matches.
@@ -58,7 +71,7 @@ afterAll(() => {
   for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
 });
 
-describe("the owner's home folder", () => {
+describe("the owner's home folder", { timeout: SCAN_TEST_TIMEOUT_MS }, () => {
   it("the scan finds each spelling it claims to cover, and nothing neutral", () => {
     // A guard whose pattern matches nothing passes on every tree; prove the
     // exact invocation hits a planted file before trusting its silence.

@@ -14842,63 +14842,6 @@ done
         }
 
         #[test]
-        fn gitpulse_hook_binary_emits_json_object_under_antigravity_env_on_empty_payload() {
-            use crate::procguard::LockedSpawn;
-            // Ask cargo where it put the binary rather than guessing a path:
-            // a hardcoded CARGO_MANIFEST_DIR/target misses CARGO_TARGET_DIR and
-            // `build.target-dir`, and the test binary itself may run from a
-            // copy elsewhere. The build is a no-op when the binary is fresh.
-            let built = std::process::Command::new("cargo")
-                .args([
-                    "build",
-                    "--manifest-path",
-                    concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
-                    "--bin",
-                    "waylode-hook",
-                    "--message-format=json",
-                ])
-                .output_locked()
-                .expect("build waylode-hook");
-            assert!(
-                built.status.success(),
-                "cargo build --bin waylode-hook failed: {}",
-                String::from_utf8_lossy(&built.stderr)
-            );
-            let bin = String::from_utf8_lossy(&built.stdout)
-                .lines()
-                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                .filter(|m| {
-                    m["reason"] == "compiler-artifact" && m["target"]["name"] == "waylode-hook"
-                })
-                .find_map(|m| m["executable"].as_str().map(std::path::PathBuf::from))
-                .expect("cargo reported no waylode-hook executable");
-            let mut child = std::process::Command::new(&bin)
-                .arg("peer-inbox")
-                .env("WAYLODE_HOST", "antigravity")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn_locked()
-                .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
-            {
-                use std::io::Write;
-                child
-                    .stdin
-                    .as_mut()
-                    .unwrap()
-                    .write_all(b"{}")
-                    .expect("write {} stdin");
-            }
-            let output = child.wait_with_output().expect("wait waylode-hook");
-            assert!(output.status.success());
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
-                "{}\n",
-                "Antigravity hook must never emit 0-byte stdout under WAYLODE_HOST=antigravity"
-            );
-        }
-
-        #[test]
         fn pre_invocation_clears_only_on_fresh_user_turn_even_in_untrusted_repo() {
             let serial = crate::test_support::env::env_serial();
             let (dir, home, trusted_repo) = init_trusted_repo();

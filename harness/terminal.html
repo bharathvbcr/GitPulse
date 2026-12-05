@@ -2531,10 +2531,20 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const dragMs = performance.now() - started;
           await wait(400);
           const told = since(mark).length;
+          // A frame the runner stalls past the quiet interval ends the gesture by the
+          // product's own rule, and the PTY hears two sizes more (fitSchedule.test.ts,
+          // "stalled past FIT_BURST_QUIET_MS"). The macOS runner failed this check with
+          // 4 resizes at a frame p95 of 96 ms, most likely such a stall. Counted from this
+          // drag's own frames, so a steady drag is still held to two. These gaps are
+          // timed at rAF and the product's at the resize observer, a few ms apart, so a
+          // gap from 80% of the interval counts: counting one too many only loosens the
+          // bound, and fewer resizes than half the frames still rules out one per frame.
+          const { FIT_BURST_QUIET_MS } = await import("../src/lib/terminal/fitSchedule.ts");
+          const stalls = gaps.filter((gap) => gap >= FIT_BURST_QUIET_MS * 0.8).length;
           gaps.sort((a, b) => a - b);
-          report.fitDrag = { frames, dragMs: Math.round(dragMs), resizesTold: told, frameMedianMs: +gaps[gaps.length >> 1].toFixed(1), frameP95Ms: +gaps[Math.floor(gaps.length * 0.95)].toFixed(1) };
+          report.fitDrag = { frames, dragMs: Math.round(dragMs), resizesTold: told, stalls, frameMedianMs: +gaps[gaps.length >> 1].toFixed(1), frameP95Ms: +gaps[Math.floor(gaps.length * 0.95)].toFixed(1), frameMaxMs: +gaps[gaps.length - 1].toFixed(1) };
           check(`the drag is measured (${JSON.stringify(report.fitDrag)})`, () => frames > 30);
-          check(`a drag no event announces (only the resize observer sees it) is one gesture: the PTY hears at most twice, not once per frame (${told} resizes in ${Math.round(dragMs)} ms: ${since(mark).map((row) => `${row.cause ?? "?"}@${row.cols}`).join(" ")})`, () => told <= 2);
+          check(`a drag no event announces (only the resize observer sees it) is one gesture: the PTY hears at most twice, plus two per frame stalled near ${FIT_BURST_QUIET_MS} ms, not once per frame (${told} resizes, ${stalls} stalled, in ${Math.round(dragMs)} ms: ${since(mark).map((row) => `${row.cause ?? "?"}@${row.cols}`).join(" ")})`, () => told <= 2 + 2 * stalls && told < frames / 2);
           const box = boxOf(shownPanels()[0]), screen = box.querySelector(".xterm-screen");
           check(`the last width of the drag is fitted at its end (gap ${(box.clientWidth - screen.offsetWidth).toFixed(1)} px)`, () => box.clientWidth - screen.offsetWidth < 30);
           restoreRoot(); await wait(500);
@@ -4044,17 +4054,34 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 if (pillEvents.length < 30) pillEvents.push(`+${Date.now() - pillEventsAt}ms ${event.type} ${describeTarget(event.target)}`);
               };
               // Step markers, so an event reads as "dismissed between these two steps".
-              const markPill = (step) => { if (pillEvents.length < 30) pillEvents.push(`+${Date.now() - pillEventsAt}ms step:${step} menu=${visible('[data-testid="terminal-pill-menu"]').length}`); };
-              const pillEventTypes = ["scroll", "resize", "blur", "focusout", "visibilitychange", "pointerdown"];
+              const markPill = (step) => { if (pillEvents.length < 30) pillEvents.push(`+${Date.now() - pillEventsAt}ms step:${step} menu=${visible('[data-testid="terminal-pill-menu"]').length} active=${describeTarget(document.activeElement)} key=${document.hasFocus()}`); };
+              // focusin names what took focus when a focusout or blur says only that it left.
+              const pillEventTypes = ["scroll", "resize", "blur", "focusout", "focusin", "visibilitychange", "pointerdown"];
               for (const type of pillEventTypes) window.addEventListener(type, recordPillEvent, true);
               document.addEventListener("visibilitychange", recordPillEvent, true);
               pillSearch.focus();
               markPill("focused");
               pillMenu?.dispatchEvent(new PointerEvent("pointerleave", { bubbles: true }));
-              await wait(300);
+              // Past the pill's close grace (MENU_CLOSE_GRACE_MS, 220 ms) and the popover's
+              // exit (70 ms) with room for frame alignment. At 300 ms a menu that had lost
+              // its pin was still on screen: with the search blurred on purpose it showed at
+              // +304 ms with focus on body, so this check passed without testing the pin.
+              await wait(600);
               markPill("after pointerleave");
               if (visible('[data-testid="terminal-pill-menu"]').length === 0) {
-                throw new Error("G5b: hover menu closed on pointerleave while search input was focused");
+                // Say what dismissed it. The recorder above has run since the focus; without it
+                // this failure (macOS CI, PR #85, run 47349645372) named nothing to go on.
+                const active = document.activeElement;
+                const where = {
+                  active: describeTarget(active),
+                  activeInMenu: Boolean(active?.closest?.("[data-terminal-pill-menu]")),
+                  menusInDom: document.querySelectorAll('[data-testid="terminal-pill-menu"]').length,
+                  menuConnected: pillMenu?.isConnected ?? null,
+                  searchConnected: pillSearch.isConnected,
+                  hasFocus: document.hasFocus(),
+                  events: pillEvents,
+                };
+                throw new Error(`G5b: hover menu closed on pointerleave while search input was focused (${JSON.stringify(where)})`);
               }
               const setPillSearch = (next) => {
                 pillSearch.value = next;

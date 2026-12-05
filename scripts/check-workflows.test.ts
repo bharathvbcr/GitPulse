@@ -235,7 +235,8 @@ describe("check:workflows", () => {
         fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)),
         "utf8",
       );
-      const lines = source.split("\n").filter((line) => line.includes("cargo test --manifest-path"));
+      // A `--no-run` line only builds, so it starts no test threads.
+      const lines = source.split("\n").filter((line) => line.includes("cargo test --manifest-path") && !/--no-run\b/.test(line));
       expect(lines.length, name).toBeGreaterThan(0);
       for (const line of lines) {
         expect(line, name).toContain("--test-threads=1");
@@ -281,6 +282,23 @@ describe("check:workflows", () => {
       expect(line).toContain("--branch");
     }
     expect(coverage).toMatch(/toolchain:\s*nightly-\d{4}-\d{2}-\d{2}/);
+  });
+
+  // The release gate refuses a commit unless this job is green on its push run, so a
+  // limit the job can overrun is a limit nothing can release through. Measured on
+  // 15 runs on 2026-12-03/04 that reached the Rust step: 8 finished green in 77-89
+  // minutes and 7 were cancelled by the old 90-minute limit, so the old limit sat
+  // inside the distribution it was meant to bound.
+  it("gives the coverage job a timeout above the longest measured green run", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(coverage)?.[1]);
+    const longestGreenMinutes = 89.2;
+    expect(limit, "coverage job has no timeout-minutes").toBeGreaterThan(0);
+    expect(limit).toBeGreaterThanOrEqual(Math.ceil(longestGreenMinutes * 1.3));
+    expect(limit).toBeLessThanOrEqual(360);
   });
 
   // The MANVI gate tests drive a real `manvi`; no runner has one, so they failed
@@ -518,10 +536,10 @@ describe("check:workflows", () => {
     expect([...devmapPins]).toHaveLength(1);
     expect([...manviPins]).toHaveLength(1);
 
-    // cargo-nextest version across all 6 ci.yml install sites and Containerfile.linux-test.
+    // cargo-nextest version across all 7 ci.yml install sites and Containerfile.linux-test.
     const ci = readWf("ci.yml");
     const ciNextest = [...ci.matchAll(/tool:\s*cargo-nextest@(\d+\.\d+\.\d+)/g)].map((m) => m[1]);
-    expect(ciNextest).toHaveLength(6);
+    expect(ciNextest).toHaveLength(7);
     const cfNextest = /^ARG NEXTEST_VERSION=(\d+\.\d+\.\d+)$/m.exec(containerfile)?.[1];
     expect(cfNextest, "Containerfile.linux-test missing ARG NEXTEST_VERSION").toBeDefined();
     expect([...new Set([...ciNextest, cfNextest!])]).toHaveLength(1);

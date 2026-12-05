@@ -1123,8 +1123,9 @@ feature, so that backend is not compiled, and the 4.1.3 copy under `snow` uses
 only x-only X25519, which the advisory exempts (see `src-tauri/deny.toml`).
 On 2026-12-03, once the fixed 5.1.0 cleared the publish cooldown, the 5.x copy
 (under `ed25519-dalek` 3 and `x25519-dalek` 3) moved to it in every lockfile
-that carries it; the exception now covers only `snow`'s 4.1.3, for which no
-fixed 4.x release exists.
+that carries it; the exception then covered only `snow`'s 4.1.3, for which no
+fixed 4.x release exists. On 2026-12-04 `snow` moved to 0.10.3, which depends on
+curve25519-dalek 5.1, so 4.1.3 left every lockfile and the exception was removed.
 `cookie` moved to 0.18.3 and its exception was removed. In `apps/mobile`,
 `overrides` pin `zod` to `^4.6.7`, `minimatch@^10` dependents to `11.0.9`,
 `cross-spawn@^7` to `7.1.0` (GHSA-ghv9-86vm-4v8m, first patched release) and
@@ -1144,9 +1145,20 @@ advisory's payload.
 On 2026-12-01, RUSTSEC-2026-0626 (`snow` restores its symmetric state but not
 its cipher key after a bad handshake message) is handled in Waylode's own code:
 `waylode-protocol`'s `NoiseHandshake` refuses every message after its first
-failure, so no handshake state processes a message after a tampered one. The
-fixed `snow` 0.10.2 is inside the publish cooldown, so `deny.toml` carries a
-reasoned exception to revisit by 2026-12-04.
+failure, so no handshake state processes a message after a tampered one. On
+2026-12-04, past the publish cooldown, `snow` moved to 0.10.3 in all four
+lockfiles that carry it and the `deny.toml` exception was removed;
+`scripts/advisory-lockfile-contract.test.ts` fails if any of them returns below
+0.10.3 or to curve25519-dalek 4.
+
+OpenSSF Scorecard's Vulnerabilities check runs OSV-Scanner over each lockfile and
+reads neither `deny.toml` nor `audit.toml`; it honours only an `osv-scanner.toml`
+in the lockfile's own directory. The reasoned exceptions above are therefore
+repeated, with their reasons, in `src-tauri/osv-scanner.toml`,
+`crates/waylode-worktree/osv-scanner.toml` and `apps/mobile/osv-scanner.toml`.
+The same contract test fails when a Rust OSV ignore has no matching cargo-deny or
+cargo-audit exception, when a lockfile holds an excepted package with no ignore
+beside it, and when an ignore outlives its package in that lockfile.
 
 On 2026-12-01, the nine `heapless` 0.8.0 soundness advisories that `cargo audit`
 reports as warnings (RUSTSEC-2026-0574 to -0582, via `faster-hex` 0.10 under

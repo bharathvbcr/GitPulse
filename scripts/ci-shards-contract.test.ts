@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parseWorkflowYaml } from "./check-workflows.mjs";
@@ -95,8 +96,60 @@ export function shardProblems(ci: string, nextest: string): string[] {
   // The completeness job never skips on its own: a skipped job reads as a pass to release-state.mjs.
   if (/^    if:/m.test(complete)) problems.push("rust-test-complete has a job-level `if`, which can skip it and leave the run green");
 
-  for (const line of ci.split("\n").filter((l) => /\bcargo test --manifest-path src-tauri\/Cargo\.toml --locked/.test(l))) {
+  // A `--no-run` line only builds, so it has no test threads to bound.
+  for (const line of ci.split("\n").filter((l) => /\bcargo test --manifest-path src-tauri\/Cargo\.toml --locked/.test(l) && !/--no-run\b/.test(l))) {
     if (!line.includes("--test-threads=1")) problems.push("a `cargo test` gate line lost `--test-threads=1`");
+  }
+
+  // The macOS shards run the suite rust-build-macos built, and build nothing:
+  // building it in every shard took 51-101 min on most runners, past the limit.
+  const macBuild = jobText(ci, "rust-build-macos");
+  const macShards = jobText(ci, "rust-test-macos");
+  if (!macBuild) problems.push("ci.yml has no `rust-build-macos` job to build the macOS suite once");
+  const preBuild = macBuild.search(/\n\s+run: cargo test --manifest-path src-tauri\/Cargo\.toml --locked --lib --no-run\n/);
+  const archive = macBuild.search(/\n\s+run: cargo nextest archive --manifest-path src-tauri\/Cargo\.toml --locked --archive-file nextest-archive-macos\.tar\.zst\n/);
+  if (archive < 0) problems.push("rust-build-macos: no step packs the suite into nextest-archive-macos.tar.zst");
+  if (preBuild < 0 || (archive >= 0 && preBuild > archive)) {
+    problems.push("rust-build-macos: no step builds the library's unit tests before the archive, which then builds the lib and its test harness side by side");
+  }
+  if (!/name: nextest-archive-macos\n\s+path: nextest-archive-macos\.tar\.zst\n\s+if-no-files-found: error/.test(macBuild)) {
+    problems.push("rust-build-macos: does not upload nextest-archive-macos, failing when there is nothing to upload");
+  }
+  if (!/\n    needs: rust-build-macos\n/.test(macShards)) problems.push("rust-test-macos: does not need rust-build-macos, so a shard can start before the suite is built");
+  if (!/name: nextest-archive-macos\n/.test(macShards)) problems.push("rust-test-macos: does not download nextest-archive-macos");
+  const macRunLine = macShards.split("\n").find((line) => /\bcargo nextest run\b/.test(line)) ?? "";
+  if (!/--archive-file nextest-archive-macos\.tar\.zst --extract-to src-tauri\b/.test(macRunLine)) {
+    problems.push("rust-test-macos: the nextest run does not run the archive extracted at src-tauri/target, where its compile-time binary paths point");
+  }
+  if (/Swatinem\/rust-cache|\bcargo (test|build)\b/.test(macShards)) problems.push("rust-test-macos: a shard builds or restores a Rust cache, though it runs a prebuilt suite");
+  // The build job is the one macOS job still building the whole suite; it keeps room past
+  // the shards' 120 minutes in case a slow runner slows the stepwise build too.
+  const buildLimit = Number(/\n    timeout-minutes: (\d+)\n/.exec(macBuild)?.[1]);
+  if (!(buildLimit > 120)) problems.push(`rust-build-macos: timeout-minutes is ${buildLimit}, no more than the 120 the one-shot shard builds ran out of`);
+  const pin = (text: string) => /tool: cargo-nextest@(\d+\.\d+\.\d+)/.exec(text)?.[1];
+  if (!pin(macBuild) || pin(macBuild) !== pin(macShards)) problems.push("rust-build-macos and rust-test-macos pin different cargo-nextest versions");
+
+  // An archive carries test binaries and OUT_DIRs, never the source tree. What
+  // tauri-build writes into src-tauri/gen (the ACL manifest tests/acl_contract.rs
+  // reads) is packed beside it by the build, and the build fails when the
+  // manifest is not there to pack: a shard that ran without it failed four tests
+  // in 0.2.0-beta.2's first run, and one that skipped them would be worse.
+  const guard = macBuild.search(/\n\s+test -s src-tauri\/gen\/schemas\/acl-manifests\.json\b/);
+  const pack = macBuild.search(/\n\s+tar -cf tauri-gen-macos\.tar -C src-tauri gen\n/);
+  if (guard < 0) problems.push("rust-build-macos: nothing fails the build when src-tauri/gen/schemas/acl-manifests.json was not generated");
+  if (pack < 0) problems.push("rust-build-macos: does not pack src-tauri/gen into tauri-gen-macos.tar for the shards");
+  if (guard >= 0 && pack >= 0 && (guard > pack || (archive >= 0 && guard < archive))) {
+    problems.push("rust-build-macos: the generated-manifest check must run after the archive build and before the pack");
+  }
+  if (!/name: tauri-gen-macos\n\s+path: tauri-gen-macos\.tar\n\s+if-no-files-found: error/.test(macBuild)) {
+    problems.push("rust-build-macos: does not upload tauri-gen-macos, failing when there is nothing to upload");
+  }
+  const restore = macShards.search(/\n\s+tar -xf tauri-gen-macos\.tar -C src-tauri\n\s+test -s src-tauri\/gen\/schemas\/acl-manifests\.json\b/);
+  const fetchGen = macShards.search(/name: tauri-gen-macos\n/);
+  const runAt = macShards.search(/\n\s+run: cargo nextest run /);
+  if (fetchGen < 0) problems.push("rust-test-macos: does not download tauri-gen-macos");
+  if (restore < 0 || restore < fetchGen || (runAt >= 0 && restore > runAt)) {
+    problems.push("rust-test-macos: does not restore src-tauri/gen from tauri-gen-macos and check the ACL manifest before the tests run");
   }
 
   const profile = /\n\[profile\.ci\]\n([^[]*)/.exec(nextest)?.[1] ?? "";
@@ -105,6 +158,62 @@ export function shardProblems(ci: string, nextest: string): string[] {
   if (!/\[profile\.ci\.junit\]\s*\npath = "junit\.xml"/.test(nextest)) problems.push("[profile.ci.junit] does not write junit.xml, which the shards upload");
   return problems;
 }
+
+/**
+ * Why a test in the macOS archive would fail, or compile, on a shard: a shard
+ * is a fresh checkout with the archive's target/ and the packed source-tree
+ * directories, and nothing else.
+ *
+ * - A test that starts cargo finds no fingerprints there, so a "no-op" build
+ *   is a cold build of the crate: the hook test that did this ran into the
+ *   600 s slow-timeout. A test that needs a binary of this crate takes it
+ *   from `env!("CARGO_BIN_EXE_<name>")` in an integration test.
+ * - A test that reads a path under CARGO_MANIFEST_DIR that git does not track
+ *   reads something a build wrote, which a shard has only when the build packs
+ *   it (`packed`, the directories of `tar -cf tauri-gen-macos.tar`).
+ *
+ * A tripwire for the two shapes that broke, not a proof: it sees a literal
+ * `Command::new("cargo")` and a literal first path segment joined to
+ * CARGO_MANIFEST_DIR. A path or a command assembled another way (through a
+ * helper, a variable, a later `.push`) is not seen, so the macOS shards
+ * themselves stay the check that the archive runs on its own.
+ *
+ * `sources` are the lib and integration-test sources of src-tauri, `tracked`
+ * what `git ls-files src-tauri` lists.
+ */
+export function archiveRuntimeProblems(
+  sources: { path: string; text: string }[],
+  tracked: Set<string>,
+  packed: string[],
+  cargoAllowed: Record<string, string> = ARCHIVE_CARGO_ALLOWED,
+): string[] {
+  const problems: string[] = [];
+  const allowedUsed = new Set<string>();
+  const isTracked = (first: string) =>
+    tracked.has(`src-tauri/${first}`) || [...tracked].some((path) => path.startsWith(`src-tauri/${first}/`));
+  for (const { path, text } of sources) {
+    if (/Command::new\(\s*(?:"cargo"|env!\("CARGO"\)|std::env::var(?:_os)?\("CARGO"\))/.test(text)) {
+      if (path in cargoAllowed) allowedUsed.add(path);
+      else problems.push(`${path}: a test starts cargo, which compiles on an archive shard; take the binary from env!("CARGO_BIN_EXE_<name>") in an integration test`);
+    }
+    const reads = text.matchAll(/concat!\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*"\/?([^"]*)"|env!\("CARGO_MANIFEST_DIR"\)\)?\s*\.join\(\s*"([^"]*)"\)/g);
+    for (const read of reads) {
+      const first = (read[1] ?? read[2] ?? "").split("/")[0];
+      if (first === "" || first === ".." || isTracked(first) || packed.includes(first)) continue;
+      problems.push(`${path}: reads src-tauri/${first}, which git does not track and rust-build-macos does not pack for the shards`);
+    }
+  }
+  for (const path of Object.keys(cargoAllowed)) {
+    if (!allowedUsed.has(path)) problems.push(`stale ARCHIVE_CARGO_ALLOWED entry: ${path} no longer starts cargo; remove it`);
+  }
+  return problems;
+}
+
+/** Tests that start cargo for something other than building this crate, with why that is safe on a shard. */
+const ARCHIVE_CARGO_ALLOWED: Record<string, string> = {
+  "src-tauri/tests/deps_live_scan.rs":
+    "runs `cargo generate-lockfile` in a temporary repository it creates, which builds nothing and reads no target directory",
+};
 
 /** Expand every non-dispatch-only job's rendered GitHub Actions display names from a workflow file. */
 function expectedPushJobNames(yamlText: string): string[] {
@@ -156,6 +265,17 @@ describe("ci shards contract", () => {
     expect(shardProblems(ci, nextest)).toEqual([]);
   });
 
+  it("runs nothing in the macOS archive that compiles or reads an unpacked build output on a shard", () => {
+    const root = new URL("../", import.meta.url);
+    const tracked = execFileSync("git", ["ls-files", "src-tauri"], { cwd: root, encoding: "utf8" }).split("\n").filter(Boolean);
+    const sources = tracked
+      .filter((path) => /^src-tauri\/(src|tests)\/.*\.rs$/.test(path))
+      .map((path) => ({ path, text: read(path) }));
+    expect(sources.length, "the scan found the src-tauri sources").toBeGreaterThan(500);
+    const packed = /\n\s+tar -cf tauri-gen-macos\.tar -C src-tauri ([^\n]+)/.exec(jobText(ci, "rust-build-macos"))?.[1]?.trim().split(/\s+/) ?? [];
+    expect(archiveRuntimeProblems(sources, new Set(tracked), packed)).toEqual([]);
+  });
+
   it("keeps release-state.mjs REQUIRED_WORKFLOW_JOBS in exact lockstep with ci.yml and coverage.yml", () => {
     expect([...REQUIRED_WORKFLOW_JOBS["ci.yml"]].sort()).toEqual(expectedPushJobNames(ci));
     expect([...REQUIRED_WORKFLOW_JOBS["coverage.yml"]].sort()).toEqual(expectedPushJobNames(coverage));
@@ -190,6 +310,46 @@ describe("ci shards contract", () => {
     });
     it("a completeness job that no longer waits for one OS's extras", () => {
       has(broken(", rust-test-windows-extras", ""), "does not need both rust-test-windows and rust-test-windows-extras");
+    });
+    it("a macOS build that builds the lib and its test harness together", () => {
+      has(broken(/\n      - name: Build the library's unit tests first\n        run: [^\n]*\n/, "\n"), "no step builds the library's unit tests");
+    });
+    it("a pre-build that runs tests instead of only building", () => {
+      has(broken("--locked --lib --no-run", "--locked --lib"), "lost `--test-threads=1`");
+    });
+    it("a macOS shard that starts before the suite is built", () => {
+      has(broken("    needs: rust-build-macos\n", ""), "does not need rust-build-macos");
+    });
+    it("a macOS shard that builds its own suite again", () => {
+      has(broken("--archive-file nextest-archive-macos.tar.zst --extract-to src-tauri --extract-overwrite ", "--manifest-path src-tauri/Cargo.toml --locked "), "does not run the archive");
+    });
+    it("a macOS archive extracted away from where its binary paths point", () => {
+      has(broken("--extract-to src-tauri ", ""), "extracted at src-tauri/target");
+    });
+    it("a macOS build held to the limit the one-shot builds ran out of", () => {
+      has(broken("    timeout-minutes: 180\n", "    timeout-minutes: 120\n"), "no more than the 120");
+    });
+    it("a macOS build whose archive is never uploaded", () => {
+      has(broken("          name: nextest-archive-macos\n          path:", "          name: nextest-archive\n          path:"), "does not upload nextest-archive-macos");
+    });
+    it("a macOS build that packs no generated manifest, or packs one it never checked", () => {
+      has(broken(/\n\s+test -s src-tauri\/gen\/schemas\/acl-manifests\.json[^\n]*/, ""), "nothing fails the build");
+      has(broken("tar -cf tauri-gen-macos.tar -C src-tauri gen\n", "true\n"), "does not pack src-tauri/gen");
+      has(broken("          name: tauri-gen-macos\n          path:", "          name: tauri-gen\n          path:"), "does not upload tauri-gen-macos");
+    });
+    it("a macOS shard that runs without the generated manifest", () => {
+      has(broken("tar -xf tauri-gen-macos.tar -C src-tauri\n", ""), "does not restore src-tauri/gen");
+    });
+    it("a test that starts cargo, or reads a build output nobody packs", () => {
+      const tracked = new Set(["src-tauri/src/lib.rs", "src-tauri/capabilities/default.json"]);
+      const cargo = { path: "src-tauri/src/x.rs", text: 'let out = std::process::Command::new("cargo").args(["build"]);' };
+      expect(archiveRuntimeProblems([cargo], tracked, ["gen"], {})).toEqual([expect.stringContaining("starts cargo")]);
+      const gen = { path: "src-tauri/tests/y.rs", text: 'Path::new(env!("CARGO_MANIFEST_DIR")).join("gen/schemas/acl-manifests.json")' };
+      expect(archiveRuntimeProblems([gen], tracked, [], {})).toEqual([expect.stringContaining("reads src-tauri/gen")]);
+      expect(archiveRuntimeProblems([gen], tracked, ["gen"], {})).toEqual([]);
+      const own = { path: "src-tauri/tests/z.rs", text: 'concat!(env!("CARGO_MANIFEST_DIR"), "/capabilities/default.json")' };
+      expect(archiveRuntimeProblems([own], tracked, [], {})).toEqual([]);
+      expect(archiveRuntimeProblems([], tracked, [], { "src-tauri/tests/old.rs": "why" })).toEqual([expect.stringContaining("stale")]);
     });
     it("a profile that is no longer serial", () => {
       has(shardProblems(ci, nextest.replace(/(\[profile\.ci\]\ntest-threads = )1/, "$14")), "test-threads = 1");

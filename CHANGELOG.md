@@ -11,6 +11,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+## [0.2.0-beta.2] - 2026-12-05
+
 ### Added
 
 - **Runtime isolation** (Settings → Agents → Runtime isolation level): Native
@@ -290,6 +292,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   character`) on the release's Linux legs and CI's ARM Bundle job. A beta's Linux
   legs now bundle the `.deb` and the AppImage only, and the release manifest expects
   ten installers for a beta; a stable release still ships both rpms (twelve).
+- **A folder named Manvi or DevCouncil is no longer taken for its checkout.**
+  The tool-install search took the first parent directory with the tool's name,
+  so Manvi's own data folder (`%LOCALAPPDATA%\Manvi`, beside Waylode's) read as
+  a checkout and the install reported a missing `go.mod` instead of "no Manvi
+  checkout found". A directory now counts only if it has the tool's layout.
+
+### Security
+
+- **snow 0.10.3** (`waylode-protocol`'s Noise tunnel) for RUSTSEC-2026-0626
+  and two low-severity snow fixes (GHSA-5396-6p4r-5hxg, GHSA-wgf2-rcv2-vhhr).
+  It depends on curve25519-dalek 5.1, so the 4.1.3 copy left under RUSTSEC-2026-0620
+  is gone, and both `deny.toml` exceptions are removed. The reasoned exceptions
+  that remain are repeated in an `osv-scanner.toml` beside each lockfile for
+  OpenSSF Scorecard.
 
 ## [0.2.0-beta.1] - 2026-11-18
 
@@ -5647,5 +5663,6 @@ Withdrawn before publish (Map pane-crash). See [0.0.8].
 Initial tagged release: the Rust/Tauri 2 backend, the Svelte 5 frontend, the commit
 graph renderer, and the cross-language contract checks that guard the IPC boundary.
 
-[Unreleased]: https://github.com/bharathvbcr/GitPulse/compare/v0.2.0-beta.1...HEAD
+[Unreleased]: https://github.com/bharathvbcr/GitPulse/compare/v0.2.0-beta.2...HEAD
+[0.2.0-beta.2]: https://github.com/bharathvbcr/GitPulse/compare/v0.2.0-beta.1...v0.2.0-beta.2
 [0.2.0-beta.1]: https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1

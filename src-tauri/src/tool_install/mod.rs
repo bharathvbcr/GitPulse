@@ -504,12 +504,19 @@ fn cancelled() -> bool {
     cancel_flag().load(Ordering::SeqCst)
 }
 
-pub fn find_sibling(names: &[&str], from: &Path) -> Option<PathBuf> {
+/// Walks up to eight ancestors of `from` and returns the first directory named
+/// one of `names` that `accept` takes. A same-named directory that `accept`
+/// refuses (a data folder, an unrelated project) is walked past, not returned.
+pub fn find_ancestor_dir(
+    names: &[&str],
+    from: &Path,
+    accept: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let mut dir = from.to_path_buf();
     for _ in 0..8 {
         for name in names {
             let candidate = dir.join(name);
-            if candidate.is_dir() {
+            if candidate.is_dir() && accept(&candidate) {
                 return Some(candidate);
             }
         }
@@ -520,6 +527,14 @@ pub fn find_sibling(names: &[&str], from: &Path) -> Option<PathBuf> {
         dir = parent;
     }
     None
+}
+
+/// A checkout of `tool` beside or above `from`: a directory with the name the
+/// tool's repository goes by *and* the layout `install_target` installs from.
+pub fn find_sibling(tool: ExternalTool, from: &Path) -> Option<PathBuf> {
+    find_ancestor_dir(tool.sibling_names(), from, |root| {
+        install_target(tool, root).is_ok()
+    })
 }
 
 fn search_roots() -> Vec<PathBuf> {
@@ -552,7 +567,7 @@ pub fn resolve_source_root(tool: ExternalTool) -> Result<PathBuf, String> {
         return Ok(saved);
     }
     for root in search_roots() {
-        if let Some(found) = find_sibling(tool.sibling_names(), &root) {
+        if let Some(found) = find_sibling(tool, &root) {
             return Ok(found);
         }
     }
@@ -2751,9 +2766,68 @@ mod tests {
         let nest = tmp.path().join("a/b/c");
         fs::create_dir_all(&nest).unwrap();
         let sibling = tmp.path().join("a/DevCouncil");
-        fs::create_dir_all(&sibling).unwrap();
-        let found = find_sibling(&["DevCouncil"], &nest).expect("sibling");
+        make_devcouncil_checkout(&sibling);
+        let found = find_sibling(ExternalTool::Devmap, &nest).expect("sibling");
         assert_eq!(found, sibling);
+    }
+
+    fn make_devcouncil_checkout(root: &Path) {
+        let crate_dir = root.join("rust/devmap-cli");
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname=\"devmap-cli\"\n",
+        )
+        .unwrap();
+    }
+
+    fn make_manvi_checkout(root: &Path) {
+        fs::create_dir_all(root.join("manvi/cmd/manvi")).unwrap();
+        fs::write(root.join("manvi/go.mod"), "module manvi\n").unwrap();
+    }
+
+    #[test]
+    fn find_sibling_skips_same_named_directory_without_a_checkout() {
+        // Manvi's own data folder (%LOCALAPPDATA%\\Manvi) is named like the repo.
+        let tmp = TempDir::new().unwrap();
+        let nest = tmp.path().join("Local/Waylode");
+        fs::create_dir_all(&nest).unwrap();
+        fs::create_dir_all(tmp.path().join("Local/Manvi/state")).unwrap();
+        assert_eq!(find_sibling(ExternalTool::Manvi, &nest), None);
+    }
+
+    #[test]
+    fn find_sibling_decoy_does_not_hide_a_real_manvi_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let nest = tmp.path().join("src/Local/Waylode");
+        fs::create_dir_all(&nest).unwrap();
+        fs::create_dir_all(tmp.path().join("src/Local/Manvi")).unwrap();
+        let real = tmp.path().join("src/Manvi");
+        make_manvi_checkout(&real);
+        assert_eq!(find_sibling(ExternalTool::Manvi, &nest), Some(real));
+    }
+
+    #[test]
+    fn find_sibling_decoy_does_not_hide_a_real_devcouncil_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let nest = tmp.path().join("src/Local/Waylode");
+        fs::create_dir_all(&nest).unwrap();
+        fs::create_dir_all(tmp.path().join("src/Local/DevCouncil")).unwrap();
+        let real = tmp.path().join("src/DevCouncil");
+        make_devcouncil_checkout(&real);
+        assert_eq!(find_sibling(ExternalTool::Devmap, &nest), Some(real));
+    }
+
+    #[test]
+    fn find_ancestor_dir_applies_the_caller_predicate() {
+        let tmp = TempDir::new().unwrap();
+        let nest = tmp.path().join("a/b");
+        fs::create_dir_all(&nest).unwrap();
+        fs::create_dir_all(tmp.path().join("a/b/Thing")).unwrap();
+        fs::create_dir_all(tmp.path().join("a/Thing")).unwrap();
+        fs::write(tmp.path().join("a/Thing/marker"), "").unwrap();
+        let found = find_ancestor_dir(&["Thing"], &nest, |d| d.join("marker").is_file());
+        assert_eq!(found, Some(tmp.path().join("a/Thing")));
     }
 
     #[test]
@@ -2761,7 +2835,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let nest = tmp.path().join("alone");
         fs::create_dir_all(&nest).unwrap();
-        assert!(find_sibling(&["DevCouncil", "Manvi"], &nest).is_none());
+        // Layout-checked, so a stray directory above the temp tree cannot
+        // satisfy it (e.g. %LOCALAPPDATA%\\Manvi on a Windows host).
+        assert!(find_sibling(ExternalTool::Devmap, &nest).is_none());
+        assert!(find_sibling(ExternalTool::Manvi, &nest).is_none());
     }
 
     #[test]

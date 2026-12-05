@@ -2729,11 +2729,13 @@ read never
                 .any(|l| l["type"] == "mavi_mode" && l["mode"] == "bypass")
         });
         assert_eq!(session.summary().mode, "bypass");
-        assert!(seen
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(n, v)| *n == STATUS_EVENT && v["mode"] == "bypass"));
+        // The late reply is flushed on the processor thread after set_mode has
+        // already returned, and `flush` emits the timeline entries before the
+        // status: seeing `mavi_mode` does not mean `mavi-status` has been sent.
+        wait_for(&seen, |s| {
+            s.iter()
+                .any(|(n, v)| *n == STATUS_EVENT && v["mode"] == "bypass")
+        });
 
         // 4. Autonomous system/status permissionMode reconciles core.mode and dedupes repeats.
         std::fs::write(root.join("send_plan"), "go").unwrap();

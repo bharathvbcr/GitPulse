@@ -55,7 +55,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # libFuzzer's sanitizer instrumentation needs nightly.
+      # libFuzzer's sanitizer instrumentation needs nightly. The repo-root
+      # rust-toolchain.toml pins a stable channel and overrides the default, so
+      # every cargo invocation of the fuzz crate selects `+nightly` explicitly
+      # (scripts/fuzz-workflow-contract.test.ts).
       - name: Setup Rust Toolchain (nightly)
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -71,7 +74,7 @@ jobs:
 
       - name: Fuzz ${{ matrix.target }}
         working-directory: src-tauri/crates/waylode-protocol
-        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048
 
       - name: Upload crashing input
         if: ${{ failure() }}

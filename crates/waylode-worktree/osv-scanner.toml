@@ -1,0 +1,26 @@
+# OSV-Scanner reads this file for the lockfile beside it only (no inheritance),
+# and OpenSSF Scorecard's Vulnerabilities check honours it. Scorecard does not
+# read src-tauri/deny.toml or .cargo/audit.toml, so every reasoned exception
+# there that applies to this lockfile is repeated here, with the same reason.
+# scripts/advisory-lockfile-contract.test.ts keeps the three lists in step and
+# fails when an entry's crate leaves this lockfile.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+reason = "zvariant merged into zbus 6 (unmaintained notice, no vulnerability); upstream tauri plugins still require zbus 5"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+reason = "zbus_names merged into zbus 6 (unmaintained notice, no vulnerability); upstream tauri plugins still require zbus 5"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+reason = "zvariant_derive merged into zbus 6 (unmaintained notice, no vulnerability); upstream tauri plugins still require zbus 5"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0141"
+reason = "bincode 1.3.3 is unmaintained (no vulnerability); reached only via syntect's built-in syntax dump, decoded from bytes compiled into the binary"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono is unmaintained (no vulnerability) and never compiled: serde_with names it only in weak features, which Cargo.lock records without activating"
