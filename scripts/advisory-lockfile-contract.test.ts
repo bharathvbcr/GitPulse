@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -78,6 +78,28 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
         expect(/^0\.8\./.test(v ?? ""), `${label} heapless ${v}`).toBe(false);
       }
       for (const v of versions("rustix")) expect(atLeast(v, "1.1.6"), `${label} rustix ${v}`).toBe(true);
+    }
+  });
+
+  // RUSTSEC-2026-0620 (curve25519-dalek 4.x AVX-512) and -0626 (snow < 0.10.2
+  // keeps the cipher key after a bad handshake message). snow 0.10.3 moved to
+  // curve25519-dalek 5.1, so a roll-back of snow brings both back.
+  it("keeps every Cargo.lock on snow 0.10.3 or later and off curve25519-dalek 4", () => {
+    const locks = [
+      "src-tauri/Cargo.lock",
+      "crates/waylode-worktree/Cargo.lock",
+      "src-tauri/crates/waylode-protocol/Cargo.lock",
+      "src-tauri/crates/waylode-protocol/fuzz/Cargo.lock",
+    ];
+    for (const label of locks) {
+      const blocks = readFileSync(join(REPO, label), "utf8").split("[[package]]\n");
+      const versions = (name: string) =>
+        blocks
+          .filter((block) => new RegExp(`^name = "${name}"$`, "m").test(block))
+          .map((block) => /^version = "([^"]+)"/m.exec(block)?.[1]);
+      expect(versions("snow").length, `${label} locks snow`).toBeGreaterThan(0);
+      for (const v of versions("snow")) expect(atLeast(v, "0.10.3"), `${label} snow ${v}`).toBe(true);
+      for (const v of versions("curve25519-dalek")) expect(atLeast(v, "5.1.0"), `${label} curve25519-dalek ${v}`).toBe(true);
     }
   });
 
@@ -258,5 +280,135 @@ describe("npm Tauri packages and their Rust crates share a major.minor", () => {
     const crateVersion = majorMinor(packageVersion(crate));
     expect(crateVersion, `${crate} is in Cargo.lock as x.y.z`).toBeDefined();
     expect(npmVersion, `${resolved} vs ${crate} ${packageVersion(crate)}`).toBe(crateVersion);
+  });
+});
+
+/**
+ * OpenSSF Scorecard's Vulnerabilities check runs OSV-Scanner over every
+ * lockfile and honours only an osv-scanner.toml in the same directory (it does
+ * not inherit, and it never reads deny.toml or audit.toml). A reasoned exception
+ * kept only in deny.toml therefore stays an open Scorecard alert, and an
+ * osv-scanner.toml entry left behind after its crate is gone hides the next
+ * advisory under the same id. This ties the lists together.
+ */
+// The package each ignored advisory is about. A new exception in deny.toml,
+// either audit.toml or any osv-scanner.toml must name its package here first.
+const IGNORED_ADVISORY_PACKAGE: Record<string, string> = {
+  "RUSTSEC-2026-0370": "zvariant",
+  "RUSTSEC-2026-0371": "zbus_names",
+  "RUSTSEC-2026-0372": "zvariant_derive",
+  "RUSTSEC-2025-0141": "bincode",
+  "RUSTSEC-2026-0543": "chrono",
+  "GHSA-qr28-fpjm-wq7f": "decode-uri-component",
+  "GHSA-vcc3-ghjq-m6fr": "decode-uri-component",
+};
+
+function repoFiles(...globs: string[]): string[] {
+  return execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "--", ...globs], {
+    cwd: REPO,
+    encoding: "utf8",
+    timeout: 10_000,
+  })
+    .split("\n")
+    .filter((line) => line !== "" && existsSync(join(REPO, line)));
+}
+
+// The repository writes these files in a strict subset of TOML: comments,
+// `[[IgnoredVulns]]` headers, and one `id` and one `reason` per entry as plain
+// double-quoted strings with no escapes. Holding them to that subset is what
+// lets a line parser stand in for a TOML parser: a line outside it (a typo, a
+// stray key, an unclosed string) fails here instead of making OSV-Scanner
+// reject the file and Scorecard's alerts stay open.
+function osvIgnores(path: string): Array<{ id: string; reason: string }> {
+  const entries: Array<{ id?: string; reason?: string }> = [];
+  for (const [index, raw] of readFileSync(join(REPO, path), "utf8").split("\n").entries()) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    if (line === "[[IgnoredVulns]]") {
+      entries.push({});
+      continue;
+    }
+    const field = /^(id|reason) = "([^"\\]*)"$/.exec(line);
+    const entry = entries.at(-1);
+    if (!field || !entry || entry[field[1] as "id" | "reason"] !== undefined) {
+      throw new Error(`${path}:${index + 1} is outside the osv-scanner.toml subset this repository writes: ${raw}`);
+    }
+    entry[field[1] as "id" | "reason"] = field[2];
+  }
+  return entries.map((entry, n) => {
+    if (entry.id === undefined || entry.reason === undefined) {
+      throw new Error(`${path}: [[IgnoredVulns]] entry ${n + 1} needs both id and reason`);
+    }
+    return { id: entry.id, reason: entry.reason };
+  });
+}
+
+/**
+ * Whether the lockfile resolves `name`. For bun.lock this reads the
+ * `packages` tuples, whose first element is the resolved `name@version`;
+ * a text search would also match `patchedDependencies`, which can outlive the
+ * package it patches.
+ */
+function lockHasPackage(lockText: string, lockPath: string, name: string): boolean {
+  if (lockPath.endsWith("Cargo.lock")) {
+    return lockText.split("[[package]]\n").some((block) => block.startsWith(`name = "${name}"\n`));
+  }
+  const bun = JSON.parse(lockText.replace(/,(\s*[}\]])/g, "$1")) as { packages: Record<string, [string, ...unknown[]]> };
+  return Object.values(bun.packages).some(([resolved]) => resolved.startsWith(`${name}@`));
+}
+
+describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfiles", () => {
+  const lockfiles = repoFiles("*Cargo.lock", "*bun.lock").filter((p) => !p.includes("node_modules/"));
+  const configs = repoFiles("*osv-scanner.toml");
+  const denyIds = [...readFileSync(join(REPO, "src-tauri", "deny.toml"), "utf8").matchAll(/\bid = "([A-Z]+-[\w-]+)"/g)].map((m) => m[1]);
+  const auditIds = [".cargo/audit.toml", "src-tauri/.cargo/audit.toml"].flatMap((p) =>
+    [...readFileSync(join(REPO, p), "utf8").matchAll(/^\s*"(RUSTSEC-\d{4}-\d{4})",/gm)].map((m) => m[1]),
+  );
+
+  it("finds lockfiles, configs and exceptions, so it cannot pass vacuously", () => {
+    expect(lockfiles).toContain("src-tauri/Cargo.lock");
+    expect(lockfiles).toContain("apps/mobile/bun.lock");
+    expect(configs).toContain("src-tauri/osv-scanner.toml");
+    expect(denyIds.length).toBeGreaterThan(0);
+    expect(auditIds.length).toBeGreaterThan(0);
+    expect(lockHasPackage(LOCK, "src-tauri/Cargo.lock", "wry")).toBe(true);
+    expect(lockHasPackage(LOCK, "src-tauri/Cargo.lock", "wr")).toBe(false);
+    const bunLock = '{ "patchedDependencies": { "left@1.0.0": "p.patch", }, "packages": { "kept": ["kept@2.0.0", "", {}], }, }';
+    expect(lockHasPackage(bunLock, "x/bun.lock", "kept")).toBe(true);
+    expect(lockHasPackage(bunLock, "x/bun.lock", "left"), "a patchedDependencies entry is not a resolved package").toBe(false);
+  });
+
+  it("names the package of every exception in deny.toml, audit.toml and osv-scanner.toml", () => {
+    const ids = [...denyIds, ...auditIds, ...configs.flatMap((c) => osvIgnores(c).map((e) => e.id))];
+    for (const id of ids) expect(IGNORED_ADVISORY_PACKAGE[id], `${id} has a package in IGNORED_ADVISORY_PACKAGE`).toBeDefined();
+  });
+
+  it("keeps every Rust OSV ignore backed by a reasoned cargo-deny or cargo-audit exception", () => {
+    for (const config of configs) {
+      for (const { id, reason } of osvIgnores(config)) {
+        expect(reason.length, `${config} gives ${id} a reason`).toBeGreaterThan(20);
+        if (id.startsWith("RUSTSEC-")) {
+          expect([...denyIds, ...auditIds], `${config} ${id} is also excepted in deny.toml or audit.toml`).toContain(id);
+        }
+      }
+    }
+  });
+
+  it.each(lockfiles)("%s: an osv-scanner.toml beside it ignores exactly the exceptions its packages need", (lockPath) => {
+    const lockText = readFileSync(join(REPO, lockPath), "utf8");
+    // git ls-files reports forward slashes on every platform; path.join would
+    // build backslashes on Windows and never match.
+    const config = posix.join(posix.dirname(lockPath), "osv-scanner.toml");
+    const listed = configs.includes(config) ? osvIgnores(config).map((e) => e.id) : [];
+    // Only Rust ids that a cargo tool also excepts, or npm ids, can be owed here.
+    const excepted = new Set([...denyIds, ...auditIds]);
+    for (const [id, pkg] of Object.entries(IGNORED_ADVISORY_PACKAGE)) {
+      const owed = lockHasPackage(lockText, lockPath, pkg) && (!id.startsWith("RUSTSEC-") || excepted.has(id));
+      if (owed) expect(listed, `${config} ignores ${id} (${pkg} is in ${lockPath})`).toContain(id);
+    }
+    for (const id of listed) {
+      const pkg = IGNORED_ADVISORY_PACKAGE[id];
+      expect(pkg !== undefined && lockHasPackage(lockText, lockPath, pkg), `${config} ignores ${id}, but ${pkg} left ${lockPath}`).toBe(true);
+    }
   });
 });

@@ -16,7 +16,11 @@ use waylode_lib::codeintel;
 /// `.claude/worktrees/` finds it as well as a plain checkout does.
 fn real_repo() -> Option<String> {
     let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    waylode_lib::tool_install::find_sibling(&["DevCouncil"], crate_dir).map(|path| {
+    waylode_lib::tool_install::find_sibling(
+        waylode_lib::tool_install::ExternalTool::Devmap,
+        crate_dir,
+    )
+    .map(|path| {
         path.to_str()
             .expect("DevCouncil path must be UTF-8")
             .to_owned()

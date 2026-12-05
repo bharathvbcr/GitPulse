@@ -4,10 +4,8 @@
 
 This page lists what Waylode (also called "Whale") does, by area. Everything outside the [Coming](#coming) section is in the
 code on `main` today, with one exception: the Land Queue's batch UI and MCP tool are coming in 0.2.0 (the engine,
-desktop command and CLI are on `main`). Some features are on `main` but not in the current beta (`v0.2.0-beta.1`,
-which still installs as `GitPulse.app` with `gitpulse-*` binaries); those are marked "on `main`, not in beta.1". For controls, prerequisites and limits of each view, see the
-[view reference](VIEW_REFERENCE.md). Waylode is tested on macOS, and beta.1 is macOS only: CI is configured for
-Windows and Linux, but nothing for them is published or tested, so some features below may behave differently or be missing there.
+desktop command and CLI are on `main`). Some features were added after `v0.2.0-beta.1` (which installed as `GitPulse.app` with `gitpulse-*` binaries); those are marked "on `main`, not in beta.1". `v0.2.0-beta.2` was cut from `main` after them, but this page has not been rechecked feature by feature against that tag. For controls, prerequisites and limits of each view, see the
+[view reference](VIEW_REFERENCE.md). Waylode is hand-tested on macOS. beta.1 was macOS only; beta.2 also publishes Windows and Linux installers that CI builds and tests but nobody has hand-tested, so some features below may behave differently or be missing there.
 
 On `main` Waylode has 5 views (4 in beta.1, which has no Mavi) and 11 sections at HEAD: **Work** (Overview, Remote, Tasks), **Mavi** (on `main`, not in beta.1: a single pane of agent conversations and their changes), **Code** (Explorer, Map),
 **History** (Graph, Diff) and **Insights** (Pulse, Coverage, Health, Storage). Fleet, the Agents plane and
@@ -54,7 +52,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
   fallback and advisor; Antigravity takes model and effort; Codex and Grok take model; Shell and Manvi take none.
 - **Live session detection (session detection in *Whale Pod*)**, including sessions Waylode did not launch (Claude Code, Codex, Antigravity (CLI; the Antigravity IDE is detected on `main`, not in beta.1),
   DevCouncil and Manvi; not Grok). Where there is no process scan, unobservable kinds are disclosed via `UNOBSERVABLE_KINDS` rather than implied empty. The Windows
-  code includes a process scan (untested; beta.1 publishes no Windows build). Sessions are available over MCP as `waylode_sessions`. The Agents plane (`⌘⇧A`) draws the checkouts,
+  code includes a process scan (untested; beta.1 published no Windows build). Sessions are available over MCP as `waylode_sessions`. The Agents plane (`⌘⇧A`) draws the checkouts,
   terminals and task attempts your repositories hold.
 - **Agent tree**: parent and child sessions nested, collapsible and filterable.
 - **Worktrees for agents (opt-in)**: an agent gets its own worktree when you choose one for a task attempt (or the checkout is busy), from the dock's "Isolated Worktree Agent Split…", or through Claude Code's own worktrees (`claude --worktree`) via Waylode's `WorktreeCreate` / `WorktreeRemove` hooks (beta.1 and `main`; Claude Code only). A plain dock launch runs in the current checkout. In those worktrees: APFS `clonefile` copy-on-write `node_modules`, `.turbo` and `target` caches (macOS; measured once on Waylode's own repo, 2026-11-14: one cloned `target` held 1.8 MB private bytes out of 66 GB logical vs 26.7 GB cold build), `.worktreeinclude`, and the
@@ -203,9 +201,9 @@ Customizations are at the heart of Waylode, adapting the workspace from a full m
 
 ## 13. Platform
 
-- **Tested on macOS only.** beta.1 is macOS only (dmg, app.tar.gz and SHA256SUMS): CI is configured for five targets
-  (macOS universal, Linux x64 and arm64, Windows x64 and arm64), but nothing for Windows or Linux is published or tested. macOS builds are ad-hoc signed
-  and not notarized.
+- **Hand-tested on macOS only.** beta.1 shipped macOS only (dmg, app.tar.gz and SHA256SUMS). beta.2 also publishes five targets
+  (macOS universal, Linux x64 and arm64, Windows x64 and arm64); Windows has had one scripted run on Windows 11 x64 and Linux none by hand.
+  macOS builds are ad-hoc signed and not notarized; Windows builds are unsigned.
 - The Windows code includes a process scan (untested). Where a platform has no scan, some live agent sessions show as unknown rather than zero.
 - Five core binaries: `waylode`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd` and `wayloded`, with legacy `gitpulse*` compatibility links. `waylode-worktree` and `waylode-rustc` are built from source in `crates/waylode-worktree` and are not in release builds; `waylode-worktree` is the Land Queue's CLI.
 - **Privacy & Permissions panel** (**Help → Privacy & Permissions…** or **Settings → Privacy & Permissions**): live App Bundle & App Translocation diagnostic, Developer ID vs. ad-hoc TCC persistence guidance, macOS permissions table with System Settings deep links (asks for no macOS permissions at launch), Trusted Repositories management & revocation (`.git` path, inode, and birth-time bound), and Capabilities Waylode does not request (never requests Camera, Microphone, Screen Recording, Accessibility, or Contacts/Calendar/Photos). See [Onboarding & permissions](ONBOARDING.md).
