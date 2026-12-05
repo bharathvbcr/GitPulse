@@ -1152,9 +1152,11 @@ lockfiles that carry it and the `deny.toml` exception was removed;
 
 OpenSSF Scorecard's Vulnerabilities check runs OSV-Scanner over each lockfile and
 reads neither `deny.toml` nor `audit.toml`; it honours only an `osv-scanner.toml`
-in the lockfile's own directory. The reasoned exceptions above are therefore
-repeated, with their reasons, in `src-tauri/osv-scanner.toml`,
-`crates/waylode-worktree/osv-scanner.toml` and `apps/mobile/osv-scanner.toml`.
+in the lockfile's own directory. The reasoned Rust exceptions above are
+therefore repeated, with their reasons, in `src-tauri/osv-scanner.toml` and
+`crates/waylode-worktree/osv-scanner.toml`. `apps/mobile/bun.lock` has no OSV
+exception: `decode-uri-component`, the only package its ignores covered, no
+longer resolves there, so `apps/mobile/osv-scanner.toml` was removed with it.
 The same contract test fails when a Rust OSV ignore has no matching cargo-deny or
 cargo-audit exception, when a lockfile holds an excepted package with no ignore
 beside it, and when an ignore outlives its package in that lockfile.

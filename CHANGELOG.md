@@ -303,9 +303,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **snow 0.10.3** (`waylode-protocol`'s Noise tunnel) for RUSTSEC-2026-0626
   and two low-severity snow fixes (GHSA-5396-6p4r-5hxg, GHSA-wgf2-rcv2-vhhr).
   It depends on curve25519-dalek 5.1, so the 4.1.3 copy left under RUSTSEC-2026-0620
-  is gone, and both `deny.toml` exceptions are removed. The reasoned exceptions
-  that remain are repeated in an `osv-scanner.toml` beside each lockfile for
-  OpenSSF Scorecard.
+  is gone, and both `deny.toml` exceptions are removed. The reasoned Rust
+  exceptions that remain are repeated for OpenSSF Scorecard in
+  `src-tauri/osv-scanner.toml` and `crates/waylode-worktree/osv-scanner.toml`.
 
 ## [0.2.0-beta.1] - 2026-11-18
 
