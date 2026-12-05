@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -313,21 +313,48 @@ function repoFiles(...globs: string[]): string[] {
     .filter((line) => line !== "" && existsSync(join(REPO, line)));
 }
 
+// The repository writes these files in a strict subset of TOML: comments,
+// `[[IgnoredVulns]]` headers, and one `id` and one `reason` per entry as plain
+// double-quoted strings with no escapes. Holding them to that subset is what
+// lets a line parser stand in for a TOML parser: a line outside it (a typo, a
+// stray key, an unclosed string) fails here instead of making OSV-Scanner
+// reject the file and Scorecard's alerts stay open.
 function osvIgnores(path: string): Array<{ id: string; reason: string }> {
-  return readFileSync(join(REPO, path), "utf8")
-    .split("[[IgnoredVulns]]")
-    .slice(1)
-    .map((block) => ({
-      id: /^id = "([^"]+)"$/m.exec(block)?.[1] ?? "",
-      reason: /^reason = "([^"]*)"$/m.exec(block)?.[1] ?? "",
-    }));
+  const entries: Array<{ id?: string; reason?: string }> = [];
+  for (const [index, raw] of readFileSync(join(REPO, path), "utf8").split("\n").entries()) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    if (line === "[[IgnoredVulns]]") {
+      entries.push({});
+      continue;
+    }
+    const field = /^(id|reason) = "([^"\\]*)"$/.exec(line);
+    const entry = entries.at(-1);
+    if (!field || !entry || entry[field[1] as "id" | "reason"] !== undefined) {
+      throw new Error(`${path}:${index + 1} is outside the osv-scanner.toml subset this repository writes: ${raw}`);
+    }
+    entry[field[1] as "id" | "reason"] = field[2];
+  }
+  return entries.map((entry, n) => {
+    if (entry.id === undefined || entry.reason === undefined) {
+      throw new Error(`${path}: [[IgnoredVulns]] entry ${n + 1} needs both id and reason`);
+    }
+    return { id: entry.id, reason: entry.reason };
+  });
 }
 
+/**
+ * Whether the lockfile resolves `name`. For bun.lock this reads the
+ * `packages` tuples, whose first element is the resolved `name@version`;
+ * a text search would also match `patchedDependencies`, which can outlive the
+ * package it patches.
+ */
 function lockHasPackage(lockText: string, lockPath: string, name: string): boolean {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return lockPath.endsWith("Cargo.lock")
-    ? new RegExp(`^name = "${escaped}"$`, "m").test(lockText)
-    : new RegExp(`"${escaped}@\\d`).test(lockText);
+  if (lockPath.endsWith("Cargo.lock")) {
+    return lockText.split("[[package]]\n").some((block) => block.startsWith(`name = "${name}"\n`));
+  }
+  const bun = JSON.parse(lockText.replace(/,(\s*[}\]])/g, "$1")) as { packages: Record<string, [string, ...unknown[]]> };
+  return Object.values(bun.packages).some(([resolved]) => resolved.startsWith(`${name}@`));
 }
 
 describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfiles", () => {
@@ -346,6 +373,9 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
     expect(auditIds.length).toBeGreaterThan(0);
     expect(lockHasPackage(LOCK, "src-tauri/Cargo.lock", "wry")).toBe(true);
     expect(lockHasPackage(LOCK, "src-tauri/Cargo.lock", "wr")).toBe(false);
+    const bunLock = '{ "patchedDependencies": { "left@1.0.0": "p.patch", }, "packages": { "kept": ["kept@2.0.0", "", {}], }, }';
+    expect(lockHasPackage(bunLock, "x/bun.lock", "kept")).toBe(true);
+    expect(lockHasPackage(bunLock, "x/bun.lock", "left"), "a patchedDependencies entry is not a resolved package").toBe(false);
   });
 
   it("names the package of every exception in deny.toml, audit.toml and osv-scanner.toml", () => {
@@ -366,7 +396,9 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
 
   it.each(lockfiles)("%s: an osv-scanner.toml beside it ignores exactly the exceptions its packages need", (lockPath) => {
     const lockText = readFileSync(join(REPO, lockPath), "utf8");
-    const config = join(dirname(lockPath), "osv-scanner.toml");
+    // git ls-files reports forward slashes on every platform; path.join would
+    // build backslashes on Windows and never match.
+    const config = posix.join(posix.dirname(lockPath), "osv-scanner.toml");
     const listed = configs.includes(config) ? osvIgnores(config).map((e) => e.id) : [];
     // Only Rust ids that a cargo tool also excepts, or npm ids, can be owed here.
     const excepted = new Set([...denyIds, ...auditIds]);
