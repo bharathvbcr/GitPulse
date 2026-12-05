@@ -958,6 +958,26 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+      # An archive carries the test binaries and OUT_DIRs, not the source tree,
+      # and tauri-build writes its schemas into src-tauri/gen (gitignored), where
+      # tests/acl_contract.rs reads acl-manifests.json. So the shards get this
+      # build's own src-tauri/gen beside the archive, and a build that generated
+      # no manifest fails here instead of leaving the shards to run without it.
+      - name: Pack the generated Tauri schemas for the shards
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s src-tauri/gen/schemas/acl-manifests.json || { echo "::error::the build wrote no src-tauri/gen/schemas/acl-manifests.json"; exit 1; }
+          tar -cf tauri-gen-macos.tar -C src-tauri gen
+
+      - name: Upload the generated Tauri schemas for the shards
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tauri-gen-macos
+          path: tauri-gen-macos.tar
+          if-no-files-found: error
+          retention-days: 1
+
   # The macOS suite as three serial nextest shards. Three, because the macOS
   # runner allowance is five concurrent jobs and the frontend, lint and extras
   # jobs hold the rest.
@@ -1091,6 +1111,21 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive-macos
+
+      - name: Download the Tauri schemas rust-build-macos generated
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tauri-gen-macos
+
+      # The build's own src-tauri/gen, back where tests/acl_contract.rs reads it.
+      # A shard is a fresh checkout: without this the ACL contract tests fail
+      # with "acl-manifests.json must be readable".
+      - name: Restore the generated Tauri schemas
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xf tauri-gen-macos.tar -C src-tauri
+          test -s src-tauri/gen/schemas/acl-manifests.json || { echo "::error::tauri-gen-macos restored no src-tauri/gen/schemas/acl-manifests.json"; exit 1; }
 
       # This shard's bucket of the suite. `--profile ci` is one test at a time
       # and writes target/nextest/ci/junit.xml, which the completeness job reads.
