@@ -2,8 +2,19 @@
 
 [Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Onboarding & permissions](ONBOARDING.md)
 
-Download the Waylode 0.2.0 beta, [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1).
-It is a GitHub pre-release with macOS installers only; Windows and Linux installers come with a later release.
+Download the Waylode 0.2.0 beta, [`v0.2.0-beta.2`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2).
+It is a GitHub pre-release and the first beta with Windows and Linux installers; `v0.2.0-beta.1` shipped macOS only.
+A beta publishes ten installers, named `Waylode_0.2.0-beta.2_<platform>.<ext>`:
+
+| Machine | Download |
+| --- | --- |
+| Mac, Apple Silicon or Intel | `Waylode_0.2.0-beta.2_universal.dmg` |
+| Windows, x64 (Intel or AMD) | `Waylode_0.2.0-beta.2_x64-setup.exe`, or `Waylode_0.2.0-beta.2_x64_en-US.msi` |
+| Windows, arm64 | `Waylode_0.2.0-beta.2_arm64-setup.exe`, or `Waylode_0.2.0-beta.2_arm64_en-US.msi` |
+| Linux | `Waylode_0.2.0-beta.2_amd64.deb`, `_arm64.deb`, `_amd64.AppImage` or `_aarch64.AppImage` |
+
+On Windows, either installer works; the `-setup.exe` is the usual choice. To
+see which Windows you have, open Settings, System, About, and read "System type".
 Choose an asset from the selected release; repository manifests describe the
 checkout and do not establish which release is publicly available.
 
@@ -21,8 +32,8 @@ workflow has been tested on that platform.
 
 > [!NOTE]
 > Waylode is developed and hand-tested on macOS. Windows and Linux builds are
-> produced and covered by the automated suites, but are not exercised against a
-> running app by a person. Some features are deliberately macOS-only — desktop
+> produced and covered by the automated suites, but no hand test of them is
+> recorded for this release. See [Windows](#windows) for what that means. Some features are deliberately macOS-only — desktop
 > notifications among them — and others are simply untried elsewhere.
 > [Platform coverage](https://github.com/bharathvbcr/GitPulse/blob/90362c2eaee356294574da6427a637c048fbcf18/docs/QUALIFICATION.md#platform-coverage) lists which is which.
 
@@ -31,12 +42,17 @@ see [Contributing](../CONTRIBUTING.md).
 
 ### macOS
 
-Open the DMG and drag Waylode into Applications. Bundles use an ad-hoc signature
-by default to seal resources; that is not a Developer ID signature or
-notarization. Check the release's signing status before installing it.
+Open the DMG and drag Waylode into Applications. The 0.2.0-beta.2 build is
+ad-hoc signed (`signingIdentity: "-"` in `src-tauri/tauri.conf.json`); the
+release workflow uses no Developer ID certificate or notarization credential.
+That is not a Developer ID signature or notarization, so Gatekeeper warns on
+first launch that it cannot check the app for malware.
 
-If macOS blocks a download you have chosen to trust, after installing it at the
-path below you can remove its quarantine attribute:
+To open it anyway, try to open Waylode once, then go to System Settings,
+Privacy & Security, scroll to the Security section, and choose **Open Anyway**
+beside the Waylode message. (On macOS versions before Sequoia, Control-click the
+app and choose Open instead.) Or, if you have chosen to trust the download, remove
+its quarantine attribute after installing it at the path below:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Waylode.app
@@ -50,8 +66,8 @@ To let Claude Code or Codex use Waylode's MCP tools, open
 Applications. The `waylode-mcp` and `waylode-hook` binaries ship inside
 `Waylode.app/Contents/MacOS/`; connecting links them into `~/.local/bin` and
 registers the MCP server through each agent's own CLI, after showing you the
-plan. Because the links point into the app, they follow the app when you update
-it. Connecting does not install Waylode's Claude Code plugin, which is what
+plan. On macOS the links are symbolic links into the app, so they follow the app
+when you update it. Connecting does not install Waylode's Claude Code plugin, which is what
 wires its hooks; **Copy setup prompt** includes the plugin's install commands,
 and its hooks find `waylode-hook` only when `~/.local/bin` is on your shell's
 `PATH`. The plugin also provides the `waylode` server, so use the plugin or
@@ -209,11 +225,88 @@ that, use one of these:
 `lsregister -gc` compacts the database. It is not established here whether it also
 drops the stale `/Volumes/dmg.*` records.
 
-### Linux and Windows
+### Windows
 
-On Linux, install the `.deb` with your distribution's package tools, or mark the
-AppImage executable and run it. On Windows, run the selected MSI or EXE installer.
-Follow platform prompts, then open Waylode and choose a repository. See
+**Download.** Take the `x64` file on an Intel or AMD PC and the `arm64` file on an
+Arm PC such as a Snapdragon laptop or Windows on a Mac VM. Each architecture has an
+NSIS `-setup.exe` and a `.msi` (an MSI's version is `0.2.0.2`, see
+[Versions and channels](#versions-and-channels)).
+Verify the file against `SHA256SUMS.txt` first (see [Verifying downloads](#verifying-downloads)).
+
+**SmartScreen.** The Windows installers are not code-signed (no Authenticode
+certificate is used: `.github/workflows/release.yml` has no signing step or secret).
+Windows therefore shows "Windows protected your PC" when you run one. Choose
+**More info**, then **Run anyway**. Your browser may also warn when it downloads
+the file; keep it. If you downloaded it somewhere that marks it as from the
+internet, right-click the file, choose Properties, and tick Unblock to skip the
+prompt.
+
+**Install.** Run the installer and follow its prompts. The repository sets no NSIS
+`installMode`, so the `-setup.exe` uses Tauri's default, an install for the
+current user under `%LOCALAPPDATA%` that needs no administrator rights
+([Tauri: Windows installer](https://v2.tauri.app/distribute/windows-installer/)).
+Whether the MSI installs per user or for the whole machine is not established here.
+Open Waylode from the Start menu, then choose a repository. Git must be installed.
+
+**WebView2.** Waylode draws its window with the Microsoft Edge WebView2 runtime.
+The repository sets no `webviewInstallMode`, so the installers use Tauri's
+default, `downloadBootstrapper`: the installer downloads the WebView2 runtime
+when it is missing, which needs an internet connection during install. Windows 11
+and up-to-date Windows 10 normally have the runtime already. If you install on a
+machine with no internet and no runtime, Waylode will not start; install the
+Evergreen runtime from Microsoft first.
+
+**Connecting agents.** **Settings → Agents → Connect your agent** works on Windows,
+but not the way it does on macOS. It copies the `waylode-mcp` and `waylode-hook`
+executables (plus the legacy `gitpulse-*` names) from the app into
+`%USERPROFILE%\.local\bin`, using a hard link and falling back to a plain copy
+(`src-tauri/src/agent_connect.rs`, `hard_link_or_copy`). It creates the folder and
+registers the MCP server by full path, but it does not add that folder to `PATH`.
+Nothing in the installer does either. The MCP registration works regardless.
+Claude Code's hooks call `waylode-hook` by name, so they find it only when
+that folder is on `PATH`. To add it for your user, run this in PowerShell, then open
+a new terminal:
+
+```powershell
+$bin = "$env:USERPROFILE\.local\bin"
+$p = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (($p -split ';') -notcontains $bin) {
+  [Environment]::SetEnvironmentVariable('Path', (($p.TrimEnd(';') + ';' + $bin).TrimStart(';')), 'User')
+}
+```
+
+Because Windows gets copies or hard links rather than symbolic links, they do not
+follow the app when you update it, and Connect leaves a changed file in that folder
+alone. After updating Waylode on Windows, delete the `waylode-*.exe` and
+`gitpulse-*.exe` files in `%USERPROFILE%\.local\bin`, then run Connect again.
+Remember the schema rule under [Updates](#updates): a stale `waylode-mcp` cannot read
+a newer profile.
+
+**Uninstall.** Open Settings, Apps, Installed apps, find Waylode, and choose
+Uninstall. It is not established here whether uninstalling also removes Waylode's
+profile folder; delete it yourself if you want your data gone. The files Connect
+copied into `%USERPROFILE%\.local\bin` are not part of the installer, so delete them by hand,
+and remove that folder from `PATH` if you added it.
+
+**Known limits of this beta.**
+
+- The Windows installers are unsigned, so SmartScreen warns on every new download.
+- Neither the `-setup.exe` nor the `.msi` is installed by any CI job: the release
+  workflow only opens them with 7-Zip to check their contents (`release.yml`, the
+  verify step), and no workflow runs an installer. The MSI is the less
+  exercised of the two.
+- No hand test of the Windows installers is recorded for this release. The app's
+  Windows behavior is covered by the automated suites (Windows build and test shards,
+  and a desktop job that drives the compiled app through WebView2); see
+  [Cross-platform testing](CROSS_PLATFORM_TESTING.md).
+- Hooks and setup commands that run through `cmd /C` accept only plain words
+  (see the CHANGELOG, 0.2.0-beta.2, Changed).
+- Some features are macOS only, desktop notifications among them.
+
+### Linux
+
+Install the `.deb` with your distribution's package tools, or mark the
+AppImage executable and run it. Then open Waylode and choose a repository. See
 [Troubleshooting](../wiki/Troubleshooting.md) for missing Git or native libraries.
 
 ## Optional tools
