@@ -66,7 +66,9 @@ export default function PtyDrawerScreen() {
   const decodedKey = sessionKey ? decodeURIComponent(sessionKey) : "";
   const { state, deviceKeys, client, sendPtyInput } = useControlPlane();
 
-  const webViewRef = useRef<WebView>(null);
+  // react-native-webview 14.0.1 declares `class WebView<P = undefined>` and types its props as
+  // `WebViewProps & P`, which collapses to `never` for the default; `unknown` is the identity.
+  const webViewRef = useRef<WebView<unknown>>(null);
   const [biometricAttestedAtMs, setBiometricAttestedAtMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [stepUpError, setStepUpError] = useState<string | null>(null);
@@ -153,7 +155,7 @@ export default function PtyDrawerScreen() {
       </View>
 
       {/* Quarantined WebView (CSP-locked, zero external scripts) */}
-      <WebView
+      <WebView<unknown>
         ref={webViewRef}
         style={styles.webview}
         originWhitelist={["about:blank"]}
