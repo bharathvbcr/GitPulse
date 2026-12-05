@@ -81,6 +81,28 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
     }
   });
 
+  // RUSTSEC-2026-0620 (curve25519-dalek 4.x AVX-512) and -0626 (snow < 0.10.2
+  // keeps the cipher key after a bad handshake message). snow 0.10.3 moved to
+  // curve25519-dalek 5.1, so a roll-back of snow brings both back.
+  it("keeps every Cargo.lock on snow 0.10.3 or later and off curve25519-dalek 4", () => {
+    const locks = [
+      "src-tauri/Cargo.lock",
+      "crates/waylode-worktree/Cargo.lock",
+      "src-tauri/crates/waylode-protocol/Cargo.lock",
+      "src-tauri/crates/waylode-protocol/fuzz/Cargo.lock",
+    ];
+    for (const label of locks) {
+      const blocks = readFileSync(join(REPO, label), "utf8").split("[[package]]\n");
+      const versions = (name: string) =>
+        blocks
+          .filter((block) => new RegExp(`^name = "${name}"$`, "m").test(block))
+          .map((block) => /^version = "([^"]+)"/m.exec(block)?.[1]);
+      expect(versions("snow").length, `${label} locks snow`).toBeGreaterThan(0);
+      for (const v of versions("snow")) expect(atLeast(v, "0.10.3"), `${label} snow ${v}`).toBe(true);
+      for (const v of versions("curve25519-dalek")) expect(atLeast(v, "5.1.0"), `${label} curve25519-dalek ${v}`).toBe(true);
+    }
+  });
+
   it("locks urlpattern 0.6, which does not depend on unic-*", () => {
     expect(packageVersion("urlpattern")).toBe("0.6.0");
     expect(LOCK, "unic-ucd-ident is the urlpattern 0.3 leaf").not.toMatch(
@@ -258,5 +280,103 @@ describe("npm Tauri packages and their Rust crates share a major.minor", () => {
     const crateVersion = majorMinor(packageVersion(crate));
     expect(crateVersion, `${crate} is in Cargo.lock as x.y.z`).toBeDefined();
     expect(npmVersion, `${resolved} vs ${crate} ${packageVersion(crate)}`).toBe(crateVersion);
+  });
+});
+
+/**
+ * OpenSSF Scorecard's Vulnerabilities check runs OSV-Scanner over every
+ * lockfile and honours only an osv-scanner.toml in the same directory (it does
+ * not inherit, and it never reads deny.toml or audit.toml). A reasoned exception
+ * kept only in deny.toml therefore stays an open Scorecard alert, and an
+ * osv-scanner.toml entry left behind after its crate is gone hides the next
+ * advisory under the same id. This ties the lists together.
+ */
+// The package each ignored advisory is about. A new exception in deny.toml,
+// either audit.toml or any osv-scanner.toml must name its package here first.
+const IGNORED_ADVISORY_PACKAGE: Record<string, string> = {
+  "RUSTSEC-2026-0370": "zvariant",
+  "RUSTSEC-2026-0371": "zbus_names",
+  "RUSTSEC-2026-0372": "zvariant_derive",
+  "RUSTSEC-2025-0141": "bincode",
+  "RUSTSEC-2026-0543": "chrono",
+  "GHSA-qr28-fpjm-wq7f": "decode-uri-component",
+  "GHSA-vcc3-ghjq-m6fr": "decode-uri-component",
+};
+
+function repoFiles(...globs: string[]): string[] {
+  return execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "--", ...globs], {
+    cwd: REPO,
+    encoding: "utf8",
+    timeout: 10_000,
+  })
+    .split("\n")
+    .filter((line) => line !== "" && existsSync(join(REPO, line)));
+}
+
+function osvIgnores(path: string): Array<{ id: string; reason: string }> {
+  return readFileSync(join(REPO, path), "utf8")
+    .split("[[IgnoredVulns]]")
+    .slice(1)
+    .map((block) => ({
+      id: /^id = "([^"]+)"$/m.exec(block)?.[1] ?? "",
+      reason: /^reason = "([^"]*)"$/m.exec(block)?.[1] ?? "",
+    }));
+}
+
+function lockHasPackage(lockText: string, lockPath: string, name: string): boolean {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return lockPath.endsWith("Cargo.lock")
+    ? new RegExp(`^name = "${escaped}"$`, "m").test(lockText)
+    : new RegExp(`"${escaped}@\\d`).test(lockText);
+}
+
+describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfiles", () => {
+  const lockfiles = repoFiles("*Cargo.lock", "*bun.lock").filter((p) => !p.includes("node_modules/"));
+  const configs = repoFiles("*osv-scanner.toml");
+  const denyIds = [...readFileSync(join(REPO, "src-tauri", "deny.toml"), "utf8").matchAll(/\bid = "([A-Z]+-[\w-]+)"/g)].map((m) => m[1]);
+  const auditIds = [".cargo/audit.toml", "src-tauri/.cargo/audit.toml"].flatMap((p) =>
+    [...readFileSync(join(REPO, p), "utf8").matchAll(/^\s*"(RUSTSEC-\d{4}-\d{4})",/gm)].map((m) => m[1]),
+  );
+
+  it("finds lockfiles, configs and exceptions, so it cannot pass vacuously", () => {
+    expect(lockfiles).toContain("src-tauri/Cargo.lock");
+    expect(lockfiles).toContain("apps/mobile/bun.lock");
+    expect(configs).toContain("src-tauri/osv-scanner.toml");
+    expect(denyIds.length).toBeGreaterThan(0);
+    expect(auditIds.length).toBeGreaterThan(0);
+    expect(lockHasPackage(LOCK, "src-tauri/Cargo.lock", "wry")).toBe(true);
+    expect(lockHasPackage(LOCK, "src-tauri/Cargo.lock", "wr")).toBe(false);
+  });
+
+  it("names the package of every exception in deny.toml, audit.toml and osv-scanner.toml", () => {
+    const ids = [...denyIds, ...auditIds, ...configs.flatMap((c) => osvIgnores(c).map((e) => e.id))];
+    for (const id of ids) expect(IGNORED_ADVISORY_PACKAGE[id], `${id} has a package in IGNORED_ADVISORY_PACKAGE`).toBeDefined();
+  });
+
+  it("keeps every Rust OSV ignore backed by a reasoned cargo-deny or cargo-audit exception", () => {
+    for (const config of configs) {
+      for (const { id, reason } of osvIgnores(config)) {
+        expect(reason.length, `${config} gives ${id} a reason`).toBeGreaterThan(20);
+        if (id.startsWith("RUSTSEC-")) {
+          expect([...denyIds, ...auditIds], `${config} ${id} is also excepted in deny.toml or audit.toml`).toContain(id);
+        }
+      }
+    }
+  });
+
+  it.each(lockfiles)("%s: an osv-scanner.toml beside it ignores exactly the exceptions its packages need", (lockPath) => {
+    const lockText = readFileSync(join(REPO, lockPath), "utf8");
+    const config = join(dirname(lockPath), "osv-scanner.toml");
+    const listed = configs.includes(config) ? osvIgnores(config).map((e) => e.id) : [];
+    // Only Rust ids that a cargo tool also excepts, or npm ids, can be owed here.
+    const excepted = new Set([...denyIds, ...auditIds]);
+    for (const [id, pkg] of Object.entries(IGNORED_ADVISORY_PACKAGE)) {
+      const owed = lockHasPackage(lockText, lockPath, pkg) && (!id.startsWith("RUSTSEC-") || excepted.has(id));
+      if (owed) expect(listed, `${config} ignores ${id} (${pkg} is in ${lockPath})`).toContain(id);
+    }
+    for (const id of listed) {
+      const pkg = IGNORED_ADVISORY_PACKAGE[id];
+      expect(pkg !== undefined && lockHasPackage(lockText, lockPath, pkg), `${config} ignores ${id}, but ${pkg} left ${lockPath}`).toBe(true);
+    }
   });
 });

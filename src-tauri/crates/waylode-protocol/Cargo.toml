@@ -2,7 +2,7 @@
 name = "waylode-protocol"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.87"
 description = "Mobile-safe shared protocol, Noise IK E2EE tunnel, P-256 approval verification, and canonicalization crate for GitPulse"
 license = "MIT OR Apache-2.0"
 

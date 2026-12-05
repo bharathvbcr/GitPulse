@@ -1,0 +1,13 @@
+# OSV-Scanner reads this file for apps/mobile/bun.lock only (no inheritance),
+# and OpenSSF Scorecard's Vulnerabilities check honours it. OSV matches on the
+# version number and cannot see a bun patch; docs/SECURITY.md section 3 has the
+# full account. scripts/advisory-lockfile-contract.test.ts fails once
+# decode-uri-component leaves the lockfile, so these entries go with it.
+
+[[IgnoredVulns]]
+id = "GHSA-qr28-fpjm-wq7f"
+reason = "decode-uri-component 0.2.2 is patched (patches/decode-uri-component@0.2.2.patch) with the 0.5.1 linear decoder; __tests__/dependency-advisories.test.ts checks the patched decoder resolves and is linear"
+
+[[IgnoredVulns]]
+id = "GHSA-vcc3-ghjq-m6fr"
+reason = "decode-uri-component 0.2.2 is patched (patches/decode-uri-component@0.2.2.patch) with the 0.5.1 decoder, which includes the 0.5.0 fix; 0.5.x is ESM-only and breaks query-string@7 under expo-router"
