@@ -248,13 +248,41 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
     expect(elapsedMs).toBeLessThan(1900);
   });
 
-  it("without timeout(1), a probe that overruns is cut off close to its bound", () => {
-    const { text, elapsedMs } = withMcp("waylode-mcp", "sleep 20", { WAYLODE_MCP_PROBE_TIMEOUT: "1" }, { noTimeout: true });
+  // This used to assert elapsed < 2900 ms from spawn to exit, which counts
+  // process start-up and scheduling: loaded macOS runners measured 3012 ms
+  // (PR #92) and 2918 ms (PR #94, run 47483354952) for a probe that was cut
+  // correctly. It now asserts the cut itself. The probe would sleep 20 s and
+  // records the SIGTERM it gets; the whole-second poll this file once guarded
+  // against is the quick-probe test's job above.
+  it("without timeout(1), a probe that overruns is cut off by the hook's own bound", () => {
+    expect(spawnSync("/bin/bash", ["-c", "command -v timeout gtimeout"], { env: { PATH: withoutTimeout() } }).status).not.toBe(0);
+    const marks = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-probe-"));
+    tmps.push(marks);
+    const body = [
+      `trap 'echo TERM >> "${marks}/term"; exit 143' TERM`,
+      `sleep 20 & echo $! > "${marks}/sleep.pid"`,
+      "wait",
+    ].join("\n");
+    const { r, text, elapsedMs } = withMcp("waylode-mcp", body, { WAYLODE_MCP_PROBE_TIMEOUT: "1" }, { noTimeout: true });
+    // The hook ended by itself (not spawnSync's 60 s timeout) and reported the
+    // probe through its bound's exit status (124 or 137), the only path that
+    // prints this sentence.
+    expect(r.signal).toBeNull();
+    expect(r.status).toBe(0);
     expect(text).toMatch(/did not answer a read-only probe within 1s/);
-    // The 1 s bound, a short grace after SIGTERM, and the quick build: the old
-    // poll took at least 3 s.
-    expect(elapsedMs).toBeLessThan(2900);
-  });
+    // The hook's SIGTERM reached the probe, and the probe's child is gone: it
+    // was cut, and its process group with it, rather than left running.
+    expect(existsSync(path.join(marks, "term"))).toBe(true);
+    const sleeper = Number(readFileSync(path.join(marks, "sleep.pid"), "utf8").trim());
+    expect(() => process.kill(sleeper, 0)).toThrow();
+    // Not cut before its 1 s bound: load only lengthens this.
+    expect(elapsedMs).toBeGreaterThanOrEqual(1000);
+    // Far below the probe's own 20 s, so a probe that ran to its end, or was
+    // waited out, cannot pass. Runs measure about 1.5 s here and 3 s on a
+    // loaded macOS runner; 10 s leaves more than three times the worst seen.
+    expect(elapsedMs).toBeLessThan(10_000);
+    // vitest's 5 s default would otherwise be the real, tighter bound.
+  }, 30_000);
 
   it("says it is not installed when neither name is on PATH, without a stale reason", () => {
     const s = sandbox();
