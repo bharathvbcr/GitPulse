@@ -258,7 +258,18 @@ and up-to-date Windows 10 normally have the runtime already. If you install on a
 machine with no internet and no runtime, Waylode will not start; install the
 Evergreen runtime from Microsoft first.
 
-**Connecting agents.** **Settings → Agents → Connect your agent** works on Windows,
+**Connecting agents.**
+
+> **Warning: after every Waylode update on Windows, Connect does not refresh its own copies.**
+> The `waylode-mcp` and `waylode-hook` files Connect puts in `%USERPROFILE%\.local\bin` are
+> copies or hard links, not symbolic links, so they keep the old program after an update,
+> and the uninstaller does not remove them. Connect then reports "Left alone: a file you
+> put there is not a link." and leaves the stale files in place, and a stale `waylode-mcp`
+> cannot read a newer profile. After every update, delete the `waylode-*.exe` and
+> `gitpulse-*.exe` files in that folder, then run Connect again. Tracked in
+> [issue #97](https://github.com/bharathvbcr/GitPulse/issues/97).
+
+**Settings → Agents → Connect your agent** works on Windows,
 but not the way it does on macOS. It copies the `waylode-mcp` and `waylode-hook`
 executables (plus the legacy `gitpulse-*` names) from the app into
 `%USERPROFILE%\.local\bin`, using a hard link and falling back to a plain copy
@@ -271,7 +282,7 @@ a new terminal:
 
 ```powershell
 $bin = "$env:USERPROFILE\.local\bin"
-$p = [Environment]::GetEnvironmentVariable('Path', 'User')
+$p = [string][Environment]::GetEnvironmentVariable('Path', 'User')
 if (($p -split ';') -notcontains $bin) {
   [Environment]::SetEnvironmentVariable('Path', (($p.TrimEnd(';') + ';' + $bin).TrimStart(';')), 'User')
 }
