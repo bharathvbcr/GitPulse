@@ -15,6 +15,7 @@ import { harnessStore } from "../src/lib/stores/harnessStore";
 import { repoStore } from "../src/lib/stores/repoStore";
 import { interfaceStore } from "../src/lib/stores/interfaceStore";
 import { describeForeground, holdForeground } from "./foreground";
+import { LIVE_RETRY_MAX_MS } from "../src/lib/workbench/liveLoader";
 
 const params = new URLSearchParams(location.search);
 const results = [], crashes = [], writes = [], unknown = [];
@@ -597,7 +598,7 @@ const settle = async (ms = 30) => {
 // "is it gone?" waits for the exit, bounded, and then asserts: it never skips
 // the assertion, and a popover that stays still fails it.
 const untilGone = async probe => { for (const end = Date.now() + 3000; probe() && Date.now() < end;) await settle(30); };
-const wait = async predicate => { const deadline = Date.now() + 15_000; while (Date.now() < deadline) { if (predicate()) return; await settle(); } throw Error(`Timed out waiting for task UI [${describeForeground()}]`); };
+const wait = async (predicate, budgetMs = 15_000) => { const deadline = Date.now() + budgetMs; while (Date.now() < deadline) { if (predicate()) return; await settle(); } throw Error(`Timed out waiting for task UI [${describeForeground()}]`); };
 const aliases = {"Quick Enhance":"Quick Enhance…","Add task to Ready":"New task in Ready","Close workspace details":"Close workspace settings", "Refresh tasks":"Refresh", "List view":"List", "Board view":"Board", "Duplicate task…":"Duplicate…", "Delete task":"Delete",  "Copy for agent":"Copy task for an AI agent"};
 const button = (text, within = root) => [...within.querySelectorAll("button")].find(el => {
   const names = [text, aliases[text]].filter(Boolean);
@@ -669,6 +670,12 @@ if (params.has("check")) {
     {
       let flickerStep = "start";
       const nap = ms => new Promise(resolve => setTimeout(resolve, ms));
+      // A refused live read is asked again on the loader's backoff, which doubles up to LIVE_RETRY_MAX_MS
+      // (liveLoader.ts), and a change that arrives meanwhile waits for it too. A step that waits for the board's
+      // next read waits for that read, bounded by the longest the backoff can be plus the read itself on a loaded
+      // host; a fixed nap shorter than the backoff it has climbed to reads the board before the read that counts.
+      const readBudget = LIVE_RETRY_MAX_MS + 5_000;
+      const heldCue = () => root.querySelector('[data-testid="task-board-paused"]')?.dataset.held;
       const churn = (target = root) => {
         const records = [];
         // Whether a target sat in a paging row is read as it is observed: the button is gone from the document by the time a check asks.
@@ -743,20 +750,39 @@ if (params.has("check")) {
         const tops = [columnsTop()], cue = [];
         const sampler = setInterval(() => { tops.push(columnsTop()); cue.push(root.querySelector('[data-testid="task-board-paused"]')?.dataset.held); }, 80);
         const rounds = [["verifications.board", "items.lineage"], null, ["items.list"], null, ["verifications.board", "items.lineage"], null];
-        for (const methods of rounds) {
+        // Each round waits for the read it is about: a refusing round until the store has refused every method it
+        // names, a quiet round until a read has landed and the cue is down. Rounds of a fixed length let the reads
+        // drift across them: a refusal that fell into the next round climbed the backoff to 6 s and beyond, and a streak
+        // of refusals that outlived the busy grace (busyGrace.ts) cleared the chips and raised a banner.
+        // The last quiet round holds its read's task-list answers in flight, so the cue is read while the read that
+        // clears it has not landed yet, and again once it has.
+        let parkedAnswers = 0, cueInFlight;
+        for (const [index, methods] of rounds.entries()) {
+          const since = Date.now(), last = index === rounds.length - 1;
           busyFault.methods = new Set(methods ?? ["verifications.board", "items.lineage", "items.list"]);
           busyFault.failing = methods !== null;
+          if (last) listHold.left = 6;
           await emit("workbench-changed", { sequence: null, source: "external" });
-          await nap(1800);
+          if (methods) await wait(() => methods.every(method => busyFault.calls.some(call => call.refused && call.method === method && call.at >= since)), readBudget).catch(() => {});
+          else if (!last) await wait(() => heldCue() === "false", readBudget).catch(() => {});
+          else {
+            await wait(() => listHold.parked.length >= 1, readBudget).catch(() => {});
+            await settle(200);
+            parkedAnswers = listHold.parked.length;
+            cueInFlight = heldCue();
+            listHold.left = 0;
+            listHold.parked.splice(0).forEach(release => release());
+            await wait(() => heldCue() === "false", readBudget).catch(() => {});
+          }
         }
         busyFault.failing = false;
         clearInterval(sampler);
-        await settle(800);
         const refused = refusals.stop();
         const refusedBy = method => busyFault.calls.filter(call => call.refused && call.method === method).length;
         check("busy refusals were actually served for the verdicts, the lineage and the task list (" + ["verifications.board", "items.lineage", "items.list"].map(method => method + " " + refusedBy(method)).join(", ") + ")", ["verifications.board", "items.lineage", "items.list"].every(method => refusedBy(method) >= 1));
-        const cueAfter = root.querySelector('[data-testid="task-board-paused"]')?.dataset.held;
+        const cueAfter = heldCue();
         check("while the board holds what it read, a fixed slot in the header says so, and it clears once reads land (" + cue.filter(value => value === "true").length + " samples held, then " + cueAfter + ")", cue.includes("true") && cueAfter === "false");
+        check("and it stays up while the read that clears it is still in flight (" + parkedAnswers + " task-list answers held, cue " + cueInFlight + ")", parkedAnswers >= 1 && cueInFlight === "true");
         check("a busy refusal never removes a verdict, subtask or parent chip (" + removedOf(refused, CHIPS) + " removals)", removedOf(refused, CHIPS) === 0);
         check("a busy refusal never inserts a banner or a read-notes list (" + addedOf(refused, NOTICES) + " insertions)", addedOf(refused, NOTICES) === 0);
         const spread = Math.max(...tops) - Math.min(...tops);
@@ -779,7 +805,8 @@ if (params.has("check")) {
         check("and once the refusal outlasts what it will hold, it says the board could not be read", Boolean(root.querySelector('[role="alert"]')));
         busyFault.methods = new Set();
         await emit("workbench-changed", { sequence: null, source: "external" });
-        await wait(() => !root.querySelector('[role="alert"]')).catch(() => {});
+        // Four refusals have climbed the backoff to 12 s, so the next read comes that long after the last one.
+        await wait(() => !root.querySelector('[role="alert"]'), readBudget).catch(() => {});
         await settle(500);
         check("the next answer that lands clears it", !root.querySelector('[role="alert"]'));
 
