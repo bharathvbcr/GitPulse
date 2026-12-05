@@ -235,7 +235,8 @@ describe("check:workflows", () => {
         fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)),
         "utf8",
       );
-      const lines = source.split("\n").filter((line) => line.includes("cargo test --manifest-path"));
+      // A `--no-run` line only builds, so it starts no test threads.
+      const lines = source.split("\n").filter((line) => line.includes("cargo test --manifest-path") && !/--no-run\b/.test(line));
       expect(lines.length, name).toBeGreaterThan(0);
       for (const line of lines) {
         expect(line, name).toContain("--test-threads=1");
@@ -518,10 +519,10 @@ describe("check:workflows", () => {
     expect([...devmapPins]).toHaveLength(1);
     expect([...manviPins]).toHaveLength(1);
 
-    // cargo-nextest version across all 6 ci.yml install sites and Containerfile.linux-test.
+    // cargo-nextest version across all 7 ci.yml install sites and Containerfile.linux-test.
     const ci = readWf("ci.yml");
     const ciNextest = [...ci.matchAll(/tool:\s*cargo-nextest@(\d+\.\d+\.\d+)/g)].map((m) => m[1]);
-    expect(ciNextest).toHaveLength(6);
+    expect(ciNextest).toHaveLength(7);
     const cfNextest = /^ARG NEXTEST_VERSION=(\d+\.\d+\.\d+)$/m.exec(containerfile)?.[1];
     expect(cfNextest, "Containerfile.linux-test missing ARG NEXTEST_VERSION").toBeDefined();
     expect([...new Set([...ciNextest, cfNextest!])]).toHaveLength(1);
