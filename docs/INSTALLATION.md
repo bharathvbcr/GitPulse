@@ -265,7 +265,7 @@ Evergreen runtime from Microsoft first.
 > copies or hard links, not symbolic links, so they keep the old program after an update,
 > and the uninstaller does not remove them. Connect then reports "Left alone: a file you
 > put there is not a link." and leaves the stale files in place, and a stale `waylode-mcp`
-> cannot read a newer profile. After every update, delete the `waylode-*.exe` and
+> cannot read the index a newer app writes. After every update, delete the `waylode-*.exe` and
 > `gitpulse-*.exe` files in that folder, then run Connect again. Tracked in
 > [issue #97](https://github.com/bharathvbcr/GitPulse/issues/97).
 
