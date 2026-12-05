@@ -54,6 +54,41 @@ fn hook_bounds_an_open_input_pipe_without_emitting_a_decision() {
         .contains("stdin"));
 }
 
+/// Antigravity reads the hook's stdout as JSON on every event, so an empty
+/// payload must still get a JSON object, never zero bytes. Started from the
+/// binary this build produced: a shard of the macOS CI archive has no cargo
+/// fingerprints, and asking cargo for the path there was a cold build of the
+/// crate that ran into the 600 s slow-timeout.
+#[test]
+fn hook_peer_inbox_emits_a_json_object_under_antigravity_on_an_empty_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_waylode-hook"))
+        .arg("peer-inbox")
+        .env("WAYLODE_HOST", "antigravity")
+        .env(waylode_lib::logging::LOG_DIR_ENV, dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_locked()
+        .unwrap_or_else(|e| panic!("spawn waylode-hook: {e}"));
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"{}")
+            .expect("write {} stdin");
+    }
+    let output = child.wait_with_output().expect("wait waylode-hook");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{}\n",
+        "Antigravity hook must never emit 0-byte stdout under WAYLODE_HOST=antigravity"
+    );
+}
+
 /// A host that ignores the exec form's `args` starts the hook with none. That
 /// must block (exit 2, reason on stderr), never read as an allow.
 #[test]
