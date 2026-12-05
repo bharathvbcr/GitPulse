@@ -28,7 +28,7 @@ export function getNativeApprovalSheetView(): React.ComponentType<WaylodeApprova
   }
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const expoModules = require("expo-modules-core") as {
+    const expoModules = require("expo") as {
       requireNativeView: <P>(moduleName: string, viewName?: string) => React.ComponentType<P>;
     };
     cachedNativeView = expoModules.requireNativeView<WaylodeApprovalSheetViewProps>(

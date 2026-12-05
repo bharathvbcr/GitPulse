@@ -1131,15 +1131,14 @@ fixed 4.x release exists.
 `glob@^13` to `14.0.6` (GHSA-qxr8-q827-836c; no 13.x release is patched, and the
 Expo tooling only calls `glob`, `globSync` and `glob.sync`, which 14.x keeps;
 `glob@7` stays below the affected range);
-`decode-uri-component` (GHSA-qr28-fpjm-wq7f, GHSA-vcc3-ghjq-m6fr) stays at 0.2.2
-because its only patched release (0.5.1) is ESM-only and breaks the `require` in
-`query-string@7` that `expo-router` bundles. A bun patch
-(`apps/mobile/patches/decode-uri-component@0.2.2.patch`, listed under
-`patchedDependencies`) ports the 0.5.1 single-pass decoder to CommonJS.
-`bun audit --prod` still lists the package, because it matches on the version
-number and cannot see the patch; `apps/mobile/__tests__/dependency-advisories.test.ts`
-is the check that the patched decoder is the one resolved and is linear on the
-advisory's payload.
+`decode-uri-component` (GHSA-qr28-fpjm-wq7f, GHSA-vcc3-ghjq-m6fr) no longer resolves
+in `apps/mobile`: Expo SDK 58's `expo-router` dropped `query-string`, so the bun patch
+that ported the 0.5.1 decoder to CommonJS (it was needed while `query-string@7` required
+the unpatched 0.2.2) was removed with its `patchedDependencies` entry. The same SDK moved
+`@expo/config-plugins` to `tinyglobby` and dropped `zod`, so `glob` and `zod` no longer
+resolve either; their overrides stay as floors should either return, and
+`apps/mobile/__tests__/dependency-advisories.test.ts` asserts all of this on the lockfile
+(`bun audit` in `apps/mobile` reports no vulnerabilities).
 
 On 2026-12-01, RUSTSEC-2026-0626 (`snow` restores its symmetric state but not
 its cipher key after a bad handshake message) is handled in Waylode's own code:
