@@ -13,6 +13,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [0.2.0-beta.2] - 2026-12-05
 
+### Upgrade
+
+- **The DevMap store moves one way from schema 29 to schema 30.** The reader
+  floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
+  (including the beta.1 builds) cannot read an index beta.2 writes. Reinstall
+  the `devmap` CLI and `waylode-mcp` with the app, then confirm with
+  `bun run check:schema-parity`.
+
 ### Added
 
 - **Runtime isolation** (Settings → Agents → Runtime isolation level): Native
