@@ -11,6 +11,22 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Changed
+
+- **Mobile app on Expo SDK 58, waylode-core on TypeScript 6.0.3.** `apps/mobile`
+  moves to Expo SDK 58 (with `expo-linking` as a direct dependency for
+  `expo-router` 58, and foreground approval notifications presented as on
+  Android), and `packages/waylode-core` moves to TypeScript 6.0.3.
+
+### Security
+
+- **The mobile OSV exception is removed.** `apps/mobile/osv-scanner.toml` and the
+  bun patch for `decode-uri-component` are gone: Expo SDK 58's `expo-router`
+  dropped `query-string`, so `decode-uri-component` no longer resolves in
+  `apps/mobile/bun.lock` and the two ignores had nothing left to cover. The
+  Rust-side exceptions stay in `src-tauri/osv-scanner.toml` and
+  `crates/waylode-worktree/osv-scanner.toml`.
+
 ## [0.2.0-beta.2] - 2026-12-05
 
 ### Upgrade
@@ -312,9 +328,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **snow 0.10.3** (`waylode-protocol`'s Noise tunnel) for RUSTSEC-2026-0626
   and two low-severity snow fixes (GHSA-5396-6p4r-5hxg, GHSA-wgf2-rcv2-vhhr).
   It depends on curve25519-dalek 5.1, so the 4.1.3 copy left under RUSTSEC-2026-0620
-  is gone, and both `deny.toml` exceptions are removed. The reasoned Rust
-  exceptions that remain are repeated for OpenSSF Scorecard in
-  `src-tauri/osv-scanner.toml` and `crates/waylode-worktree/osv-scanner.toml`.
+  is gone, and both `deny.toml` exceptions are removed. The reasoned exceptions
+  that remain are repeated in an `osv-scanner.toml` beside each lockfile for
+  OpenSSF Scorecard.
 
 ## [0.2.0-beta.1] - 2026-11-18
 
