@@ -7,11 +7,11 @@
   <a href="https://scorecard.dev/viewer/?uri=github.com/bharathvbcr/GitPulse"><img src="https://api.scorecard.dev/projects/github.com/bharathvbcr/GitPulse/badge" alt="OpenSSF Scorecard"></a>
   <a href="https://github.com/bharathvbcr/GitPulse/releases"><img src="https://img.shields.io/github/v/release/bharathvbcr/GitPulse?include_prereleases&sort=semver" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
-  <img src="https://img.shields.io/badge/tested%20on-macOS-lightgrey" alt="Tested on macOS; beta.2 Windows and Linux installers are untested by hand">
+  <img src="https://img.shields.io/badge/tested%20on-macOS-lightgrey" alt="Tested on macOS; beta.2 Windows and Linux installers are CI-built, with one scripted Windows 11 x64 run">
   <img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust%20%7C%20Svelte%205-orange" alt="Tech Stack">
 </p>
 
-<p align="center"><sub>Tested on macOS. beta.2 is the first beta with Windows and Linux installers; they are built and covered by CI but have had no hand testing, and the Windows installers are not code-signed.</sub></p>
+<p align="center"><sub>Tested on macOS. beta.2 is the first beta with Windows and Linux installers; they are built and covered by CI, Windows has had one scripted run on Windows 11 x64 (not on Arm, MSI not installed, no one walked the UI), Linux has had none by hand, and the Windows installers are not code-signed.</sub></p>
 
 **A workspace, not a chat window. Waylode (also called "Whale") is the local-first command centre for agentic coding.**
 
@@ -71,7 +71,7 @@ work. [Waylode philosophy](docs/PHILOSOPHY.md) explains the design thesis ("a wo
 window"), host-resource invariants, and deliberate boundaries with Manvi and DevCouncil; [Why Waylode](docs/WHY_WAYLODE.md) has the dated comparison with other tools, including where
 they are stronger. The [agents guide](docs/AGENTS_GUIDE.md) covers running agents.
 
-**Platforms.** Waylode is tested on macOS. beta.2 ships Windows and Linux installers for the first time; they are built and covered by CI, but not hand-tested, and the Windows installers are not code-signed. See [Install](docs/INSTALLATION.md).
+**Platforms.** Waylode is tested on macOS. beta.2 ships Windows and Linux installers for the first time; they are built and covered by CI; Windows has had one scripted run on Windows 11 x64 (see Install for what that did and did not cover), Linux has had none by hand, and the Windows installers are not code-signed. See [Install](docs/INSTALLATION.md).
 
 - **Waylode Primary (Free & Open Source, `MIT OR Apache-2.0`):** Everything on your machine requires zero sign-in and has zero local paywalls, including the full desktop app, local DevCouncil engines (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, public OSS PR Gate), local Manvi harness and policy enforcement, and local MarkDev. beta.1 has no remote execution. On `main`, Mavi (Claude Code conversations) can run on your SSH hosts, and an off-by-default, CLI-only (`wayloded --relay`) remote-approval relay exists for paid tiers. Bring-your-own-key runners are planned, not shipped.
 - **Waylode Labs (Hosted Cloud & Team Collaboration — *in development & testing*):** Optional signed-in tiers (*Labs Geek*, *Labs Geek Squad*, *Enterprise*, served by the separate `gitpulse-relay` / `GitPulse-labs` stack) add **DevMap on Cloud** (R2 index cache and cross-repo team blast), **Team Collaboration** (Spaces, live team presence and cross-machine Space Radar, task sharing, Cloud A2A, team spend rollups, and team kill switch), **E2EE Device Sync & Mobile Steering**, and **Private PR Gates & Enterprise Governance** (org-signed policy bundles, SIEM/SOC 2 export, OIDC/SCIM, BYOC relay, MDM). Labs features are currently being built and tested, so rollout may take a while and plans or features may change. Primary stays offline unless you opt in, and E2EE capabilities remain fail-closed pending external crypto review. See [Waylode Labs](docs/LABS.md) and [Waylode Primary & Labs](docs/FEATURES.md#waylode-primary-free--waylode-labs).
@@ -449,7 +449,7 @@ types.
 | --- | --- |
 | **GitHub Topics** | `code-intelligence`, `commit-graph`, `desktop-app`, `developer-tools`, `devtools`, `git`, `git-client`, `git-gui`, `local-first`, `mcp`, `merge-conflicts`, `reflog`, `rust`, `svelte`, `svelte5`, `terminal`, `test-coverage`, `open-source`, `waylode` |
 | **Tech Stack** | Rust (Tauri 2, Rayon), Svelte 5 (Runes), TypeScript, Tailwind CSS, portable-pty, DevMap, Manvi |
-| **Target Platforms** | Tested on macOS (universal build). beta.2 also publishes Linux x64 and arm64 (`.AppImage`, `.deb`) and Windows x64 and arm64 (`.msi`, `.exe`) installers, built and covered by CI but not hand-tested; the Windows installers are not code-signed. |
+| **Target Platforms** | Tested on macOS (universal build). beta.2 also publishes Linux x64 and arm64 (`.AppImage`, `.deb`) and Windows x64 and arm64 (`.msi`, `.exe`) installers, built and covered by CI, with one scripted Windows 11 x64 run and no hand test on Linux or Windows on Arm; the Windows installers are not code-signed. |
 | **License & Privacy** | Dual-licensed (`MIT OR Apache-2.0`) · Local-first · No analytics dependency added · Network only for git remotes, GitHub, release checks, tool downloads and providers you configure ([Privacy](PRIVACY.md) · [Telemetry](TELEMETRY.md)) |
 
 ---

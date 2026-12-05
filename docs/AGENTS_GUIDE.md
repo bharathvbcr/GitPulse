@@ -18,7 +18,7 @@ Open **Settings → Agents → Connect your agent**. It shows a plan first and c
 it. On apply it links the app's bundled `waylode-mcp` and `waylode-hook` into `~/.local/bin` and registers
 the `waylode` MCP server with Claude Code and Codex through their own `mcp add` commands (plus legacy `gitpulse-mcp`/`gitpulse-hook` compat links where needed). Antigravity is not in that list: it gets the plugin synced automatically, on Unix, when session alerts and their configure-agents option are both on. Cursor is not registered by this card (the Cursor plugin is a manifest plus, on `main`, a hooks file that delivers peer messages). If the Waylode
 Claude Code plugin is installed, it already provides the server and the hooks, so use the plugin or the
-direct registration, not both. The beta (`v0.2.0-beta.1`) still installs as `GitPulse.app` with `gitpulse-*` binaries and `gitpulse_*` tools.
+direct registration, not both. The first beta (`v0.2.0-beta.1`) installed as `GitPulse.app` with `gitpulse-*` binaries and `gitpulse_*` tools; beta.2 uses the Waylode names.
 
 The MCP server gives an agent the same facts the UI shows you: `waylode_insights` for worktrees, live
 sessions, collisions, ledger and code-graph health, plus `waylode_sessions`, `waylode_collision_risk`,
@@ -217,7 +217,7 @@ window is next shown otherwise).
 
 ## Limits to know
 
-- Waylode is tested on macOS. beta.1 is macOS only; CI is configured for Windows and Linux, but nothing for them is published or tested.
+- Waylode is hand-tested on macOS. beta.1 was macOS only; beta.2 also publishes Windows and Linux installers, which CI builds and tests but nobody has hand-tested.
 - Only Claude Code gets Waylode's `PreToolUse` hooks (the command gate, the collision guard and Signal Guard),
   and only where the plugin's hooks are registered. A Claude Code session under another profile, or one
   started outside Waylode, has no gate until that profile registers them.

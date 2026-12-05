@@ -32,8 +32,9 @@ workflow has been tested on that platform.
 
 > [!NOTE]
 > Waylode is developed and hand-tested on macOS. Windows and Linux builds are
-> produced and covered by the automated suites, but no hand test of them is
-> recorded for this release. See [Windows](#windows) for what that means. Some features are deliberately macOS-only — desktop
+> produced and covered by the automated suites. Windows has also had one
+> scripted run on Windows 11 x64 and Linux has had none by hand; see
+> [Windows](#windows) for exactly what was and was not exercised. Some features are deliberately macOS-only — desktop
 > notifications among them — and others are simply untried elsewhere.
 > [Platform coverage](https://github.com/bharathvbcr/GitPulse/blob/90362c2eaee356294574da6427a637c048fbcf18/docs/QUALIFICATION.md#platform-coverage) lists which is which.
 
@@ -246,6 +247,7 @@ prompt.
 current user under `%LOCALAPPDATA%` that needs no administrator rights
 ([Tauri: Windows installer](https://v2.tauri.app/distribute/windows-installer/)).
 Whether the MSI installs per user or for the whole machine is not established here.
+A scripted run of the NSIS installer put the app under `%LOCALAPPDATA%\Waylode`.
 Open Waylode from the Start menu, then choose a repository. Git must be installed.
 
 **WebView2.** Waylode draws its window with the Microsoft Edge WebView2 runtime.
@@ -295,10 +297,21 @@ and remove that folder from `PATH` if you added it.
   workflow only opens them with 7-Zip to check their contents (`release.yml`, the
   verify step), and no workflow runs an installer. The MSI is the less
   exercised of the two.
-- No hand test of the Windows installers is recorded for this release. The app's
-  Windows behavior is covered by the automated suites (Windows build and test shards,
-  and a desktop job that drives the compiled app through WebView2); see
-  [Cross-platform testing](CROSS_PLATFORM_TESTING.md).
+- **What was exercised.** On one Windows 11 x64 machine, scripted over a remote
+  shell and not clicked through by a person, a pre-release build of 0.2.0-beta.2
+  (not the final tagged tree) was built into the NSIS installer and the MSI. The
+  installed app (from the NSIS installer) started twice, once with a repository, stayed
+  running for 30 seconds each time, closed cleanly on a close request, and opened no
+  console window. A scripted desktop run of a development build of the tree just
+  before the version bump covered cold start, a repository watcher diff, a terminal
+  round trip, a second launch handing off to the first instance, and clean shutdown.
+- **What was not exercised.** The MSI was built and its name and version checked, but
+  never installed. Windows on Arm (arm64) was never run. The interface was not walked
+  by hand, and the SmartScreen prompt was not seen in that run. Connect and agent hooks
+  on Windows were not exercised. Uninstalling is not covered by what this page
+  rests on. The automated suites (Windows build and test shards and a desktop job
+  that drives the compiled app through WebView2; see
+  [Cross-platform testing](CROSS_PLATFORM_TESTING.md)) cover the rest.
 - Hooks and setup commands that run through `cmd /C` accept only plain words
   (see the CHANGELOG, 0.2.0-beta.2, Changed).
 - Some features are macOS only, desktop notifications among them.
