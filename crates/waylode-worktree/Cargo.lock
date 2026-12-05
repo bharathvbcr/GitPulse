@@ -6930,7 +6930,7 @@ dependencies = [
 
 [[package]]
 name = "waylode"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "base64 0.23.1",
  "block2",
@@ -7007,7 +7007,7 @@ dependencies = [
 
 [[package]]
 name = "waylode-worktree"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "devmap-extract",
  "devmap-query",

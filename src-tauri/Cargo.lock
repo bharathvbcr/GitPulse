@@ -6998,7 +6998,7 @@ dependencies = [
 
 [[package]]
 name = "waylode"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 dependencies = [
  "async-channel",
  "base64 0.23.1",

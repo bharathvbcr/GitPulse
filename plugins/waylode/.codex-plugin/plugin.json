@@ -1,6 +1,6 @@
 {
   "name": "waylode",
-  "version": "0.2.0-beta.1",
+  "version": "0.2.0-beta.2",
   "description": "Waylode control plane and bidirectional A2A bridge for coding agents: worktrees, edit tracking, collision radar, ledger, provenance, in-process code intelligence, multi-agent terminal orchestration, peer messaging, and the task board. It never runs git push, and the skills that change the default branch or the remote act only after you approve their plan.",
   "author": {
     "name": "Waylode Team",

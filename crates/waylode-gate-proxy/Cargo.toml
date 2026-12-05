@@ -1,6 +1,6 @@
 [package]
 name = "waylode-gate-proxy"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 edition = "2021"
 rust-version = "1.100"
 description = "Fail-closed verdict relay for remote agent hosts: accepts the Mac's signed gate verdict or denies"

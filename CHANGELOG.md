@@ -11,6 +11,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+## [0.2.0-beta.2] - 2026-12-05
+
 ### Added
 
 - **Runtime isolation** (Settings → Agents → Runtime isolation level): Native
@@ -5647,5 +5649,6 @@ Withdrawn before publish (Map pane-crash). See [0.0.8].
 Initial tagged release: the Rust/Tauri 2 backend, the Svelte 5 frontend, the commit
 graph renderer, and the cross-language contract checks that guard the IPC boundary.
 
-[Unreleased]: https://github.com/bharathvbcr/GitPulse/compare/v0.2.0-beta.1...HEAD
+[Unreleased]: https://github.com/bharathvbcr/GitPulse/compare/v0.2.0-beta.2...HEAD
+[0.2.0-beta.2]: https://github.com/bharathvbcr/GitPulse/compare/v0.2.0-beta.1...v0.2.0-beta.2
 [0.2.0-beta.1]: https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1
