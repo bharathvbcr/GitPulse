@@ -235,6 +235,25 @@ describe("fit scheduler: observer-driven size changes", () => {
     }
   });
 
+  it("ends a drag no event announces at a frame stalled past FIT_BURST_QUIET_MS: two fits more", () => {
+    // What the harness's drag check allows for: a runner that stalls one frame past
+    // the quiet interval splits the drag into two gestures, each fitted at its start
+    // and its end.
+    const width = (frame: number) => 1300 - frame * 12;
+    for (const stalls of [[20], [15, 35]]) {
+      const r = rig();
+      for (let frame = 0; frame < 51; frame++) {
+        r.resize(width(frame));
+        r.advance(stalls.includes(frame) ? FIT_BURST_QUIET_MS + 50 : 33);
+        r.paint();
+      }
+      r.resize(560);
+      r.advance(400);
+      r.paint();
+      expect(r.fitted, `stalls at ${stalls.join(", ")}`).toEqual([1300, ...stalls.flatMap((at) => [width(at), width(at + 1)]), 560]);
+    }
+  });
+
   it("fits a long unannounced burst about every FIT_BURST_MAX_WAIT_MS, and the last size at its end", () => {
     const r = rig();
     // One change every 50 ms for 10 s: nothing announces it (no drag, no window event).
