@@ -37,9 +37,15 @@ jobs:
     permissions:
       contents: read
       actions: write
-    # fec1e008: the instrumented serial lib suite ran ~3,160 tests in 17 min
-    # after a 14 min build, so the whole suite needs ~50 min before tests/.
-    timeout-minutes: 90
+    # Measured 2026-12-03/04 on 15 runs that reached the Rust step: 8 finished
+    # green in 77-89 min (median 81) and 7 were cancelled at the old 90 min
+    # limit, so that limit sat inside the distribution. The serial instrumented
+    # lib suite is now ~11,300 tests (51 min on the 3bfb3b8b0 run, after a
+    # ~13 min cold build); src-tauri's integration tests add ~14 min, the
+    # waylode-worktree crate ~5 min, and the 3 GB Rust cache save in the post
+    # step ~2.4 min, all inside this limit. 150 leaves ~60 min over the slowest
+    # green run; the runner maximum is 360.
+    timeout-minutes: 150
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
