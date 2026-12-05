@@ -1043,9 +1043,17 @@ mod tests {
         drop((p2, p3));
 
         // 429 rate-limit blocks new queue dispatches until cleared/decayed.
-        let cooldown = gov.record_rate_limit("claude", Some(Duration::from_millis(120)));
-        let err = governed_concurrency_limit(Some(2), &gov, "claude").unwrap_err();
+        // The block is checked on a governor whose backoff is a minute, so no
+        // pause a loaded runner takes before the check can let it lapse (the
+        // default 375-625 ms could); the lapse is checked on `gov`.
+        let blocked = RateGovernor::new(RateGovernorConfig {
+            base_backoff: Duration::from_secs(60),
+            ..RateGovernorConfig::default().with_provider_cap("claude", 2)
+        });
+        blocked.record_rate_limit("claude", Some(Duration::from_millis(120)));
+        let err = governed_concurrency_limit(Some(2), &blocked, "claude").unwrap_err();
         assert_eq!(err.code, "rate_limited");
+        let cooldown = gov.record_rate_limit("claude", Some(Duration::from_millis(120)));
         std::thread::sleep(cooldown + Duration::from_millis(15));
         assert_eq!(
             governed_concurrency_limit(Some(2), &gov, "claude").unwrap(),

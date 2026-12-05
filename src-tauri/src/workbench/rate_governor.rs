@@ -566,16 +566,20 @@ mod tests {
 
     #[test]
     fn exponential_jittered_429_backoff_and_decay_behavior() {
+        // Seconds, not milliseconds: a backoff must outlast any pause a loaded
+        // runner puts between recording a 429 and the check that it still
+        // blocks. At 40 ms, a 30 ms pause let it lapse first. Nothing on this
+        // governor waits for a backoff to end; `short` below does.
         let gov = RateGovernor::new(RateGovernorConfig {
             default_max_concurrent: 4,
             provider_caps: HashMap::new(),
-            base_backoff: Duration::from_millis(40),
-            max_backoff: Duration::from_millis(400),
+            base_backoff: Duration::from_secs(40),
+            max_backoff: Duration::from_secs(400),
             jitter_ratio: 0.25,
         });
 
         let d1 = gov.record_rate_limit("agy", None);
-        assert!((30..=50).contains(&d1.as_millis()), "d1={d1:?}");
+        assert!((30_000..=50_000).contains(&d1.as_millis()), "d1={d1:?}");
         let wait = gov.try_acquire("agy").unwrap_err();
         assert!(matches!(
             wait.reason,
@@ -586,10 +590,10 @@ mod tests {
         ));
 
         let d2 = gov.record_rate_limit("agy", None);
-        assert!((60..=100).contains(&d2.as_millis()), "d2={d2:?}");
+        assert!((60_000..=100_000).contains(&d2.as_millis()), "d2={d2:?}");
 
-        let d3 = gov.record_rate_limit("agy", Some(Duration::from_millis(250)));
-        assert!((187..=313).contains(&d3.as_millis()), "d3={d3:?}");
+        let d3 = gov.record_rate_limit("agy", Some(Duration::from_secs(250)));
+        assert!((187_500..=312_500).contains(&d3.as_millis()), "d3={d3:?}");
         assert_eq!(gov.snapshot("agy").consecutive_429s, 3);
 
         // Success halves penalty until cleared (3 -> 1 -> 0).
@@ -597,10 +601,19 @@ mod tests {
         assert_eq!(gov.snapshot("agy").consecutive_429s, 1);
         gov.record_success("agy");
         assert_eq!(gov.snapshot("agy").consecutive_429s, 0);
+        // A success decays the penalty but does not end a backoff still running.
+        assert!(gov.try_acquire("agy").is_err());
 
         // Wait for cooldown to expire, then acquire succeeds.
-        std::thread::sleep(d3 + Duration::from_millis(20));
-        assert!(gov.try_acquire("agy").is_ok());
+        let short = RateGovernor::new(RateGovernorConfig {
+            base_backoff: Duration::from_millis(40),
+            max_backoff: Duration::from_millis(400),
+            jitter_ratio: 0.25,
+            ..Default::default()
+        });
+        let d = short.record_rate_limit("agy", None);
+        std::thread::sleep(d + Duration::from_millis(20));
+        assert!(short.try_acquire("agy").is_ok());
 
         // Jitter spreads delays across concurrent 429 recordings.
         let mut delays = Vec::new();
