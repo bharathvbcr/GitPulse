@@ -485,7 +485,7 @@ function arMember(name: string, data: Buffer): Buffer {
 const infoPlist = (
   version = VERSION,
   identifier = "dev.vbcr.waylode",
-  bundleVersion = version.split("-")[0],
+  bundleVersion = version,
 ) =>
   Buffer.from(
     `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n  <key>CFBundleShortVersionString</key>\n  <string>${version}</string>\n  <key>CFBundleVersion</key>\n  <string>${bundleVersion}</string>\n  <key>CFBundleIdentifier</key>\n  <string>${identifier}</string>\n</dict></plist>\n`,
@@ -556,7 +556,7 @@ const NSIS = `Waylode_${VERSION}_x64-setup.exe`;
 const NSIS_ARM = `Waylode_${VERSION}_arm64-setup.exe`;
 const macTar = (...entries: Buffer[]) => gzipSync(tarball(...entries));
 const macBin = (bin: string, data = universal(), opts = {}) => tarEntry(`Waylode.app/Contents/MacOS/${bin}`, data, opts);
-const macPlist = (version = VERSION, identifier = "dev.vbcr.waylode", bundleVersion = version.split("-")[0]) =>
+const macPlist = (version = VERSION, identifier = "dev.vbcr.waylode", bundleVersion = version) =>
   tarEntry("Waylode.app/Contents/Info.plist", infoPlist(version, identifier, bundleVersion), { mode: 0o644 });
 const allMacBins = (skip = "") => [
   macPlist(),
@@ -1276,17 +1276,72 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
       invalid: false,
       violations: [
         "plist-version: expected 1.2.3-beta.1, found 9.9.9",
-        "plist-bundle-version: expected 1.2.3, found 8.8.8",
+        "plist-bundle-version: expected 1.2.3-beta.1, found 8.8.8",
         "plist-identifier: expected dev.vbcr.waylode, found com.legacy.app",
       ],
     });
 
     const betaApp = makeApp((appDir) => {
-      writeFileSync(path.join(appDir, "Contents", "Info.plist"), infoPlist("1.2.3-beta.1", "dev.vbcr.waylode", "1.2.3"));
+      writeFileSync(path.join(appDir, "Contents", "Info.plist"), infoPlist("1.2.3-beta.1"));
     });
     expect(
       inspectAppBundle({ appPath: betaApp, binaries: BINS, expectedVersion: "1.2.3-beta.1", expectedIdentifier: "dev.vbcr.waylode" }),
     ).toEqual({ ok: true, invalid: false, violations: [] });
+  });
+
+  // Info.plist of the real 0.2.0-beta.2 universal bundle (built from e7354a5d1 with
+  // @tauri-apps/cli 2.13.0), trimmed to the keys that matter plus the nested document
+  // types the parser must step over. The bundler wrote the suffixed version to BOTH keys;
+  // an earlier expectation that CFBundleVersion is "0.2.0" refused this very bundle.
+  const REAL_BETA2_PLIST = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<plist version="1.0">',
+    "<dict>",
+    "\t<key>CFBundleDocumentTypes</key>",
+    "\t<array>",
+    "\t\t<dict>",
+    "\t\t\t<key>CFBundleTypeName</key>",
+    "\t\t\t<string>Git Repository</string>",
+    "\t\t</dict>",
+    "\t</array>",
+    "\t<key>CFBundleIdentifier</key>",
+    "\t<string>dev.vbcr.waylode</string>",
+    "\t<key>CFBundleShortVersionString</key>",
+    "\t<string>0.2.0-beta.2</string>",
+    "\t<key>CFBundleVersion</key>",
+    "\t<string>0.2.0-beta.2</string>",
+    "</dict>",
+    "</plist>",
+  ].join("\n");
+
+  it("accepts the real prerelease bundle plist, which carries the full suffixed version in both keys", () => {
+    const real = makeApp((appDir) => {
+      writeFileSync(path.join(appDir, "Contents", "Info.plist"), REAL_BETA2_PLIST);
+    });
+    expect(
+      inspectAppBundle({ appPath: real, binaries: BINS, expectedVersion: "0.2.0-beta.2", expectedIdentifier: "dev.vbcr.waylode" }),
+    ).toEqual({ ok: true, invalid: false, violations: [] });
+  });
+
+  it("still refuses a genuinely wrong version: a stable release carrying a beta, or a beta carrying the wrong number", () => {
+    const check = (plist: string, expectedVersion: string) =>
+      inspectAppBundle({
+        appPath: makeApp((appDir) => writeFileSync(path.join(appDir, "Contents", "Info.plist"), plist)),
+        binaries: BINS,
+        expectedVersion,
+        expectedIdentifier: "dev.vbcr.waylode",
+      }).violations;
+    expect(check(REAL_BETA2_PLIST, "0.2.0")).toEqual([
+      "plist-version: expected 0.2.0, found 0.2.0-beta.2",
+      "plist-bundle-version: expected 0.2.0, found 0.2.0-beta.2",
+    ]);
+    expect(check(REAL_BETA2_PLIST, "0.2.0-beta.3")).toEqual([
+      "plist-version: expected 0.2.0-beta.3, found 0.2.0-beta.2",
+      "plist-bundle-version: expected 0.2.0-beta.3, found 0.2.0-beta.2",
+    ]);
+    expect(check(REAL_BETA2_PLIST.replace("<string>0.2.0-beta.2</string>\n</dict>", "<string>0.2.0</string>\n</dict>"), "0.2.0-beta.2")).toEqual([
+      "plist-bundle-version: expected 0.2.0-beta.2, found 0.2.0",
+    ]);
   });
 
   it("fails on .map files, uppercase .MAP files, symlinked .map entries, .map directories, and sourceMappingURL comments", () => {
