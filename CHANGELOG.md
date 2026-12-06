@@ -23,6 +23,16 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   without a new, distinct runtime. A foreground approval alert is held until its
   Deny and Deny & Stop actions are registered, so it never shows without them.
 
+### Fixed
+
+- **The release workflow's macOS leg has its own limit, sized for a cold universal
+  build.** The build matrix shared one 90-minute limit, but a cold universal build
+  at the release profile's single codegen unit measured 139 minutes (two passes of
+  73 and 63 minutes on a 7 GiB runner), so the leg was cancelled. Each matrix leg
+  now sets `limit`: macOS 240, the others 90. Pre-flight, which ran 100 of its
+  120 minutes in the same run, now has 180. The v0.2.0-beta.2 macOS installers
+  were built outside the workflow because of the old limit.
+
 ### Security
 
 - **The mobile OSV exception is removed.** `apps/mobile/osv-scanner.toml` and the
