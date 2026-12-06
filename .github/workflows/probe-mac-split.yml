@@ -1,0 +1,183 @@
+# Temporary probe: can the macOS universal app be built as two per-architecture
+# jobs and one lipo-and-bundle job, and is the result the bundle the release
+# workflow's single 189-minute job produced for v0.2.0-beta.2? Builds that
+# tagged commit. Publishes nothing and holds no secret: the app is left as a
+# workflow artifact for comparison.
+name: Probe macOS Split Build
+
+on:
+  push:
+    branches: [probe/mac-split]
+
+permissions:
+  contents: read
+
+env:
+  COMMIT: bd6079e71e99835a0903606b8049fcede7adbad0
+
+jobs:
+  arch:
+    name: Compile (${{ matrix.triple }})
+    runs-on: macos-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        triple: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - name: Checkout the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          targets: ${{ matrix.triple }}
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Compile every binary for this architecture
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu
+          start=$(date +%s)
+          bun tauri build --target "$TRIPLE" --no-bundle -- --locked
+          echo "COMPILE_SECONDS $TRIPLE $(( $(date +%s) - start ))"
+
+      - name: Stage the declared binaries
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage.mjs" <<'EOF'
+          import { execFileSync } from "node:child_process";
+          import { existsSync, readFileSync, statSync } from "node:fs";
+          import path from "node:path";
+          import { declaredBinaryNames } from "./scripts/check-release-assets.mjs";
+          const triple = process.env.TRIPLE;
+          const dir = path.join("src-tauri", "target", triple, "release");
+          const names = declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"));
+          for (const name of names) {
+            const file = path.join(dir, name);
+            if (!existsSync(file)) throw new Error(`${file} was not built`);
+            const archs = execFileSync("lipo", ["-archs", file], { encoding: "utf8" }).trim();
+            console.log(`${name}: ${statSync(file).size} bytes, ${archs}`);
+          }
+          // tar keeps the executable bit, which a plain artifact upload drops.
+          execFileSync("tar", ["-cf", path.join(process.env.RUNNER_TEMP, "bins.tar"), "-C", dir, ...names], { stdio: "inherit" });
+          EOF
+          cp "$RUNNER_TEMP/stage.mjs" ./probe-stage.mjs
+          node ./probe-stage.mjs
+          rm ./probe-stage.mjs
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mac-bins-${{ matrix.triple }}
+          path: ${{ runner.temp }}/bins.tar
+          if-no-files-found: error
+          retention-days: 2
+
+  bundle:
+    name: Lipo and bundle
+    needs: [arch]
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mac-bins-*
+          path: ${{ runner.temp }}/bins
+
+      - name: Stitch the universal binaries with the repository lipo shim
+        run: |
+          set -euo pipefail
+          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+            mkdir -p "src-tauri/target/$triple/release"
+            tar -xf "$RUNNER_TEMP/bins/mac-bins-$triple/bins.tar" -C "src-tauri/target/$triple/release"
+          done
+          main=$(node -p 'JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).mainBinaryName')
+          out=src-tauri/target/universal-apple-darwin/release
+          mkdir -p "$out"
+          # The invocation tauri makes for the main binary; the shim stitches every other [[bin]] from it.
+          scripts/bin/lipo -create -output "$out/$main" "src-tauri/target/aarch64-apple-darwin/release/$main" "src-tauri/target/x86_64-apple-darwin/release/$main"
+          for f in "$out"/*; do [ -f "$f" ] && echo "$(basename "$f"): $(lipo -archs "$f")"; done
+
+      - name: Bundle without compiling
+        run: |
+          set -euo pipefail
+          read -r -a extra <<< "$(node scripts/check-release-assets.mjs --bundle-args macos-latest)"
+          echo "extra bundle args: ${extra[*]:-(none)}"
+          start=$(date +%s)
+          # Learn whether bundling needs the frontend build: try without it first.
+          if bun tauri bundle --target universal-apple-darwin ${extra[@]+"${extra[@]}"}; then
+            echo "BUNDLE_WITHOUT_DIST ok"
+          else
+            echo "BUNDLE_WITHOUT_DIST failed; building the frontend and retrying"
+            bun run build
+            bun tauri bundle --target universal-apple-darwin ${extra[@]+"${extra[@]}"}
+            echo "BUNDLE_WITH_DIST ok"
+          fi
+          echo "BUNDLE_SECONDS $(( $(date +%s) - start ))"
+
+      - name: The release workflow's own checks
+        run: |
+          set -euo pipefail
+          node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal
+          node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd
+
+      - name: Describe and stage the bundle
+        run: |
+          set -euo pipefail
+          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app
+          codesign -dv --verbose=4 "$app" 2>&1 | head -30
+          codesign --verify --deep --strict --verbose=2 "$app"
+          (cd "$app" && find . -type f | LC_ALL=C sort) > "$RUNNER_TEMP/filelist.txt"
+          wc -l "$RUNNER_TEMP/filelist.txt"
+          for f in "$app"/Contents/MacOS/*; do echo "$(basename "$f"): $(lipo -archs "$f") $(stat -f %z "$f")"; done
+          ls -l src-tauri/target/universal-apple-darwin/release/bundle/dmg/
+          out="$RUNNER_TEMP/split-universal"; mkdir -p "$out"
+          cp src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg "$out/"
+          COPYFILE_DISABLE=1 tar -czf "$out/Waylode_split_universal.app.tar.gz" -C src-tauri/target/universal-apple-darwin/release/bundle/macos Waylode.app
+          cp "$RUNNER_TEMP/filelist.txt" "$out/"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mac-split-universal
+          path: ${{ runner.temp }}/split-universal
+          if-no-files-found: error
+          retention-days: 2
