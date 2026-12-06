@@ -480,6 +480,12 @@ impl Drop for HostStatusGitDir {
 /// unsaved work); one that is not a regular file, or is over
 /// [`MAX_LANE_INDEX_BYTES`], is refused. On Unix the open refuses a symlink
 /// itself, so a swap after any check cannot redirect the read.
+///
+/// The copy keeps the source's modification time. Git re-hashes an entry whose
+/// mtime is not older than the index file's (the racy-clean rule); a copy
+/// stamped with the time of the copy would switch that re-check off, and a
+/// same-size edit made in the checkout's timestamp tick would read as clean.
+/// If the time cannot be read or set the copy is refused, never left fresh.
 fn copy_clone_index(from: &Path, to: &Path) -> Result<(), String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -513,6 +519,9 @@ fn copy_clone_index(from: &Path, to: &Path) -> Result<(), String> {
             from.display()
         ));
     }
+    let source_mtime = meta
+        .modified()
+        .map_err(|e| format!("cannot read mtime of clone index {}: {e}", from.display()))?;
     let too_large = || {
         format!(
             "clone index {} is over {MAX_LANE_INDEX_BYTES} bytes",
@@ -532,7 +541,8 @@ fn copy_clone_index(from: &Path, to: &Path) -> Result<(), String> {
     if copied > MAX_LANE_INDEX_BYTES {
         return Err(too_large());
     }
-    Ok(())
+    dest.set_modified(source_mtime)
+        .map_err(|e| format!("cannot set mtime of {}: {e}", to.display()))
 }
 
 /// Fills a fresh [`HostStatusGitDir`]: a config this function writes, `HEAD`
@@ -888,6 +898,88 @@ mod tests {
         let rep_branch = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
         assert!(!rep_branch.clean);
         assert!(!rep_branch.extra_branches.is_empty());
+    }
+
+    /// Git re-hashes an index entry only when the entry's mtime is not older
+    /// than the index file's own mtime (the racy-clean rule). The status git
+    /// directory's copy must therefore keep the clone index's mtime: a copy
+    /// stamped "now" would switch that re-check off.
+    #[test]
+    fn copy_clone_index_keeps_the_source_index_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("clone-index");
+        let to = tmp.path().join("status-index");
+        std::fs::write(&from, b"index bytes").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&from)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        copy_clone_index(&from, &to).unwrap();
+
+        assert_eq!(std::fs::read(&to).unwrap(), b"index bytes");
+        assert_eq!(
+            std::fs::metadata(&to).unwrap().modified().unwrap(),
+            std::fs::metadata(&from).unwrap().modified().unwrap(),
+            "the copied index must carry the source index's mtime"
+        );
+    }
+
+    /// A same-size edit made in the timestamp tick of the checkout is invisible
+    /// to a stat-only comparison, so git hashes the file only when the entry is
+    /// racy against the index. Here the clone's index and its entry share one
+    /// mtime (racy by git's rule) and the edit restores that mtime and keeps
+    /// the length; the copy used for status must still report the file dirty.
+    /// Forced with set_modified instead of timing; unix only because the
+    /// forced state also needs the edit's ctime second to match the entry's.
+    #[cfg(unix)]
+    #[test]
+    fn verify_lane_clone_clean_reports_a_same_size_edit_inside_the_racy_window() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (_host, lane) = planted_lane(tmp.path(), "lane/racy-1");
+        let clone_dir = &lane.clone_dir;
+        let file = clone_dir.join("README.md");
+        let index = clone_dir.join(".git").join("index");
+        let set_mtime = |path: &Path, time: SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        let entry_mtime = SystemTime::now() - Duration::from_secs(30);
+
+        // Record the entry's stat data at `entry_mtime`, then make the index
+        // file carry that same mtime, so the entry is racy in the clone's own
+        // index. Retry if the clock second turns between the refresh and the
+        // edit (the edit's ctime must share the entry's second).
+        let mut raced = false;
+        for _ in 0..20 {
+            std::fs::write(&file, "base\n").unwrap();
+            set_mtime(&file, entry_mtime);
+            git_in(clone_dir, &["update-index", "--refresh"]);
+            set_mtime(&index, entry_mtime);
+            let before = std::fs::metadata(&file).unwrap().ctime();
+
+            std::fs::write(&file, "bxse\n").unwrap();
+            set_mtime(&file, entry_mtime);
+            if std::fs::metadata(&file).unwrap().ctime() == before {
+                raced = true;
+                break;
+            }
+        }
+        assert!(raced, "could not stage an edit in the entry's ctime second");
+
+        let report = verify_lane_clone_clean(clone_dir, &lane.lane_branch).unwrap();
+        assert!(
+            !report.clean && !report.dirty_entries.is_empty(),
+            "a same-size edit inside the racy window read as clean: {report:?}"
+        );
     }
 
     /// `path` as text a git config value carries: git reads a `\\` in a value
