@@ -126,10 +126,10 @@ describe("production advisory floors (bun audit --prod)", () => {
 describe("decode-uri-component advisory (GHSA-qr28-fpjm-wq7f)", () => {
   const mobileRoot = path.resolve(__dirname, "..");
 
-  it("does not resolve a decode-uri-component at or below the affected 0.5.0", () => {
-    for (const v of locked.get("decode-uri-component") ?? []) {
-      expect(atLeast(v, "0.5.1"), `decode-uri-component@${v}`).toBe(true);
-    }
+  it("does not resolve decode-uri-component at all", () => {
+    // Absence, not a version floor: the patched 0.5.1 is ESM-only, so any entry means the
+    // decoder-free tree regressed even when the version clears the advisory.
+    expect(locked.get("decode-uri-component") ?? []).toEqual([]);
   });
 
   it("expo-router no longer pulls in query-string", () => {
