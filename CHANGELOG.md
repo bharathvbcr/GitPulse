@@ -20,7 +20,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   app version, which is its over-the-air update runtime (`runtimeVersion` policy
   `appVersion`), moves from 0.1.0 to 0.2.0 so an SDK 58 update is never offered to
   an SDK 55 build; a mobile test now fails when the Expo SDK major changes
-  without a new, distinct runtime.
+  without a new, distinct runtime. A foreground approval alert is held until its
+  Deny and Deny & Stop actions are registered, so it never shows without them.
 
 ### Security
 

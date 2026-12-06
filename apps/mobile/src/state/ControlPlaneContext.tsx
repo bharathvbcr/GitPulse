@@ -22,6 +22,7 @@ import {
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
+import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
 import {
   ACTION_DENY_AND_INTERRUPT_ID,
   ACTION_DENY_ID,
@@ -128,31 +129,17 @@ export function ControlPlaneProvider({
   }, []);
 
   // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve)
-  //
-  // No setNotificationHandler on purpose: since expo-notifications 58 an approval
-  // that arrives while the app is open is presented (banner, list, sound) instead
-  // of being dropped. Approvals expire within minutes, Android's
-  // WaylodeMessagingService already posts them in the foreground, and the banner
-  // carries the same Deny-only categories as the lock screen.
+  // expo-notifications 58 presents a foreground notification (banner, list, sound) with no
+  // handler at all, so an approval is not dropped on iOS. The handler installed below
+  // exists for ordering only: it holds that presentation until the categories are
+  // registered, so the alert never shows before its Deny actions exist.
   useEffect(() => {
     assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
     let subRemove: (() => void) | undefined;
 
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const Notifications = require("expo-notifications") as {
-        setNotificationCategoryAsync?: (
-          id: string,
-          actions: ReadonlyArray<{
-            identifier: string;
-            buttonTitle: string;
-            options: {
-              opensAppToForeground: boolean;
-              isDestructive: boolean;
-              isAuthenticationRequired: boolean;
-            };
-          }>,
-        ) => Promise<void>;
+      const Notifications = require("expo-notifications") as ApprovalNotificationsModule & {
         addNotificationResponseReceivedListener?: (
           cb: (response: {
             actionIdentifier: string;
@@ -161,16 +148,7 @@ export function ControlPlaneProvider({
         ) => { remove: () => void };
       };
 
-      for (const category of NOTIFICATION_CATEGORIES) {
-        void Notifications.setNotificationCategoryAsync?.(
-          category.identifier,
-          category.actions.map((a) => ({
-            identifier: a.identifier,
-            buttonTitle: a.buttonTitle,
-            options: { ...a.options },
-          })),
-        );
-      }
+      void registerApprovalNotificationPresentation(Notifications, NOTIFICATION_CATEGORIES);
 
       const subscription = Notifications.addNotificationResponseReceivedListener?.((response) => {
         const actionId = response.actionIdentifier;
