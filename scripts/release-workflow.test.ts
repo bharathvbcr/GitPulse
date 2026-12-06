@@ -68,9 +68,15 @@ describe("release workflow contracts", () => {
       expect(needs(name), name).toContain("preflight");
       expect(needs(name), name).toContain("tests");
     }
-    // The tests run on the commit preflight identified, and a failure is named
-    // in the verdict, which is written whatever happened.
-    expect(job("tests")).toContain("ref: ${{ needs.preflight.outputs.commit }}");
+    // The tests run on the commit preflight identified (checked out by tag, then
+    // compared), and a failure is named in the verdict, which is written whatever
+    // happened.
+    const tests = job("tests");
+    expect(tests).toContain("ref: refs/tags/${{ env.RELEASE_TAG }}");
+    expect(tests).toContain("PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}");
+    expect(tests).toContain('if [ "$head" != "$PREFLIGHT_COMMIT" ]; then');
+    // The comparison comes before anything from the checkout runs.
+    expect(tests.indexOf("Confirm Checkout Is The Preflight Commit")).toBeLessThan(tests.indexOf("- name: Setup Node.js"));
     const verify = job("verify");
     expect(verify).toContain("if: always()");
     expect(verify).toContain('if [ "${{ needs.tests.result }}" != "success" ]; then');
@@ -113,7 +119,6 @@ it("pins all build and verification jobs to the preflight commit", () => {
   expect(builds).not.toContain("ref: ${{ env.RELEASE_TAG }}");
   expect(builds).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(builds).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
-  expect(job("tests")).not.toContain("ref: refs/tags/");
 });
 
 it("guards draft identity before uploads and verifies the notes round trip", () => {

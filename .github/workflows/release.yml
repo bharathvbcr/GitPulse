@@ -115,12 +115,30 @@ jobs:
     # The limit is a ceiling, not a target.
     timeout-minutes: 180
     steps:
+      # Checked out by tag name, exactly as these steps were when they were part
+      # of preflight, and then compared with the commit preflight identified, so
+      # a tag moved in between stops the job. (Checking out the commit output
+      # itself reads as an untrusted checkout to CodeQL's cache-poisoning query,
+      # the rule of alert 269; what runs here is what preflight ran before.)
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.preflight.outputs.commit }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-tags: true
           persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to test a different commit."
+            exit 1
+          fi
 
       # Bun installs and runs the package scripts; Vitest, Vite and
       # svelte-check still execute on Node through their own shebangs.
