@@ -886,6 +886,19 @@ describe("attest stage", () => {
     expect(uploads(calls)).toHaveLength(1);
   });
 
+  it("retries an upload that timed out at GitHub (HTTP 408) when gh fails after printing the status", () => {
+    // A request timeout is the upload host giving up on a slow body, not a
+    // refusal of the file: it gets the same wipe-and-retry as a 5xx.
+    const {run, calls} = fixture({release: installersOnly()});
+    const timedOut: Runner = (program, args, input) => {
+      if (!String(args[4] ?? "").startsWith("https://uploads.github.com/")) return run(program, args, input);
+      calls.push([program, ...args]);
+      return {status: null, failed: true, stdout: 'HTTP/2.0 408 Request Timeout\r\nContent-Type: application/json\r\n\r\n{"message":"Request Timeout"}'};
+    };
+    expect(() => runReleaseStage(attest, timedOut)).toThrow(/upload .*: HTTP 408/);
+    expect(uploads(calls)).toHaveLength(3);
+  });
+
   it("still calls a failed upload incomplete, and retries it, when the status line says it succeeded", () => {
     // A call that died after a 2xx status line may not have delivered the
     // whole response: it is never taken as an answer.
@@ -993,6 +1006,7 @@ describe("attest stage", () => {
 
   it("retries transient 5xx supplement uploads after wiping partial starter leftovers and fails fast on 4xx", () => {
     expect(isTransientUploadError("GitHub POST upload x: HTTP 502")).toBe(true);
+    expect(isTransientUploadError("GitHub POST upload x: HTTP 408")).toBe(true);
     expect(isTransientUploadError("GitHub POST upload x: incomplete response")).toBe(true);
     expect(isTransientUploadError("GitHub POST upload x: HTTP 422")).toBe(false);
     expect(isTransientUploadError("GitHub POST upload x: HTTP 403")).toBe(false);

@@ -35,7 +35,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   The step now sends each body from a temporary file, as the installer upload
   already did. A GitHub call that fails after its status line is printed now
   reports that status: the 400 was reported as "incomplete response" and retried
-  three times.
+  three times. A 408 request timeout is still retried, like a 5xx.
 
 - **The release workflow's macOS leg has its own limit, sized for a cold universal
   build.** The build matrix shared one 90-minute limit, and the v0.2.0-beta.2

@@ -79,14 +79,15 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
 });
 
 /**
- * True when an `attest` supplement upload error looks transient (5xx, 429, or
- * dropped connection) and safe to retry after cleaning any partial upload.
+ * True when an `attest` supplement upload error looks transient (5xx, 429, a
+ * 408 request timeout, or a dropped connection) and safe to retry after
+ * cleaning any partial upload.
  *
  * @param {string} message
  * @returns {boolean}
  */
 export function isTransientUploadError(message) {
-  return /:\s*(?:incomplete response|HTTP (?:429|500|502|503|504))\b/.test(message);
+  return /:\s*(?:incomplete response|HTTP (?:408|429|500|502|503|504))\b/.test(message);
 }
 
 /**
