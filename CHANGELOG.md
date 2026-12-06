@@ -21,7 +21,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   suites while the five build jobs run. The build jobs hold no token and only
   leave workflow artifacts. `prepare`, the first job that can write to the
   release, waits for `tests`, and so does every later job, so a failing test
-  still stops the release before anything is uploaded. Not yet run on a tag.
+  still stops the release before anything is uploaded. When the tests fail,
+  "Re-run failed jobs" re-runs them and the release jobs skipped behind them, and
+  those use the installers the first attempt built, which are now kept for 7 days
+  (was 1). That was checked on a stand-in workflow with the same job graph (run
+  47701378742). The release workflow itself has not yet run on a tag.
 
 - **Mobile app on Expo SDK 58, waylode-core on TypeScript 6.0.3.** `apps/mobile`
   moves to Expo SDK 58 (with `expo-linking` as a direct dependency for

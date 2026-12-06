@@ -26,7 +26,39 @@ function job(name: string): string {
 /** The job ids a job waits for. */
 const needs = (name: string) => /^ {4}needs: \[([^\]]*)\]$/m.exec(job(name))?.[1].split(",").map(id => id.trim()) ?? [];
 
+/**
+ * Every way a job block grants itself write access; empty when the job is
+ * read-only. Anything that is not plainly read-only counts: a scalar other than
+ * `read-all` or `{}` (`write-all`, a flow-style map) and any map entry that is
+ * neither `read` nor `none`.
+ */
+function writeGrants(block: string): string[] {
+  const grants: string[] = [];
+  const scalar = /^ {4}permissions: *(\S.*)$/m.exec(block)?.[1].replace(/\s+#.*$/, "");
+  if (scalar !== undefined && scalar !== "read-all" && scalar !== "{}") grants.push(`permissions: ${scalar}`);
+  const entries = /^ {4}permissions:\n((?: {6}.*\n)*)/m.exec(block)?.[1] ?? "";
+  for (const line of entries.split("\n")) {
+    const entry = /^ {6}([a-z-]+): *([^\s#]+)/.exec(line);
+    if (entry && entry[2] !== "read" && entry[2] !== "none") grants.push(`${entry[1]}: ${entry[2]}`);
+  }
+  return grants;
+}
+
 describe("release workflow contracts", () => {
+  it("recognises every form of a write grant on a job", () => {
+    const jobWith = (permissions: string) => `  example:\n    name: Example\n${permissions}    runs-on: ubuntu-latest\n`;
+    expect(writeGrants(jobWith(""))).toEqual([]);
+    expect(writeGrants(jobWith("    permissions:\n      contents: read\n"))).toEqual([]);
+    expect(writeGrants(jobWith("    permissions: read-all # every scope, read\n"))).toEqual([]);
+    expect(writeGrants(jobWith("    permissions: {}\n"))).toEqual([]);
+    expect(writeGrants(jobWith("    permissions:\n      contents: none\n"))).toEqual([]);
+    // A `: write$` match on the block misses each of the next three.
+    expect(writeGrants(jobWith("    permissions: write-all\n"))).toEqual(["permissions: write-all"]);
+    expect(writeGrants(jobWith("    permissions: { contents: write }\n"))).toEqual(["permissions: { contents: write }"]);
+    expect(writeGrants(jobWith("    permissions:\n      contents: write # upload\n"))).toEqual(["contents: write"]);
+    expect(writeGrants(jobWith("    permissions:\n      # why\n      contents: read\n      id-token: write\n"))).toEqual(["id-token: write"]);
+  });
+
   it("runs every repository contract gate before any job that can write to the release", () => {
     const tests = job("tests");
     expect(tests).toContain("run: bun run check:ipc");
@@ -60,11 +92,11 @@ describe("release workflow contracts", () => {
       if (needs(name).includes("tests")) continue;
       // preflight, the tests themselves and the builds: read-only, and no token.
       const block = job(name);
-      expect(/^\s+[a-z-]+: write$/m.test(block), `${name} can write but does not wait for the tests`).toBe(false);
+      expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
       expect(/secrets\.|GH_TOKEN|GITHUB_TOKEN/.test(block), `${name} holds a token but does not wait for the tests`).toBe(false);
     }
     for (const name of ["prepare", "publish", "attest", "verify"]) {
-      expect(job(name), name).toContain("contents: write");
+      expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
       expect(needs(name), name).toContain("preflight");
       expect(needs(name), name).toContain("tests");
     }
@@ -80,6 +112,9 @@ describe("release workflow contracts", () => {
     const verify = job("verify");
     expect(verify).toContain("if: always()");
     expect(verify).toContain('if [ "${{ needs.tests.result }}" != "success" ]; then');
+    // After a failed tests job, "Re-run failed jobs" publishes the installers the
+    // first attempt built. They have to outlive more than a day for that.
+    expect(job("release")).toContain("retention-days: 7");
   });
 
   it("uses exact asset-manifest verification after the matrix completes", () => {

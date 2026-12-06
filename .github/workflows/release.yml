@@ -569,7 +569,13 @@ jobs:
           name: release-assets-${{ matrix.platform }}
           path: ${{ runner.temp }}/release-assets
           if-no-files-found: error
-          retention-days: 1
+          # A week, not a day. When the tests job fails, "Re-run failed jobs"
+          # re-runs it and the release jobs skipped behind it, and `publish`
+          # then downloads these artifacts from the first attempt: the builds
+          # are not repeated (checked on a stand-in workflow with this needs
+          # graph, run 47701378742). Once the artifacts expire, the builds
+          # have to be re-run as well.
+          retention-days: 7
 
   publish:
     name: Publish Draft Installers
