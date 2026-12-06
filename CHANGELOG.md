@@ -26,6 +26,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **The release workflow can attach its checksums and SBOMs.** The step that adds
+  `SHA256SUMS.txt` and the two SBOMs to the draft sent each file to GitHub's upload
+  host with `gh api --input -`. `gh` sends a piped body without a `Content-Length`,
+  and the upload host answers `400 Bad Content-Length`, so the v0.2.0-beta.2 run
+  built and uploaded all ten installers and then failed at this step on every
+  attempt (run 47635513607). The three files were attached outside the workflow.
+  The step now sends each body from a temporary file, as the installer upload
+  already did. A GitHub call that fails after its status line is printed now
+  reports that status: the 400 was reported as "incomplete response" and retried
+  three times.
+
 - **The release workflow's macOS leg has its own limit, sized for a cold universal
   build.** The build matrix shared one 90-minute limit, and the v0.2.0-beta.2
   macOS leg was cancelled at it. A cold universal build at the release profile's

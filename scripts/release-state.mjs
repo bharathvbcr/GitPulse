@@ -2,7 +2,8 @@
 /** One owner for remote release identity, CI provenance, and draft finalization. */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseTag } from "./check-release-version.mjs";
@@ -387,37 +388,52 @@ export function runReleaseStage(options, run = runCommand) {
    * `name` from the draft. Never retries permanent 4xx errors and never touches
    * any asset other than `name`.
    *
+   * The body goes to `gh` as a file, never over stdin. `gh api --input -` sends
+   * a piped body without a Content-Length, and the upload host answers that
+   * with `400 Bad Content-Length` whatever the body is (release run
+   * 47635513607: every supplement, on every attempt). api.github.com accepts a
+   * piped body, which is why `api` above still pipes its JSON. The file sits
+   * alone in a directory only this user can read and is removed on every exit
+   * path.
+   *
    * @param {Record<string, unknown>} release @param {string} name @param {string} content @param {string} contentType
    */
   function upload(release, name, content, contentType) {
     const prefix = `https://uploads.github.com/${base}/releases/${releaseId}/assets`;
-    let current = release;
-    for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
-      const template = typeof current.upload_url === "string" ? current.upload_url : "";
-      if (template !== `${prefix}{?name,label}`) throw new Error("Draft upload URL is missing or names another release");
-      try {
-        const result = run("gh", ["api", "--include", "--method", "POST", `${prefix}?name=${encodeURIComponent(name)}`,
-          "-H", `Content-Type: ${contentType}`, "--input", "-"], content);
-        return record(response(result, "POST", `upload ${name}`, false));
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (attempt >= MAX_UPLOAD_ATTEMPTS || !isTransientUploadError(message)) throw error;
-        current = checkDraft(record(api(`releases/${releaseId}`)));
-        const rawAssets = Array.isArray(current.assets) ? current.assets : [];
-        let deleted = false;
-        for (const raw of rawAssets) {
-          const metadata = record(raw);
-          if (String(metadata.name ?? "") !== name) continue;
-          if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
-            throw new Error("Release asset ID is missing or invalid");
+    const bodyDir = mkdtempSync(path.join(tmpdir(), "waylode-release-upload-"));
+    try {
+      const bodyFile = path.join(bodyDir, "body");
+      writeFileSync(bodyFile, content, { encoding: "utf8", mode: 0o600 });
+      let current = release;
+      for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
+        const template = typeof current.upload_url === "string" ? current.upload_url : "";
+        if (template !== `${prefix}{?name,label}`) throw new Error("Draft upload URL is missing or names another release");
+        try {
+          const result = run("gh", ["api", "--include", "--method", "POST", `${prefix}?name=${encodeURIComponent(name)}`,
+            "-H", `Content-Type: ${contentType}`, "--input", bodyFile]);
+          return record(response(result, "POST", `upload ${name}`, false));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (attempt >= MAX_UPLOAD_ATTEMPTS || !isTransientUploadError(message)) throw error;
+          current = checkDraft(record(api(`releases/${releaseId}`)));
+          const rawAssets = Array.isArray(current.assets) ? current.assets : [];
+          let deleted = false;
+          for (const raw of rawAssets) {
+            const metadata = record(raw);
+            if (String(metadata.name ?? "") !== name) continue;
+            if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
+              throw new Error("Release asset ID is missing or invalid");
+            }
+            api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
+            deleted = true;
           }
-          api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
-          deleted = true;
+          if (deleted) current = checkDraft(record(api(`releases/${releaseId}`)));
         }
-        if (deleted) current = checkDraft(record(api(`releases/${releaseId}`)));
       }
+      throw new Error(`GitHub POST upload ${name}: exceeded retry attempts`);
+    } finally {
+      rmSync(bodyDir, { recursive: true, force: true });
     }
-    throw new Error(`GitHub POST upload ${name}: exceeded retry attempts`);
   }
   /**
    * @param {{status: number | null, stdout: string, failed: boolean}} result
@@ -425,8 +441,14 @@ export function runReleaseStage(options, run = runCommand) {
    */
   function response(result, method, endpoint, allowMissing) {
     const statusLine = /^HTTP\/[\d.]+ (\d{3})\b/.exec(result.stdout ?? "");
-    if (result.failed || !statusLine) throw new Error(`GitHub ${method} ${endpoint}: incomplete response`);
+    if (!statusLine) throw new Error(`GitHub ${method} ${endpoint}: incomplete response`);
     const status = Number(statusLine[1]);
+    // A call can fail (a signal, the timeout, or gh exiting before it has read
+    // a piped body, which is EPIPE here) after GitHub's verdict is already on
+    // stdout. A refusal is then the cause, and naming it keeps a permanent 4xx
+    // from being retried as a dropped connection. A failed call is never
+    // answered, whatever its status line says.
+    if (result.failed) throw new Error(`GitHub ${method} ${endpoint}: ${status >= 400 ? `HTTP ${status}` : "incomplete response"}`);
     // DELETE /releases/assets/{id} is 204 with an empty body. Parsing that as
     // JSON turns a successful wipe into "unexpected end of JSON input" after
     // the first leftover Windows installer is gone and the rest still 422.
