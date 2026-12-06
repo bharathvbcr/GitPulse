@@ -286,7 +286,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
     // A killed child stays visible to signal 0 as a zombie until init reaps it,
     // so wait (bounded) for the pid to go away before asserting it is gone.
     for (let waited = 0; waited < 2000 && pidAlive(sleeper); waited += 25) {
-      spawnSync("/bin/sleep", ["0.025"]);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
     }
     expect(pidAlive(sleeper)).toBe(false);
     // Not cut before its 1 s bound: load only lengthens this.
