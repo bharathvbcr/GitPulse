@@ -340,6 +340,17 @@ it("gives every build matrix leg its own limit, and the macOS universal build on
   }
 });
 
+it("gives preflight at least 150 minutes, more than 25% over the longest run measured", () => {
+  // Release run 47562712800 (tag v0.2.0-beta.2): Pre-flight Checks took 99m57s against a
+  // 120-minute limit, 17% headroom. Its Rust Unit & Integration Tests step alone took 68m38s.
+  const preflight = workflow.slice(workflow.indexOf("  preflight:"), workflow.indexOf("\n  prepare:"));
+  const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(preflight)?.[1]);
+  const measuredMinutes = 99 + 57 / 60;
+  expect(limit).toBeGreaterThanOrEqual(150);
+  expect(limit).toBeGreaterThanOrEqual(Math.ceil(measuredMinutes * 1.25));
+  expect(limit).toBeLessThanOrEqual(360);
+});
+
 it("never lets a manual dispatch write the Rust cache from a tagged commit it built", () => {
   // A workflow_dispatch run belongs to the default branch's cache scope, so a cache saved
   // while building an arbitrary tag would be restored by CI on main (CodeQL
