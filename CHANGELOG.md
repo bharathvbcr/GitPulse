@@ -27,10 +27,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 ### Fixed
 
 - **The release workflow's macOS leg has its own limit, sized for a cold universal
-  build.** The build matrix shared one 90-minute limit, but a cold universal build
-  at the release profile's single codegen unit later measured 139 minutes (two
-  passes of 73 and 63 minutes on a 7 GiB runner), so the v0.2.0-beta.2 leg was
-  cancelled. Each matrix leg
+  build.** The build matrix shared one 90-minute limit, and the v0.2.0-beta.2
+  macOS leg was cancelled at it. A cold universal build at the release profile's
+  single codegen unit later measured 139 minutes (two passes of 73 and 63 minutes
+  on a 7 GiB runner). Each matrix leg
   now sets `limit`: macOS 240, the others 90. Pre-flight, which took 100 of its
   120 minutes in that release run, now has 180. The v0.2.0-beta.2 macOS installers
   were built outside the workflow because of the old limit.
@@ -51,12 +51,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **The DevMap store moves one way from schema 29 to schema 30.** The reader
   floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
   (including the beta.1 builds) cannot read an index beta.2 writes. After
-  updating the app, update a separately installed `devmap` CLI too, and run
-  **Settings → Agents → Connect your agent** again so agents start the
-  `waylode-mcp` that ships with this version. On Windows, Connect does not
-  replace a `waylode-mcp` it copied earlier, so first delete the `waylode-*.exe`
-  and `gitpulse-*.exe` files in `%USERPROFILE%\.local\bin`, then run Connect
-  again ([issue #97](https://github.com/bharathvbcr/GitPulse/issues/97)).
+  updating the app, update a separately installed `devmap` CLI too. On macOS
+  and Linux, run **Settings → Agents → Connect your agent** again so agents
+  start the `waylode-mcp` that ships with this version. On Windows the in-app
+  Connect is not available in this beta and changes nothing
+  ([issue #97](https://github.com/bharathvbcr/GitPulse/issues/97)).
 
 ### Added
 

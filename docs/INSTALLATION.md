@@ -258,48 +258,21 @@ and up-to-date Windows 10 normally have the runtime already. If you install on a
 machine with no internet and no runtime, Waylode will not start; install the
 Evergreen runtime from Microsoft first.
 
-**Connecting agents.**
+**Connecting agents.** On Windows, **Settings → Agents → Connect your agent** is not
+available in this beta. The panel reports that connecting an agent is not available
+on this platform yet: it creates no files, registers no MCP server and installs no
+hooks (`src-tauri/src/agent_connect.rs`, `with_real_env`). Earlier text in this guide
+said Connect copied `waylode-mcp` and `waylode-hook` into `%USERPROFILE%\.local\bin`
+on Windows. It does not, so there is nothing in that folder for you to delete after
+an update. This guide has no verified manual setup for agents on Windows yet. Tracked
+in [issue #97](https://github.com/bharathvbcr/GitPulse/issues/97).
 
-> **Warning: after every Waylode update on Windows, Connect does not refresh its own copies.**
-> The `waylode-mcp` and `waylode-hook` files Connect puts in `%USERPROFILE%\.local\bin` are
-> copies or hard links, not symbolic links, so they keep the old program after an update,
-> and the uninstaller does not remove them. Connect then reports "Left alone: a file you
-> put there is not a link." and leaves the stale files in place, and a stale `waylode-mcp`
-> cannot read the index a newer app writes. After every update, delete the `waylode-*.exe` and
-> `gitpulse-*.exe` files in that folder, then run Connect again. Tracked in
-> [issue #97](https://github.com/bharathvbcr/GitPulse/issues/97).
-
-**Settings → Agents → Connect your agent** works on Windows,
-but not the way it does on macOS. It copies the `waylode-mcp` and `waylode-hook`
-executables (plus the legacy `gitpulse-*` names) from the app into
-`%USERPROFILE%\.local\bin`, using a hard link and falling back to a plain copy
-(`src-tauri/src/agent_connect.rs`, `hard_link_or_copy`). It creates the folder and
-registers the MCP server by full path, but it does not add that folder to `PATH`.
-Nothing in the installer does either. The MCP registration works regardless.
-Claude Code's hooks call `waylode-hook` by name, so they find it only when
-that folder is on `PATH`. To add it for your user, run this in PowerShell, then open
-a new terminal:
-
-```powershell
-$bin = "$env:USERPROFILE\.local\bin"
-$p = [string][Environment]::GetEnvironmentVariable('Path', 'User')
-if (($p -split ';') -notcontains $bin) {
-  [Environment]::SetEnvironmentVariable('Path', (($p.TrimEnd(';') + ';' + $bin).TrimStart(';')), 'User')
-}
-```
-
-Because Windows gets copies or hard links rather than symbolic links, they do not
-follow the app when you update it, and Connect leaves a changed file in that folder
-alone. After updating Waylode on Windows, delete the `waylode-*.exe` and
-`gitpulse-*.exe` files in `%USERPROFILE%\.local\bin`, then run Connect again.
-Remember the schema rule under [Updates](#updates): a stale `waylode-mcp` cannot read
-a newer profile.
+The schema rule under [Updates](#updates) still applies to a `waylode-mcp` you built
+or installed yourself: one older than the app cannot read a newer profile.
 
 **Uninstall.** Open Settings, Apps, Installed apps, find Waylode, and choose
 Uninstall. It is not established here whether uninstalling also removes Waylode's
-profile folder; delete it yourself if you want your data gone. The files Connect
-copied into `%USERPROFILE%\.local\bin` are not part of the installer, so delete them by hand,
-and remove that folder from `PATH` if you added it.
+profile folder; delete it yourself if you want your data gone.
 
 **Known limits of this beta.**
 
