@@ -538,12 +538,15 @@ jobs:
   # macOS is built as three jobs, not as a leg of the matrix above. One job
   # building `--target universal-apple-darwin` compiles the two architectures
   # one after the other: 189m05s in release run 47635513607. Compiled side by
-  # side they cost the slower of the two instead of the sum: in probe run
-  # 47675613703 (2026-12-06, macos-latest, Apple M1 (Virtual), 3 CPUs, cold) the
-  # two jobs took 116.6 and 98.2 minutes, 115m23s and 96m43s of that compiling,
-  # and stitching and bundling took 1.6 minutes. That is one run, and the same
-  # compile measured 72m59s and 62m58s on another day, so read it as "the
-  # slower architecture, not both", not as a number of minutes.
+  # side they cost the slower of the two instead of the sum. Two probe runs on
+  # 2026-12-06 (macos-latest, Apple M1 (Virtual), 3 CPUs, cold): in 47675613703
+  # the two compile jobs took 116.6 and 98.2 minutes, and in 47702893706, which
+  # ran these three jobs as written here, 88.9 and 94.8 minutes, with 0.8 for
+  # the frontend job before them and 1.7 for the bundle job after. Runner speed
+  # varies that much between runs, so read it as "the slower architecture, not
+  # both", not as a number of minutes. Three jobs also wait for a macOS runner
+  # three times: in the second probe the compile jobs started 12 and 19 minutes
+  # after the frontend job ended, while other macOS jobs of this repository ran.
   #
   # The frontend is built once and handed to both compiles. Every `vite build`
   # stamps its output with a fresh random build id (scripts/app-version.mjs), so
@@ -629,9 +632,9 @@ jobs:
       matrix:
         triple: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-latest
-    # Cold, with the release profile's single codegen unit. The slower of the two
-    # jobs in probe run 47675613703 took 116.6 minutes; 150 is 29% above it. A
-    # ceiling, not a target.
+    # Cold, with the release profile's single codegen unit. The slowest of the
+    # four compile jobs in the two probe runs took 116.6 minutes; 150 is 29% above
+    # it. A ceiling, not a target.
     timeout-minutes: 150
     steps:
       # By tag, then compared with the commit preflight identified: see the
@@ -784,7 +787,7 @@ jobs:
       contents: read
     needs: [preflight, macos-arch]
     runs-on: macos-latest
-    # 1.6 minutes in probe run 47675613703: nothing is compiled here.
+    # 1.6 and 1.7 minutes in the two probe runs: nothing is compiled here.
     timeout-minutes: 30
     steps:
       # By tag, then compared with the commit preflight identified: see the

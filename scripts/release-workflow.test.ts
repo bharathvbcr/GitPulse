@@ -446,8 +446,9 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
     expect(limit, `${platform} limit leaves under 25% over the slowest leg measured`).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
     expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
   }
-  // One architecture per job. Probe run 47675613703 (2026-12-06, macos-latest, Apple M1
-  // (Virtual), cold): the two compile jobs took 116.6 and 98.2 minutes.
+  // One architecture per job. Two probe runs (2026-12-06, macos-latest, Apple M1 (Virtual),
+  // cold): the compile jobs took 116.6 and 98.2 minutes in 47675613703, and 88.9 and 94.8
+  // in 47702893706.
   const archLimit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job("macos-arch"))?.[1]);
   expect(archLimit).toBeGreaterThanOrEqual(Math.ceil(116.6 * 1.25));
   expect(archLimit).toBeLessThanOrEqual(360);
