@@ -555,8 +555,9 @@ lto = "thin"
 strip = "debuginfo"
 # One codegen unit: LLVM sees each crate whole, so it inlines and drops dead
 # code across what were 16 partitions — a smaller, faster binary for the
-# shipped build. It costs release compile time, which the release job's
-# 90-minute budget absorbs (builds ran 13–17 minutes at 16 units). Not
+# shipped build. It costs release compile time: measured 2026-12-06 on the
+# macOS release runner (cold), the universal build took about 139 minutes at one
+# unit against 78 at 16, and release.yml's macOS limit is sized for it. Not
 # `panic = "abort"`: workbench/managed_run.rs and in_flight.rs `catch_unwind`.
 codegen-units = 1
 

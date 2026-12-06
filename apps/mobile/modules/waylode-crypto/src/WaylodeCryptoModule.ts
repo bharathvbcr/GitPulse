@@ -26,7 +26,7 @@ function resolveNativeBinding(): NativeWaylodeCryptoBinding {
   }
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const expoModules = require("expo-modules-core") as {
+    const expoModules = require("expo") as {
       requireNativeModule: <T>(name: string) => T;
     };
     return expoModules.requireNativeModule<NativeWaylodeCryptoBinding>("WaylodeCrypto");

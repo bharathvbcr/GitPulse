@@ -10,7 +10,7 @@ Pod::Spec.new do |s|
   s.license        = 'MIT OR Apache-2.0'
   s.author         = 'Waylode'
   s.homepage       = 'https://github.com/bharathvbcr/Waylode'
-  s.platforms      = { :ios => '16.0' }
+  s.platforms      = { :ios => '16.4' }
   s.swift_version  = '5.9'
   s.source         = { :git => 'https://github.com/bharathvbcr/Waylode.git', :tag => s.version.to_s }
   s.static_framework = true

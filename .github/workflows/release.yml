@@ -39,9 +39,11 @@ jobs:
   preflight:
     name: Pre-flight Checks
     runs-on: ubuntu-latest
-    # The serial Linux Rust suite takes ~63 min unsharded; 40 min previously
-    # cancelled preflight before the matrix could even start.
-    timeout-minutes: 120
+    # Measured in run 47562712800 (tag v0.2.0-beta.2, 2026-12-05): this job took
+    # 99m57s, of which the Rust Unit & Integration Tests step took 68m38s. 120
+    # minutes left 17% headroom; 180 leaves 80%. The limit is a ceiling, not a
+    # target.
+    timeout-minutes: 180
     outputs:
       commit: ${{ steps.identity.outputs.commit }}
     steps:
@@ -88,7 +90,7 @@ jobs:
       - name: Release Version Gate
         run: bun run check:release -- --tag "$RELEASE_TAG"
 
-      # Fail here, before system deps or 90-minute platform builds, if CHANGELOG.md
+      # Fail here, before system deps or the multi-hour platform builds, if CHANGELOG.md
       # has no section for this tag. The notes themselves are applied after upload:
       # they are 54 KB for v0.0.5, past the 48 KB environment-file variable cap, so
       # they must not travel through an environment variable.
@@ -309,27 +311,39 @@ jobs:
         include:
           - platform: 'macos-latest'
             args: '--target universal-apple-darwin'
+            limit: 240
           # Pinned to 22.04 deliberately, NOT ubuntu-latest: the glibc and
           # webkit2gtk of the build host become the floor for the .deb and
           # AppImage. Building on 24.04 would silently drop older distros.
           # The aarch64 leg keeps the same floor on GitHub's native ARM image.
           - platform: 'ubuntu-22.04'
             args: ''
+            limit: 90
           - platform: 'ubuntu-22.04-arm'
             args: ''
+            limit: 90
           - platform: 'windows-latest'
             args: ''
+            limit: 90
           # Native arm64 runner, not a cross build: libsqlite3-sys's bundled
           # C build does not cross-compile to MSVC from another host. The
           # ci.yml arm-bundle job proves both ARM legs on demand.
           - platform: 'windows-11-arm'
             args: ''
+            limit: 90
 
     runs-on: ${{ matrix.platform }}
-    # A universal macOS build compiles the whole dependency tree twice
-    # (x86_64 + aarch64). On a cold Rust cache 40 minutes was not enough
-    # headroom for a release build.
-    timeout-minutes: 90
+    # Each leg has its own limit (matrix.limit). Release builds run cold: a tag
+    # push saves its Rust cache under the tag's own ref, which a later tag cannot
+    # read, and no default-branch job saves under this job's cache key. Measured
+    # 2026-12-06 on macos-latest (Apple M1 (Virtual), 7 GiB) with the release
+    # profile's single codegen unit: the two architecture passes took 72m59s and
+    # 62m58s and the job 138m37s, against 77m42s at 16 units. A shared 90-minute
+    # limit cancelled the v0.2.0-beta.2 macOS leg before its first pass finished.
+    # 240 is a ceiling, not a target: it is 139 minutes plus the 25% or more
+    # run-to-run variance seen (one pass was still running at 84 minutes). The
+    # other legs ran 30 to 57 minutes cold and keep 90.
+    timeout-minutes: ${{ matrix.limit }}
     steps:
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

@@ -154,7 +154,7 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
 
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const configPlugins = require("@expo/config-plugins") as {
+    const configPlugins = require("expo/config-plugins") as {
       withDangerousMod?: (
         cfg: ExpoConfig,
         params: [string, (c: { modRequest: { projectRoot: string; platformProjectRoot: string } }) => Promise<unknown> | unknown],

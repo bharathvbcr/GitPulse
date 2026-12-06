@@ -254,6 +254,15 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
   // correctly. It now asserts the cut itself. The probe would sleep 20 s and
   // records the SIGTERM it gets; the whole-second poll this file once guarded
   // against is the quick-probe test's job above.
+  const pidAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   it("without timeout(1), a probe that overruns is cut off by the hook's own bound", () => {
     expect(spawnSync("/bin/bash", ["-c", "command -v timeout gtimeout"], { env: { PATH: withoutTimeout() } }).status).not.toBe(0);
     const marks = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-probe-"));
@@ -274,7 +283,12 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
     // was cut, and its process group with it, rather than left running.
     expect(existsSync(path.join(marks, "term"))).toBe(true);
     const sleeper = Number(readFileSync(path.join(marks, "sleep.pid"), "utf8").trim());
-    expect(() => process.kill(sleeper, 0)).toThrow();
+    // A killed child stays visible to signal 0 as a zombie until init reaps it,
+    // so wait (bounded) for the pid to go away before asserting it is gone.
+    for (let waited = 0; waited < 2000 && pidAlive(sleeper); waited += 25) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+    expect(pidAlive(sleeper)).toBe(false);
     // Not cut before its 1 s bound: load only lengthens this.
     expect(elapsedMs).toBeGreaterThanOrEqual(1000);
     // Far below the probe's own 20 s, so a probe that ran to its end, or was

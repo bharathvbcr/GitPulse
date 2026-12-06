@@ -291,7 +291,9 @@ describe("report alignment (A3)", () => {
   });
 });
 
-describe("annotated but unregistered commands", () => {
+// Same budget as the first block: these tests also scan the real crate and
+// frontend tree, which took 5.2 s against the 5 s default on a macOS runner.
+describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
   it("finds every #[tauri::command] in the crate, including async and attribute-separated ones", () => {
     const found = scanAnnotatedCommands([
       fileURLToPath(new URL("../src-tauri/src", import.meta.url)),

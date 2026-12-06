@@ -11,7 +11,51 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Changed
+
+- **Mobile app on Expo SDK 58, waylode-core on TypeScript 6.0.3.** `apps/mobile`
+  moves to Expo SDK 58 (with `expo-linking` as a direct dependency for
+  `expo-router` 58, and foreground approval notifications presented as on
+  Android), and `packages/waylode-core` moves to TypeScript 6.0.3. The mobile
+  app version, which is its over-the-air update runtime (`runtimeVersion` policy
+  `appVersion`), moves from 0.1.0 to 0.2.0 so an SDK 58 update is never offered to
+  an SDK 55 build; a mobile test now fails when the Expo SDK major changes
+  without a new, distinct runtime. A foreground approval alert now waits for its
+  Deny and Deny & Stop actions to be registered, for up to 3 seconds, before it
+  shows.
+
+### Fixed
+
+- **The release workflow's macOS leg has its own limit, sized for a cold universal
+  build.** The build matrix shared one 90-minute limit, and the v0.2.0-beta.2
+  macOS leg was cancelled at it. A cold universal build at the release profile's
+  single codegen unit later measured 139 minutes (two passes of 73 and 63 minutes
+  on a 7 GiB runner). Each matrix leg
+  now sets `limit`: macOS 240, the others 90. Pre-flight, which took 100 of its
+  120 minutes in that release run, now has 180. The v0.2.0-beta.2 macOS installers
+  were built outside the workflow because of the old limit.
+
+### Security
+
+- **The mobile OSV exception is removed.** `apps/mobile/osv-scanner.toml` and the
+  bun patch for `decode-uri-component` are gone: Expo SDK 58's `expo-router`
+  dropped `query-string`, so `decode-uri-component` no longer resolves in
+  `apps/mobile/bun.lock` and the two ignores had nothing left to cover. The
+  Rust-side exceptions stay in `src-tauri/osv-scanner.toml` and
+  `crates/waylode-worktree/osv-scanner.toml`.
+
 ## [0.2.0-beta.2] - 2026-12-05
+
+### Upgrade
+
+- **The DevMap store moves one way from schema 29 to schema 30.** The reader
+  floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
+  (including the beta.1 builds) cannot read an index beta.2 writes. After
+  updating the app, update a separately installed `devmap` CLI too. On macOS
+  and Linux, run **Settings → Agents → Connect your agent** again so agents
+  start the `waylode-mcp` that ships with this version. On Windows the in-app
+  Connect is not available in this beta and changes nothing
+  ([issue #97](https://github.com/bharathvbcr/GitPulse/issues/97)).
 
 ### Added
 

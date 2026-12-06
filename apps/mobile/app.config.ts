@@ -33,7 +33,11 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
     ...base,
     name: "Waylode",
     slug: "gitpulse-mobile",
-    version: "0.1.0",
+    // The OTA runtime (policy "appVersion" below): one value per Expo SDK major, so an update
+    // built for one SDK never reaches a binary built for another. Moving the SDK major means
+    // a new value here, in package.json, in plugins/templates/ios/Info.plist and in
+    // __tests__/runtime-identity.test.ts. https://docs.expo.dev/eas-update/runtime-versions/
+    version: "0.2.0",
     orientation: "portrait",
     scheme: "gitpulse",
     userInterfaceStyle: "dark",

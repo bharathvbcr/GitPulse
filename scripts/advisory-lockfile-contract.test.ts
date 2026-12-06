@@ -299,8 +299,6 @@ const IGNORED_ADVISORY_PACKAGE: Record<string, string> = {
   "RUSTSEC-2026-0372": "zvariant_derive",
   "RUSTSEC-2025-0141": "bincode",
   "RUSTSEC-2026-0543": "chrono",
-  "GHSA-qr28-fpjm-wq7f": "decode-uri-component",
-  "GHSA-vcc3-ghjq-m6fr": "decode-uri-component",
 };
 
 function repoFiles(...globs: string[]): string[] {
