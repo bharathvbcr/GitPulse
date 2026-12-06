@@ -44,7 +44,59 @@ function writeGrants(block: string): string[] {
   return grants;
 }
 
+/**
+ * Workflow-level grants that are not read-only. A job with no permissions block
+ * of its own inherits these, so one writable scope here reaches every such job.
+ */
+function workflowWriteGrants(text: string): string[] {
+  const top = /^permissions:(.*)\n((?: {2}.*\n)*)/m.exec(text);
+  if (!top) return ["no workflow-level permissions block"];
+  return writeGrants(`    permissions:${top[1]}\n${top[2].replace(/^ {2}/gm, "      ")}`);
+}
+
+/** True when a job block names a token: a secret, a token variable, or the `github.token` expression. */
+const holdsToken = (block: string) => /secrets\.|GH_TOKEN|GITHUB_TOKEN|github\.token/.test(block);
+
+/** A job's steps, in order. */
+const steps = (block: string) => block.slice(block.indexOf("\n    steps:\n")).split(/\n(?= {6}- )/).slice(1);
+
+/**
+ * True when the job's first step checks out the release tag and its second step
+ * compares that checkout with the commit preflight identified, stopping the job
+ * when they differ. Nothing from the checkout can then run before the comparison.
+ */
+function pinsCheckoutFirst(block: string): boolean {
+  const [first = "", second = ""] = steps(block);
+  return first.includes("uses: actions/checkout@")
+    && first.includes("ref: refs/tags/${{ env.RELEASE_TAG }}")
+    && second.includes("- name: Confirm Checkout Is The Preflight Commit")
+    && second.includes("PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}")
+    && /if \[ "\$head" != "\$PREFLIGHT_COMMIT" \]; then\n(?: +.*\n)*? +exit 1\n/.test(second);
+}
+
 describe("release workflow contracts", () => {
+  it("reads workflow-level grants, token use and the order of the first steps", () => {
+    expect(workflowWriteGrants("name: X\npermissions:\n  contents: read\n\njobs:\n")).toEqual([]);
+    expect(workflowWriteGrants("name: X\npermissions:\n  contents: read\n  id-token: write\n\njobs:\n")).toEqual(["id-token: write"]);
+    expect(workflowWriteGrants("name: X\npermissions: write-all\n\njobs:\n")).toEqual(["permissions: write-all"]);
+    expect(workflowWriteGrants("name: X\n\njobs:\n")).toEqual(["no workflow-level permissions block"]);
+
+    expect(holdsToken("        with:\n          token: ${{ github.token }}\n")).toBe(true);
+    expect(holdsToken("        env:\n          GH_TOKEN: x\n")).toBe(true);
+    expect(holdsToken("        run: bun run check\n")).toBe(false);
+
+    const checkout = "      - name: Checkout Release Tag\n        uses: actions/checkout@abc # v7\n        with:\n          ref: refs/tags/${{ env.RELEASE_TAG }}\n";
+    const confirm = "      - name: Confirm Checkout Is The Preflight Commit\n        env:\n          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}\n        run: |\n          head=$(git rev-parse HEAD)\n          if [ \"$head\" != \"$PREFLIGHT_COMMIT\" ]; then\n            echo \"moved\"\n            exit 1\n          fi\n";
+    const build = "      - name: Build\n        run: bun run build\n";
+    const jobOf = (...stepText: string[]) => `  example:\n    runs-on: ubuntu-latest\n    steps:\n${stepText.join("\n")}`;
+    expect(pinsCheckoutFirst(jobOf(checkout, confirm, build))).toBe(true);
+    // Code from the checkout running before the comparison, and a comparison that does not stop the job.
+    expect(pinsCheckoutFirst(jobOf(checkout, build, confirm))).toBe(false);
+    expect(pinsCheckoutFirst(jobOf(build, checkout, confirm))).toBe(false);
+    expect(pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n", ""), build))).toBe(false);
+    expect(pinsCheckoutFirst(jobOf(checkout.replace("refs/tags/${{ env.RELEASE_TAG }}", "${{ needs.preflight.outputs.commit }}"), confirm, build))).toBe(false);
+  });
+
   it("recognises every form of a write grant on a job", () => {
     const jobWith = (permissions: string) => `  example:\n    name: Example\n${permissions}    runs-on: ubuntu-latest\n`;
     expect(writeGrants(jobWith(""))).toEqual([]);
@@ -87,13 +139,13 @@ describe("release workflow contracts", () => {
     expect(needs("release")).toEqual(["preflight"]);
     expect(needs("prepare")).toEqual(["preflight", "tests"]);
     // The workflow default is read-only, so a job with no permissions block cannot write.
-    expect(workflow).toMatch(/^permissions:\n {2}contents: read\n/m);
+    expect(workflowWriteGrants(workflow)).toEqual([]);
     for (const name of jobNames) {
       if (needs(name).includes("tests")) continue;
       // preflight, the tests themselves and the builds: read-only, and no token.
       const block = job(name);
       expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
-      expect(/secrets\.|GH_TOKEN|GITHUB_TOKEN/.test(block), `${name} holds a token but does not wait for the tests`).toBe(false);
+      expect(holdsToken(block), `${name} holds a token but does not wait for the tests`).toBe(false);
     }
     for (const name of ["prepare", "publish", "attest", "verify"]) {
       expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
@@ -106,9 +158,8 @@ describe("release workflow contracts", () => {
     const tests = job("tests");
     expect(tests).toContain("ref: refs/tags/${{ env.RELEASE_TAG }}");
     expect(tests).toContain("PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}");
-    expect(tests).toContain('if [ "$head" != "$PREFLIGHT_COMMIT" ]; then');
-    // The comparison comes before anything from the checkout runs.
-    expect(tests.indexOf("Confirm Checkout Is The Preflight Commit")).toBeLessThan(tests.indexOf("- name: Setup Node.js"));
+    // The comparison is the step right after the checkout: nothing from the checkout runs before it.
+    expect(pinsCheckoutFirst(tests)).toBe(true);
     const verify = job("verify");
     expect(verify).toContain("if: always()");
     expect(verify).toContain('if [ "${{ needs.tests.result }}" != "success" ]; then');
