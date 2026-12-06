@@ -17,7 +17,8 @@ import { describe, expect, it } from "vitest";
  * a plain `tauri build` targets one architecture, so every binary lands in the
  * same directory and the shim is never needed. Only the universal build — which
  * only the release workflow runs — can see it, and it reports the missing FILE
- * rather than the stale list.
+ * rather than the stale list. (release.yml compiles the two architectures in
+ * separate jobs and makes this same call itself in its macos-bundle job.)
  *
  * So the list has to be derived, and this proves it is derived by driving the
  * shim with a recorder in place of the real lipo and checking that every binary
