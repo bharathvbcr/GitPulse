@@ -12,19 +12,68 @@ import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, format
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
 const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
 
+const jobsSection = workflow.slice(workflow.indexOf("\njobs:\n"));
+/** Job ids in file order. */
+const jobNames = [...jobsSection.matchAll(/\n {2}([a-z][a-z0-9_-]*):\n/g)].map(match => match[1]);
+/** One job's block: from its key up to the next job's key, or the end of the file. */
+function job(name: string): string {
+  const start = jobsSection.indexOf(`\n  ${name}:\n`);
+  if (start < 0) return "";
+  const rest = jobsSection.slice(start + 1);
+  const next = rest.search(/\n {2}[a-z][a-z0-9_-]*:\n/);
+  return next < 0 ? rest : rest.slice(0, next + 1);
+}
+/** The job ids a job waits for. */
+const needs = (name: string) => /^ {4}needs: \[([^\]]*)\]$/m.exec(job(name))?.[1].split(",").map(id => id.trim()) ?? [];
+
 describe("release workflow contracts", () => {
-  it("runs every repository contract gate before building release assets", () => {
-    const preflight = workflow.slice(workflow.indexOf("preflight:"), workflow.indexOf("\n  release:"));
-    expect(preflight).toContain("run: bun run check:ipc");
-    expect(preflight).toContain("run: bun run check:types");
+  it("runs every repository contract gate before any job that can write to the release", () => {
+    const tests = job("tests");
+    expect(tests).toContain("run: bun run check:ipc");
+    expect(tests).toContain("run: bun run check:types");
+    expect(tests).toContain("run: bun run check:brand-assets");
+    expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
+    expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
+    expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
+    expect(tests).toContain("cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1");
+    // The version and changelog gates are all of preflight, the job every other
+    // job needs: a wrong version stops the run before a build or a test starts.
+    const preflight = job("preflight");
     expect(preflight).toContain("run: bun run check:release");
-    expect(preflight).toContain("run: bun run check:brand-assets");
-    expect(preflight).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
-    expect(preflight).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
-    expect(preflight).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
-    // Version and changelog gates fail fast before apt-get / Rust setup.
-    expect(preflight.indexOf("run: bun run check:release")).toBeLessThan(preflight.indexOf("Install System Dependencies (Linux)"));
-    expect(preflight.indexOf("run: bun run release:notes")).toBeLessThan(preflight.indexOf("Install System Dependencies (Linux)"));
+    expect(preflight).toContain("run: bun run release:notes");
+    expect(preflight).not.toContain("apt-get");
+    expect(preflight).not.toMatch(/\bcargo /);
+    expect(preflight).not.toContain("bun install");
+  });
+
+  it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
+    // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
+    // build that had waited for it. Nothing the tests check is an input to a build.
+    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "publish", "attest", "verify"]);
+    expect(needs("preflight")).toEqual([]);
+    expect(needs("tests")).toEqual(["preflight"]);
+    expect(needs("release")).toEqual(["preflight"]);
+    expect(needs("prepare")).toEqual(["preflight", "tests"]);
+    // The workflow default is read-only, so a job with no permissions block cannot write.
+    expect(workflow).toMatch(/^permissions:\n {2}contents: read\n/m);
+    for (const name of jobNames) {
+      if (needs(name).includes("tests")) continue;
+      // preflight, the tests themselves and the builds: read-only, and no token.
+      const block = job(name);
+      expect(/^\s+[a-z-]+: write$/m.test(block), `${name} can write but does not wait for the tests`).toBe(false);
+      expect(/secrets\.|GH_TOKEN|GITHUB_TOKEN/.test(block), `${name} holds a token but does not wait for the tests`).toBe(false);
+    }
+    for (const name of ["prepare", "publish", "attest", "verify"]) {
+      expect(job(name), name).toContain("contents: write");
+      expect(needs(name), name).toContain("preflight");
+      expect(needs(name), name).toContain("tests");
+    }
+    // The tests run on the commit preflight identified, and a failure is named
+    // in the verdict, which is written whatever happened.
+    expect(job("tests")).toContain("ref: ${{ needs.preflight.outputs.commit }}");
+    const verify = job("verify");
+    expect(verify).toContain("if: always()");
+    expect(verify).toContain('if [ "${{ needs.tests.result }}" != "success" ]; then');
   });
 
   it("uses exact asset-manifest verification after the matrix completes", () => {
@@ -48,8 +97,7 @@ describe("release workflow contracts", () => {
   });
 
   it("fails preflight when the tag has no changelog section", () => {
-    const preflight = workflow.slice(workflow.indexOf("preflight:"), workflow.indexOf("\n  release:"));
-    expect(preflight).toContain("run: bun run release:notes -- --tag \"$RELEASE_TAG\"");
+    expect(job("preflight")).toContain("run: bun run release:notes -- --tag \"$RELEASE_TAG\"");
   });
 
   it("uses tauri-action v1's uploadUpdaterJson input, not the v0 name", () => {
@@ -65,6 +113,7 @@ it("pins all build and verification jobs to the preflight commit", () => {
   expect(builds).not.toContain("ref: ${{ env.RELEASE_TAG }}");
   expect(builds).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(builds).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
+  expect(job("tests")).not.toContain("ref: refs/tags/");
 });
 
 it("guards draft identity before uploads and verifies the notes round trip", () => {
@@ -85,7 +134,7 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(release).toContain("uploadUpdaterJson: false");
 
   const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
-  expect(publish).toContain("needs: [preflight, prepare, release]");
+  expect(publish).toContain("needs: [preflight, tests, prepare, release]");
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
   expect(publish).toContain("node scripts/release-state.mjs check");
@@ -138,7 +187,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(6);
+  expect(checkouts).toHaveLength(7);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
@@ -287,7 +336,7 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
 
 it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
   const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
-  expect(attest).toContain("needs: [preflight, prepare, release, publish]");
+  expect(attest).toContain("needs: [preflight, tests, prepare, release, publish]");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain(
     "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
@@ -296,12 +345,12 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, prepare, release, publish, attest]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
 });
 
-it("gives preflight headroom for the serial Rust suite and installs pinned devmap and manvi", () => {
-  const preflight = workflow.slice(workflow.indexOf("  preflight:"), workflow.indexOf("\n  prepare:"));
+it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {
+  const preflight = job("tests");
   const timeout = Number(/timeout-minutes:\s*(\d+)/.exec(preflight)?.[1]);
   expect(timeout).toBeGreaterThanOrEqual(90);
   expect(preflight).toContain("cache-on-failure: true");
@@ -335,18 +384,22 @@ it("gives every build matrix leg its own limit, and the macOS universal build on
     limits.set(platform, limit);
   }
   expect(limits.get("macos-latest")).toBeGreaterThanOrEqual(180);
-  // The slowest of the other four legs took 57 minutes cold in release run 47562712800.
-  const slowestOtherLegMinutes = 57;
+  // The first release run to finish the macOS leg, 47635513607, took 189m05s for it.
+  expect(limits.get("macos-latest")).toBeGreaterThanOrEqual(Math.ceil((189 + 5 / 60) * 1.25));
+  // The slowest of the other four legs took 57m30s cold in that run (57 minutes in 47562712800).
+  const slowestOtherLegMinutes = 57.5;
   for (const [platform, limit] of limits) {
     expect(limit, `${platform} limit leaves under 25% over the slowest leg measured`).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
     expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
   }
 });
 
-it("gives preflight at least 150 minutes, more than 25% over the longest run measured", () => {
+it("gives the tests job at least 150 minutes, more than 25% over the longest run measured", () => {
   // Release run 47562712800 (tag v0.2.0-beta.2): Pre-flight Checks took 99m57s against a
   // 120-minute limit, 17% headroom. Its Rust Unit & Integration Tests step alone took 68m38s.
-  const preflight = workflow.slice(workflow.indexOf("  preflight:"), workflow.indexOf("\n  prepare:"));
+  // Run 47635513607 took 85m48s. Those steps are the tests job now; the 9 seconds of
+  // identity, version and changelog gates stayed in preflight.
+  const preflight = job("tests");
   const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(preflight)?.[1]);
   const measuredMinutes = 99 + 57 / 60;
   expect(limit).toBeGreaterThanOrEqual(150);

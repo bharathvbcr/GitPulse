@@ -317,7 +317,7 @@ describe("check:workflows", () => {
       "ci.yml": { jobs: ["rust-test-linux", "rust-test-windows", "rust-test-macos"], testStep: /- name: Rust (Unit & Integration Tests|Tests)/ },
       "coverage.yml": { jobs: ["coverage"], testStep: /- name: Generate Rust Coverage/ },
       "test-parallel.yml": { jobs: ["rust-parallel"], testStep: /cargo test --manifest-path/ },
-      "release.yml": { jobs: ["preflight"], testStep: /- name: Rust Unit & Integration Tests/ },
+      "release.yml": { jobs: ["tests"], testStep: /- name: Rust Unit & Integration Tests/ },
     };
     for (const [file, { jobs, testStep }] of Object.entries(suites)) {
       const text = read(file);
