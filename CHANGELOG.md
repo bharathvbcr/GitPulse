@@ -36,7 +36,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   (including the beta.1 builds) cannot read an index beta.2 writes. After
   updating the app, update a separately installed `devmap` CLI too, and run
   **Settings → Agents → Connect your agent** again so agents start the
-  `waylode-mcp` that ships with this version.
+  `waylode-mcp` that ships with this version. On Windows, Connect does not
+  replace a `waylode-mcp` it copied earlier, so first delete the `waylode-*.exe`
+  and `gitpulse-*.exe` files in `%USERPROFILE%\.local\bin`, then run Connect
+  again ([issue #97](https://github.com/bharathvbcr/GitPulse/issues/97)).
 
 ### Added
 
