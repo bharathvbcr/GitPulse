@@ -36,14 +36,15 @@ env:
   MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
 
 jobs:
+  # The checks every later job depends on, and nothing else: the checkout is the
+  # tagged commit, every version file names the tag, and the changelog has notes
+  # for it. They need no system packages and no Rust and took 9 seconds in
+  # release run 47635513607, so the platform builds and the test suites both
+  # start from here.
   preflight:
     name: Pre-flight Checks
     runs-on: ubuntu-latest
-    # Measured in run 47562712800 (tag v0.2.0-beta.2, 2026-12-05): this job took
-    # 99m57s, of which the Rust Unit & Integration Tests step took 68m38s. 120
-    # minutes left 17% headroom; 180 leaves 80%. The limit is a ceiling, not a
-    # target.
-    timeout-minutes: 180
+    timeout-minutes: 15
     outputs:
       commit: ${{ steps.identity.outputs.commit }}
     steps:
@@ -69,10 +70,9 @@ jobs:
           fi
           echo "commit=$head" >> "$GITHUB_OUTPUT"
 
-      # Bun installs and runs the package scripts; Vitest, Vite and
-      # svelte-check still execute on Node through their own shebangs.
-      # Setup Node + Bun first so the zero-dependency version and changelog
-      # gates fail in seconds before apt-get, Rust cache restore, or bun install.
+      # The version and changelog gates below need Node and Bun and no installed
+      # dependency, so a wrong version or a missing changelog section stops the
+      # run in seconds, before any build or test job has started.
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
@@ -96,6 +96,43 @@ jobs:
       # they must not travel through an environment variable.
       - name: Changelog Has Notes For This Tag
         run: bun run release:notes -- --tag "$RELEASE_TAG"
+
+  # Every repository gate and the full test suites, on the tagged commit. This
+  # job runs beside the platform builds, not in front of them: nothing it checks
+  # is an input to a build, the build jobs hold no token and can write nowhere,
+  # and `prepare`, the first job that can write to the release, needs this job.
+  # So a failure here still stops the release before anything is uploaded; what
+  # it no longer does is hold the builds back. In release run 47635513607 this
+  # work took 86 minutes and the macOS build 189, one after the other.
+  tests:
+    name: Pre-flight Tests
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    # Measured while these steps were part of preflight: 99m57s in run
+    # 47562712800 (2026-12-05), with the Rust Unit & Integration Tests step at
+    # 68m38s, and 85m48s in run 47635513607 (2026-12-06), with that step at
+    # 66m18s. 120 minutes left 17% headroom over the slower run; 180 leaves 80%.
+    # The limit is a ceiling, not a target.
+    timeout-minutes: 180
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      # Bun installs and runs the package scripts; Vitest, Vite and
+      # svelte-check still execute on Node through their own shebangs.
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
 
       - name: Install System Dependencies (Linux)
         run: |
@@ -275,7 +312,10 @@ jobs:
 
   prepare:
     name: Prepare Verified Draft
-    needs: [preflight]
+    # The first job that can write to the release. It waits for the tests, and it
+    # is what every later write job needs, so nothing reaches the draft from a
+    # commit whose tests failed.
+    needs: [preflight, tests]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -304,7 +344,11 @@ jobs:
     name: Build (${{ matrix.platform }})
     permissions:
       contents: read
-    needs: [preflight, prepare]
+    # Starts as soon as the tag is identified, beside the tests. It needs
+    # neither them nor the draft: it holds no token, reads only the tagged
+    # commit, and leaves its installers as workflow artifacts. `publish` is
+    # the job that needs both this one and the tests.
+    needs: [preflight]
     strategy:
       fail-fast: false
       matrix:
@@ -340,9 +384,10 @@ jobs:
     # profile's single codegen unit: the two architecture passes took 72m59s and
     # 62m58s and the job 138m37s, against 77m42s at 16 units. A shared 90-minute
     # limit cancelled the v0.2.0-beta.2 macOS leg before its first pass finished.
-    # 240 is a ceiling, not a target: it is 139 minutes plus the 25% or more
-    # run-to-run variance seen (one pass was still running at 84 minutes). The
-    # other legs ran 30 to 57 minutes cold and keep 90.
+    # The first release run to finish this leg, 47635513607 (2026-12-06), took
+    # 189m05s for it: 240 is a ceiling 27% above that, not a target. The other
+    # legs took 28 to 58 minutes cold in that run (Linux 28m00s and 34m30s,
+    # Windows 57m30s and 48m06s) and keep 90.
     timeout-minutes: ${{ matrix.limit }}
     steps:
       - name: Checkout Release Tag
@@ -510,7 +555,7 @@ jobs:
 
   publish:
     name: Publish Draft Installers
-    needs: [preflight, prepare, release]
+    needs: [preflight, tests, prepare, release]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Holds contents: write solely to verify the prepared draft identity and
@@ -612,7 +657,7 @@ jobs:
   # uploads on a rerun and never touches an installer.
   attest:
     name: Checksums & SBOMs
-    needs: [preflight, prepare, release, publish]
+    needs: [preflight, tests, prepare, release, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -684,7 +729,7 @@ jobs:
 
   verify:
     name: Verify Release Completeness
-    needs: [preflight, prepare, release, publish, attest]
+    needs: [preflight, tests, prepare, release, publish, attest]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform.
@@ -711,12 +756,17 @@ jobs:
         run: |
           set -euo pipefail
           echo "preflight job result: ${{ needs.preflight.result }}"
+          echo "tests job result: ${{ needs.tests.result }}"
           echo "prepare job result: ${{ needs.prepare.result }}"
           echo "release job aggregate result: ${{ needs.release.result }}"
           echo "publish job result: ${{ needs.publish.result }}"
           echo "attest job result: ${{ needs.attest.result }}"
           if [ "${{ needs.preflight.result }}" != "success" ]; then
             echo "::error::Pre-flight checks concluded ${{ needs.preflight.result }}. No release was built for $RELEASE_TAG — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.tests.result }}" != "success" ]; then
+            echo "::error::Pre-flight tests concluded ${{ needs.tests.result }}. This run uploaded nothing for $RELEASE_TAG — do not publish it."
             exit 1
           fi
           if [ "${{ needs.prepare.result }}" != "success" ]; then
