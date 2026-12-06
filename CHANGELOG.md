@@ -30,7 +30,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   build started: 86 minutes in the v0.2.0-beta.2 run (47635513607), followed by a
   189-minute macOS build. Pre-flight is now only the tag identity, version and
   changelog checks (9 seconds in that run). A new `tests` job runs the gates and
-  suites while the five build jobs run. The build jobs hold no token and only
+  suites while the build jobs run. The build jobs hold no token and only
   leave workflow artifacts. `prepare`, the first job that can write to the
   release, waits for `tests`, and so does every later job, so a failing test
   still stops the release before anything is uploaded. When the tests fail,
