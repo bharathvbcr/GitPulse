@@ -318,6 +318,28 @@ it("gives preflight headroom for the serial Rust suite and installs pinned devma
   expect(rustTests).toBeGreaterThan(installManvi);
 });
 
+it("gives every build matrix leg its own limit, and the macOS universal build one that fits a cold single-codegen-unit build", () => {
+  // Measured 2026-12-06 on macos-latest (Apple M1, 7 GiB), cold, one codegen unit: the
+  // two architecture passes took 72m59s and 62m58s and the job 138m37s. A shared 90-minute
+  // limit cancelled the v0.2.0-beta.2 macOS leg before its first pass finished.
+  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
+  expect(release).toMatch(/^ {4}timeout-minutes: \$\{\{ matrix\.limit \}\}$/m);
+  const entries = release.split(/^ {10}- platform: /m).slice(1);
+  expect(entries.length).toBeGreaterThanOrEqual(5);
+  const limits = new Map<string, number>();
+  for (const entry of entries) {
+    const platform = /^'([^']+)'/.exec(entry)?.[1] ?? "";
+    const limit = Number(/^ {12}limit: (\d+)$/m.exec(entry)?.[1]);
+    expect(platform, "matrix entry without a platform").not.toBe("");
+    expect(Number.isInteger(limit) && limit > 0, `matrix leg ${platform} has no limit`).toBe(true);
+    limits.set(platform, limit);
+  }
+  expect(limits.get("macos-latest")).toBeGreaterThanOrEqual(180);
+  for (const [platform, limit] of limits) {
+    expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
+  }
+});
+
 it("never lets a manual dispatch write the Rust cache from a tagged commit it built", () => {
   // A workflow_dispatch run belongs to the default branch's cache scope, so a cache saved
   // while building an arbitrary tag would be restored by CI on main (CodeQL
