@@ -16,7 +16,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Mobile app on Expo SDK 58, waylode-core on TypeScript 6.0.3.** `apps/mobile`
   moves to Expo SDK 58 (with `expo-linking` as a direct dependency for
   `expo-router` 58, and foreground approval notifications presented as on
-  Android), and `packages/waylode-core` moves to TypeScript 6.0.3.
+  Android), and `packages/waylode-core` moves to TypeScript 6.0.3. The mobile
+  app version, which is its over-the-air update runtime (`runtimeVersion` policy
+  `appVersion`), moves from 0.1.0 to 0.2.0 so an SDK 58 update is never offered to
+  an SDK 55 build; a mobile test now fails when the Expo SDK major changes
+  without a new, distinct runtime.
 
 ### Security
 
