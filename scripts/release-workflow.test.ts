@@ -335,7 +335,10 @@ it("gives every build matrix leg its own limit, and the macOS universal build on
     limits.set(platform, limit);
   }
   expect(limits.get("macos-latest")).toBeGreaterThanOrEqual(180);
+  // The slowest of the other four legs took 57 minutes cold in release run 47562712800.
+  const slowestOtherLegMinutes = 57;
   for (const [platform, limit] of limits) {
+    expect(limit, `${platform} limit leaves under 25% over the slowest leg measured`).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
     expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
   }
 });

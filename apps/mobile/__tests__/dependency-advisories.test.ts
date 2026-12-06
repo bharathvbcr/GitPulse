@@ -38,6 +38,12 @@ function atLeast(version: string, floor: string): boolean {
 const locked = lockedPackages();
 
 describe("production advisory floors (bun audit --prod)", () => {
+  it("reads resolved packages out of the lockfile", () => {
+    // Several checks below pass on an empty list, because absence is the expected state.
+    // This one fails if the parser stops finding packages, which would turn them all green.
+    expect(locked.get("expo") ?? []).not.toHaveLength(0);
+    expect(locked.size).toBeGreaterThan(100);
+  });
 
   it("resolves no zod below 4.6.6 (GHSA-mrhx-c7xc-m3w5)", () => {
     // Expo SDK 58 no longer pulls zod in at all, so an empty list is the expected state; the

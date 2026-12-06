@@ -31,7 +31,8 @@ export interface ApprovalNotificationsModule {
  * presentation until that registration has settled, so an approval that arrives
  * while the app starts is never drawn before its Deny actions exist.
  *
- * The handler is installed before the first registration call is made. expo-notifications
+ * The handler is installed in the same synchronous tick as the registration calls, so no
+ * notification can be handled between the two. expo-notifications
  * waits 3 seconds for a handler's answer and then presents the notification with its
  * default behavior, so a registration that hangs delays an alert by at most that long.
  * A registration that fails still lets the alert show (without the buttons): a dropped

@@ -20,17 +20,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   app version, which is its over-the-air update runtime (`runtimeVersion` policy
   `appVersion`), moves from 0.1.0 to 0.2.0 so an SDK 58 update is never offered to
   an SDK 55 build; a mobile test now fails when the Expo SDK major changes
-  without a new, distinct runtime. A foreground approval alert is held until its
-  Deny and Deny & Stop actions are registered, so it never shows without them.
+  without a new, distinct runtime. A foreground approval alert now waits for its
+  Deny and Deny & Stop actions to be registered, for up to 3 seconds, before it
+  shows.
 
 ### Fixed
 
 - **The release workflow's macOS leg has its own limit, sized for a cold universal
   build.** The build matrix shared one 90-minute limit, but a cold universal build
-  at the release profile's single codegen unit measured 139 minutes (two passes of
-  73 and 63 minutes on a 7 GiB runner), so the leg was cancelled. Each matrix leg
-  now sets `limit`: macOS 240, the others 90. Pre-flight, which ran 100 of its
-  120 minutes in the same run, now has 180. The v0.2.0-beta.2 macOS installers
+  at the release profile's single codegen unit later measured 139 minutes (two
+  passes of 73 and 63 minutes on a 7 GiB runner), so the v0.2.0-beta.2 leg was
+  cancelled. Each matrix leg
+  now sets `limit`: macOS 240, the others 90. Pre-flight, which took 100 of its
+  120 minutes in that release run, now has 180. The v0.2.0-beta.2 macOS installers
   were built outside the workflow because of the old limit.
 
 ### Security

@@ -333,8 +333,9 @@ jobs:
             limit: 90
 
     runs-on: ${{ matrix.platform }}
-    # Each leg has its own limit (matrix.limit). Release builds are always cold:
-    # the Rust cache is scoped to the tag, so nothing is restored. Measured
+    # Each leg has its own limit (matrix.limit). Release builds run cold: a tag
+    # push saves its Rust cache under the tag's own ref, which a later tag cannot
+    # read. Measured
     # 2026-12-06 on macos-latest (Apple M1 (Virtual), 7 GiB) with the release
     # profile's single codegen unit: the two architecture passes took 72m59s and
     # 62m58s and the job 138m37s, against 77m42s at 16 units. A shared 90-minute
