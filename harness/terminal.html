@@ -1053,13 +1053,21 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // the CSS cell depends on the columns held. Verified: with `fitCell` returning the CSS cell it fails.
             {
               const rows = [];
+              // A swap that did tell a PTY says which one, what size, and what the emulator's own grid was before the
+              // swap, between the two and after: on the Linux runner the last sizes of this loop see one resize in most
+              // runs, and a count cannot tell a font change whose fit landed late from two renderers cutting two grids.
+              const gridNow = () => target.getAttribute("data-grid") ?? target.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "none";
               for (const size of [13, 14, 15, 16, 12]) {
                 interfaceStore.setTerminalFontSize(size); await wait(700);
                 const mark = resizeLog.length;
+                const before = gridNow();
                 interfaceStore.setTerminalGpu(false); await wait(400);
                 const off = target.dataset.renderer;
+                const between = gridNow();
                 interfaceStore.setTerminalGpu(true); await wait(400);
-                rows.push({ size, off, on: target.dataset.renderer, resizes: resizeLog.slice(mark).length });
+                const told = resizeLog.slice(mark);
+                rows.push({ size, off, on: target.dataset.renderer, resizes: told.length,
+                  ...(told.length ? { told: told.map((row) => `${row.id} ${row.cols}x${row.rows}`), grids: [before, between, gridNow()] } : {}) });
               }
               check(`a renderer swap tells no PTY a new size at fonts 12-16, and the sessions on screen report their cell pin on (saw ${JSON.stringify(rows)})`,
                 () => rows.every((r) => r.off === "dom" && r.on === "webgl" && r.resizes === 0)

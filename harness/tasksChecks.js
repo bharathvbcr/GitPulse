@@ -654,10 +654,25 @@ const click = async text => {
   if (text === "Clear task search") return change(root.querySelector('[aria-label="Search tasks"]'), "");
   const scope = text === "Delete selected tasks" || text === "Clear task selection" ? root.querySelector('.selection') : root;
   const el = button(text === "Delete selected tasks" ? "Delete" : text === "Clear task selection" ? "Clear" : text, scope); if (!el) throw Error(`Missing button: ${text}`); el.click(); await settle(); };
+// A task menu is portaled to the body and leaves with a short exit that ends on
+// a frame. Where frames come slowly (WebKitGTK drawing in software on the Linux
+// runner) the menu a choice just dismissed is still in the document when the
+// next one opens: it is ahead of the new one, and still on the page it was left
+// on, so the first `[role=menu]` has no "Move to…" row and the click on it threw
+// "undefined is not an object". So a menu is opened only once the last one has
+// gone, and a row that is not there is named along with what the menu did show.
+const taskMenu = () => document.querySelector('[role="menu"][aria-label="Task actions"]');
+const menuRow = label => {
+  const menu = taskMenu();
+  const found = menu && button(label, menu);
+  if (found) return found;
+  const open = [...document.querySelectorAll('[role="menu"]')];
+  throw Error(`The task menu has no "${label}" row (${open.length} menu(s) in the page; the first shows: ${[...(open[0]?.querySelectorAll("button") ?? [])].map(el => el.textContent.trim()).join(" / ") || "nothing"})`);
+};
 const moveThroughMenu = async (id, status) => {
+  await untilGone(taskMenu);
   card(id).dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:50,clientY:80})); await settle();
-  const menu = () => document.querySelector('[role="menu"][aria-label="Task actions"]');
-  button("Move to…",menu()).click(); await settle(); button(status,menu()).click(); await settle(150);
+  menuRow("Move to…").click(); await settle(); menuRow(status).click(); await settle(150);
 };
 await wait(() => card("task-1"));
 if (params.has("check")) {
@@ -1791,10 +1806,11 @@ if (params.has("check")) {
     await settle(300);
     check("confirmed deletion removes the task and its open sheet", !card("task-10") && !editor());
 
-    const menu = () => document.querySelector('[role="menu"][aria-label="Task actions"]');
-    const openMenu = async id => { card(id).dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:innerWidth-1,clientY:innerHeight-1})); await settle(); };
+    const menu = taskMenu;
+    const openMenu = async id => { await untilGone(menu); card(id).dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:innerWidth-1,clientY:innerHeight-1})); await settle(); };
     await openMenu("task-11");
-    await settle(220); const rect=menu().getBoundingClientRect();
+    // Measured once its entrance has finished: until then the menu is scaled.
+    await settle(220); await untilGone(() => menu()?.getAnimations().length); const rect=menu().getBoundingClientRect();
     check("task menus fit the bottom-right viewport boundary", rect.right <= innerWidth && rect.bottom <= innerHeight && rect.left >= 0 && rect.top >= 0);
     // Fitting is only half the claim: a menu that never got positioned at all
     // sits at the origin, which also "fits". The anchor was the bottom-right
@@ -1852,9 +1868,10 @@ if (params.has("check")) {
         await settle(150);
       }
     }
+    await untilGone(menu);
     card("task-11").focus(); card("task-11").dispatchEvent(new KeyboardEvent("keydown",{key:"F10",shiftKey:true,bubbles:true,cancelable:true})); await settle();
     check("Shift F10 opens the focused task actions", Boolean(menu()));
-    button("Move to…",menu()).click(); await settle(); button("Backlog",menu()).click(); await settle(150);
+    menuRow("Move to…").click(); await settle(); menuRow("Backlog").click(); await settle(150);
     check("context-menu status changes persist without replacing task details", tasks.find(task=>task.id==="task-11").status === "backlog");
     await openMenu("task-11"); button("Set priority…",menu()).click(); await settle(); button("Urgent",menu()).click(); await settle(150);
     check("context-menu priority choices persist", tasks.find(task=>task.id==="task-11").priority === 0);
@@ -1930,7 +1947,7 @@ if (params.has("check")) {
     } catch (error) { check(`the deferred deletion checks ran to the end (${error.message})`, false); }
 
     await selectCard("task-14"); await selectCard("task-15");
-    await openMenu("task-14"); button("Move to…",menu()).click(); await settle(); button("Review",menu()).click(); await wait(()=>tasks.find(task=>task.id==="task-15").status==="review"); await settle();
+    await openMenu("task-14"); menuRow("Move to…").click(); await settle(); menuRow("Review").click(); await wait(()=>tasks.find(task=>task.id==="task-15").status==="review"); await settle();
     check("bulk organization preserves both task briefs", ["task-14","task-15"].every(id=>tasks.find(task=>task.id===id).status==="review" && tasks.find(task=>task.id===id).description.includes("Keep changes focused")));
     await click("List view");
     check("list layout reuses the same task data", Boolean(root.querySelector('[aria-label="Task list"]')) && Boolean(card("task-14")));
@@ -2683,6 +2700,7 @@ if (params.has("check")) {
       const pick = async id => { card(id).dispatchEvent(new MouseEvent("click",{bubbles:true,ctrlKey:true})); await settle(); };
       if (root.querySelector(".selection")) await click("Clear task selection");
       await pick("task-31"); await pick("task-32");
+      await untilGone(menu);
       root.querySelector('[data-testid="task-selection-change"]')?.click(); await settle();
       const rows = () => [...(menu()?.querySelectorAll("button") ?? [])].map(el => el.textContent.trim());
       check("the selection bar opens status, label, priority, owner and due changes for the whole selection",
@@ -2700,8 +2718,9 @@ if (params.has("check")) {
       check("Undo puts back each task's own labels with a revision-checked write",
         before.every(entry => JSON.stringify(of(entry.id).labels) === JSON.stringify(entry.labels) && of(entry.id).revision === entry.revision + 2));
       check("an undo is not offered for undo again", !undoStrip());
+      await untilGone(menu);
       root.querySelector('[data-testid="task-selection-change"]')?.click(); await settle();
-      button("Move to…", menu()).click(); await settle(); button("Backlog", menu()).click();
+      menuRow("Move to…").click(); await settle(); menuRow("Backlog").click();
       await wait(() => ["task-31","task-32"].every(id => of(id).status === "backlog"));
       check("a bulk move from the selection bar moves every selected task", Boolean(card("task-31")?.closest('[data-task-column="backlog"]')));
       card("task-31").dispatchEvent(new KeyboardEvent("keydown",{key:"z",metaKey:true,ctrlKey:true,bubbles:true,cancelable:true}));
@@ -3042,7 +3061,7 @@ if (params.has("check")) {
         mergeDialog().querySelector('[data-testid="task-merge-outcome"]').textContent.includes("Merged part of the selection")
         && mergeDialog().textContent.includes("Still on the board") && mergeDialog().textContent.includes("deleting it failed")
         && Boolean(button("Review and run again", mergeDialog())));
-      button("Done", mergeDialog()).click(); await settle(300);
+      button("Done", mergeDialog()).click(); await settle(300); await untilGone(mergeDialog);
       check("the merged source leaves the board and the one that failed stays",
         !mergeDialog() && !card(fold) && Boolean(card(partial)) && Boolean(card(keep)));
       mergeFailSource = "";
