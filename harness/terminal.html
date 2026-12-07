@@ -1036,6 +1036,21 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               return rows.every((row) => row === "dom/0");
             });
             const [target] = shown();
+            // The emulator's own grid, and a font change waited to its fit. The fit lands on a later frame and the PTY
+            // is told after it; on the Linux runner both came after a fixed 700 ms at 16 and 12 px, and a fit that
+            // lands inside a renderer swap reads as the swap's resize. Every size used below cuts a different grid, so
+            // the font change is over when the grid has left what it was and a PTY has been told that grid. When that
+            // is not reached in time the checks run anyway and say what they saw.
+            const gridNow = () => target.getAttribute("data-grid") ?? target.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "none";
+            const fontFit = async (size) => {
+              const was = gridNow();
+              const mark = resizeLog.length;
+              const started = performance.now();
+              interfaceStore.setTerminalFontSize(size);
+              await settles(() => gridNow() !== was && resizeLog.slice(mark).some((row) => `${row.cols}x${row.rows}` === gridNow()));
+              await wait(200);
+              return Math.round(performance.now() - started);
+            };
             // -- The renderer is not part of the grid: DOM and WebGL cut a cell differently unless the
             // advance is pinned, and a grid that followed the cell would tell the PTY (a full repaint)
             // on every swap.
@@ -1053,12 +1068,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // the CSS cell depends on the columns held. Verified: with `fitCell` returning the CSS cell it fails.
             {
               const rows = [];
-              // A swap that did tell a PTY says which one, what size, and what the emulator's own grid was before the
-              // swap, between the two and after: on the Linux runner the last sizes of this loop see one resize in most
-              // runs, and a count cannot tell a font change whose fit landed late from two renderers cutting two grids.
-              const gridNow = () => target.getAttribute("data-grid") ?? target.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "none";
+              // A swap that did tell a PTY says which one, what size, how long the font change before it took to fit,
+              // and what the emulator's own grid was before the swap, between the two and after: a count cannot tell a
+              // font change whose fit landed late from two renderers cutting two grids.
               for (const size of [13, 14, 15, 16, 12]) {
-                interfaceStore.setTerminalFontSize(size); await wait(700);
+                const fitMs = await fontFit(size);
                 const mark = resizeLog.length;
                 const before = gridNow();
                 interfaceStore.setTerminalGpu(false); await wait(400);
@@ -1067,7 +1081,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 interfaceStore.setTerminalGpu(true); await wait(400);
                 const told = resizeLog.slice(mark);
                 rows.push({ size, off, on: target.dataset.renderer, resizes: told.length,
-                  ...(told.length ? { told: told.map((row) => `${row.id} ${row.cols}x${row.rows}`), grids: [before, between, gridNow()] } : {}) });
+                  ...(told.length ? { told: told.map((row) => `${row.id} ${row.cols}x${row.rows}`), grids: [before, between, gridNow()], fitMs } : {}) });
               }
               check(`a renderer swap tells no PTY a new size at fonts 12-16, and the sessions on screen report their cell pin on (saw ${JSON.stringify(rows)})`,
                 () => rows.every((r) => r.off === "dom" && r.on === "webgl" && r.resizes === 0)
@@ -1089,7 +1103,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const rootEl = document.querySelector(".h-screen");
               const savedMax = rootEl.style.maxWidth, savedWidth = rootEl.style.width;
               const gridCols = () => Number((target.getAttribute("data-grid") ?? target.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "0x0").split("x")[0]);
-              interfaceStore.setTerminalFontSize(16); await wait(700);
+              await fontFit(16);
               const natural = Math.floor(rootEl.getBoundingClientRect().width);
               const base = natural - 40;
               const steps = 22;
@@ -1108,7 +1122,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const dom = await sweep("dom");
               interfaceStore.setTerminalGpu(true); await wait(400);
               rootEl.style.maxWidth = savedMax; rootEl.style.width = savedWidth;
-              interfaceStore.setTerminalFontSize(12); await wait(700);
+              await fontFit(12);
               const dpr = window.devicePixelRatio || 1;
               const moved = gl.cols[gl.cols.length - 1] - gl.cols[0];
               // A held-odd -> even step: WebGL goes from an odd count n to n + 1 (even). From the odd grid the DOM

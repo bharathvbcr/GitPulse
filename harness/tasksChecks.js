@@ -4265,11 +4265,13 @@ if (params.has("check")) {
             // is ignored), so the criteria section stands in for a narrower sheet.
             const wide = row(0).offsetHeight;
             const section = part("task-criteria-section");
+            // The refit follows the width on a later frame, and a fixed 120 ms only guessed at when: on the
+            // Linux runner the row had not moved yet in two runs of three. Wait for it to have moved.
             section.style.width = "60%";
-            await settle(120);
+            await untilGone(() => row(0).offsetHeight <= wide);
             const narrow = row(0).offsetHeight;
             const fitsNarrow = fits(0);
-            section.style.width = ""; await settle(120);
+            section.style.width = ""; await untilGone(() => row(0).offsetHeight > wide + 1);
             check(`a row refits when the sheet's width changes (${wide}px → ${narrow}px → ${row(0).offsetHeight}px)`,
               fitsNarrow && narrow > wide && fits(0) && row(0).offsetHeight <= wide + 1);
           }
