@@ -672,6 +672,27 @@ fn a_panic_under_any_hygiene_lock_does_not_disable_cleanup() {
     EXECUTION.clear_poison();
 }
 
+/// The defect: a test that panics under a hygiene lock on purpose leaves it
+/// poisoned for whichever test takes `serial()` next. The product does not
+/// care (`exclusive` and `lock_plans` take a poisoned lock), but a test that
+/// holds one with `lock().unwrap()` fails for that alone, and which test is
+/// next is a matter of which thread wins `TEST_LOCK`.
+#[test]
+fn serial_hands_each_test_the_hygiene_locks_unpoisoned() {
+    {
+        let _serial = serial();
+        poison(&EXECUTION);
+        poison(&PREPARATION);
+        poison(&INVENTORY);
+        poison(plans());
+    }
+    let _serial = serial();
+    assert!(!EXECUTION.is_poisoned(), "execution");
+    assert!(!PREPARATION.is_poisoned(), "preparation");
+    assert!(!INVENTORY.is_poisoned(), "inventory");
+    assert!(!plans().is_poisoned(), "plans");
+}
+
 /// A long-lived tool process elsewhere on the machine (five `uvx` MCP proxies
 /// here) says nothing about whether *this* directory is in use; the path-scoped
 /// open-file scan is the check that does.
