@@ -2396,6 +2396,99 @@ exit 255
         );
     }
 
+    /// A refusal reaches `stderr_tail` through the processor, like every
+    /// line. Here the processor is held emitting an earlier batch when ssh
+    /// prints "Permission denied" and exits, so the line is still queued when
+    /// the wait loop decides whether the exit was a dropped connection. It read
+    /// an empty tail, and retried a refusal that retrying cannot change.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_still_queued_behind_a_held_batch_is_not_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().join("held");
+        // Prints its refusal only once the processor is held (bounded, so a
+        // failed test leaves no loop behind).
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "echo line; i=0; while [ ! -e held ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; \
+                 echo 'Permission denied (publickey).' >&2; exit 255",
+            ])
+            .current_dir(dir.path());
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let (open, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let test_thread = std::thread::current().id();
+        let emit: Emit = Arc::new({
+            let seen = Arc::clone(&seen);
+            let held = held.clone();
+            move |name, value| {
+                seen.lock().unwrap().push((name, value));
+                // The first thing the processor emits holds it until the test
+                // opens the gate (or ends, which drops the sender).
+                if std::thread::current().id() != test_thread && !held.exists() {
+                    std::fs::write(&held, "").unwrap();
+                    let _ = gate.lock().unwrap().recv();
+                }
+            }
+        });
+        let retries = Arc::new(AtomicUsize::new(0));
+        let policy = ReconnectPolicy {
+            delays: vec![Duration::from_millis(10)],
+            factory: Arc::new({
+                let root = dir.path().to_path_buf();
+                let retries = Arc::clone(&retries);
+                move |_, _| {
+                    retries.fetch_add(1, Ordering::SeqCst);
+                    let mut cmd = Command::new("sh");
+                    cmd.args(["-c", "exit 0"]).current_dir(&root);
+                    Ok(cmd)
+                }
+            }),
+        };
+        let session = Session::spawn_with_reconnect(
+            "ssh-refusal-queued".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+            Some(policy),
+        )
+        .unwrap();
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(10), || held.exists()),
+            "the processor never emitted the first line"
+        );
+        // Held well inside the wait loop's own bound: long enough for a retry
+        // to start if one is coming, and it ends early when one does.
+        let _ = crate::test_support::wait_until(Duration::from_millis(500), || {
+            retries.load(Ordering::SeqCst) > 0
+        });
+        open.send(()).unwrap();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        assert_eq!(session.summary().phase, MaviPhase::Ended);
+        assert_eq!(
+            retries.load(Ordering::SeqCst),
+            0,
+            "a permanent refusal was retried"
+        );
+        assert!(
+            !lines_of(&seen.lock().unwrap())
+                .iter()
+                .any(|l| l["type"] == "mavi_reconnecting"),
+            "a permanent refusal was announced as a reconnect"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn send_with_attachments_emits_lightweight_mavi_user_and_writes_multimodal_wire() {
