@@ -55,7 +55,9 @@ function rpmFor(version, rpm) {
  * for: the three build jobs were green and had uploaded a complete set, so
  * nothing else would have noticed the name change.
  *
- * Keyed by the release.yml runner label that uploads each group.
+ * Keyed by the release.yml runner label that uploads each group, which is also
+ * the end of its artifact's name (`release-assets-<label>`): the four matrix
+ * legs, and `macos-latest` for the macOS bundle job.
  *
  * @type {Readonly<Record<string, (version: string) => string[]>>}
  */

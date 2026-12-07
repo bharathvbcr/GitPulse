@@ -9,6 +9,10 @@
 # the reason. `scripts/tauri.mjs` puts this directory first on PATH for darwin
 # builds so that this wrapper runs instead of the system lipo.
 #
+# The release workflow compiles the two architectures in separate jobs, so no
+# Tauri universal build runs there: its macos-bundle job calls this wrapper by
+# path with the arguments Tauri would have used for the main binary.
+#
 # The helper list is DERIVED from Cargo.toml, never written down. It was a
 # hand-kept list of two, and adding a third binary (`gitpulse-hook`) broke the
 # macOS release with an error that pointed at the bundler rather than at the

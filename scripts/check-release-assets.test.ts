@@ -182,10 +182,17 @@ describe("release metadata cannot imply an unperformed upload", () => {
 
 describe("installer manifest follows the release matrix", () => {
   it("names exactly the runners release.yml builds on", () => {
+    // Every build job uploads its installers as `release-assets-<runner>`: the
+    // matrix legs under their own label, and the macOS bundle job, which is
+    // not a leg, under a name written out in full.
     const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
-    const matrix = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  attest:"));
-    const platforms = [...matrix.matchAll(/- platform: '([^']+)'/g)].map((match) => match[1]).sort();
-    expect(Object.keys(PLATFORM_INSTALLERS).sort()).toEqual(platforms);
+    const builds = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
+    const legs = [...builds.matchAll(/- platform: '([^']+)'/g)].map((match) => match[1]);
+    const named = [...builds.matchAll(/^ {10}name: release-assets-([a-z0-9-]+)$/gm)].map((match) => match[1]);
+    expect(builds).toContain("          name: release-assets-${{ matrix.platform }}\n");
+    expect(legs).toHaveLength(4);
+    expect(named).toEqual(["macos-latest"]);
+    expect([...legs, ...named].sort()).toEqual(Object.keys(PLATFORM_INSTALLERS).sort());
   });
 
   it("names exactly the ARM runners ci.yml's arm-bundle job proves", () => {

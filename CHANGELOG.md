@@ -13,12 +13,24 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **The release workflow compiles the two macOS architectures side by side.** The
+  macOS build was one job that compiled arm64 and then x86_64: 189m05s in the
+  v0.2.0-beta.2 run (47635513607), the longest job of the release. It is now three
+  jobs. One builds the frontend once, two compile one architecture each against
+  that frontend, and one stitches the binaries and bundles the app without
+  compiling. In two trial runs of those jobs the compiles took 117 and 98 minutes,
+  then 89 and 95, so the macOS build takes about as long as its slower
+  architecture, plus the wait for a macOS runner at each of the three steps. The
+  app from the second trial (run 47702893706) has the same file list, binary sizes
+  and `Info.plist` as the shipped beta.2 app, and both halves embed the same
+  frontend. Not yet run on a tag.
+
 - **The release workflow runs its tests beside the platform builds, not in front
   of them.** Pre-flight used to run every gate and the full test suites before any
   build started: 86 minutes in the v0.2.0-beta.2 run (47635513607), followed by a
   189-minute macOS build. Pre-flight is now only the tag identity, version and
   changelog checks (9 seconds in that run). A new `tests` job runs the gates and
-  suites while the five build jobs run. The build jobs hold no token and only
+  suites while the build jobs run. The build jobs hold no token and only
   leave workflow artifacts. `prepare`, the first job that can write to the
   release, waits for `tests`, and so does every later job, so a failing test
   still stops the release before anything is uploaded. When the tests fail,
