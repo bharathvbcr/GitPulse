@@ -9056,8 +9056,15 @@ done
     ) -> crate::harness::sidecar::TestBinaryBinding {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.join(name);
-        std::fs::write(&script, body).expect("write fake sidecar");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written with no process being created meanwhile: a child another
+        // test thread forks while the file is open for writing keeps it open
+        // until its exec, and the hook's own start of this stand-in then fails
+        // with "Text file busy" and decides nothing.
+        crate::procguard::with_inheritance_lock(|| {
+            std::fs::write(&script, body)?;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        })
+        .expect("write fake sidecar");
         crate::harness::sidecar::bind_test_binary(serial, script.to_string_lossy())
     }
 
