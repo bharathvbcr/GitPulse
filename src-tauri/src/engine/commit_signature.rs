@@ -1185,7 +1185,7 @@ mod tests {
         let _serial = crate::test_support::env::env_serial();
         let cache = fresh_cache();
         let t0 = Instant::now();
-        let stamped = signing_fingerprint(repo.path());
+        let fingerprint = signing_fingerprint(repo.path());
 
         let first = verify_commit_signature_with(&cache, t0, path, &oid).unwrap();
         let after_first = verifier_spawns(&stub);
@@ -1199,7 +1199,7 @@ mod tests {
             verifier_spawns(&stub),
             after_first,
             "the second select hit the cache (moved since the first: {})",
-            moved(&stamped, repo.path())
+            moved(&fingerprint, repo.path())
         );
 
         // Past the TTL on the injected clock, with nothing else changed.
@@ -1308,7 +1308,7 @@ mod tests {
         let _serial = crate::test_support::env::env_serial();
         let cache = fresh_cache();
         let t0 = Instant::now();
-        let stamped = signing_fingerprint(repo.path());
+        let fingerprint = signing_fingerprint(repo.path());
 
         verify_commit_signature_with(&cache, t0, path, &oid).unwrap();
         let first = verifier_spawns(&stub);
@@ -1318,7 +1318,7 @@ mod tests {
             verifier_spawns(&stub),
             first,
             "unchanged trust file: cache hit (moved since the first: {})",
-            moved(&stamped, repo.path())
+            moved(&fingerprint, repo.path())
         );
 
         std::fs::write(
@@ -1907,7 +1907,7 @@ mod tests {
         let _serial = crate::test_support::env::env_serial();
         let cache = fresh_cache();
         let now = Instant::now();
-        let stamped = signing_fingerprint(repo.path());
+        let fingerprint = signing_fingerprint(repo.path());
         verify_commit_signature_with(&cache, now, path, &oid).unwrap();
         let first = verifier_spawns(&stub);
         let file = std::fs::File::options().write(true).open(&signers).unwrap();
@@ -1924,7 +1924,7 @@ mod tests {
             verifier_spawns(&stub),
             first,
             "the documented limit: an invisible in-place rewrite is a cache hit (moved since the first: {})",
-            moved(&stamped, repo.path())
+            moved(&fingerprint, repo.path())
         );
         verify_commit_signature_with(&cache, now + VERIFY_TTL, path, &oid).unwrap();
         assert!(
