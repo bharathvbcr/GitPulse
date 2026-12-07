@@ -71,7 +71,20 @@ function pinsCheckoutFirst(block: string): boolean {
     && first.includes("ref: refs/tags/${{ env.RELEASE_TAG }}")
     && second.includes("- name: Confirm Checkout Is The Preflight Commit")
     && second.includes("PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}")
-    && /if \[ "\$head" != "\$PREFLIGHT_COMMIT" \]; then\n(?: +.*\n)*? +exit 1\n/.test(second);
+    && exitsWhenHeadDiffers(second);
+}
+
+/**
+ * True when the step's script has `exit 1` inside the `if` that compares HEAD
+ * with the preflight commit. Read line by line: a pattern that skips "any
+ * lines" up to the exit backtracks on a long run of blank ones.
+ */
+function exitsWhenHeadDiffers(step: string): boolean {
+  const lines = step.split("\n").map((line) => line.trim());
+  const opens = lines.indexOf('if [ "$head" != "$PREFLIGHT_COMMIT" ]; then');
+  if (opens < 0) return false;
+  const closes = lines.indexOf("fi", opens);
+  return closes > opens && lines.slice(opens + 1, closes).includes("exit 1");
 }
 
 describe("release workflow contracts", () => {
@@ -94,6 +107,11 @@ describe("release workflow contracts", () => {
     expect(pinsCheckoutFirst(jobOf(checkout, build, confirm))).toBe(false);
     expect(pinsCheckoutFirst(jobOf(build, checkout, confirm))).toBe(false);
     expect(pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n", ""), build))).toBe(false);
+    // An exit after the `fi` is not the comparison's.
+    expect(pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n          fi\n", "          fi\n          exit 1\n"), build))).toBe(false);
+    // Thousands of blank lines where the exit should be: answered at once, where a
+    // pattern skipping "any lines" up to the exit would try every way to split them.
+    expect(pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n", "  \n".repeat(5000)), build))).toBe(false);
     expect(pinsCheckoutFirst(jobOf(checkout.replace("refs/tags/${{ env.RELEASE_TAG }}", "${{ needs.preflight.outputs.commit }}"), confirm, build))).toBe(false);
   });
 
