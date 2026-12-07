@@ -14072,7 +14072,13 @@ mod tests {
         init_test_repo(&repo);
         let bin = tempfile::tempdir().unwrap();
         let claude = bin.path().join("claude");
-        std::os::unix::fs::symlink("/bin/sleep", &claude).unwrap();
+        // A shell behind the name, not `sleep`: the coreutils on the newer
+        // Ubuntu runner image are one multi-call binary that refuses a name it
+        // does not know ("Security violation: Requested utility `claude` does
+        // not match executable name"), so the stand-in exited at once and the
+        // scan below found nobody (seven of nine parallel runs on main). The
+        // `:` after the sleep keeps the shell from exec-ing it away.
+        std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
         let app = tauri::test::mock_builder().build(crate::context()).unwrap();
         let state = TerminalSessions::default();
         let (sink, output) = recording();
@@ -14084,7 +14090,7 @@ mod tests {
             24,
             80,
             Some(claude.to_string_lossy().into_owned()),
-            Some(vec!["30".into()]),
+            Some(vec!["-c".into(), "sleep 30; :".into()]),
             None,
             sink,
             None,
