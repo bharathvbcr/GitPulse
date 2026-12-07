@@ -252,6 +252,9 @@ pub(crate) enum Msg {
     Reconnected {
         attempt: usize,
     },
+    /// Answered on its sender once the processor has taken everything sent
+    /// before it.
+    Drained(mpsc::Sender<()>),
     /// How the process ended, and whether it exited with code 0.
     Exit((String, bool)),
 }
@@ -582,6 +585,18 @@ impl Session {
                 !self.stopped.load(std::sync::atomic::Ordering::Acquire)
                     && attempts < policy.delays.len()
                     && {
+                        // The readers hand each line to the processor, and the
+                        // processor is what files stderr in `stderr_tail`.
+                        // They have finished, but their last lines may still be
+                        // queued behind a batch it is emitting, and a refusal
+                        // ssh printed as it exited would then read as a dropped
+                        // connection. Wait until it has taken everything sent
+                        // so far. Bounded like the reader wait above, and like
+                        // it this promises nothing once the bound has passed.
+                        let (taken_tx, taken_rx) = mpsc::channel();
+                        if wait_tx.send(Msg::Drained(taken_tx)).is_ok() {
+                            let _ = taken_rx.recv_timeout(READER_DRAIN);
+                        }
                         let tail: Vec<String> = self
                             .core
                             .lock()
@@ -1338,6 +1353,9 @@ impl Session {
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
                     self.flush(&mut batch, &mut status_dirty);
                     break;
+                }
+                Some(Msg::Drained(taken)) => {
+                    let _ = taken.send(());
                 }
                 None => {}
             }
