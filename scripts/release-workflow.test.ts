@@ -27,32 +27,40 @@ function job(name: string): string {
 const needs = (name: string) => /^ {4}needs: \[([^\]]*)\]$/m.exec(job(name))?.[1].split(",").map(id => id.trim()) ?? [];
 
 /**
- * Every way a job block grants itself write access; empty when the job is
- * read-only. Anything that is not plainly read-only counts: a scalar other than
- * `read-all` or `{}` (`write-all`, a flow-style map) and any map entry that is
- * neither `read` nor `none`.
+ * Every way the `permissions:` key at `indent` spaces grants write access; null
+ * when the text has no such key. Anything that is not plainly read-only counts:
+ * a scalar other than `read-all` or `{}` (`write-all`, a flow-style map), and
+ * any entry that is neither `read` nor `none` or that cannot be read. The map is
+ * read line by line up to the next key at that indent or above, so a blank line
+ * or a comment inside it does not end it.
  */
-function writeGrants(block: string): string[] {
+function grantsAt(text: string, indent: number): string[] | null {
+  const lines = text.split("\n");
+  const key = `${" ".repeat(indent)}permissions:`;
+  const at = lines.findIndex((line) => line.startsWith(key));
+  if (at < 0) return null;
   const grants: string[] = [];
-  const scalar = /^ {4}permissions: *(\S.*)$/m.exec(block)?.[1].replace(/\s+#.*$/, "");
-  if (scalar !== undefined && scalar !== "read-all" && scalar !== "{}") grants.push(`permissions: ${scalar}`);
-  const entries = /^ {4}permissions:\n((?: {6}.*\n)*)/m.exec(block)?.[1] ?? "";
-  for (const line of entries.split("\n")) {
-    const entry = /^ {6}([a-z-]+): *([^\s#]+)/.exec(line);
-    if (entry && entry[2] !== "read" && entry[2] !== "none") grants.push(`${entry[1]}: ${entry[2]}`);
+  const scalar = lines[at].slice(key.length).replace(/\s+#.*$/, "").trim();
+  if (scalar !== "" && scalar !== "read-all" && scalar !== "{}") grants.push(`permissions: ${scalar}`);
+  for (const line of lines.slice(at + 1)) {
+    const body = line.trim();
+    if (body === "" || body.startsWith("#")) continue;
+    if (line.length - line.trimStart().length <= indent) break;
+    const entry = /^([a-z-]+): *([^\s#]+)/.exec(body);
+    if (!entry) grants.push(`unreadable: ${body}`);
+    else if (entry[2] !== "read" && entry[2] !== "none") grants.push(`${entry[1]}: ${entry[2]}`);
   }
   return grants;
 }
+
+/** The write grants of a job block; empty when the job is read-only or has no permissions of its own. */
+const writeGrants = (block: string) => grantsAt(block, 4) ?? [];
 
 /**
  * Workflow-level grants that are not read-only. A job with no permissions block
  * of its own inherits these, so one writable scope here reaches every such job.
  */
-function workflowWriteGrants(text: string): string[] {
-  const top = /^permissions:(.*)\n((?: {2}.*\n)*)/m.exec(text);
-  if (!top) return ["no workflow-level permissions block"];
-  return writeGrants(`    permissions:${top[1]}\n${top[2].replace(/^ {2}/gm, "      ")}`);
-}
+const workflowWriteGrants = (text: string) => grantsAt(text, 0) ?? ["no workflow-level permissions block"];
 
 /** True when a job block names a token: a secret, a token variable, or the `github.token` expression. */
 const holdsToken = (block: string) => /secrets\.|GH_TOKEN|GITHUB_TOKEN|github\.token/.test(block);
@@ -64,6 +72,8 @@ const steps = (block: string) => block.slice(block.indexOf("\n    steps:\n")).sp
  * True when the job's first step checks out the release tag and its second step
  * compares that checkout with the commit preflight identified, stopping the job
  * when they differ. Nothing from the checkout can then run before the comparison.
+ * The comparison has to run every time and its failure has to fail the job: a
+ * step-level `if`, or `continue-on-error` on the step or the job, is refused.
  */
 function pinsCheckoutFirst(block: string): boolean {
   const [first = "", second = ""] = steps(block);
@@ -71,7 +81,9 @@ function pinsCheckoutFirst(block: string): boolean {
     && first.includes("ref: refs/tags/${{ env.RELEASE_TAG }}")
     && second.includes("- name: Confirm Checkout Is The Preflight Commit")
     && second.includes("PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}")
-    && exitsWhenHeadDiffers(second);
+    && exitsWhenHeadDiffers(second)
+    && !/^ {8}(?:if|continue-on-error):/m.test(second)
+    && !/^ {4}continue-on-error:/m.test(block);
 }
 
 /**
@@ -93,6 +105,8 @@ describe("release workflow contracts", () => {
     expect(workflowWriteGrants("name: X\npermissions:\n  contents: read\n  id-token: write\n\njobs:\n")).toEqual(["id-token: write"]);
     expect(workflowWriteGrants("name: X\npermissions: write-all\n\njobs:\n")).toEqual(["permissions: write-all"]);
     expect(workflowWriteGrants("name: X\n\njobs:\n")).toEqual(["no workflow-level permissions block"]);
+    // A blank line inside the map does not end it.
+    expect(workflowWriteGrants("name: X\npermissions:\n  contents: read\n\n  id-token: write\n\njobs:\n")).toEqual(["id-token: write"]);
 
     expect(holdsToken("        with:\n          token: ${{ github.token }}\n")).toBe(true);
     expect(holdsToken("        env:\n          GH_TOKEN: x\n")).toBe(true);
@@ -113,6 +127,11 @@ describe("release workflow contracts", () => {
     // pattern skipping "any lines" up to the exit would try every way to split them.
     expect(pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n", "  \n".repeat(5000)), build))).toBe(false);
     expect(pinsCheckoutFirst(jobOf(checkout.replace("refs/tags/${{ env.RELEASE_TAG }}", "${{ needs.preflight.outputs.commit }}"), confirm, build))).toBe(false);
+    // A comparison that can be skipped, or whose failure does not fail the job.
+    const confirmWith = (key: string) => confirm.replace("        env:\n", `        ${key}\n        env:\n`);
+    expect(pinsCheckoutFirst(jobOf(checkout, confirmWith("if: github.event_name == 'push'"), build))).toBe(false);
+    expect(pinsCheckoutFirst(jobOf(checkout, confirmWith("continue-on-error: true"), build))).toBe(false);
+    expect(pinsCheckoutFirst(jobOf(checkout, confirm, build).replace("    runs-on:", "    continue-on-error: true\n    runs-on:"))).toBe(false);
   });
 
   it("recognises every form of a write grant on a job", () => {
@@ -127,6 +146,11 @@ describe("release workflow contracts", () => {
     expect(writeGrants(jobWith("    permissions: { contents: write }\n"))).toEqual(["permissions: { contents: write }"]);
     expect(writeGrants(jobWith("    permissions:\n      contents: write # upload\n"))).toEqual(["contents: write"]);
     expect(writeGrants(jobWith("    permissions:\n      # why\n      contents: read\n      id-token: write\n"))).toEqual(["id-token: write"]);
+    // A blank line or an unindented comment inside the map does not end it, and
+    // an entry that cannot be read counts as a grant.
+    expect(writeGrants(jobWith("    permissions:\n      contents: read\n\n      checks: write\n"))).toEqual(["checks: write"]);
+    expect(writeGrants(jobWith("    permissions:\n      contents: read\n# note\n      checks: write\n"))).toEqual(["checks: write"]);
+    expect(writeGrants(jobWith("    permissions:\n      contents : write\n"))).toEqual(["unreadable: contents : write"]);
   });
 
   it("runs every repository contract gate before any job that can write to the release", () => {
