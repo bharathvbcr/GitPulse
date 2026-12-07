@@ -179,6 +179,32 @@ export function nativeRunnerBinary(platform = process.platform, env = process.en
   return path.join(targetDir, "debug", "examples", exe);
 }
 
+/** The locale the pages' checks are written in: "4,740", and `docs` sorted ahead of `README.md`. */
+export const HARNESS_LOCALE = "en_US.UTF-8";
+
+/**
+ * The environment the native runner starts in.
+ *
+ * WebKitGTK takes the locale it formats and sorts text in from the
+ * environment. The ubuntu runner image, like a bare container, has
+ * `LANG=C.UTF-8`; the engine then resolves `en-US-u-va-posix`, a count reads
+ * "4740" and names sort by code point, and the impact, secrets, file-tree and
+ * fleet pages failed on that in every Linux run on main. So on Linux the
+ * runner is started under {@link HARNESS_LOCALE}, whatever the caller's shell
+ * has; the runner refuses a host where that did not take
+ * (`host_refusal` in examples/webview_regressions.rs). WebView2 takes its
+ * locale from Windows, not from these variables, so nothing is set there.
+ *
+ * @param {string} profileDir
+ * @param {Record<string, string | undefined>} [env]
+ * @param {NodeJS.Platform} [platform]
+ * @returns {Record<string, string | undefined>}
+ */
+export function nativeRunnerEnv(profileDir, env = process.env, platform = process.platform) {
+  const locale = platform === "linux" ? { LANG: HARNESS_LOCALE, LC_ALL: HARNESS_LOCALE } : {};
+  return { ...env, ...locale, GITPULSE_WEBVIEW_PROFILE: profileDir };
+}
+
 /**
  * Ensures the Rust `tao`+`wry` regression runner is built once before the
  * harness loop runs.
@@ -562,7 +588,7 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
       browser = spawn(runnerBin, [url, String(seconds + 5)], {
         stdio: ["ignore", "ignore", "pipe"],
         detached: process.platform !== "win32",
-        env: { ...process.env, GITPULSE_WEBVIEW_PROFILE: path.join(profile, "webview-profile") },
+        env: nativeRunnerEnv(path.join(profile, "webview-profile")),
       });
       browser.stderr?.on("data", chunk => { stderr = (stderr + chunk).slice(-STDERR_KEPT); });
     } else {

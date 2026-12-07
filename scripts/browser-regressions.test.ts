@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, nativeRunnerBinary, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
+import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, nativeRunnerBinary, nativeRunnerEnv, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 describe("browser regression gate", () => {
@@ -175,6 +175,34 @@ describe("failure reporting a CI reader can see", () => {
     expect(screen).toBeGreaterThan(-1);
     expect(animation).toBeLessThan(native);
     expect(screen).toBeLessThan(native);
+  });
+
+  // The ubuntu-22.04 image has LANG=C.UTF-8. WebKitGTK then formats and sorts
+  // in en-US-u-va-posix: 4740 reads "4740" where a check expects "4,740", and
+  // README.md sorts ahead of docs. impact, secrets, file-tree and fleet failed
+  // on that in all twelve Linux runs read on main (47830227450 the latest), and
+  // passed with nothing changed but LANG=en_US.UTF-8 (run 47847670009). The
+  // runner is started in that locale, refuses a host where it did not take,
+  // and the tests of that refusal run in CI.
+  it("runs the Linux webview in the locale the checks are written for and refuses a host without it", () => {
+    const linux = nativeRunnerEnv("/profile", { LANG: "C.UTF-8", LC_ALL: "C", PATH: "/usr/bin" }, "linux");
+    expect(linux).toEqual({ LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8", PATH: "/usr/bin", GITPULSE_WEBVIEW_PROFILE: "/profile" });
+    // WebView2 takes its locale from Windows, so the caller's variables pass through.
+    expect(nativeRunnerEnv("/profile", { LANG: "de_DE.UTF-8" }, "win32")).toEqual({ LANG: "de_DE.UTF-8", GITPULSE_WEBVIEW_PROFILE: "/profile" });
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const gate = readFileSync(path.join(here, "browser-regressions.mjs"), "utf8");
+    expect(gate).toContain('env: nativeRunnerEnv(path.join(profile, "webview-profile"))');
+    const runner = readFileSync(path.join(here, "..", "src-tauri", "examples", "webview_regressions.rs"), "utf8");
+    expect(runner).toContain("locale: new Intl.NumberFormat().resolvedOptions().locale");
+    expect(runner).toContain("Some(locale) if writes_english(locale) => None");
+    expect(runner).toContain("reported its host without a locale");
+    // `cargo test` runs an example's tests only when asked, so the refusal's
+    // own tests ran nowhere until this step.
+    const ci = readFileSync(path.join(here, "..", ".github", "workflows", "e2e-desktop.yml"), "utf8");
+    const unit = ci.indexOf("- name: Native Webview Runner Unit Tests");
+    expect(unit).toBeGreaterThan(-1);
+    expect(ci.slice(unit, ci.indexOf("- name:", unit + 1))).toMatch(/cargo test [\s\S]*--example webview_regressions/);
+    expect(unit).toBeLessThan(ci.indexOf("- name: Native WebKitGTK UI Regressions (X11)"));
   });
 
   // waitFor returns quietly at its deadline, so a G5b that gave up said only
