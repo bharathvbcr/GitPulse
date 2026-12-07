@@ -39,6 +39,9 @@ function defaultJobsFor(workflow: string) {
     conclusion: "success",
   }));
 }
+/** The file a supplement upload hands to `gh api --input`. */
+const uploadBodyPath = (args: string[]) => args[args.indexOf("--input") + 1];
+
 function fixture(change: {
   release?: Record<string, unknown> | null;
   ci?: Record<string, unknown>;
@@ -113,6 +116,10 @@ function fixture(change: {
     }
     if (args[3] === "POST" && endpoint.startsWith("https://uploads.github.com/")) {
       const name = decodeURIComponent(endpoint.slice(endpoint.indexOf("?name=") + "?name=".length));
+      // What uploads.github.com does with a body gh read from stdin: gh sends
+      // no Content-Length for a pipe, and the host refuses the request.
+      const source = uploadBodyPath(args);
+      if (source === "-" || input !== undefined) return respond({message: "Bad Content-Length"}, 400);
       if (change.uploadStatus) return respond({message: "upload error"}, change.uploadStatus);
       if (remainingUploadFailures > 0) {
         remainingUploadFailures -= 1;
@@ -121,7 +128,7 @@ function fixture(change: {
         release = {...release, assets: [...assets, {id: 1900 + assets.length, name, size: 0, state: "starter", digest: null}]};
         return respond({message: "Bad Gateway"}, 502);
       }
-      const payload = input ?? "";
+      const payload = readFileSync(source, "utf8");
       const hash = createHash("sha256").update(change.corruptUpload ? `${payload}!` : payload, "utf8").digest("hex");
       const assets = release && Array.isArray(release.assets) ? release.assets : [];
       const asset = {id: 1000 + assets.length, name, size: Buffer.byteLength(payload), state: "uploaded", digest: `sha256:${hash}`};
@@ -527,6 +534,17 @@ describe("remote release lifecycle", () => {
     expect(() => runReleaseStage(options, run)).toThrow(/incomplete response/);
     expect(calls.some(call => call.includes("POST"))).toBe(false);
   });
+  it("does not treat a failed call that printed 404 as an absent release", () => {
+    // The lookup may answer null for a 404 only when the call itself succeeded.
+    const {run, calls} = fixture({release: null});
+    const failed404: Runner = (program, args, input) => {
+      if (!String(args[4] ?? "").includes("releases/tags/")) return run(program, args, input);
+      calls.push([program, ...args]);
+      return {status: 1, failed: true, stdout: 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{"message":"Not Found"}'};
+    };
+    expect(() => runReleaseStage(options, failed404)).toThrow(/HTTP 404/);
+    expect(calls.some(call => call.includes("POST"))).toBe(false);
+  });
   it.each(["", `${"c".repeat(40)}\trefs/tags/${tag}\n`, `${commit}\trefs/heads/main\n`])("refuses missing, moved, or malformed remote tag %s", remote => {
     const {run, calls} = fixture({remote});
     expect(() => runReleaseStage(options, run)).toThrow(/tag/);
@@ -815,11 +833,90 @@ describe("attest stage", () => {
     expect(sumsCall).toContain("Content-Type: text/plain");
   });
 
+  it("hands each supplement to gh as a file holding the exact bytes, never over stdin, and removes it", () => {
+    // Release run 47635513607: gh sent the piped body without a Content-Length
+    // and uploads.github.com answered 400 Bad Content-Length for every
+    // supplement, on every attempt.
+    const {run} = fixture({release: installersOnly()});
+    const seen: {name: string; source: string; input: string | undefined; bytes: string}[] = [];
+    const spy: Runner = (program, args, input) => {
+      if (String(args[4] ?? "").startsWith("https://uploads.github.com/")) {
+        const source = uploadBodyPath(args);
+        seen.push({name: decodeURIComponent(args[4].split("?name=")[1]), source, input, bytes: source === "-" ? "" : readFileSync(source, "utf8")});
+      }
+      return run(program, args, input);
+    };
+    runReleaseStage(attest, spy);
+    expect(seen.map(upload => upload.name)).toEqual([names.spdx, names.cargo, names.checksums]);
+    for (const upload of seen) {
+      expect(upload.source).not.toBe("-");
+      expect(path.isAbsolute(upload.source)).toBe(true);
+      expect(upload.input).toBeUndefined();
+      expect(existsSync(path.dirname(upload.source))).toBe(false);
+    }
+    expect(seen[0].bytes).toBe(sboms.spdx);
+    expect(seen[1].bytes).toBe(sboms.cargo);
+    expect(seen[2].bytes).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
+  });
+
+  it("removes the upload body file when GitHub refuses the upload", () => {
+    const {run} = fixture({release: installersOnly(), uploadStatus: 422});
+    const sources: string[] = [];
+    const spy: Runner = (program, args, input) => {
+      if (String(args[4] ?? "").startsWith("https://uploads.github.com/")) sources.push(uploadBodyPath(args));
+      return run(program, args, input);
+    };
+    expect(() => runReleaseStage(attest, spy)).toThrow(/HTTP 422/);
+    expect(sources).toHaveLength(1);
+    expect(sources[0]).not.toBe("-");
+    expect(existsSync(path.dirname(sources[0]))).toBe(false);
+  });
+
+  it("names the refusal, and does not retry it, when gh fails after printing GitHub's status", () => {
+    // With a 6.5 MB piped body gh exited on the 400 before reading it all, so
+    // the runner failed with EPIPE. The status line on stdout was discarded,
+    // the error read "incomplete response", and that was retried three times.
+    const {run, calls} = fixture({release: installersOnly()});
+    const refused: Runner = (program, args, input) => {
+      if (!String(args[4] ?? "").startsWith("https://uploads.github.com/")) return run(program, args, input);
+      calls.push([program, ...args]);
+      return {status: 1, failed: true, stdout: 'HTTP/2.0 400 Bad Request\r\nContent-Type: application/json\r\n\r\n{"message":"Bad Content-Length"}'};
+    };
+    expect(() => runReleaseStage(attest, refused)).toThrow(/upload .*: HTTP 400/);
+    expect(uploads(calls)).toHaveLength(1);
+  });
+
+  it("retries an upload that timed out at GitHub (HTTP 408) when gh fails after printing the status", () => {
+    // A request timeout is the upload host giving up on a slow body, not a
+    // refusal of the file: it gets the same wipe-and-retry as a 5xx.
+    const {run, calls} = fixture({release: installersOnly()});
+    const timedOut: Runner = (program, args, input) => {
+      if (!String(args[4] ?? "").startsWith("https://uploads.github.com/")) return run(program, args, input);
+      calls.push([program, ...args]);
+      return {status: null, failed: true, stdout: 'HTTP/2.0 408 Request Timeout\r\nContent-Type: application/json\r\n\r\n{"message":"Request Timeout"}'};
+    };
+    expect(() => runReleaseStage(attest, timedOut)).toThrow(/upload .*: HTTP 408/);
+    expect(uploads(calls)).toHaveLength(3);
+  });
+
+  it("still calls a failed upload incomplete, and retries it, when the status line says it succeeded", () => {
+    // A call that died after a 2xx status line may not have delivered the
+    // whole response: it is never taken as an answer.
+    const {run, calls} = fixture({release: installersOnly()});
+    const cut: Runner = (program, args, input) => {
+      if (!String(args[4] ?? "").startsWith("https://uploads.github.com/")) return run(program, args, input);
+      calls.push([program, ...args]);
+      return {status: null, failed: true, stdout: 'HTTP/2.0 201 Created\r\nContent-Type: application/json\r\n\r\n{"id":1,"state":"uploaded"}'};
+    };
+    expect(() => runReleaseStage(attest, cut)).toThrow(/incomplete response/);
+    expect(uploads(calls)).toHaveLength(3);
+  });
+
   it("writes a sha256sum -c manifest whose lines are the GitHub installer digests and local SBOM hashes", () => {
     let manifest = "";
     const {run} = fixture({release: installersOnly()});
     const spy: Runner = (program, args, input) => {
-      if (String(args[4] ?? "").endsWith(encodeURIComponent(names.checksums))) manifest = input ?? "";
+      if (String(args[4] ?? "").endsWith(encodeURIComponent(names.checksums))) manifest = readFileSync(uploadBodyPath(args), "utf8");
       return run(program, args, input);
     };
     runReleaseStage(attest, spy);
@@ -909,6 +1006,7 @@ describe("attest stage", () => {
 
   it("retries transient 5xx supplement uploads after wiping partial starter leftovers and fails fast on 4xx", () => {
     expect(isTransientUploadError("GitHub POST upload x: HTTP 502")).toBe(true);
+    expect(isTransientUploadError("GitHub POST upload x: HTTP 408")).toBe(true);
     expect(isTransientUploadError("GitHub POST upload x: incomplete response")).toBe(true);
     expect(isTransientUploadError("GitHub POST upload x: HTTP 422")).toBe(false);
     expect(isTransientUploadError("GitHub POST upload x: HTTP 403")).toBe(false);
