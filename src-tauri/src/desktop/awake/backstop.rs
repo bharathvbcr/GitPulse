@@ -1031,6 +1031,29 @@ mod tests {
         drop(held);
     }
 
+    /// One backstop pass, run again for as long as it finds the recovery lock
+    /// busy, which is what exit 75 asks of whoever ran it.
+    ///
+    /// Nothing in these tests holds the lock between two passes. The suite's
+    /// other tests start children all the time, though, and a child carries a
+    /// copy of every descriptor this process has open from its `fork` to its
+    /// `exec`. A `flock` belongs to the open file, not to the descriptor, so
+    /// a pass that let the lock go while such a child existed left it held
+    /// until that child's `exec`, and the next pass answered `LockBusy` (once
+    /// on the 8-thread Linux run). A lock that stays busy still fails: the
+    /// wait is bounded, and the report returned is then the busy one.
+    #[cfg(unix)]
+    fn settled(pass: impl Fn() -> BackstopReport) -> BackstopReport {
+        let mut report = pass();
+        crate::test_support::wait_until(std::time::Duration::from_secs(10), || {
+            if report.outcome == BackstopOutcome::LockBusy {
+                report = pass();
+            }
+            report.outcome != BackstopOutcome::LockBusy
+        });
+        report
+    }
+
     #[cfg(unix)]
     #[test]
     fn backstop_leaves_healthy_live_session_untouched_and_recovers_expired_or_critical() {
@@ -1043,41 +1066,45 @@ mod tests {
         let signalled = Mutex::new(Vec::<(i32, i32)>::new());
 
         // Healthy & active: untouched.
-        let healthy = run_backstop_transaction_with(
-            dir.path(),
-            10,
-            false,
-            50_000,
-            "boot-1",
-            &|pid, start| pid == 4242 && start == 99_000,
-            &healthy_sample,
-            &guard,
-            &app_nap,
-            &|pid, _, sig, _| {
-                signalled.lock().unwrap().push((pid, sig));
-                Ok(())
-            },
-        );
+        let healthy = settled(|| {
+            run_backstop_transaction_with(
+                dir.path(),
+                10,
+                false,
+                50_000,
+                "boot-1",
+                &|pid, start| pid == 4242 && start == 99_000,
+                &healthy_sample,
+                &guard,
+                &app_nap,
+                &|pid, _, sig, _| {
+                    signalled.lock().unwrap().push((pid, sig));
+                    Ok(())
+                },
+            )
+        });
         assert_eq!(healthy.outcome, BackstopOutcome::ActiveHealthy);
         assert_eq!(healthy.exit_code, EXIT_OK);
         assert!(load_state(&adir).unwrap().is_some());
 
         // Expired -> atomic restoration of disablesleep 0, lowpowermode 0, SIGCONT, NSAppSleepDisabled.
-        let expired = run_backstop_transaction_with(
-            dir.path(),
-            10,
-            false,
-            100_000,
-            "boot-1",
-            &|pid, start| pid == 4242 && start == 99_000,
-            &healthy_sample,
-            &guard,
-            &app_nap,
-            &|pid, _, sig, _| {
-                signalled.lock().unwrap().push((pid, sig));
-                Ok(())
-            },
-        );
+        let expired = settled(|| {
+            run_backstop_transaction_with(
+                dir.path(),
+                10,
+                false,
+                100_000,
+                "boot-1",
+                &|pid, start| pid == 4242 && start == 99_000,
+                &healthy_sample,
+                &guard,
+                &app_nap,
+                &|pid, _, sig, _| {
+                    signalled.lock().unwrap().push((pid, sig));
+                    Ok(())
+                },
+            )
+        });
         assert_eq!(expired.outcome, BackstopOutcome::Recovered);
         assert_eq!(expired.exit_code, EXIT_OK);
         assert!(expired.restored_sleep);
@@ -1106,58 +1133,64 @@ mod tests {
         save_state(&adir, &armed_session()).unwrap();
         let guard = FakeSleepGuard::new(true, true);
         let app_nap = FakeAppNap::new();
-        let r_bat = run_backstop_transaction_with(
-            dir.path(),
-            10,
-            false,
-            50_000,
-            "boot-1",
-            &|_, _| true,
-            &|| HostSample {
-                battery_pct: Reading::Value(9),
-                ..healthy_sample()
-            },
-            &guard,
-            &app_nap,
-            &|_, _, _, _| Ok(()),
-        );
+        let r_bat = settled(|| {
+            run_backstop_transaction_with(
+                dir.path(),
+                10,
+                false,
+                50_000,
+                "boot-1",
+                &|_, _| true,
+                &|| HostSample {
+                    battery_pct: Reading::Value(9),
+                    ..healthy_sample()
+                },
+                &guard,
+                &app_nap,
+                &|_, _, _, _| Ok(()),
+            )
+        });
         assert_eq!(r_bat.outcome, BackstopOutcome::Recovered);
 
         // 2. Live thermal == Critical
         save_state(&adir, &armed_session()).unwrap();
-        let r_therm = run_backstop_transaction_with(
-            dir.path(),
-            10,
-            false,
-            50_000,
-            "boot-1",
-            &|_, _| true,
-            &|| HostSample {
-                thermal: Reading::Value(Thermal::Critical),
-                ..healthy_sample()
-            },
-            &guard,
-            &app_nap,
-            &|_, _, _, _| Ok(()),
-        );
+        let r_therm = settled(|| {
+            run_backstop_transaction_with(
+                dir.path(),
+                10,
+                false,
+                50_000,
+                "boot-1",
+                &|_, _| true,
+                &|| HostSample {
+                    thermal: Reading::Value(Thermal::Critical),
+                    ..healthy_sample()
+                },
+                &guard,
+                &app_nap,
+                &|_, _, _, _| Ok(()),
+            )
+        });
         assert_eq!(r_therm.outcome, BackstopOutcome::Recovered);
 
         // 3. Corrupt journal -> quarantined ONLY when disablesleep 0 succeeds; does not touch user LPM
         super::super::store::write_atomic(&super::super::store::session_path(&adir), b"{corrupt")
             .unwrap();
         let guard3 = FakeSleepGuard::new(true, true);
-        let r_corrupt = run_backstop_transaction_with(
-            dir.path(),
-            10,
-            false,
-            50_000,
-            "boot-1",
-            &|_, _| true,
-            &healthy_sample,
-            &guard3,
-            &app_nap,
-            &|_, _, _, _| Ok(()),
-        );
+        let r_corrupt = settled(|| {
+            run_backstop_transaction_with(
+                dir.path(),
+                10,
+                false,
+                50_000,
+                "boot-1",
+                &|_, _| true,
+                &healthy_sample,
+                &guard3,
+                &app_nap,
+                &|_, _, _, _| Ok(()),
+            )
+        });
         assert_eq!(r_corrupt.outcome, BackstopOutcome::RecoveredFromCorrupt);
         assert_eq!(r_corrupt.exit_code, EXIT_OK);
         assert!(r_corrupt.restored_sleep);
@@ -1170,18 +1203,20 @@ mod tests {
             .unwrap();
         let mut fail_corrupt_guard = FakeSleepGuard::new(true, false);
         fail_corrupt_guard.fail_restore = true;
-        let r_corrupt_fail = run_backstop_transaction_with(
-            dir.path(),
-            10,
-            false,
-            50_000,
-            "boot-1",
-            &|_, _| true,
-            &healthy_sample,
-            &fail_corrupt_guard,
-            &app_nap,
-            &|_, _, _, _| Ok(()),
-        );
+        let r_corrupt_fail = settled(|| {
+            run_backstop_transaction_with(
+                dir.path(),
+                10,
+                false,
+                50_000,
+                "boot-1",
+                &|_, _| true,
+                &healthy_sample,
+                &fail_corrupt_guard,
+                &app_nap,
+                &|_, _, _, _| Ok(()),
+            )
+        });
         assert_eq!(r_corrupt_fail.outcome, BackstopOutcome::PartialFailure);
         assert_eq!(r_corrupt_fail.exit_code, EXIT_FAILED);
         assert!(r_corrupt_fail.quarantined_path.is_none());
@@ -1191,39 +1226,43 @@ mod tests {
         // 4. Exact battery_pct == battery_end_floor (10 <= 10) triggers recovery.
         save_state(&adir, &armed_session()).unwrap();
         let guard_eq = FakeSleepGuard::new(true, false);
-        let r_eq = run_backstop_transaction_with(
-            dir.path(),
-            10,
-            false,
-            50_000,
-            "boot-1",
-            &|pid, start| pid == 4242 && start == 99_000,
-            &|| HostSample {
-                battery_pct: Reading::Value(10),
-                ..healthy_sample()
-            },
-            &guard_eq,
-            &app_nap,
-            &|_, _, _, _| Ok(()),
-        );
+        let r_eq = settled(|| {
+            run_backstop_transaction_with(
+                dir.path(),
+                10,
+                false,
+                50_000,
+                "boot-1",
+                &|pid, start| pid == 4242 && start == 99_000,
+                &|| HostSample {
+                    battery_pct: Reading::Value(10),
+                    ..healthy_sample()
+                },
+                &guard_eq,
+                &app_nap,
+                &|_, _, _, _| Ok(()),
+            )
+        });
         assert_eq!(r_eq.outcome, BackstopOutcome::Recovered);
         assert_eq!(r_eq.trigger, Some(BackstopTrigger::BatteryFloor));
 
         // 5. Post-reboot BootSessionChanged clears prior-boot LPM ownership without looping PartialFailure.
         save_state(&adir, &armed_session()).unwrap();
         let guard_reboot = FakeSleepGuard::new(true, true);
-        let r_reboot = run_backstop_transaction_with(
-            dir.path(),
-            10,
-            false,
-            50_000,
-            "boot-2-after-reboot",
-            &|_, _| false,
-            &healthy_sample,
-            &guard_reboot,
-            &app_nap,
-            &|_, _, _, _| Ok(()),
-        );
+        let r_reboot = settled(|| {
+            run_backstop_transaction_with(
+                dir.path(),
+                10,
+                false,
+                50_000,
+                "boot-2-after-reboot",
+                &|_, _| false,
+                &healthy_sample,
+                &guard_reboot,
+                &app_nap,
+                &|_, _, _, _| Ok(()),
+            )
+        });
         assert_eq!(r_reboot.outcome, BackstopOutcome::Recovered);
         assert_eq!(r_reboot.exit_code, EXIT_OK);
         assert!(r_reboot.restored_sleep);
@@ -1236,18 +1275,20 @@ mod tests {
 
         // 6. Force with no session restores pmset if SleepDisabled == 1.
         let guard4 = FakeSleepGuard::new(true, false);
-        let r_force = run_backstop_transaction_with(
-            dir.path(),
-            10,
-            true,
-            50_000,
-            "boot-1",
-            &|_, _| true,
-            &healthy_sample,
-            &guard4,
-            &app_nap,
-            &|_, _, _, _| Ok(()),
-        );
+        let r_force = settled(|| {
+            run_backstop_transaction_with(
+                dir.path(),
+                10,
+                true,
+                50_000,
+                "boot-1",
+                &|_, _| true,
+                &healthy_sample,
+                &guard4,
+                &app_nap,
+                &|_, _, _, _| Ok(()),
+            )
+        });
         assert_eq!(r_force.outcome, BackstopOutcome::Recovered);
         assert!(r_force.restored_sleep);
         assert!(!r_force.restored_low_power);
