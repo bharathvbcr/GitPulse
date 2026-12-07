@@ -10883,12 +10883,21 @@ mod tests {
     }
 
     fn init_test_repo(dir: &std::path::Path) {
-        let output = std::process::Command::new("git")
+        // Pinned like every fixture git: these tests run beside the ones that
+        // rebind GIT_DIR to prove a fixture ignores it, and a bare `git init`
+        // in that window makes its repository in the neighbour's directory.
+        let mut command = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let output = command
             .args(["init", "-b", "main"])
             .current_dir(dir)
             .output_locked()
             .expect("git init");
-        assert!(output.status.success());
+        assert!(
+            output.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         crate::test_support::trust_repo(dir);
     }
 

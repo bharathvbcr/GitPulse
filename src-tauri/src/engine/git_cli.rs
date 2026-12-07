@@ -2731,6 +2731,7 @@ mod tests {
     fn init_test_repo(bare: bool) -> tempfile::TempDir {
         let dir = tempfile::TempDir::new().unwrap();
         let mut cmd = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut cmd);
         cmd.arg("init");
         if bare {
             cmd.arg("--bare");
