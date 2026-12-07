@@ -447,24 +447,35 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
     ]);
     let mut reader = BufReader::new(stdout);
 
-    server.write(
-        request(
-            json!("slow"),
-            "tools/call",
-            json!({ "name": "gitpulse_insights", "arguments": { "repo_path": repo } }),
-        )
-        .as_bytes(),
-    );
-    server.write(request(json!("fast"), "tools/list", json!({})).as_bytes());
-    // Both requests are in the pipe. Freeze the server for longer than the slow
-    // call's whole budget, the way a loaded host does, so the order asserted
-    // below is the server's and not the scheduler's.
-    stall(&server.child, Duration::from_millis(700));
+    // Both requests go into the pipe while the server is stopped, so it finds
+    // them together when it resumes and the order asserted below is the
+    // server's and not the scheduler's. The stop used to come after the two
+    // writes and last 700 ms: when it landed after the server had started the
+    // slow call and before it had answered the fast one, the stop itself spent
+    // the slow call's whole 400 ms budget, and on resuming the watchdog's
+    // answer raced the fast one and could win (one parallel run in eleven).
+    let pid = server.child.id();
+    let resumed = frozen(pid, || {
+        server.write(
+            request(
+                json!("slow"),
+                "tools/call",
+                json!({ "name": "gitpulse_insights", "arguments": { "repo_path": repo } }),
+            )
+            .as_bytes(),
+        );
+        server.write(request(json!("fast"), "tools/list", json!({})).as_bytes());
+    });
 
     let mut lines = Vec::new();
+    // When each answer arrived after the server resumed, for the failure
+    // message: a fast answer later than the slow call's budget is a slow host,
+    // which no ordering of the writes removes.
+    let mut arrived = Vec::new();
     for _ in 0..2 {
         let mut line = String::new();
         reader.read_line(&mut line).expect("a response");
+        arrived.push(resumed.elapsed());
         lines.push(serde_json::from_str::<Value>(line.trim()).expect("JSON"));
     }
 
@@ -477,7 +488,7 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
     assert_eq!(
         lines[0]["id"],
         json!("fast"),
-        "the fast request did not overtake the slow one: {lines:?}"
+        "the fast request did not overtake the slow one (the answers arrived {arrived:?} after the server resumed, against a 400 ms budget): {lines:?}"
     );
     assert_eq!(
         lines[1]["id"],
@@ -486,22 +497,32 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
     );
 }
 
-/// Freeze `child` for `duration` (SIGSTOP/SIGCONT). Elsewhere it only waits, so
-/// the test still holds its order assertion without the injected stall.
-fn stall(child: &Child, duration: Duration) {
+/// Runs `while_stopped` with the process `pid` stopped (SIGSTOP, seen to have
+/// taken effect, then SIGCONT) and answers when it was resumed. Elsewhere it
+/// only runs it, so the test still holds its order assertion there.
+fn frozen(pid: u32, while_stopped: impl FnOnce()) -> Instant {
     #[cfg(unix)]
     {
-        let pid = i32::try_from(child.id()).expect("pid fits");
-        // SAFETY: signalling a child this test spawned and still owns.
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0, "SIGSTOP");
-        std::thread::sleep(duration);
+        let pid = i32::try_from(pid).expect("pid fits");
+        // SAFETY: signalling, and reading the state of, a child this test
+        // spawned and still owns. `WUNTRACED` reports the stop and leaves the
+        // child for `Child::wait` to reap.
+        let stopped = unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGSTOP), 0, "SIGSTOP");
+            let mut status = 0;
+            libc::waitpid(pid, &mut status, libc::WUNTRACED) == pid && libc::WIFSTOPPED(status)
+        };
+        assert!(stopped, "the server did not stop: it had already exited");
+        while_stopped();
+        // SAFETY: as above.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0, "SIGCONT");
     }
     #[cfg(not(unix))]
     {
-        let _ = child;
-        std::thread::sleep(duration);
+        let _ = pid;
+        while_stopped();
     }
+    Instant::now()
 }
 
 #[test]
