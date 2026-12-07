@@ -593,9 +593,18 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(bundle).not.toContain("tauri build");
   expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
   expect(bundle).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd");
-  // Neither intermediate artifact matches what publish downloads.
+  // The names are read from the upload steps, and each download asks for what
+  // the job before it uploaded. Only the bundle job's artifact matches what
+  // publish downloads: an intermediate one under release-assets-* would be
+  // uploaded to the draft as if it were an installer.
+  const uploaded = (name: string) => [...job(name).matchAll(/uses: actions\/upload-artifact@[^\n]*\n {8}with:\n {10}name: ([^\n]+)\n/g)].map(match => match[1]);
+  expect(uploaded("macos-frontend")).toEqual(["macos-frontend-dist"]);
+  expect(uploaded("macos-arch")).toEqual(["macos-bins-${{ matrix.triple }}"]);
+  expect(uploaded("macos-bundle")).toEqual(["release-assets-macos-latest"]);
+  expect(arch).toContain(`          name: ${uploaded("macos-frontend")[0]}\n          path: \${{ runner.temp }}/frontend\n`);
+  expect(uploaded("macos-arch")[0].startsWith("macos-bins-")).toBe(true);
   expect(job("publish")).toContain("pattern: release-assets-*");
-  for (const name of ["macos-frontend-dist", "macos-bins-${{ matrix.triple }}"]) expect(name.startsWith("release-assets-")).toBe(false);
+  for (const name of [...uploaded("macos-frontend"), ...uploaded("macos-arch")]) expect(name.startsWith("release-assets-")).toBe(false);
 });
 
 it("gives the tests job at least 150 minutes, more than 25% over the longest run measured", () => {
