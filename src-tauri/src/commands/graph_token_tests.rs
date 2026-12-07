@@ -258,14 +258,28 @@ fn a_stale_token_is_turned_away_before_the_probes_and_does_the_work_of_no_token(
         // decorations and the default branch). Those threads have their own
         // (test) ref-cache tables, so the two asks share one child only when
         // both are queued at the spawn gate together: one or two children, by
-        // the schedule, on either side (Linux CI ran one against two). Every
-        // other child is still compared exactly.
+        // the schedule, on either side (Linux CI ran one against two). The
+        // configuration snapshot is read through the same cache and went the
+        // same way: two children with the stale token against one without, in
+        // one full parallel run of six. Every other child is still compared
+        // exactly.
         let head_ask = ["symbolic-ref", "--quiet", "HEAD"].map(String::from);
-        let split = |shapes: Vec<Vec<String>>| -> (Vec<Vec<String>>, usize) {
-            let (asks, rest): (Vec<_>, Vec<_>) = shapes
+        let config_ask = ["config", "--list", "-z"].map(String::from);
+        let split = |shapes: Vec<Vec<String>>| -> (Vec<Vec<String>>, [usize; 2]) {
+            let mut asks = [0; 2];
+            let rest = shapes
                 .into_iter()
-                .partition(|argv| argv.ends_with(&head_ask));
-            (rest, asks.len())
+                .filter(|argv| {
+                    let shared = [&head_ask, &config_ask]
+                        .iter()
+                        .position(|ask| argv.ends_with(&ask[..]));
+                    if let Some(which) = shared {
+                        asks[which] += 1;
+                    }
+                    shared.is_none()
+                })
+                .collect();
+            (rest, asks)
         };
         let (stale_rest, stale_asks) = split(spawn_shapes(with_token.path()));
         let (none_rest, none_asks) = split(spawn_shapes(without.path()));
@@ -274,10 +288,12 @@ fn a_stale_token_is_turned_away_before_the_probes_and_does_the_work_of_no_token(
             "a stale token spawns exactly what no token spawns"
         );
         for (side, asks) in [("stale token", stale_asks), ("no token", none_asks)] {
-            assert!(
-                (1..=2).contains(&asks),
-                "{side}: HEAD's branch is asked by two threads, so one or two children, not {asks}"
-            );
+            for (what, asks) in [("HEAD's branch", asks[0]), ("the configuration", asks[1])] {
+                assert!(
+                    (1..=2).contains(&asks),
+                    "{side}: {what} is asked by two threads, so one or two children, not {asks}"
+                );
+            }
         }
     });
 }
