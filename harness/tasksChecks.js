@@ -2090,14 +2090,22 @@ if (params.has("check")) {
       duePopup()?.querySelector('[data-testid="task-due-phrase"]')?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
       await settle(60);
       check("Escape in the due picker closes it and leaves the sheet open", !duePopup() && Boolean(editor()));
-      dueTrigger().click(); await settle(80);
-      duePopup()?.querySelector('[data-testid="task-due-clear"]')?.click(); await settle(60);
+      // The popover and the save both land on the engine's own time, which a
+      // software-rendered WebKitGTK stretches past a fixed pause: wait for the
+      // popover before pressing Clear in it, and for the save before reading it.
+      dueTrigger().click(); await settle(80); await untilGone(() => !duePopup());
+      const clearButton = duePopup()?.querySelector('[data-testid="task-due-clear"]');
+      const clearWas = clearButton ? (clearButton.disabled ? "off" : "on") : "absent";
+      clearButton?.click(); await settle(60);
       const clearAfter = duePopup()?.querySelector('[data-testid="task-due-clear"]');
       document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); await settle(60);
       await click("Save task"); await settle(100);
-      check("Clear removes the due date, saves as none, and has nothing to clear after",
-        dueTrigger().textContent.includes("No due date") && tasks.find(task => task.id === "task-2")?.due_at === null
-        && (!clearAfter || clearAfter.disabled));
+      const savedDue = () => tasks.find(task => task.id === "task-2")?.due_at;
+      await untilGone(() => savedDue() !== null);
+      const cleared = dueTrigger().textContent.includes("No due date") && savedDue() === null
+        && (!clearAfter || clearAfter.disabled);
+      check(`Clear removes the due date, saves as none, and has nothing to clear after${cleared ? "" : ` (Clear was ${clearWas} when pressed; the trigger reads "${dueTrigger().textContent.trim()}"; saved due_at ${savedDue()}; Clear after: ${clearAfter ? (clearAfter.disabled ? "off" : "on") : "gone"})`}`,
+        cleared);
     }
     editor().querySelector('[data-sheet-tab="agent"]').click(); await settle();
     await change(field("Owner"),"ada"); await click("Save task"); await settle(100);
