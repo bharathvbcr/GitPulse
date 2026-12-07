@@ -5023,10 +5023,17 @@ mod os {
     /// that is gone has no arguments to read and is `None`, as on macOS. Not
     /// [`argv_of`], which answers a scan's gone process with an empty list: the
     /// relief read that as "not a tool shell" on Linux.
+    ///
+    /// An empty block is `None` as well. The kernel answers an empty
+    /// `cmdline` for a process that has exited and not been reaped, and for
+    /// one between its `exec` and the loader writing the new argument block
+    /// (`posix_spawn` returns to the parent before that). Neither is a
+    /// process started with no arguments, and the relief keeps what it reads
+    /// here for the life of the process: a shell read in that window was kept
+    /// as "not a tool shell".
     pub(crate) fn argv_sized(pid: i32) -> Option<Vec<String>> {
-        read_bounded(&format!("/proc/{pid}/cmdline"), 1 << 20)
-            .ok()
-            .map(|raw| super::split_cmdline(&raw))
+        let raw = read_bounded(&format!("/proc/{pid}/cmdline"), 1 << 20).ok()?;
+        (!raw.is_empty()).then(|| super::split_cmdline(&raw))
     }
 
     pub(super) fn priority_facts(pid: i32) -> Option<super::PriorityFacts> {
@@ -6044,6 +6051,35 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     pub(crate) const ME: u32 = 501;
+
+    /// A child that has exited and not been reaped still has a `/proc` entry,
+    /// and its `cmdline` reads empty. That is "could not tell", not a process
+    /// started with no arguments: the relief keeps the answer for the life of
+    /// the process, and kept "not a tool shell" for a shell it read while the
+    /// kernel had no argument block to show.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_arguments_of_an_exited_unreaped_child_are_unreadable_not_empty() {
+        use crate::procguard::LockedSpawn;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn_locked()
+            .expect("/bin/sh");
+        let pid = i32::try_from(child.id()).expect("pid fits in i32");
+        let stat = || std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        // The state is the field after the parenthesised name.
+        let exited = || {
+            stat()
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z'))
+        };
+        let seen = crate::test_support::wait_until(std::time::Duration::from_secs(10), exited);
+        let argv = argv_of_pid(pid);
+        let last = stat();
+        let _ = child.wait();
+        assert!(seen, "the child never showed as exited: {last:?}");
+        assert_eq!(argv, None);
+    }
 
     /// `is_agent_process` judges a parent by its executable, so on Linux the
     /// path has to come back from `/proc/<pid>/exe`, and a pid that names no

@@ -3579,7 +3579,29 @@ mod real_signals {
             exempt: false,
         };
         // zsh may take a moment to exec its `sleep` child; its own argv is what
-        // is read, and it is there from the start.
+        // is read. On macOS it is there from the start. On Linux `spawn` returns
+        // once the kernel has begun the `exec`, and the argument block is
+        // written a little after: a read in between finds none, which the probe
+        // answers as unreadable. So each shell is waited for, and one that never
+        // becomes readable says what state the kernel had it in.
+        let state = |child: &Sleeper| {
+            std::fs::read_to_string(format!("/proc/{}/stat", child.pid()))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(") ")
+                        .map(|(_, rest)| rest.chars().take(1).collect::<String>())
+                })
+        };
+        for shell in [&tool, &plain] {
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(10), || probe
+                    .argv(shell.pid())
+                    .is_some()),
+                "the arguments of pid {} never became readable (state {:?})",
+                shell.pid(),
+                state(shell)
+            );
+        }
         let argv = probe
             .argv(tool.pid())
             .expect("zsh's arguments are readable");
