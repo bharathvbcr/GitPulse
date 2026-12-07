@@ -13,6 +13,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **The release workflow runs its tests beside the platform builds, not in front
+  of them.** Pre-flight used to run every gate and the full test suites before any
+  build started: 86 minutes in the v0.2.0-beta.2 run (47635513607), followed by a
+  189-minute macOS build. Pre-flight is now only the tag identity, version and
+  changelog checks (9 seconds in that run). A new `tests` job runs the gates and
+  suites while the five build jobs run. The build jobs hold no token and only
+  leave workflow artifacts. `prepare`, the first job that can write to the
+  release, waits for `tests`, and so does every later job, so a failing test
+  still stops the release before anything is uploaded. When the tests fail,
+  "Re-run failed jobs" re-runs them and the release jobs skipped behind them, and
+  those use the installers the first attempt built, which are now kept for 7 days
+  (was 1). That was checked on a stand-in workflow with the same job graph (run
+  47701378742). The release workflow itself has not yet run on a tag.
+
 - **Mobile app on Expo SDK 58, waylode-core on TypeScript 6.0.3.** `apps/mobile`
   moves to Expo SDK 58 (with `expo-linking` as a direct dependency for
   `expo-router` 58, and foreground approval notifications presented as on

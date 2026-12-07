@@ -12,19 +12,202 @@ import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, format
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
 const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
 
+const jobsSection = workflow.slice(workflow.indexOf("\njobs:\n"));
+/** Job ids in file order. */
+const jobNames = [...jobsSection.matchAll(/\n {2}([a-z][a-z0-9_-]*):\n/g)].map(match => match[1]);
+/** One job's block: from its key up to the next job's key, or the end of the file. */
+function job(name: string): string {
+  const start = jobsSection.indexOf(`\n  ${name}:\n`);
+  if (start < 0) return "";
+  const rest = jobsSection.slice(start + 1);
+  const next = rest.search(/\n {2}[a-z][a-z0-9_-]*:\n/);
+  return next < 0 ? rest : rest.slice(0, next + 1);
+}
+/** The job ids a job waits for. */
+const needs = (name: string) => /^ {4}needs: \[([^\]]*)\]$/m.exec(job(name))?.[1].split(",").map(id => id.trim()) ?? [];
+
+/**
+ * Every way the `permissions:` key at `indent` spaces grants write access; null
+ * when the text has no such key. Anything that is not plainly read-only counts:
+ * a scalar other than `read-all` or `{}` (`write-all`, a flow-style map), and
+ * any entry that is neither `read` nor `none` or that cannot be read. The map is
+ * read line by line up to the next key at that indent or above, so a blank line
+ * or a comment inside it does not end it.
+ */
+function grantsAt(text: string, indent: number): string[] | null {
+  const lines = text.split("\n");
+  const key = `${" ".repeat(indent)}permissions:`;
+  const at = lines.findIndex((line) => line.startsWith(key));
+  if (at < 0) return null;
+  const grants: string[] = [];
+  const scalar = lines[at].slice(key.length).replace(/\s+#.*$/, "").trim();
+  if (scalar !== "" && scalar !== "read-all" && scalar !== "{}") grants.push(`permissions: ${scalar}`);
+  for (const line of lines.slice(at + 1)) {
+    const body = line.trim();
+    if (body === "" || body.startsWith("#")) continue;
+    if (line.length - line.trimStart().length <= indent) break;
+    const entry = /^([a-z-]+): *([^\s#]+)/.exec(body);
+    if (!entry) grants.push(`unreadable: ${body}`);
+    else if (entry[2] !== "read" && entry[2] !== "none") grants.push(`${entry[1]}: ${entry[2]}`);
+  }
+  return grants;
+}
+
+/** The write grants of a job block; empty when the job is read-only or has no permissions of its own. */
+const writeGrants = (block: string) => grantsAt(block, 4) ?? [];
+
+/**
+ * Workflow-level grants that are not read-only. A job with no permissions block
+ * of its own inherits these, so one writable scope here reaches every such job.
+ */
+const workflowWriteGrants = (text: string) => grantsAt(text, 0) ?? ["no workflow-level permissions block"];
+
+/** True when a job block names a token: a secret, a token variable, or the `github.token` expression. */
+const holdsToken = (block: string) => /secrets\.|GH_TOKEN|GITHUB_TOKEN|github\.token/.test(block);
+
+/** A job's steps, in order. */
+const steps = (block: string) => block.slice(block.indexOf("\n    steps:\n")).split(/\n(?= {6}- )/).slice(1);
+
+/**
+ * True when the job's first step checks out the release tag and its second step
+ * compares that checkout with the commit preflight identified, stopping the job
+ * when they differ. Nothing from the checkout can then run before the comparison.
+ * The comparison has to run every time and its failure has to fail the job: a
+ * step-level `if`, or `continue-on-error` on the step or the job, is refused.
+ */
+function pinsCheckoutFirst(block: string): boolean {
+  const [first = "", second = ""] = steps(block);
+  return first.includes("uses: actions/checkout@")
+    && first.includes("ref: refs/tags/${{ env.RELEASE_TAG }}")
+    && second.includes("- name: Confirm Checkout Is The Preflight Commit")
+    && second.includes("PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}")
+    && exitsWhenHeadDiffers(second)
+    && !/^ {8}(?:if|continue-on-error):/m.test(second)
+    && !/^ {4}continue-on-error:/m.test(block);
+}
+
+/**
+ * True when the step's script has `exit 1` inside the `if` that compares HEAD
+ * with the preflight commit. Read line by line: a pattern that skips "any
+ * lines" up to the exit backtracks on a long run of blank ones.
+ */
+function exitsWhenHeadDiffers(step: string): boolean {
+  const lines = step.split("\n").map((line) => line.trim());
+  const opens = lines.indexOf('if [ "$head" != "$PREFLIGHT_COMMIT" ]; then');
+  if (opens < 0) return false;
+  const closes = lines.indexOf("fi", opens);
+  return closes > opens && lines.slice(opens + 1, closes).includes("exit 1");
+}
+
 describe("release workflow contracts", () => {
-  it("runs every repository contract gate before building release assets", () => {
-    const preflight = workflow.slice(workflow.indexOf("preflight:"), workflow.indexOf("\n  release:"));
-    expect(preflight).toContain("run: bun run check:ipc");
-    expect(preflight).toContain("run: bun run check:types");
+  it("reads workflow-level grants, token use and the order of the first steps", () => {
+    expect(workflowWriteGrants("name: X\npermissions:\n  contents: read\n\njobs:\n")).toEqual([]);
+    expect(workflowWriteGrants("name: X\npermissions:\n  contents: read\n  id-token: write\n\njobs:\n")).toEqual(["id-token: write"]);
+    expect(workflowWriteGrants("name: X\npermissions: write-all\n\njobs:\n")).toEqual(["permissions: write-all"]);
+    expect(workflowWriteGrants("name: X\n\njobs:\n")).toEqual(["no workflow-level permissions block"]);
+    // A blank line inside the map does not end it.
+    expect(workflowWriteGrants("name: X\npermissions:\n  contents: read\n\n  id-token: write\n\njobs:\n")).toEqual(["id-token: write"]);
+
+    expect(holdsToken("        with:\n          token: ${{ github.token }}\n")).toBe(true);
+    expect(holdsToken("        env:\n          GH_TOKEN: x\n")).toBe(true);
+    expect(holdsToken("        run: bun run check\n")).toBe(false);
+
+    const checkout = "      - name: Checkout Release Tag\n        uses: actions/checkout@abc # v7\n        with:\n          ref: refs/tags/${{ env.RELEASE_TAG }}\n";
+    const confirm = "      - name: Confirm Checkout Is The Preflight Commit\n        env:\n          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}\n        run: |\n          head=$(git rev-parse HEAD)\n          if [ \"$head\" != \"$PREFLIGHT_COMMIT\" ]; then\n            echo \"moved\"\n            exit 1\n          fi\n";
+    const build = "      - name: Build\n        run: bun run build\n";
+    const jobOf = (...stepText: string[]) => `  example:\n    runs-on: ubuntu-latest\n    steps:\n${stepText.join("\n")}`;
+    expect(pinsCheckoutFirst(jobOf(checkout, confirm, build))).toBe(true);
+    // Code from the checkout running before the comparison, and a comparison that does not stop the job.
+    expect(pinsCheckoutFirst(jobOf(checkout, build, confirm))).toBe(false);
+    expect(pinsCheckoutFirst(jobOf(build, checkout, confirm))).toBe(false);
+    expect(pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n", ""), build))).toBe(false);
+    // An exit after the `fi` is not the comparison's.
+    expect(pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n          fi\n", "          fi\n          exit 1\n"), build))).toBe(false);
+    // Thousands of blank lines where the exit should be: answered at once, where a
+    // pattern skipping "any lines" up to the exit would try every way to split them.
+    expect(pinsCheckoutFirst(jobOf(checkout, confirm.replace("            exit 1\n", "  \n".repeat(5000)), build))).toBe(false);
+    expect(pinsCheckoutFirst(jobOf(checkout.replace("refs/tags/${{ env.RELEASE_TAG }}", "${{ needs.preflight.outputs.commit }}"), confirm, build))).toBe(false);
+    // A comparison that can be skipped, or whose failure does not fail the job.
+    const confirmWith = (key: string) => confirm.replace("        env:\n", `        ${key}\n        env:\n`);
+    expect(pinsCheckoutFirst(jobOf(checkout, confirmWith("if: github.event_name == 'push'"), build))).toBe(false);
+    expect(pinsCheckoutFirst(jobOf(checkout, confirmWith("continue-on-error: true"), build))).toBe(false);
+    expect(pinsCheckoutFirst(jobOf(checkout, confirm, build).replace("    runs-on:", "    continue-on-error: true\n    runs-on:"))).toBe(false);
+  });
+
+  it("recognises every form of a write grant on a job", () => {
+    const jobWith = (permissions: string) => `  example:\n    name: Example\n${permissions}    runs-on: ubuntu-latest\n`;
+    expect(writeGrants(jobWith(""))).toEqual([]);
+    expect(writeGrants(jobWith("    permissions:\n      contents: read\n"))).toEqual([]);
+    expect(writeGrants(jobWith("    permissions: read-all # every scope, read\n"))).toEqual([]);
+    expect(writeGrants(jobWith("    permissions: {}\n"))).toEqual([]);
+    expect(writeGrants(jobWith("    permissions:\n      contents: none\n"))).toEqual([]);
+    // A `: write$` match on the block misses each of the next three.
+    expect(writeGrants(jobWith("    permissions: write-all\n"))).toEqual(["permissions: write-all"]);
+    expect(writeGrants(jobWith("    permissions: { contents: write }\n"))).toEqual(["permissions: { contents: write }"]);
+    expect(writeGrants(jobWith("    permissions:\n      contents: write # upload\n"))).toEqual(["contents: write"]);
+    expect(writeGrants(jobWith("    permissions:\n      # why\n      contents: read\n      id-token: write\n"))).toEqual(["id-token: write"]);
+    // A blank line or an unindented comment inside the map does not end it, and
+    // an entry that cannot be read counts as a grant.
+    expect(writeGrants(jobWith("    permissions:\n      contents: read\n\n      checks: write\n"))).toEqual(["checks: write"]);
+    expect(writeGrants(jobWith("    permissions:\n      contents: read\n# note\n      checks: write\n"))).toEqual(["checks: write"]);
+    expect(writeGrants(jobWith("    permissions:\n      contents : write\n"))).toEqual(["unreadable: contents : write"]);
+  });
+
+  it("runs every repository contract gate before any job that can write to the release", () => {
+    const tests = job("tests");
+    expect(tests).toContain("run: bun run check:ipc");
+    expect(tests).toContain("run: bun run check:types");
+    expect(tests).toContain("run: bun run check:brand-assets");
+    expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
+    expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
+    expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
+    expect(tests).toContain("cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1");
+    // The version and changelog gates are all of preflight, the job every other
+    // job needs: a wrong version stops the run before a build or a test starts.
+    const preflight = job("preflight");
     expect(preflight).toContain("run: bun run check:release");
-    expect(preflight).toContain("run: bun run check:brand-assets");
-    expect(preflight).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
-    expect(preflight).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
-    expect(preflight).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
-    // Version and changelog gates fail fast before apt-get / Rust setup.
-    expect(preflight.indexOf("run: bun run check:release")).toBeLessThan(preflight.indexOf("Install System Dependencies (Linux)"));
-    expect(preflight.indexOf("run: bun run release:notes")).toBeLessThan(preflight.indexOf("Install System Dependencies (Linux)"));
+    expect(preflight).toContain("run: bun run release:notes");
+    expect(preflight).not.toContain("apt-get");
+    expect(preflight).not.toMatch(/\bcargo /);
+    expect(preflight).not.toContain("bun install");
+  });
+
+  it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
+    // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
+    // build that had waited for it. Nothing the tests check is an input to a build.
+    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "publish", "attest", "verify"]);
+    expect(needs("preflight")).toEqual([]);
+    expect(needs("tests")).toEqual(["preflight"]);
+    expect(needs("release")).toEqual(["preflight"]);
+    expect(needs("prepare")).toEqual(["preflight", "tests"]);
+    // The workflow default is read-only, so a job with no permissions block cannot write.
+    expect(workflowWriteGrants(workflow)).toEqual([]);
+    for (const name of jobNames) {
+      if (needs(name).includes("tests")) continue;
+      // preflight, the tests themselves and the builds: read-only, and no token.
+      const block = job(name);
+      expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
+      expect(holdsToken(block), `${name} holds a token but does not wait for the tests`).toBe(false);
+    }
+    for (const name of ["prepare", "publish", "attest", "verify"]) {
+      expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
+      expect(needs(name), name).toContain("preflight");
+      expect(needs(name), name).toContain("tests");
+    }
+    // The tests run on the commit preflight identified (checked out by tag, then
+    // compared), and a failure is named in the verdict, which is written whatever
+    // happened.
+    const tests = job("tests");
+    expect(tests).toContain("ref: refs/tags/${{ env.RELEASE_TAG }}");
+    expect(tests).toContain("PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}");
+    // The comparison is the step right after the checkout: nothing from the checkout runs before it.
+    expect(pinsCheckoutFirst(tests)).toBe(true);
+    const verify = job("verify");
+    expect(verify).toContain("if: always()");
+    expect(verify).toContain('if [ "${{ needs.tests.result }}" != "success" ]; then');
+    // After a failed tests job, "Re-run failed jobs" publishes the installers the
+    // first attempt built. They have to outlive more than a day for that.
+    expect(job("release")).toContain("retention-days: 7");
   });
 
   it("uses exact asset-manifest verification after the matrix completes", () => {
@@ -48,8 +231,7 @@ describe("release workflow contracts", () => {
   });
 
   it("fails preflight when the tag has no changelog section", () => {
-    const preflight = workflow.slice(workflow.indexOf("preflight:"), workflow.indexOf("\n  release:"));
-    expect(preflight).toContain("run: bun run release:notes -- --tag \"$RELEASE_TAG\"");
+    expect(job("preflight")).toContain("run: bun run release:notes -- --tag \"$RELEASE_TAG\"");
   });
 
   it("uses tauri-action v1's uploadUpdaterJson input, not the v0 name", () => {
@@ -85,7 +267,7 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(release).toContain("uploadUpdaterJson: false");
 
   const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
-  expect(publish).toContain("needs: [preflight, prepare, release]");
+  expect(publish).toContain("needs: [preflight, tests, prepare, release]");
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
   expect(publish).toContain("node scripts/release-state.mjs check");
@@ -138,7 +320,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(6);
+  expect(checkouts).toHaveLength(7);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
@@ -287,7 +469,7 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
 
 it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
   const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
-  expect(attest).toContain("needs: [preflight, prepare, release, publish]");
+  expect(attest).toContain("needs: [preflight, tests, prepare, release, publish]");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain(
     "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
@@ -296,12 +478,12 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, prepare, release, publish, attest]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
 });
 
-it("gives preflight headroom for the serial Rust suite and installs pinned devmap and manvi", () => {
-  const preflight = workflow.slice(workflow.indexOf("  preflight:"), workflow.indexOf("\n  prepare:"));
+it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {
+  const preflight = job("tests");
   const timeout = Number(/timeout-minutes:\s*(\d+)/.exec(preflight)?.[1]);
   expect(timeout).toBeGreaterThanOrEqual(90);
   expect(preflight).toContain("cache-on-failure: true");
@@ -335,18 +517,22 @@ it("gives every build matrix leg its own limit, and the macOS universal build on
     limits.set(platform, limit);
   }
   expect(limits.get("macos-latest")).toBeGreaterThanOrEqual(180);
-  // The slowest of the other four legs took 57 minutes cold in release run 47562712800.
-  const slowestOtherLegMinutes = 57;
+  // The first release run to finish the macOS leg, 47635513607, took 189m05s for it.
+  expect(limits.get("macos-latest")).toBeGreaterThanOrEqual(Math.ceil((189 + 5 / 60) * 1.25));
+  // The slowest of the other four legs took 57m30s cold in that run (57 minutes in 47562712800).
+  const slowestOtherLegMinutes = 57.5;
   for (const [platform, limit] of limits) {
     expect(limit, `${platform} limit leaves under 25% over the slowest leg measured`).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
     expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
   }
 });
 
-it("gives preflight at least 150 minutes, more than 25% over the longest run measured", () => {
+it("gives the tests job at least 150 minutes, more than 25% over the longest run measured", () => {
   // Release run 47562712800 (tag v0.2.0-beta.2): Pre-flight Checks took 99m57s against a
   // 120-minute limit, 17% headroom. Its Rust Unit & Integration Tests step alone took 68m38s.
-  const preflight = workflow.slice(workflow.indexOf("  preflight:"), workflow.indexOf("\n  prepare:"));
+  // Run 47635513607 took 85m48s. Those steps are the tests job now; the 9 seconds of
+  // identity, version and changelog gates stayed in preflight.
+  const preflight = job("tests");
   const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(preflight)?.[1]);
   const measuredMinutes = 99 + 57 / 60;
   expect(limit).toBeGreaterThanOrEqual(150);
