@@ -2993,7 +2993,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let repo = root.path().join("source");
             std::fs::create_dir(&repo).unwrap();
-            assert!(Command::new("git")
+            assert!(crate::test_support::pinned_git_command()
                 .args(["init", "-q"])
                 .arg(&repo)
                 .status_locked()
@@ -3007,7 +3007,7 @@ mod tests {
                 repo.clone()
             };
             if nested {
-                assert!(Command::new("git")
+                assert!(crate::test_support::pinned_git_command()
                     .args(["init", "-q"])
                     .arg(&checkout)
                     .status_locked()

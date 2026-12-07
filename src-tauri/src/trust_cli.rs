@@ -623,7 +623,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let repo = parent.path().join(name);
         std::fs::create_dir(&repo).unwrap();
-        let status = std::process::Command::new("git")
+        let status = crate::test_support::pinned_git_command()
             .args(["init", "-q"])
             .arg(&repo)
             .status_locked()
@@ -981,7 +981,7 @@ mod tests {
             ],
             vec!["worktree", "add", "-q", "../linked-tree"],
         ] {
-            let status = std::process::Command::new("git")
+            let status = crate::test_support::pinned_git_command()
                 .arg("-C")
                 .arg(&repo)
                 .args(&args)
@@ -1076,7 +1076,7 @@ mod tests {
         let folder = parent.path().join(name);
         let repo = folder.join("app");
         std::fs::create_dir_all(&repo).unwrap();
-        let status = std::process::Command::new("git")
+        let status = crate::test_support::pinned_git_command()
             .args(["init", "-q"])
             .arg(&repo)
             .status_locked()
@@ -1166,7 +1166,7 @@ mod tests {
         assert!(trusted(&repo) && elsewhere.exists());
         let later = folder.join("added-later");
         std::fs::create_dir_all(&later).unwrap();
-        let init = std::process::Command::new("git")
+        let init = crate::test_support::pinned_git_command()
             .args(["init", "-q"])
             .arg(&later)
             .status_locked()

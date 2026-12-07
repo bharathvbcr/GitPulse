@@ -584,6 +584,16 @@ pub(crate) fn pin_git(command: &mut Command) -> &mut Command {
         .env("HOME", home)
 }
 
+/// A `git` command with the fixture environment already pinned by
+/// [`pin_git`], for a fixture that cannot go through [`git_in`]: one that
+/// wants the exit status, or a repository nobody has trusted.
+#[cfg(test)]
+pub(crate) fn pinned_git_command() -> Command {
+    let mut command = Command::new("git");
+    pin_git(&mut command);
+    command
+}
+
 #[cfg(test)]
 /// Git for Windows does not treat a `\\?\` verbatim path as a repository it
 /// just created in that directory: `git init` can succeed with that spelling
