@@ -2453,6 +2453,8 @@ exit 255
             }
         });
         let retries = Arc::new(AtomicUsize::new(0));
+        let (retried, a_retry) = mpsc::channel::<()>();
+        let retried = Mutex::new(retried);
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(10)],
             factory: Arc::new({
@@ -2460,6 +2462,7 @@ exit 255
                 let retries = Arc::clone(&retries);
                 move |_, _| {
                     retries.fetch_add(1, Ordering::SeqCst);
+                    let _ = retried.lock().unwrap().send(());
                     let mut cmd = Command::new("sh");
                     cmd.args(["-c", "exit 0"]).current_dir(&root);
                     Ok(cmd)
@@ -2484,11 +2487,12 @@ exit 255
             crate::test_support::wait_until(Duration::from_secs(10), || held.exists()),
             "the processor never emitted the first line"
         );
-        // Held well inside the wait loop's own bound: long enough for a retry
-        // to start if one is coming, and it ends early when one does.
-        let _ = crate::test_support::wait_until(Duration::from_millis(500), || {
-            retries.load(Ordering::SeqCst) > 0
-        });
+        // Held for a third of the wait loop's own bound: long enough for a
+        // retry to start if one is coming, and it ends early when one does.
+        // Not `wait_until`: that stretches its limit under coverage and load,
+        // here to past the bound, and the wait loop is then right to stop
+        // waiting for a processor that has not answered.
+        let _ = a_retry.recv_timeout(READER_DRAIN / 3);
         open.send(()).unwrap();
         wait_for(&seen, |s| {
             lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
