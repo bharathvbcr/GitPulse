@@ -7800,8 +7800,16 @@ pub(crate) mod tests {
     fn stand_in(dir: &Path, name: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written with no process being created meanwhile. A child another
+        // test thread forks while the file is open for writing keeps that
+        // descriptor until its exec, and running the file before then fails
+        // with "Text file busy" (one full parallel run in three on a four-core
+        // runner).
+        crate::procguard::with_inheritance_lock(|| {
+            std::fs::write(&path, "#!/bin/sh\nsleep 30\n")?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        })
+        .unwrap();
         path.to_string_lossy().into_owned()
     }
 
