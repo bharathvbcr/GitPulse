@@ -1139,6 +1139,7 @@ mod tests {
 
     /// What differs between two readings of the signing fingerprint, for a
     /// cache hit that did not happen to name the file that moved under it.
+    #[cfg(unix)]
     fn moved(before: &Option<SigningFingerprint>, repo: &Path) -> String {
         let (Some(before), Some(after)) = (before, signing_fingerprint(repo)) else {
             return "the fingerprint could not be read".into();
