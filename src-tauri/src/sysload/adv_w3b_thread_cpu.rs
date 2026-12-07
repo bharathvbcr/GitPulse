@@ -42,17 +42,29 @@ fn held_the_reading_is_cpu_time_not_wall_time() {
         slept < Duration::from_millis(100),
         "a sleeping thread used {slept:?} of CPU"
     );
-    // How long to burn CPU, not a limit under test: the assertion below is on
-    // the CPU the spin was charged, so the spin is not stretched for load.
-    let spin = Duration::from_millis(120);
+    // Spin until the clock under test has charged this thread a fixed amount,
+    // however long that takes on the wall. A spin of a fixed wall time was
+    // charged whatever share of a core the host gave it: 29 ms of 120 ms in a
+    // parallel suite on a four-core runner, which read as a broken clock. The
+    // wall limit only ends a spin on a clock that never advances.
+    let want = Duration::from_millis(60);
+    let give_up = crate::test_support::coverage_relaxed(Duration::from_secs(10));
     let wall = Instant::now();
     let mut x = 0u64;
-    while wall.elapsed() < spin {
+    while cpu_since(start) - slept < want && wall.elapsed() < give_up {
         x = std::hint::black_box(x.wrapping_add(1));
     }
+    let waited = wall.elapsed();
     let spun = cpu_since(start) - slept;
     assert!(
-        spun >= Duration::from_millis(60),
-        "a spinning thread used only {spun:?} of CPU ({x})"
+        spun >= want,
+        "a spinning thread used only {spun:?} of CPU in {waited:?} ({x})"
+    );
+    // One thread is never charged more CPU than the wall time it had. The
+    // allowance is for the two clocks being read a moment apart.
+    let most = waited + Duration::from_millis(20);
+    assert!(
+        spun <= most,
+        "a thread that ran for {waited:?} was charged {spun:?} of CPU"
     );
 }

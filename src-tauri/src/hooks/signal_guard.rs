@@ -8199,15 +8199,27 @@ mod tests {
                 "{}ls",
                 wrapper.repeat(MAX_COMMAND_BYTES * 95 / 100 / wrapper.len())
             );
-            let started = std::time::Instant::now();
-            let _ = super::plan(&command);
+            let cost = planning_cost(&command);
             assert!(
-                started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(1)),
-                "planning {} bytes of {wrapper:?} took {:?}",
-                command.len(),
-                started.elapsed()
+                cost < crate::test_support::coverage_relaxed(Duration::from_secs(1)),
+                "planning {} bytes of {wrapper:?} took {cost:?}",
+                command.len()
             );
         }
+    }
+
+    /// What one `plan` of `command` cost: the CPU this thread spent in it, or
+    /// wall time where the platform has no thread CPU clock (Windows).
+    ///
+    /// The size-cap tests bound the planner's work. Wall time also counts the
+    /// queue the thread waits in, so in a parallel suite on a four-core runner
+    /// the eval chain read 1.1 to 1.5 s against its one second and failed with
+    /// no change to the planner.
+    fn planning_cost(command: &str) -> Duration {
+        let wall = std::time::Instant::now();
+        let cpu = crate::sysload::try_thread_cpu();
+        let _ = super::plan(command);
+        cpu.map_or_else(|| wall.elapsed(), crate::sysload::cpu_since)
     }
 
     /// `kill -1` is refused with no process table at all, so a table read
@@ -8252,13 +8264,11 @@ mod tests {
     #[test]
     fn plan_of_an_eval_chain_at_the_size_cap_is_linear() {
         let command = format!("{}ls", "eval ".repeat(MAX_COMMAND_BYTES * 95 / 100 / 5));
-        let started = std::time::Instant::now();
-        let _ = super::plan(&command);
+        let cost = planning_cost(&command);
         assert!(
-            started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(1)),
-            "planning {} bytes of eval took {:?}",
-            command.len(),
-            started.elapsed()
+            cost < crate::test_support::coverage_relaxed(Duration::from_secs(1)),
+            "planning {} bytes of eval took {cost:?}",
+            command.len()
         );
     }
 
