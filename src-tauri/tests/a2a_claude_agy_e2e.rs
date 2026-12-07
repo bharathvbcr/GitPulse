@@ -19,8 +19,43 @@ use waylode_lib::procguard::LockedSpawn;
 
 const HOOK: &str = env!("CARGO_BIN_EXE_waylode-hook");
 const MCP: &str = env!("CARGO_BIN_EXE_waylode-mcp");
-const CLAUDE_SID: &str = "6f1d2c3b-4a59-4e7d-9c8b-0a1b2c3d4e5f";
-const AGY_SID: &str = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+
+/// The two session ids of one conversation between Claude and Antigravity.
+///
+/// Each test has its own pair. A session's mailbox is keyed by its id alone,
+/// with no repository in the key, and the tests in this binary share one
+/// hermetic home when they run as threads of one process (plain `cargo test`).
+/// While all three used one pair, a hook in one test claimed what another test
+/// had just sent, and that test's own hook then read `{}`.
+#[derive(Clone, Copy)]
+struct Sessions {
+    claude: &'static str,
+    agy: &'static str,
+}
+
+impl Sessions {
+    const ROUND_TRIP: Self = Self {
+        claude: "6f1d2c3b-4a59-4e7d-9c8b-0a1b2c3d4e5f",
+        agy: "ec33ebf9-0cba-4100-8142-c61503f6c587",
+    };
+    const HANDOFF: Self = Self {
+        claude: "7a2e3d4c-5b6a-4f8e-8d9c-1b2c3d4e5f60",
+        agy: "fd44fc0a-1dcb-4211-9253-d72614a7d698",
+    };
+    const RECEIPTS: Self = Self {
+        claude: "8b3f4e5d-6c7b-4a9f-9eab-2c3d4e5f6071",
+        agy: "0e550d1b-2edc-4322-a364-e83725b8e7a9",
+    };
+    const ALL: [Self; 3] = [Self::ROUND_TRIP, Self::HANDOFF, Self::RECEIPTS];
+
+    fn claude_peer(self) -> String {
+        format!("claude:{}", self.claude)
+    }
+
+    fn agy_peer(self) -> String {
+        format!("agy:{}", self.agy)
+    }
+}
 
 /// Set in a host process: it runs [`agent_host_mode`].
 const HOST_ROLE: &str = "WAYLODE_TEST_E2E_AGENT_HOST";
@@ -202,10 +237,10 @@ fn hook(host: &mut Host, args: &[&str], cwd: &Path, stdin: &Value) -> (i32, Stri
     (code, format!("{stdout}{stderr}"))
 }
 
-fn claude_event(repo: &Path, event: &str) -> Value {
+fn claude_event(ids: Sessions, repo: &Path, event: &str) -> Value {
     json!({
         "hook_event_name": event,
-        "session_id": CLAUDE_SID,
+        "session_id": ids.claude,
         "cwd": repo.to_str().unwrap(),
         "source": "startup",
         "prompt": "continue",
@@ -213,10 +248,10 @@ fn claude_event(repo: &Path, event: &str) -> Value {
     })
 }
 
-fn agy_event(repo: &Path, event: &str) -> Value {
+fn agy_event(ids: Sessions, repo: &Path, event: &str) -> Value {
     json!({
         "hookEventName": event,
-        "conversationId": AGY_SID,
+        "conversationId": ids.agy,
         "workspacePaths": [repo.to_str().unwrap()],
         "invocationNum": 1,
         "modelName": "auto",
@@ -238,29 +273,46 @@ fn peer_ids(host: &mut Host, repo: &str) -> Vec<String> {
         .collect()
 }
 
+/// Two conversations with one session id share a mailbox wherever they share a
+/// home, so a new test takes a new pair in [`Sessions::ALL`].
+#[test]
+fn every_conversation_has_its_own_session_ids() {
+    let ids: Vec<&str> = Sessions::ALL
+        .iter()
+        .flat_map(|pair| [pair.claude, pair.agy])
+        .collect();
+    let distinct: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+    assert_eq!(
+        distinct.len(),
+        ids.len(),
+        "a session id is used twice: {ids:?}"
+    );
+}
+
 #[test]
 fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
+    let ids = Sessions::ROUND_TRIP;
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
     let repo = root.to_str().unwrap().to_owned();
     let mut claude = Host::start("claude", &root);
     let mut agy = Host::start("agy", &root);
-    let claude_peer = format!("claude:{CLAUDE_SID}");
-    let agy_peer = format!("agy:{AGY_SID}");
+    let claude_peer = ids.claude_peer();
+    let agy_peer = ids.agy_peer();
 
     // 1. Each host's SessionStart hook is the only registration.
     let (code, raw) = hook(
         &mut claude,
         &["peer-inbox"],
         &root,
-        &claude_event(&root, "SessionStart"),
+        &claude_event(ids, &root, "SessionStart"),
     );
     assert_eq!(code, 0, "claude SessionStart: {raw}");
     let (code, raw) = hook(
         &mut agy,
         &["--host=agy", "peer-inbox"],
         &root,
-        &agy_event(&root, "SessionStart"),
+        &agy_event(ids, &root, "SessionStart"),
     );
     assert_eq!(code, 0, "agy SessionStart: {raw}");
 
@@ -311,7 +363,7 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
         &mut agy,
         &["--host=agy", "peer-inbox"],
         &root,
-        &agy_event(&root, "PreInvocation"),
+        &agy_event(ids, &root, "PreInvocation"),
     );
     assert_eq!(code, 0, "agy PreInvocation: {shown}");
     assert!(
@@ -329,7 +381,7 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
         &mut agy,
         &["--host=agy", "peer-inbox"],
         &root,
-        &agy_event(&root, "PostInvocation"),
+        &agy_event(ids, &root, "PostInvocation"),
     );
     assert!(!again.contains("e2e-ask-7731"), "delivered twice: {again}");
 
@@ -358,7 +410,7 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
         &mut claude,
         &["peer-inbox"],
         &root,
-        &claude_event(&root, "UserPromptSubmit"),
+        &claude_event(ids, &root, "UserPromptSubmit"),
     );
     assert_eq!(code, 0, "claude UserPromptSubmit: {shown}");
     assert!(
@@ -385,19 +437,19 @@ fn git_out(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn both_sessions_started(claude: &mut Host, agy: &mut Host, root: &Path) {
+fn both_sessions_started(ids: Sessions, claude: &mut Host, agy: &mut Host, root: &Path) {
     let (code, raw) = hook(
         claude,
         &["peer-inbox"],
         root,
-        &claude_event(root, "SessionStart"),
+        &claude_event(ids, root, "SessionStart"),
     );
     assert_eq!(code, 0, "claude SessionStart: {raw}");
     let (code, raw) = hook(
         agy,
         &["--host=agy", "peer-inbox"],
         root,
-        &agy_event(root, "SessionStart"),
+        &agy_event(ids, root, "SessionStart"),
     );
     assert_eq!(code, 0, "agy SessionStart: {raw}");
 }
@@ -406,17 +458,18 @@ fn both_sessions_started(claude: &mut Host, agy: &mut Host, root: &Path) {
 /// it and reports back; only a verified result from the addressee counts.
 #[test]
 fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
+    let ids = Sessions::HANDOFF;
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
     let repo = root.to_str().unwrap().to_owned();
     let mut claude = Host::start("claude", &root);
     let mut agy = Host::start("agy", &root);
-    let claude_peer = format!("claude:{CLAUDE_SID}");
-    let agy_peer = format!("agy:{AGY_SID}");
+    let claude_peer = ids.claude_peer();
+    let agy_peer = ids.agy_peer();
     std::fs::write(root.join("parser.rs"), "fn parse() {}\n").unwrap();
     git_out(&root, &["add", "parser.rs"]);
     git_out(&root, &["commit", "-q", "-m", "parser"]);
-    both_sessions_started(&mut claude, &mut agy, &root);
+    both_sessions_started(ids, &mut claude, &mut agy, &root);
 
     // Claude's work in progress: a tracked edit and a new file, uncommitted.
     std::fs::write(root.join("parser.rs"), "fn parse() { split(); }\n").unwrap();
@@ -464,7 +517,7 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
         &mut agy,
         &["--host=agy", "peer-inbox"],
         &root,
-        &agy_event(&root, "PreInvocation"),
+        &agy_event(ids, &root, "PreInvocation"),
     );
     assert_eq!(code, 0, "agy PreInvocation: {shown}");
     assert!(
@@ -552,7 +605,7 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
         &mut claude,
         &["peer-inbox"],
         &root,
-        &claude_event(&root, "UserPromptSubmit"),
+        &claude_event(ids, &root, "UserPromptSubmit"),
     );
     assert_eq!(code, 0, "claude UserPromptSubmit: {shown}");
     assert!(
@@ -565,14 +618,15 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
 /// claim is recorded as read by the agy peer, not by a Claude reader id.
 #[test]
 fn receipts_name_the_antigravity_reader_after_a_stop_claim_and_provider_fanout_skips_the_sender() {
+    let ids = Sessions::RECEIPTS;
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
     let repo = root.to_str().unwrap().to_owned();
     let mut claude = Host::start("claude", &root);
     let mut agy = Host::start("agy", &root);
-    let claude_peer = format!("claude:{CLAUDE_SID}");
-    let agy_peer = format!("agy:{AGY_SID}");
-    both_sessions_started(&mut claude, &mut agy, &root);
+    let claude_peer = ids.claude_peer();
+    let agy_peer = ids.agy_peer();
+    both_sessions_started(ids, &mut claude, &mut agy, &root);
 
     let (code, sent, raw) = call(
         &mut claude,
@@ -598,7 +652,7 @@ fn receipts_name_the_antigravity_reader_after_a_stop_claim_and_provider_fanout_s
         .to_owned();
 
     // Antigravity finishes a turn; its Stop hook claims the message.
-    let mut stop = agy_event(&root, "Stop");
+    let mut stop = agy_event(ids, &root, "Stop");
     stop["terminationReason"] = json!("NO_TOOL_CALL");
     let (code, out) = hook(&mut agy, &["--host=agy", "stop-or-notify"], &root, &stop);
     assert_eq!(code, 0, "agy Stop: {out}");
@@ -618,7 +672,7 @@ fn receipts_name_the_antigravity_reader_after_a_stop_claim_and_provider_fanout_s
         "receipt does not name the agy reader: {raw}"
     );
     assert!(
-        !raw.contains(&format!("claude:{AGY_SID}")),
+        !raw.contains(&format!("claude:{}", ids.agy)),
         "agy claim recorded under a claude reader id: {raw}"
     );
     let _ = st;
