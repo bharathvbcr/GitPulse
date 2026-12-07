@@ -31,10 +31,22 @@ pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
 /// storage cleaner exists to avoid, aimed at ourselves -- a check that never
 /// ran must not report the same result as a check that ran and failed. Every
 /// assertion is unchanged; only the failure count is now truthful.
+///
+/// The module's own locks get the same treatment for the same reason. Some
+/// tests panic under one on purpose, and the product takes a poisoned hygiene
+/// lock by design, so the poison a test leaves behind says nothing about the
+/// next test. Left in place it failed whichever test next held one of them
+/// with `lock().unwrap()`, and which test that was depended on which thread
+/// won this lock.
 pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
-    TEST_LOCK
+    let guard = TEST_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    EXECUTION.clear_poison();
+    PREPARATION.clear_poison();
+    INVENTORY.clear_poison();
+    plans().clear_poison();
+    guard
 }
 
 fn fixture() -> (tempfile::TempDir, PathBuf) {
