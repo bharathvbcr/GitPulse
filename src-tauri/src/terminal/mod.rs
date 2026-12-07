@@ -10829,23 +10829,31 @@ mod tests {
         let state = TerminalSessions::default();
         let (held, release) = std::sync::mpsc::channel::<()>();
         let (taken, wait_taken) = std::sync::mpsc::channel::<()>();
+        // The holder keeps the ledger until this test lets go of `held`, and
+        // says which way it ended. A spawn that waited on the ledger could
+        // return only after the holder had given up by itself, so "let go by
+        // the test" is the claim whole: spawn came back while the ledger was
+        // still held. How long a spawn takes on a busy host is no part of it
+        // (the one-second bound this replaces failed at 1.76 s on the 8-thread
+        // Linux run with the ledger held throughout).
         let holder = thread::spawn(move || {
             let _guard = crate::ledger::registry()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             taken.send(()).unwrap();
-            let _ = release.recv_timeout(Duration::from_secs(3));
+            matches!(
+                release.recv_timeout(Duration::from_secs(30)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            )
         });
         wait_taken.recv().unwrap();
-        let started = Instant::now();
         let spawned = spawn_script(&state, dir.path(), "read finish".into());
-        let took = started.elapsed();
         drop(held);
-        holder.join().unwrap();
+        let still_held_when_spawn_returned = holder.join().unwrap();
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
         assert!(
-            took < Duration::from_secs(1),
-            "spawn waited on the ledger: {took:?}"
+            still_held_when_spawn_returned,
+            "spawn waited on the ledger: it returned only after the holder gave the ledger up"
         );
     }
 
