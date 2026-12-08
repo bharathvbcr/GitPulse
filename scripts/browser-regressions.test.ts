@@ -209,8 +209,12 @@ describe("failure reporting a CI reader can see", () => {
     expect(gate).toContain('env: nativeRunnerEnv(path.join(profile, "webview-profile"))');
     const runner = readFileSync(path.join(here, "..", "src-tauri", "examples", "webview_regressions.rs"), "utf8");
     expect(runner).toContain("locale: new Intl.NumberFormat().resolvedOptions().locale");
-    expect(runner).toContain("Some(locale) if writes_english(locale) => None");
+    expect(runner).toContain("Some(locale) if writes_english(locale) => grouping_refusal(&value, locale, engine, probe)");
     expect(runner).toContain("reported its host without a locale");
+    // An English tag is not enough (en-IN groups in lakhs): the page writes a number and the runner reads it.
+    expect(runner).toContain("grouped: new Intl.NumberFormat().format(1234567.5)");
+    expect(runner).toContain('const ENGLISH_GROUPING: &str = "1,234,567.5";');
+    expect(runner).toContain("reported its host without a number sample");
     // `cargo test` runs an example's tests only when asked, so the refusal's
     // own tests ran nowhere until this step.
     const ci = readFileSync(path.join(here, "..", ".github", "workflows", "e2e-desktop.yml"), "utf8");

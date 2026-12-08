@@ -123,6 +123,7 @@ const HOST_PROBE: &str = r#"(() => {
     width: innerWidth,
     height: innerHeight,
     locale: new Intl.NumberFormat().resolvedOptions().locale,
+    grouped: new Intl.NumberFormat().format(1234567.5),
   }));
   if (document.readyState === "complete") requestAnimationFrame(report);
   else addEventListener("load", () => requestAnimationFrame(report), { once: true });
@@ -180,7 +181,7 @@ fn host_refusal(probe: &str, engine: &str) -> Option<String> {
         }
     }
     match value.get("locale").and_then(serde_json::Value::as_str) {
-        Some(locale) if writes_english(locale) => None,
+        Some(locale) if writes_english(locale) => grouping_refusal(&value, locale, engine, probe),
         Some(locale) => Some(format!(
             "{engine} formats and sorts text in {locale}, and the checks are written for English: a count they expect as \"4,740\" reads \"4740\" \
              in the C or POSIX locale, and names sort by code point. Run the pages through scripts/browser-regressions.mjs, which starts this runner \
@@ -197,6 +198,32 @@ fn writes_english(locale: &str) -> bool {
     let tag = locale.to_ascii_lowercase();
     let mut parts = tag.split('-');
     parts.next() == Some("en") && !parts.any(|part| part == "posix")
+}
+
+/// How the checks expect 1234567.5 to be written. An English tag is not
+/// enough on its own: en-IN groups in lakhs (12,34,567.5) and a numbering
+/// extension changes the digits. So the page writes the number and the runner
+/// reads what came out.
+const ENGLISH_GROUPING: &str = "1,234,567.5";
+
+/// Why the engine's number formatting rules out the checks, or `None` when it
+/// writes numbers as they expect. A probe without the sample is refused.
+fn grouping_refusal(
+    value: &serde_json::Value,
+    locale: &str,
+    engine: &str,
+    probe: &str,
+) -> Option<String> {
+    match value.get("grouped").and_then(serde_json::Value::as_str) {
+        Some(ENGLISH_GROUPING) => None,
+        Some(other) => Some(format!(
+            "{engine} writes 1234567.5 as \"{other}\" in {locale}, and the checks are written for \"{ENGLISH_GROUPING}\". \
+             Run the pages through scripts/browser-regressions.mjs, which starts this runner under en_US.UTF-8 on Linux."
+        )),
+        None => Some(format!(
+            "{engine} reported its host without a number sample: {probe}"
+        )),
+    }
 }
 
 fn engine_label() -> &'static str {
@@ -434,14 +461,14 @@ mod tests {
     fn a_full_viewport_with_motion_on_runs() {
         assert_eq!(
             host_refusal(
-                r#"{"kind":"gp-host-probe","reduce":false,"width":1400,"height":1000,"locale":"en-US"}"#,
+                r#"{"kind":"gp-host-probe","reduce":false,"width":1400,"height":1000,"locale":"en-US","grouped":"1,234,567.5"}"#,
                 "WebView2"
             ),
             None
         );
         assert_eq!(
             host_refusal(
-                r#"{"kind":"gp-host-probe","reduce":false,"width":1400.4,"height":999.6,"locale":"en-US"}"#,
+                r#"{"kind":"gp-host-probe","reduce":false,"width":1400.4,"height":999.6,"locale":"en-US","grouped":"1,234,567.5"}"#,
                 "WebView2"
             ),
             None
@@ -474,10 +501,33 @@ mod tests {
     fn any_english_locale_runs() {
         for locale in ["en", "en-US", "en-GB", "en-IN"] {
             let probe = format!(
-                r#"{{"kind":"gp-host-probe","reduce":false,"width":1400,"height":1000,"locale":"{locale}"}}"#
+                r#"{{"kind":"gp-host-probe","reduce":false,"width":1400,"height":1000,"locale":"{locale}","grouped":"1,234,567.5"}}"#
             );
             assert_eq!(host_refusal(&probe, "WebKitGTK"), None, "{locale}");
         }
+    }
+
+    #[test]
+    fn an_english_locale_that_writes_numbers_differently_is_refused() {
+        let why = host_refusal(
+            r#"{"kind":"gp-host-probe","reduce":false,"width":1400,"height":1000,"locale":"en-IN","grouped":"12,34,567.5"}"#,
+            "WebKitGTK",
+        )
+        .unwrap();
+        assert!(
+            why.contains("12,34,567.5") && why.contains("en-IN"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_probe_with_no_number_sample_is_refused_rather_than_trusted() {
+        let why = host_refusal(
+            r#"{"kind":"gp-host-probe","reduce":false,"width":1400,"height":1000,"locale":"en-US"}"#,
+            "WebKitGTK",
+        )
+        .unwrap();
+        assert!(why.contains("without a number sample"), "{why}");
     }
 
     #[test]
