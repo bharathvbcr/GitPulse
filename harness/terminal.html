@@ -1039,17 +1039,24 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // The emulator's own grid, and a font change waited to its fit. The fit lands on a later frame and the PTY
             // is told after it; on the Linux runner both came after a fixed 700 ms at 16 and 12 px, and a fit that
             // lands inside a renderer swap reads as the swap's resize. Every size used below cuts a different grid, so
-            // the font change is over when the grid has left what it was and a PTY has been told that grid. When that
-            // is not reached in time the checks run anyway and say what they saw.
+            // the font change is over when the grid has left what it was and a PTY has been told that grid. A size
+            // that never got there is a failed check of its own (fontsReached below), so a swap check over a font
+            // change that did not apply cannot pass for want of a resize.
             const gridNow = () => target.getAttribute("data-grid") ?? target.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "none";
             const fontFit = async (size) => {
               const was = gridNow();
               const mark = resizeLog.length;
               const started = performance.now();
               interfaceStore.setTerminalFontSize(size);
-              await settles(() => gridNow() !== was && resizeLog.slice(mark).some((row) => `${row.cols}x${row.rows}` === gridNow()));
+              const reached = await settles(() => gridNow() !== was && resizeLog.slice(mark).some((row) => `${row.cols}x${row.rows}` === gridNow()));
+              if (!reached) fontsMissed.push(`${size}px (grid ${was} -> ${gridNow()})`);
               await wait(200);
               return Math.round(performance.now() - started);
+            };
+            const fontsMissed = [];
+            const fontsReached = (where) => {
+              const missed = fontsMissed.splice(0);
+              check(`every font size ${where} reached its own grid and told the PTY (missed: ${missed.join(", ") || "none"})`, () => missed.length === 0);
             };
             // -- The renderer is not part of the grid: DOM and WebGL cut a cell differently unless the
             // advance is pinned, and a grid that followed the cell would tell the PTY (a full repaint)
@@ -1083,6 +1090,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 rows.push({ size, off, on: target.dataset.renderer, resizes: told.length,
                   ...(told.length ? { told: told.map((row) => `${row.id} ${row.cols}x${row.rows}`), grids: [before, between, gridNow()], fitMs } : {}) });
               }
+              fontsReached("of the renderer-swap sweep");
               check(`a renderer swap tells no PTY a new size at fonts 12-16, and the sessions on screen report their cell pin on (saw ${JSON.stringify(rows)})`,
                 () => rows.every((r) => r.off === "dom" && r.on === "webgl" && r.resizes === 0)
                   && shown().length > 0 && shown().every((el) => el.dataset.cellPin === "on"));
@@ -1123,6 +1131,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               interfaceStore.setTerminalGpu(true); await wait(400);
               rootEl.style.maxWidth = savedMax; rootEl.style.width = savedWidth;
               await fontFit(12);
+              fontsReached("of the width sweep");
               const dpr = window.devicePixelRatio || 1;
               const moved = gl.cols[gl.cols.length - 1] - gl.cols[0];
               // A held-odd -> even step: WebGL goes from an odd count n to n + 1 (even). From the odd grid the DOM
