@@ -1041,7 +1041,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // lands inside a renderer swap reads as the swap's resize. So a change is over when the session's own
             // readout shows the size and, when the grid moved, a PTY has been told the new grid. Two sizes can cut
             // the same grid (a cell that rounds to whole pixels: 13 and 14 px both cut 167x14 on the macOS runner), so
-            // a grid that has not moved 700 ms after the change counts as fitted, as main's fixed wait did. A size the
+            // a grid that has not moved 2 s after the change counts as fitted. Nothing on the page tells a fit that
+            // kept the grid from one still pending, so that is a clock, and long: main's 700 ms was the wait the Linux
+            // fits outlasted, and there every size moves the grid, so the clock costs nothing where it matters. A size the
             // session never took, or a new grid no PTY was told, is a failed check of its own (fontsReached below),
             // so a swap check over a font change that did not apply cannot pass for want of a resize.
             const gridNow = () => target.getAttribute("data-grid") ?? target.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "none";
@@ -1053,7 +1055,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               interfaceStore.setTerminalFontSize(size);
               const taken = await settles(() => sizeShown() === `${size}px`);
               const told = () => resizeLog.slice(mark).some((row) => `${row.cols}x${row.rows}` === gridNow());
-              const fitted = await settles(() => gridNow() === was ? performance.now() - started >= 700 : told());
+              const fitted = await settles(() => gridNow() === was ? performance.now() - started >= 2000 : told());
               if (!taken || !fitted) fontsMissed.push(`${size}px (readout ${sizeShown()}, grid ${was} -> ${gridNow()}${gridNow() === was ? "" : told() ? ", told" : ", not told"})`);
               await wait(200);
               return Math.round(performance.now() - started);
