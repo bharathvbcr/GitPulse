@@ -8261,13 +8261,49 @@ mod tests {
         }
     }
 
+    /// Whether planning grew no faster than linearly from half the input to
+    /// all of it. A linear planner doubles its cost and a quadratic one
+    /// quadruples it; three times splits the two with room for noise.
+    fn grows_linearly(half: Duration, full: Duration) -> bool {
+        full <= half.max(Duration::from_micros(1)) * 3
+    }
+
+    /// The least of three measurements: what planning needs, without the
+    /// preemption and cache misses that neighbouring test threads add.
+    fn least_planning_cost(command: &str) -> Duration {
+        (0..3)
+            .map(|_| planning_cost(command))
+            .min()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn linear_growth_is_told_apart_from_quadratic() {
+        let ms = Duration::from_millis;
+        assert!(grows_linearly(ms(400), ms(800)));
+        assert!(grows_linearly(ms(400), ms(1150)));
+        assert!(!grows_linearly(ms(400), ms(1600)));
+        assert!(!grows_linearly(Duration::ZERO, ms(5)));
+    }
+
+    /// Linear is the claim, so it is measured as growth (half the cap against
+    /// the cap), not as an absolute time a loaded runner can miss. The
+    /// absolute bound is the hook's own deadline: planning alone past it would
+    /// make every command at the cap a question.
     #[test]
     fn plan_of_an_eval_chain_at_the_size_cap_is_linear() {
-        let command = format!("{}ls", "eval ".repeat(MAX_COMMAND_BYTES * 95 / 100 / 5));
-        let cost = planning_cost(&command);
+        let chain = |bytes: usize| format!("{}ls", "eval ".repeat(bytes / 5));
+        let command = chain(MAX_COMMAND_BYTES * 95 / 100);
+        let half = least_planning_cost(&chain(MAX_COMMAND_BYTES * 95 / 200));
+        let full = least_planning_cost(&command);
         assert!(
-            cost < crate::test_support::coverage_relaxed(Duration::from_secs(1)),
-            "planning {} bytes of eval took {cost:?}",
+            grows_linearly(half, full),
+            "planning {} bytes of eval took {full:?}, half of them {half:?}",
+            command.len()
+        );
+        assert!(
+            full < crate::test_support::coverage_relaxed(GUARD_BUDGET),
+            "planning {} bytes of eval took {full:?}, past the hook's {GUARD_BUDGET:?}",
             command.len()
         );
     }
