@@ -1,5 +1,6 @@
 <script lang="ts">
   import { runDevmapChecks, runPanelChecks, stressDevmap } from "./devmapChecks";
+  import { stressFrameBudget } from "./frameBudget";
   import { createChecks, type CheckRow } from "./checks";
   import { onMount } from "svelte";
   import CodeGraphCanvas from "../src/lib/components/CodeGraphCanvas.svelte";
@@ -35,7 +36,7 @@
     const { results, check, stopped } = createChecks();
     try {
       const summary = suite === "stress"
-        ? await stressDevmap(next => load = next, check)
+        ? await stressDevmap(next => load = next, check, stressFrameBudget(location.search))
         : suite === "panel"
           ? await runPanelChecksInStage(check)
           : await runDevmapChecks(next => load = next, check, id => focusId = id);

@@ -71,6 +71,22 @@ export function verdictRowFloor(query = process.env.GITPULSE_HARNESS_QUERY) {
   return query && /(^|&)only=/.test(query) ? 1 : MIN_VERDICT_ROWS;
 }
 
+/** What the gate appends to every harness URL: the caller's
+ * `GITPULSE_HARNESS_QUERY`, and `render=software` when the native Linux
+ * webview is told to render without a GPU (`LIBGL_ALWAYS_SOFTWARE=1`, as on
+ * the CI runners). A page with a time budget reads it and says on its row
+ * which budget it held a frame to (harness/frameBudget.ts).
+ * @param {string} engine
+ * @param {Record<string, string | undefined>} [env]
+ * @param {string} [platform]
+ */
+export function harnessQuery(engine, env = process.env, platform = process.platform) {
+  const parts = [];
+  if (env.GITPULSE_HARNESS_QUERY) parts.push(env.GITPULSE_HARNESS_QUERY);
+  if (engine === "webview" && platform === "linux" && env.LIBGL_ALWAYS_SOFTWARE === "1") parts.push("render=software");
+  return parts.map(part => `&${part}`).join("");
+}
+
 /** A missing/partial verdict is a failure, even when Chrome exits normally.
  * @param {string} html
  * @param {number} [minRows]
@@ -576,7 +592,7 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
         ? await run(runnerBin, ["--version"], { timeout: 10_000 })
         : await run(chrome, ["--version"], { timeout: 10_000 });
     console.log(version.stdout.trim());
-    const url = `http://127.0.0.1:${address.port}/harness/${harness}.html?check=1&report=${reportPath}${process.env.GITPULSE_HARNESS_QUERY ? `&${process.env.GITPULSE_HARNESS_QUERY}` : ""}`;
+    const url = `http://127.0.0.1:${address.port}/harness/${harness}.html?check=1&report=${reportPath}${harnessQuery(engine)}`;
     /** The runner's own words, kept so an early exit can say why. */
     let stderr = "";
     if (engine === "webkit") {

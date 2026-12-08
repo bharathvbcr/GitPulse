@@ -4,10 +4,21 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, nativeRunnerBinary, nativeRunnerEnv, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
+import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 describe("browser regression gate", () => {
+  it("tells a page it renders in software only when the Linux webview has no GPU", () => {
+    const software = { LIBGL_ALWAYS_SOFTWARE: "1" };
+    expect(harnessQuery("webview", software, "linux")).toBe("&render=software");
+    expect(harnessQuery("webview", { LIBGL_ALWAYS_SOFTWARE: "0" }, "linux")).toBe("");
+    expect(harnessQuery("webview", {}, "linux")).toBe("");
+    expect(harnessQuery("webview", software, "win32")).toBe("");
+    expect(harnessQuery("chrome", software, "linux")).toBe("");
+    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "only=stress" }, "linux")).toBe("&only=stress&render=software");
+    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "theme=light" }, "darwin")).toBe("&theme=light");
+  });
+
   it("keeps the native WebKit entrypoint aligned with every supported harness", () => {
     const native = readFileSync(new URL("./webkit-regressions.swift", import.meta.url), "utf8");
     const paths = [...native.matchAll(/"\/harness\/([^"/]+)\.html"/g)].map(match => match[1]);
