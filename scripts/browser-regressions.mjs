@@ -85,7 +85,10 @@ export function harnessQuery(engine, env = process.env, platform = process.platf
   // dropped, so it can neither claim nor hide software rendering. The page
   // reads it with URLSearchParams, which decodes keys (`%72ender` is
   // `render`), so the same parser decides what is dropped.
-  const parts = (env.GITPULSE_HARNESS_QUERY ?? "").split("&").filter(part => part && !new URLSearchParams(part).has("render"));
+  // A URL parser drops ASCII tabs and newlines before it reads anything (`ren\tder` arrives as `render`), so
+  // they go first here too.
+  const query = (env.GITPULSE_HARNESS_QUERY ?? "").replace(/[\t\n\r]/g, "");
+  const parts = query.split("&").filter(part => part && !new URLSearchParams(part).has("render"));
   if (engine === "webview" && platform === "linux" && env.LIBGL_ALWAYS_SOFTWARE === "1") parts.push("render=software");
   return parts.map(part => `&${part}`).join("");
 }

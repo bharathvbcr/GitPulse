@@ -24,6 +24,8 @@ describe("browser regression gate", () => {
     // Percent-encoded keys decode to `render` on the page, so they are dropped too.
     expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "%72ender=software&theme=light" }, "linux")).toBe("&theme=light");
     expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "%72ender=gpu" }, "linux")).toBe("&render=software");
+    // The URL parser strips tabs and newlines, so a key split by one is still `render` on the page.
+    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "ren\tder=software&theme=li\nght" }, "linux")).toBe("&theme=light");
   });
 
   it("keeps the native WebKit entrypoint aligned with every supported harness", () => {
