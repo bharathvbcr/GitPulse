@@ -1137,6 +1137,39 @@ mod tests {
         Mutex::new(VerifyCache::new(VERIFY_TTL, VERIFY_CAPACITY))
     }
 
+    /// What differs between two readings of the signing fingerprint, for a
+    /// cache hit that did not happen to name the file that moved under it.
+    #[cfg(unix)]
+    fn moved(before: &Option<SigningFingerprint>, repo: &Path) -> String {
+        let (Some(before), Some(after)) = (before, signing_fingerprint(repo)) else {
+            return "the fingerprint could not be read".into();
+        };
+        let mut moved: Vec<String> = after
+            .files
+            .iter()
+            .filter(|entry| !before.files.contains(entry))
+            .map(|(path, identity)| format!("{} is now {identity:?}", path.display()))
+            .collect();
+        moved.extend(
+            before
+                .files
+                .iter()
+                .filter(|(path, _)| !after.files.iter().any(|(other, _)| other == path))
+                .map(|(path, _)| format!("{} is no longer read", path.display())),
+        );
+        if before.gnupg_home != after.gnupg_home {
+            moved.push(format!(
+                "GNUPGHOME was {:?} and is now {:?}",
+                before.gnupg_home, after.gnupg_home
+            ));
+        }
+        if moved.is_empty() {
+            "nothing the fixed fingerprint names".into()
+        } else {
+            moved.join("; ")
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn selecting_a_signed_commit_again_runs_the_verifier_zero_more_times() {
@@ -1145,8 +1178,15 @@ mod tests {
         let path = repo.path().to_str().unwrap();
         let (stub, script) = counting_verifier("exit 2");
         use_verifier(repo.path(), &script);
+        // The signing fingerprint reads `HOME` and `GNUPGHOME` and stamps the
+        // user's gitconfig and keyring, and other tests rebind the first two
+        // and rewrite the third under this lock (one of them in this module).
+        // A hit is only owed while none of that moves, so the lock is held
+        // across the selects that must hit.
+        let _serial = crate::test_support::env::env_serial();
         let cache = fresh_cache();
         let t0 = Instant::now();
+        let fingerprint = signing_fingerprint(repo.path());
 
         let first = verify_commit_signature_with(&cache, t0, path, &oid).unwrap();
         let after_first = verifier_spawns(&stub);
@@ -1159,7 +1199,8 @@ mod tests {
         assert_eq!(
             verifier_spawns(&stub),
             after_first,
-            "the second select hit the cache"
+            "the second select hit the cache (moved since the first: {})",
+            moved(&fingerprint, repo.path())
         );
 
         // Past the TTL on the injected clock, with nothing else changed.
@@ -1260,8 +1301,15 @@ mod tests {
                 signers.to_str().unwrap(),
             ],
         );
+        // The signing fingerprint reads `HOME` and `GNUPGHOME` and stamps the
+        // user's gitconfig and keyring, and other tests rebind the first two
+        // and rewrite the third under this lock (one of them in this module).
+        // A hit is only owed while none of that moves, so the lock is held
+        // across the selects that must hit.
+        let _serial = crate::test_support::env::env_serial();
         let cache = fresh_cache();
         let t0 = Instant::now();
+        let fingerprint = signing_fingerprint(repo.path());
 
         verify_commit_signature_with(&cache, t0, path, &oid).unwrap();
         let first = verifier_spawns(&stub);
@@ -1270,7 +1318,8 @@ mod tests {
         assert_eq!(
             verifier_spawns(&stub),
             first,
-            "unchanged trust file: cache hit"
+            "unchanged trust file: cache hit (moved since the first: {})",
+            moved(&fingerprint, repo.path())
         );
 
         std::fs::write(
@@ -1851,8 +1900,15 @@ mod tests {
                 signers.to_str().unwrap(),
             ],
         );
+        // The signing fingerprint reads `HOME` and `GNUPGHOME` and stamps the
+        // user's gitconfig and keyring, and other tests rebind the first two
+        // and rewrite the third under this lock (one of them in this module).
+        // A hit is only owed while none of that moves, so the lock is held
+        // across the selects that must hit.
+        let _serial = crate::test_support::env::env_serial();
         let cache = fresh_cache();
         let now = Instant::now();
+        let fingerprint = signing_fingerprint(repo.path());
         verify_commit_signature_with(&cache, now, path, &oid).unwrap();
         let first = verifier_spawns(&stub);
         let file = std::fs::File::options().write(true).open(&signers).unwrap();
@@ -1868,7 +1924,8 @@ mod tests {
         assert_eq!(
             verifier_spawns(&stub),
             first,
-            "the documented limit: an invisible in-place rewrite is a cache hit"
+            "the documented limit: an invisible in-place rewrite is a cache hit (moved since the first: {})",
+            moved(&fingerprint, repo.path())
         );
         verify_commit_signature_with(&cache, now + VERIFY_TTL, path, &oid).unwrap();
         assert!(

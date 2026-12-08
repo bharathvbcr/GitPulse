@@ -10260,14 +10260,21 @@ mod tests {
     fn a_job_that_ignores_the_hangup_is_killed_when_the_grace_ends() {
         let dir = tempfile::tempdir().unwrap();
         let state = TerminalSessions::default();
+        let ready = dir.path().join("ready");
         let spawned = spawn_script(
             &state,
             dir.path(),
             format!(
-                "set -m; (trap '' HUP; exec sleep 300) & echo $! > '{}'; wait",
-                dir.path().join("stubborn").display()
+                "set -m; (trap '' HUP; : > '{ready}'; exec sleep 300) & echo $! > '{pid}'; wait",
+                ready = ready.display(),
+                pid = dir.path().join("stubborn").display()
             ),
         );
+        // The hangup has to find the job already ignoring it. The shell writes
+        // the job's pid as soon as it has forked; a hangup sent then, before
+        // the subshell has run its `trap`, kills the job at once and the stop
+        // returns with no grace to wait out.
+        assert!(wait_until(Duration::from_secs(5), || ready.exists()));
         let pid = read_pid(&dir.path().join("stubborn"));
         let sid = leader_pid(&state, &spawned.id);
         let grace = Duration::from_millis(600);
@@ -10355,17 +10362,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = TerminalSessions::default();
         let ready = dir.path().join("ready");
+        let held = dir.path().join("held");
         let spawned = spawn_script(
             &state,
             dir.path(),
             format!(
                 "sh=$$; set -m; (trap \"kill -9 $sh; exit 0\" HUP; : > '{ready}'; while :; do sleep 0.05; done) & \
-                 (trap '' HUP; exec sleep 300) & echo $! > '{stubborn}'; wait",
+                 (trap '' HUP; : > '{held}'; exec sleep 300) & echo $! > '{stubborn}'; wait",
                 ready = ready.display(),
+                held = held.display(),
                 stubborn = dir.path().join("stubborn").display()
             ),
         );
-        assert!(wait_until(Duration::from_secs(5), || ready.exists()));
+        // Both jobs have set their traps: a close that hangs up the second one
+        // before it ignores the signal ends with no grace left to observe.
+        assert!(wait_until(Duration::from_secs(5), || ready.exists() && held.exists()));
         let stubborn = read_pid(&dir.path().join("stubborn"));
         let sid = leader_pid(&state, &spawned.id);
         let (child, master, closing) = close_handles(&state, &spawned.id);
@@ -10818,23 +10829,31 @@ mod tests {
         let state = TerminalSessions::default();
         let (held, release) = std::sync::mpsc::channel::<()>();
         let (taken, wait_taken) = std::sync::mpsc::channel::<()>();
+        // The holder keeps the ledger until this test lets go of `held`, and
+        // says which way it ended. A spawn that waited on the ledger could
+        // return only after the holder had given up by itself, so "let go by
+        // the test" is the claim whole: spawn came back while the ledger was
+        // still held. How long a spawn takes on a busy host is no part of it
+        // (the one-second bound this replaces failed at 1.76 s on the 8-thread
+        // Linux run with the ledger held throughout).
         let holder = thread::spawn(move || {
             let _guard = crate::ledger::registry()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             taken.send(()).unwrap();
-            let _ = release.recv_timeout(Duration::from_secs(3));
+            matches!(
+                release.recv_timeout(Duration::from_secs(30)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            )
         });
         wait_taken.recv().unwrap();
-        let started = Instant::now();
         let spawned = spawn_script(&state, dir.path(), "read finish".into());
-        let took = started.elapsed();
         drop(held);
-        holder.join().unwrap();
+        let still_held_when_spawn_returned = holder.join().unwrap();
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
         assert!(
-            took < Duration::from_secs(1),
-            "spawn waited on the ledger: {took:?}"
+            still_held_when_spawn_returned,
+            "spawn waited on the ledger: it returned only after the holder gave the ledger up"
         );
     }
 
@@ -10864,12 +10883,21 @@ mod tests {
     }
 
     fn init_test_repo(dir: &std::path::Path) {
-        let output = std::process::Command::new("git")
+        // Pinned like every fixture git: these tests run beside the ones that
+        // rebind GIT_DIR to prove a fixture ignores it, and a bare `git init`
+        // in that window makes its repository in the neighbour's directory.
+        let mut command = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let output = command
             .args(["init", "-b", "main"])
             .current_dir(dir)
             .output_locked()
             .expect("git init");
-        assert!(output.status.success());
+        assert!(
+            output.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         crate::test_support::trust_repo(dir);
     }
 
@@ -14053,9 +14081,16 @@ mod tests {
         init_test_repo(&repo);
         let bin = tempfile::tempdir().unwrap();
         let claude = bin.path().join("claude");
-        std::os::unix::fs::symlink("/bin/sleep", &claude).unwrap();
+        // A shell behind the name, not `sleep`: the coreutils on the newer
+        // Ubuntu runner image are one multi-call binary that refuses a name it
+        // does not know ("Security violation: Requested utility `claude` does
+        // not match executable name"), so the stand-in exited at once and the
+        // scan below found nobody (seven of nine parallel runs on main). The
+        // `:` after the sleep keeps the shell from exec-ing it away.
+        std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
         let app = tauri::test::mock_builder().build(crate::context()).unwrap();
         let state = TerminalSessions::default();
+        let (sink, output) = recording();
         let spawned = spawn_session_inner(
             app.handle(),
             &state,
@@ -14064,18 +14099,51 @@ mod tests {
             24,
             80,
             Some(claude.to_string_lossy().into_owned()),
-            Some(vec!["30".into()]),
+            Some(vec!["-c".into(), "sleep 30; :".into()]),
             None,
-            discard(),
+            sink,
             None,
         )
         .unwrap();
+        // The stand-in's pid, for the failure message only: read without the
+        // helper's `expect`, since a session that already ended is one of the
+        // answers the message exists to give.
+        let child = state
+            .test_engine
+            .lock_sessions()
+            .get(spawned.id.as_str())
+            .map(|s| s.child.clone());
+        let leader = match child {
+            Some(child) => {
+                let pid = child.lock().unwrap().process_id();
+                pid.and_then(|pid| i32::try_from(pid).ok())
+            }
+            None => None,
+        };
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut running = Vec::new();
         while running.is_empty() && std::time::Instant::now() < deadline {
             running = foreground::working_in(&repo).unwrap();
             thread::sleep(Duration::from_millis(20));
         }
+        // Read before the kill below. In the parallel suite on Linux the scan
+        // found nothing in most runs (seven of nine on main) and the message
+        // said only that; this says what the stand-in was doing instead.
+        let missed = if running.is_empty() {
+            let printed = output.lock().unwrap().concat();
+            let printed = String::from_utf8_lossy(&printed).into_owned();
+            match leader {
+                Some(pid) => format!(
+                    "pid {pid}: alive {}, ps state {:?}, working directory {:?}, wanted under {repo:?}; it printed {printed:?}",
+                    alive(pid),
+                    process_state(pid),
+                    crate::sysload::procscan::cwd_of(pid),
+                ),
+                None => format!("its session had already ended; it printed {printed:?}"),
+            }
+        } else {
+            String::new()
+        };
         let registry = tempfile::tempdir().unwrap();
         let seen = crate::insights::live_sessions::observe_with(
             Some(registry.path()),
@@ -14084,7 +14152,10 @@ mod tests {
         let facet =
             crate::insights::live_sessions::attribute(&seen, &[repo.to_string_lossy().into()]);
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
-        assert!(!running.is_empty(), "the terminal claude never started");
+        assert!(
+            !running.is_empty(),
+            "the terminal claude never started ({missed})"
+        );
         assert_eq!(facet.sessions, 0, "{facet:?}");
     }
 

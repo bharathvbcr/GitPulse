@@ -31,10 +31,22 @@ pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
 /// storage cleaner exists to avoid, aimed at ourselves -- a check that never
 /// ran must not report the same result as a check that ran and failed. Every
 /// assertion is unchanged; only the failure count is now truthful.
+///
+/// The module's own locks get the same treatment for the same reason. Some
+/// tests panic under one on purpose, and the product takes a poisoned hygiene
+/// lock by design, so the poison a test leaves behind says nothing about the
+/// next test. Left in place it failed whichever test next held one of them
+/// with `lock().unwrap()`, and which test that was depended on which thread
+/// won this lock.
 pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
-    TEST_LOCK
+    let guard = TEST_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    EXECUTION.clear_poison();
+    PREPARATION.clear_poison();
+    INVENTORY.clear_poison();
+    plans().clear_poison();
+    guard
 }
 
 fn fixture() -> (tempfile::TempDir, PathBuf) {
@@ -670,6 +682,27 @@ fn a_panic_under_any_hygiene_lock_does_not_disable_cleanup() {
     );
     plans().clear_poison();
     EXECUTION.clear_poison();
+}
+
+/// The defect: a test that panics under a hygiene lock on purpose leaves it
+/// poisoned for whichever test takes `serial()` next. The product does not
+/// care (`exclusive` and `lock_plans` take a poisoned lock), but a test that
+/// holds one with `lock().unwrap()` fails for that alone, and which test is
+/// next is a matter of which thread wins `TEST_LOCK`.
+#[test]
+fn serial_hands_each_test_the_hygiene_locks_unpoisoned() {
+    {
+        let _serial = serial();
+        poison(&EXECUTION);
+        poison(&PREPARATION);
+        poison(&INVENTORY);
+        poison(plans());
+    }
+    let _serial = serial();
+    assert!(!EXECUTION.is_poisoned(), "execution");
+    assert!(!PREPARATION.is_poisoned(), "preparation");
+    assert!(!INVENTORY.is_poisoned(), "inventory");
+    assert!(!plans().is_poisoned(), "plans");
 }
 
 /// A long-lived tool process elsewhere on the machine (five `uvx` MCP proxies

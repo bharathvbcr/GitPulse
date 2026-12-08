@@ -102,7 +102,11 @@ if (params.has("check")) {
   check("large file lists render only the first page", root.querySelectorAll("[role=option]").length === 50 && root.textContent.includes("1–50 of 125 results"));
   await waitFor(() => root.querySelector("[role=listbox]")?.hasAttribute("data-gp-fade")).catch(() => undefined);
   check("a result list that overflows fades the edge it clips, with scroll padding for the active row", /^y-/.test(root.querySelector("[role=listbox]")?.getAttribute("data-gp-fade") ?? "") && parseFloat(getComputedStyle(root.querySelector("[role=listbox]")).scrollPaddingTop) >= 16);
-  await key("PageDown"); check("PageDown reaches the next page", root.textContent.includes("51–100 of 125 results") && Boolean(option("file-050.ts")));
+  // Keys go to whatever holds the focus. This row failed in three of twelve Linux runs with the two after it,
+  // while typing (which needs no focus) went on working, so a failure says where the focus was.
+  const focusNote = () => document.activeElement === input() ? "" : ` (the focus was on ${document.activeElement ? `${document.activeElement.tagName.toLowerCase()}${document.activeElement.id ? `#${document.activeElement.id}` : ""}` : "nothing"}, not on the palette's input)`;
+  await key("PageDown");
+  { const paged = root.textContent.includes("51–100 of 125 results") && Boolean(option("file-050.ts")); check(`PageDown reaches the next page${paged ? "" : focusNote()}`, paged); }
   await key("End"); check("End highlights the final visible option", input().getAttribute("aria-activedescendant") === "palette-option-49");
   await key("PageDown"); check("last result page remains reachable", Boolean(option("file-124.ts")) && root.querySelectorAll("[role=option]").length === 25);
   await type("/file-124.ts"); check("filtering searches the entire file inventory", Boolean(option("file-124.ts")) && root.textContent.includes("1–1 of 1 results"));

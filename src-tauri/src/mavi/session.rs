@@ -252,6 +252,9 @@ pub(crate) enum Msg {
     Reconnected {
         attempt: usize,
     },
+    /// Answered on its sender once the processor has taken everything sent
+    /// before it.
+    Drained(mpsc::Sender<()>),
     /// How the process ended, and whether it exited with code 0.
     Exit((String, bool)),
 }
@@ -582,6 +585,18 @@ impl Session {
                 !self.stopped.load(std::sync::atomic::Ordering::Acquire)
                     && attempts < policy.delays.len()
                     && {
+                        // The readers hand each line to the processor, and the
+                        // processor is what files stderr in `stderr_tail`.
+                        // They have finished, but their last lines may still be
+                        // queued behind a batch it is emitting, and a refusal
+                        // ssh printed as it exited would then read as a dropped
+                        // connection. Wait until it has taken everything sent
+                        // so far. Bounded like the reader wait above, and like
+                        // it this promises nothing once the bound has passed.
+                        let (taken_tx, taken_rx) = mpsc::channel();
+                        if wait_tx.send(Msg::Drained(taken_tx)).is_ok() {
+                            let _ = taken_rx.recv_timeout(READER_DRAIN);
+                        }
                         let tail: Vec<String> = self
                             .core
                             .lock()
@@ -1338,6 +1353,9 @@ impl Session {
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
                     self.flush(&mut batch, &mut status_dirty);
                     break;
+                }
+                Some(Msg::Drained(taken)) => {
+                    let _ = taken.send(());
                 }
                 None => {}
             }
@@ -2393,6 +2411,103 @@ exit 255
                 .iter()
                 .any(|l| l["type"] == "mavi_reconnecting"),
             "permanent auth refusal must not retry"
+        );
+    }
+
+    /// A refusal reaches `stderr_tail` through the processor, like every
+    /// line. Here the processor is held emitting an earlier batch when ssh
+    /// prints "Permission denied" and exits, so the line is still queued when
+    /// the wait loop decides whether the exit was a dropped connection. It read
+    /// an empty tail, and retried a refusal that retrying cannot change.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_still_queued_behind_a_held_batch_is_not_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().join("held");
+        // Prints its refusal only once the processor is held (bounded, so a
+        // failed test leaves no loop behind).
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "echo line; i=0; while [ ! -e held ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; \
+                 echo 'Permission denied (publickey).' >&2; exit 255",
+            ])
+            .current_dir(dir.path());
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let (open, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let test_thread = std::thread::current().id();
+        let emit: Emit = Arc::new({
+            let seen = Arc::clone(&seen);
+            let held = held.clone();
+            move |name, value| {
+                seen.lock().unwrap().push((name, value));
+                // The first thing the processor emits holds it until the test
+                // opens the gate (or ends, which drops the sender).
+                if std::thread::current().id() != test_thread && !held.exists() {
+                    std::fs::write(&held, "").unwrap();
+                    let _ = gate.lock().unwrap().recv();
+                }
+            }
+        });
+        let retries = Arc::new(AtomicUsize::new(0));
+        let (retried, a_retry) = mpsc::channel::<()>();
+        let retried = Mutex::new(retried);
+        let policy = ReconnectPolicy {
+            delays: vec![Duration::from_millis(10)],
+            factory: Arc::new({
+                let root = dir.path().to_path_buf();
+                let retries = Arc::clone(&retries);
+                move |_, _| {
+                    retries.fetch_add(1, Ordering::SeqCst);
+                    let _ = retried.lock().unwrap().send(());
+                    let mut cmd = Command::new("sh");
+                    cmd.args(["-c", "exit 0"]).current_dir(&root);
+                    Ok(cmd)
+                }
+            }),
+        };
+        let session = Session::spawn_with_reconnect(
+            "ssh-refusal-queued".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+            Some(policy),
+        )
+        .unwrap();
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(10), || held.exists()),
+            "the processor never emitted the first line"
+        );
+        // Held for a third of the wait loop's own bound: long enough for a
+        // retry to start if one is coming, and it ends early when one does.
+        // Not `wait_until`: that stretches its limit under coverage and load,
+        // here to past the bound, and the wait loop is then right to stop
+        // waiting for a processor that has not answered.
+        let _ = a_retry.recv_timeout(READER_DRAIN / 3);
+        open.send(()).unwrap();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        assert_eq!(session.summary().phase, MaviPhase::Ended);
+        assert_eq!(
+            retries.load(Ordering::SeqCst),
+            0,
+            "a permanent refusal was retried"
+        );
+        assert!(
+            !lines_of(&seen.lock().unwrap())
+                .iter()
+                .any(|l| l["type"] == "mavi_reconnecting"),
+            "a permanent refusal was announced as a reconnect"
         );
     }
 

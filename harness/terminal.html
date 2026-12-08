@@ -1036,6 +1036,35 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               return rows.every((row) => row === "dom/0");
             });
             const [target] = shown();
+            // The emulator's own grid, and a font change waited to its fit. The fit lands on a later frame and the PTY
+            // is told after it; on the Linux runner both came after a fixed 700 ms at 16 and 12 px, and a fit that
+            // lands inside a renderer swap reads as the swap's resize. So a change is over when the session's own
+            // readout shows the size and, when the grid moved, a PTY has been told the new grid. Two sizes can cut
+            // the same grid (a cell that rounds to whole pixels: 13 and 14 px both cut 167x14 on the macOS runner), so
+            // a grid that has not moved 2 s after the change counts as fitted. Nothing on the page tells a fit that
+            // kept the grid from one still pending, so that is a clock, and long: main's 700 ms was the wait the Linux
+            // fits outlasted, and there every size moves the grid, so the clock costs nothing where it matters. A size the
+            // session never took, or a new grid no PTY was told, is a failed check of its own (fontsReached below),
+            // so a swap check over a font change that did not apply cannot pass for want of a resize.
+            const gridNow = () => target.getAttribute("data-grid") ?? target.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "none";
+            const sizeShown = () => button("Reset terminal text size")?.textContent ?? "none";
+            const fontFit = async (size) => {
+              const was = gridNow();
+              const mark = resizeLog.length;
+              const started = performance.now();
+              interfaceStore.setTerminalFontSize(size);
+              const taken = await settles(() => sizeShown() === `${size}px`);
+              const told = () => resizeLog.slice(mark).some((row) => `${row.cols}x${row.rows}` === gridNow());
+              const fitted = await settles(() => gridNow() === was ? performance.now() - started >= 2000 : told());
+              if (!taken || !fitted) fontsMissed.push(`${size}px (readout ${sizeShown()}, grid ${was} -> ${gridNow()}${gridNow() === was ? "" : told() ? ", told" : ", not told"})`);
+              await wait(200);
+              return Math.round(performance.now() - started);
+            };
+            const fontsMissed = [];
+            const fontsReached = (where) => {
+              const missed = fontsMissed.splice(0);
+              check(`every font size ${where} was taken by the session, and any new grid it cut was told to the PTY (missed: ${missed.join(", ") || "none"})`, () => missed.length === 0);
+            };
             // -- The renderer is not part of the grid: DOM and WebGL cut a cell differently unless the
             // advance is pinned, and a grid that followed the cell would tell the PTY (a full repaint)
             // on every swap.
@@ -1053,14 +1082,22 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // the CSS cell depends on the columns held. Verified: with `fitCell` returning the CSS cell it fails.
             {
               const rows = [];
+              // A swap that did tell a PTY says which one, what size, how long the font change before it took to fit,
+              // and what the emulator's own grid was before the swap, between the two and after: a count cannot tell a
+              // font change whose fit landed late from two renderers cutting two grids.
               for (const size of [13, 14, 15, 16, 12]) {
-                interfaceStore.setTerminalFontSize(size); await wait(700);
+                const fitMs = await fontFit(size);
                 const mark = resizeLog.length;
+                const before = gridNow();
                 interfaceStore.setTerminalGpu(false); await wait(400);
                 const off = target.dataset.renderer;
+                const between = gridNow();
                 interfaceStore.setTerminalGpu(true); await wait(400);
-                rows.push({ size, off, on: target.dataset.renderer, resizes: resizeLog.slice(mark).length });
+                const told = resizeLog.slice(mark);
+                rows.push({ size, off, on: target.dataset.renderer, resizes: told.length,
+                  ...(told.length ? { told: told.map((row) => `${row.id} ${row.cols}x${row.rows}`), grids: [before, between, gridNow()], fitMs } : {}) });
               }
+              fontsReached("of the renderer-swap sweep");
               check(`a renderer swap tells no PTY a new size at fonts 12-16, and the sessions on screen report their cell pin on (saw ${JSON.stringify(rows)})`,
                 () => rows.every((r) => r.off === "dom" && r.on === "webgl" && r.resizes === 0)
                   && shown().length > 0 && shown().every((el) => el.dataset.cellPin === "on"));
@@ -1081,7 +1118,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const rootEl = document.querySelector(".h-screen");
               const savedMax = rootEl.style.maxWidth, savedWidth = rootEl.style.width;
               const gridCols = () => Number((target.getAttribute("data-grid") ?? target.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "0x0").split("x")[0]);
-              interfaceStore.setTerminalFontSize(16); await wait(700);
+              await fontFit(16);
               const natural = Math.floor(rootEl.getBoundingClientRect().width);
               const base = natural - 40;
               const steps = 22;
@@ -1100,7 +1137,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const dom = await sweep("dom");
               interfaceStore.setTerminalGpu(true); await wait(400);
               rootEl.style.maxWidth = savedMax; rootEl.style.width = savedWidth;
-              interfaceStore.setTerminalFontSize(12); await wait(700);
+              await fontFit(12);
+              fontsReached("of the width sweep");
               const dpr = window.devicePixelRatio || 1;
               const moved = gl.cols[gl.cols.length - 1] - gl.cols[0];
               // A held-odd -> even step: WebGL goes from an odd count n to n + 1 (even). From the odd grid the DOM

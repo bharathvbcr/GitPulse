@@ -4,10 +4,30 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, nativeRunnerBinary, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
+import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 describe("browser regression gate", () => {
+  it("tells a page it renders in software only when the Linux webview has no GPU", () => {
+    const software = { LIBGL_ALWAYS_SOFTWARE: "1" };
+    expect(harnessQuery("webview", software, "linux")).toBe("&render=software");
+    expect(harnessQuery("webview", { LIBGL_ALWAYS_SOFTWARE: "0" }, "linux")).toBe("");
+    expect(harnessQuery("webview", {}, "linux")).toBe("");
+    expect(harnessQuery("webview", software, "win32")).toBe("");
+    expect(harnessQuery("chrome", software, "linux")).toBe("");
+    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "only=stress" }, "linux")).toBe("&only=stress&render=software");
+    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "theme=light" }, "darwin")).toBe("&theme=light");
+    // A caller's own render value never reaches the page: only the gate's detection does.
+    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "render=software&theme=light" }, "linux")).toBe("&theme=light");
+    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "render=gpu" }, "linux")).toBe("&render=software");
+    expect(harnessQuery("webview", { GITPULSE_HARNESS_QUERY: "only=stress&render" }, "linux")).toBe("&only=stress");
+    // Percent-encoded keys decode to `render` on the page, so they are dropped too.
+    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "%72ender=software&theme=light" }, "linux")).toBe("&theme=light");
+    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "%72ender=gpu" }, "linux")).toBe("&render=software");
+    // The URL parser strips tabs and newlines, so a key split by one is still `render` on the page.
+    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "ren\tder=software&theme=li\nght" }, "linux")).toBe("&theme=light");
+  });
+
   it("keeps the native WebKit entrypoint aligned with every supported harness", () => {
     const native = readFileSync(new URL("./webkit-regressions.swift", import.meta.url), "utf8");
     const paths = [...native.matchAll(/"\/harness\/([^"/]+)\.html"/g)].map(match => match[1]);
@@ -175,6 +195,38 @@ describe("failure reporting a CI reader can see", () => {
     expect(screen).toBeGreaterThan(-1);
     expect(animation).toBeLessThan(native);
     expect(screen).toBeLessThan(native);
+  });
+
+  // The ubuntu-22.04 image has LANG=C.UTF-8. WebKitGTK then formats and sorts
+  // in en-US-u-va-posix: 4740 reads "4740" where a check expects "4,740", and
+  // README.md sorts ahead of docs. impact, secrets, file-tree and fleet failed
+  // on that in all twelve Linux runs read on main (47830227450 the latest), and
+  // passed with nothing changed but LANG=en_US.UTF-8 (run 47847670009). The
+  // runner is started in that locale, refuses a host where it did not take,
+  // and the tests of that refusal run in CI.
+  it("runs the Linux webview in the locale the checks are written for and refuses a host without it", () => {
+    const linux = nativeRunnerEnv("/profile", { LANG: "C.UTF-8", LC_ALL: "C", PATH: "/usr/bin" }, "linux");
+    expect(linux).toEqual({ LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8", PATH: "/usr/bin", GITPULSE_WEBVIEW_PROFILE: "/profile" });
+    // WebView2 takes its locale from Windows, so the caller's variables pass through.
+    expect(nativeRunnerEnv("/profile", { LANG: "de_DE.UTF-8" }, "win32")).toEqual({ LANG: "de_DE.UTF-8", GITPULSE_WEBVIEW_PROFILE: "/profile" });
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const gate = readFileSync(path.join(here, "browser-regressions.mjs"), "utf8");
+    expect(gate).toContain('env: nativeRunnerEnv(path.join(profile, "webview-profile"))');
+    const runner = readFileSync(path.join(here, "..", "src-tauri", "examples", "webview_regressions.rs"), "utf8");
+    expect(runner).toContain("locale: new Intl.NumberFormat().resolvedOptions().locale");
+    expect(runner).toContain("Some(locale) if writes_english(locale) => grouping_refusal(&value, locale, engine, probe)");
+    expect(runner).toContain("reported its host without a locale");
+    // An English tag is not enough (en-IN groups in lakhs): the page writes a number and the runner reads it.
+    expect(runner).toContain("grouped: new Intl.NumberFormat().format(1234567.5)");
+    expect(runner).toContain('const ENGLISH_GROUPING: &str = "1,234,567.5";');
+    expect(runner).toContain("reported its host without a number sample");
+    // `cargo test` runs an example's tests only when asked, so the refusal's
+    // own tests ran nowhere until this step.
+    const ci = readFileSync(path.join(here, "..", ".github", "workflows", "e2e-desktop.yml"), "utf8");
+    const unit = ci.indexOf("- name: Native Webview Runner Unit Tests");
+    expect(unit).toBeGreaterThan(-1);
+    expect(ci.slice(unit, ci.indexOf("- name:", unit + 1))).toMatch(/cargo test [\s\S]*--example webview_regressions/);
+    expect(unit).toBeLessThan(ci.indexOf("- name: Native WebKitGTK UI Regressions (X11)"));
   });
 
   // waitFor returns quietly at its deadline, so a G5b that gave up said only

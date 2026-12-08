@@ -311,8 +311,24 @@ mod tests {
         let mut tail = [0; 4];
         reader.read_exact(&mut tail).unwrap();
         assert_eq!(&tail, b"tail");
-        wait_for_output(reader.as_raw_fd()).unwrap();
-        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        // The hangup reaches the reader when the last copy of the write end
+        // closes, and a child another test is starting holds one from its fork
+        // until its exec. One bounded wait can therefore end with nothing to
+        // read yet ("Resource temporarily unavailable", one parallel run on a
+        // four-core runner): wait until the read answers, then hold it to
+        // end-of-stream as before.
+        let mut end = reader.read(&mut [0]);
+        let pending = |end: &io::Result<usize>| {
+            end.as_ref().err().map(io::Error::kind) == Some(io::ErrorKind::WouldBlock)
+        };
+        crate::test_support::wait_until(Duration::from_secs(10), || {
+            if pending(&end) {
+                wait_for_output(reader.as_raw_fd()).unwrap();
+                end = reader.read(&mut [0]);
+            }
+            !pending(&end)
+        });
+        assert_eq!(end.unwrap(), 0);
         assert_eq!(
             wait_for_output(-1).unwrap_err().raw_os_error(),
             Some(libc::EBADF)

@@ -211,8 +211,16 @@ fn a_missing_or_dead_socket_is_a_quiet_no_op() {
         Outcome::Absent
     );
 
-    // Graft quit and left its socket file behind: nobody is listening.
-    drop(std::os::unix::net::UnixListener::bind(&missing).unwrap());
+    // Graft quit and left its socket file behind: nobody is listening. Bound
+    // and closed with no process being created meanwhile: a child another test
+    // thread forks in between keeps the listener open until its exec, the
+    // connection is then accepted into its backlog, and the forward ends as an
+    // I/O failure instead of an absent Graft (one full parallel run in three
+    // on a four-core runner).
+    crate::procguard::with_inheritance_lock(|| {
+        std::os::unix::net::UnixListener::bind(&missing).map(drop)
+    })
+    .unwrap();
     assert!(missing.exists());
     assert_eq!(
         forward_one(Some(missing), &request, BUDGET),

@@ -1,6 +1,7 @@
 import { tick } from "svelte";
 import { codeGraphHitTestCount, codeGraphLayoutCount } from "../src/lib/codeintel/codeMap";
 import type { GraphVizLoad, GraphVizPayload } from "../src/lib/codeintel/types";
+import { stressFrameBudget, type FrameBudget } from "./frameBudget";
 
 /** Records one named assertion. The page passes `createChecks().check` so a
  * failed assertion is a row in the verdict; the thunk runs inside it, so a
@@ -339,7 +340,7 @@ export async function runDevmapChecks(
 }
 
 /** Measure mounted Svelte + canvas work, including actual frame completion. */
-export async function stressDevmap(setLoad: (load: GraphVizLoad) => void, check: DevmapCheck): Promise<string> {
+export async function stressDevmap(setLoad: (load: GraphVizLoad) => void, check: DevmapCheck, budget: FrameBudget = stressFrameBudget("")): Promise<string> {
   const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
   const results: string[] = [];
   const map = document.querySelector<HTMLElement>('.code-map');
@@ -370,7 +371,7 @@ export async function stressDevmap(setLoad: (load: GraphVizLoad) => void, check:
         samples.sort((a,b)=>a-b);
         const worst = samples[samples.length-1];
         results.push(`${shape} ${width}px: load ${Math.round(loadMs)}ms, frame max ${Math.round(worst)}ms`);
-        check(`${shape} ${width}px: load within 4 s and frames within 500 ms (load ${Math.round(loadMs)}ms, frame max ${Math.round(worst)}ms)`, () => loadMs <= 4000 && worst <= 500);
+        check(`${shape} ${width}px: load within 4 s and frames within ${budget.label} (load ${Math.round(loadMs)}ms, frame max ${Math.round(worst)}ms)`, () => loadMs <= 4000 && worst <= budget.ms);
         const groupControls = map.querySelectorAll('[data-map-group]').length;
         check(`${shape} ${width}px: community controls stay bounded (${groupControls} of at most 41)`, () => groupControls <= 41);
       }

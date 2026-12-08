@@ -137,6 +137,16 @@ jobs:
             --bin waylode --bin waylode-ptyd \
             --example webview_regressions --example e2e_seed_trust
 
+      # Which hosts the native runner refuses, and why (reduced motion, a
+      # shrunken viewport, a locale the checks are not written for), is tested
+      # inside the example, and `cargo test` runs an example's tests only when
+      # the example is named.
+      - name: Native Webview Runner Unit Tests
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --locked \
+            --features tauri/custom-protocol \
+            --example webview_regressions
+
       - name: Native GTK/WebKit Runtime Smoke (X11)
         if: ${{ !cancelled() }}
         shell: bash

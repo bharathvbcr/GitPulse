@@ -1053,7 +1053,9 @@ esac
 
     /// `git remote -v` prints the `insteadOf` rewrite, so a repo-local rewrite
     /// would hide the GitHub URL the opener trusts. This stands in front of
-    /// git and sends only `fetch origin` at the bare repository.
+    /// git and sends only `fetch origin` at the bare repository. It is written
+    /// to `dir`, a directory of its own that [`with_pr_repo`] never puts on the
+    /// process `PATH`.
     #[cfg(unix)]
     fn install_fake_git(dir: &std::path::Path, bare: &str) {
         use std::os::unix::fs::PermissionsExt;
@@ -1102,7 +1104,8 @@ shift
 exec "$real" "$@"
 "#
         .replace("__BARE__", bare);
-        let git = dir.join("bin").join("git");
+        std::fs::create_dir_all(dir).unwrap();
+        let git = dir.join("git");
         std::fs::write(&git, script).unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -1146,7 +1149,21 @@ exec "$real" "$@"
             .to_string();
         let bare_s = bare.canonicalize().unwrap();
         let bare_s = bare_s.to_str().unwrap();
-        install_fake_git(parent.path(), bare_s);
+        // The stand-in git is found through `git_cli`'s search path for this
+        // thread, never through the process `PATH`. Every thread of a
+        // `cargo test` process reads that one, and a test that runs git
+        // without the environment lock found this script there: its own
+        // `fetch origin` went to this test's bare repository, or the script
+        // was gone by the time the shell opened it.
+        let git_shim = parent.path().join("git-shim");
+        install_fake_git(&git_shim, bare_s);
+        let git_path = std::env::join_paths([
+            git_shim.as_path(),
+            parent.path().join("bin").as_path(),
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ])
+        .expect("a search path");
         crate::test_support::git_in(&repo, &["remote", "add", "origin", bare_s]);
         crate::test_support::git_in(&repo, &["push", "origin", "main"]);
         crate::test_support::git_in(&repo, &["push", "origin", "main:refs/pull/7/head"]);
@@ -1190,7 +1207,7 @@ exec "$real" "$@"
             case.oid_a, case.oid_b,
             "the fork commit must differ from main"
         );
-        body(&case);
+        crate::engine::git_cli::with_test_git_path(&git_path, || body(&case));
     }
 
     #[cfg(unix)]
@@ -1903,10 +1920,18 @@ exec "$real" "$@"
                             && argv.contains(&"add");
                         if adding && !spawned.swap(true, Ordering::SeqCst) {
                             let tx = done_tx.clone();
+                            // A new thread starts without the stand-in git
+                            // that `with_pr_repo` gave this one.
+                            let git_path = crate::engine::git_cli::current_test_git_path()
+                                .expect("with_pr_repo set the git search path");
                             scope.spawn(move || {
                                 let result =
-                                    open_pull_request_worktree(repo_s, 7, false, false, &allow_all)
-                                        .map_err(|e| error_text(&e));
+                                    crate::engine::git_cli::with_test_git_path(&git_path, || {
+                                        open_pull_request_worktree(
+                                            repo_s, 7, false, false, &allow_all,
+                                        )
+                                        .map_err(|e| error_text(&e))
+                                    });
                                 *other_ref.lock().unwrap() = Some(result);
                                 let _ = tx.send(());
                             });

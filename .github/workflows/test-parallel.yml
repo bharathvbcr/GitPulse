@@ -37,8 +37,14 @@ jobs:
     name: Rust tests, 8 threads (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     # fec1e008: macOS finished the lib suite (20 min) and was cancelled at
-    # 40 min in tests/terminal_ipc_latency.rs.
-    timeout-minutes: 60
+    # 40 min in tests/terminal_ipc_latency.rs. Since then the macOS leg has
+    # needed more than 60: on 2026-12-07 (run 47947518184) its build took 43
+    # minutes and the lib suite was cut off 16 minutes in, and ci.yml documents
+    # 51-101 minutes for the same build from a cold cache. A leg cancelled at
+    # its limit reports no verdict at all, so it gets ci.yml's 180 (about 110
+    # minutes on 2026-12-08, run 47968452540). Linux keeps 60: it finishes in
+    # about 30, and a hung Linux leg should not hold a runner for three hours.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 180 || 60 }}
     strategy:
       fail-fast: false
       matrix:

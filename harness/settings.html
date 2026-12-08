@@ -481,7 +481,7 @@
         const crashes = [];
         window.addEventListener("error", (e) => crashes.push(e.message));
         window.addEventListener("unhandledrejection", (e) => crashes.push(String(e.reason)));
-        const check = (name, pass) => results.push({ name, pass: Boolean(pass) });
+        const check = (name, pass, detail) => results.push(detail === undefined ? { name, pass: Boolean(pass) } : { name, pass: Boolean(pass), detail: String(detail) });
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         const until = async (test, ms = 3000) => {
           for (let waited = 0; waited < ms; waited += 25) {
@@ -516,9 +516,17 @@
           input.dispatchEvent(new Event("input", { bubbles: true }));
           await wait(60);
         };
+        const dialogBody = () => document.querySelector("[data-dialog-body]");
+        // A close is over when the dialog has left the page, not after a fixed
+        // time. Its exit is an animation that ends on a frame; a reopen that
+        // arrives before that frame takes the exit back on the same instance,
+        // so no card mounts again and nothing it reads on mount is read again.
+        // WebKitGTK on the Linux runner draws its frames in software and a
+        // fixed 360 ms was not enough there in any run.
         const open = async (next) => {
           window.__gpSetOpen(next);
-          await wait(next ? 120 : 360);
+          await until(() => Boolean(dialogBody()) === next);
+          if (next) await wait(120);
         };
         const heading = (scope, text) =>
           [...scope.querySelectorAll("h3")].some((h) => h.textContent.trim() === text);
@@ -660,7 +668,7 @@
             account: { name: "main", workspace: "wrkspc_01Harness", source: "default" },
             account_error: null,
           });
-          check("a registry account is named with its workspace", await until(() => modelText().includes("Using Anthropic account main") && modelText().includes("wrkspc_01Harness")));
+          check("a registry account is named with its workspace", await until(() => modelText().includes("Using Anthropic account main") && modelText().includes("wrkspc_01Harness")), `the card reads: ${modelText().slice(0, 240)}`);
           check("a registry account hides the key field", !keyInput());
           check("a key saved beside a registry account is called unused and removable", Boolean(document.querySelector('[data-testid="manvi-claude-unused-key"] button')));
           await remountWith({ key_saved: false, account: null, account_error: "`anthropic-account` is not on PATH" });
@@ -938,10 +946,13 @@
           check("a long page puts a bar of group pills above its scroller", pills().length >= 5
             && pillBar().dataset.settingsGroups === "agents" && !body().contains(pillBar()));
           // The scroller keeps its offset across pages, and earlier checks left Agents scrolled.
+          // The current pill follows a scroll on the next frame, so each of the
+          // scroll checks below waits for the pill it expects rather than for a
+          // fixed time, and says which pill was current when it gave up.
+          const pillState = () => `current pill: ${currentPill()?.textContent.trim() ?? "none"}; scrollTop ${Math.round(body().scrollTop)} of ${body().scrollHeight - body().clientHeight}`;
           body().dispatchEvent(new WheelEvent("wheel", { deltaY: -1 }));
           body().scrollTop = 0;
-          await wait(120);
-          check("at the top of the page the first pill is current", currentPill()?.textContent.includes("Agent defaults"));
+          check("at the top of the page the first pill is current", await until(() => currentPill()?.textContent.includes("Agent defaults")), pillState());
           check("the pills read in page order", pills()[0]?.textContent.includes("Agent defaults") && pills().at(-1)?.textContent.includes("DevMap and Manvi"));
           check("a pill's hover text lists the settings in its group", pill("Host load")?.title.includes("• Host load: swap used"));
           check("a rail tab's hover text lists the page's groups and settings", tab("graph").title.includes("Authors: Author avatars, GitHub profile pictures"));
@@ -958,18 +969,15 @@
           check("the bar stays in view after the jump", inView(pillBar()));
           body().dispatchEvent(new WheelEvent("wheel", { deltaY: -1 }));
           body().scrollTop = 0;
-          await wait(120);
-          check("scrolling back to the top by hand makes the first pill current", currentPill()?.textContent.includes("Agent defaults"));
+          check("scrolling back to the top by hand makes the first pill current", await until(() => currentPill()?.textContent.includes("Agent defaults")), pillState());
           const sessions = pill("Sessions and limits");
           const sessionsCard = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "agent-live-runs")?.closest(".gp-card");
           body().dispatchEvent(new WheelEvent("wheel", { deltaY: 1 }));
           body().scrollTop += sessionsCard.getBoundingClientRect().top - body().getBoundingClientRect().top;
-          await wait(120);
-          check("scrolling a group's card to the top by hand makes its pill current", currentPill() === sessions);
+          check("scrolling a group's card to the top by hand makes its pill current", await until(() => currentPill() === sessions), pillState());
           body().dispatchEvent(new WheelEvent("wheel", { deltaY: 1 }));
           body().scrollTop = body().scrollHeight;
-          await wait(120);
-          check("at the end of the page the last pill is current", currentPill()?.textContent.includes("DevMap and Manvi"));
+          check("at the end of the page the last pill is current", await until(() => currentPill()?.textContent.includes("DevMap and Manvi")), pillState());
           await wait(1700);
           pill("Manvi").click();
           await wait(400);

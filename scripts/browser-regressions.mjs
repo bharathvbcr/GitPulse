@@ -71,6 +71,28 @@ export function verdictRowFloor(query = process.env.GITPULSE_HARNESS_QUERY) {
   return query && /(^|&)only=/.test(query) ? 1 : MIN_VERDICT_ROWS;
 }
 
+/** What the gate appends to every harness URL: the caller's
+ * `GITPULSE_HARNESS_QUERY`, and `render=software` when the native Linux
+ * webview is told to render without a GPU (`LIBGL_ALWAYS_SOFTWARE=1`, as on
+ * the CI runners). A page with a time budget reads it and says on its row
+ * which budget it held a frame to (harness/frameBudget.ts).
+ * @param {string} engine
+ * @param {Record<string, string | undefined>} [env]
+ * @param {string} [platform]
+ */
+export function harnessQuery(engine, env = process.env, platform = process.platform) {
+  // Only the gate says how a page renders: a `render` the caller passed is
+  // dropped, so it can neither claim nor hide software rendering. The page
+  // reads it with URLSearchParams, which decodes keys (`%72ender` is
+  // `render`), so the same parser decides what is dropped.
+  // A URL parser drops ASCII tabs and newlines before it reads anything (`ren\tder` arrives as `render`), so
+  // they go first here too.
+  const query = (env.GITPULSE_HARNESS_QUERY ?? "").replace(/[\t\n\r]/g, "");
+  const parts = query.split("&").filter(part => part && !new URLSearchParams(part).has("render"));
+  if (engine === "webview" && platform === "linux" && env.LIBGL_ALWAYS_SOFTWARE === "1") parts.push("render=software");
+  return parts.map(part => `&${part}`).join("");
+}
+
 /** A missing/partial verdict is a failure, even when Chrome exits normally.
  * @param {string} html
  * @param {number} [minRows]
@@ -177,6 +199,32 @@ export function nativeRunnerBinary(platform = process.platform, env = process.en
     ? path.resolve(repoRoot, env.CARGO_TARGET_DIR)
     : path.join(repoRoot, "src-tauri", "target");
   return path.join(targetDir, "debug", "examples", exe);
+}
+
+/** The locale the pages' checks are written in: "4,740", and `docs` sorted ahead of `README.md`. */
+export const HARNESS_LOCALE = "en_US.UTF-8";
+
+/**
+ * The environment the native runner starts in.
+ *
+ * WebKitGTK takes the locale it formats and sorts text in from the
+ * environment. The ubuntu runner image, like a bare container, has
+ * `LANG=C.UTF-8`; the engine then resolves `en-US-u-va-posix`, a count reads
+ * "4740" and names sort by code point, and the impact, secrets, file-tree and
+ * fleet pages failed on that in every Linux run on main. So on Linux the
+ * runner is started under {@link HARNESS_LOCALE}, whatever the caller's shell
+ * has; the runner refuses a host where that did not take
+ * (`host_refusal` in examples/webview_regressions.rs). WebView2 takes its
+ * locale from Windows, not from these variables, so nothing is set there.
+ *
+ * @param {string} profileDir
+ * @param {Record<string, string | undefined>} [env]
+ * @param {NodeJS.Platform} [platform]
+ * @returns {Record<string, string | undefined>}
+ */
+export function nativeRunnerEnv(profileDir, env = process.env, platform = process.platform) {
+  const locale = platform === "linux" ? { LANG: HARNESS_LOCALE, LC_ALL: HARNESS_LOCALE } : {};
+  return { ...env, ...locale, GITPULSE_WEBVIEW_PROFILE: profileDir };
 }
 
 /**
@@ -550,7 +598,7 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
         ? await run(runnerBin, ["--version"], { timeout: 10_000 })
         : await run(chrome, ["--version"], { timeout: 10_000 });
     console.log(version.stdout.trim());
-    const url = `http://127.0.0.1:${address.port}/harness/${harness}.html?check=1&report=${reportPath}${process.env.GITPULSE_HARNESS_QUERY ? `&${process.env.GITPULSE_HARNESS_QUERY}` : ""}`;
+    const url = `http://127.0.0.1:${address.port}/harness/${harness}.html?check=1&report=${reportPath}${harnessQuery(engine)}`;
     /** The runner's own words, kept so an early exit can say why. */
     let stderr = "";
     if (engine === "webkit") {
@@ -562,7 +610,7 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
       browser = spawn(runnerBin, [url, String(seconds + 5)], {
         stdio: ["ignore", "ignore", "pipe"],
         detached: process.platform !== "win32",
-        env: { ...process.env, GITPULSE_WEBVIEW_PROFILE: path.join(profile, "webview-profile") },
+        env: nativeRunnerEnv(path.join(profile, "webview-profile")),
       });
       browser.stderr?.on("data", chunk => { stderr = (stderr + chunk).slice(-STDERR_KEPT); });
     } else {
