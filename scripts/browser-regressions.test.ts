@@ -17,6 +17,10 @@ describe("browser regression gate", () => {
     expect(harnessQuery("chrome", software, "linux")).toBe("");
     expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "only=stress" }, "linux")).toBe("&only=stress&render=software");
     expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "theme=light" }, "darwin")).toBe("&theme=light");
+    // A caller's own render value never reaches the page: only the gate's detection does.
+    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "render=software&theme=light" }, "linux")).toBe("&theme=light");
+    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "render=gpu" }, "linux")).toBe("&render=software");
+    expect(harnessQuery("webview", { GITPULSE_HARNESS_QUERY: "only=stress&render" }, "linux")).toBe("&only=stress");
   });
 
   it("keeps the native WebKit entrypoint aligned with every supported harness", () => {
