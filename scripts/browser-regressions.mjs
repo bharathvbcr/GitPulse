@@ -82,8 +82,10 @@ export function verdictRowFloor(query = process.env.GITPULSE_HARNESS_QUERY) {
  */
 export function harnessQuery(engine, env = process.env, platform = process.platform) {
   // Only the gate says how a page renders: a `render` the caller passed is
-  // dropped, so it can neither claim nor hide software rendering.
-  const parts = (env.GITPULSE_HARNESS_QUERY ?? "").split("&").filter(part => part && !/^render(=|$)/.test(part));
+  // dropped, so it can neither claim nor hide software rendering. The page
+  // reads it with URLSearchParams, which decodes keys (`%72ender` is
+  // `render`), so the same parser decides what is dropped.
+  const parts = (env.GITPULSE_HARNESS_QUERY ?? "").split("&").filter(part => part && !new URLSearchParams(part).has("render"));
   if (engine === "webview" && platform === "linux" && env.LIBGL_ALWAYS_SOFTWARE === "1") parts.push("render=software");
   return parts.map(part => `&${part}`).join("");
 }

@@ -21,6 +21,9 @@ describe("browser regression gate", () => {
     expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "render=software&theme=light" }, "linux")).toBe("&theme=light");
     expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "render=gpu" }, "linux")).toBe("&render=software");
     expect(harnessQuery("webview", { GITPULSE_HARNESS_QUERY: "only=stress&render" }, "linux")).toBe("&only=stress");
+    // Percent-encoded keys decode to `render` on the page, so they are dropped too.
+    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "%72ender=software&theme=light" }, "linux")).toBe("&theme=light");
+    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "%72ender=gpu" }, "linux")).toBe("&render=software");
   });
 
   it("keeps the native WebKit entrypoint aligned with every supported harness", () => {
