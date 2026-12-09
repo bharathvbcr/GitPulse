@@ -428,9 +428,9 @@
           onclick={() => copySha(selectedCommit.id)}
           class="font-mono text-xs font-semibold text-accent hover:underline flex items-center gap-1 group/sha"
           title="Click to copy full commit SHA ({selectedCommit.id})"
-          aria-label="Copy commit SHA"
         >
           <span>{shortHash(selectedCommit.id, 8)}</span>
+          <span class="sr-only">copy full SHA</span>
           {#if copiedSha}
             <Check size={11} class="text-ok" />
           {:else}

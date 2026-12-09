@@ -90,10 +90,6 @@
       buildQueue,
     }),
   );
-  let pillLabel = $derived.by(() => {
-    const count = terminalPill.alive > 1 ? `, ${terminalPill.alive} sessions` : "";
-    return terminalPill.summary ? `Dock, ${terminalPill.summary}${count}` : `Dock${count}`;
-  });
 
   /**
    * Keep the hover menu pinned while focus is inside the menu (e.g. typing in
@@ -205,7 +201,6 @@
       aria-pressed={$repoStore.terminalOpen}
       aria-expanded={menuOpen}
       aria-controls="terminal-pill-menu"
-      aria-label={pillLabel}
       onclick={toggleDock}
       onkeydown={onPillKeydown}
       title="Toggle the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)})"
@@ -226,6 +221,9 @@
           class="inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent/25 px-1 font-mono leading-none text-accent"
           data-testid="terminal-pill-count"
         >{terminalPill.alive}</span>
+      {/if}
+      {#if terminalPill.alive > 1}
+        <span class="sr-only">sessions</span>
       {/if}
     </button>
   </div>

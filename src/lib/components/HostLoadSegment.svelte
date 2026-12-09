@@ -45,6 +45,7 @@
     detail?: BottomBarDetail;
   } = $props();
 
+  const instanceId = $props.id();
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let openHealthBtnEl = $state<HTMLButtonElement | null>(null);
 
@@ -236,7 +237,7 @@
     data-testid="status-host-load"
     aria-haspopup="dialog"
     aria-expanded={open}
-    aria-label={bar.summaryLabel}
+    aria-describedby="{instanceId}-summary"
     title={bar.summaryLabel}
     class={bar.items.length === 0 && bar.alertChip
       ? `inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.2 font-medium transition-colors ${chipToneClass(bar.alertChip.tone)}`
@@ -266,6 +267,7 @@
       {/each}
     {/if}
   </button>
+  <span id="{instanceId}-summary" class="sr-only">{bar.summaryLabel}</span>
 {/if}
 
 {#if bar.visible && open && panelModel}

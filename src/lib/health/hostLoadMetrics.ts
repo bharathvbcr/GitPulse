@@ -333,8 +333,12 @@ export function bottomBarMetrics(
 
   const severity = maxSeverity(alertSeverity, ...items.map((item) => item.severity));
   const summaryParts = items.map((item) => item.title);
+  // Extended description for `aria-describedby` and `title` (not `aria-label`),
+  // so the trigger button keeps its visible metric text as its accessible name.
   const summaryLabel = alertChip
-    ? `${alertChip.text}. ${summaryParts.join(". ")}`
+    ? summaryParts.length > 0
+      ? `${alertChip.text}. ${summaryParts.join(". ")}`
+      : alertChip.text
     : summaryParts.length > 0
       ? `Host metrics — ${summaryParts.join(". ")}`
       : "Host metrics";
