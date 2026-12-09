@@ -151,7 +151,7 @@ export const SHIPPED_LADDER = {
     surfaceHover: [236, 238, 248],
     border: [96, 104, 136],
     text: [34, 40, 62],
-    textMuted: [99, 108, 134],
+    textMuted: [80, 88, 110],
   },
 } as const satisfies Record<Appearance, Record<string, Rgb>>;
 
@@ -364,8 +364,20 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
       });
       return requested;
     }
-    // Moving away from the worst surface must not strand it on another one.
-    const weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(result.color, surfaceRgb)));
+    let color: Rgb = result.color;
+    let adjusted = result.adjusted;
+    // Moving away from the initial worst surface can leave a darker tinted
+    // surface below the floor (e.g. at contrast 0 when `requested` starts on
+    // the light base); re-guard once against the new worst surface.
+    let weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(color, surfaceRgb)));
+    if (weakest < minimum) {
+      const retry = ensureContrast(color, worstSurface(color, against), minimum);
+      if (retry.ok) {
+        color = retry.color;
+        adjusted = adjusted || retry.adjusted;
+        weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(color, surfaceRgb)));
+      }
+    }
     if (weakest < minimum) {
       failures.push({
         key,
@@ -374,21 +386,13 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
         minimum,
       });
     }
-    report.push({ key, requested, minimum, ratio: weakest, adjusted: result.adjusted });
-    resolved.set(key, result.color);
-    return result.color;
+    report.push({ key, requested, minimum, ratio: weakest, adjusted });
+    resolved.set(key, color);
+    return color;
   };
 
-  // Ink.
-  const mutedPlaced = placeAt(anchor, offsets.textMuted, scale);
-  const faintDirection = appearance === "dark" ? -1 : 1;
-  const faintPlaced: Oklch = {
-    ...mutedPlaced,
-    l: Math.min(1, Math.max(0, mutedPlaced.l + faintDirection * FAINT_LIGHTNESS_STEP * scale)),
-  };
+  // Primary ink.
   guard("--c-text", overrides.text ?? oklchToRgb(placeAt(anchor, offsets.text, scale)), surfaces, TEXT_MIN);
-  guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), surfaces, TEXT_MIN);
-  guard("--c-text-faint", oklchToRgb(faintPlaced), surfaces, TEXT_MIN);
 
   // Accent, and the ink that sits on an accent fill.
   const accentColor = guard("--c-accent", accent, surfaces, TEXT_MIN);
@@ -425,6 +429,30 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     TEXT_MIN,
   );
   inkOn("--c-on-unknown", unknown);
+
+  // Muted and faint ink. In light mode these also sit on 15% accent and status
+  // tints (selected rows, selected tiles, warning banners, status pills), so
+  // guard them against those tinted surfaces as well as the base surfaces.
+  const mutedPlaced = placeAt(anchor, offsets.textMuted, scale);
+  const faintDirection = appearance === "dark" ? -1 : 1;
+  const faintPlaced: Oklch = {
+    ...mutedPlaced,
+    l: Math.min(1, Math.max(0, mutedPlaced.l + faintDirection * FAINT_LIGHTNESS_STEP * scale)),
+  };
+  const mutedBackgrounds: Rgb[] = [...surfaces];
+  if (appearance === "light") {
+    const mutedTintFills = (["--c-accent", "--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"] as const)
+      .map((key) => resolved.get(key))
+      .filter((fill): fill is Rgb => fill !== undefined);
+    for (const surfaceRgb of surfaces) {
+      for (const fill of mutedTintFills) {
+        const mix = (i: 0 | 1 | 2): number => fill[i] * CODE_TINT_ALPHA + surfaceRgb[i] * (1 - CODE_TINT_ALPHA);
+        mutedBackgrounds.push([mix(0), mix(1), mix(2)]);
+      }
+    }
+  }
+  guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), mutedBackgrounds, TEXT_MIN);
+  guard("--c-text-faint", oklchToRgb(faintPlaced), mutedBackgrounds, TEXT_MIN);
 
   // Code. It is read over the three surfaces and over the paints the viewers
   // lay on them: the added and removed row tints and the selected-line tint.
