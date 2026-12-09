@@ -2,6 +2,7 @@
   import { repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
+  import { accessibleName } from "../ui/accessibleName";
   import { PanelBottom } from "@lucide/svelte";
   import { onDestroy, untrack } from "svelte";
   import type { LeaseWaiter } from "../stores/hostLoadStore";
@@ -90,10 +91,14 @@
       buildQueue,
     }),
   );
-  let pillLabel = $derived.by(() => {
-    const count = terminalPill.alive > 1 ? `, ${terminalPill.alive} sessions` : "";
-    return terminalPill.summary ? `Dock, ${terminalPill.summary}${count}` : `Dock${count}`;
-  });
+  let pillLabel = $derived(
+    accessibleName(
+      ["Dock", terminalPill.summary, terminalPill.alive > 0 ? terminalPill.alive : null],
+      terminalPill.alive > 0
+        ? `${terminalPill.alive} ${terminalPill.alive === 1 ? "session" : "sessions"}`
+        : undefined,
+    ),
+  );
 
   /**
    * Keep the hover menu pinned while focus is inside the menu (e.g. typing in

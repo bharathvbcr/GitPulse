@@ -191,7 +191,7 @@ describe("HarnessBadge chip", () => {
     const closed = chipTag(renderState({ harness: harnessStatus({ available: true }) }, false));
     expect(closed).toContain('aria-haspopup="menu"');
     expect(closed).toContain('aria-expanded="false"');
-    expect(closed).toContain('aria-label="Manvi, policy checks connected"');
+    expect(closed).toContain('aria-label="Manvi Not checked, policy checks connected"');
     vi.restoreAllMocks();
     const open = chipTag(renderState({}, true));
     expect(open).toContain('aria-expanded="true"');
@@ -225,7 +225,7 @@ describe("HarnessBadge chip", () => {
     expect(compact).not.toContain("max-[1099px]:sr-only");
     expect(compact).toContain('<span class="sr-only">Manvi</span>');
     // Same accessible name and tooltip as the full pill.
-    expect(chipTag(compact)).toContain('aria-label="Manvi, policy checks connected"');
+    expect(chipTag(compact)).toContain('aria-label="Manvi Automatic · chat, policy checks connected"');
     expect(chipTag(compact)).toContain(chipTag(full).match(/title="[^"]*"/)?.[0] ?? "no title");
     expect(source).toContain('place: variant === "full" ? ("above" as const) : ("below" as const)');
   });

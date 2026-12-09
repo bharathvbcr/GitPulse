@@ -41,6 +41,8 @@ export interface BottomBarMetricsModel {
   alertChip: StatusChip | null;
   items: readonly BottomBarMetricItem[];
   severity: MetricSeverity;
+  /** Exact visible text tokens rendered inside the trigger button, in DOM order. */
+  visibleTokens: readonly string[];
   summaryLabel: string;
 }
 
@@ -233,6 +235,7 @@ export function bottomBarMetrics(
       alertChip: reliefChip,
       items: [],
       severity: reliefChip === null ? "normal" : reliefChip.tone === "danger" ? "critical" : "warn",
+      visibleTokens: reliefChip ? [reliefChip.text] : [],
       summaryLabel: reliefChip ? reliefChip.text : "Host metrics unavailable",
     };
   }
@@ -247,6 +250,7 @@ export function bottomBarMetrics(
       alertChip,
       items: [],
       severity: alertSeverity,
+      visibleTokens: alertChip ? [alertChip.text] : [],
       summaryLabel: alertChip
         ? alertChip.text
         : !pulse.enabled
@@ -339,11 +343,17 @@ export function bottomBarMetrics(
       ? `Host metrics — ${summaryParts.join(". ")}`
       : "Host metrics";
 
+  const visibleTokens: string[] = [
+    ...(alertChip ? [alertChip.text] : []),
+    ...items.map((item) => item.label),
+  ];
+
   return {
     visible: alertChip !== null || items.length > 0,
     alertChip,
     items,
     severity,
+    visibleTokens,
     summaryLabel,
   };
 }

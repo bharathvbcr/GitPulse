@@ -20,6 +20,7 @@
     harnessPermissionSummary,
   } from "../harness/availability";
   import { MANVI_FOCUS_TARGETS, manviFocusHint, type ManviFocusId } from "../ui/manviFocus";
+  import { accessibleName } from "../ui/accessibleName";
   import { openManviFocus } from "../ui/openManviFocus";
   import { ShieldCheck, ShieldAlert, ShieldQuestion, Sparkles, RefreshCw, CircleAlert, Cloud } from "@lucide/svelte";
   import {
@@ -227,7 +228,7 @@
         : permissionMode === "unguarded" ? "not installed"
           : "not checked",
   );
-  let chipLabel = $derived(`Manvi, ${harnessStateWord}`);
+  let chipLabel = $derived(accessibleName(["Manvi", closedFace], harnessStateWord));
   /** A fired rule or an unchecked action never hides behind the menu. */
   let verdictInline = $derived(verdict?.status === "blocked" || verdict?.status === "unchecked");
 
@@ -318,13 +319,13 @@
     {/if}
     {#if variant === "full"}
       {#if onCloud}
-        <span class="inline-flex min-w-0 items-center gap-1 text-textMuted" aria-hidden="true" data-manvi-cloud>
-          <Cloud size={12} class="shrink-0" />
+        <span class="inline-flex min-w-0 items-center gap-1 text-textMuted" data-manvi-cloud>
+          <Cloud size={12} class="shrink-0" aria-hidden="true" />
           <span class="max-[1099px]:sr-only">Cloud</span>
           <span class="hidden max-w-32 truncate min-[1440px]:inline">· {cloudModel}</span>
         </span>
       {:else}
-        <span class="hidden min-w-0 max-w-40 truncate text-textMuted min-[1440px]:inline" aria-hidden="true">{closedFace}</span>
+        <span class="hidden min-w-0 max-w-40 truncate text-textMuted min-[1440px]:inline">{closedFace}</span>
       {/if}
     {:else if onCloud}
       <Cloud size={12} class="shrink-0 text-textMuted" aria-hidden="true" />

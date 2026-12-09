@@ -70,6 +70,7 @@ describe("bottomBarMetrics", () => {
       "54°",
       "180G",
     ]);
+    expect(model.visibleTokens).toEqual(["25%", "12%", "18G", "54°", "180G"]);
   });
 
   it("omits unavailable metrics without inventing zeros on Linux/partial hosts", () => {
