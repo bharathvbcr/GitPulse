@@ -87,4 +87,14 @@ describe("TaskBoard source contracts", () => {
     expect(source).toContain('data-testid="task-repo-sort-trigger"');
     expect(source).toContain('data-testid="task-repo-sort-menu"');
   });
+
+  it("uses aria-expanded and conditional aria-controls on conditionally mounted panel toggles", () => {
+    for (const panelId of ["task-search-help", "task-archive-dock", "task-suggest", "task-organize"]) {
+      expect(source, `static aria-controls="${panelId}" dangles while closed`).not.toContain(`aria-controls="${panelId}"`);
+    }
+    expect(source).toContain('aria-expanded={initialized && showSearchHelp} aria-controls={initialized && showSearchHelp ? "task-search-help" : undefined}');
+    expect(source).toContain('aria-expanded={showArchive} aria-controls={showArchive ? "task-archive-dock" : undefined}');
+    expect(source).toContain('aria-expanded={initialized && showSuggest} aria-controls={initialized && showSuggest ? "task-suggest" : undefined}');
+    expect(source).toContain('aria-expanded={initialized && showOrganize} aria-controls={initialized && showOrganize ? "task-organize" : undefined}');
+  });
 });
