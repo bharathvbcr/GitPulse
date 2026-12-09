@@ -147,6 +147,7 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
     for (const key of [
       "--c-text",
       "--c-text-muted",
+      "--c-text-on-tinted",
       "--c-text-faint",
       "--c-accent",
       "--c-ok",
@@ -157,6 +158,25 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
     ] as const) {
       for (const surface of surfaces) {
         expect(contrastRatio(triplet(tokens[key]), surface), `${key} on ${surface}`).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    }
+  });
+
+  it("keeps --c-text-on-tinted at 4.5:1 on 15% accent and status tints over all three surfaces", () => {
+    const { tokens } = derive(appearance);
+    const onTinted = triplet(tokens["--c-text-on-tinted"]);
+    const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) => triplet(tokens[key as TokenKey]));
+    const fills = ["--c-accent", "--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"].map((key) =>
+      triplet(tokens[key as TokenKey]),
+    );
+    for (const surface of surfaces) {
+      for (const fill of fills) {
+        const tinted: Rgb = [
+          fill[0] * 0.15 + surface[0] * 0.85,
+          fill[1] * 0.15 + surface[1] * 0.85,
+          fill[2] * 0.15 + surface[2] * 0.85,
+        ];
+        expect(contrastRatio(onTinted, tinted)).toBeGreaterThanOrEqual(TEXT_MIN);
       }
     }
   });

@@ -37,6 +37,7 @@ export const TOKEN_KEYS = [
   "--c-border",
   "--c-text",
   "--c-text-muted",
+  "--c-text-on-tinted",
   "--c-text-faint",
   "--c-accent",
   "--c-on-accent",
@@ -381,13 +382,14 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
 
   // Ink.
   const mutedPlaced = placeAt(anchor, offsets.textMuted, scale);
+  const mutedRequested = overrides.textMuted ?? oklchToRgb(mutedPlaced);
   const faintDirection = appearance === "dark" ? -1 : 1;
   const faintPlaced: Oklch = {
     ...mutedPlaced,
     l: Math.min(1, Math.max(0, mutedPlaced.l + faintDirection * FAINT_LIGHTNESS_STEP * scale)),
   };
   guard("--c-text", overrides.text ?? oklchToRgb(placeAt(anchor, offsets.text, scale)), surfaces, TEXT_MIN);
-  guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), surfaces, TEXT_MIN);
+  guard("--c-text-muted", mutedRequested, surfaces, TEXT_MIN);
   guard("--c-text-faint", oklchToRgb(faintPlaced), surfaces, TEXT_MIN);
 
   // Accent, and the ink that sits on an accent fill.
@@ -426,6 +428,28 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   );
   inkOn("--c-on-unknown", unknown);
 
+  // Muted ink on tinted surfaces (selected rows, selected tiles, status chips
+  // and warning banners): guarded against 15% accent and status tints over
+  // every base surface so light-mode tinted containers stay at 4.5:1 without
+  // darkening untinted muted text. Start from the resolved muted ink so
+  // `worstSurface` measures from the text side even when `contrast === 0`
+  // collapses `mutedPlaced` onto `bg`.
+  const resolvedMuted = resolved.get("--c-text-muted");
+  const tintedFills = (
+    ["--c-accent", "--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"] as const
+  ).map((key) => resolved.get(key));
+  if (failures.length === 0 && resolvedMuted && tintedFills.every((fill) => fill !== undefined)) {
+    const tintedSurfaces: Rgb[] = [...surfaces];
+    for (const surfaceRgb of surfaces) {
+      for (const fill of tintedFills) {
+        if (!fill) continue;
+        const mix = (i: 0 | 1 | 2): number => fill[i] * CODE_TINT_ALPHA + surfaceRgb[i] * (1 - CODE_TINT_ALPHA);
+        tintedSurfaces.push([mix(0), mix(1), mix(2)]);
+      }
+    }
+    guard("--c-text-on-tinted", resolvedMuted, tintedSurfaces, TEXT_MIN);
+  }
+
   // Code. It is read over the three surfaces and over the paints the viewers
   // lay on them: the added and removed row tints and the selected-line tint.
   // The same guard, against the worst of those, so a palette that moves the
@@ -463,6 +487,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     "--c-border": pick("--c-border"),
     "--c-text": pick("--c-text"),
     "--c-text-muted": pick("--c-text-muted"),
+    "--c-text-on-tinted": pick("--c-text-on-tinted"),
     "--c-text-faint": pick("--c-text-faint"),
     "--c-accent": pick("--c-accent"),
     "--c-on-accent": pick("--c-on-accent"),

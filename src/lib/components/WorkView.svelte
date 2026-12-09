@@ -533,11 +533,11 @@
     onclick={() => toggleFacet(target)}
     class="text-left rounded-xl border px-3 py-2 transition-[border-color,background-color] duration-(--gp-dur-instant) disabled:cursor-default {tileClass(target)}"
   >
-    <div class="gp-label flex items-center gap-1">
+    <div class="gp-label flex items-center gap-1 {facet === target ? 'text-textOnTinted' : ''}">
       <Icon size={11} /> {label}
     </div>
     <div class="overview-metric-value {tone}">{value}</div>
-    <div class="text-micro text-textMuted truncate">{sub}</div>
+    <div class="text-micro {facet === target ? 'text-textOnTinted' : 'text-textMuted'} truncate">{sub}</div>
   </button>
 {/snippet}
 
@@ -894,7 +894,7 @@
         {#each collisions.shared_worktrees as shared (shared.path)}
           <li>
             {shared.path}
-            <span class="text-textMuted">
+            <span class="text-textOnTinted">
               — {shared.sessions.length} sessions ·
               {#if shared.scanned}
                 {shared.files.length} dirty file{shared.files.length === 1 ? "" : "s"}{shared.truncated ? " (list truncated)" : ""}
@@ -948,7 +948,7 @@
           {#each collisions.items.slice(0, 8) as item, i (`${item.path}#${i}`)}
             <li>
               {item.path}
-              <span class="text-textMuted">
+              <span class="text-textOnTinted">
                 — {item.worktrees.map((w) => w.agent_kind || w.branch || w.path).join(", ")}
               </span>
             </li>

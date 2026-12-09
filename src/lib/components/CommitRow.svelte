@@ -398,7 +398,7 @@
   </div>
 
   <!-- Author Name & Relative Date -->
-  <span class="{isCompact ? 'text-micro w-24' : 'text-meta w-28'} text-textMuted shrink-0 truncate text-right font-medium select-text">
+  <span class="{isCompact ? 'text-micro w-24' : 'text-meta w-28'} {isSelected ? 'text-textOnTinted' : 'text-textMuted'} shrink-0 truncate text-right font-medium select-text">
     {row.author_name}
   </span>
   <!-- Widened for the absolute style: "2026-09-06" does not fit the column a
@@ -411,7 +411,7 @@
         : 'text-micro w-14'
       : isAbsoluteTime
         ? 'text-meta w-[5.2rem]'
-        : 'text-meta w-16'} text-textMuted shrink-0 text-right"
+        : 'text-meta w-16'} {isSelected ? 'text-textOnTinted' : 'text-textMuted'} shrink-0 text-right"
     title={timestampTitle(row.timestamp, timestampStyle)}
   >
     {formatTimestamp(row.timestamp, timestampStyle)}
