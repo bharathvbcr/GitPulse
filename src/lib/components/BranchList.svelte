@@ -1068,6 +1068,7 @@
     </button>
     <button
       type="button"
+      aria-current={branch.is_current ? "true" : undefined}
       onclick={() => selectRef(branch.name)}
       ondblclick={() => checkoutName(checkoutNameFor(branch))}
       onkeydown={(event) => {
@@ -1259,16 +1260,11 @@
   children with roving tabindex; faking it announces broken structure to
   screen readers. Rows stay real buttons so native semantics carry instead.
 -->
-<!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
-<!-- Justified: `tree` is a composite widget role, so it is *required* to be
-     focusable and to handle arrow keys (WAI-ARIA Authoring Practices, Tree
-     View). The rule models `tree` as non-interactive, which is wrong here;
-     removing the tabindex would make the branch list keyboard-unreachable. -->
-<div
+<!-- Justified: keyboard shortcuts bubble from focusable buttons/inputs inside the section. -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<section
   class="flex flex-col h-full focus:outline-hidden"
-  role="tree"
   aria-label="Branches"
-  tabindex="0"
   onkeydown={handleKeydown}
 >
   <!-- Header Bar -->
@@ -1500,7 +1496,7 @@
   </div>
   <ScrollCue target={containerEl} axis="y" />
   </div>
-</div>
+</section>
 
 {#if mergeRequest}
   <LazyMount
