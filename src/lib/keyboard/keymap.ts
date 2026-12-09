@@ -5,6 +5,8 @@ export type KeybindingActionId =
   | "shortcuts.open"
   | "settings.open"
   | "dock.toggle"
+  | "terminal.toggleTabFocus"
+  | "terminal.exitFocus"
   | "search.find"
   | "zoom.in"
   | "zoom.out"
@@ -39,6 +41,8 @@ export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
   { id: "shortcuts.open", label: "Keyboard Shortcuts", category: "Navigation", defaultMac: "⌘/", defaultOther: "Ctrl+/", allowInInput: true },
   { id: "settings.open", label: "Open Settings", category: "Workspace", defaultMac: "⌘,", defaultOther: "Ctrl+,", allowInInput: true },
   { id: "dock.toggle", label: "Toggle Terminal Dock", category: "Workspace", defaultMac: "⌃`", defaultOther: "Ctrl+`", allowInInput: true, feature: "hide:terminal" },
+  { id: "terminal.toggleTabFocus", label: "Toggle Terminal Tab Focus Mode", category: "Workspace", defaultMac: "⌃M", defaultOther: "Ctrl+M", allowInInput: true, feature: "hide:terminal" },
+  { id: "terminal.exitFocus", label: "Exit Terminal Focus", category: "Workspace", defaultMac: "⇧Esc", defaultOther: "Shift+Escape", allowInInput: true, feature: "hide:terminal" },
   { id: "search.find", label: "Find in Page / Commit Search", category: "Navigation", defaultMac: "⌘F", defaultOther: "Ctrl+F", allowInInput: true },
   { id: "zoom.in", label: "Zoom In", category: "Appearance", defaultMac: "⌘+", defaultOther: "Ctrl+=", allowInInput: true },
   { id: "zoom.out", label: "Zoom Out", category: "Appearance", defaultMac: "⌘-", defaultOther: "Ctrl+-", allowInInput: true },

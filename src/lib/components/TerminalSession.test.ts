@@ -548,7 +548,9 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     // Present and empty while nothing is spawning or ended: the region exists
     // first, and the words arrive in it.
     expect(body).toMatch(/<span class="sr-only" role="status" aria-live="polite" data-terminal-announcer="">\s*<\/span>/);
-    expect(source).toContain("const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : \"\");");
+    expect(source).toContain("const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : focusModeAnnouncement);");
+    expect(body).toContain('data-terminal-focus-help=""');
+    expect(source).toContain('textarea.setAttribute("aria-describedby"');
     const region = source.indexOf("data-terminal-announcer");
     expect(region).toBeGreaterThan(source.indexOf("<div class=\"h-full w-full flex flex-col min-h-0 min-w-0\">"));
     expect(region).toBeLessThan(source.indexOf("{#if spawning}"));

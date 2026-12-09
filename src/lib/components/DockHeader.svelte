@@ -102,6 +102,12 @@
     /** The ⋯ button: the panel restores focus here when the session list closes. */
     overflowEl?: HTMLButtonElement | null;
     menuOpen?: boolean;
+    /** True while xterm's helper textarea holds keyboard focus. */
+    terminalFocused?: boolean;
+    /** True while Tab-moves-focus mode is enabled for the active terminal. */
+    tabMovesFocus?: boolean;
+    /** Resolved display labels for terminal focus exit shortcuts. */
+    focusShortcuts?: { exitFocus: string; toggleTabFocus: string; toggleDock: string } | null;
   }
 
   let {
@@ -145,6 +151,9 @@
     onClose,
     overflowEl = $bindable(null),
     menuOpen = $bindable(false),
+    terminalFocused = false,
+    tabMovesFocus = false,
+    focusShortcuts = null,
   }: Props = $props();
 
   const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
@@ -351,6 +360,26 @@
         {/if}
         <span class="text-accent shrink-0">→ Shell</span>
       </button>
+    {/if}
+
+    {#if (terminalFocused || tabMovesFocus) && section === "shell" && focusShortcuts}
+      <span
+        class="gp-chip min-w-0 truncate shrink"
+        data-tone={tabMovesFocus ? "accent" : "neutral"}
+        data-testid="terminal-focus-hint"
+        data-tab-focus={tabMovesFocus ? "true" : "false"}
+        title={tabMovesFocus
+          ? `Tab moves focus out of the terminal · Press ${focusShortcuts.toggleTabFocus} for shell Tab · ${focusShortcuts.exitFocus} to exit to tabs`
+          : `Press ${focusShortcuts.exitFocus} to exit to tabs · ${focusShortcuts.toggleTabFocus} to toggle Tab focus · ${focusShortcuts.toggleDock} to hide dock`}
+      >
+        <span class="truncate">
+          {#if tabMovesFocus}
+            Tab moves focus · {focusShortcuts.toggleTabFocus} shell Tab · {focusShortcuts.exitFocus} exit
+          {:else}
+            {focusShortcuts.exitFocus} exit · {focusShortcuts.toggleTabFocus} Tab focus · {focusShortcuts.toggleDock} hide
+          {/if}
+        </span>
+      </span>
     {/if}
   </div>
 

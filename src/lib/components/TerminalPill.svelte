@@ -11,6 +11,7 @@
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { terminalPillView } from "../terminal/statusPill";
   import { isGenericLauncherTitle } from "../terminal/tabs";
+  import { requestTerminalDockFocus } from "../terminal/dockFocus";
   import { diagnostics } from "../diagnostics/diagnostics";
   import LauncherIcon from "./LauncherIcon.svelte";
 
@@ -160,7 +161,9 @@
   }
 
   function toggleDock() {
+    const opening = !$repoStore.terminalOpen;
     repoStore.toggleTerminal();
+    if (opening) requestTerminalDockFocus();
   }
 
   function trackPill(node: HTMLButtonElement) {
