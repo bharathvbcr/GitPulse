@@ -53,13 +53,13 @@ describe("TerminalPanel: unzoom and sash drags", () => {
 
 describe("resize causes name what moved the box", () => {
   it("lets the panel say why it refits a pane, defaulting to a reveal", () => {
-    expect(session).toMatch(/export function reveal\(cause: ResizeCause = "reveal"\)/);
+    expect(session).toMatch(/export function reveal\(cause: ResizeCause = "reveal", shouldFocus = false\)/);
     const body = session.slice(session.indexOf("export function reveal("), session.indexOf("export async function openFind"));
     expect(body).toContain("fitNow(cause);");
     expect(body).toContain("fits.settle(undefined, cause);");
     expect(body).not.toContain('fitNow("reveal")');
     expect(body).not.toContain('settle(undefined, "reveal")');
-    expect(panel).toMatch(/function revealTab\(id: string, cause: ResizeCause = "reveal"\)/);
+    expect(panel).toMatch(/function revealTab\(id: string, cause: ResizeCause = "reveal", shouldFocus = false\)/);
   });
 
   it("tags a pane zoom and unzoom as zoom and unzoom, not as a reveal", () => {
@@ -82,7 +82,7 @@ describe("resize causes name what moved the box", () => {
     expect(toggle).not.toMatch(/revealTab\(activeId\)/);
     // revealTab hands the cause on to the session untouched (a remap or a dropped argument re-tags the resize a reveal).
     const revealTab = panel.slice(panel.indexOf("function revealTab("), panel.indexOf("function revealTab(") + 260);
-    expect(revealTab).toContain("session.reveal(cause)");
+    expect(revealTab).toContain("session.reveal(cause, shouldFocus)");
     const resize = panel.slice(panel.indexOf("const finish = () => {", panel.indexOf("explorerResizing = true")), panel.indexOf('window.addEventListener("pointermove", onMove);', panel.indexOf("explorerResizing = true")));
     expect(resize).toContain('revealTab(activeId, "drag-settle")');
   });
