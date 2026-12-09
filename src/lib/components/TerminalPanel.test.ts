@@ -919,3 +919,19 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });
+
+describe("TerminalPanel focus exit and explicit focus reveal (WCAG 2.1.2)", () => {
+  it("wires onExitFocus on TerminalSession to focus the active tab button in tabScroller", () => {
+    expect(source).toContain("function focusActiveTabButton(id: string)");
+    expect(source).toContain('tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${activeId}"]`)');
+    expect(source).toContain("onExitFocus={() => focusActiveTabButton(tab.id)}");
+  });
+
+  it("forwards shouldFocus through revealTab and passes true on explicit tab selection and dock open", () => {
+    expect(source).toContain('function revealTab(id: string, cause: ResizeCause = "reveal", shouldFocus = false)');
+    expect(source).toContain("if (session) session.reveal(cause, shouldFocus);");
+    expect(source).toContain('void tick().then(() => revealTab(tab.id, "reveal", true));');
+    expect(source).toContain('revealTab(targetId, "reveal", true);');
+  });
+});
+

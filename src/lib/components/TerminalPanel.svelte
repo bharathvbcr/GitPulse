@@ -4225,10 +4225,19 @@
   }
 
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */
-  function revealTab(id: string, cause: ResizeCause = "reveal") {
+  function revealTab(id: string, cause: ResizeCause = "reveal", shouldFocus = false) {
     const session = sessions[id];
-    if (session) session.reveal(cause);
+    if (session) session.reveal(cause, shouldFocus);
     else (browsers[id] ?? filePanes[id])?.reveal();
+  }
+
+  /** Moves keyboard focus out of a terminal session onto its tab button in the dock tab strip. */
+  function focusActiveTabButton(id: string) {
+    focusTabStrip = true;
+    const target =
+      (activeId ? tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${activeId}"]`) : null) ??
+      tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`);
+    target?.focus();
   }
 
   /**
@@ -4269,7 +4278,10 @@
             activeId,
             splitAction === "focus-next-pane" ? 1 : -1,
           );
-          if (nextPane) selectTab(nextPane);
+          if (nextPane) {
+            selectTab(nextPane);
+            void tick().then(() => revealTab(nextPane, "reveal", true));
+          }
         }
       } else if (splitAction === "focus-next-group" || splitAction === "focus-prev-group") {
         const nextGroup = cycleSplitGroup(
@@ -4280,7 +4292,7 @@
         if (nextGroup) {
           zoomedPaneId = null;
           selectTab(nextGroup.targetPaneId);
-          void tick().then(() => revealTab(nextGroup.targetPaneId));
+          void tick().then(() => revealTab(nextGroup.targetPaneId, "reveal", true));
         }
       } else if (splitAction.startsWith("focus-pane-")) {
         const slot = Number.parseInt(splitAction.slice("focus-pane-".length), 10);
@@ -4288,6 +4300,7 @@
         if (targetPane) {
           if (zoomedPaneId && zoomedPaneId !== targetPane) zoomedPaneId = null;
           selectTab(targetPane);
+          void tick().then(() => revealTab(targetPane, "reveal", true));
         }
       } else if (
         splitAction === "focus-left" ||
@@ -4298,7 +4311,10 @@
         if (zoomedPaneId) zoomedPaneId = null;
         const dir = splitAction.slice("focus-".length) as "left" | "right" | "up" | "down";
         const neighbor = activeId ? adjacentPane(splitRoot, activeId, dir) : null;
-        if (neighbor) selectTab(neighbor);
+        if (neighbor) {
+          selectTab(neighbor);
+          void tick().then(() => revealTab(neighbor, "reveal", true));
+        }
       }
       return true;
     }
@@ -4311,7 +4327,10 @@
     else if (chord === "close" && tabState.activeId) void requestClose(tabState.activeId);
     else if (chord === "next" || chord === "prev") {
       const next = cycleTab(tabState, chord === "next" ? 1 : -1).activeId;
-      if (next) selectTab(next);
+      if (next) {
+        selectTab(next);
+        void tick().then(() => revealTab(next, "reveal", true));
+      }
     }
     return true;
   }
@@ -4328,7 +4347,7 @@
       closeChrome();
       event.preventDefault(); event.stopPropagation();
       if (sessionsWereOpen) restoreFocusTo(sessionListTrigger);
-      else if (activeId) revealTab(activeId);
+      else if (activeId) revealTab(activeId, "reveal", true);
       return;
     }
     if (handleSectionChord(event)) return;
@@ -4416,6 +4435,22 @@
         const shownSet = new Set(shown);
         unread = new Set([...unread].filter((key) => !shownSet.has(key)));
       }
+    });
+  });
+
+  // Focus the active terminal when the dock is explicitly opened (hidden -> visible)
+  // without stealing focus on passive initial mounts where `visible` starts true.
+  let wasDockVisible = untrack(() => visible);
+  $effect(() => {
+    const isVisible = visible;
+    const openedExplicitly = isVisible && !wasDockVisible;
+    wasDockVisible = isVisible;
+    if (!openedExplicitly) return;
+    const targetId = untrack(() => (mode === "shell" ? activeId : null));
+    if (!targetId) return;
+    void tick().then(() => {
+      if (!visible || mode !== "shell" || activeId !== targetId || focusTabStrip) return;
+      revealTab(targetId, "reveal", true);
     });
   });
 
@@ -4772,7 +4807,7 @@
     showShell();
     zoomedPaneId = null;
     selectTab(targetId);
-    void tick().then(() => revealTab(targetId));
+    void tick().then(() => revealTab(targetId, "reveal", true));
   }
 
   function revealHiddenSplitUrgent() {
@@ -4780,9 +4815,9 @@
     zoomedPaneId = null;
     if (urgentId && tabState.tabs.some((tab) => tab.id === urgentId)) {
       selectTab(urgentId);
-      void tick().then(() => revealTab(urgentId));
+      void tick().then(() => revealTab(urgentId, "reveal", true));
     } else if (activeId) {
-      void tick().then(() => revealTab(activeId));
+      void tick().then(() => revealTab(activeId, "reveal", true));
     }
   }
 
@@ -4840,7 +4875,7 @@
       if (surface === "tab") {
         tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
       } else {
-        revealTab(id);
+        revealTab(id, "reveal", true);
       }
     });
   }
@@ -5195,7 +5230,7 @@
     }
     tabState = setTabInitialCommand(tabState, createdId, cleaned);
     showShell();
-    void tick().then(() => revealTab(createdId));
+    void tick().then(() => revealTab(createdId, "reveal", true));
   }
 
   function openConsoleSnippetSplit(title: string, content: string): boolean {
@@ -5264,7 +5299,7 @@
       : null}
     onReturnToShell={() => {
       setSection("shell");
-      if (activeId) void tick().then(() => revealTab(activeId));
+      if (activeId) void tick().then(() => revealTab(activeId, "reveal", true));
     }}
     findDisabled={!activeId || !repoPath || activeIsNonTerminal}
     onFind={() => activeId && sessions[activeId]?.openFind()}
@@ -5707,6 +5742,7 @@
                 return;
               }
               selectTab(tab.id);
+              void tick().then(() => revealTab(tab.id, "reveal", true));
             }}
             ondblclick={() => startInlineRename(tab.id, "tab")}
             onkeydown={handleTabKey}
@@ -6105,6 +6141,7 @@
                         childrenPopoverOpen = false;
                         showShell();
                         selectTab(child.id);
+                        void tick().then(() => revealTab(child.id, "reveal", true));
                       }}
                     >
                       ↳ {tabLabel(child)}{#if child.childAlias && child.childAlias !== tabLabel(child)} ({child.childAlias}){/if}
@@ -8244,6 +8281,7 @@
               onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
               onTitle={(title) => (tabState = setTabTitle(tabState, tab.id, title))}
               onChord={handleChord}
+              onExitFocus={() => focusActiveTabButton(tab.id)}
               onOpenFileSplit={(path, line, column, fallbackPath, extra) =>
                 Boolean(
                   openFileSplitFor(path, line, column, {
@@ -8263,7 +8301,7 @@
               onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}
               onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
               onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
-              revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
+              revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id, "reveal", true)); }}
               confirmCloseSelf={() => confirmClose(tab.id)}
               title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}
               userNamed={Boolean(tab.userNamed)}

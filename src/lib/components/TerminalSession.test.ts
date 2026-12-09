@@ -956,3 +956,36 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
     ).toBe("/etc/passwd is a protected system path.");
   });
 });
+
+describe("TerminalSession keyboard focus exit & WCAG 2.1.2 compliance", () => {
+  it("defaults reveal() shouldFocus to false so passive mounts refit without stealing focus", () => {
+    const start = source.indexOf("export function reveal(");
+    const body = source.slice(start, source.indexOf("\n  }", start));
+    expect(body).toContain("export function reveal(cause: ResizeCause = \"reveal\", shouldFocus = false)");
+    expect(body).toContain("if (!shouldFocus) return;");
+    expect(body.indexOf("if (!shouldFocus) return;")).toBeLessThan(body.indexOf("term?.focus()"));
+  });
+
+  it("intercepts Shift+Tab and double-Escape in attachCustomKeyEventHandler, blurs textarea, and calls onExitFocus", () => {
+    const start = source.indexOf("created.attachCustomKeyEventHandler(");
+    const body = source.slice(start, source.indexOf("\n    });", start));
+    expect(body).toContain("focusExit.shouldExit(event, performance.now())");
+    expect(body).toContain("event.preventDefault();");
+    expect(body).toContain("event.stopPropagation();");
+    expect(body).toContain("created.textarea?.blur();");
+    expect(body).toContain("onExitFocus?.();");
+    expect(body).toContain("return false;");
+  });
+
+  it("renders an sr-only exit hint naming Shift+Tab, Escape twice, and Ctrl+` wired via aria-describedby", () => {
+    const { body } = render(TerminalSession, {
+      props: { repoPath: "/r", tabId: "t1", launcher: "shell", active: true, onTitle: () => {}, onChord: () => false },
+    });
+    expect(body).toMatch(/id="terminal-exit-hint-[^"]+" class="sr-only" data-terminal-exit-hint=""/);
+    expect(body).toContain("Shift+Tab");
+    expect(body).toContain("Escape twice");
+    expect(body).toContain("Ctrl+`");
+    expect(source).toContain('textarea.setAttribute("aria-describedby"');
+  });
+});
+

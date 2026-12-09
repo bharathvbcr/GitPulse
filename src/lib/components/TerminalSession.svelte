@@ -471,6 +471,7 @@
     TERMINAL_FONT_DEFAULT, TERMINAL_FONT_MIN, TERMINAL_FONT_MAX,
     SEARCH_HIGHLIGHT_LIMIT, SEARCH_QUERY_LIMIT,
   } from "../terminal/viewControls";
+  import { createTerminalFocusExitTracker } from "../terminal/focusExit";
 
   /**
    * One interactive PTY: a shell or agent CLI, its xterm, and nothing else.
@@ -503,6 +504,7 @@
     warming = false,
     onTitle,
     onChord,
+    onExitFocus,
     onStatus = () => {},
     onIsolation = () => {},
     onActivity = () => {},
@@ -584,6 +586,8 @@
     onRefused?: (message: string) => boolean;
     /** Returns true when the panel consumed the event; xterm then ignores it. */
     onChord: (event: KeyboardEvent) => boolean;
+    /** Moves keyboard focus out of xterm to the dock toolbar (Shift+Tab or double-Escape). */
+    onExitFocus?: () => void;
     /**
      * Panel-owned "select my tab and focus me", published on this session's
      * registry record so the cross-repository Sessions list can jump to it.
@@ -1701,6 +1705,13 @@
     // falls through to the shell untouched.
     created.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
+      if (!isImeComposition(event) && focusExit.shouldExit(event, performance.now())) {
+        event.preventDefault();
+        event.stopPropagation();
+        created.textarea?.blur();
+        onExitFocus?.();
+        return false;
+      }
       if (handleViewChord(event)) return false;
       return !onChord(event);
     });
@@ -2745,7 +2756,7 @@
   /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
   let revealingGpu = false;
 
-  export function reveal(cause: ResizeCause = "reveal") {
+  export function reveal(cause: ResizeCause = "reveal", shouldFocus = false) {
     // Decide the renderer first, then measure: a pane shown after its GPU hold
     // ran out would otherwise be fitted at DOM metrics and again, a frame later,
     // at WebGL's, which is two PTY resizes and two repaints of a full-screen
@@ -2768,6 +2779,7 @@
     // The grid has no PTY behind it while the bypass prompt waits, so every
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.
+    if (!shouldFocus) return;
     if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });
     else if (findOpen) findInput?.focus();
     else term?.focus();
@@ -2961,10 +2973,17 @@
     };
   }
 
+  const exitHintUid = $props.id();
+  const exitHintId = `terminal-exit-hint-${exitHintUid}`;
+  const focusExit = createTerminalFocusExitTracker();
   const hardenedHelpers = new WeakSet<HTMLTextAreaElement>();
   function hardenHelper(textarea: HTMLTextAreaElement) {
     if (hardenedHelpers.has(textarea)) return;
     applyHelperTextareaHardening(textarea);
+    const describedBy = textarea.getAttribute("aria-describedby")?.split(/\s+/).filter(Boolean) ?? [];
+    if (!describedBy.includes(exitHintId)) {
+      textarea.setAttribute("aria-describedby", [...describedBy, exitHintId].join(" "));
+    }
     hardenedHelpers.add(textarea);
   }
 
@@ -2981,7 +3000,7 @@
     // registered later, runs after it): what xterm actually did, not a guess.
     const onXtermKeydown = (event: Event) => eraseGuard.observe(event.defaultPrevented);
     // No keyup arrives for a key held while focus leaves.
-    const onHelperBlur = () => eraseGuard.reset();
+    const onHelperBlur = () => { eraseGuard.reset(); focusExit.reset(); };
     let observedHelper: HTMLTextAreaElement | null = null;
     /**
      * The canvas reports a lost context the moment it happens. The addon's own
@@ -3236,6 +3255,7 @@
       });
       const helper = t?.textarea ?? null;
       if (helper) {
+        hardenHelper(helper);
         observedHelper = helper;
         helper.addEventListener("keydown", onXtermKeydown, true);
         helper.addEventListener("blur", onHelperBlur);
@@ -3904,6 +3924,9 @@
        a status inserted together with its words is mostly left unread. The
        visible row below is hidden from assistive technology to match. -->
   <span class="sr-only" role="status" aria-live="polite" data-terminal-announcer>{statusAnnouncement}</span>
+  <span id={exitHintId} class="sr-only" data-terminal-exit-hint>
+    Press Shift+Tab or Escape twice to move focus to the dock toolbar. Press Ctrl+` to hide the dock.
+  </span>
   <div class="flex-1 min-h-0 relative p-2">
     <!-- `isolate`: xterm stacks its own layers with z-indexes (WebGL's
          full-size link canvas is z-index 2). Contained here, none of them can

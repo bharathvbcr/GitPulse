@@ -516,6 +516,85 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return true;
           });
 
+          // ---- WCAG 2.2 SC 2.1.2 (No Keyboard Trap): passive initial load does not steal
+          // focus into the dock, aria-describedby documents exit keys, Shift+Tab and
+          // double-Escape move focus to the active dock tab button while keeping the dock
+          // open, and single Escape / unmodified Tab still reach the PTY.
+          {
+            const dock = document.querySelector("[data-terminal-dock]");
+            const activeOnLoad = document.activeElement;
+            check(
+              "initial page load keeps focus outside [data-terminal-dock]",
+              () => Boolean(dock) && !(activeOnLoad instanceof Node && dock.contains(activeOnLoad)),
+              () => activeOnLoad?.outerHTML?.slice(0, 120) ?? String(activeOnLoad),
+            );
+            const helper = visible("textarea.xterm-helper-textarea")[0];
+            const describedBy = helper?.getAttribute("aria-describedby") ?? "";
+            const hintText = describedBy
+              .split(/\s+/)
+              .filter(Boolean)
+              .map((id) => document.getElementById(id)?.textContent ?? "")
+              .join(" ");
+            check(
+              "xterm helper textarea exposes aria-describedby naming Shift+Tab, Escape twice, and Ctrl+`",
+              () =>
+                Boolean(helper) &&
+                hintText.includes("Shift+Tab") &&
+                hintText.includes("Escape twice") &&
+                hintText.includes("Ctrl+`"),
+              () => JSON.stringify({ describedBy, hintText }),
+            );
+            const dockOpen = () => Boolean(dock) && getComputedStyle(dock).display !== "none";
+            const activeTabBtn = () => visible('[data-terminal-tab-scroller] [role="tab"][aria-selected="true"]')[0];
+
+            // Unmodified Tab reaches the PTY and keeps focus in the terminal.
+            helper.focus();
+            const writesBeforeTab = written.length;
+            helper.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", code: "Tab", keyCode: 9, bubbles: true, cancelable: true }));
+            await wait(60);
+            check(
+              "unmodified Tab reaches the PTY and keeps focus in xterm",
+              () => document.activeElement === helper && written.slice(writesBeforeTab).join("").includes("\t"),
+              () => JSON.stringify({ active: document.activeElement?.tagName, delta: written.slice(writesBeforeTab) }),
+            );
+
+            // Shift+Tab exits focus to the active tab button without closing the dock or writing to the PTY.
+            helper.focus();
+            const writesBeforeShiftTab = written.length;
+            helper.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", code: "Tab", keyCode: 9, shiftKey: true, bubbles: true, cancelable: true }));
+            await wait(60);
+            check(
+              "Shift+Tab exits xterm focus to the active dock tab button without closing the dock",
+              () => dockOpen() && document.activeElement === activeTabBtn() && written.length === writesBeforeShiftTab,
+              () => JSON.stringify({ dockOpen: dockOpen(), activeId: document.activeElement?.id, expectedId: activeTabBtn()?.id, delta: written.slice(writesBeforeShiftTab) }),
+            );
+
+            // Single Escape reaches the PTY and keeps focus in the terminal.
+            helper.focus();
+            const writesBeforeEsc = written.length;
+            helper.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true }));
+            await wait(60);
+            check(
+              "single Escape reaches the PTY and keeps focus in xterm",
+              () => document.activeElement === helper && written.slice(writesBeforeEsc).join("").includes("\x1b"),
+              () => JSON.stringify({ active: document.activeElement?.tagName, delta: written.slice(writesBeforeEsc) }),
+            );
+
+            // Double Escape within 400 ms exits focus to the active tab button without closing the dock.
+            await wait(450);
+            helper.focus();
+            helper.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true }));
+            await wait(80);
+            const writesBeforeSecondEsc = written.length;
+            helper.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true }));
+            await wait(60);
+            check(
+              "double Escape within 400 ms exits xterm focus to the active dock tab button without closing the dock",
+              () => dockOpen() && document.activeElement === activeTabBtn() && written.length === writesBeforeSecondEsc,
+              () => JSON.stringify({ dockOpen: dockOpen(), activeId: document.activeElement?.id, expectedId: activeTabBtn()?.id, delta: written.slice(writesBeforeSecondEsc) }),
+            );
+          }
+
           // ---- OSC 133 command chip. xterm re-applies display/width/right to the
           // decoration element on every render and clears `right` at x = 0, so a
           // chip that styled itself once collapsed into a one-cell column at the
