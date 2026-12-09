@@ -198,4 +198,17 @@ describe("CommitDetails single current commit", () => {
     expect(block).toContain("currentCommitId === null");
     expect(block).toContain("$graphStore.selectedCommit?.id === currentCommitId");
   });
+
+  it("makes the scrollable diff preview pane keyboard-focusable with an accessible region label", () => {
+    const start = source.indexOf("overflow-auto bg-surface flex flex-col");
+    expect(start).toBeGreaterThan(-1);
+    const openTagStart = source.lastIndexOf("<div", start);
+    const openTagEnd = source.indexOf(">", start);
+    const openTag = source.slice(openTagStart, openTagEnd + 1);
+    expect(openTag).toContain('tabindex="0"');
+    expect(openTag).toContain('role="region"');
+    expect(openTag).toContain('aria-label="Commit diff preview"');
+    expect(openTag).toContain("focus-visible:ring-inset");
+    expect(openTag).toContain("focus-visible:ring-accent");
+  });
 });

@@ -652,7 +652,13 @@
         {/if}
       </div>
 
-      <div class="col-span-2 p-3 font-mono text-xs overflow-auto bg-surface flex flex-col">
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <div
+        tabindex="0"
+        role="region"
+        aria-label="Commit diff preview"
+        class="col-span-2 p-3 font-mono text-xs overflow-auto bg-surface flex flex-col focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent"
+      >
         {#if diffLoading}
           <div class="flex-1" aria-label="Reading the diff…">
             <Skeleton variant="code-lines" count={8} />
