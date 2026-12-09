@@ -43,6 +43,37 @@ describe("light-theme contrast contract", () => {
     expect(contrast(rgbVariable("c-accent"), lightHover)).toBeGreaterThanOrEqual(4.5);
   });
 
+  it("exposes --color-textOnTinted and keeps --c-text-on-tinted at 4.5:1 on 10%, 12%, and 15% accent and status tints across all preset accents", () => {
+    expect(css).toContain("--color-textOnTinted: rgb(var(--c-text-on-tinted));");
+    const onTinted = rgbVariable("c-text-on-tinted");
+    const surfaces = ["c-bg", "c-surface", "c-surface-hover"].map((name) => rgbVariable(name));
+    const statusFills = ["c-ok", "c-warn", "c-danger", "c-info", "c-unknown"].map((name) => [name, rgbVariable(name)] as const);
+    const overUnrounded = (fg: readonly number[], bg: readonly number[], alpha: number): Rgb => [
+      fg[0] * alpha + bg[0] * (1 - alpha),
+      fg[1] * alpha + bg[1] * (1 - alpha),
+      fg[2] * alpha + bg[2] * (1 - alpha),
+    ];
+
+    for (const alpha of [0.1, 0.12, 0.15]) {
+      for (const surface of surfaces) {
+        for (const preset of ACCENTS) {
+          const tinted = overUnrounded(preset.rgb.light, surface, alpha);
+          expect(
+            contrastRatio(onTinted, tinted),
+            `light --c-text-on-tinted on accent:${preset.id}@${alpha * 100}%`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+        for (const [role, fill] of statusFills) {
+          const tinted = overUnrounded(fill, surface, alpha);
+          expect(
+            contrastRatio(onTinted, tinted),
+            `light --c-text-on-tinted on ${role}@${alpha * 100}%`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+      }
+    }
+  });
+
   it("keeps 80%-opacity control borders distinguishable at 3:1", () => {
     const rendered = composite(rgbVariable("c-border"), lightHover, 0.8);
     expect(contrast(rendered, lightHover)).toBeGreaterThanOrEqual(3);
@@ -121,6 +152,26 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
     it("keeps faint text at 4.5:1 on every surface", () => {
       for (const surface of surfaces) {
         expect(contrastRatio(triplet(theme, "c-text-faint"), surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    });
+
+    it("keeps tinted-surface text at 4.5:1 on every base surface and guards it against 15% tints in deriveTokens", () => {
+      const onTinted = triplet(theme, "c-text-on-tinted");
+      for (const surface of surfaces) {
+        expect(contrastRatio(onTinted, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+      const derived = deriveTokens(
+        { base: SHIPPED_BASE_HEX[theme], accent: formatHex(triplet(theme, "c-accent")), contrast: SHIPPED_CONTRAST },
+        theme,
+      );
+      expect(derived.ok).toBe(true);
+      if (!derived.ok) return;
+      const derivedOnTinted = derived.tokens["--c-text-on-tinted"].split(" ").map(Number) as unknown as Rgb;
+      const fills = ["c-accent", ...ROLES.map((role) => `c-${role}`)].map((name) => triplet(theme, name));
+      for (const surface of surfaces) {
+        for (const fill of fills) {
+          expect(contrastRatio(derivedOnTinted, over(fill, surface, 0.15))).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
       }
     });
 
