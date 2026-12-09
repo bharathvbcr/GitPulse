@@ -254,6 +254,7 @@
   const hiddenRefs = $derived(wrappedRefs > 0 ? refs.slice(Math.max(0, refs.length - wrappedRefs)) : []);
 </script>
 
+<!-- Justified: handles bubbled Shift+F10 / ContextMenu / Escape keys and right-click context menu for the row's two sibling native buttons; the wrapper itself is not a focus stop and carries no interactive role. -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   bind:this={rowEl}

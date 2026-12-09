@@ -652,6 +652,7 @@
         {/if}
       </div>
 
+      <!-- Justified: scrollable diff preview region must be keyboard-focusable (WCAG 2.2 SC 2.1.1 / axe scrollable-region-focusable) so keyboard-only users can scroll long diffs; Svelte's static check flags tabindex="0" on role="region". -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <div
         tabindex="0"
