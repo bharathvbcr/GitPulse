@@ -206,6 +206,47 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
     expect(ratio("--c-text")).toBeGreaterThan(ratio("--c-text-muted"));
     expect(ratio("--c-text-muted")).toBeGreaterThanOrEqual(ratio("--c-text-faint"));
   });
+
+  if (appearance === "light") {
+    it("guards muted and faint text at 4.5:1 against 15% accent and status tints over all surfaces", () => {
+      const over15 = (fill: Rgb, surface: Rgb): Rgb => [
+        fill[0] * 0.15 + surface[0] * 0.85,
+        fill[1] * 0.15 + surface[1] * 0.85,
+        fill[2] * 0.15 + surface[2] * 0.85,
+      ];
+      for (const preset of ACCENTS) {
+        const { tokens } = derive("light", { accent: formatHex(preset.rgb.light) });
+        const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) => triplet(tokens[key as TokenKey]));
+        const fills = ["--c-accent", "--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"].map((key) =>
+          triplet(tokens[key as TokenKey]),
+        );
+        for (const textKey of ["--c-text-muted", "--c-text-faint"] as const) {
+          const ink = triplet(tokens[textKey]);
+          for (const surface of surfaces) {
+            for (const fill of fills) {
+              expect(
+                contrastRatio(ink, over15(fill, surface)),
+                `${preset.id} ${textKey}`,
+              ).toBeGreaterThanOrEqual(TEXT_MIN);
+            }
+          }
+        }
+      }
+    });
+
+    it("nudges an overly pale light textMuted override so it clears 4.5:1 on 15% tints", () => {
+      const result = derive("light", { textMuted: "#636c86" });
+      expect(result.report.find((entry) => entry.key === "--c-text-muted")?.adjusted).toBe(true);
+      const hover = triplet(result.tokens["--c-surface-hover"]);
+      const accent = triplet(result.tokens["--c-accent"]);
+      const tinted: Rgb = [
+        accent[0] * 0.15 + hover[0] * 0.85,
+        accent[1] * 0.15 + hover[1] * 0.85,
+        accent[2] * 0.15 + hover[2] * 0.85,
+      ];
+      expect(contrastRatio(triplet(result.tokens["--c-text-muted"]), tinted)).toBeGreaterThanOrEqual(TEXT_MIN);
+    });
+  }
 });
 
 describe("derive: accent and overrides", () => {

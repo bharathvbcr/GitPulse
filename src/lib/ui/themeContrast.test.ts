@@ -37,10 +37,47 @@ function composite(foreground: readonly number[], background: readonly number[],
 
 describe("light-theme contrast contract", () => {
   const lightHover: [number, number, number] = [236, 238, 248];
+  const lightSurfaces: [number, number, number][] = [
+    rgbVariable("c-bg"),
+    rgbVariable("c-surface"),
+    rgbVariable("c-surface-hover"),
+  ];
+  const statusRoles = ["c-ok", "c-warn", "c-danger", "c-info", "c-unknown"] as const;
 
   it("keeps ordinary text and accent text above WCAG AA on the darkest light surface", () => {
     expect(contrast(rgbVariable("c-text-muted"), lightHover)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(rgbVariable("c-accent"), lightHover)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("keeps muted text above WCAG AA on 10%, 12%, and 15% accent tints across all preset accents and light surfaces", () => {
+    const muted = rgbVariable("c-text-muted");
+    for (const preset of ACCENTS) {
+      for (const surface of lightSurfaces) {
+        for (const alpha of [0.1, 0.12, 0.15]) {
+          const tinted = composite(preset.rgb.light, surface, alpha);
+          expect(
+            contrast(muted, tinted),
+            `muted on ${alpha * 100}% ${preset.id} over rgb(${surface.join(" ")})`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
+  });
+
+  it("keeps muted text above WCAG AA on 10% and 15% status tints over all light surfaces", () => {
+    const muted = rgbVariable("c-text-muted");
+    for (const role of statusRoles) {
+      const fill = rgbVariable(role);
+      for (const surface of lightSurfaces) {
+        for (const alpha of [0.1, 0.15]) {
+          const tinted = composite(fill, surface, alpha);
+          expect(
+            contrast(muted, tinted),
+            `muted on ${alpha * 100}% ${role} over rgb(${surface.join(" ")})`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
   });
 
   it("keeps 80%-opacity control borders distinguishable at 3:1", () => {
@@ -123,6 +160,49 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
         expect(contrastRatio(triplet(theme, "c-text-faint"), surface)).toBeGreaterThanOrEqual(TEXT_MIN);
       }
     });
+
+    it("keeps muted text at 4.5:1 on every surface, 10%/12% preset accent tints, and 10% status tints", () => {
+      const muted = triplet(theme, "c-text-muted");
+      for (const surface of surfaces) {
+        expect(contrastRatio(muted, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+        for (const preset of ACCENTS) {
+          for (const alpha of [0.1, 0.12]) {
+            expect(
+              contrastRatio(muted, over(preset.rgb[theme], surface, alpha)),
+              `muted on ${alpha * 100}% ${preset.id} (${theme})`,
+            ).toBeGreaterThanOrEqual(TEXT_MIN);
+          }
+        }
+        for (const role of ROLES) {
+          expect(
+            contrastRatio(muted, over(triplet(theme, `c-${role}`), surface, 0.1)),
+            `muted on 10% ${role} (${theme})`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+      }
+    });
+
+    if (theme === "light") {
+      it("keeps muted and faint text at 4.5:1 on 15% preset accent tints and 15% status tints over every light surface", () => {
+        for (const token of ["c-text-muted", "c-text-faint"] as const) {
+          const ink = triplet(theme, token);
+          for (const surface of surfaces) {
+            for (const preset of ACCENTS) {
+              expect(
+                contrastRatio(ink, over(preset.rgb[theme], surface, 0.15)),
+                `${token} on 15% ${preset.id}`,
+              ).toBeGreaterThanOrEqual(TEXT_MIN);
+            }
+            for (const role of ROLES) {
+              expect(
+                contrastRatio(ink, over(triplet(theme, `c-${role}`), surface, 0.15)),
+                `${token} on 15% ${role}`,
+              ).toBeGreaterThanOrEqual(TEXT_MIN);
+            }
+          }
+        }
+      });
+    }
 
     it.each([...ROLES, "accent"])("keeps the ink on a %s fill at 4.5:1", (role) => {
       expect(contrastRatio(triplet(theme, `c-on-${role}`), triplet(theme, `c-${role}`))).toBeGreaterThanOrEqual(TEXT_MIN);

@@ -278,8 +278,8 @@
 
     // --- light theme floor ---------------------------------------------------
     await setThemeAndLand(themeStore, "light"); await settle();
-    check("the light theme's slider floor is the measured 30%", () => Number($('[data-setting="material-intensity"] input[type="range"]').min) === 0.3);
-    check("an intensity of 0 is held at the floor in light mode", () => cs(root).getPropertyValue("--gp-material").trim() === "0.3");
+    check("the light theme's slider floor is the shipped alphas (0)", () => Number($('[data-setting="material-intensity"] input[type="range"]').min) === 0);
+    check("an intensity of 0 sits at the shipped alphas in light mode", () => root.style.getPropertyValue("--gp-material").trim() === "");
     await setThemeAndLand(themeStore, "dark"); await settle();
 
     // --- theme import / export ----------------------------------------------
