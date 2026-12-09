@@ -39,12 +39,14 @@ describe("TerminalDock", () => {
   // spawning anything new" and "Go to leaves its dock showing"; "the dock's
   // resize separator grows on ArrowUp and shrinks back on ArrowDown,
   // reporting its value"; expand and restore of the dock height.
-  it("hosts a repository's panel, unseen, while a task terminal waits for it", () => {
-    // A launch from a task sheet must start its agent without opening the
-    // dock or showing the repository; the queued request is what asks for
-    // the panel. Matched by the same identity rule the panel consumes with.
+  it("defers mounting and awaited task tabs until the dock is explicitly opened", () => {
+    // Pending task terminal requests stay queued in store state while the dock
+    // is collapsed so TerminalPanel is never downloaded or mounted on boot.
     expect(source).toContain("awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() })");
-    expect(source).toMatch(/nextHostedTerminals\(\s*hostedIds,[\s\S]*?open,\s*awaited,?\s*\)/);
+    expect(source).toMatch(/\$effect\(\(\) => \{\s*if \(open\) mounted = true;\s*\}\);/);
+    expect(source).not.toContain("if (open || awaited.size > 0) mounted = true;");
+    expect(source).toContain("const activeAwaited = open || mounted ? awaited : [];");
+    expect(source).toMatch(/nextHostedTerminals\(\s*hostedIds,[\s\S]*?open,\s*activeAwaited,?\s*\)/);
     const body = render(TerminalDock, { props: { open: false, onClose: () => {}, load: loader } }).body;
     expect(body).not.toContain("data-terminal-dock");
   });

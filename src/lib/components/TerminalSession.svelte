@@ -745,6 +745,8 @@
   let hoveredLinkRange: LinkRange | null = null;
   /** Set once xterm is open in its container; a renderer can only attach after. */
   let opened = $state(false);
+  /** True while the host container has non-zero layout dimensions (width > 0 && height > 0). */
+  let hasVisibleSize = $state(false);
   /** How this session draws now; on the container as `data-renderer`. */
   let renderer = $state<GpuState>("dom");
   /** Live repository-relative directory from OSC 7 (`""` for root, `null` when outside repo or unknown). */
@@ -2750,7 +2752,9 @@
     // ran out would otherwise be fitted at DOM metrics and again, a frame later,
     // at WebGL's, which is two PTY resizes and two repaints of a full-screen
     // program for one show.
-    if (gpu && opened && hasRenderedBox(container)) {
+    const boxed = hasRenderedBox(container);
+    hasVisibleSize = boxed;
+    if (gpu && opened && boxed) {
       const enabled = get(interfaceStore).terminalGpu;
       revealingGpu = true;
       try { gpu.sync(enabled, enabled); } finally { revealingGpu = false; }
@@ -3214,8 +3218,10 @@
       if (t) host.setAttribute("data-grid", `${t.cols}x${t.rows}`);
       if (t) scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
       if (t) {
+        hasVisibleSize = hasRenderedBox(host);
         gpu = createGpuRenderer({
           attach: () => attachWebglAddon(t, () => new WebglAddon()),
+          canAttach: () => hasRenderedBox(container),
           refresh: () => t.refresh(0, t.rows - 1),
           onChange: (state, previous, transient) => {
             renderer = state;
@@ -3240,10 +3246,20 @@
         helper.addEventListener("keydown", onXtermKeydown, true);
         helper.addEventListener("blur", onHelperBlur);
       }
-      stopResize = observeResize(host, () => {
-        if (!disposed) fits.observed();
+      stopResize = observeResize(host, (entries) => {
+        if (disposed) return;
+        const rect = entries[0]?.contentRect;
+        const nextVisibleSize = rect ? rect.width > 0 && rect.height > 0 : hasRenderedBox(host);
+        if (nextVisibleSize !== hasVisibleSize) hasVisibleSize = nextVisibleSize;
+        if (nextVisibleSize) {
+          fits.observed();
+          const enabled = get(interfaceStore).terminalGpu;
+          if (gpu && opened && (onscreen || warming) && enabled && gpu.state() !== "webgl") {
+            gpu.sync(true, enabled);
+          }
+        }
       });
-      refitIfResized("spawn");
+      if (hasVisibleSize) refitIfResized("spawn");
     }
     // themeStore publishes before a View Transition applies its CSS. Observe
     // the actual class/style commit too, including accent and glass changes.
@@ -3894,7 +3910,7 @@
    */
   $effect(() => {
     const enabled = $interfaceStore.terminalGpu;
-    const want = opened && (onscreen || warming) && enabled;
+    const want = opened && (onscreen || warming) && hasVisibleSize && enabled;
     untrack(() => gpu?.sync(want, enabled));
   });
 </script>

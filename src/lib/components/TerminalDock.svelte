@@ -144,7 +144,7 @@
     return next;
   });
   $effect(() => {
-    if (open || awaited.size > 0) mounted = true;
+    if (open) mounted = true;
   });
 
   /**
@@ -161,7 +161,10 @@
   $effect(() => {
     const entries = openTabIdsKey === "" ? [] : openTabIdsKey.split("\n").map((line) => line.split("\u0000"));
     const ids = entries.map(([id]) => id);
-    const candidates = nextHostedTerminals(hostedIds, ids, activeTabId, open, awaited);
+    // Keep queued task terminal requests in store state without activating
+    // hosted tabs or loading TerminalPanel until the dock is explicitly opened.
+    const activeAwaited = open || mounted ? awaited : [];
+    const candidates = nextHostedTerminals(hostedIds, ids, activeTabId, open, activeAwaited);
     const liveSessions = $terminalSessions;
     const options = { caseInsensitive: isCaseInsensitiveFs() };
     const pinned = new Set<string>(awaited);
