@@ -1,3 +1,6 @@
+import type { HostOS } from "../platform";
+import { eventMatchesBinding, resolveKeymap } from "./keymap";
+
 /**
  * Which keystrokes belong to the shell rather than to the app.
  *
@@ -47,3 +50,86 @@ export function isEditingElsewhere(active: unknown, host: unknown): boolean {
   const contains = host && typeof host === "object" ? (host as { contains?: unknown }).contains : undefined;
   return !(typeof contains === "function" && (contains as (node: unknown) => boolean).call(host, active));
 }
+
+export type TerminalFocusEscapeAction = "toggle-tab-focus" | "exit-focus" | "passthrough-tab" | null;
+
+export interface TerminalFocusEscapeEvent {
+  type?: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  key: string;
+  code: string;
+  isComposing?: boolean;
+}
+
+/**
+ * Shared terminal focus-escape resolver used inside xterm.js
+ * `attachCustomKeyEventHandler`.
+ *
+ * - Default mode (`tabMovesFocus === false`): forwards unmodified `Tab`,
+ *   `Shift+Tab`, `Escape`, and `Ctrl+C` straight to the PTY.
+ * - `terminal.toggleTabFocus` (`Ctrl+M` by default, rebindable): toggles
+ *   Tab-moves-focus mode.
+ * - `terminal.exitFocus` (`Shift+Escape` by default, rebindable): exits
+ *   terminal focus to the dock tab strip without closing the dock.
+ * - When `tabMovesFocus === true`, `Tab` and `Shift+Tab` return
+ *   `"passthrough-tab"` so xterm ignores them without `preventDefault()` and
+ *   browser focus navigation exits the terminal naturally (WCAG G21).
+ */
+export function resolveTerminalFocusEscapeAction(
+  event: TerminalFocusEscapeEvent,
+  options: {
+    tabMovesFocus: boolean;
+    os: HostOS;
+    keymapOverrides?: Readonly<Record<string, string>>;
+  },
+): TerminalFocusEscapeAction {
+  if (event.type && event.type !== "keydown") return null;
+  if (event.isComposing) return null;
+
+  const resolved = resolveKeymap(options.keymapOverrides ?? {}, options.os);
+  const toggleBinding = resolved.find((b) => b.id === "terminal.toggleTabFocus");
+  if (toggleBinding && eventMatchesBinding(event, toggleBinding, options.os)) {
+    return "toggle-tab-focus";
+  }
+
+  const exitBinding = resolved.find((b) => b.id === "terminal.exitFocus");
+  if (exitBinding && eventMatchesBinding(event, exitBinding, options.os)) {
+    return "exit-focus";
+  }
+
+  if (
+    options.tabMovesFocus &&
+    event.key === "Tab" &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey
+  ) {
+    return "passthrough-tab";
+  }
+
+  return null;
+}
+
+export interface TerminalFocusShortcutLabels {
+  readonly exitFocus: string;
+  readonly toggleTabFocus: string;
+  readonly toggleDock: string;
+}
+
+/** Returns user-visible shortcut labels for terminal focus escape hints and aria-describedby. */
+export function terminalFocusShortcuts(
+  os: HostOS,
+  keymapOverrides: Readonly<Record<string, string>> = {},
+): TerminalFocusShortcutLabels {
+  const resolved = resolveKeymap(keymapOverrides, os);
+  const byId = new Map(resolved.map((b) => [b.id, b.chord]));
+  return {
+    exitFocus: byId.get("terminal.exitFocus") ?? (os === "macos" ? "⇧Esc" : "Shift+Escape"),
+    toggleTabFocus: byId.get("terminal.toggleTabFocus") ?? (os === "macos" ? "⌃M" : "Ctrl+M"),
+    toggleDock: byId.get("dock.toggle") ?? (os === "macos" ? "⌃`" : "Ctrl+`"),
+  };
+}
+

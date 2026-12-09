@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { isEditingElsewhere, isTerminalKeyTarget, shellOwnsKey } from "./terminalFocus";
+import {
+  isEditingElsewhere,
+  isTerminalKeyTarget,
+  resolveTerminalFocusEscapeAction,
+  shellOwnsKey,
+  terminalFocusShortcuts,
+} from "./terminalFocus";
 
 /** Just enough of an Element: `closest` answers for the selectors given. */
 function element(matches: string[]): { closest(selector: string): object | null } {
@@ -48,3 +54,98 @@ describe("a session that starts while the user types elsewhere", () => {
     expect(isEditingElsewhere({ tagName: "INPUT" }, null)).toBe(true);
   });
 });
+
+describe("terminal focus escape mode (WCAG 2.1.2 / G21)", () => {
+  const keyEvent = (
+    key: string,
+    overrides: Partial<{
+      type: string;
+      code: string;
+      ctrlKey: boolean;
+      metaKey: boolean;
+      altKey: boolean;
+      shiftKey: boolean;
+      isComposing: boolean;
+    }> = {},
+  ) => ({
+    type: "keydown",
+    key,
+    code: overrides.code ?? "",
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    isComposing: false,
+    ...overrides,
+  });
+
+  it("preserves unmodified Tab, Shift+Tab, Escape, and Ctrl+C for the PTY when Tab-moves-focus is off", () => {
+    for (const os of ["macos", "linux", "windows"] as const) {
+      expect(resolveTerminalFocusEscapeAction(keyEvent("Tab"), { tabMovesFocus: false, os })).toBeNull();
+      expect(resolveTerminalFocusEscapeAction(keyEvent("Tab", { shiftKey: true }), { tabMovesFocus: false, os })).toBeNull();
+      expect(resolveTerminalFocusEscapeAction(keyEvent("Escape"), { tabMovesFocus: false, os })).toBeNull();
+      expect(resolveTerminalFocusEscapeAction(keyEvent("c", { ctrlKey: true, code: "KeyC" }), { tabMovesFocus: false, os })).toBeNull();
+    }
+  });
+
+  it("toggles Tab-moves-focus mode on Ctrl+M across all platforms and respects rebinding", () => {
+    for (const os of ["macos", "linux", "windows"] as const) {
+      expect(
+        resolveTerminalFocusEscapeAction(keyEvent("m", { ctrlKey: true, code: "KeyM" }), { tabMovesFocus: false, os }),
+      ).toBe("toggle-tab-focus");
+    }
+    const overrides = { "terminal.toggleTabFocus": "Ctrl+Shift+M" };
+    expect(
+      resolveTerminalFocusEscapeAction(keyEvent("m", { ctrlKey: true, code: "KeyM" }), {
+        tabMovesFocus: false,
+        os: "linux",
+        keymapOverrides: overrides,
+      }),
+    ).toBeNull();
+    expect(
+      resolveTerminalFocusEscapeAction(keyEvent("M", { ctrlKey: true, shiftKey: true, code: "KeyM" }), {
+        tabMovesFocus: false,
+        os: "linux",
+        keymapOverrides: overrides,
+      }),
+    ).toBe("toggle-tab-focus");
+  });
+
+  it("passes Tab and Shift+Tab through to browser focus navigation when Tab-moves-focus mode is on", () => {
+    expect(resolveTerminalFocusEscapeAction(keyEvent("Tab"), { tabMovesFocus: true, os: "linux" })).toBe("passthrough-tab");
+    expect(
+      resolveTerminalFocusEscapeAction(keyEvent("Tab", { shiftKey: true }), { tabMovesFocus: true, os: "macos" }),
+    ).toBe("passthrough-tab");
+    expect(
+      resolveTerminalFocusEscapeAction(keyEvent("Tab", { ctrlKey: true }), { tabMovesFocus: true, os: "linux" }),
+    ).toBeNull();
+  });
+
+  it("exits terminal focus on Shift+Escape without intercepting bare Escape", () => {
+    for (const os of ["macos", "linux", "windows"] as const) {
+      expect(
+        resolveTerminalFocusEscapeAction(keyEvent("Escape", { shiftKey: true, code: "Escape" }), {
+          tabMovesFocus: false,
+          os,
+        }),
+      ).toBe("exit-focus");
+      expect(
+        resolveTerminalFocusEscapeAction(keyEvent("Escape", { code: "Escape" }), { tabMovesFocus: true, os }),
+      ).toBeNull();
+    }
+  });
+
+  it("formats platform-aware shortcut labels for hints and aria-describedby", () => {
+    expect(terminalFocusShortcuts("linux")).toEqual({
+      exitFocus: "Shift+Escape",
+      toggleTabFocus: "Ctrl+M",
+      toggleDock: "Ctrl+`",
+    });
+    expect(terminalFocusShortcuts("macos")).toEqual({
+      exitFocus: "⇧Esc",
+      toggleTabFocus: "⌃M",
+      toggleDock: "⌃`",
+    });
+  });
+});
+
