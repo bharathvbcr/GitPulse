@@ -148,7 +148,7 @@ pub(crate) fn suppress_devmap_tools() -> bool {
 /// with: the lifecycle spec says the server "MUST respond with another protocol
 /// version it supports. This SHOULD be the *latest* version supported by the
 /// server", and it is the client's job to disconnect if it cannot use it.
-pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2024-11-05"];
+pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Largest single JSON-RPC message, in either direction, matching the harness
 /// sidecar's frame cap. The one owner of the figure: the transport refuses to
@@ -8854,7 +8854,31 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
         ));
     }
 
-    if req.method == "initialize" {
+    let modern = is_modern_request(&req.params);
+    if modern {
+        *era = Era::Modern;
+        let version = requested_version(&req.params).unwrap_or("");
+        if version != PROTOCOL_VERSION {
+            return Accepted::Answered(unsupported_version(id, version));
+        }
+        if !has_client_capabilities(&req.params) {
+            return Accepted::Answered(missing_meta(
+                id,
+                "io.modelcontextprotocol/clientCapabilities",
+            ));
+        }
+        if req.method == "initialize" {
+            return Accepted::Answered(err(
+                id,
+                -32601,
+                format!(
+                    "'initialize' is not a method of {PROTOCOL_VERSION}: that revision replaced \
+                     the handshake with per-request metadata. Use 'server/discover' instead."
+                ),
+                None,
+            ));
+        }
+    } else if req.method == "initialize" {
         *era = Era::Legacy;
         // An absent version asks for nothing in particular, so it gets the same
         // answer as an unknown one rather than being assumed to mean the oldest.
@@ -8876,24 +8900,14 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
                 "serverInfo": server_info()
             }),
         ));
-    }
-
-    let modern = is_modern_request(&req.params);
-    if modern {
-        *era = Era::Modern;
-        let version = requested_version(&req.params).unwrap_or("");
-        if version != PROTOCOL_VERSION {
-            return Accepted::Answered(unsupported_version(id, version));
-        }
-        if !has_client_capabilities(&req.params) {
-            return Accepted::Answered(missing_meta(
-                id,
-                "io.modelcontextprotocol/clientCapabilities",
-            ));
-        }
-    } else if *era != Era::Legacy && req.method != "notifications/initialized" {
+    } else if *era != Era::Legacy
+        && req.method != "notifications/initialized"
+        && req.method != "server/discover"
+    {
         // Modern clients must send _meta on every request. A dual-era process
         // that already answered initialize may receive legacy calls without it.
+        // `server/discover` is allowed without `_meta` so clients can probe
+        // supported modern revisions statelessly before any handshake.
         return Accepted::Answered(missing_meta(id, "io.modelcontextprotocol/protocolVersion"));
     }
 
@@ -8923,10 +8937,7 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
     match method.as_str() {
         "server/discover" => ok(id, discover_result(modern)),
         "notifications/initialized" => ok(id, envelope(modern, json!({}))),
-        // Not a 2026-07-28 method, but 2025-11-25 and earlier have it and some
-        // legacy clients use it as a liveness check. Answering it in the legacy
-        // era only keeps those working without inventing a modern method.
-        "ping" if !modern => ok(id, json!({})),
+        "ping" => ok(id, envelope(modern, json!({}))),
         "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
@@ -9107,6 +9118,7 @@ mod tests {
     fn modern_methods() -> Vec<(&'static str, Value)> {
         vec![
             ("server/discover", json!({})),
+            ("ping", json!({})),
             ("tools/list", json!({})),
             ("resources/list", json!({})),
             ("resources/templates/list", json!({})),
@@ -9400,12 +9412,7 @@ mod tests {
             LEGACY_VERSIONS.windows(2).all(|pair| pair[0] > pair[1]),
             "LEGACY_VERSIONS must be newest first: {LEGACY_VERSIONS:?}"
         );
-        for requested in [
-            json!("2025-06-18"),
-            json!("2025-03-26"),
-            json!("1999-01-01"),
-            json!(null),
-        ] {
+        for requested in [json!("1999-01-01"), json!("2024-01-01"), json!(null)] {
             let mut era = Era::Unknown;
             let resp = process_request(
                 request(
@@ -9467,18 +9474,110 @@ mod tests {
     }
 
     #[test]
-    fn ping_answers_a_legacy_client_and_is_unknown_to_a_modern_one() {
+    fn ping_answers_both_legacy_and_modern_clients() {
         let mut era = Era::Unknown;
         process_request(request("initialize", Some(json!(0)), json!({})), &mut era);
-        assert!(
-            process_request(request("ping", Some(json!(1)), json!({})), &mut era)
-                .expect("answered")
-                .error
-                .is_none()
+        let legacy = process_request(request("ping", Some(json!(1)), json!({})), &mut era)
+            .expect("answered");
+        assert!(legacy.error.is_none());
+        assert!(legacy.result.unwrap().get("resultType").is_none());
+
+        let modern = call("ping", json!({ "_meta": modern_meta() }));
+        assert!(modern.error.is_none());
+        let result = modern.result.expect("result");
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            SERVER_NAME
         );
-        // `ping` is not a 2026-07-28 method; answering it there would be inventing one.
-        let resp = call("ping", json!({ "_meta": modern_meta() }));
-        assert_eq!(resp.error.expect("error")["code"], -32601);
+    }
+
+    /// Replays the shared MCP negotiation conformance transcript in-process
+    /// against [`process_request`].
+    ///
+    /// Canonical source: `DevCouncil/protocols/mcp/negotiation.v1.json`.
+    /// `GitPulse/protocols/mcp/negotiation.v1.json` is vendored identically from
+    /// DevCouncil — update both copies together whenever the contract changes.
+    #[test]
+    fn negotiation_transcript_conformance() {
+        #[derive(serde::Deserialize)]
+        struct Transcript {
+            cases: Vec<Case>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            request: Value,
+            error_code: Option<i64>,
+            #[serde(default)]
+            expect: std::collections::BTreeMap<String, Value>,
+        }
+
+        fn json_at<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
+            let mut cur = doc;
+            for part in path.split('.') {
+                match cur {
+                    Value::Object(map) => cur = map.get(part)?,
+                    Value::Array(arr) => cur = arr.get(part.parse::<usize>().ok()?)?,
+                    _ => return None,
+                }
+            }
+            Some(cur)
+        }
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../protocols/mcp/negotiation.v1.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let transcript: Transcript = serde_json::from_str(&raw).expect("valid negotiation.v1.json");
+        assert!(
+            !transcript.cases.is_empty(),
+            "negotiation transcript must not be empty"
+        );
+
+        for case in &transcript.cases {
+            let req: JsonRpcRequest = serde_json::from_value(case.request.clone())
+                .unwrap_or_else(|e| panic!("case {:?}: invalid request: {e}", case.name));
+            let mut era = Era::Unknown;
+            let resp = process_request(req, &mut era)
+                .unwrap_or_else(|| panic!("case {:?}: expected response", case.name));
+            let resp_val = serde_json::to_value(&resp).expect("serialize response");
+
+            if let Some(code) = case.error_code {
+                let got = json_at(&resp_val, "error.code");
+                assert_eq!(
+                    got,
+                    Some(&json!(code)),
+                    "case {:?}: error.code = {:?}, want {}; response {}",
+                    case.name,
+                    got,
+                    code,
+                    resp_val
+                );
+            } else {
+                assert!(
+                    resp_val.get("error").is_none(),
+                    "case {:?}: unexpected error: {}",
+                    case.name,
+                    resp_val
+                );
+            }
+
+            for (dotted, want) in &case.expect {
+                let got = json_at(&resp_val, dotted);
+                assert_eq!(
+                    got,
+                    Some(want),
+                    "case {:?}: {} = {:?}, want {}; response {}",
+                    case.name,
+                    dotted,
+                    got,
+                    want,
+                    resp_val
+                );
+            }
+        }
     }
 
     #[test]
