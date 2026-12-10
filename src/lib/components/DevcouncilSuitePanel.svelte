@@ -19,7 +19,7 @@
    *   instead of showing an empty, reassuring list.
    */
   import { AlertTriangle, Check, RefreshCw, Wrench } from "@lucide/svelte";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
   import { getDevcouncilSuite } from "../codeintel/client";
   import {
@@ -52,8 +52,7 @@
       loadError = null;
     } catch (error) {
       report = null;
-      const copy = describeFailure({ verb: "check", object: "the DevCouncil components" }, error);
-      loadError = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+      loadError = describeFailureText({ verb: "check", object: "the DevCouncil components" }, error);
     } finally {
       loading = false;
     }

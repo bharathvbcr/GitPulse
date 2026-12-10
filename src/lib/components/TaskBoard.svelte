@@ -105,7 +105,7 @@
   import Checkbox from "./Checkbox.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import LazyMount from "./LazyMount.svelte";
-  import { describeFailure, unknownState } from "../ui/copy/describeFailure";
+  import { describeFailure, describeFailureText, unknownState } from "../ui/copy/describeFailure";
 
   const loadCampaignsMatrixPanel: ViewLoader = () => import("./campaigns/CampaignsMatrixPanel.svelte");
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
@@ -125,8 +125,7 @@
   const macos = isMacOS();
   /** "Couldn't <verb> <object>. <Reason>." for an error line; the reason is the store's own wording. */
   function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, explainError(cause));
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+    return describeFailureText({ verb, object }, explainError(cause));
   }
   const [sendScope, receiveScope] = crossfade(liquidSelection());
   let scope = $state<Scope>({ kind: "global" });

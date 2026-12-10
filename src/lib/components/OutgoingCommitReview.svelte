@@ -44,7 +44,7 @@
 <script lang="ts">
   import { AlertTriangle, CheckCircle2, ScanSearch } from "@lucide/svelte";
   import { invoke } from "../ipc/invoke";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { summarizeCommitReview, type CommitReviewReport } from "../ops/model";
   import Skeleton from "./Skeleton.svelte";
@@ -87,8 +87,7 @@
       if ($repoStore.currentPath === repo) review = next;
     } catch (cause) {
       if ($repoStore.currentPath === repo) {
-        const copy = describeFailure({ verb: "review", object: "outgoing commits" }, cause);
-        error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+        error = describeFailureText({ verb: "review", object: "outgoing commits" }, cause);
       }
     } finally {
       if ($repoStore.currentPath === repo) busy = false;

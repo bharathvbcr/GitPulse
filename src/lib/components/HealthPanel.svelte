@@ -103,7 +103,7 @@
     updateKind,
   } from "../health/format";
   import { issueNoticeTone, roleTone, severityTone, updateKindTextClass } from "./health/tone";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailure, describeFailureText } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
@@ -971,8 +971,7 @@
       agentNotice = `${PROVIDER_LABELS[launcher]} session opened in the terminal. Rescan health after it finishes.`;
     } catch (err) {
       if (agentLaunchController !== controller) return;
-      const failure = describeFailure({ verb: "open", object: "the agent session" }, err);
-      agentError = failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
+      agentError = describeFailureText({ verb: "open", object: "the agent session" }, err);
     } finally {
       if (agentLaunchController === controller) agentLaunchController = null;
       agentLaunching = false;

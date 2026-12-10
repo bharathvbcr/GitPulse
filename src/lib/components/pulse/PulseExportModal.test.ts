@@ -51,7 +51,7 @@ describe("PulseExportModal component", () => {
     expect(source).not.toContain("createObjectURL");
     // A failed save is an alert in the footer; a save or a requested download is a status.
     expect(source).toContain('role={saveNote.tone === "danger" ? "alert" : "status"}');
-    expect(source).toMatch(/saveNote = \{ tone: "danger", text: copy\.detail/);
+    expect(source).toMatch(/saveNote = \{ tone: "danger", text: describeFailureText\(/);
     // Closing or reopening the dialog clears the last result.
     expect(source).toMatch(/function resetCopyState\(\) \{[\s\S]*saveNote = null;[\s\S]*saveRun \+= 1;/);
     // A save that lands after a close or a newer save is dropped, on success and on failure.

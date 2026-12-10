@@ -13,7 +13,7 @@
   import { GitBranch } from "@lucide/svelte";
   import { harnessStore, aiReadiness } from "../stores/harnessStore";
   import { repoStore, type MutationTarget } from "../stores/repoStore";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
 
   let { onUse }: { onUse?: (name: string) => void } = $props();
 
@@ -25,12 +25,6 @@
   let branchError = $state<string | null>(null);
 
   let ready = $derived($aiReadiness.ready);
-
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
 
   async function suggestBranch() {
     const path = $repoStore.currentPath;
@@ -45,7 +39,7 @@
       branchSuggestion = result.text;
       branchWarnings = result.warnings;
     } catch (err: unknown) {
-      branchError = failure("suggest", "a branch name", err);
+      branchError = describeFailureText({ verb: "suggest", object: "a branch name" }, err);
     } finally {
       isSuggesting = false;
     }

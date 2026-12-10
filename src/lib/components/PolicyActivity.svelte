@@ -8,7 +8,7 @@
   import type { GrantView } from "../grants/types";
   import { activeGrants as selectActiveGrants, grantLifecycle } from "../grants/model";
   import { formatError } from "../ui/formatError";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { redactDiagnosticText } from "../diagnostics/diagnostics";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -60,12 +60,6 @@
   );
   let adoptable = $derived(adoptionOffered($harnessStore.ledger, $harnessStore.catchUp));
 
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
-
   /**
    * Asks the backend to adopt this repository's refused ledger. The approval is
    * an OS dialog the backend draws, so this button is a request, not the
@@ -80,7 +74,7 @@
       await invoke<string[]>("cmd_adopt_ledger", { repoPath: repo });
       await harnessStore.catchUp(repo);
     } catch (error: unknown) {
-      adoptError = failure("adopt", "the activity history", redactDiagnosticText(formatError(error)));
+      adoptError = describeFailureText({ verb: "adopt", object: "the activity history" }, redactDiagnosticText(formatError(error)));
     } finally {
       adopting = false;
     }
@@ -136,7 +130,7 @@
       grantClock = Date.now();
     } catch (error: unknown) {
       if (!grantRequests.isCurrent(generation) || $currentRepoPath !== repo) return;
-      grantsLoadError = failure("refresh", "grant history", redactDiagnosticText(formatError(error)));
+      grantsLoadError = describeFailureText({ verb: "refresh", object: "grant history" }, redactDiagnosticText(formatError(error)));
       if (showLoading) grants = null;
     } finally {
       if (grantRequests.isCurrent(generation) && $currentRepoPath === repo) grantsLoading = false;
@@ -216,7 +210,7 @@
     try {
       simResult = await simulatePolicyCommand(repo, simCommand, simWorkingDir || null);
     } catch (error) {
-      simError = failure("simulate", "policy check", redactDiagnosticText(formatError(error)));
+      simError = describeFailureText({ verb: "simulate", object: "policy check" }, redactDiagnosticText(formatError(error)));
     } finally {
       simRunning = false;
     }
@@ -262,7 +256,7 @@
         void runDryRunSimulation();
       }
     } catch (error) {
-      grantError = failure("create", "capability grant", redactDiagnosticText(formatError(error)));
+      grantError = describeFailureText({ verb: "create", object: "capability grant" }, redactDiagnosticText(formatError(error)));
     } finally {
       grantSubmitting = false;
     }
@@ -276,7 +270,7 @@
       await refreshCapabilityGrants(repo);
       if (simCommand.trim()) void runDryRunSimulation();
     } catch (error) {
-      simError = failure("revoke", "capability grant", redactDiagnosticText(formatError(error)));
+      simError = describeFailureText({ verb: "revoke", object: "capability grant" }, redactDiagnosticText(formatError(error)));
     }
   }
 

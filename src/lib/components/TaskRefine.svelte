@@ -14,7 +14,7 @@
   import { untrack } from "svelte";
   import { get } from "svelte/store";
   import { Sparkles } from "@lucide/svelte";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailure, describeFailureText } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import { explainError, getRefinement, getTask, newID, WorkbenchError, type RefinePart, type Task } from "../workbench/client";
   import { applyConflict, applyRefine, confirmReviewed, dismissRefine, refineDiff, requestRefine, selectableParts, type ApplyHeld, type RefineResult } from "../workbench/proposals";
@@ -61,7 +61,9 @@
 
   /** "Couldn't <verb> <object>. <What to do>. <Reason>." — the reason is the store's own wording and comes last. */
   function failure(verb: string, object: string, cause: unknown, next = ""): string {
-    const copy = describeFailure({ verb, object }, explainError(cause));
+    const detail = explainError(cause);
+    if (!next) return describeFailureText({ verb, object }, detail);
+    const copy = describeFailure({ verb, object }, detail);
     return [copy.headline, next, copy.detail].filter(Boolean).join(" ");
   }
 

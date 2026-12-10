@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import type { TaskRun } from "../workbench/client";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import Toggle from "./Toggle.svelte";
   import { readAttemptReview, recordAttemptReview, reviewSummary, setReviewGate, type AttemptReview, type ReviewDecision } from "../workbench/attemptReview";
   import { attemptDirtyFiles, mergeAttemptWorktree, openAttemptDiff, reviewAttemptUncommitted, type AttemptDiffOpening } from "../workbench/attemptWorktree";
@@ -15,16 +15,11 @@
   let opening = $state<AttemptDiffOpening | null>(null);
   let landed = $state("");
   let disposed = false;
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
   async function step(body: () => Promise<AttemptReview | void>, action: { verb: string; object: string } = { verb: "update", object: "the merge review" }) {
     if (busy) return;
     busy = true; error = "";
     try { const next = await body(); if (!disposed && next) view = next; }
-    catch (cause) { if (!disposed) error = failure(action.verb, action.object, cause); }
+    catch (cause) { if (!disposed) error = describeFailureText({ verb: action.verb, object: action.object }, cause); }
     finally { if (!disposed) busy = false; }
   }
   async function read(): Promise<AttemptReview> {

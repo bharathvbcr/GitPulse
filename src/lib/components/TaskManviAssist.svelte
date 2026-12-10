@@ -50,7 +50,7 @@
   import { askConfirm } from "../stores/modalStore";
   import SettingToggle from "./SettingToggle.svelte";
   import Checkbox from "./Checkbox.svelte";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
 
   let {
     task,
@@ -321,12 +321,6 @@
   const failureAdvice = $derived(proposal?.failure ? explainEnhancementFailure(proposal.failure) : null);
   const expiredLive = $derived(Boolean(proposal && liveEnhancement(proposal, now) && now >= proposal.expires_at));
 
-  /** "Couldn't <verb> <object>. <Reason>." for an error line. */
-  function failure(verb: string, object: string, cause: unknown): string {
-    const copy = describeFailure({ verb, object }, cause);
-    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  }
-
   function toggleField(field: EnhancementField, on: boolean) {
     if (acting || disabled || lockedFields.includes(field)) return;
     requested = on ? [...new Set([...requested, field])] : requested.filter((value) => value !== field);
@@ -446,7 +440,7 @@
       configuration = config;
       configurationError = null;
     } catch (cause) {
-      if (!disposed && selectionKey === JSON.stringify(liveSelection)) configurationError = failure("read", "the Manvi configuration", cause);
+      if (!disposed && selectionKey === JSON.stringify(liveSelection)) configurationError = describeFailureText({ verb: "read", object: "the Manvi configuration" }, cause);
     } finally {
       if (!disposed) configPending = false;
     }
@@ -482,7 +476,7 @@
       // Follow the newest active attempt until the reader picks one: an older
       // review on screen must not hide a run that started since.
       if (wanted && (!proposal || (!readerPicked && proposal.id !== wanted && !liveEnhancement(proposal)))) await choose(wanted);
-    } catch (cause) { if (!disposed) error = failure("read", "the suggestions", cause); }
+    } catch (cause) { if (!disposed) error = describeFailureText({ verb: "read", object: "the suggestions" }, cause); }
     finally { if (!disposed) historyLoading = false; }
   }
 
@@ -507,7 +501,7 @@
       error = "";
     } catch (cause) {
       if (disposed || ticket !== selecting) return;
-      error = failure("open", "the suggestion", cause);
+      error = describeFailureText({ verb: "open", object: "the suggestion" }, cause);
     } finally {
       // Snap back to the revision actually on screen. A picker still naming an
       // entry it failed to load is the same lie as a review that never
@@ -529,7 +523,7 @@
       proposal = next;
       if (task) void history();
     } catch (cause) {
-      if (!disposed && ticket === epoch) error = failure("refresh", "the suggestion status", cause);
+      if (!disposed && ticket === epoch) error = describeFailureText({ verb: "refresh", object: "the suggestion status" }, cause);
     } finally { polling = false; }
   }
 
@@ -561,7 +555,7 @@
       if (result.task) onApplied(result.task);
       note = "Enhancement action confirmed.";
       if (task) await history();
-    } catch (cause) { if (!disposed) error = failure("confirm", "the action", cause); }
+    } catch (cause) { if (!disposed) error = describeFailureText({ verb: "confirm", object: "the action" }, cause); }
     finally { if (!disposed) { needsReconcile = action.pending !== null; busy = false; } }
   }
 
@@ -638,7 +632,7 @@
         : `${engineName} is drafting title and description.`;
       await history();
     } catch (cause) {
-      if (!disposed) error = failure("draft", "the suggestion", cause);
+      if (!disposed) error = describeFailureText({ verb: "draft", object: "the suggestion" }, cause);
     } finally {
       if (!disposed) { needsReconcile = action.pending !== null; busy = false; }
     }
@@ -684,7 +678,7 @@
         note = method === "enhancements.revise" ? "Suggestion saved. The task has not changed." : labels[proposal.state];
       }
       await history();
-    } catch (cause) { if (!disposed) { error = failure(method === "enhancements.accept" ? "apply" : method === "enhancements.undo" ? "undo" : "update", "the suggestion", cause); needsReconcile = action.pending !== null; } }
+    } catch (cause) { if (!disposed) { error = describeFailureText({ verb: method === "enhancements.accept" ? "apply" : method === "enhancements.undo" ? "undo" : "update", object: "the suggestion" }, cause); needsReconcile = action.pending !== null; } }
     finally { if (!disposed) busy = false; }
   }
 

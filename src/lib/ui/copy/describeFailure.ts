@@ -141,6 +141,22 @@ export function describeFailure(action: FailureAction, err: unknown, opts: Failu
 }
 
 /**
+ * Format a `FailureCopy` into a single line: `headline detail` when `detail`
+ * is present, or `headline` alone without a trailing space when omitted.
+ */
+export function formatFailureCopy(copy: FailureCopy): string {
+  return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+}
+
+/**
+ * Describe a failed action and format it as a single line. Shorthand for
+ * `formatFailureCopy(describeFailure(action, err, opts))`.
+ */
+export function describeFailureText(action: FailureAction, err: unknown, opts?: FailureOptions): string {
+  return formatFailureCopy(describeFailure(action, err, opts));
+}
+
+/**
  * A failure headline and its reason as one sentence pair, for a toast that has
  * no room for a second line: `Couldn't <verb> <object>. <Reason>.` The headline
  * is the caller's own wording; the reason is flattened to one line, starts with

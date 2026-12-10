@@ -75,7 +75,7 @@ describe("TaskBoard source contracts", () => {
   });
 
   it("words its failures through describeFailure and none through the retired verbs", () => {
-    expect(source).toContain("describeFailure({ verb, object }");
+    expect(source).toContain("describeFailureText({ verb, object }");
     expect(source).not.toMatch(/>\s*(Retry|Organise)[^<]*</);
   });
 

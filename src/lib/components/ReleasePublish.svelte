@@ -1,6 +1,6 @@
 <script lang="ts">
   import { AlertTriangle, LoaderCircle, Rocket, Tag } from "@lucide/svelte";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailureText } from "../ui/copy/describeFailure";
   import { ipcErrorKind } from "../ipc/invoke";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { verdictLabel } from "../stores/harnessStore";
@@ -122,8 +122,7 @@
       );
     } catch (cause) {
       if ($repoStore.currentPath === repo) {
-        const copy = describeFailure({ verb: "publish", object: "the release" }, cause);
-        error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+        error = describeFailureText({ verb: "publish", object: "the release" }, cause);
       }
     } finally {
       publishing = false;
