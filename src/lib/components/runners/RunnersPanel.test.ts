@@ -112,4 +112,20 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("wires local SSH preflight, clears stale results on alias edit, and supports optional Host public key or Host CA pin", () => {
+    const { body } = render(RunnersPanel, { props: { active: false } });
+    expect(body).toContain('data-testid="runner-preflight-btn"');
+    expect(body).toContain("Check host");
+    // The manual pin choice is the host-key mode selector (Paste host key / Host CA pin).
+    expect(body).toContain('data-testid="runner-mode-key"');
+    expect(body).toContain('data-testid="runner-mode-ca"');
+    expect(source).toContain("preflightRunnerAlias");
+    expect(source).toContain("oninput={handleAliasInput}");
+    expect(source).toContain("preflight = null;");
+    // Never submits both hostPublicKey and hostCaLine at once
+    expect(source).toContain("prepareAddRunnerInput");
+    expect(source).toContain("prepared.hostPublicKey");
+    expect(source).toContain("prepared.hostCaLine");
+  });
 });

@@ -25,6 +25,7 @@ import {
   parseHourlyEstimateCents,
   parseWholeNumber,
   prepareAddRunnerInput,
+  preflightRunnerAlias,
   probeFindings,
   probeNotice,
   tokenSavedLabel,
@@ -56,16 +57,19 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     invokeMock.mockReset();
   });
 
-  it("validates pinned host public key format (two-token and three-token) and formatting helpers", () => {
+  it("validates pinned host public key format (two-token and three-token), host CA lines, and formatting helpers", () => {
     // Two-token (<type> <base64> [comment])
     expect(isValidHostPublicKeyFormat("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey root@devbox")).toBe(true);
     expect(isValidHostPublicKeyFormat("ecdsa-sha2-nistp256 AAAAE2VjZHNh")).toBe(true);
     expect(isValidHostPublicKeyFormat("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey root@devbox")).toBe(true);
     // Three-token (<host> <type> <base64> [comment]) from ssh-keyscan / known_hosts
     expect(isValidHostPublicKeyFormat("devbox.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
     expect(isValidHostPublicKeyFormat("[devbox.example.com]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh host-comment")).toBe(true);
     expect(isValidHostPublicKeyFormat("  devbox ssh-rsa AAAAB3NzaC1yc2E=\n")).toBe(true);
-    // Rejections: empty, missing base64, control chars, too long, -cert- types, non-base64
+    expect(isValidHostPublicKeyFormat("10.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("[dev.example]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh comment")).toBe(true);
+    // Rejections: empty, missing base64, control chars, too long, -cert- types, non-base64, @cert-authority lines
     expect(isValidHostPublicKeyFormat("")).toBe(false);
     expect(isValidHostPublicKeyFormat("ssh-ed25519")).toBe(false);
     expect(isValidHostPublicKeyFormat("devbox ssh-ed25519")).toBe(false);
@@ -77,6 +81,21 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     expect(isValidHostPublicKeyFormat("devbox ecdsa-sha2-nistp256-cert-v01@openssh.com AAAAE2VjZHNh")).toBe(false);
     expect(isValidHostPublicKeyFormat("devbox ssh-ed25519 not-valid!base64")).toBe(false);
     expect(isValidHostPublicKeyFormat(`ssh-ed25519 ${"A".repeat(4096)}`)).toBe(false);
+    expect(isValidHostPublicKeyFormat("10.0.0.1 ssh-ed25519-cert-v01@openssh.com AAAAC3Nza")).toBe(false);
+    expect(isValidHostPublicKeyFormat("@cert-authority devbox ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostPublicKeyFormat("@cert-authority ssh-ed25519 AAAAC3Nza")).toBe(false);
+
+    // Literal-host @cert-authority lines
+    expect(isValidHostCaLineFormat("@cert-authority devbox ssh-ed25519 AAAAC3Nza")).toBe(true);
+    expect(isValidHostCaLineFormat("@cert-authority [dev.example]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh ca-comment")).toBe(true);
+    expect(isValidHostCaLineFormat("@cert-authority *.example.com ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("@cert-authority a.example,b.example ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("@cert-authority !devbox ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("@cert-authority |1|hash ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("@cert-authority devbox ssh-ed25519-cert-v01@openssh.com AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("cert-authority devbox ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("@cert-authority devbox ssh-ed25519")).toBe(false);
+
     expect(formatCentsUsd(0)).toBe("$0.00");
     expect(formatCentsUsd(2550)).toBe("$25.50");
     expect(formatRunnerBytes(null)).toBe("unknown");
@@ -166,7 +185,7 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     ).toMatchObject({ ok: false });
   });
 
-  it("invokes status, list, add, probe, and remove with exact Rust param names", async () => {
+  it("invokes status, list, preflight, add, probe, and remove with exact Rust param names", async () => {
     invokeMock.mockResolvedValue({});
     await getRunnerStatus();
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_status");
@@ -183,6 +202,8 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     });
     await discoverRunnerHosts();
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_discover_hosts");
+    await preflightRunnerAlias(" devbox ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_preflight_alias", { alias: "devbox" });
 
     await addRunner(" devbox ", " Dev Box ", " ssh-ed25519 AAAAC3Nza ");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_add", {

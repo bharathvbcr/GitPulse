@@ -5360,3 +5360,64 @@ fn discover_hosts_reads_ssh_includes_and_tailscale_peers_with_registered_flags()
     assert!(fallback.tailscale_peers.is_empty());
     assert_eq!(fallback.ssh_hosts.len(), 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn preflight_alias_resolves_direct_and_proxy_hosts_without_connecting() {
+    let w = World::new();
+    w.machine("direct-box", FAKE_DF);
+    w.machine("known-box", FAKE_DF);
+    w.machine("bastion-box", FAKE_DF);
+
+    // Configure bastion-box with ProxyJump.
+    std::fs::write(w.root().join("runners/bastion-box/proxy"), "jump.internal").unwrap();
+
+    // Configure known-box with a local known_hosts file and fake ssh-keygen next to fake ssh.
+    let kh = w.root().join("user_known_hosts");
+    std::fs::write(
+        &kh,
+        "known-box.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHbDeR2z+y4DUQtPIqFQw7KpScT6ldoCgPKLYqRmpXJt\n",
+    )
+    .unwrap();
+    std::fs::write(
+        w.root().join("runners/known-box/known_hosts_path"),
+        kh.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    write_exec(
+        &w.root().join("ssh-keygen"),
+        "#!/bin/sh\nentry=$2\nfile=$4\ngrep -F \"$entry \" \"$file\"\n",
+    );
+
+    let direct = w.service.preflight_alias("direct-box").unwrap();
+    assert_eq!(direct.host, "direct-box.test");
+    assert_eq!(direct.port, "22");
+    assert!(!direct.known_hosts_present);
+    assert!(direct.scan_blocked_reason.is_none());
+
+    let known = w.service.preflight_alias("known-box").unwrap();
+    assert_eq!(known.host, "known-box.test");
+    assert_eq!(known.port, "22");
+    assert!(known.known_hosts_present);
+    assert!(known.scan_blocked_reason.is_none());
+
+    let proxied = w.service.preflight_alias("bastion-box").unwrap();
+    assert_eq!(proxied.host, "bastion-box.test");
+    assert_eq!(proxied.port, "22");
+    assert!(!proxied.known_hosts_present);
+    let reason = proxied
+        .scan_blocked_reason
+        .expect("ProxyJump host reports scan_blocked_reason");
+    assert!(reason.contains("proxyjump"), "{reason}");
+
+    // Strictly local and read-only: zero SSH connections and zero native confirmations.
+    assert_eq!(w.connections(), 0);
+    assert!(w.asked.lock().unwrap().is_empty());
+
+    // Invalid alias is refused locally.
+    let invalid = w
+        .service
+        .preflight_alias("-oProxyCommand=sh")
+        .expect_err("option-like alias must be refused");
+    assert_eq!(invalid.code(), Some(Code::RunnerNotReady));
+}

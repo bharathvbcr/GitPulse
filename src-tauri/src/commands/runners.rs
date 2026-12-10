@@ -5,8 +5,9 @@ use crate::runner::bundle::SnapshotReview;
 use crate::runner::provision::ProvisionRequest;
 use crate::runner::service::RunnerService;
 use crate::runner::types::{
-    ApprovalList, ApprovalView, DiscoveredHosts, ProvisionBudgetView, RunnerProbe, RunnerSession,
-    RunnerStarted, RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
+    ApprovalList, ApprovalView, DiscoveredHosts, ProvisionBudgetView, RunnerAliasPreflight,
+    RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView, StopOutcome,
+    TeardownOutcome,
 };
 use crate::terminal::{OutputChannel, TerminalSessions, TerminalSpawned};
 
@@ -70,6 +71,17 @@ pub async fn cmd_runner_discover_hosts() -> Result<DiscoveredHosts, IpcError> {
     off_thread(|| {
         RunnerService::global()
             .discover_hosts()
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Local, read-only preflight of an `~/.ssh/config` host alias before adding a runner.
+#[tauri::command(async)]
+pub async fn cmd_runner_preflight_alias(alias: String) -> Result<RunnerAliasPreflight, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .preflight_alias(&alias)
             .map_err(CommandError::from)
     })
     .await
@@ -499,6 +511,13 @@ mod runner_command_tests {
             refused.message.contains("[platform_unsupported]"),
             "{}",
             refused.message
+        );
+        let preflight_refused = run(cmd_runner_preflight_alias("mini".into()))
+            .expect_err("a preflight off platform is refused");
+        assert!(
+            preflight_refused.message.contains("[platform_unsupported]"),
+            "{}",
+            preflight_refused.message
         );
     }
 }

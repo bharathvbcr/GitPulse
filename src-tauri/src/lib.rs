@@ -1118,6 +1118,7 @@ pub fn run() {
             cmd_runner_status,
             cmd_runner_list,
             cmd_runner_discover_hosts,
+            cmd_runner_preflight_alias,
             cmd_runner_add,
             cmd_runner_probe,
             cmd_runner_remove,

@@ -84,6 +84,14 @@ export interface DiscoveredHosts {
   tailscale_peers: DiscoveredTailscalePeer[];
 }
 
+/** Advisory local SSH config preflight for an `~/.ssh/config` host alias. */
+export interface RunnerAliasPreflight {
+  host: string;
+  port: string;
+  known_hosts_present: boolean;
+  scan_blocked_reason: string | null;
+}
+
 export interface RunnerSession {
   id: string;
   runner_id: string;
@@ -254,26 +262,29 @@ function isPlainHostKeyType(token: string | undefined): token is string {
   );
 }
 
+function isBase64Token(token: string | undefined): boolean {
+  return Boolean(token && /^[A-Za-z0-9+/=]+$/.test(token));
+}
+
 /**
  * Validates an out-of-band pinned SSH host public key line before sending it
  * to `cmd_runner_add`. Accepts both `<type> <base64> [comment]` and the
  * three-token `<host> <type> <base64> [comment]` form from `ssh-keyscan` or
- * `known_hosts`, while rejecting `-cert-` types and control characters,
- * mirroring `parse_pasted_key` in `src-tauri/src/runner/hostkey.rs`.
+ * `known_hosts`, while rejecting `-cert-` types, `@` markers and control
+ * characters, mirroring `parse_pasted_key` in `src-tauri/src/runner/hostkey.rs`.
  */
 export function isValidHostPublicKeyFormat(raw: string): boolean {
   const key = raw.trim();
   if (!key || key.length > 4096 || /[\u0000-\u001f\u007f-\u009f]/.test(key)) return false;
   const parts = key.split(/\s+/);
-  let b64: string | undefined;
-  if (parts.length >= 2 && isPlainHostKeyType(parts[0])) {
-    b64 = parts[1];
-  } else if (parts.length >= 3 && isPlainHostKeyType(parts[1])) {
-    b64 = parts[2];
-  } else {
-    return false;
+  if (parts.length < 2) return false;
+  if (isPlainHostKeyType(parts[0])) {
+    return isBase64Token(parts[1]);
   }
-  return Boolean(b64 && /^[A-Za-z0-9+/=]+$/.test(b64));
+  if (parts.length >= 3 && !parts[0]!.startsWith("@") && isPlainHostKeyType(parts[1])) {
+    return isBase64Token(parts[2]);
+  }
+  return false;
 }
 
 /**
@@ -378,6 +389,13 @@ export function listRunners(): Promise<RunnerView[]> {
 
 export function discoverRunnerHosts(): Promise<DiscoveredHosts> {
   return invoke<DiscoveredHosts>("cmd_runner_discover_hosts");
+}
+
+/** Inspects `~/.ssh/config` and `known_hosts` locally without connecting or scanning. */
+export function preflightRunnerAlias(alias: string): Promise<RunnerAliasPreflight> {
+  return invoke<RunnerAliasPreflight>("cmd_runner_preflight_alias", {
+    alias: alias.trim(),
+  });
 }
 
 export function addRunner(

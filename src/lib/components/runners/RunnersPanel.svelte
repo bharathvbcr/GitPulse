@@ -14,6 +14,7 @@
     Plus,
     RefreshCw,
     RotateCcw,
+    Search,
     Server,
     Settings,
     ShieldCheck,
@@ -46,6 +47,7 @@
     parseHourlyEstimateCents,
     parseWholeNumber,
     prepareAddRunnerInput,
+    preflightRunnerAlias,
     probeNotice,
     removeRunnerMacSigninToken,
     revokeRunnerApproval,
@@ -69,6 +71,7 @@
     type CloudVmsConfigView,
     type HostKeyMode,
     type ProvisionBudgetView,
+    type RunnerAliasPreflight,
     type RunnerLauncher,
     type RunnerPermissionMode,
     type RunnerSession,
@@ -118,7 +121,22 @@
   let newLabel = $state("");
   let newHostKey = $state("");
   let newHostCa = $state("");
+  let preflight = $state<RunnerAliasPreflight | null>(null);
   const showProxySwitchAction = $derived(hostKeyMode === "auto" && isProxyScanRefusal(error));
+
+  const addSubmitLabel = $derived.by(() => {
+    if (hostKeyMode === "key" && newHostKey.trim()) return "Pin key & add runner";
+    if (hostKeyMode === "ca" && newHostCa.trim()) return "Pin CA & add runner";
+    if (
+      hostKeyMode === "auto" &&
+      preflight &&
+      !preflight.known_hosts_present &&
+      !preflight.scan_blocked_reason
+    ) {
+      return "Scan & confirm fingerprint";
+    }
+    return "Add runner";
+  });
 
   function selectHostKeyMode(mode: HostKeyMode) {
     selectedHostKeyMode = mode;
@@ -129,6 +147,7 @@
 
   function handleDiscoveredHostSelect(alias: string, label: string) {
     newAlias = alias;
+    preflight = null;
     if (!newLabel.trim()) {
       newLabel = label;
     }
@@ -243,6 +262,34 @@
     if (active && !status && !loading) void refreshAll();
   });
 
+  function handleAliasInput() {
+    preflight = null;
+  }
+
+  async function handlePreflightAlias() {
+    const alias = newAlias.trim();
+    if (!alias) {
+      error = "Enter an ~/.ssh/config Host alias.";
+      return;
+    }
+    busyId = "preflight-runner";
+    error = null;
+    notice = null;
+    try {
+      const result = await preflightRunnerAlias(alias);
+      preflight = result;
+      // A host a key scan cannot reach needs a pasted pin: open that mode for the person.
+      if (result.scan_blocked_reason && !result.known_hosts_present && hostKeyMode === "auto") {
+        selectHostKeyMode("key");
+      }
+    } catch (err) {
+      preflight = null;
+      error = formatError(err);
+    } finally {
+      busyId = null;
+    }
+  }
+
   async function handleAddRunner(event: SubmitEvent) {
     event.preventDefault();
     const prepared = prepareAddRunnerInput({
@@ -254,6 +301,12 @@
     });
     if (!prepared.ok) {
       error = prepared.error;
+      return;
+    }
+    if (hostKeyMode === "auto" && preflight?.scan_blocked_reason && !preflight.known_hosts_present) {
+      selectHostKeyMode("key");
+      error =
+        "This host cannot be key-scanned through a proxy. Paste a host public key or @cert-authority line before adding.";
       return;
     }
     busyId = "add-runner";
@@ -272,10 +325,13 @@
       newLabel = "";
       newHostKey = "";
       newHostCa = "";
+      preflight = null;
       notice =
         hostKeyMode === "ca"
           ? `Added SSH runner "${added.label}" with pinned host CA.`
-          : `Added SSH runner "${added.label}" with verified host key.`;
+          : hostKeyMode === "key"
+            ? `Added SSH runner "${added.label}" with pinned host key.`
+            : `Added SSH runner "${added.label}" with verified host key.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -608,13 +664,14 @@
         <span>BYOK SSH Runners ({runners.length})</span>
       </h4>
 
-      <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleAddRunner}>
+      <form class="gp-card p-3 flex flex-col gap-2.5 bg-background/60" onsubmit={handleAddRunner} data-testid="runner-add-form">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <input
             type="text"
             class="gp-field"
             placeholder="SSH Host alias (e.g. devbox)"
             bind:value={newAlias}
+            oninput={handleAliasInput}
             aria-label="SSH Host alias"
             data-testid="runner-alias-input"
           />
@@ -626,6 +683,59 @@
             aria-label="Runner label"
           />
         </div>
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={!newAlias.trim() || busyId === "preflight-runner" || busyId === "add-runner"}
+            onclick={() => void handlePreflightAlias()}
+            data-testid="runner-preflight-btn"
+          >
+            <Search size={11} />
+            <span>{busyId === "preflight-runner" ? "Checking…" : "Check host"}</span>
+          </button>
+          <span class="text-micro text-textMuted">
+            Reads local <code class="font-mono">~/.ssh/config</code> and known hosts only.
+          </span>
+        </div>
+
+        {#if preflight}
+          <div class="gp-card p-2.5 flex flex-col gap-1.5 bg-background/40" data-testid="runner-preflight-card">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <span class="text-micro font-mono text-textPrimary" data-testid="runner-preflight-target">
+                {preflight.host}:{preflight.port}
+              </span>
+              {#if preflight.known_hosts_present}
+                <span class="gp-chip" data-tone="ok" data-testid="runner-preflight-status">
+                  Trusted in known hosts
+                </span>
+              {:else if preflight.scan_blocked_reason}
+                <span class="gp-chip" data-tone="warn" data-testid="runner-preflight-status">
+                  Manual pin required
+                </span>
+              {:else}
+                <span class="gp-chip" data-tone="neutral" data-testid="runner-preflight-status">
+                  Not yet pinned
+                </span>
+              {/if}
+            </div>
+            {#if preflight.scan_blocked_reason}
+              <p class="text-micro text-textMuted" data-testid="runner-preflight-blocked">
+                {preflight.scan_blocked_reason}
+              </p>
+            {:else if preflight.known_hosts_present}
+              <p class="text-micro text-textMuted">
+                Existing host key found locally. Waylode will verify via <code class="font-mono">StrictHostKeyChecking=yes</code>.
+              </p>
+            {:else}
+              <p class="text-micro text-textMuted">
+                No local key recorded. Adding will scan the host key and ask for native SHA256 fingerprint confirmation.
+              </p>
+            {/if}
+          </div>
+        {/if}
+
         <div
           class="gp-segmented w-fit"
           role="group"
@@ -697,11 +807,11 @@
               class="gp-btn shrink-0"
               data-variant="primary"
               data-size="sm"
-              disabled={busyId === "add-runner"}
+              disabled={busyId === "add-runner" || busyId === "preflight-runner"}
               data-testid="runner-add-btn"
             >
               <Plus size={11} />
-              <span>Add runner</span>
+              <span>{addSubmitLabel}</span>
             </button>
           </div>
         </div>

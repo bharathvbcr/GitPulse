@@ -22,8 +22,9 @@ use super::registry::{
 use super::ssh::{self, sh_quote, Run, SshEnv};
 use super::types::{
     ApprovalList, ApprovalView, CloudVmView, DiscoveredHosts, DiscoveredSshHost,
-    DiscoveredTailscalePeer, EndedApproval, ProvisionBudgetView, RunnerProbe, RunnerSession,
-    RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome, TeardownOutcome,
+    DiscoveredTailscalePeer, EndedApproval, ProvisionBudgetView, RunnerAliasPreflight, RunnerProbe,
+    RunnerSession, RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome,
+    TeardownOutcome,
 };
 use super::wire::{self, is_session_id};
 #[cfg(feature = "gui")]
@@ -1835,6 +1836,37 @@ impl RunnerService {
             resource_id: record.resource_id,
             result: result.to_string(),
             detail: format!("Cloud VM {} is {result}.", plain(&runner.label, 80)),
+        })
+    }
+
+    /// Local, read-only preflight of an `~/.ssh/config` host alias.
+    ///
+    /// Runs `ssh -G` to resolve `host` and `port`, checks `ProxyJump` /
+    /// `ProxyCommand` via [`super::hostkey::scan_refusal`], and checks local
+    /// `known_hosts` via `ssh-keygen -F`. Never initiates a network connection,
+    /// runs `ssh-keyscan`, or writes to `known_hosts`. Results are advisory
+    /// only; [`Self::add_with_pins`] remains the authoritative check.
+    pub fn preflight_alias(&self, alias: &str) -> Result<RunnerAliasPreflight, RunnerError> {
+        self.gate(false)?;
+        ssh::validate_alias(alias)?;
+        let env = self.deps().ssh.clone();
+        let config = ssh::run(
+            &env,
+            &ssh::config_argv(&env, alias)?,
+            None,
+            CONFIG_TIMEOUT,
+            ssh::MAX_OUTPUT,
+        )?
+        .check("Reading the ssh configuration")?;
+        let (_target, host, port) = resolved_target_parts(&config.stdout)?;
+        let scan_blocked_reason = super::hostkey::scan_refusal(&config.stdout);
+        let known_hosts_present =
+            super::hostkey::known_hosts_has_entry(&env, &config.stdout, &host, &port);
+        Ok(RunnerAliasPreflight {
+            host,
+            port,
+            known_hosts_present,
+            scan_blocked_reason,
         })
     }
 
