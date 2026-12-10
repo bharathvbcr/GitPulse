@@ -1,11 +1,21 @@
-import { get, writable } from "svelte/store";
 import { logicalLineAt, type LinkBuffer } from "../terminal/links";
+import {
+  findTagEnd,
+  getAttr,
+  isAsciiSpace,
+  parseTagAttributes,
+  type ParsedMarkupAttr,
+} from "./markupAttrScanner";
 import {
   resolveRelativeRepoAsset,
   resolveTerminalFileCandidate,
   utf8ByteLength,
   type TerminalFileTarget,
 } from "./previewPath";
+import {
+  createPreviewViewModeStore,
+  type PreviewViewModeRequest,
+} from "./previewViewModeStore";
 import { extractSvgBlobText, svgBlobToDataUrl } from "./svgPreview";
 import type { FileBlob } from "./types";
 
@@ -133,30 +143,16 @@ export function isHtmlFile(path: string | null | undefined): boolean {
   );
 }
 
-export interface HtmlViewModeRequest {
-  readonly repo: string | null;
-  readonly path: string;
-  readonly fallbackPath?: string;
-  readonly mode: HtmlViewMode;
-  readonly at: number;
-  readonly nonce: number;
-}
+export type HtmlViewModeRequest = PreviewViewModeRequest<HtmlViewMode>;
 
-const pendingMode = writable<HtmlViewModeRequest | null>(null);
-let nextModeNonce = 1;
+const htmlViewModeStore = createPreviewViewModeStore<HtmlViewMode>({
+  matchesPath: isHtmlFile,
+  maxPathLength: MAX_HTML_MODE_PATH,
+  ttlMs: HTML_MODE_TTL_MS,
+});
 
 /** Subscribe-only view so mounted viewers react to right-click open requests. */
-export const htmlViewModeRequest = { subscribe: pendingMode.subscribe };
-
-function normalizeRepoKey(repo: string | null | undefined): string | null {
-  if (!repo) return null;
-  const normalized = repo.trim().replace(/[\\/]+$/, "");
-  return normalized || null;
-}
-
-function normalizeRelativePath(path: string): string {
-  return path.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-}
+export const htmlViewModeRequest = htmlViewModeStore.requestStore;
 
 /**
  * Records a one-shot request to open `path` in `mode` (`preview`, `split`, or `code`).
@@ -169,20 +165,7 @@ export function requestHtmlViewMode(
   now: number = Date.now(),
   fallbackPath?: string,
 ): boolean {
-  const cleanPath = normalizeRelativePath(path);
-  if (!cleanPath || cleanPath.length > MAX_HTML_MODE_PATH || !isHtmlFile(cleanPath)) return false;
-  const cleanFallback = fallbackPath ? normalizeRelativePath(fallbackPath) : undefined;
-  pendingMode.set({
-    repo: normalizeRepoKey(repo),
-    path: cleanPath,
-    ...(cleanFallback && cleanFallback !== cleanPath && isHtmlFile(cleanFallback)
-      ? { fallbackPath: cleanFallback }
-      : {}),
-    mode,
-    at: now,
-    nonce: nextModeNonce++,
-  });
-  return true;
+  return htmlViewModeStore.request(repo, path, mode, now, fallbackPath);
 }
 
 /** True when `request` is unexpired and names `(repo, path)`. */
@@ -192,13 +175,7 @@ export function peekHtmlViewModeMatch(
   path: string | null | undefined,
   now: number = Date.now(),
 ): boolean {
-  if (!request || !path) return false;
-  if (now - request.at > HTML_MODE_TTL_MS) return false;
-  const cleanPath = normalizeRelativePath(path);
-  if (request.path !== cleanPath && request.fallbackPath !== cleanPath) return false;
-  const cleanRepo = normalizeRepoKey(repo);
-  if (request.repo && cleanRepo && request.repo !== cleanRepo) return false;
-  return true;
+  return htmlViewModeStore.peekMatch(request, repo, path, now);
 }
 
 /**
@@ -213,10 +190,7 @@ export function matchHtmlViewMode(
   path: string | null | undefined,
   now: number = Date.now(),
 ): { readonly mode: HtmlViewMode; readonly nonce: number } | null {
-  if (!request) return null;
-  if (now - request.at > HTML_MODE_TTL_MS) return null;
-  if (!peekHtmlViewModeMatch(request, repo, path, now)) return null;
-  return { mode: request.mode, nonce: request.nonce };
+  return htmlViewModeStore.match(request, repo, path, now);
 }
 
 /**
@@ -229,23 +203,12 @@ export function clearHtmlViewModeIfMatches(
   path: string | null | undefined,
   now: number = Date.now(),
 ): void {
-  const current = get(pendingMode);
-  if (!current) return;
-  if (now - current.at > HTML_MODE_TTL_MS || peekHtmlViewModeMatch(current, repo, path, now)) {
-    pendingMode.set(null);
-  }
+  htmlViewModeStore.clearIfMatches(repo, path, now);
 }
 
 /** Clears any pending HTML mode request. For teardown and tests. */
 export function clearHtmlViewMode(): void {
-  pendingMode.set(null);
-}
-
-const MAX_REMEMBERED_MODES = 64;
-const rememberedModes = new Map<string, HtmlViewMode>();
-
-function rememberedModeKey(repo: string | null | undefined, path: string): string {
-  return `${normalizeRepoKey(repo) ?? ""}\0${normalizeRelativePath(path)}`;
+  htmlViewModeStore.clear();
 }
 
 /** Remembers the user's chosen view mode for `(repo, path)` within this session. */
@@ -254,14 +217,7 @@ export function rememberHtmlViewMode(
   path: string,
   mode: HtmlViewMode,
 ): void {
-  if (!path) return;
-  const key = rememberedModeKey(repo, path);
-  if (rememberedModes.has(key)) rememberedModes.delete(key);
-  rememberedModes.set(key, mode);
-  if (rememberedModes.size > MAX_REMEMBERED_MODES) {
-    const oldest = rememberedModes.keys().next().value;
-    if (oldest !== undefined) rememberedModes.delete(oldest);
-  }
+  htmlViewModeStore.remember(repo, path, mode);
 }
 
 /** Returns the last remembered view mode for `(repo, path)`, if any. */
@@ -269,13 +225,12 @@ export function recalledHtmlViewMode(
   repo: string | null | undefined,
   path: string,
 ): HtmlViewMode | null {
-  if (!path) return null;
-  return rememberedModes.get(rememberedModeKey(repo, path)) ?? null;
+  return htmlViewModeStore.recalled(repo, path);
 }
 
 /** Clears remembered HTML view modes. For tests. */
 export function clearRememberedHtmlViewModes(): void {
-  rememberedModes.clear();
+  htmlViewModeStore.clearRemembered();
 }
 
 export interface HtmlDocumentStats {
@@ -366,16 +321,7 @@ function isLocalRef(raw: string): boolean {
 // Linear, comment- and quote-aware HTML & CSS scanners (zero regex backtracking)
 // ---------------------------------------------------------------------------
 
-interface ParsedAttr {
-  readonly name: string;
-  readonly value: string;
-  /** Start of attribute name inside the HTML string. */
-  readonly nameStart: number;
-  /** Start of attribute value token (including quotes, if any), or -1 if boolean attr. */
-  readonly valueStart: number;
-  /** Exclusive end of attribute value token (including closing quote), or name end. */
-  readonly valueEnd: number;
-}
+type ParsedAttr = ParsedMarkupAttr;
 
 type HtmlToken =
   | { readonly kind: "comment"; readonly start: number; readonly end: number }
@@ -413,10 +359,6 @@ type HtmlToken =
       readonly attrs: readonly ParsedAttr[];
     };
 
-function isAsciiSpace(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
-}
-
 function isTagNameStart(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
@@ -428,113 +370,6 @@ function isTagNameChar(code: number): boolean {
     code === 45 || // -
     code === 58 // :
   );
-}
-
-function isAttrNameStop(code: number): boolean {
-  return (
-    isAsciiSpace(code) ||
-    code === 61 || // =
-    code === 62 || // >
-    code === 47 || // /
-    code === 34 || // "
-    code === 39 // '
-  );
-}
-
-/**
- * Finds the closing `>` of an opening tag starting at `from`, skipping over
- * double- and single-quoted attribute values so `alt="a > b"` never terminates
- * the tag prematurely.
- */
-function findTagEnd(html: string, from: number): number {
-  let quote = 0;
-  for (let i = from; i < html.length; i++) {
-    const code = html.charCodeAt(i);
-    if (quote !== 0) {
-      if (code === quote) quote = 0;
-      continue;
-    }
-    if (code === 34 || code === 39) {
-      quote = code;
-    } else if (code === 62) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-/**
- * Parses attributes between `start` (right after tag name) and `end` (index of `>`).
- * Exact attribute names are extracted from whitespace/separator boundaries so
- * `data-src` is never confused with `src`.
- */
-function parseTagAttributes(html: string, start: number, end: number): ParsedAttr[] {
-  const attrs: ParsedAttr[] = [];
-  let i = start;
-  while (i < end) {
-    while (i < end && (isAsciiSpace(html.charCodeAt(i)) || html.charCodeAt(i) === 47)) i++;
-    if (i >= end) break;
-    const nameStart = i;
-    while (i < end && !isAttrNameStop(html.charCodeAt(i))) i++;
-    if (i === nameStart) {
-      i++;
-      continue;
-    }
-    const name = html.slice(nameStart, i).toLowerCase();
-    let j = i;
-    while (j < end && isAsciiSpace(html.charCodeAt(j))) j++;
-    if (j < end && html.charCodeAt(j) === 61) {
-      j++;
-      while (j < end && isAsciiSpace(html.charCodeAt(j))) j++;
-      if (j < end && (html.charCodeAt(j) === 34 || html.charCodeAt(j) === 39)) {
-        const quote = html.charCodeAt(j);
-        const valueStart = j;
-        j++;
-        const innerStart = j;
-        while (j < end && html.charCodeAt(j) !== quote) j++;
-        const innerEnd = j;
-        if (j < end && html.charCodeAt(j) === quote) j++;
-        attrs.push({
-          name,
-          value: decodeBasicEntities(html.slice(innerStart, innerEnd)).trim(),
-          nameStart,
-          valueStart,
-          valueEnd: j,
-        });
-        i = j;
-      } else {
-        const valueStart = j;
-        while (j < end && !isAsciiSpace(html.charCodeAt(j))) j++;
-        // Strip trailing `/` on unquoted self-closing attribute like `<img src=a.png/>`.
-        let valueEnd = j;
-        if (valueEnd === end && valueEnd > valueStart && html.charCodeAt(valueEnd - 1) === 47) {
-          valueEnd -= 1;
-        }
-        attrs.push({
-          name,
-          value: decodeBasicEntities(html.slice(valueStart, valueEnd)).trim(),
-          nameStart,
-          valueStart,
-          valueEnd,
-        });
-        i = j;
-      }
-    } else {
-      attrs.push({
-        name,
-        value: "",
-        nameStart,
-        valueStart: -1,
-        valueEnd: i,
-      });
-      i = j;
-    }
-  }
-  return attrs;
-}
-
-function getAttr(attrs: readonly ParsedAttr[], name: string): ParsedAttr | undefined {
-  return attrs.find((attr) => attr.name === name);
 }
 
 function findRawTextClose(
@@ -663,7 +498,7 @@ function scanHtmlTokens(html: string): HtmlToken[] {
       // Exclude the self-closing `/` from attribute parsing so an unquoted value
       // followed by `/ >` never swallows `/` past the insertion point.
       const attrEnd = selfClosing ? prevNonSpace : gt;
-      const attrs = parseTagAttributes(html, nameEnd, attrEnd);
+      const attrs = parseTagAttributes(html, nameEnd, attrEnd, decodeBasicEntities);
 
       if (name === "script") {
         if (selfClosing) {
