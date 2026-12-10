@@ -31,6 +31,8 @@
   "packageManager": "bun@1.4.2",
   "scripts": {
     "dev": "node scripts/vite-dev.mjs",
+    "prepare": "node scripts/install-hooks.mjs",
+    "hooks:install": "node scripts/install-hooks.mjs --force",
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json && bun run typecheck",
@@ -92,6 +94,7 @@
     "@types/node": "^26.6.11",
     "@typescript/native": "npm:typescript@^7.0.2",
     "@vitest/coverage-v8": "^5.1.2",
+    "lefthook": "2.3.2",
     "svelte": "5.60.1",
     "svelte-check": "^4.7.9",
     "tailwindcss": "^4.3.5",

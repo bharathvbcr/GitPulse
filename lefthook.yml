@@ -1,0 +1,53 @@
+# Declarative local Git hooks managed by Lefthook.
+# Installed automatically by `bun install --frozen-lockfile` (via `prepare`)
+# or manually with `bun run hooks:install`.
+# Skip a single job temporarily with `LEFTHOOK_EXCLUDE=<job-name>`.
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: fixture-identity
+      files: echo lefthook.yml
+      run: bash .githooks/pre-commit {files}
+
+    - name: rustfmt
+      glob: "*.rs"
+      run: rustfmt --check {staged_files}
+
+    - name: frontend-check
+      glob:
+        - "*.ts"
+        - "*.svelte"
+        - "*.js"
+        - "*.css"
+        - "tsconfig*.json"
+      run: bun run check
+
+    - name: design-gate
+      glob:
+        - "*.ts"
+        - "*.svelte"
+        - "*.js"
+        - "*.css"
+        - "tsconfig*.json"
+      run: bun run design:gate
+
+    - name: workflows
+      glob: ".github/workflows/*.yml"
+      run: bun run check:workflows
+
+    - name: secrets
+      run: node scripts/check-staged-secrets.mjs
+
+pre-merge-commit:
+  jobs:
+    - name: fixture-identity
+      files: echo lefthook.yml
+      run: bash .githooks/pre-merge-commit {files}
+
+pre-push:
+  jobs:
+    - name: release-and-fixture-gate
+      use_stdin: true
+      files: echo lefthook.yml
+      run: bash .githooks/pre-push {1} {2} {files}

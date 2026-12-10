@@ -43,24 +43,38 @@ Clone the repository and launch the development environment:
 git clone https://github.com/bharathvbcr/GitPulse.git
 cd GitPulse
 
-# 2. Install frontend dependencies
+# 2. Install frontend dependencies (also installs Lefthook Git hooks via `prepare`)
 bun install --frozen-lockfile
 
-# 3. Point git at the repository's hooks (one-time, per clone)
-git config core.hooksPath .githooks
-
-# 4. Start Tauri in development mode (hot-reloads Rust & Svelte)
+# 3. Start Tauri in development mode (hot-reloads Rust & Svelte)
 bun run tauri dev
 ```
 
 > [!IMPORTANT]
-> Step 3 installs `.githooks/pre-push`, which refuses a release tag that would
-> publish the wrong tree. The release workflow triggers on `v*`, checks the tag
-> out and builds *that* tree, so a tag left behind on an older commit passes
-> every gate in CI and ships a self-consistent build of code you did not mean to
-> release — the one release failure a workflow cannot see, because it cannot
-> know which commit you meant. Deliberately re-releasing an older commit is
-> `git push --no-verify`.
+> Step 2 installs the repository's [Lefthook](lefthook.yml) hooks automatically
+> (skipped when `CI=true` or `--ignore-scripts` is passed; run
+> `bun run hooks:install` to reinstall or clear a stale local `core.hooksPath`).
+>
+> - **`pre-commit`** runs staged checks in parallel: fixture-identity validation
+>   (`.githooks/pre-commit`), `rustfmt --check` on staged `*.rs` files,
+>   `bun run check` and `bun run design:gate` on staged frontend files
+>   (`*.ts`, `*.svelte`, `*.js`, `*.css`, `tsconfig*.json`),
+>   `bun run check:workflows` on staged `.github/workflows/*.yml` files, and
+>   staged secret scanning (`gitleaks protect --staged` when installed, or the
+>   built-in scanner in `scripts/check-staged-secrets.mjs`). Run
+>   `bunx lefthook run pre-commit` anytime for local check parity before
+>   committing. To skip a single slow job temporarily instead of bypassing every
+>   guard with `--no-verify`, set `LEFTHOOK_EXCLUDE`, for example
+>   `LEFTHOOK_EXCLUDE=frontend-check git commit ...`.
+> - **`pre-merge-commit`** delegates to `.githooks/pre-merge-commit` to refuse
+>   fixture identities on merge commits.
+> - **`pre-push`** delegates to `.githooks/pre-push`, which refuses fixture
+>   commits and any release tag that would publish the wrong tree. The release
+>   workflow triggers on `v*`, checks the tag out and builds *that* tree, so a
+>   tag left behind on an older commit passes every gate in CI and ships a
+>   self-consistent build of code you did not mean to release — the one release
+>   failure a workflow cannot see, because it cannot know which commit you meant.
+>   Deliberately re-releasing an older commit is `git push --no-verify`.
 
 > [!NOTE]
 > The dev launcher automatically finds a free Vite port (5173, falling back through 5174–5193). Set `GITPULSE_DEV_PORT=<port>` to pin a custom port.
@@ -378,6 +392,7 @@ several were added after the drift had already happened.
 | `codesign-shim-contract` | The macOS universal bundle that now *has* every helper still dies at codesign. Tauri copies every `[[bin]]` into `Contents/MacOS` and signs them in manifest order — main binary first. Once `Info.plist` is in the bundle, codesign treats that file as the bundle executable and every other Mach-O in the same directory as nested code that must already be signed. `lipo` produces unsigned helpers, so the main-binary sign fails with `code object is not signed at all / In subcomponent: <helper>`. A thin `tauri build` cannot see it: linker ad-hoc signatures survive a single-arch copy. `scripts/bin/codesign` signs every sibling Cargo.toml declares, with Tauri's own identity and flags, before the main binary. The contract drives that with a recorder, and on Darwin reproduces Apple's nested-code refusal against `/usr/bin/codesign` so a future codesign that stops caring would fail the characterisation rather than leave the shim looking load-bearing. |
 | `pre-push-hook-contract` | A release tag that publishes a tree nobody meant to ship. `release.yml` triggers on `v*`, checks the tag out, and builds *that* tree — so every gate it runs (version manifests, changelog section) is evaluated at the tagged commit, and a tag left behind on an older commit passes all of them. `v0.0.6` sat 26 commits back with its own self-consistent 0.0.6 manifests and a 30-line `[0.0.6]` changelog section, so nothing in CI could have objected. The job cannot know which commit you meant; only the machine holding both the tag and the work can, which is why the check is a pre-push hook (`git config core.hooksPath .githooks`). The contract exists because an unrun hook and a passing hook look identical, and it derives the guarded glob from the workflow's own trigger so widening one without the other fails here. |
 | `fixture-author-hook-contract` | A test-fixture identity becoming the author or committer of a real commit. A fixture that writes `user.email` into this checkout's git config signs every later commit with it, and `.githooks/pre-commit` is what refuses that — but an unrun hook looks the same as a passing one. The test drives the real hook against real `git commit`s: the contract identity and the other fixture addresses are refused as author, as committer, and on an amend that would keep a fixture author, and a real identity still commits. Only `git commit` runs pre-commit, so the test also drives `.githooks/pre-merge-commit` against a real merge and `.githooks/pre-push` against real pushes to a bare remote: a fixture commit that bypassed pre-commit is refused at push, on an existing or a new branch, while one the remote already holds does not block later pushes. Pushing to a second remote, annotated-tag taggers, forty refs in one push, a five-thousand-commit history, addresses holding spaces, and a pushed object that cannot be read (refused, never passed) are covered too. The rule lives in `.githooks/lib/fixture-identity.sh`; it and `GitWriter::is_fixture_author_email` are both tested against `.githooks/lib/fixture-identity.cases`. |
+| `lefthook-contract` | Local Git hooks silently staying inactive in fresh clones or dev containers, or losing parallel staged checks. Pins the `lefthook` devDependency, `prepare` / `hooks:install` scripts, `lefthook.yml` schema validity and delegation to `.githooks/*`, CI-safe installation and stale local `core.hooksPath` cleanup in `scripts/install-hooks.mjs`, `.devcontainer/setup.sh` hook activation, and staged secret scanning in `scripts/check-staged-secrets.mjs`. |
 | `owner-home-path-contract` | The owner's home folder (`/Users/<owner>`, `/home/<owner>`, `C:\Users\<owner>` or the dashed Claude project-directory form, in any case) in a tracked file. It names the person and makes a command or test work on one machine only. Prose says "this repository", a command takes `--project-root "$PWD"`, a fixture uses a neutral home such as `/Users/someone`, and a test that needs a sibling checkout finds it with `findSibling` or `tool_install::find_sibling`. The scan is `git grep` over tracked files; a scan that could not run fails rather than reading as clean, and a planted-file control proves each spelling is caught before the repository's silence is trusted. |
 | `crash-windows-contract` | The list of crash windows in three write paths (the ledger, the ops log in `git_writer.rs`, worktree merge) drifting from the Rust source. `scripts/crash-windows.json` ties each window to its injection point and the test that proves recovery, or lists it uncovered with the reason. The test fails on a test-only hook in the scanned files that no row names, a row naming a hook or test that is gone, a cited test that is `#[ignore]`d or cfg-gated without the row saying so, and a duplicate id. It reads source text and does not run the Rust tests. Its scope is those files only, not the codebase; `crash-windows` holds the checking logic and its unit tests. |
 | `crash-report-contract` | The crash report's four Rust writers moving: the one panic hook recording the marker, `begin_session` in `setup`, `mark_clean_exit` in the single teardown run, and `record_web_content` in the web-content termination handler. It reads source text only; the hooks firing is covered by the Rust tests in `logging/crash.rs`. |

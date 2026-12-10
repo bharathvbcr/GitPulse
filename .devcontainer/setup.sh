@@ -78,6 +78,16 @@ sudo install -m 0755 "$DOWNLOAD_DIR/bun/bun" /usr/local/bin/bun
 
 # DevMap at the repo's pin (DEVMAP_REV in ci.yml): one installer shared with the
 # cloud/SSH bootstrap. --strict so a container without it refuses to come up.
-bash "$(dirname "$0")/../scripts/cloud/setup.sh" --strict
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+bash "$REPO_ROOT/scripts/cloud/setup.sh" --strict
 
-echo "GitPulse dev container ready. Run 'bun install --frozen-lockfile' then 'bun run ci:local'."
+# Install workspace dependencies and activate Lefthook Git hooks so the
+# container comes up with local pre-commit, pre-merge-commit, and pre-push
+# guardrails active without manual steps.
+(
+  cd "$REPO_ROOT"
+  bun install --frozen-lockfile
+  bun run hooks:install
+)
+
+echo "GitPulse dev container ready. Lefthook hooks are installed; run 'bun run ci:local' to verify."
