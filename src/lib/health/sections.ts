@@ -19,16 +19,38 @@
  * fails both, so the declared order cannot quietly stop being the real one.
  */
 
+import type { HealthTone } from "./summary";
+
+export type HealthDomainId = "security" | "dependencies" | "code-map" | "agent-host";
+
+export interface HealthDomainSpec {
+  id: HealthDomainId;
+  label: string;
+}
+
+/**
+ * Domain groups for the Health navigation rail, in display order.
+ *
+ * `summary` (the top verdict banner) and `plan` (the conditional remediation
+ * plan banner) sit outside the four navigable domains.
+ */
+export const HEALTH_DOMAINS: readonly HealthDomainSpec[] = Object.freeze([
+  { id: "security", label: "Security" },
+  { id: "dependencies", label: "Dependencies" },
+  { id: "code-map", label: "Code map" },
+  { id: "agent-host", label: "Agent & host" },
+]);
+
 export interface HealthSectionSpec {
-  /** DOM id of the section, and the jump target of its summary chip. */
+  /** DOM id of the section, and the target of its rail item. */
   id: string;
-  /** Short form, for the jump chip where horizontal room is scarce. */
+  /** Short form, for the rail item where horizontal room is scarce. */
   label: string;
   /**
    * Full form, for the section's own `<h3>`. Separate from `label` because
-   * "Outdated" is the right chip and "Outdated npm packages" is the right
+   * "Outdated" is the right rail label and "Outdated npm packages" is the right
    * heading — the scope qualifier matters once you are reading the table, and
-   * costs a line wrap in a chip row.
+   * costs a line wrap in a narrow rail.
    */
   heading: string;
   /**
@@ -36,6 +58,11 @@ export interface HealthSectionSpec {
    * Short: it is read out before the section's contents.
    */
   summary: string;
+  /**
+   * Domain group in the Health navigation rail. Absent on top-level banners
+   * (`summary` and `plan`) that sit outside the rail.
+   */
+  domain?: HealthDomainId;
 }
 
 // Width: the panel has no content measure of its own. It sits in `PageBody`
@@ -71,18 +98,21 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     label: "Vulnerabilities",
     heading: "Vulnerabilities",
     summary: "Known advisories against this repository's dependencies.",
+    domain: "security",
   },
   {
     id: "dependabot",
     label: "Dependabot",
     heading: "GitHub Dependabot",
     summary: "Open Dependabot alerts fetched from GitHub.",
+    domain: "security",
   },
   {
     id: "code-scanning",
     label: "Code scanning",
     heading: "GitHub Code Scanning",
     summary: "Open GitHub code scanning alerts.",
+    domain: "security",
   },
   {
     // Secrets had a page of its own under Insights. It is a finding about
@@ -93,42 +123,49 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     heading: "Working-tree secrets",
     summary:
       "Secrets matched in the working tree, located against Git. No secret values are shown.",
+    domain: "security",
   },
   {
     id: "issues",
     label: "Issues",
     heading: "Issues",
     summary: "Repository configuration findings from the local scan.",
+    domain: "dependencies",
   },
   {
     id: "outdated",
     label: "Outdated",
     heading: "Outdated npm packages",
     summary: "npm packages behind their latest published release.",
+    domain: "dependencies",
   },
   {
     id: "packages",
     label: "Packages",
     heading: "Packages",
     summary: "Package manifests and the other ecosystems detected here.",
+    domain: "dependencies",
   },
   {
     id: "code-graph",
     label: "Code map",
     heading: "Code map",
     summary: "Whether this repository has an indexed code map, and its size.",
+    domain: "code-map",
   },
   {
     id: "dead-code",
     label: "Dead code",
     heading: "Dead-code candidates",
     summary: "Symbols the code map found no reference to.",
+    domain: "code-map",
   },
   {
     id: "terminal-incidents",
     label: "Terminal incidents",
     heading: "Terminal incidents",
     summary: "Terminal sessions that were killed together from outside Waylode, and who sent the signal.",
+    domain: "agent-host",
   },
   {
     id: "host-load",
@@ -136,12 +173,48 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     heading: "Host load",
     summary:
       "This machine's memory pressure, the agent sessions running on it, and what is using memory — for every repository, not just this one.",
-  },]);
+    domain: "agent-host",
+  },
+]);
 
 /** Section ids in rendered order. */
 export const HEALTH_SECTION_IDS: readonly string[] = Object.freeze(
   HEALTH_SECTIONS.map((section) => section.id),
 );
+
+/** Navigable sections shown in the domain rail, in catalog order. */
+export const HEALTH_NAV_SECTIONS: readonly HealthSectionSpec[] = Object.freeze(
+  HEALTH_SECTIONS.filter((section) => section.domain !== undefined),
+);
+
+export interface HealthDomainGroup {
+  domain: HealthDomainSpec;
+  sections: readonly HealthSectionSpec[];
+}
+
+/** Sections grouped by domain in catalog order, for the navigation rail and narrow selector. */
+export function healthSectionsByDomain(): readonly HealthDomainGroup[] {
+  return HEALTH_DOMAINS.map((domain) => ({
+    domain,
+    sections: HEALTH_NAV_SECTIONS.filter((section) => section.domain === domain.id),
+  }));
+}
+
+/**
+ * Default active section: the first navigable section with `critical` or `warn`
+ * tone, falling back to `vulnerabilities` when the repository is clear.
+ */
+export function defaultHealthSection(
+  tones: ReadonlyMap<string, HealthTone | null | undefined>,
+): string {
+  for (const section of HEALTH_NAV_SECTIONS) {
+    const tone = tones.get(section.id);
+    if (tone === "critical" || tone === "warn") {
+      return section.id;
+    }
+  }
+  return "vulnerabilities";
+}
 
 /** DOM id of a section's region, used by both the section and its jump chip. */
 export function healthSectionDomId(id: string): string {

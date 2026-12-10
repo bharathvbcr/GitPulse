@@ -36,6 +36,8 @@
      * past on the way to a table that looks authoritative.
      */
     caveat = null,
+    /** Hide the visible heading bar while keeping the accessible `<h3>` for `aria-labelledby`. */
+    hideHeading = false,
     /** Controls for this section, rendered opposite the heading. */
     actions,
     children,
@@ -44,6 +46,7 @@
     count?: SectionCount | null;
     tone?: HealthTone | null;
     caveat?: string | null;
+    hideHeading?: boolean;
     actions?: import("svelte").Snippet;
     children: import("svelte").Snippet;
   } = $props();
@@ -68,20 +71,24 @@
     class="scroll-mt-2 space-y-2 focus:outline-hidden"
   >
     <span id={`${headingId}-desc`} class="sr-only">{spec.summary}</span>
-    <div class="flex items-center justify-between gap-3 flex-wrap">
-      <h3 id={headingId} class="gp-label flex items-baseline gap-2">
-        <span>{spec.heading}</span>
-        {#if count}
-          <!-- The count and its disclosure are one string from one owner, so
-               a bounded section cannot print only what survived the bound. -->
-          <span class="font-mono {bounded ? 'text-warn' : 'text-textMuted'}">({formatSectionCount(count)})</span>
-        {/if}
-        {#if tone}
-          <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(tone)}>{toneLabel(tone)}</span>
-        {/if}
-      </h3>
-      {@render actions?.()}
-    </div>
+    {#if hideHeading}
+      <h3 id={headingId} class="sr-only">{spec.heading}</h3>
+    {:else}
+      <div class="flex items-center justify-between gap-3 flex-wrap">
+        <h3 id={headingId} class="gp-label flex items-baseline gap-2">
+          <span>{spec.heading}</span>
+          {#if count}
+            <!-- The count and its disclosure are one string from one owner, so
+                 a bounded section cannot print only what survived the bound. -->
+            <span class="font-mono {bounded ? 'text-warn' : 'text-textMuted'}">({formatSectionCount(count)})</span>
+          {/if}
+          {#if tone}
+            <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(tone)}>{toneLabel(tone)}</span>
+          {/if}
+        </h3>
+        {@render actions?.()}
+      </div>
+    {/if}
     {#if caveat}
       <p class="text-meta text-warn leading-relaxed">{caveat}</p>
     {/if}

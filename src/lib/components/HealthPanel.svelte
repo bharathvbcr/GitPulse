@@ -107,6 +107,7 @@
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
+  import { defaultHealthSection } from "../health/sections";
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
@@ -117,11 +118,14 @@
   import HealthTable from "./health/HealthTable.svelte";
   import HostLoadSection from "./health/HostLoadSection.svelte";
   import HealthSummaryCard from "./health/HealthSummaryCard.svelte";
+  import HealthDomainRail, { type HealthRailItemStatus } from "./health/HealthDomainRail.svelte";
   import GithubAlertsSection from "./health/GithubAlertsSection.svelte";
   import AlertLinkButton from "./health/AlertLinkButton.svelte";
   import TerminalIncidentsSection from "./health/TerminalIncidentsSection.svelte";
+  import { terminalIncidentsRailStatus } from "../health/terminalIncidents";
   import HostReliefSection from "./health/HostReliefSection.svelte";
   import SecretsSection from "./health/SecretsSection.svelte";
+  import { hostLoadStatus } from "../stores/hostLoadStore";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { runManviAction } from "../terminal/manviAction";
   import { formatError } from "../ui/formatError";
@@ -465,6 +469,110 @@
     total: codeScanning?.alerts.length ?? 0,
     atLeast: codeScanning?.truncated === true,
   }));
+
+  /**
+   * Split-pane section selection. Null until the user explicitly picks a
+   * section in the rail; while null, the active section defaults to the first
+   * section with a `critical` or `warn` tone (falling back to `vulnerabilities`).
+   */
+  let userSelectedSection = $state<string | null>(null);
+  let detailPaneEl = $state<HTMLDivElement | null>(null);
+
+  let hostLoadRailStatus = $derived.by<HealthRailItemStatus>(() => {
+    const status = $hostLoadStatus;
+    if (!status) return { tone: "unknown", value: "unavailable" };
+    const tier = status.governor.tier;
+    const pressure = status.snapshot?.host?.pressure;
+    const pressureVal = pressure?.status === "value" ? pressure.value : null;
+    if (tier === "severe" || pressureVal === "critical") {
+      return { tone: "critical", value: tier === "severe" ? "severe" : "critical" };
+    }
+    if (tier === "elevated" || tier === "guarded" || pressureVal === "warn") {
+      return {
+        tone: "warn",
+        value: tier === "elevated" || tier === "guarded" ? tier : "warn",
+      };
+    }
+    if (pressureVal === "normal") {
+      return { tone: "clear", value: "normal" };
+    }
+    return { tone: "unknown", value: "unavailable" };
+  });
+
+  let railStatuses = $derived.by<ReadonlyMap<string, HealthRailItemStatus>>(() => {
+    const map = new Map<string, HealthRailItemStatus>();
+    const countsById: Record<string, SectionCount | null> = {
+      vulnerabilities: vulnerabilityCount,
+      dependabot: dependabotCount,
+      "code-scanning": codeScanningCount,
+      issues: issuesCount,
+      outdated: outdatedCount,
+      "dead-code": deadSymbols.length > 0 ? deadCodeCount : null,
+    };
+
+    for (const facet of summary?.facets ?? []) {
+      map.set(facet.id, {
+        tone: facet.tone,
+        value: facet.value,
+        count: countsById[facet.id] ?? null,
+        title: facet.caveat,
+      });
+    }
+
+    const manifestCount = shownReport?.manifests.length ?? 0;
+    const ecoCount = shownReport?.ecosystems.length ?? 0;
+    if (manifestCount > 0) {
+      map.set("packages", {
+        tone: "note",
+        value: `${manifestCount} ${manifestCount === 1 ? "manifest" : "manifests"}`,
+        count: { shown: manifestCount, total: manifestCount },
+      });
+    } else if (ecoCount > 0) {
+      map.set("packages", {
+        tone: "note",
+        value: `${ecoCount} ${ecoCount === 1 ? "ecosystem" : "ecosystems"}`,
+        count: { shown: ecoCount, total: ecoCount },
+      });
+    } else {
+      map.set("packages", { tone: "clear", value: "none" });
+    }
+
+    if (codegraph?.available) {
+      map.set("code-graph", {
+        tone: "clear",
+        value: codegraph.total_files != null ? `${codegraph.total_files} files` : "indexed",
+      });
+    } else if (codegraphReadError) {
+      map.set("code-graph", {
+        tone: "unknown",
+        value: "unreadable",
+        title: codegraphReadError,
+      });
+    } else if (codegraph) {
+      map.set("code-graph", {
+        tone: "unknown",
+        value: "not built",
+        title: codegraph.reason ?? undefined,
+      });
+    } else {
+      map.set("code-graph", { tone: "unknown", value: "not read" });
+    }
+
+    map.set("terminal-incidents", $terminalIncidentsRailStatus);
+    map.set("host-load", hostLoadRailStatus);
+    return map;
+  });
+
+  let sectionTones = $derived.by(
+    () => new Map([...railStatuses.entries()].map(([id, item]) => [id, item.tone])),
+  );
+
+  let activeSection = $derived(userSelectedSection ?? defaultHealthSection(sectionTones));
+
+  function selectSection(id: string) {
+    userSelectedSection = id;
+    if (detailPaneEl) detailPaneEl.scrollTop = 0;
+  }
 
   /**
    * Why the dead-code answer is not an all-clear, above the table rather than
@@ -1077,6 +1185,7 @@
       // Nothing said about the repository just left belongs on this one.
       errorMsg = null;
       held = null;
+      userSelectedSection = null;
       if (cached) {
         report = cached.deps;
         reportPath = path;
@@ -1248,7 +1357,7 @@
 
   <!-- Rendered by both the load-error branch and the report branch: a failed
        local scan says nothing about GitHub alerts that were fetched fine. -->
-  {#snippet githubSections()}
+  {#snippet dependabotSection()}
     <GithubAlertsSection
       id="dependabot"
       report={dependabot}
@@ -1261,6 +1370,9 @@
       columns={DEPENDABOT_COLUMNS}
       row={dependabotRows}
     />
+  {/snippet}
+
+  {#snippet codeScanningSection()}
     <GithubAlertsSection
       id="code-scanning"
       report={codeScanning}
@@ -1273,6 +1385,11 @@
       columns={CODE_SCANNING_COLUMNS}
       row={codeScanningRows}
     />
+  {/snippet}
+
+  {#snippet githubSections()}
+    {@render dependabotSection()}
+    {@render codeScanningSection()}
   {/snippet}
 
   <!-- Its own scan, independent of the dependency scan: rendered whether that
@@ -1495,7 +1612,10 @@
     </details>
   {/snippet}
 
-  <PageBody>
+  <PageBody
+    class={shownReport ? "pb-0" : ""}
+    bodyClass={shownReport ? "pb-6 @2xl:h-full @2xl:min-h-0 @2xl:overflow-hidden @2xl:pb-4" : ""}
+  >
     {#if !shownReport}
       {@render githubFreshness()}
     {/if}
@@ -1503,7 +1623,7 @@
          visible in every state instead of shadowing (or being shadowed by) the
          load-error branch. Same shape as GitHubPanel's actionError banner. -->
     {#if actionError}
-      <div role="status" class="gp-notice" data-tone="warn">
+      <div role="status" class="gp-notice shrink-0" data-tone="warn">
         <div class="min-w-0 flex-1">{actionError}</div>
       </div>
     {/if}
@@ -1522,27 +1642,44 @@
       {@render githubSections()}
       {@render secretsSection()}
     {:else if shownReport}
-      {#if errorMsg}
-        {@render scanFailureBanner()}
-      {/if}
-      {#if summary}
-        <HealthSection id="summary">
-          <HealthSummaryCard {summary} rendered={renderedSections} />
-        </HealthSection>
-      {/if}
-      {@render githubFreshness()}
+      <div class="shrink-0 space-y-2">
+        {#if errorMsg}
+          {@render scanFailureBanner()}
+        {/if}
+        {#if summary}
+          <HealthSection id="summary" hideHeading>
+            <HealthSummaryCard {summary} rendered={renderedSections} />
+          </HealthSection>
+        {/if}
+        {@render githubFreshness()}
+      </div>
 
-      {#if planError}
-        <div role="alert" class="gp-notice" data-tone="danger">
-          <div class="min-w-0 flex-1">
-            <span class="font-medium">{PLAN_FAILED}</span>
-            {planError}
-          </div>
-        </div>
-      {/if}
+      <div
+        class="flex-1 min-h-0 flex flex-col @2xl:grid @2xl:grid-cols-[16.25rem_minmax(0,1fr)] gap-3 @2xl:gap-4"
+        data-health-split-pane
+      >
+        <HealthDomainRail
+          {activeSection}
+          statuses={railStatuses}
+          onselect={selectSection}
+        />
 
-      {#if plan || fixing}
-        <HealthSection id="plan">
+        <div
+          bind:this={detailPaneEl}
+          data-health-detail-pane
+          class="min-w-0 min-h-0 @2xl:overflow-y-auto @2xl:pr-1 space-y-4 pb-6"
+        >
+          {#if planError}
+            <div role="alert" class="gp-notice" data-tone="danger">
+              <div class="min-w-0 flex-1">
+                <span class="font-medium">{PLAN_FAILED}</span>
+                {planError}
+              </div>
+            </div>
+          {/if}
+
+          {#if plan || fixing}
+            <HealthSection id="plan">
           {#snippet actions()}
             <div class="flex items-center gap-2">
               {#if plan}
@@ -1685,6 +1822,7 @@
         </HealthSection>
       {/if}
 
+      <div class:hidden={activeSection !== "vulnerabilities"}>
       <HealthSection
         id="vulnerabilities"
         count={vulnerabilityCount}
@@ -1764,10 +1902,19 @@
           />
         {/if}
       </HealthSection>
+      </div>
 
-      {@render githubSections()}
-      {@render secretsSection()}
+      <div class:hidden={activeSection !== "dependabot"}>
+        {@render dependabotSection()}
+      </div>
+      <div class:hidden={activeSection !== "code-scanning"}>
+        {@render codeScanningSection()}
+      </div>
+      <div class:hidden={activeSection !== "secrets"}>
+        {@render secretsSection()}
+      </div>
 
+      <div class:hidden={activeSection !== "issues"}>
       <HealthSection id="issues" count={issuesCount} tone={facetTone("issues")}>
         {#if shownReport.issues.length === 0}
           <EmptyState icon={ShieldCheck} title="No repository configuration issues were reported by this scan." compact />
@@ -1792,7 +1939,9 @@
           <ListPreviewToggle total={shownReport.issues.length} noun="issues" bind:expanded={expandedLists.issues} />
         {/if}
       </HealthSection>
+      </div>
 
+      <div class:hidden={activeSection !== "outdated"}>
       <HealthSection id="outdated" count={outdatedCount} tone={facetTone("outdated")}>
         {#if shownReport.outdated.length === 0}
           {#if shownReport.npm_cli_present}
@@ -1825,7 +1974,9 @@
           />
         {/if}
       </HealthSection>
+      </div>
 
+      <div class:hidden={activeSection !== "packages"}>
       <HealthSection id="packages">
         {#snippet actions()}
           <!-- The toolchain the local scan actually used. It sat between the
@@ -1923,11 +2074,13 @@
           />
         {/if}
       </HealthSection>
+      </div>
 
       <!-- Stated whether or not there is anything to show. Impact edges,
            symbol search and the dead-code table all go quiet without a code
            map, and this is the only thing that says which kind of quiet
            it is. -->
+      <div class:hidden={activeSection !== "code-graph"}>
       <HealthSection id="code-graph">
         {#if codegraph?.available}
           <div class="rounded-2xl border border-edge bg-surface p-3 shadow-card">
@@ -1973,7 +2126,9 @@
           </div>
         {/if}
       </HealthSection>
+      </div>
 
+      <div class:hidden={activeSection !== "dead-code"}>
       <HealthSection
         id="dead-code"
         count={deadSymbols.length > 0 ? deadCodeCount : null}
@@ -2036,16 +2191,23 @@
           </div>
         {/if}
       </HealthSection>
+      </div>
 
-      <TerminalIncidentsSection />
+      <div class:hidden={activeSection !== "terminal-incidents"}>
+        <TerminalIncidentsSection />
+      </div>
 
       <!-- Machine-wide, not this repository's: the same readings under every
            repository's Health. Last, because it is context for the findings
            above rather than one of them. -->
+      <div class:hidden={activeSection !== "host-load"}>
       <HealthSection id="host-load">
         <HostLoadSection />
         <HostReliefSection />
       </HealthSection>
+      </div>
+        </div>
+      </div>
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}

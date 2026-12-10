@@ -4,10 +4,18 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import GithubAlertsSection from "./GithubAlertsSection.svelte";
+import HealthDomainRail from "./HealthDomainRail.svelte";
 import HealthSection from "./HealthSection.svelte";
+import HealthSummaryCard from "./HealthSummaryCard.svelte";
 import HealthTable from "./HealthTable.svelte";
 import * as sections from "../../health/sections";
-import { HEALTH_SECTIONS } from "../../health/sections";
+import {
+  HEALTH_DOMAINS,
+  HEALTH_NAV_SECTIONS,
+  HEALTH_SECTIONS,
+  defaultHealthSection,
+  healthSectionsByDomain,
+} from "../../health/sections";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = (file: string) => readFileSync(join(here, file), "utf8");
@@ -315,5 +323,71 @@ describe("HealthPanel — verdict first, identifiers truncated", () => {
       expect(panel, cell).toContain(cell);
     }
     expect(panel).toMatch(/font-mono text-textPrimary truncate" title=\{pkg\.name\}/);
+  });
+});
+
+describe("Health domain rail and default selection", () => {
+  it("groups all 11 navigable sections into the four domains in catalog order", () => {
+    expect(HEALTH_DOMAINS.map((d) => d.id)).toEqual([
+      "security",
+      "dependencies",
+      "code-map",
+      "agent-host",
+    ]);
+    const groups = healthSectionsByDomain();
+    expect(groups).toHaveLength(4);
+    expect(groups.flatMap((g) => g.sections.map((s) => s.id))).toEqual(
+      HEALTH_NAV_SECTIONS.map((s) => s.id),
+    );
+    expect(HEALTH_NAV_SECTIONS).toHaveLength(11);
+  });
+
+  it("defaults initial selection to the first critical or warn section, falling back to vulnerabilities", () => {
+    expect(defaultHealthSection(new Map([["vulnerabilities", "clear"], ["dependabot", "warn"]]))).toBe("dependabot");
+    expect(defaultHealthSection(new Map([["vulnerabilities", "clear"], ["secrets", "critical"]]))).toBe("secrets");
+    expect(defaultHealthSection(new Map([["vulnerabilities", "clear"], ["outdated", "note"], ["code-graph", "unknown"]]))).toBe("vulnerabilities");
+    expect(defaultHealthSection(new Map())).toBe("vulnerabilities");
+  });
+
+  it("renders all four domains, aria-current on the active item, and a narrow grouped selector", () => {
+    const statuses = new Map([
+      ["vulnerabilities", { tone: "critical" as const, value: "1 high" }],
+      ["host-load", { tone: "clear" as const, value: "normal" }],
+    ]);
+    const { body } = render(HealthDomainRail, {
+      props: {
+        activeSection: "host-load",
+        statuses,
+        onselect: () => {},
+      },
+    });
+    for (const domain of HEALTH_DOMAINS) {
+      expect(body).toContain(`data-health-domain="${domain.id}"`);
+      expect(body).toContain(`<optgroup label="${domain.label.replaceAll("&", "&amp;")}"`);
+    }
+    expect(body).toContain('data-health-nav-item="host-load"');
+    expect(body).toContain('aria-current="page"');
+    expect(body).toContain("1 high");
+    expect(body).toContain("normal");
+    expect(body).toContain("data-health-narrow-selector");
+  });
+
+  it("condenses HealthSummaryCard while preserving headline, tone icon, and expandable caveats", () => {
+    const { body } = render(HealthSummaryCard, {
+      props: {
+        summary: {
+          tone: "critical",
+          headline: "Action needed: Vulnerabilities 1 high",
+          facets: [{ id: "vulnerabilities", label: "Vulnerabilities", value: "1 high", tone: "critical" }],
+          caveats: ["Reason one", "Reason two"],
+          clearClaimable: false,
+        },
+      },
+    });
+    expect(body).toContain("Action needed: Vulnerabilities 1 high");
+    expect(body).toContain("data-health-caveats");
+    expect(body).toContain("2");
+    expect(body).toContain("reasons this is not a complete");
+    expect(body).not.toContain('aria-label="Health summary by area"');
   });
 });

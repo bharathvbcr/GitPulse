@@ -22,6 +22,7 @@
     topLevelOffers,
     sessionLedgerStore,
     subscribeSessionLedger,
+    terminalIncidentsRailStatus,
     watchTerminalIncidents,
     type SessionLedgerOffer,
   } from "../../health/terminalIncidents";
@@ -44,6 +45,30 @@
   const ledgerOffers = $derived($sessionLedgerStore.offers);
   const ledgerUnreconciled = $derived($sessionLedgerStore.reconcile_pending === true);
   const ledgerReopenable = $derived(reopenableOffers(topLevelOffers(ledgerOffers)));
+
+  $effect(() => {
+    if (loadError) {
+      terminalIncidentsRailStatus.set({ tone: "unknown", value: "unavailable" });
+    } else if (ledgerUnreconciled) {
+      terminalIncidentsRailStatus.set({ tone: "unknown", value: "reconciling" });
+    } else if (incidents.length > 0) {
+      terminalIncidentsRailStatus.set({
+        tone: "warn",
+        value: `${incidents.length} ${incidents.length === 1 ? "incident" : "incidents"}`,
+        count: { shown: incidents.length, total: incidents.length },
+      });
+    } else if (ledgerOffers.length > 0) {
+      terminalIncidentsRailStatus.set({
+        tone: "note",
+        value: `${ledgerOffers.length} recoverable`,
+        count: { shown: ledgerOffers.length, total: ledgerOffers.length },
+      });
+    } else if (loaded) {
+      terminalIncidentsRailStatus.set({ tone: "clear", value: "none" });
+    } else {
+      terminalIncidentsRailStatus.set({ tone: "unknown", value: "checking" });
+    }
+  });
 
   function failureLine(verb: string, object: string, cause: unknown): string {
     const failure = describeFailure({ verb, object }, cause);
