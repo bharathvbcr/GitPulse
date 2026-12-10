@@ -21,7 +21,7 @@ use gtk::{gdk, glib, prelude::*, AboutDialog, Container, Orientation};
 use mnemonic::{from_gtk_mnemonic, to_gtk_mnemonic};
 use std::{
     cell::RefCell,
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, HashSet},
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -40,6 +40,7 @@ pub struct PlatformMenu {
     gtk_menubars: HashMap<u32, gtk::MenuBar>,
     gtk_windows: HashMap<u32, glib::WeakRef<gtk::Window>>,
     accel_group: Option<gtk::AccelGroup>,
+    accel_group_suspended_windows: HashSet<u32>,
     /// dedicated menu for tray or context menus
     gtk_menu: (u32, Option<gtk::Menu>),
 }
@@ -50,18 +51,22 @@ impl PlatformMenu {
             gtk_menubars: HashMap::new(),
             gtk_windows: HashMap::new(),
             accel_group: None,
+            accel_group_suspended_windows: HashSet::new(),
             gtk_menu: (COUNTER.next(), None),
         }
     }
 
     pub fn destroy(&mut self, children: &[MenuItemKind]) {
         if let Some(accel_group) = &self.accel_group {
-            for (_, window) in self.gtk_windows.drain() {
-                if let Some(window) = window.upgrade() {
-                    window.remove_accel_group(accel_group);
+            for (id, window) in self.gtk_windows.drain() {
+                if !self.accel_group_suspended_windows.remove(&id) {
+                    if let Some(window) = window.upgrade() {
+                        window.remove_accel_group(accel_group);
+                    }
                 }
             }
         }
+        self.accel_group_suspended_windows.clear();
 
         for (id, menu) in self.gtk_menubars.drain() {
             drop_children_from_menu_and_destroy(id, &menu, children);
@@ -212,8 +217,51 @@ impl PlatformMenu {
 
         // Remove the [`gtk::Menubar`] from the widget tree
         unsafe { menu_bar.destroy() };
-        // Detach the accelerators from the window
-        window.remove_accel_group(self.accel_group.as_ref().unwrap());
+        // Detach the accelerators from the window unless already suspended
+        let was_suspended = self.accel_group_suspended_windows.remove(&id);
+        if !was_suspended {
+            if let Some(accel_group) = self.accel_group.as_ref() {
+                window.remove_accel_group(accel_group);
+            }
+        }
+        Ok(())
+    }
+
+    /// Detaches this menu's `gtk::AccelGroup` from `window` so GTK stops
+    /// intercepting accelerator keystrokes before child widgets (such as a
+    /// focused webview terminal), while keeping the menu bar and all menu
+    /// accelerator labels intact. Idempotent.
+    pub fn suspend_accelerators_for_gtk_window<W>(&mut self, window: &W) -> crate::Result<()>
+    where
+        W: IsA<gtk::Window>,
+    {
+        let id = window.as_ptr() as u32;
+        if !self.gtk_menubars.contains_key(&id) {
+            return Err(crate::Error::NotInitialized);
+        }
+        if self.accel_group_suspended_windows.insert(id) {
+            if let Some(accel_group) = self.accel_group.as_ref() {
+                window.remove_accel_group(accel_group);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reattaches this menu's `gtk::AccelGroup` to `window` after a prior
+    /// [`Self::suspend_accelerators_for_gtk_window`]. Idempotent.
+    pub fn resume_accelerators_for_gtk_window<W>(&mut self, window: &W) -> crate::Result<()>
+    where
+        W: IsA<gtk::Window>,
+    {
+        let id = window.as_ptr() as u32;
+        if !self.gtk_menubars.contains_key(&id) {
+            return Err(crate::Error::NotInitialized);
+        }
+        if self.accel_group_suspended_windows.remove(&id) {
+            if let Some(accel_group) = self.accel_group.as_ref() {
+                window.add_accel_group(accel_group);
+            }
+        }
         Ok(())
     }
 

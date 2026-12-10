@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { isEditingElsewhere, isTerminalKeyTarget, shellOwnsKey } from "./terminalFocus";
+import {
+  createTerminalFocusBridge,
+  isEditingElsewhere,
+  isTerminalKeyTarget,
+  shellOwnsKey,
+  type FocusEventTargetLike,
+} from "./terminalFocus";
 
 /** Just enough of an Element: `closest` answers for the selectors given. */
 function element(matches: string[]): { closest(selector: string): object | null } {
@@ -48,3 +54,104 @@ describe("a session that starts while the user types elsewhere", () => {
     expect(isEditingElsewhere({ tagName: "INPUT" }, null)).toBe(true);
   });
 });
+
+function fakeTarget(): FocusEventTargetLike & { emit(type: string, event?: unknown): void; listenerCount(type: string): number } {
+  const listeners = new Map<string, Set<(event: unknown) => void>>();
+  return {
+    addEventListener(type, listener) {
+      const set = listeners.get(type) ?? new Set();
+      set.add(listener);
+      listeners.set(type, set);
+    },
+    removeEventListener(type, listener) {
+      listeners.get(type)?.delete(listener);
+    },
+    emit(type, event) {
+      for (const listener of listeners.get(type) ?? []) listener(event);
+    },
+    listenerCount(type) {
+      return listeners.get(type)?.size ?? 0;
+    },
+  };
+}
+
+describe("createTerminalFocusBridge", () => {
+  it("suspends on terminal focusin, stays suspended across intra-terminal moves, and resumes on blur/focusout", () => {
+    const doc = fakeTarget();
+    const win = fakeTarget();
+    const events: boolean[] = [];
+    const bridge = createTerminalFocusBridge({
+      doc,
+      win,
+      initialDockOpen: true,
+      onChange: (focused) => events.push(focused),
+    });
+
+    // Focusing outside the terminal emits nothing (already false).
+    doc.emit("focusin", { target: elsewhere });
+    expect(events).toEqual([]);
+
+    // Focusing into xterm suspends once; repeated focusin inside xterm is deduplicated.
+    doc.emit("focusin", { target: inTerminal });
+    doc.emit("focusin", { target: inTerminal });
+    expect(events).toEqual([true]);
+
+    // Moving focus between elements inside xterm does not flicker.
+    doc.emit("focusout", { target: inTerminal, relatedTarget: inTerminal });
+    expect(events).toEqual([true]);
+
+    // Moving focus out of xterm resumes accelerators.
+    doc.emit("focusout", { target: inTerminal, relatedTarget: elsewhere });
+    expect(events).toEqual([true, false]);
+
+    // Window OS blur while focused in xterm resumes accelerators.
+    doc.emit("focusin", { target: inTerminal });
+    win.emit("blur");
+    expect(events).toEqual([true, false, true, false]);
+
+    bridge.dispose();
+    expect(doc.listenerCount("focusin")).toBe(0);
+    expect(doc.listenerCount("focusout")).toBe(0);
+    expect(win.listenerCount("blur")).toBe(0);
+  });
+
+  it("resets suspension when the terminal dock closes and ignores focusin while closed", () => {
+    const doc = fakeTarget();
+    const win = fakeTarget();
+    const events: boolean[] = [];
+    const bridge = createTerminalFocusBridge({
+      doc,
+      win,
+      initialDockOpen: false,
+      onChange: (focused) => events.push(focused),
+    });
+
+    doc.emit("focusin", { target: inTerminal });
+    expect(events).toEqual([]);
+
+    bridge.setDockOpen(true);
+    doc.emit("focusin", { target: inTerminal });
+    expect(events).toEqual([true]);
+
+    bridge.setDockOpen(false);
+    expect(events).toEqual([true, false]);
+
+    bridge.dispose();
+  });
+
+  it("resumes on dispose if still suspended", () => {
+    const doc = fakeTarget();
+    const win = fakeTarget();
+    const events: boolean[] = [];
+    const bridge = createTerminalFocusBridge({
+      doc,
+      win,
+      onChange: (focused) => events.push(focused),
+    });
+
+    doc.emit("focusin", { target: inTerminal });
+    bridge.dispose();
+    expect(events).toEqual([true, false]);
+  });
+});
+

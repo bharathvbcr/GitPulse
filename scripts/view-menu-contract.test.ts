@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { DEFAULT_KEYS, normalizeChord } from "../src/lib/stores/keymapStore";
 import { nativeTabMenuId, REGISTERED_VIEWS } from "../src/lib/views/viewRegistry";
 
 /**
@@ -153,6 +154,7 @@ describe("every actionable native id has a frontend handler", () => {
 type CfgBucket = "macos" | "not-macos" | "always";
 
 interface Accelerator {
+  action: string;
   value: string;
   bucket: CfgBucket;
 }
@@ -220,7 +222,9 @@ function declaredAccelerators(): Accelerator[] {
     if (!value) continue;
     // Accelerators always name a key with a modifier or are a function key.
     if (!/^(CmdOrCtrl|Cmd|Ctrl|Alt|Shift|F\d)/.test(value)) continue;
-    found.push({ value, bucket: bucketAt(match.index) });
+    const actionMatches = [...preceding.matchAll(/actions::([A-Z0-9_]+)/g)];
+    const action = actionMatches.length > 0 ? actionMatches[actionMatches.length - 1][1] : value;
+    found.push({ action, value, bucket: bucketAt(match.index) });
   }
   // Table rows — `(actions::ID, "Title", "ACCEL")` — carry the repository-tab
   // and view digits. The `Some(…)` scan above never saw them, so the view
@@ -233,8 +237,8 @@ function declaredAccelerators(): Accelerator[] {
       : table[1].endsWith("_OTHER")
         ? "not-macos"
         : "always";
-    for (const row of table[2].matchAll(/\(\s*actions::\w+\s*,\s*"[^"]+"\s*,\s*"([^"]+)"\s*\)/g)) {
-      found.push({ value: row[1], bucket });
+    for (const row of table[2].matchAll(/\(\s*actions::(\w+)\s*,\s*"[^"]+"\s*,\s*"([^"]+)"\s*\)/g)) {
+      found.push({ action: row[1], value: row[2], bucket });
     }
   }
   return found;
@@ -319,5 +323,54 @@ describe("no two native menu items claim the same accelerator", () => {
         seen.set(chord, value);
       }
     }
+  });
+
+  it("does not collide with non-terminal DEFAULT_KEYS webview shortcuts", () => {
+    /**
+     * Global keymap actions that intentionally mirror the exact same native
+     * menu action (e.g., for browser/harness mode or Settings display). Any
+     * other shared chord between `menu.rs` and `DEFAULT_KEYS.global` is a
+     * silent collision where the native OS menu eats the keystroke before the
+     * webview ever sees it (as `Push` and `agent.next_urgent` did on
+     * `CmdOrCtrl+Shift+U`).
+     */
+    const MIRRORED_MENU_ACTIONS: Readonly<Record<string, string>> = {
+      "shortcuts.open": "SHORTCUTS",
+      "settings.open": "SETTINGS",
+      "terminal.dock": "TERMINAL_DOCK",
+      "agents.open": "AGENTS",
+      "fleet.open": "FLEET",
+      "zoom.in": "ZOOM_IN",
+      "zoom.out": "ZOOM_OUT",
+      "zoom.reset": "RESET_ZOOM",
+    };
+
+    const menuActionIds = new Set(accelerators.map((a) => a.action));
+    const defaultGlobalActions = new Set(Object.values(DEFAULT_KEYS.global));
+    for (const [keymapAction, menuAction] of Object.entries(MIRRORED_MENU_ACTIONS)) {
+      expect(defaultGlobalActions.has(keymapAction), `stale mirror ${keymapAction}`).toBe(true);
+      expect(menuActionIds.has(menuAction), `stale mirror actions::${menuAction}`).toBe(true);
+    }
+
+    const collisions: string[] = [];
+    for (const macos of [true, false]) {
+      const menuByChord = new Map<string, Accelerator>();
+      for (const accel of accelerators) {
+        if (accel.bucket === (macos ? "not-macos" : "macos")) continue;
+        const norm = normalizeChord(accel.value, macos);
+        if (norm) menuByChord.set(norm, accel);
+      }
+      for (const [rawChord, keymapAction] of Object.entries(DEFAULT_KEYS.global)) {
+        const norm = normalizeChord(rawChord, macos);
+        if (!norm) continue;
+        const native = menuByChord.get(norm);
+        if (!native) continue;
+        if (MIRRORED_MENU_ACTIONS[keymapAction] === native.action) continue;
+        collisions.push(
+          `${rawChord} (${norm}, macOS=${macos}): DEFAULT_KEYS "${keymapAction}" collides with menu actions::${native.action} (${native.value})`,
+        );
+      }
+    }
+    expect(collisions).toEqual([]);
   });
 });

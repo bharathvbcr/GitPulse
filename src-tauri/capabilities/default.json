@@ -363,6 +363,7 @@
     "allow-cmd-set-exit-guard-ready",
     "allow-cmd-set-git-identity",
     "allow-cmd-set-menu-state",
+    "allow-cmd-set-terminal-focus",
     "allow-cmd-set-recent-menu",
     "allow-cmd-stage-file",
     "allow-cmd-stage-selective-patch",

@@ -47,3 +47,87 @@ export function isEditingElsewhere(active: unknown, host: unknown): boolean {
   const contains = host && typeof host === "object" ? (host as { contains?: unknown }).contains : undefined;
   return !(typeof contains === "function" && (contains as (node: unknown) => boolean).call(host, active));
 }
+
+export interface FocusEventTargetLike {
+  addEventListener(type: string, listener: (event: unknown) => void, options?: boolean | AddEventListenerOptions): void;
+  removeEventListener(type: string, listener: (event: unknown) => void, options?: boolean | EventListenerOptions): void;
+}
+
+export interface TerminalFocusBridge {
+  /** Updates whether the terminal dock is currently open; closing forces focus off. */
+  setDockOpen(open: boolean): void;
+  /** Removes listeners and resumes native accelerators if currently suspended. */
+  dispose(): void;
+}
+
+/**
+ * Mirrors DOM terminal focus to the desktop backend so Windows and Linux can
+ * suspend native menu accelerator interception (`TranslateAcceleratorW` / GTK
+ * `AccelGroup`) while the integrated terminal has focus, without rebuilding
+ * the native menu tree.
+ *
+ * Race-window note: DOM `focusin` fires synchronously in the webview, whereas
+ * `onChange` dispatches an async Tauri IPC invoke to Rust. A keystroke pressed
+ * in the sub-millisecond window before Rust processes `cmd_set_terminal_focus`
+ * could still hit the OS hook; capturing `focusin` in the capture phase and
+ * updating an atomic flag directly in Rust (without `menu_state` locks) keeps
+ * that window minimal.
+ */
+export function createTerminalFocusBridge(options: {
+  doc: FocusEventTargetLike;
+  win: FocusEventTargetLike;
+  onChange: (focused: boolean) => void;
+  initialDockOpen?: boolean;
+}): TerminalFocusBridge {
+  let dockOpen = options.initialDockOpen ?? true;
+  let lastReported = false;
+  let disposed = false;
+
+  const report = (next: boolean) => {
+    const effective = dockOpen && next;
+    if (effective === lastReported) return;
+    lastReported = effective;
+    options.onChange(effective);
+  };
+
+  const onFocusIn = (event: unknown) => {
+    if (disposed) return;
+    const target = event && typeof event === "object" ? (event as { target?: unknown }).target : null;
+    report(isTerminalKeyTarget(target));
+  };
+
+  const onFocusOut = (event: unknown) => {
+    if (disposed) return;
+    const related =
+      event && typeof event === "object" ? (event as { relatedTarget?: unknown }).relatedTarget : null;
+    report(isTerminalKeyTarget(related));
+  };
+
+  const onWindowBlur = () => {
+    if (disposed) return;
+    report(false);
+  };
+
+  options.doc.addEventListener("focusin", onFocusIn, true);
+  options.doc.addEventListener("focusout", onFocusOut, true);
+  options.win.addEventListener("blur", onWindowBlur);
+
+  return {
+    setDockOpen(open: boolean) {
+      dockOpen = open;
+      if (!open) report(false);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      options.doc.removeEventListener("focusin", onFocusIn, true);
+      options.doc.removeEventListener("focusout", onFocusOut, true);
+      options.win.removeEventListener("blur", onWindowBlur);
+      if (lastReported) {
+        lastReported = false;
+        options.onChange(false);
+      }
+    },
+  };
+}
+

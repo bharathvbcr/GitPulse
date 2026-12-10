@@ -4,7 +4,10 @@
 
 use std::{
   collections::HashMap,
-  sync::{Arc, Mutex, MutexGuard, Weak},
+  sync::{
+    Arc, Mutex, MutexGuard, Weak,
+    atomic::{AtomicBool, Ordering},
+  },
 };
 
 use crate::{
@@ -32,6 +35,9 @@ pub struct MenuManager<R: Runtime> {
   pub event_listeners: Mutex<HashMap<String, crate::app::GlobalMenuEventListener<Window<R>>>>,
   /// Menu event listeners to specific items, without keeping the items alive.
   pub item_event_listeners: Mutex<HashMap<MenuId, MenuItemEventListener>>,
+  /// Whether native menu accelerator interception is currently suspended
+  /// (e.g. while an integrated terminal holds focus on Windows or Linux).
+  pub accelerators_suspended: Arc<AtomicBool>,
 }
 
 impl<R: Runtime> MenuManager<R> {
@@ -75,6 +81,14 @@ impl<R: Runtime> MenuManager<R> {
     #[cfg_attr(target_os = "macos", allow(unused_variables, unreachable_code))]
     {
       let menu = window_menu.menu.clone();
+      #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+      ))]
+      let accelerators_suspended = self.accelerators_suspended.clone();
       Some(move |raw: tauri_runtime::window::RawWindow<'_>| {
         #[cfg(target_os = "windows")]
         {
@@ -90,9 +104,16 @@ impl<R: Runtime> MenuManager<R> {
           target_os = "netbsd",
           target_os = "openbsd"
         ))]
-        let _ = menu
-          .inner()
-          .init_for_gtk_window(raw.gtk_window, raw.default_vbox);
+        {
+          let _ = menu
+            .inner()
+            .init_for_gtk_window(raw.gtk_window, raw.default_vbox);
+          if accelerators_suspended.load(Ordering::Acquire) {
+            let _ = menu
+              .inner()
+              .suspend_accelerators_for_gtk_window(raw.gtk_window);
+          }
+        }
       })
     }
   }
