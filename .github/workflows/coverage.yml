@@ -12,9 +12,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Fail closed. `actions: write` is the upload-artifact job's own need, not a
-# convenience — without it a restricted GITHUB_TOKEN cannot store the LCOV
-# files this workflow exists to publish. Nothing here writes repository contents.
+# Fail closed: jobs below only checkout, build, test, and upload LCOV artifacts.
+# `actions/upload-artifact` and `actions/cache` use the run-scoped
+# `ACTIONS_RUNTIME_TOKEN` rather than `actions: write`. Nothing here writes
+# repository contents.
 permissions:
   contents: read
 
@@ -34,9 +35,6 @@ jobs:
       # Repo-root rust-toolchain.toml pins 1.100.0 and outranks rustup default;
       # RUSTUP_TOOLCHAIN selects the pinned nightly for llvm-cov --branch.
       RUSTUP_TOOLCHAIN: nightly-2026-10-05
-    permissions:
-      contents: read
-      actions: write
     # Measured 2026-12-03/04 on 15 runs that reached the Rust step: 8 finished
     # green in 77-89 min (median 81) and 7 were cancelled at the old 90 min
     # limit, so that limit sat inside the distribution. The serial instrumented

@@ -371,6 +371,160 @@ export function pipedDownloads(yaml) {
     .map((body) => body.trim());
 }
 
+const PULL_REQUEST_EVENTS = new Set(["pull_request", "pull_request_target"]);
+
+/**
+ * Splits a flat YAML flow mapping `{ k: v, ... }` into key-value pairs.
+ * Nested flow values are preserved as raw strings; returns null if `text` is
+ * not a `{...}` mapping.
+ *
+ * @param {string} text
+ * @returns {Map<string, string> | null}
+ */
+function parseFlowMapping(text) {
+  if (!text.startsWith("{") || !text.endsWith("}")) return null;
+  const inner = text.slice(1, -1);
+  /** @type {Map<string, string>} */
+  const entries = new Map();
+  let start = 0;
+  let depth = 0;
+  /** @param {string} chunk */
+  const record = (chunk) => {
+    const trimmed = chunk.trim();
+    if (trimmed === "") return;
+    const pair = splitKey(trimmed);
+    if (!pair) return;
+    let value = pair.rest.trim();
+    if ((value.startsWith('"') || value.startsWith("'")) && value.length >= 2) {
+      const quoted = readQuoted(value, 0);
+      if (quoted && quoted.end === value.length) value = quoted.value;
+    }
+    entries.set(pair.key, value);
+  };
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "'" || ch === '"') {
+      const quoted = readQuoted(inner, i);
+      if (!quoted) return null;
+      i = quoted.end - 1;
+    } else if (ch === "[" || ch === "{") depth += 1;
+    else if (ch === "]" || ch === "}") depth -= 1;
+    else if (ch === "," && depth === 0) {
+      record(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  record(inner.slice(start));
+  return entries;
+}
+
+/**
+ * True when a workflow `on:` node triggers on `pull_request` or
+ * `pull_request_target`, across scalar, sequence, flow, and mapping forms.
+ *
+ * @param {YamlNode | undefined} onNode
+ * @returns {boolean}
+ */
+function hasPullRequestTrigger(onNode) {
+  if (onNode === undefined) return false;
+  if (onNode instanceof Map) {
+    return onNode.has("pull_request") || onNode.has("pull_request_target");
+  }
+  if (Array.isArray(onNode)) {
+    return onNode.some(
+      (item) =>
+        !Array.isArray(item) &&
+        !(item instanceof Map) &&
+        item.kind === "scalar" &&
+        PULL_REQUEST_EVENTS.has(item.value.trim()),
+    );
+  }
+  if (onNode.kind === "scalar") {
+    return PULL_REQUEST_EVENTS.has(onNode.value.trim());
+  }
+  if (onNode.kind === "flow") {
+    if (onNode.items) return onNode.items.some((item) => PULL_REQUEST_EVENTS.has(item.trim()));
+    const flowMap = parseFlowMapping(onNode.text);
+    return flowMap !== null && (flowMap.has("pull_request") || flowMap.has("pull_request_target"));
+  }
+  return false;
+}
+
+/**
+ * Describes why a `permissions:` node grants `actions: write` (either directly
+ * or via `write-all`), or null when it does not.
+ *
+ * @param {YamlNode | undefined} permissionsNode
+ * @returns {string | null}
+ */
+function actionsWriteReason(permissionsNode) {
+  if (permissionsNode === undefined) return null;
+  if (permissionsNode instanceof Map) {
+    const actions = permissionsNode.get("actions");
+    if (
+      actions !== undefined &&
+      !Array.isArray(actions) &&
+      !(actions instanceof Map) &&
+      actions.kind === "scalar" &&
+      actions.value.trim().toLowerCase() === "write"
+    ) {
+      return "actions: write";
+    }
+    return null;
+  }
+  if (Array.isArray(permissionsNode)) return null;
+  if (permissionsNode.kind === "scalar") {
+    return permissionsNode.value.trim().toLowerCase() === "write-all" ? "permissions: write-all" : null;
+  }
+  if (permissionsNode.kind === "flow") {
+    const flowMap = parseFlowMapping(permissionsNode.text);
+    if (flowMap && (flowMap.get("actions") ?? "").trim().toLowerCase() === "write") {
+      return "actions: write";
+    }
+  }
+  return null;
+}
+
+/**
+ * Findings for any workflow triggered by `pull_request` or
+ * `pull_request_target` that grants `actions: write` or `permissions: write-all`
+ * at the workflow level or on any job. Artifact upload and cache steps use the
+ * run-scoped `ACTIONS_RUNTIME_TOKEN` and do not need `actions: write`.
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function pullRequestActionsWriteScopes(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`cannot be parsed while checking pull request permissions (${error.message})`];
+  }
+  if (!(root instanceof Map)) return [];
+  if (!hasPullRequestTrigger(root.get("on"))) return [];
+
+  /** @type {string[]} */
+  const findings = [];
+  const workflowReason = actionsWriteReason(root.get("permissions"));
+  if (workflowReason !== null) {
+    findings.push(`pull request workflow grants ${workflowReason} at workflow level`);
+  }
+  const jobs = root.get("jobs");
+  if (jobs instanceof Map) {
+    for (const [jobId, job] of jobs) {
+      if (!(job instanceof Map)) continue;
+      const jobReason = actionsWriteReason(job.get("permissions"));
+      if (jobReason !== null) {
+        findings.push(`pull request workflow job "${jobId}" grants ${jobReason}`);
+      }
+    }
+  }
+  return findings;
+}
+
 /**
  * Every rule over every workflow in `dir`, one line per finding.
  *
@@ -389,6 +543,7 @@ export function workflowPolicyFindings(dir) {
       ...installActionsWithoutTool(text).map(
         (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
       ),
+      ...pullRequestActionsWriteScopes(text).map((finding) => `${name}: ${finding}`),
     ];
   });
 }

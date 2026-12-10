@@ -12,6 +12,7 @@ import {
   hasWorkflowLevelPermissions,
   interpret,
   pipedDownloads,
+  pullRequestActionsWriteScopes,
   unpinnedActions,
   workflowFiles,
   workflowPolicyFindings,
@@ -71,6 +72,132 @@ describe("check:workflows", () => {
 
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowsMissingPermissions(dir)).toEqual([]);
+  });
+
+  it("refuses actions: write and permissions: write-all on pull request workflows", () => {
+    // Workflow-level actions: write on pull_request (mapping form) and pull_request_target (scalar form).
+    expect(
+      pullRequestActionsWriteScopes(
+        [
+          "on:",
+          "  pull_request:",
+          "    branches: [main]",
+          "permissions:",
+          "  contents: read",
+          "  actions: write",
+          "jobs:",
+          "  test:",
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      ),
+    ).toEqual(["pull request workflow grants actions: write at workflow level"]);
+
+    expect(
+      pullRequestActionsWriteScopes(
+        [
+          "on: pull_request_target",
+          "permissions: write-all",
+          "jobs:",
+          "  test:",
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      ),
+    ).toEqual(["pull request workflow grants permissions: write-all at workflow level"]);
+
+    // Job-level actions: write and write-all across flow-sequence, block-sequence, and flow-mapping triggers.
+    expect(
+      pullRequestActionsWriteScopes(
+        [
+          "on: [push, pull_request]",
+          "permissions:",
+          "  contents: read",
+          "jobs:",
+          "  ok:",
+          "    runs-on: ubuntu-latest",
+          "  coverage:",
+          "    runs-on: ubuntu-latest",
+          "    permissions:",
+          "      contents: read",
+          "      actions: write",
+          "  broad:",
+          "    runs-on: ubuntu-latest",
+          "    permissions: write-all",
+        ].join("\n"),
+      ),
+    ).toEqual([
+      'pull request workflow job "coverage" grants actions: write',
+      'pull request workflow job "broad" grants permissions: write-all',
+    ]);
+
+    expect(
+      pullRequestActionsWriteScopes(
+        [
+          "on:",
+          "  - push",
+          "  - pull_request",
+          "permissions: { contents: read, actions: write }",
+          "jobs:",
+          "  test:",
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      ),
+    ).toEqual(["pull request workflow grants actions: write at workflow level"]);
+
+    expect(
+      pullRequestActionsWriteScopes(
+        [
+          "on: { pull_request: {} }",
+          "permissions:",
+          "  contents: read",
+          "jobs:",
+          "  test:",
+          "    runs-on: ubuntu-latest",
+          "    permissions: { actions: write }",
+        ].join("\n"),
+      ),
+    ).toEqual(['pull request workflow job "test" grants actions: write']);
+
+    // Allowed PR workflow permissions: contents: read, actions: read, pull-requests: write, read-all, empty flow map, omitted job permissions.
+    expect(
+      pullRequestActionsWriteScopes(
+        [
+          "on:",
+          "  pull_request:",
+          "    branches: [main]",
+          "permissions:",
+          "  contents: read",
+          "  actions: read",
+          "  pull-requests: write",
+          "jobs:",
+          "  inherit:",
+          "    runs-on: ubuntu-latest",
+          "  readonly:",
+          "    runs-on: ubuntu-latest",
+          "    permissions: read-all",
+          "  empty:",
+          "    runs-on: ubuntu-latest",
+          "    permissions: {}",
+        ].join("\n"),
+      ),
+    ).toEqual([]);
+
+    // Non-PR workflows are allowed to declare actions: write or write-all.
+    expect(
+      pullRequestActionsWriteScopes(
+        [
+          "on:",
+          "  push:",
+          "    branches: [main]",
+          "  workflow_dispatch:",
+          "permissions: write-all",
+          "jobs:",
+          "  release:",
+          "    runs-on: ubuntu-latest",
+          "    permissions:",
+          "      actions: write",
+        ].join("\n"),
+      ),
+    ).toEqual([]);
   });
 
   it("refuses a third-party action that is not pinned to a commit", () => {
@@ -143,6 +270,35 @@ describe("check:workflows", () => {
   it("holds every workflow in this repository to every rule", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowPolicyFindings(dir)).toEqual([]);
+  });
+
+  it("reports PR actions: write violations through workflowPolicyFindings", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "gitpulse-pr-perms-"));
+    try {
+      writeFileSync(
+        path.join(dir, "bad.yml"),
+        [
+          "on:",
+          "  pull_request:",
+          "    branches: [main]",
+          "permissions:",
+          "  contents: read",
+          "jobs:",
+          "  coverage:",
+          "    runs-on: ubuntu-latest",
+          "    permissions:",
+          "      contents: read",
+          "      actions: write",
+          "    steps:",
+          "      - run: echo ok",
+        ].join("\n"),
+      );
+      expect(workflowPolicyFindings(dir)).toEqual([
+        'bad.yml: pull request workflow job "coverage" grants actions: write',
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("finds a download piped or process-substituted into a shell, and ignores comments", () => {
