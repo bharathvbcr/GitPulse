@@ -405,4 +405,40 @@ describe("terminal pill copy", () => {
     const other = terminalPillView([shell({ sessionId: "term-z" })], { open: true, repoPath: "/repo/app", identity, buildQueue: queue });
     expect(other.sessions[0].phrase).toBeNull();
   });
+
+  it("replaces inline session summary with high-contrast alert counter and tone when unified alerts are non-empty", () => {
+    const running = shell({ key: "a", label: "Claude", title: "Long task title that would clip" });
+    const oneFailed = terminalPillView([running], {
+      open: true,
+      repoPath: "/repo/app",
+      identity,
+      alerts: { total: 1, failed: 1, waiting: 0, highestSeverity: "danger" },
+    });
+    expect(oneFailed.summary).toBe("1 failed");
+    expect(oneFailed.alertSummary).toBe("1 failed");
+    expect(oneFailed.alertCount).toBe(1);
+    expect(oneFailed.alertTone).toBe("danger");
+    expect(oneFailed.highlightedLauncher).toBeNull();
+    expect(oneFailed.detail).toBe("1 failed · 1 session");
+
+    const twoAlertsMaviOnly = terminalPillView([], {
+      open: false,
+      repoPath: "/repo/app",
+      identity,
+      alerts: { total: 2, failed: 1, waiting: 1, highestSeverity: "danger" },
+    });
+    expect(twoAlertsMaviOnly.summary).toBe("2 alerts");
+    expect(twoAlertsMaviOnly.alertCount).toBe(2);
+    expect(twoAlertsMaviOnly.alertTone).toBe("danger");
+    expect(twoAlertsMaviOnly.detail).toBe("2 alerts");
+
+    const oneWaiting = terminalPillView([running], {
+      open: false,
+      repoPath: "/repo/app",
+      identity,
+      alerts: { total: 1, failed: 0, waiting: 1, highestSeverity: "warn" },
+    });
+    expect(oneWaiting.summary).toBe("1 alert");
+    expect(oneWaiting.alertTone).toBe("warn");
+  });
 });

@@ -232,9 +232,13 @@ describe("TerminalPanel dock sections", () => {
     expect(toggle).not.toContain("3rd split pane");
   });
 
-  it("counts agents elsewhere that need the reader in the Agents dot, and tells the header when the active tab is listed", () => {
-    const attention = source.slice(source.indexOf("const agentAttention"), source.indexOf("function selectAgentRow"));
-    expect(attention).toContain("agentRowsElsewhere.filter((row) => row.attention)");
+  it("reads urgent alert counts from agentAlertStore, wires Next alert jumping, and tells the header when the active tab is listed", () => {
+    const attention = source.slice(source.indexOf("const agentFailed"), source.indexOf("function selectAgentRow"));
+    expect(attention).toContain("agentAlertStore.failedCount");
+    expect(attention).toContain("agentAlertStore.waitingCount");
+    expect(attention).toContain("agentAlertStore.total");
+    expect(attention).toContain("pickNextAlert(agentAlertStore.alerts");
+    expect(attention).toContain("jumpToAgentAlert(nextAlertTarget)");
     expect(attention).toContain("const activeSessionListed");
     expect(source).toContain("{activeSessionListed}");
   });

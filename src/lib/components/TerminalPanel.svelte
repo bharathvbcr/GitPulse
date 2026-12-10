@@ -28,6 +28,8 @@
   import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
   import { createSplitPublisher, livePeerIdsByTerminal, messageSplitAgent, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
   import { fetchAgentPeers } from "../agents/collaboration";
+  import { agentAlertStore } from "../agents/alertStore.svelte";
+  import { jumpToAgentAlert, pickNextAlert } from "../agents/alertJump";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import {
     dockExplorerMove,
@@ -1936,15 +1938,36 @@
         title: capacityTitleFor(type.kind),
       })),
   );
-  /** Agents here that want the reader: the dot on the header's Agents button. */
-  const agentAttention = $derived(
-    agentRowsHere.filter((row) => row.attention || row.unread).length +
-      agentRowsElsewhere.filter((row) => row.attention).length,
-  );
+  /** Unified agent alert counts from agentAlertStore, keeping DockHeader in lockstep with RepoTabBar and TerminalPill. */
+  const agentFailed = $derived(agentAlertStore.failedCount);
+  const agentWaiting = $derived(agentAlertStore.waitingCount);
+  const agentAttention = $derived(agentAlertStore.total);
   const agentsRunning = $derived(
     agentRowsHere.filter((row) => row.running).length +
       agentRowsElsewhere.filter((row) => row.running).length,
   );
+  const nextAlertTarget = $derived(
+    pickNextAlert(agentAlertStore.alerts, {
+      currentRepoPath: repoPath,
+      activeSessionId: activeId ? backendSessionIdByTabId[activeId] ?? null : null,
+      activeTabId: activeId,
+      viewingShell: section === "shell",
+      paths: pathOpts,
+    }),
+  );
+  const nextAlertSummary = $derived(
+    nextAlertTarget
+      ? {
+          label: `${nextAlertTarget.agentName} (${nextAlertTarget.label})`,
+          repository: nextAlertTarget.repository,
+          severity: nextAlertTarget.severity,
+        }
+      : null,
+  );
+  function jumpToNextAlert() {
+    if (!nextAlertTarget) return;
+    void jumpToAgentAlert(nextAlertTarget);
+  }
   /** The active tab is an agent, so the Agents list already highlights it. */
   const activeSessionListed = $derived(agentRowsHere.some((row) => row.active));
 
@@ -5243,7 +5266,11 @@
     explorerDisabled={!repoPath}
     os={$hostPlatform.os}
     {agentAttention}
+    {agentFailed}
+    {agentWaiting}
     {agentsRunning}
+    nextAlert={nextAlertSummary}
+    onNextAlert={jumpToNextAlert}
     {activeSessionListed}
     repoName={repoPath?.split(/[\\/]/).pop() ?? null}
     {repoPath}

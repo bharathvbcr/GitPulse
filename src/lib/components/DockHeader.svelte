@@ -11,6 +11,7 @@
    */
   import { tick } from "svelte";
   import {
+    BellRing,
     Bot,
     ChevronDown,
     ChevronsUpDown,
@@ -56,10 +57,17 @@
     /** No checkout to show a tree for. */
     explorerDisabled?: boolean;
     os: HostOS;
-    /** Agents here that want the reader: drawn as a dot on the Agents button. */
+    /** Agents here that want the reader: total alert count on the Agents button. */
     agentAttention?: number;
-    /** Live running agents across repositories: shown on Agents when no agent needs attention. */
+    /** Failed agents across repositories: rendered as a compact danger chip beside Agents. */
+    agentFailed?: number;
+    /** Waiting/blocked agents across repositories: rendered as a compact warn chip beside Agents. */
+    agentWaiting?: number;
+    /** Live running agents across repositories: kept visible alongside any alert counts. */
     agentsRunning?: number;
+    /** Highest-priority alert in another tab/repository/Mavi thread, for the Next alert jump control. */
+    nextAlert?: { label: string; repository: string; severity: "danger" | "warn" } | null;
+    onNextAlert?: () => void;
     repoName: string | null;
     repoPath: string | null;
     /** Tooltip for the context chip; the full repository, checkout and branch. */
@@ -111,7 +119,11 @@
     explorerDisabled = false,
     os,
     agentAttention = 0,
+    agentFailed = 0,
+    agentWaiting,
     agentsRunning = 0,
+    nextAlert = null,
+    onNextAlert,
     repoName,
     repoPath,
     contextTitle = null,
@@ -155,17 +167,44 @@
     return id === "files" ? explorerOpen : section === id;
   }
 
+  const effectiveFailed = $derived(Math.max(0, agentFailed));
+  const effectiveWaiting = $derived(
+    agentWaiting !== undefined
+      ? Math.max(0, agentWaiting)
+      : Math.max(0, agentAttention - effectiveFailed),
+  );
+  const totalAlerts = $derived(effectiveFailed + effectiveWaiting);
+  const agentsSrLabel = $derived.by(() => {
+    const parts: string[] = [];
+    if (effectiveFailed > 0) parts.push(`${effectiveFailed} failed`);
+    if (effectiveWaiting > 0) {
+      parts.push(`${effectiveWaiting} ${effectiveWaiting === 1 ? "agent needs" : "agents need"} you`);
+    }
+    if (agentsRunning > 0) {
+      parts.push(
+        totalAlerts > 0
+          ? `${agentsRunning} running`
+          : `${agentsRunning} ${agentsRunning === 1 ? "agent" : "agents"} running`,
+      );
+    }
+    return parts.length > 0 ? `, ${parts.join(", ")}` : "";
+  });
+
   function sectionTitle(entry: (typeof DOCK_SECTIONS)[number]): string {
     const chord = dockSectionChordLabel(entry.id, os);
     if (entry.id === "agents") {
-      if (agentAttention > 0 && agentsRunning > 0) {
-        return `${entry.hint} — ${agentAttention} ${agentAttention === 1 ? "needs" : "need"} you, ${agentsRunning} running (${chord})`;
+      const parts: string[] = [];
+      if (effectiveFailed > 0) parts.push(`${effectiveFailed} failed`);
+      if (effectiveWaiting > 0) {
+        parts.push(
+          effectiveFailed > 0
+            ? `${effectiveWaiting} waiting`
+            : `${effectiveWaiting} ${effectiveWaiting === 1 ? "needs" : "need"} you`,
+        );
       }
-      if (agentAttention > 0) {
-        return `${entry.hint} — ${agentAttention} ${agentAttention === 1 ? "needs" : "need"} you (${chord})`;
-      }
-      if (agentsRunning > 0) {
-        return `${entry.hint} — ${agentsRunning} running (${chord})`;
+      if (agentsRunning > 0) parts.push(`${agentsRunning} running`);
+      if (parts.length > 0) {
+        return `${entry.hint} — ${parts.join(", ")} (${chord})`;
       }
     }
     return `${entry.hint} (${chord})`;
@@ -267,13 +306,27 @@
     onclick={() => onSection(entry.id)}
   >
     <Icon size={13} class="shrink-0" /><span class="@max-[34rem]:sr-only">{entry.label}</span>
-    {#if entry.id === "agents" && agentAttention > 0}
-      <span class="inline-block h-1.5 w-1.5 rounded-full bg-warn shrink-0" aria-hidden="true" data-testid="dock-agents-attention"></span>
-      <span class="sr-only">, {agentAttention} {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0 ? `, ${agentsRunning} running` : ""}</span>
-    {:else if entry.id === "agents" && agentsRunning > 0}
+    {#if entry.id === "agents" && totalAlerts > 0}
+      <span
+        class="inline-flex items-center gap-1 shrink-0"
+        data-testid="dock-agents-attention"
+        data-tone={effectiveFailed > 0 ? "danger" : "warn"}
+        aria-hidden="true"
+      >
+        {#if effectiveFailed > 0}
+          <span class="gp-chip px-1! py-0! text-micro! tabular-nums shrink-0" data-tone="danger" data-testid="dock-agents-failed">{effectiveFailed} failed</span>
+        {/if}
+        {#if effectiveWaiting > 0}
+          <span class="gp-chip px-1! py-0! text-micro! tabular-nums shrink-0" data-tone="warn" data-testid="dock-agents-waiting">{effectiveWaiting} waiting</span>
+        {/if}
+      </span>
+    {/if}
+    {#if entry.id === "agents" && agentsRunning > 0}
       <Loader2 size={10} class="animate-spin text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running" />
       <span class="tabular-nums text-micro text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running-count">{agentsRunning}</span>
-      <span class="sr-only">, {agentsRunning} {agentsRunning === 1 ? "agent" : "agents"} running</span>
+    {/if}
+    {#if entry.id === "agents" && agentsSrLabel}
+      <span class="sr-only">{agentsSrLabel}</span>
     {/if}
   </button>
 {/snippet}
@@ -301,6 +354,20 @@
         {/each}
       </div>
     </div>
+
+    {#if nextAlert && onNextAlert}
+      <button
+        type="button"
+        class="gp-chip shrink-0 cursor-pointer gap-1 {FOCUS_RING}"
+        data-tone={nextAlert.severity}
+        data-testid="dock-next-alert"
+        title={`Jump to ${nextAlert.label} in ${nextAlert.repository}`}
+        onclick={onNextAlert}
+      >
+        <BellRing size={11} class="shrink-0" aria-hidden="true" />
+        <span>Next alert</span>
+      </button>
+    {/if}
 
     <span
       class="min-w-0 max-w-64 truncate font-mono text-micro text-textMuted @max-[34rem]:hidden"

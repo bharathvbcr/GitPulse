@@ -425,3 +425,46 @@ describe("pinned tabs and collapsed groups", () => {
     expect(layout.visibleItems.map((item) => item.id)).toEqual(["group:devtools", "t4"]);
   });
 });
+
+describe("computeTabLayout — agent alerts in groups and inactive collapse", () => {
+  it("aggregates alert counts and highest severity onto collapsed group headers", () => {
+    const tabs = [
+      makeTab({ id: "t1", path: "/dev/alpha", group: "work" }),
+      makeTab({ id: "t2", path: "/dev/beta", group: "work" }),
+      makeTab({ id: "t3", path: "/dev/gamma", isActive: true }),
+    ];
+    const repoAlerts = new Map([
+      ["/dev/alpha", { count: 1, severity: "warn" as const }],
+      ["/dev/beta", { count: 2, severity: "danger" as const }],
+    ]);
+
+    const layout = computeTabLayout(tabs, ["work"], undefined, [], { enabled: false }, { repoAlerts });
+    expect(layout.groups[0]?.isCollapsed).toBe(true);
+    expect(layout.groups[0]?.alertCount).toBe(3);
+    expect(layout.groups[0]?.alertSeverity).toBe("danger");
+    expect(layout.visibleTabs.map((t) => t.id)).toEqual(["t3"]);
+  });
+
+  it("keeps inactive tabs with urgent alerts visible under inactive-tab collapse while hiding quiet tabs", () => {
+    const tabs = [
+      makeTab({ id: "t1", path: "/dev/alpha", group: "work" }),
+      makeTab({ id: "t2", path: "/dev/beta", group: "work" }),
+      makeTab({ id: "t3", path: "/dev/gamma", isActive: true }),
+    ];
+    const repoAlerts = new Map([["/dev/beta", { count: 1, severity: "danger" as const }]]);
+
+    const layout = computeTabLayout(
+      tabs,
+      [],
+      undefined,
+      [],
+      { enabled: false },
+      { collapseInactive: true, repoAlerts },
+    );
+    expect(layout.groups[0]?.isCollapsed).toBe(false);
+    expect(layout.groups[0]?.collapsedInactiveCount).toBe(1);
+    expect(layout.groups[0]?.alertCount).toBe(1);
+    expect(layout.groups[0]?.alertSeverity).toBe("danger");
+    expect(layout.visibleTabs.map((t) => t.id)).toEqual(["t2", "t3"]);
+  });
+});

@@ -7,7 +7,10 @@
   import { describeError } from "../ui/copy/describeFailure";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
-  import { ChevronDown, ChevronUp, MessagesSquare, Plus, Search, SquareTerminal, X } from "@lucide/svelte";
+  import { BellRing, ChevronDown, ChevronUp, MessagesSquare, Plus, Search, SquareTerminal, X } from "@lucide/svelte";
+  import { agentAlertStore } from "../agents/alertStore.svelte";
+  import { jumpToAgentAlert } from "../agents/alertJump";
+  import type { AgentAlert } from "../agents/alerts";
   import { interfaceStore } from "../stores/interfaceStore";
   import { onDestroy, tick } from "svelte";
   import { portal } from "../dom/portal";
@@ -462,6 +465,21 @@
       .sort((a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status))
       .slice(0, 6),
   );
+
+  let urgentAlerts = $derived(agentAlertStore.alerts);
+
+  async function jumpToAlert(alert: AgentAlert) {
+    try {
+      const ok = await jumpToAgentAlert(alert);
+      if (!ok) {
+        launchError = "This alert cannot be shown";
+        return;
+      }
+      closeMenu();
+    } catch (error) {
+      launchError = describeError(error, "terminal-pill");
+    }
+  }
 </script>
 
 <!-- Justified: pointer enter/leave keep the portaled menu open across
@@ -561,7 +579,9 @@
 
   <div class="flex items-center justify-between gap-2 px-2 py-1">
     <span class="inline-flex min-w-0 items-center gap-1.5 truncate font-medium text-textSecondary" data-testid="terminal-pill-detail">
-      {#if terminalPill.highlightedLauncher}
+      {#if terminalPill.alertTone}
+        <BellRing size={12} class="shrink-0 {terminalPill.alertTone === 'danger' ? 'text-danger' : 'text-warn'}" />
+      {:else if terminalPill.highlightedLauncher}
         <LauncherIcon kind={terminalPill.highlightedLauncher} size={12} class="shrink-0" />
       {:else}
         <SquareTerminal size={12} class="shrink-0 text-accent" />
@@ -570,6 +590,66 @@
     </span>
     <span class="shrink-0 font-mono text-micro text-textMuted">{shortcutTextLabel('⌃`', $hostPlatform.os)}</span>
   </div>
+  {#if urgentAlerts.length > 0}
+    <div
+      class="mx-1 mb-1 rounded-md border p-1 {agentAlertStore.highestSeverity === 'danger' ? 'border-danger/35 bg-danger/5' : 'border-warn/35 bg-warn/5'}"
+      role="region"
+      aria-label="Urgent alerts"
+      data-testid="terminal-pill-alerts"
+    >
+      <div class="flex items-center justify-between gap-2 px-1 pb-1">
+        <span class="gp-label inline-flex items-center gap-1 {agentAlertStore.highestSeverity === 'danger' ? 'text-danger!' : 'text-warn!'}">
+          <BellRing size={11} class="shrink-0" aria-hidden="true" />
+          <span>Urgent alerts</span>
+        </span>
+        <span class="gp-chip px-1! py-0! text-micro! tabular-nums" data-tone={agentAlertStore.highestSeverity ?? "warn"} data-testid="terminal-pill-alerts-count">
+          {urgentAlerts.length}
+        </span>
+      </div>
+      <div class="max-h-44 overflow-y-auto flex flex-col gap-1">
+        {#each urgentAlerts as alert (alert.id)}
+          <div
+            class="flex items-center gap-1.5 rounded-sm bg-surface/80 px-1.5 py-1 border border-edge"
+            data-testid="terminal-pill-alert-item"
+            data-alert-severity={alert.severity}
+            data-alert-source={alert.source}
+          >
+            <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div class="flex min-w-0 items-center gap-1">
+                {#if alert.source === "mavi"}
+                  <MessagesSquare size={12} class="shrink-0 {alert.severity === 'danger' ? 'text-danger' : 'text-warn'}" aria-hidden="true" />
+                {:else if alert.launcher}
+                  <LauncherIcon kind={alert.launcher} size={12} class="shrink-0" />
+                {:else}
+                  <BellRing size={12} class="shrink-0 {alert.severity === 'danger' ? 'text-danger' : 'text-warn'}" aria-hidden="true" />
+                {/if}
+                <span class="min-w-0 flex-1 truncate font-medium text-textPrimary" data-testid="terminal-pill-alert-agent">{alert.agentName}</span>
+                <span class="gp-chip shrink-0 px-1! py-0! text-micro!" data-tone={alert.severity} data-testid="terminal-pill-alert-severity">{alert.label}</span>
+              </div>
+              <div class="flex min-w-0 items-center gap-1 text-micro text-textMuted">
+                {#if alert.repoPath}
+                  <RepoLogo path={alert.repoPath} name={alert.repository} size={11} />
+                {/if}
+                <span class="truncate font-medium text-textSecondary" data-testid="terminal-pill-alert-repo">{alert.repository}</span>
+                {#if alert.checkoutName}
+                  <span class="min-w-0 truncate font-mono text-textMuted">/{alert.checkoutName}</span>
+                {/if}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="gp-btn h-6! shrink-0 px-2! text-micro!"
+              data-size="sm"
+              data-testid="terminal-pill-alert-jump"
+              disabled={!alert.canReveal}
+              aria-label={`Jump to ${alert.agentName} in ${alert.repository}`}
+              onclick={() => void jumpToAlert(alert)}
+            >Jump</button>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
   <div class="relative px-1 pb-1 pt-0.5">
     <Search size={12} class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-textMuted" aria-hidden="true" />
     <input
