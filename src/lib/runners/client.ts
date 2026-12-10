@@ -1,4 +1,5 @@
 import { invoke } from "../ipc/invoke";
+import type { SnapshotReview } from "../snapshot/types";
 import type { ChannelFactory, PtyBus } from "../terminal/ptyBus";
 import { ptyBus } from "../terminal/ptyBus.tauri";
 
@@ -85,33 +86,11 @@ export interface StopOutcome {
   detail: string;
 }
 
-export interface SnapshotManifest {
-  format_version: number;
-  source_repo_fingerprint: string;
-  lane: string;
-  base_oid: string;
-  tip_oid: string;
-  created_at: string;
-  files_changed: number;
-}
-
-export interface ReviewedFile {
-  path: string;
-  status: string;
-  old_mode: string;
-  new_mode: string;
-}
-
-export interface SnapshotReview {
-  id: string;
-  lane: string;
-  quarantine_ref: string;
-  manifest: SnapshotManifest;
-  merge_base: string;
-  files: ReviewedFile[];
-  files_total: number;
-  files_truncated: boolean;
-}
+export type {
+  SnapshotManifest,
+  ReviewedFile,
+  SnapshotReview,
+} from "../snapshot/types";
 
 export interface CloudVmView {
   id: string;

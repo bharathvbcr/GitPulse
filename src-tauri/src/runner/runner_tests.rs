@@ -5195,3 +5195,173 @@ fn turning_the_switch_off_forgets_the_account() {
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
 }
+
+#[cfg(unix)]
+#[test]
+fn bring_back_writes_snapshot_quarantine_refs_scans_secrets_and_supports_accept_reject() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let r_str = r.to_str().unwrap();
+    let runner = w.add();
+    let spawner = Recorder::new();
+    let sid = w.start(r, &runner, &spawner).unwrap();
+
+    // Inject a known secret token into a remote runner commit.
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    let secret = concat!("ghp_", "0123456789abcdefghijklmnopqrstuvwxyzA");
+    std::fs::write(checkout.join("leaked.env.txt"), format!("TOKEN={secret}\n")).unwrap();
+    rgit(&checkout, &["add", "leaked.env.txt"]);
+    rgit(&checkout, &["commit", "-m", "add secret"]);
+
+    let review = w.service.bring_back(&sid).expect("bring_back imports");
+    assert!(
+        crate::snapshot::bundle::valid_id(&review.id),
+        "expected persistent hex-hex id, got {}",
+        review.id
+    );
+    assert_eq!(
+        review.quarantine_ref,
+        format!("refs/gitpulse/quarantine/{}/runners/mini/{sid}", review.id)
+    );
+    assert!(review.manifest.diverged_from_head.is_none());
+
+    // All three snapshot quarantine refs must exist.
+    for expected in [
+        review.quarantine_ref.clone(),
+        format!("refs/gitpulse/quarantine-base/{}", review.id),
+        format!("refs/gitpulse/quarantine-meta/{}", review.id),
+    ] {
+        let verified = lgit(r, &["rev-parse", "--verify", &expected]);
+        assert!(!verified.is_empty(), "missing quarantine ref {expected}");
+    }
+
+    // Inbound secret scan must catch the injected token.
+    match &review.secrets {
+        crate::snapshot::risk::SecretScan::Scanned { findings } => {
+            assert!(
+                findings.iter().any(|f| f.path == "leaked.env.txt"),
+                "expected secret finding in leaked.env.txt, got {findings:?}"
+            );
+        }
+        other => panic!("expected Scanned with findings, got {other:?}"),
+    }
+    assert!(
+        review
+            .risks
+            .iter()
+            .any(|f| f.category == crate::snapshot::risk::RiskCategory::Secrets),
+        "expected Secrets risk flag, got {:?}",
+        review.risks
+    );
+
+    // snapshot::list and snapshot::review must load the brought-back snapshot cleanly.
+    let listed = crate::snapshot::list(r_str).expect("snapshot::list");
+    assert!(listed.iter().any(|e| e.id == review.id), "{listed:?}");
+    let reloaded = crate::snapshot::review(r_str, &review.id).expect("snapshot::review");
+    assert_eq!(reloaded.id, review.id);
+
+    // Reject deletes all three quarantine refs cleanly.
+    crate::snapshot::reject(r_str, &review.id).expect("snapshot::reject");
+    let remaining = lgit(
+        r,
+        &["for-each-ref", "--format=%(refname)", "refs/gitpulse/"],
+    );
+    assert!(
+        !remaining.contains(&review.id),
+        "quarantine refs remained after reject: {remaining}"
+    );
+
+    // Bring back again and accept onto a new local branch.
+    let review2 = w.service.bring_back(&sid).expect("second bring_back");
+    let accepted = crate::snapshot::accept(r_str, &review2.id, "runner-accepted", &|_, _| true)
+        .expect("snapshot::accept");
+    assert!(accepted.created);
+    assert_eq!(accepted.after_oid, review2.manifest.tip_oid);
+    assert_eq!(
+        lgit(r, &["rev-parse", "refs/heads/runner-accepted"]),
+        review2.manifest.tip_oid
+    );
+    let remaining2 = lgit(
+        r,
+        &["for-each-ref", "--format=%(refname)", "refs/gitpulse/"],
+    );
+    assert!(
+        !remaining2.contains(&review2.id),
+        "quarantine refs remained after accept: {remaining2}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bring_back_recovers_amended_or_rebased_remote_branch_and_refuses_orphan() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let r_str = r.to_str().unwrap();
+    let runner = w.add();
+    let spawner = Recorder::new();
+    let session_head = lgit(r, &["rev-parse", "HEAD"]);
+    let parent_oid = lgit(r, &["rev-parse", "HEAD~1"]);
+    let sid = w.start(r, &runner, &spawner).unwrap();
+
+    // Amend the top commit on the remote runner so session.head is no longer an ancestor.
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    std::fs::write(checkout.join("amended.txt"), "amended content\n").unwrap();
+    rgit(&checkout, &["add", "amended.txt"]);
+    rgit(&checkout, &["commit", "--amend", "-m", "amended commit"]);
+
+    let review = w
+        .service
+        .bring_back(&sid)
+        .expect("bring_back should recover amended branch via merge-base");
+    assert_eq!(review.manifest.base_oid, parent_oid);
+    assert_eq!(review.merge_base, parent_oid);
+    assert_eq!(
+        review.manifest.diverged_from_head.as_deref(),
+        Some(session_head.as_str())
+    );
+    assert!(
+        review.files.iter().any(|f| f.path == "amended.txt"),
+        "expected amended.txt in diff: {:?}",
+        review.files
+    );
+
+    // Accepting onto `main` (which is at session_head, not parent_oid) must be refused.
+    let err = crate::snapshot::accept(r_str, &review.id, "main", &|_, _| true)
+        .expect_err("accepting diverged snapshot onto main must fail");
+    assert!(
+        err.message().contains("Pick another branch name"),
+        "{}",
+        err.message()
+    );
+
+    // Accepting onto a new branch succeeds and cleans up all quarantine refs.
+    let accepted = crate::snapshot::accept(r_str, &review.id, "recovered-amend", &|_, _| true)
+        .expect("accept onto new branch");
+    assert!(accepted.created);
+    assert_eq!(accepted.after_oid, review.manifest.tip_oid);
+    let remaining = lgit(
+        r,
+        &["for-each-ref", "--format=%(refname)", "refs/gitpulse/"],
+    );
+    assert!(!remaining.contains(&review.id), "{remaining}");
+
+    // An unrelated orphan commit has no common history and must still be refused.
+    rgit(&checkout, &["checkout", "--orphan", "unrelated-orphan"]);
+    rgit(&checkout, &["rm", "-rf", "."]);
+    std::fs::write(checkout.join("orphan.txt"), "orphan\n").unwrap();
+    rgit(&checkout, &["add", "orphan.txt"]);
+    rgit(&checkout, &["commit", "-m", "orphan commit"]);
+
+    let err = w
+        .service
+        .bring_back(&sid)
+        .expect_err("orphan commit must be refused");
+    assert_eq!(err.code(), Some(Code::SnapshotRefused));
+    assert!(
+        err.message().contains("no common history"),
+        "{}",
+        err.message()
+    );
+}

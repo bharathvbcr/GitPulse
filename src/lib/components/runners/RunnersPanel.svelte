@@ -19,6 +19,9 @@
   import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
   import BringBackReview from "./BringBackReview.svelte";
   import UngatedChip from "./UngatedChip.svelte";
+  import { askConfirm } from "../../stores/modalStore";
+  import { snapshotClient } from "../../snapshot/client";
+  import { openQuarantineReview } from "../../snapshot/reviewStore";
   import {
     VM_SIZES,
     RUNNER_LAUNCHERS,
@@ -294,6 +297,38 @@
       lastBringBack = review;
       notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
       sessions = await listRunnerSessions($currentRepoPath);
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busyId = null;
+    }
+  }
+
+  function handleOpenQuarantine(review: SnapshotReview) {
+    const repo = ($currentRepoPath ?? "").trim();
+    if (!repo) return;
+    openQuarantineReview(repo, review.id, review.lane, { initialReview: review });
+  }
+
+  async function handleRejectBringBack(review: SnapshotReview) {
+    const repo = ($currentRepoPath ?? "").trim();
+    if (!repo) return;
+    const confirmed = await askConfirm({
+      title: "Discard quarantined snapshot?",
+      message:
+        "Delete the quarantine refs for this brought-back snapshot. Your working tree and branches stay unchanged.",
+      confirmLabel: "Discard snapshot",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    busyId = `reject:${review.id}`;
+    error = null;
+    try {
+      await snapshotClient.reject(repo, review.id);
+      if (lastBringBack?.id === review.id) {
+        lastBringBack = null;
+      }
+      notice = `Discarded quarantined snapshot ${review.id}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -865,6 +900,11 @@
   </div>
 
   {#if lastBringBack}
-    <BringBackReview review={lastBringBack} />
+    <BringBackReview
+      review={lastBringBack}
+      busy={busyId === `reject:${lastBringBack.id}`}
+      onOpenQuarantine={handleOpenQuarantine}
+      onReject={handleRejectBringBack}
+    />
   {/if}
 </section>

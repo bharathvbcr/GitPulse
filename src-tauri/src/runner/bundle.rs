@@ -5,26 +5,20 @@
 //! ([`hardened`]), and every unpublished blob is scanned via `dc_redact` before
 //! anything touches the network.
 
-use crate::engine::git_cli::{
-    git_bytes_capped, git_text, git_with_index, git_with_stdin, git_with_timeout, validate_repo,
-};
-use crate::engine::git_writer::{repo_mutation_lock, validate_ref_name};
-use crate::ipc_error::CommandError;
-use serde::{Deserialize, Serialize};
+use crate::engine::git_cli::{git_text, git_with_index, git_with_stdin, git_with_timeout};
+use crate::engine::git_writer::validate_ref_name;
+use crate::ipc_error::{CommandError, IpcErrorKind};
+pub use crate::snapshot::{SnapshotManifest, SnapshotReview};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = crate::snapshot::FORMAT_VERSION;
 const MAX_OBJECTS: usize = 200_000;
 const MAX_SCAN_BLOBS: usize = 20_000;
 const MAX_SCAN_BLOB_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SCAN_TOTAL_BYTES: u64 = 40 * 1024 * 1024;
-const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const RAW_CAP: usize = 4 * 1024 * 1024;
 const NAMED: usize = 10;
 const BUNDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const QUARANTINE_PREFIX: &str = "refs/gitpulse/quarantine/";
@@ -33,39 +27,6 @@ const QUARANTINE_PREFIX: &str = "refs/gitpulse/quarantine/";
 const NO_HOOKS: &str = "core.hooksPath=NUL";
 #[cfg(not(windows))]
 const NO_HOOKS: &str = "core.hooksPath=/dev/null";
-
-static ID_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SnapshotManifest {
-    pub format_version: u32,
-    pub source_repo_fingerprint: String,
-    pub lane: String,
-    pub base_oid: String,
-    pub tip_oid: String,
-    pub created_at: String,
-    pub files_changed: u32,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct ReviewedFile {
-    pub path: String,
-    pub status: String,
-    pub old_mode: String,
-    pub new_mode: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct SnapshotReview {
-    pub id: String,
-    pub lane: String,
-    pub quarantine_ref: String,
-    pub manifest: SnapshotManifest,
-    pub merge_base: String,
-    pub files: Vec<ReviewedFile>,
-    pub files_total: usize,
-    pub files_truncated: bool,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalBundleError {
@@ -586,156 +547,26 @@ fn choose_base(repo: &Path, head: &str, remotes: &[String]) -> Result<String, Lo
         .ok_or_else(|| snapshot_refused("git did not describe the base commit"))
 }
 
-fn read_manifest(bundle: &Path) -> Result<SnapshotManifest, LocalBundleError> {
-    let mut path = bundle.to_path_buf().into_os_string();
-    path.push(".manifest.json");
-    let manifest_path = PathBuf::from(path);
-    let meta = std::fs::symlink_metadata(&manifest_path)
-        .map_err(|_| snapshot_refused("Missing snapshot manifest."))?;
-    if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
-        return Err(snapshot_refused("Snapshot manifest is invalid."));
-    }
-    let bytes =
-        std::fs::read(&manifest_path).map_err(|_| snapshot_refused("Cannot read manifest."))?;
-    serde_json::from_slice(&bytes).map_err(|_| snapshot_refused("Invalid snapshot manifest JSON."))
-}
-
-fn parse_raw_diff_z(bytes: &[u8]) -> Vec<ReviewedFile> {
-    let fields = nul_split(bytes);
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 1 < fields.len() {
-        let header = String::from_utf8_lossy(fields[i]);
-        if !header.starts_with(':') {
-            i += 1;
-            continue;
-        }
-        let mut cols = header.trim_start_matches(':').split_whitespace();
-        let old_mode = cols.next().unwrap_or("000000").to_string();
-        let new_mode = cols.next().unwrap_or("000000").to_string();
-        let _old_oid = cols.next();
-        let _new_oid = cols.next();
-        let status = cols.next().unwrap_or("M").to_string();
-        let path = String::from_utf8_lossy(fields[i + 1]).into_owned();
-        if status.starts_with('R') || status.starts_with('C') {
-            let new_path = fields
-                .get(i + 2)
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or(path);
-            out.push(ReviewedFile {
-                path: new_path,
-                status,
-                old_mode,
-                new_mode,
-            });
-            i += 3;
-        } else {
-            out.push(ReviewedFile {
-                path,
-                status,
-                old_mode,
-                new_mode,
-            });
-            i += 2;
-        }
-    }
-    out
-}
-
-/// Imports a runner bundle into a local quarantine ref (`refs/gitpulse/quarantine/...`).
-/// Never writes any branch, remote ref, working tree file, or index entry.
+/// Imports a runner bundle into local snapshot quarantine via
+/// [`crate::snapshot::bundle::import_ungated`], writing
+/// `refs/gitpulse/quarantine/<id>/<lane>`, `refs/gitpulse/quarantine-base/<id>`,
+/// and `refs/gitpulse/quarantine-meta/<id>` and running inbound secret scanning
+/// and static risk assessment. Never writes any branch, remote ref, working tree
+/// file, or index entry.
 pub fn import_into_quarantine(
     repo_text: &str,
     bundle: &Path,
 ) -> Result<SnapshotReview, LocalBundleError> {
-    let repo = validate_repo(repo_text).map_err(LocalBundleError::Command)?;
-    let _guard = repo_mutation_lock(&repo);
-    let meta = std::fs::symlink_metadata(bundle)
-        .map_err(|_| snapshot_refused("Bundle file does not exist."))?;
-    if !meta.is_file() || meta.len() > MAX_BUNDLE_BYTES {
-        return Err(snapshot_refused("Bundle exceeds maximum allowed size."));
-    }
-    let manifest = read_manifest(bundle)?;
-    if manifest.format_version != FORMAT_VERSION
-        || !is_hex_oid(&manifest.base_oid)
-        || !is_hex_oid(&manifest.tip_oid)
-    {
-        return Err(snapshot_refused("Invalid snapshot manifest."));
-    }
-    validate_lane(&repo, &manifest.lane).map_err(LocalBundleError::Command)?;
-
-    let bundle_str = bundle
-        .to_str()
-        .ok_or_else(|| snapshot_refused("Bundle path is not UTF-8."))?;
-    let id = format!("run-{}", ID_SEQ.fetch_add(1, Ordering::Relaxed) + 1);
-    let quarantine_ref = format!("{QUARANTINE_PREFIX}{}", manifest.lane);
-    validate_ref_name(&quarantine_ref).map_err(git_failed)?;
-
-    let spec = format!("+refs/heads/{}:{quarantine_ref}", manifest.lane);
-    git_with_timeout(
-        &repo,
-        &hardened(&[
-            "-c",
-            "transfer.fsckObjects=true",
-            "-c",
-            "fetch.fsckObjects=true",
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-auto-gc",
-            bundle_str,
-            &spec,
-        ]),
-        BUNDLE_TIMEOUT,
+    crate::snapshot::bundle::import_ungated(
+        repo_text,
+        bundle,
+        crate::snapshot::ImportOptions::default(),
     )
-    .map_err(git_failed)?;
-
-    let fetched_tip = git_out(
-        &repo,
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("{quarantine_ref}^{{commit}}"),
-        ],
-    )
-    .map_err(git_failed)?
-    .trim()
-    .to_string();
-    if fetched_tip != manifest.tip_oid {
-        let _ = git_out(&repo, &["update-ref", "-d", &quarantine_ref]);
-        return Err(snapshot_refused("Fetched tip does not match manifest."));
-    }
-
-    let raw = git_bytes_capped(
-        &repo,
-        &hardened(&[
-            "diff-tree",
-            "-r",
-            "--raw",
-            "-z",
-            "--no-commit-id",
-            &manifest.base_oid,
-            &fetched_tip,
-        ]),
-        RAW_CAP,
-    )
-    .map(|(bytes, _)| bytes)
-    .map_err(git_failed)?;
-
-    let mut files = parse_raw_diff_z(&raw);
-    let files_total = files.len();
-    let files_truncated = files_total > 500;
-    files.truncate(500);
-
-    Ok(SnapshotReview {
-        id,
-        lane: manifest.lane.clone(),
-        quarantine_ref,
-        merge_base: manifest.base_oid.clone(),
-        manifest,
-        files,
-        files_total,
-        files_truncated,
+    .map_err(|error| {
+        if matches!(error.origin(), Some(IpcErrorKind::RepositoryTrustRequired)) {
+            return LocalBundleError::Command(error);
+        }
+        snapshot_refused(error.into_message())
     })
 }
 
@@ -909,6 +740,7 @@ pub fn bundle_fetched(
     base: &str,
     repo_key: &str,
     created_at_ms: u64,
+    diverged_from_head: Option<&str>,
 ) -> Result<(PathBuf, SnapshotManifest), LocalBundleError> {
     validate_lane(repo, branch).map_err(git_failed)?;
     if !is_hex_oid(base) {
@@ -949,6 +781,7 @@ pub fn bundle_fetched(
         tip_oid: fetched.tip.clone(),
         created_at: crate::ledger::ids::iso8601_utc(created_at_ms),
         files_changed: u32::try_from(files_changed).unwrap_or(u32::MAX),
+        diverged_from_head: diverged_from_head.map(str::to_string),
     };
     write_manifest(&bundle, &manifest)?;
     Ok((bundle, manifest))
@@ -1095,6 +928,7 @@ pub fn build_snapshot_into(
         tip_oid: commit.clone(),
         created_at: crate::ledger::ids::iso8601_utc(created_at_ms),
         files_changed: u32::try_from(files_changed).unwrap_or(u32::MAX),
+        diverged_from_head: None,
     };
     Ok(Some(Built {
         scratch,

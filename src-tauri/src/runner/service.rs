@@ -3900,7 +3900,7 @@ impl RunnerService {
             .to_str()
             .ok_or_else(|| refuse(Code::SnapshotRefused, "temp path is not UTF-8"))?
             .to_string();
-        if git_with_timeout(
+        let (base, diverged_from_head) = if git_with_timeout(
             &repo,
             &hardened(&[
                 "--git-dir",
@@ -3912,23 +3912,80 @@ impl RunnerService {
             ]),
             Duration::from_secs(60),
         )
-        .is_err()
+        .is_ok()
         {
-            return Err(refuse(
-                Code::SnapshotRefused,
-                "What the runner holds does not build on the commit the session started from, so \
-                 it was not brought back.",
+            (session.head.clone(), None)
+        } else {
+            let merge_base = git_out(
+                &repo,
+                &[
+                    "--git-dir",
+                    &bare,
+                    "merge-base",
+                    &session.head,
+                    &fetched.tip,
+                ],
             )
-            .into());
-        }
+            .map(|out| out.trim().to_string())
+            .ok()
+            .filter(|oid| is_hex_oid(oid))
+            .ok_or_else(|| {
+                refuse(
+                    Code::SnapshotRefused,
+                    "What the runner holds shares no common history with the commit the session \
+                     started from, so it was not brought back.",
+                )
+            })?;
+            if fetched.tip == merge_base {
+                return Err(refuse(
+                    Code::SnapshotRefused,
+                    "What the runner holds is already an ancestor of the commit the session \
+                     started from, so there are no new changes to bring back.",
+                )
+                .into());
+            }
+            let base_reachable = git_out(
+                &repo,
+                &["cat-file", "-e", &format!("{merge_base}^{{commit}}")],
+            )
+            .is_ok()
+                && !git_out(
+                    &repo,
+                    &[
+                        "for-each-ref",
+                        "--contains",
+                        &merge_base,
+                        "--count=1",
+                        "--format=%(refname)",
+                        "refs/heads",
+                        "refs/remotes",
+                        "refs/tags",
+                    ],
+                )
+                .map(|out| out.trim().is_empty())
+                .unwrap_or(true);
+            if !base_reachable {
+                return Err(refuse(
+                    Code::SnapshotRefused,
+                    format!(
+                        "The remote branch diverged and its common ancestor ({}) is not on any \
+                         local branch, remote branch, or tag, so it was not brought back.",
+                        short(&merge_base)
+                    ),
+                )
+                .into());
+            }
+            (merge_base, Some(session.head.as_str()))
+        };
         let lane = format!("runners/{}/{}", runner.alias, session.id);
         let (bundle, _manifest) = local_bundle::bundle_fetched(
             &repo,
             &fetched,
             &lane,
-            &session.head,
+            &base,
             &session.repo_key,
             u64::try_from(self.now_ms()).unwrap_or(0),
+            diverged_from_head,
         )?;
         let review = local_bundle::import_into_quarantine(&session.repo_path, &bundle)?;
 

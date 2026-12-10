@@ -89,34 +89,84 @@ describe("UngatedChip", () => {
 
 describe("BringBackReview", () => {
   const review = (extra: Partial<SnapshotReview>): SnapshotReview => ({
-    id: "s",
-    lane: "l",
-    quarantine_ref: "refs/waylode/quarantine/x",
+    id: "abc123456789-1a2b",
+    lane: "runners/devbox/s1",
+    quarantine_ref: "refs/gitpulse/quarantine/abc123456789-1a2b/runners/devbox/s1",
     manifest: {
       format_version: 1,
       source_repo_fingerprint: "f",
-      lane: "l",
-      base_oid: "b",
-      tip_oid: "t",
-      created_at: "now",
+      lane: "runners/devbox/s1",
+      base_oid: "b000000000000000000000000000000000000000",
+      tip_oid: "t000000000000000000000000000000000000000",
+      created_at: "2026-12-09T00:00:00Z",
       files_changed: 600,
     },
     merge_base: "abc123",
     files: [{ path: "a.txt", status: "M", old_mode: "100644", new_mode: "100644" }],
     files_total: 600,
     files_truncated: false,
+    risks: [],
+    highest_severity: null,
+    secrets: { status: "scanned", findings: [] },
+    diff: "+hello\n",
+    diff_truncated: false,
     ...extra,
   });
 
   it("says the list is partial, with both numbers and how to see the rest", () => {
     const { body } = render(BringBackReview, { props: { review: review({ files_truncated: true }) } });
     expect(body).toContain("Showing first 1 of 600 files");
-    expect(body).toContain("git diff abc123..refs/waylode/quarantine/x");
+    expect(body).toContain("git diff abc123..refs/gitpulse/quarantine/abc123456789-1a2b/runners/devbox/s1");
   });
 
   it("says nothing of truncation for a complete list", () => {
     const { body } = render(BringBackReview, { props: { review: review({ files_truncated: false }) } });
     expect(body).not.toContain("Showing first");
+  });
+
+  it("renders secret scan badge, risk count, diverged notice, and quarantine actions", () => {
+    const { body } = render(BringBackReview, {
+      props: {
+        review: review({
+          manifest: {
+            format_version: 1,
+            source_repo_fingerprint: "f",
+            lane: "runners/devbox/s1",
+            base_oid: "b000000000000000000000000000000000000000",
+            tip_oid: "t000000000000000000000000000000000000000",
+            created_at: "2026-12-09T00:00:00Z",
+            files_changed: 1,
+            diverged_from_head: "deadbeef00000000000000000000000000000000",
+          },
+          risks: [
+            {
+              path: "leaked.txt",
+              rule: "secrets.detected",
+              category: "secrets",
+              severity: "high",
+              reason: "Possible credential added",
+            },
+          ],
+          highest_severity: "high",
+          secrets: {
+            status: "scanned",
+            findings: [{ path: "leaked.txt", line: 1, kind: "github_pat", redacted: "ghp_***" }],
+          },
+        }),
+        onOpenQuarantine: noop,
+        onReject: noop,
+      },
+    });
+    expect(body).toContain('data-testid="runner-bringback-secrets"');
+    expect(body).toContain("1 possible credential(s)");
+    expect(body).toContain('data-testid="runner-bringback-risks"');
+    expect(body).toContain("1 risk (high)");
+    expect(body).toContain('data-testid="runner-bringback-diverged"');
+    expect(body).toContain("deadbeef0000");
+    expect(body).toContain('data-testid="runner-bringback-open-quarantine"');
+    expect(body).toContain("Open Quarantine Review");
+    expect(body).toContain('data-testid="runner-bringback-reject"');
+    expect(body).toContain("Discard");
   });
 });
 

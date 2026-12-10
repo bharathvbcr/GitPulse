@@ -1,13 +1,13 @@
 //! Remote runner & Cloud VM commands (100% Primary, zero sign-in/paywall).
 
 use super::*;
-use crate::runner::bundle::SnapshotReview;
 use crate::runner::provision::ProvisionRequest;
 use crate::runner::service::RunnerService;
 use crate::runner::types::{
     ApprovalList, ApprovalView, ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted,
     RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
 };
+use crate::snapshot::SnapshotReview;
 use crate::terminal::{OutputChannel, TerminalSessions, TerminalSpawned};
 
 struct TauriSpawner<R: tauri::Runtime> {
