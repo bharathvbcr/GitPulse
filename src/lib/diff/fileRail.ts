@@ -20,7 +20,7 @@
 
 /** Where a rail's entries came from. `none` renders no rail at all. */
 import { hasUnstagedChanges, statusForSide } from "../files/fileStatus";
-export type RailSource = "commit" | "compare" | "worktree" | "none";
+export type RailSource = "commit" | "compare" | "range" | "worktree" | "none";
 
 export interface RailEntry {
   path: string;
@@ -100,13 +100,16 @@ export const EMPTY_RAIL: FileRail = {
 /**
  * Builds the rail for the current selection.
  *
- * A range diff (`from...to`) gets no rail: the backend returns one combined
- * patch, not a per-file list, and inventing entries by parsing the diff text
- * would produce a list that silently disagrees with what is on screen. A
- * comparison (`base..target`) does: its file list is a read of its own.
+ * Commits, two-dot comparisons (`base..target`), and three-dot branch ranges
+ * (`from...to`) all carry their own backend-backed file list and surface
+ * truncation when that list was cut short.
  */
 export function buildFileRail(input: RailInput): FileRail {
-  if (input.selectionKind === "commit" || input.selectionKind === "compare") {
+  if (
+    input.selectionKind === "commit" ||
+    input.selectionKind === "compare" ||
+    input.selectionKind === "range"
+  ) {
     const files = input.commitFiles;
     // Null means the details have not landed yet — distinct from a commit
     // that genuinely changed nothing, which is why the rail renders nothing

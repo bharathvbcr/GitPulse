@@ -193,6 +193,8 @@
     "allow-cmd-get-pulse-report",
     "allow-cmd-get-pulse-snapshots",
     "allow-cmd-get-range-diff",
+    "allow-cmd-get-range-file-diff",
+    "allow-cmd-get-range-files",
     "allow-cmd-get-reflog",
     "allow-cmd-get-stack-hierarchy",
     "allow-cmd-get-status",

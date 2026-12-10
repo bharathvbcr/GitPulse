@@ -208,6 +208,12 @@ describe("DiffViewer wiring", () => {
     expect(source).toContain("selectCompareFileDiff(compareBase, commitId, entry.path)");
   });
 
+  it("lists a branch range's files from cmd_get_range_files and opens files via selectRangeFileDiff", () => {
+    expect(source).toContain('"cmd_get_range_files"');
+    expect(source).toContain("selectRangeFileDiff(rangeFrom, rangeTo, entry.path)");
+    expect(source).toContain("rangeScopeSuffix");
+  });
+
   it("toggles the History tab with ⌥H by physical key", () => {
     // Option+H types "˙" on macOS; matching `event.key` would never fire there.
     expect(source).toContain('event.code === "KeyH"');

@@ -147,3 +147,51 @@ describe("compare selection", () => {
     expect(state.selectedCompareBase).toBe("base1");
   });
 });
+
+describe("range selection", () => {
+  it("tracks rangeFrom and rangeTo for whole range and single-file range diffs", async () => {
+    const { store, calls } = makeStore((cmd) => patch(`${cmd} diff`));
+    await store.openRepo("/r/range");
+    await store.selectRangeDiff("main", "feat");
+    expect(calls.at(-1)).toEqual({
+      cmd: "cmd_get_range_diff",
+      args: { repoPath: "/r/range", from: "main", to: "feat" },
+    });
+    let state = get(store);
+    expect(state.selectionKind).toBe("range");
+    expect(state.selectedRangeFrom).toBe("main");
+    expect(state.selectedRangeTo).toBe("feat");
+    expect(state.selectedFilePath).toBeNull();
+
+    await store.selectRangeFileDiff("main", "feat", "src/a.ts");
+    expect(calls.at(-1)).toEqual({
+      cmd: "cmd_get_range_file_diff",
+      args: { repoPath: "/r/range", from: "main", to: "feat", filePath: "src/a.ts" },
+    });
+    state = get(store);
+    expect(state.selectionKind).toBe("range");
+    expect(state.selectedRangeFrom).toBe("main");
+    expect(state.selectedRangeTo).toBe("feat");
+    expect(state.selectedFilePath).toBe("src/a.ts");
+  });
+
+  it("clears rangeFrom and rangeTo when another selection replaces it", async () => {
+    const { store } = makeStore(() => patch("x"));
+    await store.openRepo("/r/range-clear");
+    for (const [label, next] of [
+      ["commit", () => store.selectCommitDiff("c1")],
+      ["compare", () => store.selectCompareDiff("b1", "t1")],
+      ["worktree file", () => store.selectFileDiff("a.ts")],
+      ["inspect", async () => store.inspectCommitInHistory("c1")],
+      ["file path", async () => store.selectFilePath("a.ts")],
+    ] as const) {
+      await store.selectRangeDiff("main", "feat");
+      expect(get(store).selectedRangeFrom, label).toBe("main");
+      expect(get(store).selectedRangeTo, label).toBe("feat");
+      await next();
+      expect(get(store).selectedRangeFrom, label).toBeNull();
+      expect(get(store).selectedRangeTo, label).toBeNull();
+      expect(get(store).selectionKind, label).not.toBe("range");
+    }
+  });
+});
