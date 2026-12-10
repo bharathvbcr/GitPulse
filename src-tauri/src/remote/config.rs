@@ -97,6 +97,20 @@ pub struct OrgPolicyBundle {
     pub remote_approval: RemoteApprovalPolicy,
     #[serde(default)]
     pub allow_pty_input: bool,
+    /// Optional stable bundle identifier used for revocation and anti-rollback tracking.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bundle_id: String,
+    /// Repo-relative path globs that agents are forbidden from modifying across
+    /// both bound and unbound checkouts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_changes: Vec<String>,
+    /// Command allowlist patterns (fnmatch) enforced by the policy daemon with
+    /// `enforce_allowlist: true` in `manvi serve`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_commands: Vec<String>,
+    /// Bundle IDs explicitly revoked by the organization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_bundle_ids: Vec<String>,
     /// Unix seconds.
     pub issued_at: i64,
     /// Unix seconds.
@@ -106,7 +120,40 @@ pub struct OrgPolicyBundle {
     pub sig_ed25519_b64: String,
 }
 
+const MAX_ORG_POLICY_LIST_LEN: usize = 256;
+const MAX_ORG_POLICY_ITEM_LEN: usize = 512;
+
+fn validate_policy_string_list(field: &str, items: &[String]) -> Result<(), String> {
+    if items.len() > MAX_ORG_POLICY_LIST_LEN {
+        return Err(format!(
+            "enterprise policy bundle {field} exceeds maximum {} entries",
+            MAX_ORG_POLICY_LIST_LEN
+        ));
+    }
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty()
+            || item.len() > MAX_ORG_POLICY_ITEM_LEN
+            || item.chars().any(|c| c.is_control())
+        {
+            return Err(format!(
+                "enterprise policy bundle {field} contains an invalid entry"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl OrgPolicyBundle {
+    /// Returns `true` when this bundle carries any agent policy fields beyond
+    /// the original relay-only payload.
+    pub fn has_agent_policy_fields(&self) -> bool {
+        !self.bundle_id.is_empty()
+            || !self.forbidden_changes.is_empty()
+            || !self.allowed_commands.is_empty()
+            || !self.revoked_bundle_ids.is_empty()
+    }
+
     /// Canonical domain-separated bytes signed by the organization's Ed25519 key.
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut hasher = Sha256::new();
@@ -117,7 +164,7 @@ impl OrgPolicyBundle {
             RemoteApprovalPolicy::StepUp => "step_up",
             RemoteApprovalPolicy::Deny => "deny",
         };
-        let canonical = format!(
+        let mut canonical = format!(
             "org_id={}\ntier={}\nrelay_url={}\nremote_approval={}\nallow_pty_input={}\nissued_at={}\nexpires_at={}\nkey_id={}\n",
             self.org_id,
             self.tier.as_str(),
@@ -128,6 +175,15 @@ impl OrgPolicyBundle {
             self.expires_at,
             self.key_id,
         );
+        if self.has_agent_policy_fields() {
+            let bundle_id_json = serde_json::to_string(&self.bundle_id).unwrap_or_default();
+            let forbidden_json = serde_json::to_string(&self.forbidden_changes).unwrap_or_default();
+            let allowed_json = serde_json::to_string(&self.allowed_commands).unwrap_or_default();
+            let revoked_json = serde_json::to_string(&self.revoked_bundle_ids).unwrap_or_default();
+            canonical.push_str(&format!(
+                "bundle_id={bundle_id_json}\nforbidden_changes={forbidden_json}\nallowed_commands={allowed_json}\nrevoked_bundle_ids={revoked_json}\n"
+            ));
+        }
         hasher.update(canonical.as_bytes());
         let mut out = Vec::with_capacity(ORG_BUNDLE_DOMAIN.len() + 32);
         out.extend_from_slice(ORG_BUNDLE_DOMAIN);
@@ -148,12 +204,50 @@ impl OrgPolicyBundle {
         expires_at: i64,
         key_id: impl Into<String>,
     ) -> Self {
+        Self::sign_with_agent_policy(
+            signing_key,
+            org_id,
+            relay_url,
+            remote_approval,
+            allow_pty_input,
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            issued_at,
+            expires_at,
+            key_id,
+        )
+    }
+
+    /// Creates and signs an offline Enterprise policy bundle carrying agent
+    /// policy rules (`forbidden_changes`, `allowed_commands`, `revoked_bundle_ids`)
+    /// alongside relay settings, `issued_at`, `expires_at`, and `key_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_agent_policy(
+        signing_key: &SigningKey,
+        org_id: impl Into<String>,
+        relay_url: Option<String>,
+        remote_approval: RemoteApprovalPolicy,
+        allow_pty_input: bool,
+        bundle_id: impl Into<String>,
+        forbidden_changes: Vec<String>,
+        allowed_commands: Vec<String>,
+        revoked_bundle_ids: Vec<String>,
+        issued_at: i64,
+        expires_at: i64,
+        key_id: impl Into<String>,
+    ) -> Self {
         let mut bundle = Self {
             org_id: org_id.into(),
             tier: Tier::Enterprise,
             relay_url,
             remote_approval,
             allow_pty_input,
+            bundle_id: bundle_id.into(),
+            forbidden_changes,
+            allowed_commands,
+            revoked_bundle_ids,
             issued_at,
             expires_at,
             key_id: key_id.into(),
@@ -167,9 +261,30 @@ impl OrgPolicyBundle {
     /// Verifies signature, tier, time window, and field sanity against a pinned
     /// organization Ed25519 verifying key.
     pub fn verify(&self, pinned_org_key: &VerifyingKey, now_secs: i64) -> Result<(), String> {
+        self.verify_with_revocations(pinned_org_key, now_secs, &[])
+    }
+
+    /// Verifies signature, tier, time window, field sanity, and revocation state
+    /// against a pinned organization Ed25519 verifying key and optional external
+    /// revocation list.
+    pub fn verify_with_revocations(
+        &self,
+        pinned_org_key: &VerifyingKey,
+        now_secs: i64,
+        external_revoked_ids: &[String],
+    ) -> Result<(), String> {
         if self.org_id.trim().is_empty() || self.org_id.len() > 128 {
             return Err("enterprise policy bundle has invalid org_id".into());
         }
+        if self.key_id.trim().is_empty() || self.key_id.len() > 128 {
+            return Err("enterprise policy bundle has invalid key_id".into());
+        }
+        if self.bundle_id.len() > 128 || self.bundle_id.chars().any(|c| c.is_control()) {
+            return Err("enterprise policy bundle has invalid bundle_id".into());
+        }
+        validate_policy_string_list("forbidden_changes", &self.forbidden_changes)?;
+        validate_policy_string_list("allowed_commands", &self.allowed_commands)?;
+        validate_policy_string_list("revoked_bundle_ids", &self.revoked_bundle_ids)?;
         if self.tier != Tier::Enterprise {
             return Err(format!(
                 "enterprise policy bundle tier must be 'enterprise', got '{}'",
@@ -187,6 +302,18 @@ impl OrgPolicyBundle {
         }
         if now_secs >= self.expires_at {
             return Err("enterprise policy bundle is expired".into());
+        }
+        if !self.bundle_id.is_empty()
+            && (self
+                .revoked_bundle_ids
+                .iter()
+                .any(|id| id == &self.bundle_id)
+                || external_revoked_ids.iter().any(|id| id == &self.bundle_id))
+        {
+            return Err(format!(
+                "enterprise policy bundle '{}' is revoked",
+                self.bundle_id
+            ));
         }
         let sig_bytes = base64::engine::general_purpose::STANDARD
             .decode(self.sig_ed25519_b64.trim())

@@ -2502,7 +2502,8 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     // not judge it. `ask` was considered and refused: in a `claude -p` run,
     // which is how GitPulse launches agents, the host turns `ask` into a deny,
     // so it would have softened nothing where it matters most.
-    if !judged.bound && verdict.is_unreadable_construct() {
+    let mdm_enrolled = crate::policy_daemon::mdm::is_mdm_enrolled();
+    if !mdm_enrolled && !judged.bound && verdict.is_unreadable_construct() {
         let note = format!(
             "GitPulse could not judge this command [{}]: {}. It was left to your own \
              permission rules.",
@@ -2539,6 +2540,19 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     }
 
     if verdict.gate_failed() {
+        if mdm_enrolled {
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    format!(
+                        "Blocked by MDM fail-closed policy: {}\nThis {noun} cannot run ungated on an MDM-managed workstation.",
+                        verdict.gate_failure()
+                    ),
+                )),
+                system_message: None,
+            };
+        }
         return HookOutput::notice(format!(
             "{}\nThis {noun} ran UNGATED.",
             verdict.gate_failure()
@@ -2548,10 +2562,32 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     match verdict.status {
         // Reached only when `gate_failed` said "not_installed": no harness on
         // this machine, which is documented, permanent, and still not a pass.
+        PolicyStatus::Unchecked if mdm_enrolled => HookOutput {
+            hook_specific_output: Some(decision(
+                PRE_TOOL_USE,
+                PermissionDecision::Deny,
+                format!(
+                    "Blocked by MDM fail-closed policy: no MANVI harness or policy daemon could judge this {noun}."
+                ),
+            )),
+            system_message: None,
+        },
         PolicyStatus::Unchecked => HookOutput::notice(format!(
             "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
              It ran UNGATED."
         )),
+        PolicyStatus::Demoted if mdm_enrolled => HookOutput {
+            hook_specific_output: Some(decision(
+                PRE_TOOL_USE,
+                PermissionDecision::Deny,
+                format!(
+                    "Blocked by MDM fail-closed policy [{}]: demoted verdicts are denied on MDM-managed workstations ({}).",
+                    or_unknown(&verdict.rule),
+                    or_unknown(&verdict.reason)
+                ),
+            )),
+            system_message: None,
+        },
         // A rung fired and allowed with a note. The note is the whole value of
         // the rung; swallowing it would make a warned command look clean.
         PolicyStatus::Warned => HookOutput::notice(format!(

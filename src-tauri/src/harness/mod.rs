@@ -1643,16 +1643,37 @@ pub(crate) fn check_file_in_scope(repo_path: &str, file_path: &str, op: &str) ->
             }));
         }
     }
+    let mdm_enrolled = crate::policy_daemon::mdm::is_mdm_enrolled();
     match hook_scope(repo_path) {
         HookScope::Declared(scope) => FileScopeCheck::Judged(Box::new(ScopedVerdict {
             bound: true,
             unscoped: None,
             verdict: check_file(repo_path, file_path, op, Some(&scope)),
         })),
-        HookScope::Unbound => FileScopeCheck::Unbound { unscoped: None },
-        HookScope::Untrusted => FileScopeCheck::Unbound {
-            unscoped: Some(UNSCOPED_UNTRUSTED),
-        },
+        HookScope::Unbound => {
+            if mdm_enrolled {
+                FileScopeCheck::Judged(Box::new(ScopedVerdict {
+                    bound: false,
+                    unscoped: None,
+                    verdict: check_file(repo_path, file_path, op, None),
+                }))
+            } else {
+                FileScopeCheck::Unbound { unscoped: None }
+            }
+        }
+        HookScope::Untrusted => {
+            if mdm_enrolled {
+                FileScopeCheck::Judged(Box::new(ScopedVerdict {
+                    bound: false,
+                    unscoped: Some(UNSCOPED_UNTRUSTED),
+                    verdict: check_file(repo_path, file_path, op, None),
+                }))
+            } else {
+                FileScopeCheck::Unbound {
+                    unscoped: Some(UNSCOPED_UNTRUSTED),
+                }
+            }
+        }
         HookScope::Unresolved(failure) => FileScopeCheck::Judged(Box::new(ScopedVerdict {
             bound: true,
             unscoped: None,

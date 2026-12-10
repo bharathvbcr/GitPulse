@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   revision="1.0"
+                   schemaVersion="1.0"
+                   xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="gitpulse" namespace="dev.vbcr.waylode.Policies" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <categories>
+    <category name="GitPulsePolicyCategory" displayName="$(string.GitPulsePolicyCategory)" />
+  </categories>
+  <policies>
+    <policy name="OrgPolicyBundleDir"
+            class="Machine"
+            displayName="$(string.OrgPolicyBundleDir)"
+            explainText="$(string.OrgPolicyBundleDir_Help)"
+            key="SOFTWARE\Policies\GitPulse">
+      <parentCategory ref="GitPulsePolicyCategory" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <elements>
+        <text id="PolicyDir" valueName="PolicyDir" required="true" />
+        <text id="OrgTrustRootPubkeyHex" valueName="OrgTrustRootPubkeyHex" required="true" />
+      </elements>
+    </policy>
+  </policies>
+</policyDefinitions>

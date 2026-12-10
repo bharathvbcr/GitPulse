@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadDescription</key>
+            <string>Waylode / GitPulse Enterprise MDM Organization Policy Trust Root</string>
+            <key>PayloadDisplayName</key>
+            <string>Waylode Enterprise Policy</string>
+            <key>PayloadIdentifier</key>
+            <string>dev.vbcr.waylode.policy.v1</string>
+            <key>PayloadType</key>
+            <string>dev.vbcr.waylode</string>
+            <key>PayloadUUID</key>
+            <string>00000000-0000-4000-8000-000000000001</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <!-- Replace with your organization's pinned Ed25519 verifying key (64-char hex or base64) -->
+            <key>OrgTrustRootPubkeyHex</key>
+            <string>REPLACE_WITH_64_CHAR_HEX_ED25519_VERIFYING_KEY</string>
+            <key>PolicyDirectory</key>
+            <string>/Library/Managed Preferences/dev.vbcr.waylode</string>
+            <key>EnforceFailClosed</key>
+            <true/>
+        </dict>
+    </array>
+    <key>PayloadDescription</key>
+    <string>Deploys pinned organization verifying keys and fail-closed agent policy enforcement for Waylode / GitPulse.</string>
+    <key>PayloadDisplayName</key>
+    <string>Waylode / GitPulse Organization Policy</string>
+    <key>PayloadIdentifier</key>
+    <string>dev.vbcr.waylode.mdm</string>
+    <key>PayloadOrganization</key>
+    <string>REPLACE_WITH_ORGANIZATION_NAME</string>
+    <key>PayloadRemovalDisallowed</key>
+    <true/>
+    <key>PayloadScope</key>
+    <string>System</string>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadUUID</key>
+    <string>00000000-0000-4000-8000-000000000000</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+</dict>
+</plist>

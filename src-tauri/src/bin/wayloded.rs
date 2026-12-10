@@ -82,6 +82,7 @@ wayloded — Waylode attribution and remote relay daemon
 USAGE:
     wayloded [OPTIONS] <REPO>...
     wayloded --relay [--once] [--config-dir <DIR>]
+    wayloded --policy-daemon [--once] [--mdm-dir <DIR>] [--state-dir <DIR>] [--socket <PATH>]
 
 Runs transcript and reflog catch-up for each repository on an interval, so the
 ledger keeps recording who changed what while the desktop app is closed.
@@ -98,6 +99,10 @@ OPTIONS:
     --interval <SECS>   Seconds between cycles (default 300, min 15, max 86400)
     --once              Run one cycle (or relay preflight check) and exit
     --relay             Run in outbound-only remote control relay mode (paid opt-in)
+    --policy-daemon     Run the local MDM-anchored policy enforcement daemon
+    --mdm-dir <DIR>     Absolute OS MDM policy directory override for --policy-daemon
+    --state-dir <DIR>   Absolute anti-rollback state directory override for --policy-daemon
+    --socket <PATH>     Absolute IPC socket path override for --policy-daemon
     --config-dir <DIR>  Absolute config directory override for --relay mode
     --version           Print version and exit
     --help              Print this message
@@ -164,11 +169,21 @@ struct RelayCliConfig {
     config_dir: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, PartialEq)]
+struct PolicyDaemonCliConfig {
+    once: bool,
+    mdm_dir: Option<std::path::PathBuf>,
+    state_dir: Option<std::path::PathBuf>,
+    socket_path: Option<std::path::PathBuf>,
+    allow_non_root: bool,
+}
+
 /// What parsing the command line produced.
 #[derive(Debug, PartialEq)]
 enum Parsed {
     Run(Config),
     Relay(RelayCliConfig),
+    PolicyDaemon(PolicyDaemonCliConfig),
     Help,
     Version,
     /// Refused, with the reason. Never a silently-corrected value: an interval
@@ -183,7 +198,12 @@ fn parse(argv: &[String]) -> Parsed {
     let mut interval_set = false;
     let mut once = false;
     let mut relay = false;
+    let mut policy_daemon = false;
+    let mut allow_non_root = false;
     let mut config_dir: Option<std::path::PathBuf> = None;
+    let mut mdm_dir: Option<std::path::PathBuf> = None;
+    let mut state_dir: Option<std::path::PathBuf> = None;
+    let mut socket_path: Option<std::path::PathBuf> = None;
     let mut i = 0;
 
     while i < argv.len() {
@@ -192,6 +212,41 @@ fn parse(argv: &[String]) -> Parsed {
             "--version" | "-V" => return Parsed::Version,
             "--once" => once = true,
             "--relay" => relay = true,
+            "--policy-daemon" => policy_daemon = true,
+            "--allow-non-root" => allow_non_root = true,
+            "--mdm-dir" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--mdm-dir needs an absolute directory path".into());
+                };
+                let path = std::path::PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Parsed::Error(format!("--mdm-dir {raw:?} must be an absolute path"));
+                }
+                mdm_dir = Some(path);
+                i += 1;
+            }
+            "--state-dir" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--state-dir needs an absolute directory path".into());
+                };
+                let path = std::path::PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Parsed::Error(format!("--state-dir {raw:?} must be an absolute path"));
+                }
+                state_dir = Some(path);
+                i += 1;
+            }
+            "--socket" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--socket needs an absolute socket path".into());
+                };
+                let path = std::path::PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Parsed::Error(format!("--socket {raw:?} must be an absolute path"));
+                }
+                socket_path = Some(path);
+                i += 1;
+            }
             "--config-dir" => {
                 let Some(raw) = argv.get(i + 1) else {
                     return Parsed::Error("--config-dir needs an absolute directory path".into());
@@ -236,6 +291,38 @@ fn parse(argv: &[String]) -> Parsed {
             path => repos.push(path.to_string()),
         }
         i += 1;
+    }
+
+    if policy_daemon && relay {
+        return Parsed::Error("--policy-daemon cannot be combined with --relay".into());
+    }
+
+    if policy_daemon {
+        if !repos.is_empty() {
+            return Parsed::Error(
+                "--policy-daemon serves MDM policy checks; do not pass <REPO> arguments".into(),
+            );
+        }
+        if interval_set {
+            return Parsed::Error("--interval cannot be combined with --policy-daemon".into());
+        }
+        if config_dir.is_some() {
+            return Parsed::Error("--config-dir is only valid with --relay".into());
+        }
+        return Parsed::PolicyDaemon(PolicyDaemonCliConfig {
+            once,
+            mdm_dir,
+            state_dir,
+            socket_path,
+            allow_non_root,
+        });
+    }
+
+    if mdm_dir.is_some() || state_dir.is_some() || socket_path.is_some() || allow_non_root {
+        return Parsed::Error(
+            "--mdm-dir, --state-dir, --socket, and --allow-non-root are only valid with --policy-daemon"
+                .into(),
+        );
     }
 
     if relay {
@@ -505,6 +592,23 @@ fn main() {
                 }
             };
             let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
+            waylode_lib::procguard::exit(code);
+        }
+        Parsed::PolicyDaemon(policy_cfg) => {
+            let mut cfg = waylode_lib::policy_daemon::server::PolicyDaemonConfig::system_default();
+            if let Some(dir) = policy_cfg.mdm_dir {
+                cfg.mdm_dir = dir;
+            }
+            if let Some(dir) = policy_cfg.state_dir {
+                cfg.state_dir = dir;
+            }
+            if let Some(sock) = policy_cfg.socket_path {
+                cfg.socket_path = sock;
+            }
+            if policy_cfg.allow_non_root {
+                cfg.require_root = false;
+            }
+            let code = waylode_lib::policy_daemon::server::run_policy_daemon(cfg, policy_cfg.once);
             waylode_lib::procguard::exit(code);
         }
         Parsed::Run(config) => {
