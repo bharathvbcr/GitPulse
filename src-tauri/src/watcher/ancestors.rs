@@ -1,329 +1,613 @@
-//! A kqueue on the split ancestors of a narrowed registration (macOS).
+//! A process-wide kqueue multiplexer on the split ancestors of narrowed
+//! registrations (macOS).
 //!
 //! A narrowed registration registers the entries of the worktree root (and of
 //! every other split ancestor, see [`super::scope`]) one by one, so a NEW entry
-//! there lies under no registered path and the stream says nothing. This
-//! thread watches the ancestor directories themselves with
-//! `EVFILT_VNODE` (`NOTE_WRITE | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE`) and,
-//! when one fires, asks the registration to compare the entry names with the
-//! ones it registered. Same names: nothing (an editor's temporary file came
-//! and went, and the rename over the real file is delivered by that file's own
-//! path registration). Different names, or an ancestor deleted or renamed: the
-//! registration plans again.
+//! there lies under no registered path and the stream says nothing. One
+//! process-wide [`AncestorMux`] owns a single `kqueue` descriptor and a single
+//! `gitpulse-fs-ancestors` thread that watches every active narrowed watch's
+//! ancestor directories with `EVFILT_VNODE`
+//! (`NOTE_WRITE | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE`).
 //!
-//! One thread per watch. It holds a `Weak` to the registration, so it never
-//! keeps a watch alive, and ends when the registration is gone, when it is
-//! told to (an `EVFILT_USER` event), or when the kqueue fails. Every file
-//! descriptor it opens is closed when it stops looking at that directory.
+//! Each `O_EVTONLY` descriptor is tagged via `kevent.udata` with a unique
+//! non-zero watch ID, so the single mux thread dispatches `ancestors_changed()`
+//! only to the owning `Weak<Registration>`. Every `O_EVTONLY` descriptor is
+//! owned by its watch entry and closed immediately when that watch's
+//! [`AncestorWatch`] handle is stopped or dropped, or when its `Weak` expires.
+//! No locks are ever held across `ancestors_changed()` or `run_pending()` git
+//! queries.
 
-use super::debouncer::Registration;
-use std::ffi::CString;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// How long a burst of vnode events is allowed to settle before the entry
 /// names are compared: an atomic save's temporary file is gone by then.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SETTLE_QUIET: Duration = Duration::from_millis(60);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SETTLE_MAX: Duration = Duration::from_millis(300);
-/// `EVFILT_USER` ident the stop and reconfigure signals use.
-const WAKE_IDENT: libc::uintptr_t = 0;
-const EVENT_BATCH: usize = 16;
 
-struct Shared {
-    kq: OwnedFd,
-    stop: AtomicBool,
-    /// (generation, directories). The thread reopens its descriptors when the
-    /// generation moves.
-    dirs: Mutex<(u64, Vec<PathBuf>)>,
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+struct SettleWindow {
+    first_at: Instant,
+    last_at: Instant,
 }
 
-impl Shared {
-    fn kevent(&self, change: &libc::kevent) -> bool {
-        // SAFETY: `kq` is an open kqueue for as long as `self` lives; one
-        // change is read from a valid pointer and no event list is written.
-        unsafe {
-            libc::kevent(
-                self.kq.as_raw_fd(),
-                change,
-                1,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null(),
-            ) >= 0
+/// Per-watch settle coalescing state owned exclusively by the mux thread.
+///
+/// Tracks bursts per watch ID independently so a burst in one narrowed
+/// worktree never blocks dispatch or kqueue polling for sibling watches.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Default)]
+struct SettleTracker {
+    settling: HashMap<usize, SettleWindow>,
+    immediate: HashSet<usize>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl SettleTracker {
+    fn mark_immediate(&mut self, id: usize) {
+        self.immediate.insert(id);
+    }
+
+    fn note_vnode(&mut self, id: usize, now: Instant) {
+        self.settling
+            .entry(id)
+            .and_modify(|window| window.last_at = now)
+            .or_insert(SettleWindow {
+                first_at: now,
+                last_at: now,
+            });
+    }
+
+    fn remove(&mut self, id: usize) {
+        self.settling.remove(&id);
+        self.immediate.remove(&id);
+    }
+
+    /// Earliest instant at which any tracked watch will become ready.
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.immediate.is_empty() {
+            return Some(now);
         }
+        self.settling
+            .values()
+            .map(|window| (window.last_at + SETTLE_QUIET).min(window.first_at + SETTLE_MAX))
+            .min()
     }
 
-    fn wake(&self) {
-        let trigger = libc::kevent {
-            ident: WAKE_IDENT,
-            filter: libc::EVFILT_USER,
-            flags: 0,
-            fflags: libc::NOTE_TRIGGER,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        // A failed trigger leaves the thread asleep until its next event; the
-        // stop flag is still set, and the registration it holds is a `Weak`.
-        let _ = self.kevent(&trigger);
+    /// Drains and returns all watch IDs whose settle window has elapsed (or
+    /// that were marked for immediate comparison after descriptor reopen).
+    fn take_ready(&mut self, now: Instant) -> Vec<usize> {
+        let mut ready: Vec<usize> = self.immediate.drain().collect();
+        let mut due_settling = Vec::new();
+        for (&id, window) in &self.settling {
+            let due_at = (window.last_at + SETTLE_QUIET).min(window.first_at + SETTLE_MAX);
+            if now >= due_at {
+                due_settling.push(id);
+            }
+        }
+        for id in due_settling {
+            self.settling.remove(&id);
+            if !ready.contains(&id) {
+                ready.push(id);
+            }
+        }
+        ready
     }
 }
 
-/// The handle a registration keeps; dropping it stops the thread.
-pub(crate) struct AncestorWatch {
-    shared: Arc<Shared>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::{Duration, Instant, SettleTracker};
+    use crate::watcher::debouncer::Registration;
+    use std::collections::HashMap;
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-impl AncestorWatch {
-    /// Opens a kqueue and starts watching `dirs`. Fails (so the caller registers
-    /// the whole worktree) when the kqueue or the thread cannot be made.
-    pub(crate) fn start(
+    /// `EVFILT_USER` ident used to wake the single mux thread when entries are
+    /// added, reconfigured, or removed.
+    const WAKE_IDENT: libc::uintptr_t = 0;
+    const EVENT_BATCH: usize = 64;
+
+    /// One watched directory. Closing the descriptor automatically removes its
+    /// `EVFILT_VNODE` kevent from the kqueue.
+    struct Dir {
+        _fd: OwnedFd,
+    }
+
+    struct WatchEntry {
         registration: Weak<Registration>,
+        generation: u64,
+        applied_gen: u64,
         dirs: Vec<PathBuf>,
-    ) -> Result<Self, String> {
-        // SAFETY: `kqueue` takes no arguments and returns a new descriptor or -1.
-        let raw = unsafe { libc::kqueue() };
-        if raw < 0 {
-            return Err(format!(
-                "could not open a kqueue: {}",
-                std::io::Error::last_os_error()
-            ));
+        open_fds: Vec<Dir>,
+    }
+
+    /// Single process-wide kqueue multiplexer shared by all narrowed macOS
+    /// watches.
+    struct AncestorMux {
+        kq: OwnedFd,
+        alive: AtomicBool,
+        next_id: AtomicUsize,
+        entries: Mutex<HashMap<usize, WatchEntry>>,
+    }
+
+    static MUX: Mutex<Option<Arc<AncestorMux>>> = Mutex::new(None);
+    #[cfg(test)]
+    static THREAD_SPAWNS: AtomicUsize = AtomicUsize::new(0);
+
+    impl AncestorMux {
+        fn get_or_start() -> Result<Arc<Self>, String> {
+            let mut guard = MUX.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = guard
+                .as_ref()
+                .filter(|existing| existing.alive.load(Ordering::Acquire))
+            {
+                return Ok(Arc::clone(existing));
+            }
+            let mux = Self::start_new()?;
+            *guard = Some(Arc::clone(&mux));
+            Ok(mux)
         }
-        // SAFETY: `raw` was just returned by `kqueue` and nothing else owns it.
-        let kq = unsafe { OwnedFd::from_raw_fd(raw) };
-        // Closed with the kqueue; not inherited by a spawned git.
-        // SAFETY: `fcntl` on an owned open descriptor.
-        unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-        let shared = Arc::new(Shared {
-            kq,
-            stop: AtomicBool::new(false),
-            dirs: Mutex::new((1, dirs)),
-        });
-        let wake = libc::kevent {
-            ident: WAKE_IDENT,
-            filter: libc::EVFILT_USER,
-            flags: libc::EV_ADD | libc::EV_CLEAR,
+
+        fn start_new() -> Result<Arc<Self>, String> {
+            // SAFETY: `kqueue` takes no arguments and returns a new descriptor or -1.
+            let raw = unsafe { libc::kqueue() };
+            if raw < 0 {
+                return Err(format!(
+                    "could not open a kqueue: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: `raw` was just returned by `kqueue` and nothing else owns it.
+            let kq = unsafe { OwnedFd::from_raw_fd(raw) };
+            // Closed with the kqueue; not inherited by a spawned git.
+            // SAFETY: `fcntl` on an owned open descriptor.
+            unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+            let mux = Arc::new(Self {
+                kq,
+                alive: AtomicBool::new(true),
+                next_id: AtomicUsize::new(1),
+                entries: Mutex::new(HashMap::new()),
+            });
+            let wake = libc::kevent {
+                ident: WAKE_IDENT,
+                filter: libc::EVFILT_USER,
+                flags: libc::EV_ADD | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            if !mux.kevent(&wake) {
+                return Err(format!(
+                    "could not register the kqueue wake event: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let thread_mux = Arc::clone(&mux);
+            crate::supervisor::spawn_once("gitpulse-fs-ancestors", "watch ancestors", move || {
+                run(thread_mux);
+            })
+            .map_err(|e| format!("could not start the ancestor watch mux: {e}"))?;
+            #[cfg(test)]
+            THREAD_SPAWNS.fetch_add(1, Ordering::Relaxed);
+            Ok(mux)
+        }
+
+        fn kevent(&self, change: &libc::kevent) -> bool {
+            // SAFETY: `kq` is an open kqueue for as long as `self` lives; one
+            // change is read from a valid pointer and no event list is written.
+            unsafe {
+                libc::kevent(
+                    self.kq.as_raw_fd(),
+                    change,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                ) >= 0
+            }
+        }
+
+        fn wake(&self) {
+            let trigger = libc::kevent {
+                ident: WAKE_IDENT,
+                filter: libc::EVFILT_USER,
+                flags: 0,
+                fflags: libc::NOTE_TRIGGER,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let _ = self.kevent(&trigger);
+        }
+
+        fn register(&self, registration: Weak<Registration>, dirs: Vec<PathBuf>) -> usize {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                entries.insert(
+                    id,
+                    WatchEntry {
+                        registration,
+                        generation: 1,
+                        applied_gen: 0,
+                        dirs,
+                        open_fds: Vec::new(),
+                    },
+                );
+            }
+            self.wake();
+            id
+        }
+
+        fn set_dirs(&self, id: usize, dirs: Vec<PathBuf>) {
+            let changed = {
+                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(entry) = entries.get_mut(&id) {
+                    if entry.dirs == dirs {
+                        false
+                    } else {
+                        entry.dirs = dirs;
+                        entry.generation += 1;
+                        true
+                    }
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.wake();
+            }
+        }
+
+        fn unregister(&self, id: usize) {
+            // Remove entry under lock, then drop outside lock so every
+            // `O_EVTONLY` descriptor closes immediately without holding the
+            // mutex or waiting on the mux thread.
+            let removed = {
+                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                entries.remove(&id)
+            };
+            if removed.is_some() {
+                drop(removed);
+                self.wake();
+            }
+        }
+    }
+
+    /// The handle a narrowed registration keeps; dropping it unregisters from
+    /// the shared [`AncestorMux`] and closes all of its `O_EVTONLY` descriptors.
+    pub(crate) struct AncestorWatch {
+        mux: Arc<AncestorMux>,
+        id: usize,
+        active: AtomicBool,
+    }
+
+    impl AncestorWatch {
+        /// Registers `dirs` with the process-wide [`AncestorMux`]. Fails (so
+        /// the caller registers the whole worktree) if the shared kqueue or
+        /// thread cannot be created.
+        pub(crate) fn start(
+            registration: Weak<Registration>,
+            dirs: Vec<PathBuf>,
+        ) -> Result<Self, String> {
+            let mux = AncestorMux::get_or_start()?;
+            let id = mux.register(registration, dirs);
+            Ok(Self {
+                mux,
+                id,
+                active: AtomicBool::new(true),
+            })
+        }
+
+        /// The directories to watch now; the mux thread reopens this watch's
+        /// `O_EVTONLY` descriptors.
+        pub(crate) fn set_dirs(&self, dirs: Vec<PathBuf>) {
+            if self.active.load(Ordering::Acquire) {
+                self.mux.set_dirs(self.id, dirs);
+            }
+        }
+
+        /// Unregisters this watch from the mux and closes its `O_EVTONLY`
+        /// descriptors immediately. Does not stop the shared mux thread.
+        pub(crate) fn stop(&self) {
+            if self.active.swap(false, Ordering::AcqRel) {
+                self.mux.unregister(self.id);
+            }
+        }
+
+        /// Kept for API parity with `Registration::shutdown`; the shared mux
+        /// thread is process-wide and is not joined when an individual watch
+        /// closes.
+        pub(crate) fn join(&mut self, _within: Duration) {
+            self.stop();
+        }
+    }
+
+    impl Drop for AncestorWatch {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    /// Opens `dirs` with `O_EVTONLY | O_CLOEXEC` and registers each with the
+    /// shared kqueue, tagging `kevent.udata` with `watch_id`.
+    fn open_all(mux: &AncestorMux, watch_id: usize, dirs: &[PathBuf]) -> Vec<Dir> {
+        let mut open = Vec::with_capacity(dirs.len());
+        for dir in dirs {
+            let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+                continue;
+            };
+            // SAFETY: `path` is a NUL-terminated string that outlives the call.
+            let raw: RawFd =
+                unsafe { libc::open(path.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+            if raw < 0 {
+                continue;
+            }
+            // SAFETY: `raw` was just returned by `open` and nothing else owns it.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let watch = libc::kevent {
+                ident: raw as libc::uintptr_t,
+                filter: libc::EVFILT_VNODE,
+                flags: libc::EV_ADD | libc::EV_CLEAR,
+                fflags: libc::NOTE_WRITE
+                    | libc::NOTE_DELETE
+                    | libc::NOTE_RENAME
+                    | libc::NOTE_REVOKE,
+                data: 0,
+                udata: watch_id as *mut libc::c_void,
+            };
+            if mux.kevent(&watch) {
+                open.push(Dir { _fd: fd });
+            }
+        }
+        open
+    }
+
+    /// Waits on the shared kqueue. `None` indicates an unrecoverable kqueue
+    /// error; `Some(ids)` returns the watch IDs from `EVFILT_VNODE` events.
+    fn wait(mux: &AncestorMux, timeout: Option<Duration>) -> Option<Vec<usize>> {
+        let mut events: [libc::kevent; EVENT_BATCH] = [libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
             fflags: 0,
             data: 0,
             udata: std::ptr::null_mut(),
+        }; EVENT_BATCH];
+        let spec = timeout.map(|timeout| libc::timespec {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_nsec: timeout.subsec_nanos() as libc::c_long,
+        });
+        let spec_ptr = spec
+            .as_ref()
+            .map_or(std::ptr::null(), |spec| spec as *const libc::timespec);
+        // SAFETY: `events` has room for `EVENT_BATCH` entries, the kqueue is
+        // open, and `spec_ptr` is null or points at a live `timespec`.
+        let got = unsafe {
+            libc::kevent(
+                mux.kq.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                EVENT_BATCH as libc::c_int,
+                spec_ptr,
+            )
         };
-        if !shared.kevent(&wake) {
-            return Err(format!(
-                "could not register the kqueue wake event: {}",
-                std::io::Error::last_os_error()
-            ));
+        if got < 0 {
+            return if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                Some(Vec::new())
+            } else {
+                None
+            };
         }
-        let thread_shared = Arc::clone(&shared);
-        let thread =
-            crate::supervisor::spawn_once("gitpulse-fs-ancestors", "watch ancestors", move || {
-                run(thread_shared, registration)
-            })
-            .map_err(|e| format!("could not start the ancestor watch: {e}"))?;
-        Ok(Self {
-            shared,
-            thread: Some(thread),
-        })
+        let got = got as usize;
+        let ids = events[..got]
+            .iter()
+            .filter(|event| event.filter == libc::EVFILT_VNODE)
+            .map(|event| event.udata as usize)
+            .filter(|&id| id != 0)
+            .collect();
+        Some(ids)
     }
 
-    /// The directories to watch now; the thread reopens its descriptors.
-    pub(crate) fn set_dirs(&self, dirs: Vec<PathBuf>) {
-        {
-            let mut guard = self
-                .shared
-                .dirs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if guard.1 == dirs {
-                return;
+    fn run(mux: Arc<AncestorMux>) {
+        let mut tracker = SettleTracker::default();
+        loop {
+            // 1. Collect entries needing descriptor (re)open and reap dead Weaks.
+            let mut to_open: Vec<(usize, u64, Vec<PathBuf>)> = Vec::new();
+            let mut dead_entries: Vec<WatchEntry> = Vec::new();
+            let mut live_regs: Vec<(usize, Arc<Registration>)> = Vec::new();
+            {
+                let mut entries = mux.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut dead_ids = Vec::new();
+                for (&id, entry) in entries.iter() {
+                    let Some(reg) = entry.registration.upgrade() else {
+                        dead_ids.push(id);
+                        continue;
+                    };
+                    if entry.applied_gen != entry.generation {
+                        to_open.push((id, entry.generation, entry.dirs.clone()));
+                    }
+                    live_regs.push((id, reg));
+                }
+                for id in dead_ids {
+                    if let Some(entry) = entries.remove(&id) {
+                        dead_entries.push(entry);
+                    }
+                    tracker.remove(id);
+                }
             }
-            guard.0 += 1;
-            guard.1 = dirs;
-        }
-        self.shared.wake();
-    }
+            // Drop dead entries' O_EVTONLY descriptors outside the lock.
+            drop(dead_entries);
 
-    /// Tells the thread to end. Does not wait for it.
-    pub(crate) fn stop(&self) {
-        self.shared.stop.store(true, Ordering::Release);
-        self.shared.wake();
-    }
-
-    /// Waits up to `within` for the thread to end, and not at all when called
-    /// from that thread. A thread still busy (it may be inside a git query) is
-    /// left to finish on its own: it holds only a `Weak` and the stop flag is set.
-    pub(crate) fn join(&mut self, within: Duration) {
-        let Some(thread) = self.thread.take() else {
-            return;
-        };
-        if thread.thread().id() == std::thread::current().id() {
-            return;
-        }
-        let deadline = Instant::now() + within;
-        while !thread.is_finished() {
-            if Instant::now() >= deadline {
-                log::debug!(target: "watcher", "the ancestor watch was still busy at shutdown");
-                return;
+            // 2. Open/reopen descriptors outside the lock, then swap them in.
+            for (id, gen, dirs) in to_open {
+                let reopened = open_all(&mux, id, &dirs);
+                let dropped_fds = {
+                    let mut entries = mux.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                    match entries.get_mut(&id) {
+                        Some(entry) if entry.generation == gen => {
+                            entry.applied_gen = gen;
+                            tracker.mark_immediate(id);
+                            std::mem::replace(&mut entry.open_fds, reopened)
+                        }
+                        _ => {
+                            // Entry was removed or reconfigured while opening;
+                            // close the newly opened descriptors outside lock.
+                            reopened
+                        }
+                    }
+                };
+                drop(dropped_fds);
             }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = thread.join();
-    }
-}
 
-impl Drop for AncestorWatch {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
+            // 3. Compute the earliest deadline across settling watches and
+            // rate-bounded `pending_at()` registrations.
+            let now = Instant::now();
+            let mut earliest = tracker.next_deadline(now);
+            for (_, reg) in &live_regs {
+                if let Some(at) = reg.pending_at() {
+                    earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+                }
+            }
+            // Release Arc<Registration> refs before blocking in kevent so we
+            // never keep a Registration alive while idle.
+            drop(live_regs);
 
-/// One watched directory. The descriptor closes with it, which removes its
-/// kevent.
-struct Dir {
-    _fd: OwnedFd,
-}
+            let timeout = earliest.map(|at| at.saturating_duration_since(now));
+            let Some(vnode_ids) = wait(&mux, timeout) else {
+                log::warn!(target: "watcher", "the shared ancestor mux kqueue failed; stopping");
+                mux.alive.store(false, Ordering::Release);
+                return;
+            };
 
-/// Opens `dirs` and registers each with the kqueue. The second value is true
-/// when one could not be opened (it is gone), which is itself a change.
-fn open_all(shared: &Shared, dirs: &[PathBuf]) -> (Vec<Dir>, bool) {
-    let mut open = Vec::with_capacity(dirs.len());
-    let mut missing = false;
-    for dir in dirs {
-        let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
-            missing = true;
-            continue;
-        };
-        // SAFETY: `path` is a NUL-terminated string that outlives the call.
-        let raw: RawFd = unsafe { libc::open(path.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
-        if raw < 0 {
-            missing = true;
-            continue;
-        }
-        // SAFETY: `raw` was just returned by `open` and nothing else owns it.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let watch = libc::kevent {
-            ident: raw as libc::uintptr_t,
-            filter: libc::EVFILT_VNODE,
-            flags: libc::EV_ADD | libc::EV_CLEAR,
-            fflags: libc::NOTE_WRITE | libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        if shared.kevent(&watch) {
-            open.push(Dir { _fd: fd });
-        } else {
-            missing = true;
-        }
-    }
-    (open, missing)
-}
+            let after = Instant::now();
+            for id in vnode_ids {
+                tracker.note_vnode(id, after);
+            }
 
-/// Waits for events. `None` is a failure of the kqueue itself; `Some(n)` is the
-/// number of events read (0 on timeout), with `vnode` set when any was a
-/// directory event.
-fn wait(shared: &Shared, timeout: Option<Duration>) -> Option<(usize, bool)> {
-    let mut events: [libc::kevent; EVENT_BATCH] = [libc::kevent {
-        ident: 0,
-        filter: 0,
-        flags: 0,
-        fflags: 0,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    }; EVENT_BATCH];
-    let spec = timeout.map(|timeout| libc::timespec {
-        tv_sec: timeout.as_secs() as libc::time_t,
-        tv_nsec: timeout.subsec_nanos() as libc::c_long,
-    });
-    let spec_ptr = spec
-        .as_ref()
-        .map_or(std::ptr::null(), |spec| spec as *const libc::timespec);
-    // SAFETY: `events` has room for `EVENT_BATCH` entries, the kqueue is open,
-    // and `spec_ptr` is null or points at a live `timespec`.
-    let got = unsafe {
-        libc::kevent(
-            shared.kq.as_raw_fd(),
-            std::ptr::null(),
-            0,
-            events.as_mut_ptr(),
-            EVENT_BATCH as libc::c_int,
-            spec_ptr,
-        )
-    };
-    if got < 0 {
-        return if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            Some((0, false))
-        } else {
-            None
-        };
-    }
-    let got = got as usize;
-    let vnode = events[..got]
-        .iter()
-        .any(|event| event.filter == libc::EVFILT_VNODE);
-    Some((got, vnode))
-}
+            // 4. Collect ready watches and live registrations, then release
+            // `mux.entries` BEFORE calling `pending_at()`, `ancestors_changed()`,
+            // or `run_pending()` (which lock `Registration::state`, whereas
+            // `Registration::sync_ancestors` locks `state` before `mux.entries`).
+            let ready_ids = tracker.take_ready(after);
+            let mut ready_regs: Vec<Arc<Registration>> = Vec::with_capacity(ready_ids.len());
+            let mut all_live: Vec<Arc<Registration>> = Vec::new();
+            {
+                let entries = mux.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                for id in &ready_ids {
+                    if let Some(entry) = entries.get(id) {
+                        if let Some(reg) = entry.registration.upgrade() {
+                            ready_regs.push(reg);
+                        }
+                    } else {
+                        tracker.remove(*id);
+                    }
+                }
+                for entry in entries.values() {
+                    if let Some(reg) = entry.registration.upgrade() {
+                        all_live.push(reg);
+                    }
+                }
+            }
 
-fn run(shared: Arc<Shared>, registration: Weak<Registration>) {
-    let mut generation = 0u64;
-    let mut open: Vec<Dir> = Vec::new();
-    // Names to compare once: after every (re)open, and when a directory is gone.
-    let mut report = false;
-    loop {
-        if shared.stop.load(Ordering::Acquire) {
-            return;
-        }
-        let wanted = {
-            let guard = shared.dirs.lock().unwrap_or_else(PoisonError::into_inner);
-            (guard.0 != generation).then(|| (guard.0, guard.1.clone()))
-        };
-        if let Some((next, dirs)) = wanted {
-            open.clear();
-            let (reopened, _missing) = open_all(&shared, &dirs);
-            open = reopened;
-            generation = next;
-            // The layout was read before these descriptors existed: an entry
-            // made in between fired no event. Compare the names once now (one
-            // readdir per ancestor, no spawn when nothing changed); a directory
-            // that could not be opened is the same comparison.
-            report = true;
-        }
-        let pending = registration.upgrade().and_then(|r| r.pending_at());
-        let timeout = if report {
-            Some(Duration::ZERO)
-        } else {
-            pending.map(|at| at.saturating_duration_since(Instant::now()))
-        };
-        let Some((got, vnode)) = wait(&shared, timeout) else {
-            log::warn!(target: "watcher", "the ancestor watch's kqueue failed; it stops");
-            return;
-        };
-        if shared.stop.load(Ordering::Acquire) {
-            return;
-        }
-        let mut changed = vnode || std::mem::take(&mut report);
-        if vnode {
-            // Let a burst finish: a temporary file that came and went is not
-            // a change, and must not be seen half-way.
-            let started = Instant::now();
-            while started.elapsed() < SETTLE_MAX {
-                match wait(&shared, Some(SETTLE_QUIET)) {
-                    Some((0, _)) => break,
-                    Some((_, more)) => changed |= more,
-                    None => return,
+            for reg in &ready_regs {
+                reg.ancestors_changed();
+                reg.run_pending();
+            }
+            for reg in all_live {
+                if reg.pending_at().is_some_and(|at| after >= at) {
+                    reg.run_pending();
                 }
             }
         }
-        let Some(registration) = registration.upgrade() else {
-            return;
-        };
-        if changed {
-            registration.ancestors_changed();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn thread_spawn_count() -> usize {
+        THREAD_SPAWNS.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_watch_count() -> usize {
+        let guard = MUX.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().map_or(0, |mux| {
+            mux.entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_fd_count() -> usize {
+        let guard = MUX.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().map_or(0, |mux| {
+            mux.entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .map(|entry| entry.open_fds.len())
+                .sum()
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::AncestorWatch;
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use macos::{active_watch_count, open_fd_count, thread_spawn_count};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settle_tracker_coalesces_bursts_independently_per_watch() {
+        let mut tracker = SettleTracker::default();
+        let t0 = Instant::now();
+
+        tracker.note_vnode(1, t0);
+        tracker.note_vnode(2, t0 + Duration::from_millis(40));
+
+        // At t0 + 60ms, watch 1 has been quiet for SETTLE_QUIET while watch 2 is still settling.
+        let ready = tracker.take_ready(t0 + SETTLE_QUIET);
+        assert_eq!(ready, vec![1]);
+        assert_eq!(
+            tracker.next_deadline(t0 + SETTLE_QUIET),
+            Some(t0 + Duration::from_millis(40) + SETTLE_QUIET)
+        );
+
+        // Continuous burst on watch 2 still fires at SETTLE_MAX from its first event.
+        let mut t = t0 + Duration::from_millis(80);
+        while t < t0 + Duration::from_millis(40) + SETTLE_MAX {
+            tracker.note_vnode(2, t);
+            assert!(tracker.take_ready(t).is_empty());
+            t += Duration::from_millis(40);
         }
-        if got == 0 || changed {
-            registration.run_pending();
-        }
+        let ready = tracker.take_ready(t0 + Duration::from_millis(40) + SETTLE_MAX);
+        assert_eq!(ready, vec![2]);
+        assert!(tracker.next_deadline(t).is_none());
+    }
+
+    #[test]
+    fn settle_tracker_immediate_and_remove_work_cleanly() {
+        let mut tracker = SettleTracker::default();
+        let t0 = Instant::now();
+        tracker.mark_immediate(7);
+        tracker.note_vnode(8, t0);
+        assert_eq!(tracker.next_deadline(t0), Some(t0));
+        tracker.remove(7);
+        assert_eq!(tracker.next_deadline(t0), Some(t0 + SETTLE_QUIET));
+        tracker.remove(8);
+        assert_eq!(tracker.next_deadline(t0), None);
     }
 }

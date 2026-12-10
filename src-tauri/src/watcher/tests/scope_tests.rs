@@ -640,6 +640,46 @@ mod live {
             }
         );
     }
+
+    #[test]
+    fn twenty_four_narrowed_watches_share_one_ancestor_thread_and_close_fds_on_drop() {
+        let mut temps = Vec::new();
+        let mut watchers = Vec::new();
+        for _ in 0..24 {
+            let temp = TempDir::new().unwrap();
+            git_init(temp.path(), false);
+            let root = temp.path().canonicalize().unwrap();
+            ignore_target(&root);
+            let git_dir = resolve_git_dir(&root).unwrap();
+            let watcher =
+                RepoFileWatcher::watch_repo_scoped(&git_dir, Some(&root), None, WatchScope::Narrow)
+                    .unwrap();
+            assert!(watcher.registration().narrowed());
+            watchers.push(watcher);
+            temps.push(temp);
+        }
+        assert_eq!(
+            crate::watcher::ancestors::thread_spawn_count(),
+            1,
+            "24 narrowed watches must share one gitpulse-fs-ancestors thread"
+        );
+        assert!(
+            crate::watcher::ancestors::active_watch_count() >= 24,
+            "all 24 narrowed watches must be registered in AncestorMux"
+        );
+        drop(watchers);
+        assert_eq!(
+            crate::watcher::ancestors::active_watch_count(),
+            0,
+            "dropping all narrowed watches must unregister them from AncestorMux"
+        );
+        assert_eq!(
+            crate::watcher::ancestors::open_fd_count(),
+            0,
+            "dropping all narrowed watches must close all O_EVTONLY descriptors"
+        );
+        drop(temps);
+    }
 }
 
 /// Linux and Windows register what they always did, whatever scope is asked for.

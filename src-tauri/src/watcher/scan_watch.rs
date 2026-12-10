@@ -69,7 +69,7 @@ pub fn install(tabs: &WatcherState) {
     }
     let (tx, rx) = sync_channel::<String>(QUEUE);
     let scan = ScanWatches {
-        state: WatcherState::default(),
+        state: tabs.new_scan_sibling(),
         tabs: tabs.clone(),
         wanted: Mutex::new(HashMap::new()),
         requests: tx,

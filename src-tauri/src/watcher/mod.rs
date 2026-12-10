@@ -1,8 +1,8 @@
-#[cfg(target_os = "macos")]
 mod ancestors;
 /// The door `benches/watcher.rs` measures the event classifier through.
 #[doc(hidden)]
 pub mod bench_seam;
+pub(crate) mod common_hub;
 pub mod debouncer;
 pub(crate) mod filter;
 #[cfg(test)]
@@ -118,12 +118,46 @@ impl Drop for WatchSession {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WatcherState {
     /// Shared with each watch thread so it can reap its own session when the
     /// repository vanishes under it (audit D1). An Arc keeps that handoff
     /// cheap while every other caller keeps using `&WatcherState`.
     sessions: std::sync::Arc<Mutex<HashMap<String, WatchSession>>>,
+    /// Shared reference-counted hub for Git `common_dir` watches across linked
+    /// worktrees (shared between tab watches and `scan_watch`).
+    common_hub: std::sync::Arc<common_hub::CommonDirHub>,
+    /// Whether sessions created through this state are interactive tab watches
+    /// or background scan watches.
+    mode: common_hub::SubscriptionMode,
+}
+
+impl Default for WatcherState {
+    fn default() -> Self {
+        Self {
+            sessions: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            common_hub: std::sync::Arc::new(common_hub::CommonDirHub::new()),
+            mode: common_hub::SubscriptionMode::Tab,
+        }
+    }
+}
+
+impl WatcherState {
+    /// Creates a sibling [`WatcherState`] for background scan watches that
+    /// shares this state's [`common_hub::CommonDirHub`] so tab and scan watches
+    /// reuse one `common_dir` stream per repository family.
+    pub(crate) fn new_scan_sibling(&self) -> Self {
+        Self {
+            sessions: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            common_hub: std::sync::Arc::clone(&self.common_hub),
+            mode: common_hub::SubscriptionMode::Scan,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn common_hub(&self) -> std::sync::Arc<common_hub::CommonDirHub> {
+        std::sync::Arc::clone(&self.common_hub)
+    }
 }
 
 /// Diagnostic snapshot for one active repository watch session.
@@ -1713,11 +1747,13 @@ where
     };
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: register native backend");
-    let mut watcher = RepoFileWatcher::watch_repo_scoped(
+    let mut watcher = RepoFileWatcher::watch_repo_in_hub(
         &git_dir,
         worktree_root.as_deref(),
         common_dir.as_deref(),
         scope.unwrap_or_default(),
+        Arc::clone(&state.common_hub),
+        state.mode,
     )?;
 
     #[cfg(test)]
@@ -7134,5 +7170,200 @@ mod tests {
             }
             assert_eq!(reads_of(reads), 4);
         });
+    }
+
+    #[test]
+    fn ten_linked_worktrees_across_tab_and_scan_share_one_common_dir_watch_and_surface_hub_degradation(
+    ) {
+        let main = TempDir::new().unwrap();
+        git_init(main.path(), false);
+        git_in(main.path(), &["commit", "--allow-empty", "-m", "init"]);
+        let common_dir = resolve_git_common_dir(&main.path().canonicalize().unwrap()).unwrap();
+
+        let work_parent = TempDir::new().unwrap();
+        let mut worktrees = Vec::new();
+        for i in 0..10usize {
+            let wt = work_parent.path().join(format!("wt-{i}"));
+            git_in(
+                main.path(),
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &format!("branch-{i}"),
+                    wt.to_str().unwrap(),
+                ],
+            );
+            crate::test_support::trust_repo(&wt);
+            worktrees.push(wt.canonicalize().unwrap());
+        }
+
+        let tabs = WatcherState::default();
+        let scan = tabs.new_scan_sibling();
+
+        let mut tab_keys = Vec::new();
+        let mut scan_keys = Vec::new();
+        for (i, wt) in worktrees.iter().enumerate() {
+            let path_str = wt.to_string_lossy().into_owned();
+            if i < 5 {
+                let key = start_watch_inner(&tabs, path_str, |_| {}).expect("start tab watch");
+                tab_keys.push(key);
+            } else {
+                let key = start_watch_inner(&scan, path_str, |_| {}).expect("start scan watch");
+                scan_keys.push(key);
+            }
+        }
+
+        let hub = tabs.common_hub();
+        assert_eq!(
+            hub.family_count(),
+            1,
+            "all 10 linked worktrees must share one CommonDirHub family"
+        );
+        assert_eq!(
+            hub.active_watcher_count(),
+            1,
+            "all 10 linked worktrees must share one recursive common_dir watcher"
+        );
+        assert_eq!(
+            hub.subscriber_count(&common_dir),
+            10,
+            "all 10 linked worktrees (5 tab + 5 scan) must be subscribed"
+        );
+
+        // Verify per-worktree registrations exclude common_dir.
+        let common_canon = common_dir.canonicalize().unwrap();
+        for (state, keys) in [(&tabs, &tab_keys), (&scan, &scan_keys)] {
+            let guard = state.lock_sessions().unwrap();
+            for key in keys {
+                let reg = guard
+                    .get(key)
+                    .and_then(|s| s.registration.clone())
+                    .expect("session has registration");
+                let paths = reg.registered_paths();
+                assert!(
+                    !paths.iter().any(|p| p == &common_dir
+                        || p.canonicalize().ok().as_ref() == Some(&common_canon)),
+                    "per-worktree registration for {key} must not register common_dir: {paths:?}"
+                );
+            }
+        }
+
+        // Hub degradation surfaces through WatcherState::diagnostics for every subscribed session.
+        let diag = WatchDegradation {
+            kind: WatchDegradationKind::InotifyWatchLimit,
+            fallback_non_recursive: true,
+            message: "inotify watch limit reached (ENOSPC) on shared common_dir".into(),
+        };
+        hub.record_degradation_for_test(&common_dir, diag.clone());
+
+        let tab_diags = tabs.diagnostics();
+        assert_eq!(tab_diags.len(), 5);
+        for d in &tab_diags {
+            assert_eq!(d.degraded.as_ref(), Some(&diag), "tab session {}", d.path);
+        }
+        let scan_diags = scan.diagnostics();
+        assert_eq!(scan_diags.len(), 5);
+        for d in &scan_diags {
+            assert_eq!(d.degraded.as_ref(), Some(&diag), "scan session {}", d.path);
+        }
+
+        // Unwatching all 10 stops and removes the shared common_dir watcher.
+        unwatch_all(&tabs).unwrap();
+        assert_eq!(hub.active_watcher_count(), 1, "5 scan watches remain");
+        unwatch_all(&scan).unwrap();
+        assert_eq!(hub.family_count(), 0);
+        assert_eq!(hub.active_watcher_count(), 0);
+    }
+
+    #[test]
+    fn quiet_sibling_worktree_keeps_poll_skip_epoch_across_sibling_activity_and_invalidates_on_shared_state(
+    ) {
+        use notify::event::{DataChange, Flag, ModifyKind};
+
+        let main = TempDir::new().unwrap();
+        git_init(main.path(), false);
+        git_in(main.path(), &["commit", "--allow-empty", "-m", "init"]);
+        let common_dir = resolve_git_common_dir(&main.path().canonicalize().unwrap()).unwrap();
+
+        let work_parent = TempDir::new().unwrap();
+        let wt_a = work_parent.path().join("wt-a");
+        let wt_b = work_parent.path().join("wt-b");
+        git_in(
+            main.path(),
+            &["worktree", "add", "-b", "branch-a", wt_a.to_str().unwrap()],
+        );
+        git_in(
+            main.path(),
+            &["worktree", "add", "-b", "branch-b", wt_b.to_str().unwrap()],
+        );
+        crate::test_support::trust_repo(&wt_a);
+        crate::test_support::trust_repo(&wt_b);
+
+        let state = WatcherState::default();
+        let key_a = start_watch_inner(&state, wt_a.to_string_lossy().into_owned(), |_| {}).unwrap();
+        let key_b = start_watch_inner(&state, wt_b.to_string_lossy().into_owned(), |_| {}).unwrap();
+
+        let filter_a = state.filter_for(&key_a).expect("filter A");
+        let filter_b = state.filter_for(&key_b).expect("filter B");
+        let hub = state.common_hub();
+
+        let modify = |p: PathBuf| {
+            Ok(Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(p))
+        };
+
+        let b_before = filter_b.skip().epoch_now();
+        for path in [
+            common_dir.join("worktrees/wt-a/index"),
+            common_dir.join("worktrees/wt-a/HEAD"),
+            common_dir.join("objects/ab/cdef0123456789"),
+            common_dir.join("refs/heads/branch-a"),
+            common_dir.join("refs/gitpulse/turns/turn-42"),
+            common_dir.join("index"),
+            common_dir.join("HEAD"),
+            common_dir.join("logs/HEAD"),
+        ] {
+            hub.dispatch_for_test(&common_dir, modify(path));
+        }
+        assert_eq!(
+            filter_b.skip().epoch_now(),
+            b_before,
+            "sibling staging/commit/turn writes must not bump quiet worktree B epoch"
+        );
+
+        for (label, path) in [
+            ("config", common_dir.join("config")),
+            ("info/exclude", common_dir.join("info/exclude")),
+            ("packed-refs", common_dir.join("packed-refs")),
+            ("branch-b ref", common_dir.join("refs/heads/branch-b")),
+        ] {
+            let before = filter_b.skip().epoch_now();
+            hub.dispatch_for_test(&common_dir, modify(path));
+            assert_eq!(
+                filter_b.skip().epoch_now(),
+                before + 1,
+                "{label} must bump worktree B PollSkip epoch"
+            );
+        }
+
+        let ea = filter_a.skip().epoch_now();
+        let eb = filter_b.skip().epoch_now();
+        hub.dispatch_for_test(
+            &common_dir,
+            Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+        );
+        assert_eq!(filter_a.skip().epoch_now(), ea + 1);
+        assert_eq!(filter_b.skip().epoch_now(), eb + 1);
+
+        let ea = filter_a.skip().epoch_now();
+        let eb = filter_b.skip().epoch_now();
+        hub.dispatch_for_test(
+            &common_dir,
+            Err(notify::Error::generic("simulated backend error")),
+        );
+        assert_eq!(filter_a.skip().epoch_now(), ea + 1);
+        assert_eq!(filter_b.skip().epoch_now(), eb + 1);
+
+        unwatch_all(&state).unwrap();
     }
 }
