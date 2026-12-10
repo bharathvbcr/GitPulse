@@ -231,7 +231,7 @@ describe("DiffViewer wiring", () => {
 
   it("lists a comparison's files from the comparison, not from either commit", () => {
     expect(source).toContain('"cmd_get_compare_files"');
-    expect(source).toContain("selectCompareFileDiff(compareBase, commitId, entry.path)");
+    expect(source).toContain("selectCompareFileDiff(compareBase, commitId, entry.path, compareMode)");
   });
 
   it("toggles the History tab with ⌥H by physical key", () => {

@@ -380,12 +380,28 @@ pub struct CommitBody {
 /// time, so this bounds a caller that asks for a whole history.
 pub const MAX_NOTES_BATCH: usize = 200;
 
+/// How two revisions are compared: directly (`from..to`) or from their merge
+/// base (`from...to`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareMode {
+    /// Direct tree difference between `from` and `to` (`git diff from to`).
+    #[default]
+    TwoDot,
+    /// Changes on `to` since the merge base of `from` and `to` (`git diff from...to`).
+    ThreeDot,
+}
+
 /// What a patch is read from: one commit against its first parent, or the
-/// direct change between two commits.
+/// change between two revisions in either two-dot or three-dot mode.
 #[derive(Debug, Clone, Copy)]
 enum PatchSource<'a> {
     Commit(&'a str),
-    Between { from: &'a str, to: &'a str },
+    Between {
+        from: &'a str,
+        to: &'a str,
+        mode: CompareMode,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2055,31 +2071,55 @@ impl GitReader {
     /// rendering from [`Self::merge_render_args_here`] too, so the list, the counts
     /// and the hunks cannot disagree about a merge. A narrowed read must carry
     /// every path a rename or copy pairs (see [`Self::paired_sources`]).
-    fn patch_args<'a>(
-        source: PatchSource<'a>,
-        pathspecs: &'a [String],
+    fn patch_args(
+        source: PatchSource<'_>,
+        pathspecs: &[String],
         diff_filter: Option<&'static str>,
-    ) -> Vec<&'a str> {
-        let mut args = vec!["-c", "core.quotepath=off"];
+    ) -> Vec<String> {
+        let mut args: Vec<String> = vec!["-c".into(), "core.quotepath=off".into()];
         match source {
             PatchSource::Commit(commit_id) => {
-                args.extend(["show", "--unified=3"]);
-                args.extend_from_slice(Self::merge_render_args_here());
-                args.extend(diff_filter);
-                args.push("--format=");
-                args.push(commit_id);
+                args.extend(["show".into(), "--unified=3".into()]);
+                args.extend(
+                    Self::merge_render_args_here()
+                        .iter()
+                        .map(|s| (*s).to_string()),
+                );
+                if let Some(filter) = diff_filter {
+                    args.push(filter.into());
+                }
+                args.push("--format=".into());
+                args.push(commit_id.into());
             }
-            PatchSource::Between { from, to } => {
-                args.extend(["diff", "--unified=3"]);
-                args.extend(diff_filter);
-                args.extend([from, to]);
+            PatchSource::Between { from, to, mode } => {
+                args.extend(["diff".into(), "--unified=3".into()]);
+                if let Some(filter) = diff_filter {
+                    args.push(filter.into());
+                }
+                match mode {
+                    CompareMode::TwoDot => {
+                        args.push(from.into());
+                        args.push(to.into());
+                    }
+                    CompareMode::ThreeDot => {
+                        args.push(format!("{from}...{to}"));
+                    }
+                }
             }
         }
         if !pathspecs.is_empty() {
-            args.push("--");
-            args.extend(pathspecs.iter().map(String::as_str));
+            args.push("--".into());
+            args.extend(pathspecs.iter().cloned());
+        } else if matches!(source, PatchSource::Between { .. }) {
+            args.push("--".into());
         }
         args
+    }
+
+    /// Runs [`Self::capped_diff`] with owned argv strings from [`Self::patch_args`].
+    fn capped_diff_owned(repo: &Path, args: &[String]) -> Result<DiffPayload, CommandError> {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        Self::capped_diff(repo, &refs)
     }
 
     /// The source paths of the renames and copies `source` shows for `path`
@@ -2097,19 +2137,44 @@ impl GitReader {
         source: PatchSource<'_>,
         path: &str,
     ) -> Result<(Vec<String>, Option<String>), CommandError> {
-        let mut args = Vec::new();
+        let mut args: Vec<String> = Vec::new();
         match source {
             PatchSource::Commit(commit_id) => {
-                args.extend(["show", "--name-status", "--diff-filter=RC", "-z"]);
-                args.extend_from_slice(Self::merge_render_args_here());
-                args.push("--format=");
-                args.push(commit_id);
+                args.extend([
+                    "show".into(),
+                    "--name-status".into(),
+                    "--diff-filter=RC".into(),
+                    "-z".into(),
+                ]);
+                args.extend(
+                    Self::merge_render_args_here()
+                        .iter()
+                        .map(|s| (*s).to_string()),
+                );
+                args.push("--format=".into());
+                args.push(commit_id.into());
             }
-            PatchSource::Between { from, to } => {
-                args.extend(["diff", "--name-status", "--diff-filter=RC", "-z", from, to]);
+            PatchSource::Between { from, to, mode } => {
+                args.extend([
+                    "diff".into(),
+                    "--name-status".into(),
+                    "--diff-filter=RC".into(),
+                    "-z".into(),
+                ]);
+                match mode {
+                    CompareMode::TwoDot => {
+                        args.push(from.into());
+                        args.push(to.into());
+                    }
+                    CompareMode::ThreeDot => {
+                        args.push(format!("{from}...{to}"));
+                    }
+                }
+                args.push("--".into());
             }
         }
-        let (stdout, cut) = git_text_capped(repo, &args, budget::MAX_COMMIT_NUMSTAT_BYTES)?;
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (stdout, cut) = git_text_capped(repo, &refs, budget::MAX_COMMIT_NUMSTAT_BYTES)?;
         Ok((
             parse_paired_sources(&stdout, path),
             cut.map(|reason| reason.describe()),
@@ -2119,7 +2184,7 @@ impl GitReader {
     pub fn get_commit_diff(repo_path: &str, commit_id: &str) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
-        Self::capped_diff(
+        Self::capped_diff_owned(
             &repo,
             &Self::patch_args(PatchSource::Commit(commit_id), &[], None),
         )
@@ -2135,38 +2200,38 @@ impl GitReader {
         Self::file_diff_paired(&repo, PatchSource::Commit(commit_id), file_path)
     }
 
-    /// The direct change from `from` to `to` (`git diff from to`, the two-dot
-    /// reading): what the second commit's tree differs by from the first's,
-    /// whatever their history. Not [`Self::get_range_diff`], which diffs from
-    /// the merge base and so shows only the `to` side of a divergence — the
-    /// right answer for "what does this branch add", the wrong one for "how do
-    /// these two commits differ".
+    /// The change from `from` to `to` in either [`CompareMode::TwoDot`]
+    /// (`git diff from to`, direct tree difference) or [`CompareMode::ThreeDot`]
+    /// (`git diff from...to`, changes on `to` since the merge base). Both commit
+    /// OIDs and branch refs are accepted.
     pub fn get_compare_diff(
         repo_path: &str,
         from: &str,
         to: &str,
+        mode: CompareMode,
     ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
-        validate_oid(from)?;
-        validate_oid(to)?;
-        Self::capped_diff(
+        validate_compare_ref(from)?;
+        validate_compare_ref(to)?;
+        Self::capped_diff_owned(
             &repo,
-            &Self::patch_args(PatchSource::Between { from, to }, &[], None),
+            &Self::patch_args(PatchSource::Between { from, to, mode }, &[], None),
         )
     }
 
     /// One file of [`Self::get_compare_diff`], with a rename paired to its
-    /// source exactly as a commit's file is.
+    /// source in both two-dot and three-dot modes.
     pub fn get_compare_file_diff(
         repo_path: &str,
         from: &str,
         to: &str,
         file_path: &str,
+        mode: CompareMode,
     ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
-        validate_oid(from)?;
-        validate_oid(to)?;
-        Self::file_diff_paired(&repo, PatchSource::Between { from, to }, file_path)
+        validate_compare_ref(from)?;
+        validate_compare_ref(to)?;
+        Self::file_diff_paired(&repo, PatchSource::Between { from, to, mode }, file_path)
     }
 
     /// The files [`Self::get_compare_diff`] changes, with their counts, capped
@@ -2175,11 +2240,19 @@ impl GitReader {
         repo_path: &str,
         from: &str,
         to: &str,
+        mode: CompareMode,
     ) -> Result<CompareFiles, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
-        validate_oid(from)?;
-        validate_oid(to)?;
-        let args = ["diff", "--numstat", "-z", from, to];
+        validate_compare_ref(from)?;
+        validate_compare_ref(to)?;
+        let spec;
+        let args: Vec<&str> = match mode {
+            CompareMode::TwoDot => vec!["diff", "--numstat", "-z", from, to, "--"],
+            CompareMode::ThreeDot => {
+                spec = format!("{from}...{to}");
+                vec!["diff", "--numstat", "-z", &spec, "--"]
+            }
+        };
         let (stdout, cut) = git_text_capped(&repo, &args, budget::MAX_COMMIT_NUMSTAT_BYTES)?;
         Ok(CompareFiles {
             files: parse_numstat_files(&stdout),
@@ -2286,7 +2359,7 @@ impl GitReader {
     ) -> Result<DiffPayload, CommandError> {
         sandbox_join(repo, file_path)?;
         let mut specs = vec![literal_pathspec(file_path)];
-        let narrowed = Self::capped_diff(repo, &Self::patch_args(source, &specs, None))?;
+        let narrowed = Self::capped_diff_owned(repo, &Self::patch_args(source, &specs, None))?;
         // Only an added file can be the other end of a rename or copy, so a
         // modified or deleted one costs exactly the one `git show` above, and
         // no path costs more than three.
@@ -2312,9 +2385,9 @@ impl GitReader {
                 <= MAX_PAIRED_SOURCE_BYTES;
         let read = if fits {
             specs.extend(sources.iter().map(|source| literal_pathspec(source)));
-            Self::capped_diff(repo, &Self::patch_args(source, &specs, diff_filter))?
+            Self::capped_diff_owned(repo, &Self::patch_args(source, &specs, diff_filter))?
         } else {
-            Self::capped_diff(repo, &Self::patch_args(source, &[], diff_filter))?
+            Self::capped_diff_owned(repo, &Self::patch_args(source, &[], diff_filter))?
         };
         // The source pathspecs can pull in another file's section (an old path
         // reused by a new file), and the whole read is every file's.
@@ -2342,21 +2415,6 @@ impl GitReader {
             ));
         }
         payload
-    }
-
-    pub fn get_range_diff(
-        repo_path: &str,
-        from: &str,
-        to: &str,
-    ) -> Result<DiffPayload, CommandError> {
-        let repo = validate_repo_git_safe(repo_path)?;
-        validate_ref_name(from)?;
-        validate_ref_name(to)?;
-        let spec = format!("{}...{}", from, to);
-        Self::capped_diff(
-            &repo,
-            &["-c", "core.quotepath=off", "diff", "--unified=3", &spec],
-        )
     }
 
     pub fn get_commit_files(
@@ -7025,6 +7083,14 @@ fn validate_oid(oid: &str) -> Result<(), CommandError> {
         return Err("Invalid commit id".into());
     }
     Ok(())
+}
+
+/// Validates a comparison endpoint: accepts either a commit OID or a branch/tag ref name.
+fn validate_compare_ref(rev: &str) -> Result<(), CommandError> {
+    if validate_oid(rev).is_ok() {
+        return Ok(());
+    }
+    validate_ref_name(rev)
 }
 
 /// What one status refresh may spend counting the lines of untracked files.
@@ -14514,8 +14580,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         git_in(dir.path(), &["commit", "-m", "main work"]);
         let main = rev_parse_at(dir.path(), "HEAD");
 
-        let direct = GitReader::get_compare_diff(path, &side, &main)
-            .expect("compare")
+        let direct = GitReader::get_compare_diff(path, &side, &main, CompareMode::TwoDot)
+            .expect("compare two_dot")
             .text;
         assert!(
             direct.contains("diff --git a/side.txt"),
@@ -14526,13 +14592,25 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             "main's edit arrives: {direct}"
         );
 
-        let merge_base = GitReader::get_range_diff(path, &side, &main)
-            .expect("range")
+        let merge_base = GitReader::get_compare_diff(path, &side, &main, CompareMode::ThreeDot)
+            .expect("compare three_dot")
             .text;
         assert!(!merge_base.contains("side.txt"), "{merge_base}");
         assert!(merge_base.contains("+main edit"), "{merge_base}");
 
-        let files = GitReader::get_compare_files(path, &side, &main).expect("files");
+        // Branch refs also work in both modes.
+        let branch_three_dot =
+            GitReader::get_compare_diff(path, "side", "main", CompareMode::ThreeDot)
+                .expect("branch three_dot")
+                .text;
+        assert!(!branch_three_dot.contains("side.txt"), "{branch_three_dot}");
+        assert!(
+            branch_three_dot.contains("+main edit"),
+            "{branch_three_dot}"
+        );
+
+        let files =
+            GitReader::get_compare_files(path, &side, &main, CompareMode::TwoDot).expect("files");
         let mut names: Vec<&str> = files.files.iter().map(|f| f.path.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, ["shared.txt", "side.txt"]);
@@ -14540,12 +14618,37 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         let shared = files.files.iter().find(|f| f.path == "shared.txt").unwrap();
         assert_eq!((shared.additions, shared.deletions), (1, 1));
 
-        let one = GitReader::get_compare_file_diff(path, &side, &main, "shared.txt")
-            .expect("one file")
-            .text;
+        let files_three_dot =
+            GitReader::get_compare_files(path, "side", "main", CompareMode::ThreeDot)
+                .expect("three_dot files");
+        let three_dot_names: Vec<&str> = files_three_dot
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(three_dot_names, ["shared.txt"]);
+
+        let one =
+            GitReader::get_compare_file_diff(path, &side, &main, "shared.txt", CompareMode::TwoDot)
+                .expect("one file")
+                .text;
         assert!(
             one.contains("+main edit") && !one.contains("side.txt"),
             "{one}"
+        );
+
+        let one_three_dot = GitReader::get_compare_file_diff(
+            path,
+            "side",
+            "main",
+            "shared.txt",
+            CompareMode::ThreeDot,
+        )
+        .expect("one file three_dot")
+        .text;
+        assert!(
+            one_three_dot.contains("+main edit") && !one_three_dot.contains("side.txt"),
+            "{one_three_dot}"
         );
     }
 
@@ -14566,14 +14669,36 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         git_in(dir.path(), &["commit", "-m", "other"]);
         let after = rev_parse_at(dir.path(), "HEAD");
 
-        let one = GitReader::get_compare_file_diff(path, &before, &after, "new name.txt")
-            .expect("renamed file")
-            .text;
+        let one = GitReader::get_compare_file_diff(
+            path,
+            &before,
+            &after,
+            "new name.txt",
+            CompareMode::TwoDot,
+        )
+        .expect("renamed file")
+        .text;
         assert!(one.contains("rename from old.txt"), "{one}");
         assert!(!one.contains("new file mode"), "{one}");
         assert!(!one.contains("other.txt"), "{one}");
 
-        let files = GitReader::get_compare_files(path, &before, &after).expect("files");
+        let one_three_dot = GitReader::get_compare_file_diff(
+            path,
+            &before,
+            &after,
+            "new name.txt",
+            CompareMode::ThreeDot,
+        )
+        .expect("renamed file three_dot")
+        .text;
+        assert!(
+            one_three_dot.contains("rename from old.txt"),
+            "{one_three_dot}"
+        );
+        assert!(!one_three_dot.contains("new file mode"), "{one_three_dot}");
+
+        let files = GitReader::get_compare_files(path, &before, &after, CompareMode::TwoDot)
+            .expect("files");
         let renamed = files
             .files
             .iter()
@@ -14582,35 +14707,42 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         assert_eq!(renamed.status_code, "R");
     }
 
-    /// The compare reads take commit ids only: a ref name, an option-shaped
-    /// argument or a range is refused before git runs.
+    /// The compare reads accept valid commit ids and ref names, while refusing
+    /// option-shaped arguments, range expressions, whitespace, or empty values
+    /// before git runs.
     #[test]
-    fn compare_reads_refuse_anything_but_commit_ids() {
+    fn compare_reads_refuse_invalid_refs_and_options() {
         let dir = init_repo_with_remotes(&[], "main");
         let path = dir.path().to_str().unwrap();
         std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
         git_in(dir.path(), &["add", "."]);
         git_in(dir.path(), &["commit", "-m", "a"]);
         let head = rev_parse_at(dir.path(), "HEAD");
-        for bad in ["main", "--output=x", "a..b", ""] {
+        assert!(GitReader::get_compare_diff(path, "main", &head, CompareMode::TwoDot).is_ok());
+        assert!(GitReader::get_compare_diff(path, "main", &head, CompareMode::ThreeDot).is_ok());
+        for mode in [CompareMode::TwoDot, CompareMode::ThreeDot] {
+            for bad in ["--output=x", "a..b", "a...b", "", "bad ref"] {
+                assert!(
+                    GitReader::get_compare_diff(path, bad, &head, mode).is_err(),
+                    "{mode:?} {bad:?}"
+                );
+                assert!(
+                    GitReader::get_compare_diff(path, &head, bad, mode).is_err(),
+                    "{mode:?} {bad:?}"
+                );
+                assert!(
+                    GitReader::get_compare_files(path, bad, &head, mode).is_err(),
+                    "{mode:?} {bad:?}"
+                );
+                assert!(
+                    GitReader::get_compare_file_diff(path, &head, bad, "a.txt", mode).is_err(),
+                    "{mode:?} {bad:?}"
+                );
+            }
             assert!(
-                GitReader::get_compare_diff(path, bad, &head).is_err(),
-                "{bad:?}"
-            );
-            assert!(
-                GitReader::get_compare_diff(path, &head, bad).is_err(),
-                "{bad:?}"
-            );
-            assert!(
-                GitReader::get_compare_files(path, bad, &head).is_err(),
-                "{bad:?}"
-            );
-            assert!(
-                GitReader::get_compare_file_diff(path, &head, bad, "a.txt").is_err(),
-                "{bad:?}"
+                GitReader::get_compare_file_diff(path, &head, &head, "../escape", mode).is_err()
             );
         }
-        assert!(GitReader::get_compare_file_diff(path, &head, &head, "../escape").is_err());
     }
 
     /// Notes come back in input order, one row per id, `None` where a commit
@@ -15368,8 +15500,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         std::fs::write(dir.path().join(unicode_name), "unicode v2\n").unwrap();
         git_in(dir.path(), &["add", "."]);
         git_in(dir.path(), &["commit", "-m", "unicode edit"]);
-        let range = GitReader::get_range_diff(path, "main", "feat-uni")
-            .expect("range diff")
+        let range = GitReader::get_compare_diff(path, "main", "feat-uni", CompareMode::ThreeDot)
+            .expect("three_dot compare diff")
             .text;
         assert!(range.contains(unicode_name), "{range}");
         assert!(!range.contains("\\303\\251"), "{range}");
@@ -20156,6 +20288,7 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
             PatchSource::Between {
                 from: "abc",
                 to: "def",
+                mode: CompareMode::TwoDot,
             },
         );
         assert!(

@@ -65,7 +65,7 @@ describe("view navigation refuses closed doors", () => {
   it("refuses the diff links that would jump into History, before reading anything", async () => {
     const { nav, applied, refuse, invoke } = setup(["view:history"]);
     await nav.selectCommitFileDiff("abc", "a.ts");
-    await nav.selectRangeDiff("a", "b");
+    await nav.selectCompareDiff("a", "b", "three_dot");
     await nav.selectCompareFileDiff("a", "b", "a.ts");
     expect(invoke).not.toHaveBeenCalled();
     expect(applied).toEqual([]);

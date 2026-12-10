@@ -1,6 +1,7 @@
 import { beginGeneration } from "../async/guard";
 import { formatError } from "../ui/formatError";
 import type { InvokeFn } from "../stores/graphStore";
+import type { CompareMode } from "../diff/compareTypes";
 import type { DiffPayload, RepoSession, SelectionKind } from "./storeTypes";
 
 type SessionPatch = Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>);
@@ -39,6 +40,11 @@ export interface DiffSelectionSpec {
    * is how every other kind of selection clears a comparison it replaces.
    */
   compareBase?: string | null;
+  /**
+   * The comparison's mode (`two_dot` or `three_dot`), for a "compare" selection.
+   * Cleared to null when `compareBase` is null.
+   */
+  compareMode?: CompareMode | null;
   isStaged: boolean;
   kind: SelectionKind;
   /**
@@ -86,6 +92,7 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       filePath: string | null;
       commitId: string | null;
       compareBase: string | null;
+      compareMode: CompareMode | null;
       isStaged: boolean;
       ignoreWhitespace: boolean;
     },
@@ -94,6 +101,7 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       session.selectedFilePath === target.filePath &&
       session.selectedCommitId === target.commitId &&
       session.selectedCompareBase === target.compareBase &&
+      session.selectedCompareMode === target.compareMode &&
       session.selectedIsStaged === target.isStaged &&
       session.selectedIgnoreWhitespace === target.ignoreWhitespace &&
       session.selectedDiff !== null;
@@ -138,10 +146,12 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       const ignoreWhitespace = session.selectedIgnoreWhitespace;
       const token = selectionGeneration.next();
       const compareBase = spec.compareBase ?? null;
+      const compareMode = compareBase !== null ? (spec.compareMode ?? "two_dot") : null;
       beginFetch(session, {
         filePath: spec.filePath,
         commitId: spec.commitId,
         compareBase,
+        compareMode,
         isStaged: spec.isStaged,
         ignoreWhitespace,
       });
@@ -149,6 +159,7 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
         selectedFilePath: spec.filePath,
         selectedCommitId: spec.commitId,
         selectedCompareBase: compareBase,
+        selectedCompareMode: compareMode,
         selectedIsStaged: spec.isStaged,
         selectionKind: spec.kind,
       };

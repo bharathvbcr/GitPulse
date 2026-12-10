@@ -383,7 +383,6 @@ pub(crate) const REPLAY_SAFE_READS: &[&str] = &[
     "cmd_get_file_content",
     "cmd_get_file_diff",
     "cmd_get_head_id",
-    "cmd_get_range_diff",
     "cmd_get_reflog",
     "cmd_get_reflog_page",
     "cmd_get_status",

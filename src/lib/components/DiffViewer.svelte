@@ -90,7 +90,7 @@
   import { createCommitPicker, type CommitFilesRead } from "../diff/commitPick";
   import { commitLabel, compareLabel, toggleHistoryView, toggleTurnsView, type RailTab } from "../diff/historyRail";
   import { shortHash } from "../format";
-  import type { CompareFiles } from "../diff/compareTypes";
+  import type { CompareFiles, CompareMode } from "../diff/compareTypes";
   import CommitGraphRail from "./CommitGraphRail.svelte";
   import { formatError } from "../ui/formatError";
   import { invoke } from "../ipc/invoke";
@@ -526,6 +526,10 @@
   const compareBase = $derived(
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
   );
+  /** Active comparison mode (`two_dot` or `three_dot`) while comparing. */
+  const compareMode = $derived<CompareMode>(
+    $repoStore.selectionKind === "compare" ? ($repoStore.selectedCompareMode ?? "two_dot") : "two_dot",
+  );
 
   // Backend diff-coverage state: working-tree diffs reuse the shared
   // coverageMetric cache; branch comparisons fetch a base-scoped report.
@@ -890,7 +894,7 @@
       outline,
       $repoStore.selectedFilePath ||
         (compareBase && $repoStore.selectedCommitId
-          ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId, $repoStore.branches)}`
+          ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId, compareMode, $repoStore.branches)}`
           : $repoStore.selectedCommitId
             ? `commit ${$repoStore.selectedCommitId.slice(0, 8)}`
             : "Diff"),
@@ -1222,7 +1226,7 @@
     const index = indexRevision;
     const key =
       repo && section?.path
-        ? [repo, section.path, commitId ?? "", compareBase ?? "", head, String(index), ...section.hunks.map((h) => h.header)].join("\u0000")
+        ? [repo, section.path, commitId ?? "", compareBase ?? "", compareBase !== null ? compareMode : "", head, String(index), ...section.hunks.map((h) => h.header)].join("\u0000")
         : null;
     if (key === hunkSymbolsKey) return;
     hunkSymbolsKey = key;
@@ -1312,7 +1316,7 @@
   let isStaged = $derived($repoStore.selectedIsStaged);
 
   const viewedScopeKey = $derived(
-    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
+    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${compareBase !== null ? compareMode : ""}\u0000${isStaged ? "1" : "0"}`,
   );
   const viewedFiles = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
   let collapseViewed = $state(false);
@@ -1322,7 +1326,7 @@
   }
 
   const reviewScopeKey = $derived(
-    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
+    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}${compareBase !== null ? `\u0000${compareMode}` : ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const reviewCommentsByFile = $derived.by(() => {
@@ -1729,11 +1733,7 @@
     expandingHunkKey = meta.key;
     try {
       if (!fileContextCache.has(meta.filePath)) {
-        const rangeTarget =
-          $repoStore.selectionKind === "range" && $repoStore.selectedFilePath
-            ? ($repoStore.selectedFilePath.split("...")[1] || null)
-            : null;
-        const targetCommitId = rangeTarget ?? (currentCommitId || null);
+        const targetCommitId = currentCommitId || null;
         const raw = await invoke<string>("cmd_get_file_content", {
           repoPath,
           filePath: meta.filePath,
@@ -1829,7 +1829,9 @@
   let compareFetchedFor: string | null = null;
   let compareGuard: AsyncGuard | null = null;
   const compareKey = $derived(
-    compareBase !== null && currentCommitId ? `${compareBase}..${currentCommitId}` : null,
+    compareBase !== null && currentCommitId
+      ? `${compareBase}\u0000${currentCommitId}\u0000${compareMode}`
+      : null,
   );
 
   $effect(() => {
@@ -1837,6 +1839,7 @@
     const key = compareKey;
     const base = compareBase;
     const target = currentCommitId;
+    const mode = compareMode;
     void filesRetry;
     if (!repo || !key || !base || !target || compareFetchedFor === key) return;
     compareFetchedFor = key;
@@ -1849,6 +1852,7 @@
           repoPath: repo,
           from: base,
           to: target,
+          mode,
         });
         if (guard.isLive()) fetchedCompare = { key, files, error: null };
       } catch (error) {
@@ -1934,7 +1938,7 @@
 
   const comparingLabel = $derived(
     compareBase !== null && currentCommitId
-      ? compareLabel(compareBase, currentCommitId, $repoStore.branches)
+      ? compareLabel(compareBase, currentCommitId, compareMode, $repoStore.branches)
       : null,
   );
   /** What the rail's change line says is on screen. */
@@ -1942,9 +1946,7 @@
     if (comparingLabel) return comparingLabel;
     const commitId = currentCommitId;
     if (!commitId) {
-      return $repoStore.selectionKind === "range" && $repoStore.selectedFilePath
-        ? `Range ${$repoStore.selectedFilePath}`
-        : "Uncommitted changes";
+      return "Uncommitted changes";
     }
     const row = historyRows.find((r) => r.id === commitId || r.id.startsWith(commitId));
     if (row) return commitLabel(row.summary);
@@ -2619,13 +2621,31 @@
   /** Two commits picked in the History tab: their direct change, `base..target`. */
   function compareCommits(base: string, target: string): void {
     railTab = "files";
-    void repoStore.selectCompareDiff(base, target);
+    void repoStore.selectCompareDiff(base, target, "two_dot");
   }
 
-  /** Leaves a comparison for its newer commit on its own. */
+  /** Switches the active comparison between two-dot (`..`) and three-dot (`...`) modes. */
+  function switchCompareMode(next: CompareMode): void {
+    if (!compareBase || !currentCommitId || next === compareMode) return;
+    const path = currentFilePath;
+    if (path) void repoStore.selectCompareFileDiff(compareBase, currentCommitId, path, next);
+    else void repoStore.selectCompareDiff(compareBase, currentCommitId, next);
+  }
+
+  /** Leaves a comparison for its target commit (or branch tip, or working tree). */
   function exitCompare(): void {
     const target = currentCommitId;
-    if (target) void pickCommitId(target);
+    if (!target) return;
+    if (/^[0-9a-f]{4,64}$/i.test(target)) {
+      void pickCommitId(target);
+      return;
+    }
+    const branch = $repoStore.branches.find((b) => b.name === target || b.name.endsWith(`/${target}`));
+    if (branch?.tip_commit_id) {
+      void pickCommitId(branch.tip_commit_id);
+      return;
+    }
+    pickWorkingTree();
   }
 
   /** Reuse the same working-tree preview as the workspace's change counts. */
@@ -2639,7 +2659,7 @@
   function openRailEntry(entry: RailEntry): void {
     const commitId = $repoStore.selectedCommitId;
     if (rail.source === "compare" && commitId && compareBase) {
-      void repoStore.selectCompareFileDiff(compareBase, commitId, entry.path);
+      void repoStore.selectCompareFileDiff(compareBase, commitId, entry.path, compareMode);
       return;
     }
     if (rail.source === "commit" && commitId) {
@@ -2917,6 +2937,7 @@
       $repoStore.selectedFilePath,
       $repoStore.selectedCommitId,
       compareBase ?? "",
+      compareBase !== null ? compareMode : "",
       $repoStore.selectedIsStaged,
       $repoStore.selectedIgnoreWhitespace,
     ].join("\u0000"),
@@ -2989,7 +3010,7 @@
     const baseId = compareBase;
     const key =
       showingImage && path && repo
-        ? `${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${baseId ?? ""}`
+        ? `${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${baseId ?? ""}\u0000${baseId !== null ? compareMode : ""}`
         : null;
     if (key === imageBlobKey) return;
     imageBlobKey = key;
@@ -3074,16 +3095,15 @@
     const {
       selectedCommitId: commitId,
       selectedCompareBase: base,
+      selectedCompareMode: mode,
       selectedFilePath: path,
       selectedIsStaged: staged,
       selectionKind,
     } = $repoStore;
-    if (selectionKind === "range" && path) {
-      const [from, to] = path.split("...");
-      if (from && to) void repoStore.selectRangeDiff(from, to);
-    } else if (selectionKind === "compare" && base && commitId) {
-      if (path) void repoStore.selectCompareFileDiff(base, commitId, path);
-      else void repoStore.selectCompareDiff(base, commitId);
+    if (selectionKind === "compare" && base && commitId) {
+      const activeMode = mode ?? "two_dot";
+      if (path) void repoStore.selectCompareFileDiff(base, commitId, path, activeMode);
+      else void repoStore.selectCompareDiff(base, commitId, activeMode);
     } else if (commitId && path) void repoStore.selectCommitFileDiff(commitId, path);
     else if (commitId) void repoStore.selectCommitDiff(commitId);
     else if (path) void repoStore.selectFileDiff(path, staged);
@@ -3187,6 +3207,35 @@
       >
         Cov {diffCoverageBadgeText(currentFileDiffCoverage)}
       </span>
+    {/if}
+    {#if compareBase !== null && currentCommitId}
+      <div
+        class="gp-segmented shrink-0 p-0.5!"
+        role="group"
+        aria-label="Comparison mode"
+        data-testid="compare-mode-toggle"
+      >
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5! font-mono text-micro"
+          aria-pressed={compareMode === "two_dot"}
+          data-active={compareMode === "two_dot" ? "true" : "false"}
+          title="Direct diff between both refs (two-dot)"
+          onclick={() => switchCompareMode("two_dot")}
+        >
+          2-dot
+        </button>
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5! font-mono text-micro"
+          aria-pressed={compareMode === "three_dot"}
+          data-active={compareMode === "three_dot" ? "true" : "false"}
+          title="Changes on target since merge base (three-dot)"
+          onclick={() => switchCompareMode("three_dot")}
+        >
+          3-dot
+        </button>
+      </div>
     {/if}
     {#if currentFilePath && impactSettled && !impactAvailable}
       <span class="gp-chip shrink-0" data-kind="label" data-tone="unknown" title={impactUnavailableTitle}>

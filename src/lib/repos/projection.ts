@@ -42,6 +42,7 @@ export function emptyProjected(): RepoState {
     stagedCount: 0,
     selectedCommitId: null,
     selectedCompareBase: null,
+    selectedCompareMode: null,
     selectedFilePath: null,
     selectedIsStaged: false,
     selectedIgnoreWhitespace: false,
@@ -99,6 +100,7 @@ export function createSession(
     statuses: extras.statuses ?? [],
     selectedCommitId: extras.selectedCommitId ?? null,
     selectedCompareBase: extras.selectedCompareBase ?? null,
+    selectedCompareMode: extras.selectedCompareMode ?? null,
     selectedFilePath: extras.selectedFilePath ?? null,
     selectedIsStaged: extras.selectedIsStaged ?? false,
     // Seeded from the Settings > Diff & code preference rather than hardcoded
@@ -328,6 +330,7 @@ function projectRest(
     stagedCount,
     selectedCommitId: active?.selectedCommitId ?? null,
     selectedCompareBase: active?.selectedCompareBase ?? null,
+    selectedCompareMode: active?.selectedCompareMode ?? null,
     selectedFilePath: active?.selectedFilePath ?? null,
     selectedIsStaged: active?.selectedIsStaged ?? false,
     selectedIgnoreWhitespace: active?.selectedIgnoreWhitespace ?? false,

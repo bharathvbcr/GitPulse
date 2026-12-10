@@ -1,13 +1,16 @@
 /**
- * Wire shapes of the two-commit comparison and commit-notes reads.
+ * Wire shapes of the comparison and commit-notes reads.
  *
  * Kept out of `.svelte` files (the `wire-type-locality-contract` forbids
- * snake_case payload shapes there). Mirrors `CompareFiles`, `CommitBody` and `CommitNote`
+ * snake_case payload shapes there). Mirrors `CompareMode`, `CompareFiles`, `CommitBody` and `CommitNote`
  * in `src-tauri/src/engine/git_reader.rs`.
  */
 import type { CommitFileChange } from "../stores/graphStore";
 
-/** `cmd_get_compare_files`: the files `from..to` changes. */
+/** Mirrors Rust `CompareMode` under `#[serde(rename_all = "snake_case")]`. */
+export type CompareMode = "two_dot" | "three_dot";
+
+/** `cmd_get_compare_files`: the files `from..to` or `from...to` changes. */
 export interface CompareFiles {
   files: CommitFileChange[];
   /** Present and true when the list was cut at its byte budget. */

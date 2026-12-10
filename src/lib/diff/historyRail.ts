@@ -17,6 +17,7 @@
  * load more.
  */
 import type { GraphRenderConfig } from "../canvas/GraphRenderer";
+import type { CompareMode } from "./compareTypes";
 
 export type RailTab = "files" | "history" | "turns";
 
@@ -128,14 +129,20 @@ export interface CompareBranchRef {
   is_remote?: boolean;
 }
 
+const HEX_OID = /^[0-9a-f]{12,64}$/i;
+
+function formatCompareRef(ref: string): string {
+  return HEX_OID.test(ref) ? ref.slice(0, 7) : ref;
+}
+
 function compareEndpointLabel(
-  oid: string,
+  ref: string,
   branches?: readonly CompareBranchRef[],
 ): string {
-  if (branches && branches.length > 0) {
+  if (branches && branches.length > 0 && HEX_OID.test(ref)) {
     let best: CompareBranchRef | null = null;
     for (const branch of branches) {
-      if (!branch.tip_commit_id || !sameCommit(branch.tip_commit_id, oid)) continue;
+      if (!branch.tip_commit_id || !sameCommit(branch.tip_commit_id, ref)) continue;
       if (branch.is_current && !branch.is_remote) {
         best = branch;
         break;
@@ -146,16 +153,22 @@ function compareEndpointLabel(
     }
     if (best) return best.name;
   }
-  return oid.slice(0, 7);
+  return formatCompareRef(ref);
 }
 
-/** `main..feature` or `abc1234..def5678`, the comparison as git would spell it. */
+/**
+ * `abc1234..def5678`, `main..feature` or `main...feat`, the comparison as git
+ * would spell it. Commit OIDs that are a known branch tip are shown by the
+ * branch name when `branches` is given.
+ */
 export function compareLabel(
   base: string,
   target: string,
+  mode: CompareMode = "two_dot",
   branches?: readonly CompareBranchRef[],
 ): string {
-  return `${compareEndpointLabel(base, branches)}..${compareEndpointLabel(target, branches)}`;
+  const sep = mode === "three_dot" ? "..." : "..";
+  return `${compareEndpointLabel(base, branches)}${sep}${compareEndpointLabel(target, branches)}`;
 }
 
 /**

@@ -9009,14 +9009,24 @@ mod tests {
                 GitWriter::rename_branch(&path, "main", name),
             );
             refused(
-                "get_range_diff (from)",
-                crate::engine::git_reader::GitReader::get_range_diff(&path, name, "main")
-                    .map(|_| ()),
+                "get_compare_diff (from)",
+                crate::engine::git_reader::GitReader::get_compare_diff(
+                    &path,
+                    name,
+                    "main",
+                    crate::engine::git_reader::CompareMode::ThreeDot,
+                )
+                .map(|_| ()),
             );
             refused(
-                "get_range_diff (to)",
-                crate::engine::git_reader::GitReader::get_range_diff(&path, "main", name)
-                    .map(|_| ()),
+                "get_compare_diff (to)",
+                crate::engine::git_reader::GitReader::get_compare_diff(
+                    &path,
+                    "main",
+                    name,
+                    crate::engine::git_reader::CompareMode::ThreeDot,
+                )
+                .map(|_| ()),
             );
         }
     }
@@ -9035,9 +9045,14 @@ mod tests {
                 repo.path(),
                 &["commit", "-q", "-m", "work on the odd branch"],
             );
-            let diff = crate::engine::git_reader::GitReader::get_range_diff(&path, "main", name)
-                .expect("diff")
-                .text;
+            let diff = crate::engine::git_reader::GitReader::get_compare_diff(
+                &path,
+                "main",
+                name,
+                crate::engine::git_reader::CompareMode::ThreeDot,
+            )
+            .expect("diff")
+            .text;
             assert!(diff.contains(file), "{name}: {diff}");
             GitWriter::checkout_branch(&path, "main").expect("back to main");
             // Force: the branch carries a commit main does not have.

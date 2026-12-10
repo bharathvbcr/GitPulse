@@ -113,6 +113,9 @@ describe("resolveRowAction", () => {
 describe("compareLabel", () => {
   it("spells the comparison the way git does", () => {
     expect(compareLabel("a1b2c3d4e5f6", "f6e5d4c3b2a1")).toBe("a1b2c3d..f6e5d4c");
+    expect(compareLabel("a1b2c3d4e5f6", "f6e5d4c3b2a1", "three_dot")).toBe("a1b2c3d...f6e5d4c");
+    expect(compareLabel("main", "feat/login", "three_dot")).toBe("main...feat/login");
+    expect(compareLabel("main", "feat/login", "two_dot")).toBe("main..feat/login");
   });
 
   it("displays friendly branch names when branch metadata matches the compared OIDs", () => {
@@ -123,9 +126,9 @@ describe("compareLabel", () => {
       { name: "main", tip_commit_id: baseOid, is_remote: false, is_current: true },
       { name: "feat/compare", tip_commit_id: targetOid, is_remote: false, is_current: false },
     ];
-    expect(compareLabel(baseOid, targetOid, branches)).toBe("main..feat/compare");
+    expect(compareLabel(baseOid, targetOid, "two_dot", branches)).toBe("main..feat/compare");
     // Falls back cleanly to a short hash for endpoints without a matching branch tip (e.g. attempt base_oid).
-    expect(compareLabel("1234567890abcdef", targetOid, branches)).toBe("1234567..feat/compare");
+    expect(compareLabel("1234567890abcdef", targetOid, "two_dot", branches)).toBe("1234567..feat/compare");
   });
 });
 
