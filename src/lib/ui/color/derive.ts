@@ -151,7 +151,7 @@ export const SHIPPED_LADDER = {
     surfaceHover: [236, 238, 248],
     border: [96, 104, 136],
     text: [34, 40, 62],
-    textMuted: [99, 108, 134],
+    textMuted: [84, 93, 118],
   },
 } as const satisfies Record<Appearance, Record<string, Rgb>>;
 

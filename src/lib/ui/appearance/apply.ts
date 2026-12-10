@@ -50,6 +50,14 @@ import {
   type Rgb,
 } from "../color/oklch";
 import { setUserTransparencyReduced } from "../transparencyPreference";
+import {
+  CONTRAST_ATTRIBUTE,
+  contrastAttributeValue,
+  isContrastPreference,
+  systemPrefersMoreContrast,
+  watchSystemContrast,
+  type ContrastPreference,
+} from "../contrastPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
 import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
@@ -98,6 +106,8 @@ export interface AppearancePrefs {
   readonly fieldHue: number;
   /** The reader's one-way "Transparency: reduced" choice. */
   readonly reduceTransparency: boolean;
+  /** Contrast mode: follow OS `prefers-contrast: more`, force standard, or force high contrast. */
+  readonly contrastPreference: ContrastPreference;
   /**
    * The wallpaper under the window material: none, a built-in picture, or the
    * reader's own image (stored apart from these preferences; see wallpaperStore.ts).
@@ -141,6 +151,7 @@ export const APPEARANCE_DEFAULTS: AppearancePrefs = {
   fieldLevel: "vivid",
   fieldHue: 0,
   reduceTransparency: false,
+  contrastPreference: "auto",
   backdrop: "none",
   wallpaperIntensity: 1,
   wallpaperMotion: false,
@@ -247,6 +258,9 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
     fieldLevel: isFieldLevel(raw.fieldLevel) ? raw.fieldLevel : APPEARANCE_DEFAULTS.fieldLevel,
     fieldHue: normalizeHue(finite(raw.fieldHue, 0)),
     reduceTransparency: raw.reduceTransparency === true,
+    contrastPreference: isContrastPreference(raw.contrastPreference)
+      ? raw.contrastPreference
+      : APPEARANCE_DEFAULTS.contrastPreference,
     backdrop: isBackdropId(raw.backdrop) ? raw.backdrop : APPEARANCE_DEFAULTS.backdrop,
     wallpaperIntensity: clamp(
       finite(raw.wallpaperIntensity, APPEARANCE_DEFAULTS.wallpaperIntensity),
@@ -381,6 +395,8 @@ export interface AppearanceContext {
   readonly customBackdrop?: CustomBackdrop;
   /** Ordered theme layers from enabled Tier 1+ Mods (lowest to highest priority). */
   readonly modThemes?: readonly GitPulseTheme[];
+  /** Whether OS `(prefers-contrast: more)` currently matches. */
+  readonly systemContrastMore?: boolean;
 }
 
 function ansiVarName(key: AnsiColorKey): string {
@@ -413,6 +429,7 @@ export const MANAGED_ATTRIBUTES: readonly string[] = [
   "data-float-blur",
   "data-backdrop",
   "data-backdrop-dim",
+  CONTRAST_ATTRIBUTE,
 ];
 
 function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
@@ -549,8 +566,12 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   const mono = normalizeFamily(prefs.fontMono);
   if (mono) vars["--gp-font-mono"] = fontStack(mono, DEFAULT_MONO_STACK);
 
-  // Shape and density: plain CSS, no host capability needed.
+  // Shape, density and contrast: plain CSS, no host capability needed.
   attributes["data-density"] = prefs.density;
+  attributes[CONTRAST_ATTRIBUTE] = contrastAttributeValue(
+    prefs.contrastPreference ?? APPEARANCE_DEFAULTS.contrastPreference,
+    context.systemContrastMore ?? false,
+  );
   const scale = clamp(prefs.radiusScale, RADIUS_SCALE_RANGE.min, RADIUS_SCALE_RANGE.max);
   if (Math.abs(scale - SHIPPED_RADIUS_SCALE) > 1e-6) {
     vars["--gp-radius-scale"] = String(Number(scale.toFixed(3)));
@@ -731,17 +752,20 @@ export interface AppearanceSources {
 export function installAppearance(sources: AppearanceSources): () => void {
   const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
+  const systemContrast = writable<boolean>(systemPrefersMoreContrast());
+  const stopContrastWatch = watchSystemContrast((more) => systemContrast.set(more));
   const combined = derived(
-    [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP],
-    ([prefs, theme, platform, customBackdrop]) => ({
+    [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP, systemContrast],
+    ([prefs, theme, platform, customBackdrop, systemContrastMore]) => ({
       prefs,
       theme,
       nativeMaterial: platform.native_material,
       customBackdrop,
+      systemContrastMore,
     }),
   );
-  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
+  const unsubscribe = combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop, systemContrastMore }) => {
+    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop, systemContrastMore });
     floorStore.set(plan.materialFloor);
     // Order matters: the override first, so the `applyAccent` below (and the one
     // App.svelte runs on every accent change) writes the same value.
@@ -751,5 +775,9 @@ export function installAppearance(sources: AppearanceSources): () => void {
     setUserTransparencyReduced(plan.transparencyReduced);
     noteStore.set(plan.notes);
   });
+  return () => {
+    stopContrastWatch();
+    unsubscribe();
+  };
 }
 

@@ -7,7 +7,13 @@
 <script lang="ts">
   import { logoInitials, monogramColor } from "../repos/repoLogo";
   import { logoSubject, repoLogos, tabForLogo, type LogoTab } from "../repos/repoLogos";
-  import { lookupGroupColor, normalizeTabColor, TAB_COLOR_INK, type TabColor } from "../repos/tabColors";
+  import {
+    lookupGroupColor,
+    normalizeTabColor,
+    TAB_COLOR_INK,
+    TAB_COLOR_INK_HIGH_CONTRAST,
+    type TabColor,
+  } from "../repos/tabColors";
   import { normalizeGroupName } from "../repos/tabGroups";
   import { repoStore } from "../stores/repoStore";
 
@@ -121,7 +127,8 @@
   <span
     class="repo-logo-tile relative grid h-full w-full place-items-center overflow-hidden font-semibold leading-none text-white select-none {error ? 'ring-1 ring-danger' : ''}"
     style:border-radius="{radius}px"
-    style:background-color={showImage ? "transparent" : TAB_COLOR_INK[tile]}
+    style:--gp-logo-bg={showImage ? "transparent" : TAB_COLOR_INK[tile]}
+    style:--gp-logo-bg-hc={showImage ? "transparent" : TAB_COLOR_INK_HIGH_CONTRAST[tile]}
     style:font-size="{fontSize}px"
     data-logo-initials={initials}
     data-has-image={showImage ? "true" : undefined}
@@ -156,7 +163,18 @@
   }
   .repo-logo-tile {
     letter-spacing: -0.02em;
+    background-color: var(--gp-logo-bg);
     box-shadow: inset 0 0 0 0.5px rgb(var(--c-border) / 0.65);
+  }
+  :global(html[data-contrast="more"]) .repo-logo-tile {
+    background-color: var(--gp-logo-bg-hc);
+    box-shadow: inset 0 0 0 1px rgb(var(--c-border));
+  }
+  @media (prefers-contrast: more) {
+    :global(html:not([data-contrast="standard"])) .repo-logo-tile {
+      background-color: var(--gp-logo-bg-hc);
+      box-shadow: inset 0 0 0 1px rgb(var(--c-border));
+    }
   }
   /* A drawn logo replaces the tile: the tile's color would show through a
      transparent logo and fight it. The initials stay underneath until the

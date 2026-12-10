@@ -152,6 +152,13 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: bun run test:browser:all
 
+      - name: Contrast Audit (Playwright + axe-core)
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        run: |
+          npm install --no-save --no-package-lock --no-audit --no-fund playwright-core axe-core
+          node scripts/axe-contrast-check.mjs
+
       # The macos-26 runner image ships with Reduce Motion and Reduce
       # Transparency on (probed 2026-11-18: NSWorkspace true, WKWebView matched
       # prefers-reduced-motion). Every animation check then saw no animation.

@@ -1,10 +1,12 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
+import { BRANCH_PALETTE_LIGHT } from "../canvas/Palette";
+import { TAB_COLORS, TAB_COLOR_INK, TAB_COLOR_INK_HIGH_CONTRAST } from "../repos/tabColors";
 import { ACCENTS } from "./accents";
-import { TEXT_MIN } from "./color/guard";
+import { TEXT_MIN, NON_TEXT_MIN } from "./color/guard";
 import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
-import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
+import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, parseHex, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 const lightCss = css.match(/html\.light\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
@@ -238,5 +240,140 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
         expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);
       }
     });
+  });
+
+  describe("accent-tinted muted text, scoped opacity, badge swatches, and word diffs", () => {
+    it("keeps light --c-text-muted >= 4.5:1 over bg-accent/10 and bg-accent/12 on all light surfaces", () => {
+      const muted = triplet("light", "c-text-muted");
+      const accent = triplet("light", "c-accent");
+      const surfaces = ["c-bg", "c-surface", "c-surface-hover"].map((name) => triplet("light", name));
+      for (const surface of surfaces) {
+        expect(contrastRatio(muted, over(accent, surface, 0.1))).toBeGreaterThanOrEqual(TEXT_MIN);
+        expect(contrastRatio(muted, over(accent, surface, 0.12))).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    });
+
+    it("keeps scoped text rules in CodeGraphCanvas and ConflictEditor free of sub-AA opacity dimming", () => {
+      const codeGraph = readFileSync(new URL("../components/CodeGraphCanvas.svelte", import.meta.url), "utf8");
+      const conflictEditor = readFileSync(new URL("../components/ConflictEditor.svelte", import.meta.url), "utf8");
+      expect(codeGraph).not.toMatch(/\.chip-count\s*\{[^}]*opacity\s*:/);
+      expect(codeGraph).not.toMatch(/\.inspector-key\s*\{[^}]*opacity\s*:/);
+      expect(codeGraph).not.toMatch(/\.map-help\s+span\s*\{[^}]*opacity\s*:/);
+      expect(conflictEditor).not.toMatch(/\.unchanged-context\s+summary\s+span\s*\{[^}]*opacity\s*:/);
+      expect(conflictEditor).not.toMatch(/\.custom-resolution\s+summary\s+span\s*\{[^}]*opacity\s*:/);
+    });
+
+    it("keeps every TAB_COLOR_INK badge swatch >= 4.5:1 and TAB_COLOR_INK_HIGH_CONTRAST >= 5.5:1 against white", () => {
+      const WHITE: Rgb = [255, 255, 255];
+      for (const color of TAB_COLORS) {
+        const std = parseHex(TAB_COLOR_INK[color]);
+        const hc = parseHex(TAB_COLOR_INK_HIGH_CONTRAST[color]);
+        expect(std, `TAB_COLOR_INK.${color}`).not.toBeNull();
+        expect(hc, `TAB_COLOR_INK_HIGH_CONTRAST.${color}`).not.toBeNull();
+        expect(contrastRatio(WHITE, std!), `standard ${color}`).toBeGreaterThanOrEqual(TEXT_MIN);
+        expect(contrastRatio(WHITE, hc!), `high-contrast ${color}`).toBeGreaterThanOrEqual(5.5);
+      }
+    });
+
+    it("keeps word-level diff highlights readable in DiffViewer in standard and high-contrast modes", () => {
+      const diffViewer = readFileSync(new URL("../components/DiffViewer.svelte", import.meta.url), "utf8");
+      expect(diffViewer).not.toContain("bg-ok/35");
+      expect(diffViewer).not.toContain("bg-danger/35");
+      expect(diffViewer).toContain("gp-diff-word-add");
+      expect(diffViewer).toContain("gp-diff-word-del");
+
+      for (const theme of ["dark", "light"] as const) {
+        const text = triplet(theme, "c-text");
+        const surfaces = ["c-bg", "c-surface", "c-surface-hover"].map((name) => triplet(theme, name));
+        for (const [role, onRole] of [
+          ["c-ok", "c-on-ok"],
+          ["c-danger", "c-on-danger"],
+        ] as const) {
+          const fill = triplet(theme, role);
+          const onFill = triplet(theme, onRole);
+          for (const surface of surfaces) {
+            const rowTint = over(fill, surface, 0.15);
+            const wordTint = over(fill, rowTint, 0.25);
+            expect(contrastRatio(text, wordTint), `${theme} ${role} word tint`).toBeGreaterThanOrEqual(TEXT_MIN);
+          }
+          expect(contrastRatio(onFill, fill), `${theme} ${role} solid ink pair`).toBeGreaterThanOrEqual(5.5);
+        }
+      }
+    });
+  });
+
+  describe("high-contrast token layer (data-contrast='more' and prefers-contrast: more)", () => {
+    const HIGH_CONTRAST_MIN = 5.5;
+
+    function extractBlock(header: string): string {
+      const start = css.indexOf(header);
+      expect(start, `missing CSS block: ${header}`).toBeGreaterThan(-1);
+      const brace = css.indexOf("{", start);
+      let depth = 0;
+      for (let i = brace; i < css.length; i += 1) {
+        if (css[i] === "{") depth += 1;
+        else if (css[i] === "}") {
+          depth -= 1;
+          if (depth === 0) return css.slice(brace + 1, i);
+        }
+      }
+      throw new Error(`unterminated CSS block: ${header}`);
+    }
+
+    function tripletFrom(block: string, name: string): Rgb {
+      const match = block.match(new RegExp(`--${name}:\\s*(\\d+)\\s+(\\d+)\\s+(\\d+)`));
+      if (!match) throw new Error(`missing --${name}`);
+      return [Number(match[1]), Number(match[2]), Number(match[3])];
+    }
+
+    const hcSelectors = [
+      { label: "data-contrast dark", theme: "dark" as const, header: 'html.dark[data-contrast="more"]' },
+      { label: "data-contrast light", theme: "light" as const, header: 'html.light[data-contrast="more"]' },
+      { label: "prefers-contrast dark", theme: "dark" as const, header: 'html.dark:not([data-contrast="standard"])' },
+      { label: "prefers-contrast light", theme: "light" as const, header: 'html.light:not([data-contrast="standard"])' },
+    ];
+
+    describe.each(hcSelectors)("$label", ({ theme, header }) => {
+      const hcBlock = extractBlock(header);
+      const surfaces = ["c-bg", "c-surface", "c-surface-hover"].map((name) => triplet(theme, name));
+
+      it("elevates --c-text-muted and --c-text-faint to >= 5.5:1 on every surface and accent tint", () => {
+        const muted = tripletFrom(hcBlock, "c-text-muted");
+        const faint = tripletFrom(hcBlock, "c-text-faint");
+        const accent = tripletFrom(hcBlock, "c-accent");
+        for (const surface of surfaces) {
+          expect(contrastRatio(muted, surface)).toBeGreaterThanOrEqual(HIGH_CONTRAST_MIN);
+          expect(contrastRatio(faint, surface)).toBeGreaterThanOrEqual(HIGH_CONTRAST_MIN);
+          expect(contrastRatio(muted, over(accent, surface, 0.1))).toBeGreaterThanOrEqual(HIGH_CONTRAST_MIN);
+        }
+      });
+
+      it("strengthens --c-border to >= 3:1 UI boundary contrast on every surface", () => {
+        const border = tripletFrom(hcBlock, "c-border");
+        for (const surface of surfaces) {
+          expect(contrastRatio(border, surface)).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+        }
+      });
+
+      it("keeps high-contrast status and accent ink pairs >= 5.5:1", () => {
+        for (const role of [...ROLES, "accent"] as const) {
+          const fill = tripletFrom(hcBlock, `c-${role}`);
+          const onFill = tripletFrom(hcBlock, `c-on-${role}`);
+          expect(contrastRatio(onFill, fill), `${role} ink pair`).toBeGreaterThanOrEqual(HIGH_CONTRAST_MIN);
+          for (const surface of surfaces) {
+            expect(contrastRatio(fill, surface), `${role} on surface`).toBeGreaterThanOrEqual(HIGH_CONTRAST_MIN);
+          }
+        }
+      });
+    });
+  });
+
+  it("keeps every light branch lane color >= 4.5:1 even on selected light commit rows", () => {
+    const selectedLightRow = parseHex("#d6d9ef")!;
+    for (const hex of BRANCH_PALETTE_LIGHT) {
+      const rgb = parseHex(hex);
+      expect(rgb, hex).not.toBeNull();
+      expect(contrastRatio(rgb!, selectedLightRow), `${hex} on selected row`).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
   });
 });

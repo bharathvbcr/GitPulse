@@ -15,19 +15,19 @@ export const BRANCH_PALETTE = [
   "#E040FB", // Bright Lilac
 ];
 
-/** Contrast-tuned branch lane colors for light/paper surfaces (>= 4.5:1 on light ground). */
+/** Contrast-tuned branch lane colors for light/paper surfaces (>= 4.5:1 on light ground and selected-row tint). */
 export const BRANCH_PALETTE_LIGHT = [
-  "#007791", // Deep Cyan
+  "#006378", // Deep Cyan
   "#6B3FA0", // Deep Violet
-  "#B85600", // Burnt Amber
-  "#0B7A43", // Forest Emerald
-  "#B81D53", // Deep Rose
+  "#994700", // Burnt Amber
+  "#096C3B", // Forest Emerald
+  "#AD1B4E", // Deep Rose
   "#1352C4", // Cobalt Blue
-  "#8A6A00", // Ochre Gold
-  "#B82525", // Crimson
-  "#00796B", // Deep Teal
+  "#735800", // Ochre Gold
+  "#AD2323", // Crimson
+  "#006559", // Deep Teal
   "#4A26AB", // Royal Indigo
-  "#4B7800", // Olive Moss
+  "#3F6400", // Olive Moss
   "#8E1EA8", // Deep Plum
 ];
 

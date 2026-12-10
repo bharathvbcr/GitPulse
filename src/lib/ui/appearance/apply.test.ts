@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { get, writable } from "svelte/store";
+import { writable } from "svelte/store";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   APPEARANCE_DEFAULTS,
@@ -10,7 +10,6 @@ import {
   SHIPPED_FIELD,
   WALLPAPER_INTENSITY_RANGE,
   backdropDim,
-  appearanceNotes,
   installAppearance,
   nearestPreset,
   planAppearance,
@@ -69,6 +68,7 @@ describe("planAppearance: defaults", () => {
     expect(plan.transparencyReduced).toBe(false);
     expect(plan.attributes).toEqual({
       "data-density": "comfortable",
+      "data-contrast": null,
       "data-radius-scale": null,
       "data-float-blur": null,
       "data-backdrop": null,
@@ -97,10 +97,11 @@ describe("planAppearance: float blur", () => {
 });
 
 describe("planAppearance: material intensity", () => {
-  it("never draws thinner than the measured floor, and says so", () => {
+  it("lets the light theme sit at the shipped alphas when its measured floor is 0", () => {
     const plan = planAppearance(prefs({ materialIntensity: both(0) }), macLight);
-    expect(Number(plan.vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.light, 5);
-    expect(plan.notes.map((note) => note.id)).toContain("material-floor");
+    expect(MATERIAL_FLOOR.light).toBe(0);
+    expect(plan.vars["--gp-material"]).toBeUndefined();
+    expect(plan.notes).toEqual([]);
   });
 
   it("lets the dark theme sit at the shipped alphas with no note", () => {
@@ -117,8 +118,8 @@ describe("planAppearance: material intensity", () => {
 
 describe("material intensity is stored per appearance", () => {
   it("lets light sit at its floor while dark keeps its own value", () => {
-    const stored = prefs({ materialIntensity: { light: 0, dark: 0.6 } });
-    expect(Number(planAppearance(stored, macLight).vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.light, 5);
+    const stored = prefs({ materialIntensity: { light: 0.25, dark: 0.6 } });
+    expect(planAppearance(stored, macLight).vars["--gp-material"]).toBe("0.25");
     expect(planAppearance(stored, mac).vars["--gp-material"]).toBe("0.6");
   });
 
@@ -411,11 +412,12 @@ describe("installAppearance", () => {
     const platform = writable({ native_material: true });
     const stop = installAppearance({ prefs: store, theme, platform, target: root });
     expect(root.attributes.get("data-density")).toBe("comfortable");
-    store.set(prefs({ materialIntensity: both(0) }));
+    store.set(prefs({ materialIntensity: { light: 0.35, dark: 0 } }));
     expect(root.values.has("--gp-material")).toBe(false);
     theme.set("light");
-    expect(Number(root.values.get("--gp-material"))).toBeCloseTo(MATERIAL_FLOOR.light, 5);
-    expect(get(appearanceNotes).map((note) => note.id)).toContain("material-floor");
+    expect(root.values.get("--gp-material")).toBe("0.35");
+    store.set(prefs({ contrastPreference: "more" }));
+    expect(root.attributes.get("data-contrast")).toBe("more");
     store.set(prefs({ reduceTransparency: true }));
     // The reader's choice reaches the bridge, which owns the attribute on the real document.
     const probe = new FakeRoot();

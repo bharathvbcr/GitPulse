@@ -90,6 +90,7 @@ export const PROFILE_ALLOWLIST_KEYS = [
   "uiFontScale",
   "reduceMotion",
   "reduceTransparency",
+  "contrastPreference",
   "statusBarMode",
   "statusBarWidgets",
   "sidebarSide",
@@ -277,6 +278,10 @@ export function validateProfileImport(
         break;
       case "density":
         if (val === "compact" || val === "comfortable" || val === "spacious") patch.density = val;
+        else skippedFields.push(key);
+        break;
+      case "contrastPreference":
+        if (val === "auto" || val === "standard" || val === "more") patch.contrastPreference = val;
         else skippedFields.push(key);
         break;
       case "diffLayout":
