@@ -65,7 +65,7 @@ describe("ensurePlaneRead", () => {
 describe("one mapping for terminals, one sweep", () => {
   it("has the Agents view call the header's mapping and row 2 ask the shared sweep", () => {
     const view = source("../components/AgentsView.svelte");
-    expect(view).toContain("planeTerminals($terminalSessions, $sessionActivity, $agentDirectories)");
+    expect(view).toContain("planeTerminals($terminalSessions, $sessionActivityStructural, $agentDirectories)");
     expect(view).not.toContain("attention: activity?.attention?.kind");
     const bar = source("../components/ViewBar.svelte");
     expect(bar).toContain("ensurePlaneRead");

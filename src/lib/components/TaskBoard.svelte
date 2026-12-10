@@ -65,7 +65,7 @@
   import { attemptNotices, taskTerminalRequests } from "../terminal/taskLaunches";
   import { checkTasksReadiness, type ReadinessCheck } from "../workbench/readiness";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
-  import { sessionActivity } from "../terminal/sessionActivity";
+  import { sessionActivityStructural } from "../terminal/sessionActivity";
   import { DEFERRED_DELETE_MS, TaskBatch, UNDO_OFFER_MS, bounded, defer, describeTaskAction, MAX_TASK_SELECTION, type TaskAction, type TaskChanges, type UndoPlan } from "../workbench/taskActions";
   import {
     MAX_TASK_TABS,
@@ -1206,19 +1206,21 @@
     untrack(() => boardAgents.start());
     return () => boardAgents.stop();
   });
+  const EMPTY_AGENTS_BY_TASK: ReadonlyMap<string, TaskAgentSummary> = new Map();
   const agentsByTask = $derived.by((): ReadonlyMap<string, TaskAgentSummary> => {
+    if (!active) return EMPTY_AGENTS_BY_TASK;
     const read = $boardAgents;
     // `asksForReader` (reached through `taskAgentSummaries`) reads a module flag
     // Svelte cannot track. Reading the bell setting first is what recomputes the
     // chips when it flips; the store pushes the flag in before it notifies, so
     // the recount sees the new answer. The pane's `askingCount` does the same.
     void $interfaceStore.bellAsksForReader;
-    if (read.readAt === null) return new Map();
+    if (read.readAt === null) return EMPTY_AGENTS_BY_TASK;
     return taskAgentSummaries(read.runs, {
       records: $terminalSessions,
       requests: $taskTerminalRequests,
       capacityFull: $terminalSessions.length >= $terminalSessionLimit,
-      activity: (sessionId) => $sessionActivity.get(sessionId),
+      activity: (sessionId) => $sessionActivityStructural.get(sessionId),
       pending: (runId) => read.pending.get(runId),
       notices: (runId) => $attemptNotices.get(runId),
       now: read.readAt,

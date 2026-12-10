@@ -7,7 +7,7 @@
   import type { LeaseWaiter } from "../stores/hostLoadStore";
   import type { TerminalContext } from "../terminal/sessionContext";
   import { panelTabCounts } from "../terminal/panelTabCounts";
-  import { activityAttentionLabel, sessionActivity } from "../terminal/sessionActivity";
+  import { activityAttentionLabel, sessionActivityStructural } from "../terminal/sessionActivity";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { terminalPillView } from "../terminal/statusPill";
   import { isGenericLauncherTitle } from "../terminal/tabs";
@@ -52,7 +52,7 @@
   let pillSessions = $derived(
     $terminalSessions.map((session) => {
       const launcher = session.launcher ?? "shell";
-      const liveAct = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined;
+      const liveAct = session.sessionId ? $sessionActivityStructural.get(session.sessionId) : undefined;
       const registryTitle =
         session.title && !isGenericLauncherTitle(session.title, launcher)
           ? session.title

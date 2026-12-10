@@ -86,7 +86,7 @@ describe("AgentsView", () => {
   it("takes directories from the sweep the tab chip also reads, and does not invent one", () => {
     // The mapping lives in agents/repoAttention.ts (`planeTerminals`), which
     // the header shares; it leaves an unread directory null (repoAttention.test.ts).
-    expect(source).toContain("planeTerminals($terminalSessions, $sessionActivity, $agentDirectories)");
+    expect(source).toContain("planeTerminals($terminalSessions, $sessionActivityStructural, $agentDirectories)");
     expect(source).not.toContain("cwd: null");
     // The sweep (cwd.ts, createAgentDirectorySweep) owns when to read, and
     // re-reads only when the set of sessions changes (cwd.test.ts). A second
@@ -596,6 +596,105 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(get(interfaceStore).agentsGroupByRepo).toBe("flat");
     interfaceStore.setAgentsGroupByRepo("invalid" as never);
     expect(get(interfaceStore).agentsGroupByRepo).toBe("auto");
+  });
+
+  it("virtualizes tbody rows above the threshold while preserving treegrid ARIA and roving tabindex", async () => {
+    const items = Array.from({ length: 65 }, (_, i) => {
+      const slug = `agent-row-${String(i).padStart(2, "0")}`;
+      return {
+        path: `/repo/virtual-scale/.claude/worktrees/${slug}`,
+        name: slug,
+        branch: `agent/${slug}`,
+        is_detached: false,
+        is_main: false,
+        is_bare: false,
+        dirty_files: 0,
+        agent_kind: "claude",
+        session_slug: slug,
+        operation_kind: "",
+        operation_ok: true,
+      };
+    });
+    vi.spyOn(ipc, "invoke").mockImplementation((async (cmd: string) => {
+      if (cmd === "cmd_insights_snapshot") {
+        return {
+          repo_path: "/repo/virtual-scale",
+          branch: "main",
+          branch_ok: true,
+          deadline_expired: false,
+          duration_ms: 1,
+          worktrees: {
+            ok: true,
+            error: "",
+            count: items.length,
+            scanned: items.length,
+            dirty: 0,
+            dirty_unknown: 0,
+            blocked: 0,
+            blocked_unknown: 0,
+            truncated: false,
+            items,
+          },
+          agents: {
+            ok: true,
+            sessions: items.length,
+            kinds: [{ kind: "claude", sessions: items.length }],
+            truncated: false,
+            live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+          },
+          changes: {
+            ok: true,
+            error: "",
+            files: 0,
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            conflicted: 0,
+            additions: 0,
+            deletions: 0,
+            churn_warnings: 0,
+            churn_overflowed: false,
+            truncated: false,
+          },
+          collisions: {
+            ok: true,
+            error: "",
+            overlapping_files: 0,
+            worktrees_involved: 0,
+            scanned_worktrees: items.length,
+            items: [],
+            truncated: false,
+          },
+          captured_at: Date.now(),
+        };
+      }
+      return null;
+    }) as typeof ipc.invoke);
+
+    await agentPlaneStore.refresh([{ path: "/repo/virtual-scale", label: "virtual-scale" }]);
+
+    interfaceStore.setAgentsFilter("all");
+    interfaceStore.setAgentsGroupByRepo("flat");
+    const html = render(AgentsView).body;
+
+    const renderedRows = html.match(/data-testid="agents-row"/g) ?? [];
+    expect(renderedRows.length).toBeGreaterThan(0);
+    expect(renderedRows.length).toBeLessThan(65);
+    expect(html).toContain('role="treegrid"');
+    expect(html).toContain('aria-setsize="65"');
+    expect(html).toContain('data-testid="agents-virtual-spacer-bottom"');
+    expect(html).toContain('aria-hidden="true"');
+    // Exactly one row has tabindex="0" for roving tabindex.
+    const tabZeroRows = html.match(/<tr[^>]*tabindex="0"/g) ?? [];
+    expect(tabZeroRows).toHaveLength(1);
+  });
+
+  it("uses $sessionActivityStructural and non-reactive get(sessionActivity) instead of direct $sessionActivity", () => {
+    expect(source).not.toMatch(/\$sessionActivity\b/);
+    expect(source).toContain("$sessionActivityStructural");
+    expect(source).toContain("get(sessionActivity).get(row.sessionId)?.lastOutputAt");
+    expect(source).toContain("computeWindow(");
+    expect(source).toContain("ensureNonEmptyWindow(");
   });
 });
 
