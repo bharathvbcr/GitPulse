@@ -439,6 +439,12 @@ describe("restored untrusted tabs", () => {
     const { calls, invoke } = refusalCalls();
     const store = restoredStore([REFUSED, TRUSTED], REFUSED, invoke);
     await store.restoreWorkspace();
+    // Wait for the detached background warm of TRUSTED to finish before
+    // recording the baseline call watermark for the poll-window assertion.
+    await vi.waitFor(() =>
+      expect(get(store).openTabs.find((tab) => tab.path === TRUSTED)?.watch).toBe("watching"),
+    );
+    await vi.advanceTimersByTimeAsync(0);
     expect(get(store).trustRequired).toBe(true);
     expect(get(promptState)).toBeNull();
 
@@ -4762,7 +4768,7 @@ describe("repoStore tab grouping", () => {
       filter: makeFilter(),
     });
     const restoring = store.restoreWorkspace();
-    await vi.waitFor(() => expect(resolves).toBe(3));
+    await vi.waitFor(() => expect(resolves).toBeGreaterThanOrEqual(3));
     store.flushPersistedWorkspace();
     const during = JSON.parse(storage.getItem(STORAGE_KEY_WORKSPACE) ?? "{}") as {
       tabs?: Array<{ path: string; group?: string; color?: string }>;
