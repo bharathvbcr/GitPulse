@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { AlertTriangle, ChevronDown, ChevronRight } from "@lucide/svelte";
   import {
     healthSection,
+    healthSectionBodyId,
     healthSectionDomId,
     healthSectionHeadingId,
   } from "../../health/sections";
@@ -36,6 +38,12 @@
      * past on the way to a table that looks authoritative.
      */
     caveat = null,
+    /** Whether this section can collapse to a compact single-line header row. */
+    collapsible = false,
+    /** Expanded state when `collapsible` is true. Ignored when not collapsible. */
+    open = true,
+    /** Called when the user toggles a collapsible section header. */
+    ontoggle,
     /** Controls for this section, rendered opposite the heading. */
     actions,
     children,
@@ -44,6 +52,9 @@
     count?: SectionCount | null;
     tone?: HealthTone | null;
     caveat?: string | null;
+    collapsible?: boolean;
+    open?: boolean;
+    ontoggle?: (open: boolean) => void;
     actions?: import("svelte").Snippet;
     children: import("svelte").Snippet;
   } = $props();
@@ -51,7 +62,9 @@
   const spec = $derived(healthSection(id));
   const domId = $derived(healthSectionDomId(id));
   const headingId = $derived(healthSectionHeadingId(id));
+  const bodyId = $derived(healthSectionBodyId(id));
   const bounded = $derived(count ? isBounded(count) : false);
+  const isCollapsed = $derived(collapsible && !open);
 </script>
 
 {#if spec}
@@ -65,26 +78,68 @@
     aria-labelledby={headingId}
     aria-describedby={`${headingId}-desc`}
     data-health-section={id}
-    class="scroll-mt-2 space-y-2 focus:outline-hidden"
+    data-collapsed={isCollapsed ? "true" : undefined}
+    class="scroll-mt-2 focus:outline-hidden {isCollapsed ? '' : 'space-y-2'}"
   >
     <span id={`${headingId}-desc`} class="sr-only">{spec.summary}</span>
-    <div class="flex items-center justify-between gap-3 flex-wrap">
-      <h3 id={headingId} class="gp-label flex items-baseline gap-2">
-        <span>{spec.heading}</span>
-        {#if count}
-          <!-- The count and its disclosure are one string from one owner, so
-               a bounded section cannot print only what survived the bound. -->
-          <span class="font-mono {bounded ? 'text-warn' : 'text-textMuted'}">({formatSectionCount(count)})</span>
-        {/if}
-        {#if tone}
-          <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(tone)}>{toneLabel(tone)}</span>
+    <div
+      class={isCollapsed
+        ? "flex items-center justify-between gap-3 rounded-xl border border-edge bg-surface px-3 py-1.5"
+        : "flex items-center justify-between gap-3 flex-wrap"}
+    >
+      <h3 id={headingId} class="gp-label flex items-center gap-2 min-w-0">
+        {#if collapsible}
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-controls={bodyId}
+            onclick={() => ontoggle?.(!open)}
+            class="inline-flex items-center gap-1.5 text-left cursor-pointer hover:text-textPrimary focus-visible:outline-2 focus-visible:outline-accent rounded-sm min-w-0"
+          >
+            {#if open}
+              <ChevronDown size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
+            {:else}
+              <ChevronRight size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
+            {/if}
+            <span class="shrink-0">{spec.heading}</span>
+            {#if count}
+              <!-- The count and its disclosure are one string from one owner, so
+                   a bounded section cannot print only what survived the bound. -->
+              <span class="font-mono shrink-0 {bounded ? 'text-warn' : 'text-textMuted'}">({formatSectionCount(count)})</span>
+            {/if}
+            {#if tone}
+              <span class="gp-chip self-center shrink-0" data-kind="label" data-tone={roleTone(tone)}>{toneLabel(tone)}</span>
+            {/if}
+            {#if isCollapsed && caveat}
+              <span
+                class="inline-flex items-center gap-1 text-meta font-normal normal-case tracking-normal text-warn truncate min-w-0"
+                data-health-section-caveat-indicator
+                title={caveat}
+              >
+                <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+                <span class="truncate">{caveat}</span>
+              </span>
+            {/if}
+          </button>
+        {:else}
+          <span>{spec.heading}</span>
+          {#if count}
+            <!-- The count and its disclosure are one string from one owner, so
+                 a bounded section cannot print only what survived the bound. -->
+            <span class="font-mono {bounded ? 'text-warn' : 'text-textMuted'}">({formatSectionCount(count)})</span>
+          {/if}
+          {#if tone}
+            <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(tone)}>{toneLabel(tone)}</span>
+          {/if}
         {/if}
       </h3>
       {@render actions?.()}
     </div>
-    {#if caveat}
-      <p class="text-meta text-warn leading-relaxed">{caveat}</p>
-    {/if}
-    {@render children()}
+    <div id={bodyId} class="space-y-2" hidden={isCollapsed}>
+      {#if caveat}
+        <p class="text-meta text-warn leading-relaxed">{caveat}</p>
+      {/if}
+      {@render children()}
+    </div>
   </section>
 {/if}

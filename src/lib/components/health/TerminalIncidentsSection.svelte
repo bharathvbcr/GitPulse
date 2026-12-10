@@ -27,11 +27,25 @@
   } from "../../health/terminalIncidents";
   import { launcherLabel, type LauncherKind } from "../../terminal/tabs";
   import type { TerminalIncident } from "../../terminal/incident";
+  import type { SectionCount } from "../../health/counts";
+  import type { HealthTone } from "../../health/summary";
 
   /**
    * Terminal sessions that died together from a signal GitPulse did not send,
    * plus durable recovery offers persisted across quit, crash, or reboot.
    */
+  let {
+    collapsible = false,
+    open = true,
+    ontoggle,
+    ontonechange,
+  }: {
+    collapsible?: boolean;
+    open?: boolean;
+    ontoggle?: (open: boolean) => void;
+    ontonechange?: (tone: HealthTone) => void;
+  } = $props();
+
   let incidents = $state<TerminalIncident[]>([]);
   let loadError = $state<string | null>(null);
   let loaded = $state(false);
@@ -44,6 +58,24 @@
   const ledgerOffers = $derived($sessionLedgerStore.offers);
   const ledgerUnreconciled = $derived($sessionLedgerStore.reconcile_pending === true);
   const ledgerReopenable = $derived(reopenableOffers(topLevelOffers(ledgerOffers)));
+
+  const terminalTone = $derived.by<HealthTone>(() => {
+    if (incidents.length > 0 || ledgerOffers.some((offer) => offer.end_state === "unreadable")) {
+      return "critical";
+    }
+    if (ledgerOffers.length > 0) return "warn";
+    if (loadError || ledgerUnreconciled) return "unknown";
+    return "clear";
+  });
+
+  const terminalCount = $derived.by<SectionCount | null>(() => {
+    const total = incidents.length + ledgerOffers.length;
+    return total > 0 ? { shown: total, total } : null;
+  });
+
+  $effect(() => {
+    ontonechange?.(terminalTone);
+  });
 
   function failureLine(verb: string, object: string, cause: unknown): string {
     const failure = describeFailure({ verb, object }, cause);
@@ -119,7 +151,14 @@
   });
 </script>
 
-<HealthSection id="terminal-incidents">
+<HealthSection
+  id="terminal-incidents"
+  count={terminalCount}
+  tone={terminalTone}
+  {collapsible}
+  {open}
+  {ontoggle}
+>
   {#if loadError}
     <div role="alert" class="gp-notice" data-tone="unknown">
       <div class="min-w-0 flex-1">{loadError}</div>

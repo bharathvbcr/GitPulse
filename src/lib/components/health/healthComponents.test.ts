@@ -155,6 +155,64 @@ describe("HealthSection", () => {
     const text = source("HealthSection.svelte");
     expect(text.indexOf("{#if caveat}")).toBeLessThan(text.indexOf("{@render children()}"));
   });
+
+  it("renders expanded collapsible sections with aria-expanded=true and a visible body", () => {
+    const { body } = render(HealthSection, {
+      props: {
+        id: "dead-code",
+        count: { shown: 3, total: 12, atLeast: true },
+        tone: "unknown",
+        caveat: "Query stopped at its token budget.",
+        collapsible: true,
+        open: true,
+        children: (() => {}) as never,
+      },
+    });
+    expect(body).toContain('aria-expanded="true"');
+    expect(body).toContain('aria-controls="health-body-dead-code"');
+    expect(body).toContain('id="health-body-dead-code"');
+    expect(body).not.toContain('data-collapsed="true"');
+    expect(body).not.toContain("data-health-section-caveat-indicator");
+    expect(body).toContain("(at least 12; showing 3)");
+    expect(body).toContain("text-warn");
+    expect(body).toContain("Query stopped at its token budget.");
+  });
+
+  it("renders collapsed sections as compact headers that keep heading, bounded count, tone, and caveat visible", () => {
+    const { body } = render(HealthSection, {
+      props: {
+        id: "dead-code",
+        count: { shown: 3, total: 12, atLeast: true },
+        tone: "unknown",
+        caveat: "Query stopped at its token budget.",
+        collapsible: true,
+        open: false,
+        children: (() => {}) as never,
+      },
+    });
+    expect(body).toContain('data-collapsed="true"');
+    expect(body).toContain('aria-expanded="false"');
+    expect(body).toContain('aria-controls="health-body-dead-code"');
+    expect(body).toContain("Dead-code candidates");
+    expect(body).toContain("(at least 12; showing 3)");
+    expect(body).toContain("text-warn");
+    expect(body).toContain("data-health-section-caveat-indicator");
+    expect(body).toContain("Query stopped at its token budget.");
+    expect(body).toMatch(/id="health-body-dead-code"[^>]*\bhidden\b/);
+  });
+
+  it("tags every catalog section with a valid domain category and filters consistently", () => {
+    const validDomains = new Set(["security", "dependencies", "code-map", "agent-host", null]);
+    for (const spec of HEALTH_SECTIONS) {
+      expect(validDomains.has(spec.domain), `${spec.id} has unexpected domain ${String(spec.domain)}`).toBe(true);
+    }
+    expect(sections.sectionMatchesDomain("summary", "security")).toBe(true);
+    expect(sections.sectionMatchesDomain("plan", "agent-host")).toBe(true);
+    expect(sections.sectionMatchesDomain("secrets", "security")).toBe(true);
+    expect(sections.sectionMatchesDomain("secrets", "agent-host")).toBe(false);
+    expect(sections.sectionMatchesDomain("host-load", "agent-host")).toBe(true);
+    expect(sections.sectionMatchesDomain("host-load", "all")).toBe(true);
+  });
 });
 
 describe("HealthTable", () => {
