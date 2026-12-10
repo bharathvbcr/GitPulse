@@ -281,6 +281,128 @@ describe("parseCodeintelStatus", () => {
         .freshness_reason,
     ).toBeNull();
   });
+
+  it("parses typed coverage_gaps, quarantined_count, and resolution_rate without collapsing absent to null", () => {
+    const emptyCategory = { total: 0, shown: 0, truncated: false, items: [] };
+    const coverageGaps = {
+      budget_refused: {
+        total: 1,
+        shown: 1,
+        truncated: false,
+        items: [{ path: "src/huge.ts", reason: "parse budget exceeded" }],
+      },
+      parse_failed: emptyCategory,
+      partial_parse: emptyCategory,
+      over_limit: {
+        total: 2,
+        shown: 2,
+        truncated: false,
+        items: [
+          { path: "src/big.js", reason: "over_limit (2048 bytes > 1024 limit)", bytes: 2048, limit: 1024 },
+          { path: "src/weird.js", reason: "over_limit (unparseable)", bytes: null, limit: null },
+        ],
+      },
+      excluded_by_policy: emptyCategory,
+      discovery_refused: emptyCategory,
+      resolution_budget: emptyCategory,
+      manifest_refused: emptyCategory,
+      read_failed: emptyCategory,
+      quarantined: {
+        total: 1,
+        shown: 1,
+        truncated: false,
+        items: [{ path: "src/bad.py", reason: "quarantined" }],
+      },
+    };
+    const taxonomy = {
+      builtin: 2,
+      host_global: 1,
+      local_binding: 0,
+      external: 3,
+      uninferred_receiver: 0,
+      unresolved_member: 1,
+      no_namesake: 0,
+      module_path: 0,
+      unresolved: 1,
+    };
+    const resolutionRate = {
+      resolved_sites: 10,
+      unresolved_sites: 8,
+      explained_sites: 6,
+      gross_permille: 556,
+      net_permille: 833,
+      by_language: {
+        typescript: {
+          extracts_calls: true,
+          resolved_sites: 10,
+          unresolved_sites: 8,
+          explained_sites: 6,
+          taxonomy,
+          gross_permille: 556,
+          net_permille: 833,
+        },
+        hcl: {
+          extracts_calls: false,
+          blind_to: ["calls"],
+          resolved_sites: 0,
+          unresolved_sites: 0,
+          explained_sites: 0,
+          taxonomy: { ...taxonomy, builtin: 0, host_global: 0, external: 0, unresolved_member: 0, unresolved: 0 },
+          gross_permille: null,
+          net_permille: null,
+        },
+      },
+      vendored_sites: 0,
+      vendored_files: 0,
+      call_blind_sites: 0,
+      measured_resolved_sites: 10,
+      measured_unresolved_sites: 8,
+      measured_explained_sites: 6,
+      taxonomy,
+    };
+
+    const parsed = parseCodeintelStatus({
+      available: true,
+      db_path: "/repo/.devcouncil/codeintel/devmap.sqlite",
+      quarantined_count: 1,
+      coverage_gaps: coverageGaps,
+      resolution_rate: resolutionRate,
+    });
+    expect(parsed.quarantined_count).toBe(1);
+    expect(parsed.coverage_gaps).toEqual(coverageGaps);
+    expect(parsed.resolution_rate).toEqual(resolutionRate);
+
+    const absent = parseCodeintelStatus({ available: true, db_path: "/x" });
+    expect(absent.quarantined_count).toBeUndefined();
+    expect(absent.coverage_gaps).toBeUndefined();
+    expect(absent.resolution_rate).toBeUndefined();
+
+    const nulled = parseCodeintelStatus({
+      available: false,
+      db_path: "",
+      quarantined_count: null,
+      coverage_gaps: null,
+      resolution_rate: null,
+    });
+    expect(nulled.quarantined_count).toBeNull();
+    expect(nulled.coverage_gaps).toBeNull();
+    expect(nulled.resolution_rate).toBeNull();
+  });
+
+  it("rejects malformed coverage_gaps or resolution_rate payloads", () => {
+    expect(() =>
+      parseCodeintelStatus({ available: true, db_path: "/x", coverage_gaps: "bad" }),
+    ).toThrow(/corrupt coverage_gaps/);
+    expect(() =>
+      parseCodeintelStatus({ available: true, db_path: "/x", coverage_gaps: {} }),
+    ).toThrow(/corrupt coverage_gaps\.budget_refused/);
+    expect(() =>
+      parseCodeintelStatus({ available: true, db_path: "/x", resolution_rate: "bad" }),
+    ).toThrow(/corrupt resolution_rate/);
+    expect(() =>
+      parseCodeintelStatus({ available: true, db_path: "/x", resolution_rate: { by_language: null } }),
+    ).toThrow(/corrupt resolution_rate\.by_language/);
+  });
 });
 
 describe("buildFailureReason", () => {

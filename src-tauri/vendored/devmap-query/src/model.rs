@@ -195,6 +195,13 @@ pub struct Response<T> {
     /// form, so nothing changes for a query that ran to completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    /// Typed honesty caveats backing `walk_incomplete`. Empty and omitted from
+    /// JSON on clean queries so existing envelopes are unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::honesty::HonestySummary::is_empty"
+    )]
+    pub honesty: crate::honesty::HonestySummary,
     /// Something a reader of a *complete* answer should know, as distinct from
     /// `walk_incomplete`, which says the answer is partial.
     ///
@@ -305,6 +312,40 @@ pub struct Response<T> {
     /// know, and answers unscoped without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+}
+
+impl<T> Response<T> {
+    /// Attach one structured caveat and keep `walk_incomplete` in sync.
+    pub fn add_honesty_caveat(&mut self, caveat: crate::honesty::HonestyCaveat) {
+        let message = caveat.message().to_string();
+        self.honesty.push(caveat);
+        self.walk_incomplete =
+            devmap_analyze::combine_reasons(self.walk_incomplete.take(), Some(message));
+    }
+
+    /// Merge a [`crate::honesty::HonestySummary`] into this response and keep
+    /// `walk_incomplete` in sync.
+    pub fn merge_honesty(&mut self, summary: crate::honesty::HonestySummary) {
+        if summary.is_empty() {
+            return;
+        }
+        let legacy = summary.legacy_walk_incomplete();
+        self.honesty.extend(summary);
+        self.walk_incomplete = devmap_analyze::combine_reasons(self.walk_incomplete.take(), legacy);
+    }
+
+    /// Returns the structured [`crate::honesty::HonestySummary`], falling back
+    /// to wrapping `walk_incomplete` if a producer only populated the legacy
+    /// string.
+    pub fn effective_honesty(&self) -> crate::honesty::HonestySummary {
+        if !self.honesty.is_empty() {
+            return self.honesty.clone();
+        }
+        match &self.walk_incomplete {
+            Some(reason) => crate::honesty::HonestySummary::from_legacy_reason(reason),
+            None => crate::honesty::HonestySummary::default(),
+        }
+    }
 }
 
 /// The unresolved call sites that name an `impact` target. See

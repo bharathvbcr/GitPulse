@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use devmap_analyze::ExtractionGap;
 use devmap_extract::model::DiscoveryReport;
 use devmap_extract::ProjectManifests;
+use serde::{Deserialize, Serialize};
 
 /// The stored `gap` value for a path discovery refused before extraction.
 ///
@@ -199,6 +200,130 @@ impl CoverageGaps {
             ExtractionGap::PartialParse.label(),
             GAP_RESOLUTION_BUDGET,
         ]
+    }
+}
+
+/// One path entry in a serialized [`CoverageGapCategorySummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageGapPathEntry {
+    pub path: String,
+    pub reason: String,
+}
+
+/// One path entry in [`CoverageGapSummary::over_limit`], carrying the parsed
+/// file size and limit beside the stored reason.
+///
+/// `bytes` and `limit` serialize as `null` when the stored wording does not
+/// parse, never as an invented zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverLimitGapEntry {
+    pub path: String,
+    pub reason: String,
+    pub bytes: Option<u64>,
+    pub limit: Option<u64>,
+}
+
+/// One coverage-gap category in wire form: total count, shown count, truncation
+/// flag, and the sampled path entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageGapCategorySummary<T = CoverageGapPathEntry> {
+    pub total: usize,
+    pub shown: usize,
+    pub truncated: bool,
+    pub paths: Vec<T>,
+}
+
+impl<T> Default for CoverageGapCategorySummary<T> {
+    fn default() -> Self {
+        Self {
+            total: 0,
+            shown: 0,
+            truncated: false,
+            paths: Vec::new(),
+        }
+    }
+}
+
+impl CoverageGapCategorySummary<CoverageGapPathEntry> {
+    pub fn from_sample(gap: &CoverageGapSample) -> Self {
+        Self {
+            total: gap.total,
+            shown: gap.shown.len(),
+            truncated: gap.truncated(),
+            paths: gap
+                .shown
+                .iter()
+                .map(|row| CoverageGapPathEntry {
+                    path: row.path.clone(),
+                    reason: row.reason.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl CoverageGapCategorySummary<OverLimitGapEntry> {
+    pub fn from_over_limit_sample(gap: &CoverageGapSample) -> Self {
+        Self {
+            total: gap.total,
+            shown: gap.shown.len(),
+            truncated: gap.truncated(),
+            paths: gap
+                .shown
+                .iter()
+                .map(|row| {
+                    let sizes =
+                        devmap_extract::model::DiscoverySkipReason::parse_over_limit(&row.reason);
+                    OverLimitGapEntry {
+                        path: row.path.clone(),
+                        reason: row.reason.clone(),
+                        bytes: sizes.map(|(bytes, _)| bytes),
+                        limit: sizes.map(|(_, limit)| limit),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Canonical wire representation of all ten coverage-gap categories in
+/// [`crate::StoreStatus`].
+///
+/// One owner shared by `devmap-serve`, `devmap-cli`, and embedded readers
+/// (GitPulse): adding a category here exposes it across every status surface
+/// without hand-maintained JSON builders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageGapSummary {
+    pub discovery_refused: CoverageGapCategorySummary,
+    pub parse_failed: CoverageGapCategorySummary,
+    pub pattern_recovered: CoverageGapCategorySummary,
+    pub call_blind: CoverageGapCategorySummary,
+    pub import_blind: CoverageGapCategorySummary,
+    pub not_parsed: CoverageGapCategorySummary,
+    pub partial_parse: CoverageGapCategorySummary,
+    pub resolution_budget: CoverageGapCategorySummary,
+    pub over_limit: CoverageGapCategorySummary<OverLimitGapEntry>,
+    pub excluded_by_policy: CoverageGapCategorySummary,
+}
+
+impl CoverageGapSummary {
+    pub fn from_gaps(gaps: &CoverageGaps) -> Self {
+        Self {
+            discovery_refused: CoverageGapCategorySummary::from_sample(&gaps.discovery_refused),
+            parse_failed: CoverageGapCategorySummary::from_sample(&gaps.parse_failed),
+            pattern_recovered: CoverageGapCategorySummary::from_sample(&gaps.pattern_recovered),
+            call_blind: CoverageGapCategorySummary::from_sample(&gaps.call_blind),
+            import_blind: CoverageGapCategorySummary::from_sample(&gaps.import_blind),
+            not_parsed: CoverageGapCategorySummary::from_sample(&gaps.not_parsed),
+            partial_parse: CoverageGapCategorySummary::from_sample(&gaps.partial_parse),
+            resolution_budget: CoverageGapCategorySummary::from_sample(&gaps.resolution_budget),
+            over_limit: CoverageGapCategorySummary::from_over_limit_sample(&gaps.over_limit),
+            excluded_by_policy: CoverageGapCategorySummary::from_sample(&gaps.excluded_by_policy),
+        }
+    }
+
+    pub fn from_store_status(status: &crate::StoreStatus) -> Self {
+        Self::from_gaps(&status.coverage_gaps)
     }
 }
 
@@ -611,5 +736,81 @@ mod refusal_inventory_rules {
         );
         assert_eq!(inventory["go.mod"], "unreadable: batch");
         assert_eq!(inventory["x/go.mod"], "unreadable: x");
+    }
+
+    #[test]
+    fn coverage_gap_summary_serializes_all_ten_categories_and_over_limit_sizes() {
+        let sample = |path: &str, reason: &str, total: usize| CoverageGapSample {
+            total,
+            shown: vec![CoverageGapRow {
+                path: path.into(),
+                reason: reason.into(),
+            }],
+        };
+        let gaps = CoverageGaps {
+            discovery_refused: sample("secret.py", "unreadable: denied", 1),
+            parse_failed: sample("broken.rs", "syntax error", 2),
+            pattern_recovered: sample("legacy.py", "fallback scan", 1),
+            call_blind: sample("infra.tf", "no call extractor", 1),
+            import_blind: sample("page.cfm", "no import extractor", 1),
+            not_parsed: sample("bundle.min.js", "minified", 1),
+            partial_parse: sample("partial.ts", "1 error range", 1),
+            resolution_budget: sample("resolve:candidates", "capped at 100", 1),
+            over_limit: CoverageGapSample {
+                total: 3,
+                shown: vec![
+                    CoverageGapRow {
+                        path: "big.c".into(),
+                        reason: DiscoverySkipReason::Oversized {
+                            bytes: 2_000_000,
+                            limit: 1_048_576,
+                        }
+                        .to_string(),
+                    },
+                    CoverageGapRow {
+                        path: "weird.c".into(),
+                        reason: "unparseable size reason".into(),
+                    },
+                ],
+            },
+            excluded_by_policy: sample("vendor/x.js", "excluded by policy", 1),
+        };
+
+        let summary = CoverageGapSummary::from_gaps(&gaps);
+        let value = serde_json::to_value(&summary).expect("serialize");
+        let obj = value.as_object().expect("json object");
+        assert_eq!(obj.len(), 10, "expected all 10 categories: {obj:?}");
+
+        for key in [
+            "discovery_refused",
+            "parse_failed",
+            "pattern_recovered",
+            "call_blind",
+            "import_blind",
+            "not_parsed",
+            "partial_parse",
+            "resolution_budget",
+            "over_limit",
+            "excluded_by_policy",
+        ] {
+            assert!(obj.contains_key(key), "missing key {key}");
+        }
+
+        assert_eq!(value["parse_failed"]["total"], 2);
+        assert_eq!(value["parse_failed"]["shown"], 1);
+        assert_eq!(value["parse_failed"]["truncated"], true);
+        assert_eq!(value["parse_failed"]["paths"][0]["path"], "broken.rs");
+        assert_eq!(value["parse_failed"]["paths"][0]["reason"], "syntax error");
+
+        assert_eq!(value["over_limit"]["total"], 3);
+        assert_eq!(value["over_limit"]["shown"], 2);
+        assert_eq!(value["over_limit"]["truncated"], true);
+        assert_eq!(value["over_limit"]["paths"][0]["bytes"], 2_000_000);
+        assert_eq!(value["over_limit"]["paths"][0]["limit"], 1_048_576);
+        assert!(value["over_limit"]["paths"][1]["bytes"].is_null());
+        assert!(value["over_limit"]["paths"][1]["limit"].is_null());
+
+        let roundtrip: CoverageGapSummary = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(roundtrip, summary);
     }
 }

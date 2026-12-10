@@ -313,6 +313,9 @@ fn status_output_schema() -> Value {
         "properties": {
             "available": { "type": "boolean" },
             "db_path": { "type": "string" },
+            "quarantined_count": { "type": ["integer", "null"] },
+            "coverage_gaps": { "type": ["object", "null"] },
+            "resolution_rate": { "type": ["object", "null"] },
             "reason": { "type": ["string", "null"] }
         },
         "required": ["available", "db_path"]

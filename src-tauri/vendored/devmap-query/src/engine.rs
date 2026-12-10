@@ -425,14 +425,36 @@ impl<'a> StoreQueryEngine<'a> {
             // symbol'" — but it is `None` on every healthy index, which left the
             // most confident-looking answer this API produces as the one carrying
             // the least justification. See [`empty_result_gap`].
-            response.walk_incomplete = devmap_analyze::combine_reasons(
-                ranked_over_a_sample,
-                devmap_analyze::combine_reasons(coverage_gap, empty_result_gap(total, &req.query)),
-            );
+            if let Some(reason) = ranked_over_a_sample {
+                response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                    crate::honesty::HonestyCategory::SearchScope,
+                    None,
+                    reason,
+                ));
+            }
+            if let Some(gap) = coverage_gap {
+                response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    None,
+                    gap,
+                ));
+            }
+            if let Some(gap) = empty_result_gap(total, &req.query) {
+                response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                    crate::honesty::HonestyCategory::SearchScope,
+                    None,
+                    gap,
+                ));
+            }
             if total == 0 {
                 let outside = self.outside_index_reason(filter, &req.query)?;
-                response.walk_incomplete =
-                    devmap_analyze::combine_reasons(response.walk_incomplete.take(), outside.note);
+                if let Some(note) = outside.note {
+                    response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                        crate::honesty::HonestyCategory::SearchScope,
+                        None,
+                        note,
+                    ));
+                }
                 if let Some(reason) = outside.reason {
                     response.resolution = ResolutionAvailability::Unavailable { reason };
                 }
@@ -754,10 +776,16 @@ impl<'a> StoreQueryEngine<'a> {
         let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
         response.note = note;
-        response.walk_incomplete = devmap_analyze::combine_reasons(
-            devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap),
-            call_blind.reason(),
-        );
+        if let Some(gap) = coverage_gap {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                gap,
+            ));
+        }
+        if let Some(caveat) = call_blind.honesty_caveat() {
+            response.add_honesty_caveat(caveat);
+        }
         Ok(response)
     }
 
@@ -850,11 +878,24 @@ impl<'a> StoreQueryEngine<'a> {
                 anyhow::anyhow!("a banded traversal returned no bands; this is a bug in the kernel")
             })?;
             // One answer, two halves: the bands are as incomplete as the edges.
-            blast_radius.layers.walk_incomplete =
-                devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), added);
-            let failed = self.note_failed_parses(&mut edges)?;
-            blast_radius.layers.walk_incomplete =
-                devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), failed);
+            if let Some(note) = added {
+                blast_radius.layers.add_honesty_caveat(
+                    crate::honesty::HonestyCaveat::coverage_gap(
+                        crate::honesty::HonestyCategory::UnresolvedAttribution,
+                        None,
+                        note,
+                    ),
+                );
+            }
+            if let Some(note) = self.note_failed_parses(&mut edges)? {
+                blast_radius.layers.add_honesty_caveat(
+                    crate::honesty::HonestyCaveat::coverage_gap(
+                        crate::honesty::HonestyCategory::ParseFailure,
+                        None,
+                        note,
+                    ),
+                );
+            }
             Ok(LayeredImpact {
                 edges,
                 blast_radius,
@@ -1409,8 +1450,13 @@ impl<'a> StoreQueryEngine<'a> {
             self.store.latest_parse_failures()?
         };
         let note = failed_parse_note(total, &paths);
-        response.walk_incomplete =
-            devmap_analyze::combine_reasons(response.walk_incomplete.take(), note.clone());
+        if let Some(reason) = &note {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::ParseFailure,
+                Some(total),
+                reason.clone(),
+            ));
+        }
         Ok(note)
     }
 
@@ -1452,10 +1498,11 @@ impl<'a> StoreQueryEngine<'a> {
                      these edges came from (it was pruned mid-query); callers the resolver could \
                      not bind are not listed — ask again"
                 );
-                response.walk_incomplete = devmap_analyze::combine_reasons(
-                    response.walk_incomplete.take(),
-                    Some(note.clone()),
-                );
+                response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    None,
+                    note.clone(),
+                ));
                 return Ok(Some(note));
             }
             NamesakeRead::Read(namesakes) => namesakes,
@@ -1508,8 +1555,13 @@ impl<'a> StoreQueryEngine<'a> {
         }
         namesakes.sites.truncate(keep);
         namesakes.sites_omitted = full_len.saturating_sub(keep);
-        response.walk_incomplete =
-            devmap_analyze::combine_reasons(response.walk_incomplete.take(), added.clone());
+        if let Some(reason) = &added {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::UnresolvedAttribution,
+                Some(namesakes.sites.len()),
+                reason.clone(),
+            ));
+        }
         response.unresolved_namesakes = Some(namesakes);
         Ok(added)
     }
@@ -1877,10 +1929,15 @@ impl<'a> StoreQueryEngine<'a> {
         // every banded node is an endpoint of an edge this answer measured —
         // the two halves partition one set, and a node can appear in one and not
         // the other only if the budgeter trimmed it, which the budgeter counts.
-        let incomplete = devmap_analyze::combine_reasons(
-            devmap_analyze::combine_reasons(walk.stop.reason(max_depth, max_nodes), coverage_gap),
-            call_blind.reason(),
-        );
+        let mut honesty =
+            crate::honesty::HonestySummary::from_traversal_stop(&walk.stop, max_depth, max_nodes);
+        if let Some(gap) = coverage_gap {
+            honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, gap);
+        }
+        if let Some(caveat) = call_blind.honesty_caveat() {
+            honesty.push(caveat);
+        }
+        let incomplete = honesty.legacy_walk_incomplete();
         // Refused rather than qualified only when nothing was measured: every
         // start is call-blind *and* the walk found nothing. A bare name that
         // also matched a Python symbol has a real half, and an answer with
@@ -1890,14 +1947,10 @@ impl<'a> StoreQueryEngine<'a> {
             .reason()
             .filter(|_| call_blind.every_start_is_blind() && traversed.is_empty());
         let mut bands = band_budget.map(|budget| {
-            blast_radius_from_edges(
-                &start,
-                &traversed,
-                reverse,
-                max_depth,
-                budget,
-                incomplete.clone(),
-            )
+            let mut radius =
+                blast_radius_from_edges(&start, &traversed, reverse, max_depth, budget, None);
+            radius.layers.merge_honesty(honesty.clone());
+            radius
         });
         let mut response = budget_take(traversed, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
@@ -1917,6 +1970,7 @@ impl<'a> StoreQueryEngine<'a> {
         // generation the edges came from.
         //
         // The third is about the start itself (P2.7a): see `refuse_empty`.
+        response.honesty = honesty;
         response.walk_incomplete = incomplete;
         if let Some(reason) = refuse_empty {
             response.resolution = ResolutionAvailability::Unavailable {
@@ -3188,7 +3242,13 @@ impl<'a> StoreQueryEngine<'a> {
         let symbols = snapshot.rows;
         if symbols.is_empty() || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
-            response.walk_incomplete = coverage_gap;
+            if let Some(gap) = coverage_gap {
+                response.add_honesty_caveat(crate::honesty::HonestyCaveat::CoverageGap {
+                    category: crate::honesty::HonestyCategory::CoverageGap,
+                    count: None,
+                    message: gap,
+                });
+            }
             return Ok(response);
         }
         // Both names, so a query can match either the bare symbol or the path
@@ -3235,15 +3295,29 @@ impl<'a> StoreQueryEngine<'a> {
         // is, and it is also an answer whose scope the caller cannot see, since
         // the texts scored here are `name` and `qualified_name` and nothing
         // else. See [`SEARCH_SCOPE_NOTE`].
-        response.walk_incomplete = devmap_analyze::combine_reasons(
-            devmap_analyze::combine_reasons(
-                coverage_gap,
-                empty_semantic_gap(response.total, query),
-            ),
-            (!head.is_empty())
-                .then(|| index.coverage_note(query, &head))
-                .flatten(),
-        );
+        if let Some(gap) = coverage_gap {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                gap,
+            ));
+        }
+        if let Some(gap) = empty_semantic_gap(response.total, query) {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::SearchScope,
+                None,
+                gap,
+            ));
+        }
+        if !head.is_empty() {
+            if let Some(note) = index.coverage_note(query, &head) {
+                response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                    crate::honesty::HonestyCategory::SearchScope,
+                    None,
+                    note,
+                ));
+            }
+        }
         Ok(response)
     }
 
@@ -3458,7 +3532,11 @@ impl<'a> StoreQueryEngine<'a> {
             .collect();
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
         let mut related = budget_take(tests, token_budget, affected_test_tokens);
-        related.walk_incomplete = walk.stop.reason(walk.depth_cap, TRAVERSAL_MAX_NODES);
+        related.merge_honesty(crate::honesty::HonestySummary::from_traversal_stop(
+            &walk.stop,
+            walk.depth_cap,
+            TRAVERSAL_MAX_NODES,
+        ));
         let outside_scope = u32::try_from(outside_scope.len()).unwrap_or(u32::MAX);
         Ok((related, walk.coverage_gap, outside_scope))
     }
@@ -3529,7 +3607,13 @@ impl<'a> StoreQueryEngine<'a> {
         let symbols = snapshot.rows;
         if symbols.is_empty() || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
-            response.walk_incomplete = coverage_gap;
+            if let Some(gap) = coverage_gap {
+                response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    None,
+                    gap,
+                ));
+            }
             return Ok((response, Vec::new()));
         }
 
@@ -3557,8 +3641,20 @@ impl<'a> StoreQueryEngine<'a> {
         let scored = index.score_terms(&crate::ask::question_terms(query), &self.cancel)?;
         if scored.is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
-            response.walk_incomplete =
-                devmap_analyze::combine_reasons(coverage_gap, empty_ask_gap(query));
+            if let Some(gap) = coverage_gap {
+                response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    None,
+                    gap,
+                ));
+            }
+            if let Some(gap) = empty_ask_gap(query) {
+                response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                    crate::honesty::HonestyCategory::SearchScope,
+                    None,
+                    gap,
+                ));
+            }
             return Ok((response, Vec::new()));
         }
         // The evidence shape puts implementation ahead of tests on both paths
@@ -3746,7 +3842,20 @@ impl<'a> StoreQueryEngine<'a> {
         response.total = total;
         response.hidden = total.saturating_sub(response.shown);
         response.truncated = response.hidden > 0;
-        response.walk_incomplete = devmap_analyze::combine_reasons(coverage_gap, extra_gap);
+        if let Some(gap) = coverage_gap {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                gap,
+            ));
+        }
+        if let Some(gap) = extra_gap {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::SearchScope,
+                None,
+                gap,
+            ));
+        }
         // Both takes keep a prefix, so the names stay aligned by truncation.
         qualified.truncate(response.items.len());
         Ok((response, qualified))
@@ -3890,6 +3999,7 @@ impl<'a> StoreQueryEngine<'a> {
                 tokens_used: 0,
                 resolution: ResolutionAvailability::Available,
                 walk_incomplete: None,
+                honesty: crate::honesty::HonestySummary::default(),
                 rungs: None,
                 dead_clusters: None,
                 dead_clusters_truncated: 0,
