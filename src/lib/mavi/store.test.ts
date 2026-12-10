@@ -169,7 +169,7 @@ describe("maviStore", () => {
     const key = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/x" }, mode: "ask", firstMessage: "Profile it" });
     expect(store.records).toHaveLength(1);
     expect(store.drafts[key]).toBe("Profile it");
-    expect(store.errors[key]).toBe("The agent has ended.");
+    expect(store.errors[key]).toEqual({ kind: "send", message: "The agent has ended." });
   });
 
   it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
@@ -184,7 +184,12 @@ describe("maviStore", () => {
 
     host.sendError = new Error("A turn is still running; send this when it ends.");
     host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
-    await vi.waitFor(() => expect(store.errors[key]).toContain("still running"));
+    await vi.waitFor(() =>
+      expect(store.errors[key]).toEqual({
+        kind: "queue",
+        message: expect.stringContaining("still running"),
+      }),
+    );
     expect(store.queues[key]).toEqual(["one", "two"]);
 
     host.sendError = null;
@@ -402,7 +407,7 @@ describe("maviStore", () => {
     });
     expect(store.drafts[key2]).toBeUndefined();
     expect(store.draftAttachments[key2]).toEqual([img]);
-    expect(store.errors[key2]).toBe("Agent ended");
+    expect(store.errors[key2]).toEqual({ kind: "send", message: "Agent ended" });
 
     store.setDraftAttachments(key2, []);
     expect(store.draftAttachments[key2]).toBeUndefined();
@@ -456,7 +461,7 @@ describe("maviStore", () => {
     // Flush failure restores both queues and queuedAttachments in lockstep.
     host.sendError = new Error("Still busy");
     host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
-    await vi.waitFor(() => expect(store.errors[key]).toBe("Still busy"));
+    await vi.waitFor(() => expect(store.errors[key]).toEqual({ kind: "queue", message: "Still busy" }));
     expect(store.queues[key]).toEqual(["", "third"]);
     expect(store.queuedAttachments[key]).toEqual([[fileB], [fileC, fileA]]);
 
@@ -874,5 +879,123 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+});
+
+describe("maviStore error recovery", () => {
+  it("leaves timelines[key] unset on initial replay failure, retries on reopen or reload, deduplicates concurrent reloads, and preserves buffered live events", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "k-replay",
+          sessionId: "mavi-1",
+          title: "Replay thread",
+          target: { kind: "local", root: "/repo" },
+          mode: "ask",
+          model: null,
+          conversationId: null,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    host.live = [summary("mavi-1")];
+    const store = await freshStore();
+    const { maviClient } = await import("./client");
+
+    // Initial open fails replay: timeline must stay unset so reopening retries.
+    vi.mocked(maviClient.events).mockRejectedValueOnce(new Error("host disconnected"));
+    await store.open("k-replay");
+    expect(store.timelines["k-replay"]).toBeUndefined();
+    expect(store.errors["k-replay"]).toEqual({ kind: "replay", message: "host disconnected" });
+
+    // Reopening retries automatically because no empty timeline was cached.
+    vi.mocked(maviClient.events).mockRejectedValueOnce(new Error("still disconnected"));
+    await store.open("k-replay");
+    expect(store.timelines["k-replay"]).toBeUndefined();
+    expect(store.errors["k-replay"]).toEqual({ kind: "replay", message: "still disconnected" });
+
+    // Explicit reload() deduplicates concurrent calls and preserves live events buffered while in flight.
+    let resolveReplay!: (val: { entries: { seq: number; line: string }[]; summary: MaviSummary }) => void;
+    vi.mocked(maviClient.events).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveReplay = resolve;
+        }),
+    );
+    const callsBefore = vi.mocked(maviClient.events).mock.calls.length;
+    const p1 = store.reload("k-replay");
+    const p2 = store.reload("k-replay");
+    expect(vi.mocked(maviClient.events).mock.calls.length).toBe(callsBefore + 1);
+
+    // Live event arrives while replay retry is in flight.
+    host.entries!("mavi-1", [{ seq: 2, line: line({ type: "mavi_user", text: "live during retry", turn: 2 }) }]);
+
+    resolveReplay({
+      entries: [{ seq: 1, line: line({ type: "mavi_user", text: "replayed history", turn: 1 }) }],
+      summary: summary("mavi-1"),
+    });
+    await Promise.all([p1, p2]);
+
+    expect(store.errors["k-replay"]).toBeUndefined();
+    expect(store.timelines["k-replay"]?.items.map((i) => (i.kind === "user" ? i.text : ""))).toEqual([
+      "replayed history",
+      "live during retry",
+    ]);
+  });
+
+  it("clears errors[key] on successful direct send and queueing, and preserves drafts on clearError()", async () => {
+    const store = await freshStore();
+    const img: MaviAttachmentDraft = {
+      id: "att-keep",
+      path: "/repo/a.png",
+      relativePath: "a.png",
+      name: "a.png",
+      kind: "image",
+      mimeType: "image/png",
+      sizeBytes: 128,
+    };
+    host.sendError = new Error("temporary failure");
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      firstMessage: "unsent text",
+      attachments: [img],
+    });
+    expect(store.errors[key]).toEqual({ kind: "send", message: "temporary failure" });
+    expect(store.drafts[key]).toBe("unsent text");
+    expect(store.draftAttachments[key]).toEqual([img]);
+
+    // Dismissing clears the error without deleting unsent drafts or attachments.
+    store.clearError(key);
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.drafts[key]).toBe("unsent text");
+    expect(store.draftAttachments[key]).toEqual([img]);
+
+    // Direct send clears a prior send error on success.
+    store.errors[key] = { kind: "send", message: "stale error" };
+    host.sendError = null;
+    await store.send(key, "recovered send");
+    expect(store.errors[key]).toBeUndefined();
+
+    // Queueing while working also clears a prior error.
+    store.errors[key] = { kind: "send", message: "stale before queue" };
+    host.status!(summary("s1", { phase: "working" }));
+    await store.send(key, "queued message");
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.queues[key]).toEqual(["queued message"]);
+
+    // Manual flushQueue() retries a failed queue flush and clears the queue error on success.
+    host.sendError = new Error("busy");
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 80 }));
+    await vi.waitFor(() => expect(store.errors[key]).toEqual({ kind: "queue", message: "busy" }));
+    host.sendError = null;
+    await store.flushQueue(key);
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.queues[key]).toEqual([]);
   });
 });

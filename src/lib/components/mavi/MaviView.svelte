@@ -34,6 +34,7 @@
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import MaviErrorNotice from "./MaviErrorNotice.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -60,6 +61,7 @@
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
   let initError = $state<string | null>(null);
+  let initBusy = $state(false);
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
 
@@ -164,8 +166,21 @@
     }
   }
 
+  async function retryInit() {
+    if (initBusy) return;
+    initBusy = true;
+    try {
+      await maviStore.init();
+      initError = null;
+    } catch (e) {
+      initError = e instanceof Error ? e.message : String(e);
+    } finally {
+      initBusy = false;
+    }
+  }
+
   onMount(() => {
-    maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
+    void retryInit();
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
@@ -341,7 +356,15 @@
 
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
     {#if initError}
-      <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
+      <div class="px-3 pt-2">
+        <MaviErrorNotice
+          message={`Mavi couldn't reach its host: ${initError}`}
+          busy={initBusy}
+          onRetry={retryInit}
+          onDismiss={() => (initError = null)}
+          testId="mavi-init-error"
+        />
+      </div>
     {/if}
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}
