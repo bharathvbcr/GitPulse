@@ -70,53 +70,51 @@ export function fileTreeBuildCount(): number {
   return buildCount;
 }
 
-/**
- * Builds the tree in O(total segments). Nested maps keyed by segment; null
- * marks "this is a file". Duplicate-heavy storms reuse existing nodes, so
- * 100k duplicates cost one 100-path build.
- */
-export function buildFileTree(paths: readonly string[]): FileTree {
-  buildCount += 1;
-  // Recursive alias: a dir node maps segment -> nested node, and a file
-  // claims its slot as null. The recursion is what lets ensureDir's
-  // instanceof narrow return a properly-typed Node instead of an unknown.
-  type Node = Map<string, Node | null>;
-  const root: Node = new Map();
+// Recursive alias: a dir node maps segment -> nested node, and a file
+// claims its slot as null. The recursion is what lets ensureDir's
+// instanceof narrow return a properly-typed TrieNode instead of an unknown.
+type TrieNode = Map<string, TrieNode | null>;
 
-  function ensureDir(parent: Node, segment: string): Node {
-    let child = parent.get(segment);
-    if (!(child instanceof Map)) {
-      child = new Map();
-      parent.set(segment, child);
-    }
-    return child;
+function ensureTrieDir(parent: TrieNode, segment: string): TrieNode {
+  let child = parent.get(segment);
+  if (!(child instanceof Map)) {
+    child = new Map();
+    parent.set(segment, child);
   }
+  return child;
+}
 
+function populateTrie(paths: readonly string[]): TrieNode {
+  const root: TrieNode = new Map();
   for (const raw of paths) {
     if (!isValidRelativePath(raw)) continue;
     const segments = raw.replaceAll("\\", "/").split("/");
     const fileName = segments[segments.length - 1];
     let cursor = root;
     for (let i = 0; i < segments.length - 1; i += 1) {
-      cursor = ensureDir(cursor, segments[i]);
+      cursor = ensureTrieDir(cursor, segments[i]);
     }
     // A dir slot wins over a later file claim at the same name: git cannot
     // produce both, but hostile input can try, and dir wins keeps the walk
     // total (files under it would be lost otherwise).
     if (!cursor.has(fileName)) cursor.set(fileName, null);
   }
+  return root;
+}
 
-  const rootDirs: FileTreeDir[] = [];
-  const rootFiles: string[] = [];
-  const pending: Array<{ map: Node; dir: FileTreeDir }> = [];
+function materializeTrieSubtree(root: TrieNode, rootPath: string): { dirs: FileTreeDir[]; files: string[] } {
+  const topDirs: FileTreeDir[] = [];
+  const topFiles: string[] = [];
+  const pending: Array<{ map: TrieNode; dir: FileTreeDir }> = [];
 
   for (const [name, child] of root) {
+    const fullPath = rootPath ? `${rootPath}/${name}` : name;
     if (child instanceof Map) {
-      const dir: FileTreeDir = { name, path: name, dirs: [], files: [] };
-      rootDirs.push(dir);
+      const dir: FileTreeDir = { name, path: fullPath, dirs: [], files: [] };
+      topDirs.push(dir);
       pending.push({ map: child, dir });
     } else {
-      rootFiles.push(name);
+      topFiles.push(fullPath);
     }
   }
 
@@ -138,16 +136,144 @@ export function buildFileTree(paths: readonly string[]): FileTree {
     dir.dirs = childDirs;
     dir.files = childFiles;
   }
-  rootDirs.sort((a, b) => collator.compare(a.name, b.name));
-  rootFiles.sort(collator.compare);
+  topDirs.sort((a, b) => collator.compare(a.name, b.name));
+  topFiles.sort(collator.compare);
 
-  return { dirs: rootDirs, files: rootFiles };
+  return { dirs: topDirs, files: topFiles };
+}
+
+/**
+ * Finds an exact key in a collator-sorted array and its stable upper-bound
+ * insertion index. Because `collator` uses `sensitivity: "base"`, distinct
+ * strings like `"a.ts"` and `"A.ts"` compare equal (`0`), so we binary-search
+ * to the lower bound and scan the equal-collation run for exact identity.
+ */
+function findOrInsertIndex<T>(
+  items: readonly T[],
+  keyOf: (item: T) => string,
+  targetKey: string,
+): { found: number; insertAt: number } {
+  let lo = 0;
+  let hi = items.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (collator.compare(keyOf(items[mid]), targetKey) < 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  let k = lo;
+  while (k < items.length && collator.compare(keyOf(items[k]), targetKey) === 0) {
+    if (keyOf(items[k]) === targetKey) {
+      return { found: k, insertAt: k };
+    }
+    k += 1;
+  }
+  return { found: -1, insertAt: k };
+}
+
+/**
+ * Builds the tree in O(total segments). Nested maps keyed by segment; null
+ * marks "this is a file". Duplicate-heavy storms reuse existing nodes, so
+ * 100k duplicates cost one 100-path build.
+ */
+export function buildFileTree(paths: readonly string[]): FileTree {
+  buildCount += 1;
+  const root = populateTrie(paths);
+  return materializeTrieSubtree(root, "");
+}
+
+/**
+ * Immutably overlays a small set of extra repo-relative paths onto an existing
+ * `FileTree`, cloning only the ancestor `FileTreeDir` nodes along each extra
+ * path. Enforces the exact same validation, backslash normalization,
+ * directory-wins-over-file precedence, and `Intl.Collator` ordering as
+ * `buildFileTree`, without incrementing `fileTreeBuildCount`.
+ */
+export function overlayPathsOnTree(base: FileTree, extraPaths: readonly string[]): FileTree {
+  if (extraPaths.length === 0) return base;
+  const overlayRoot = populateTrie(extraPaths);
+  if (overlayRoot.size === 0) return base;
+
+  const mergeLevel = (
+    baseDirs: readonly FileTreeDir[],
+    baseFiles: readonly string[],
+    parentPath: string,
+    overlay: TrieNode,
+  ): { dirs: FileTreeDir[]; files: string[]; changed: boolean } => {
+    let dirs = baseDirs as FileTreeDir[];
+    let dirsCopied = false;
+    let files = baseFiles as string[];
+    let filesCopied = false;
+
+    const ensureDirsCopy = (): FileTreeDir[] => {
+      if (!dirsCopied) {
+        dirs = baseDirs.slice();
+        dirsCopied = true;
+      }
+      return dirs;
+    };
+
+    const ensureFilesCopy = (): string[] => {
+      if (!filesCopied) {
+        files = baseFiles.slice();
+        filesCopied = true;
+      }
+      return files;
+    };
+
+    for (const [name, child] of overlay) {
+      const fullPath = parentPath ? `${parentPath}/${name}` : name;
+      if (child instanceof Map) {
+        const dirLookup = findOrInsertIndex(dirs, (d) => d.name, name);
+        if (dirLookup.found !== -1) {
+          const existing = dirs[dirLookup.found];
+          const merged = mergeLevel(existing.dirs, existing.files, existing.path, child);
+          if (merged.changed) {
+            ensureDirsCopy()[dirLookup.found] = {
+              name: existing.name,
+              path: existing.path,
+              dirs: merged.dirs,
+              files: merged.files,
+            };
+          }
+        } else {
+          // Directory-wins-over-file precedence against existing base files.
+          const fileLookup = findOrInsertIndex(files, (f) => f, fullPath);
+          if (fileLookup.found !== -1) {
+            ensureFilesCopy().splice(fileLookup.found, 1);
+          }
+          const subtree = materializeTrieSubtree(child, fullPath);
+          const created: FileTreeDir = {
+            name,
+            path: fullPath,
+            dirs: subtree.dirs,
+            files: subtree.files,
+          };
+          ensureDirsCopy().splice(dirLookup.insertAt, 0, created);
+        }
+      } else {
+        // Directory-wins-over-file precedence against existing dirs.
+        if (findOrInsertIndex(dirs, (d) => d.name, name).found !== -1) continue;
+        const fileLookup = findOrInsertIndex(files, (f) => f, fullPath);
+        if (fileLookup.found !== -1) continue;
+        ensureFilesCopy().splice(fileLookup.insertAt, 0, fullPath);
+      }
+    }
+
+    return { dirs, files, changed: dirsCopied || filesCopied };
+  };
+
+  const merged = mergeLevel(base.dirs, base.files, "", overlayRoot);
+  return merged.changed ? { dirs: merged.dirs, files: merged.files } : base;
 }
 
 /**
  * Depth-first rows honoring collapsed dirs. Children interleave alphabetically
- * (one shared ordering per level, matching the tree sorts); collapsing a dir
- * hides its entire subtree.
+ * via a linear two-pointer merge over the already-sorted `dirs` and `files`
+ * arrays (matching the tree collator, with dirs before same-named files on
+ * ties); collapsing a dir hides its entire subtree.
  */
 export function flattenFileTree(
   tree: FileTree,
@@ -155,43 +281,52 @@ export function flattenFileTree(
 ): FileRow[] {
   const rows: FileRow[] = [];
 
+  const emitDir = (dir: FileTreeDir, depth: number): void => {
+    rows.push({ kind: "dir", key: `d:${dir.path}`, path: dir.path, name: dir.name, depth });
+    if (!isCollapsed(dir.path)) {
+      emitChildren(dir.dirs, dir.files, depth + 1);
+    }
+  };
+
   const emitChildren = (
     dirs: readonly FileTreeDir[],
     files: readonly string[],
     depth: number,
   ): void => {
-    type Child =
-      | { order: 0; name: string; dir: FileTreeDir }
-      | { order: 1; name: string; file: string };
-    const merged: Child[] = [
-      ...dirs.map((dir): Child => ({ order: 0, name: dir.name, dir })),
-      ...files.map((file): Child => ({
-        order: 1,
-        name: file.slice(file.lastIndexOf("/") + 1),
-        file,
-      })),
-    ];
-    merged.sort((a, b) => {
-      const byName = collator.compare(a.name, b.name);
-      return byName !== 0 ? byName : a.order - b.order;
-    });
-
-    for (const child of merged) {
-      if (child.order === 0) {
-        const dir = child.dir;
-        rows.push({ kind: "dir", key: `d:${dir.path}`, path: dir.path, name: dir.name, depth });
-        if (!isCollapsed(dir.path)) {
-          emitChildren(dir.dirs, dir.files, depth + 1);
+    let di = 0;
+    let fi = 0;
+    if (di < dirs.length && fi < files.length) {
+      let file = files[fi];
+      let fileName = file.slice(file.lastIndexOf("/") + 1);
+      while (di < dirs.length && fi < files.length) {
+        const dir = dirs[di];
+        if (collator.compare(dir.name, fileName) <= 0) {
+          emitDir(dir, depth);
+          di += 1;
+        } else {
+          rows.push({ kind: "file", key: `f:${file}`, path: file, name: fileName, depth });
+          fi += 1;
+          if (fi < files.length) {
+            file = files[fi];
+            fileName = file.slice(file.lastIndexOf("/") + 1);
+          }
         }
-      } else {
-        rows.push({
-          kind: "file",
-          key: `f:${child.file}`,
-          path: child.file,
-          name: child.name,
-          depth,
-        });
       }
+    }
+    while (di < dirs.length) {
+      emitDir(dirs[di], depth);
+      di += 1;
+    }
+    while (fi < files.length) {
+      const file = files[fi];
+      rows.push({
+        kind: "file",
+        key: `f:${file}`,
+        path: file,
+        name: file.slice(file.lastIndexOf("/") + 1),
+        depth,
+      });
+      fi += 1;
     }
   };
 

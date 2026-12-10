@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   ancestorsOf,
   buildFileTree,
+  fileTreeBuildCount,
   flattenFileTree,
   isValidRelativePath,
   joinWorktreePath,
+  overlayPathsOnTree,
   parentDirectoryRowIndex,
   type FileRow,
 } from "./fileTree";
@@ -113,6 +115,149 @@ describe("flattenFileTree", () => {
     const rows = rowsOf(["m/alpha/x.txt", "beta.txt", "m/zeta.txt"]);
     // Root level: beta.txt < m. Inside m: alpha(dir) < zeta.txt(file).
     expect(rows.map((r) => r.name)).toEqual(["beta.txt", "m", "alpha", "x.txt", "zeta.txt"]);
+  });
+
+  it("places dirs before files when collator compares their names as equal", () => {
+    // Distinct exact names (case-sensitive FS) that tie under base-insensitive collator.
+    const rows = rowsOf(["foo", "Foo/bar.ts", "FOO/baz.ts"]);
+    expect(rows.map((r) => `${r.kind}:${r.path}`)).toEqual([
+      "dir:Foo",
+      "file:Foo/bar.ts",
+      "dir:FOO",
+      "file:FOO/baz.ts",
+      "file:foo",
+    ]);
+  });
+});
+
+describe("overlayPathsOnTree", () => {
+  function expectEquivalent(base: string[], extra: string[]) {
+    const baseTree = buildFileTree(base);
+    const snapshotBefore = JSON.stringify(baseTree);
+    const buildsBefore = fileTreeBuildCount();
+
+    const overlaid = overlayPathsOnTree(baseTree, extra);
+    const expected = buildFileTree(base.concat(extra));
+
+    // Must not increment fileTreeBuildCount (buildFileTree(base.concat(extra)) above adds 1).
+    expect(fileTreeBuildCount() - buildsBefore).toBe(1);
+    // Must not mutate the base tree.
+    expect(JSON.stringify(baseTree)).toBe(snapshotBefore);
+    // Must produce JSON-identical FileTree and FileRow[] structures.
+    expect(JSON.stringify(overlaid)).toBe(JSON.stringify(expected));
+    expect(JSON.stringify(flattenFileTree(overlaid, () => false))).toBe(
+      JSON.stringify(flattenFileTree(expected, () => false)),
+    );
+    return { baseTree, overlaid };
+  }
+
+  it("returns the base tree reference unchanged on empty, invalid, or already-present extras", () => {
+    const base = buildFileTree(["src/a.ts", "README.md"]);
+    expect(overlayPathsOnTree(base, [])).toBe(base);
+    expect(overlayPathsOnTree(base, ["../evil", "/abs", "C:/win", "", "   "])).toBe(base);
+    expect(overlayPathsOnTree(base, ["src/a.ts", "README.md", "src\\a.ts"])).toBe(base);
+    // File shadowed by existing directory is also a no-op.
+    expect(overlayPathsOnTree(base, ["src"])).toBe(base);
+  });
+
+  it("clones only ancestor directories along extra paths and shares untouched siblings", () => {
+    const { baseTree, overlaid } = expectEquivalent(
+      ["alpha/one.ts", "beta/sub/two.ts", "gamma/three.ts"],
+      ["beta/sub/new.ts"],
+    );
+    expect(overlaid).not.toBe(baseTree);
+    // Untouched top-level dirs keep exact reference identity.
+    expect(overlaid.dirs[0]).toBe(baseTree.dirs[0]); // alpha
+    expect(overlaid.dirs[2]).toBe(baseTree.dirs[2]); // gamma
+    // Ancestor chain along beta/sub is cloned.
+    expect(overlaid.dirs[1]).not.toBe(baseTree.dirs[1]); // beta
+    expect(overlaid.dirs[1].dirs[0]).not.toBe(baseTree.dirs[1].dirs[0]); // beta/sub
+  });
+
+  it("handles unicode, numeric, and base-insensitive collator ties identically to buildFileTree", () => {
+    expectEquivalent(
+      ["données/file2.ts", "données/file10.ts", "src/a.ts", "src/cafe.ts", "日本語リソース/z.md"],
+      ["données/file3.ts", "src/A.ts", "src/café.ts", "日本語リソース/a.md", "alpha b/new.ts"],
+    );
+  });
+
+  it("handles dir-wins-over-file collisions in both directions", () => {
+    // Base has dir, extra has file of same name -> dir wins.
+    expectEquivalent(["node/child.ts", "a.ts"], ["node"]);
+    // Base has file, extra has file under dir of same name -> dir replaces file.
+    expectEquivalent(["node", "a.ts"], ["node/child.ts"]);
+    // Extra itself contains both file and dir in both orders.
+    expectEquivalent(["a.ts"], ["clash", "clash/inner.ts"]);
+    expectEquivalent(["a.ts"], ["clash/inner.ts", "clash"]);
+    // Nested collision.
+    expectEquivalent(["a/b", "a/c.ts"], ["a/b/d.ts", "a/b/e.ts"]);
+  });
+
+  it("normalizes backslashes, deduplicates, and ignores invalid paths", () => {
+    expectEquivalent(
+      ["src/lib/a.ts", "README.md"],
+      [
+        "src\\lib\\b.ts",
+        "src/lib/b.ts",
+        "../escape.ts",
+        "/etc/passwd",
+        "C:/evil.ts",
+        "new\\nested\\c.ts",
+        "",
+        "   ",
+        "a//b.ts",
+      ],
+    );
+  });
+
+  it("matches buildFileTree(base.concat(extra)) across randomized property cases", () => {
+    let seed = 0x5eed1234;
+    const rand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)];
+    const segments = [
+      "src",
+      "SRC",
+      "lib",
+      "données",
+      "donnees",
+      "日本語",
+      "dir2",
+      "dir10",
+      "clash",
+      "alpha b",
+    ];
+    const files = [
+      "a.ts",
+      "A.ts",
+      "café.txt",
+      "cafe.txt",
+      "file2.ts",
+      "file10.ts",
+      "clash",
+      "README.md",
+    ];
+    const invalid = ["../bad", "/abs", "C:/x.ts", "a//b", "a/./b", ""];
+
+    const makePath = (): string => {
+      if (rand() < 0.08) return pick(invalid);
+      const depth = Math.floor(rand() * 4);
+      const parts: string[] = [];
+      for (let d = 0; d < depth; d += 1) parts.push(pick(segments));
+      parts.push(pick(files));
+      const sep = rand() < 0.15 ? "\\" : "/";
+      return parts.join(sep);
+    };
+
+    for (let trial = 0; trial < 40; trial += 1) {
+      const baseLen = Math.floor(rand() * 40);
+      const extraLen = Math.floor(rand() * 15);
+      const base = Array.from({ length: baseLen }, makePath);
+      const extra = Array.from({ length: extraLen }, makePath);
+      expectEquivalent(base, extra);
+    }
   });
 });
 

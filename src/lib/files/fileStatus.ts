@@ -4,7 +4,7 @@
  * centralized so the explorer pills and the live dashboard cannot drift.
  */
 
-import { ancestorsOf } from "./fileTree";
+import { ancestorsOf, type FileRow } from "./fileTree";
 import type { FileStatusScope } from "./fileQuery";
 
 import type { StatusLike } from "../repos/statusPoll";
@@ -144,6 +144,119 @@ export function dirtyAncestorCounts(statusPaths: readonly string[]): Map<string,
     }
   }
   return counts;
+}
+
+const EMPTY_EXTRA_PATHS: readonly string[] = [];
+
+/**
+ * Extracts status-only paths from a `statusPathKey` membership string that are
+ * absent from the cached repository listing set. Returns a shared empty array
+ * when nothing is missing so downstream overlays keep reference identity.
+ */
+export function extraPathsFromMembership(
+  statusMembership: string,
+  listedSet: ReadonlySet<string>,
+): readonly string[] {
+  if (!statusMembership) return EMPTY_EXTRA_PATHS;
+  const extra: string[] = [];
+  let prev = "";
+  for (const path of statusMembership.split("\n")) {
+    if (!path || path === prev || listedSet.has(path)) continue;
+    prev = path;
+    extra.push(path);
+  }
+  return extra.length === 0 ? EMPTY_EXTRA_PATHS : extra;
+}
+
+/**
+ * Partitions flat file rows into dirty and clean buckets and sorts only the
+ * dirty rows by `status_code.localeCompare`, avoiding O(N log N) comparisons
+ * across tens of thousands of clean files. Produces the exact same order as
+ * `[...fileRows].sort((a, b) => (statusMap.get(a.path)?.status_code || "zz").localeCompare(...))`.
+ */
+export function sortFileRowsByStatus(
+  fileRows: readonly FileRow[],
+  statusMap: ReadonlyMap<string, Pick<StatusLike, "status_code">>,
+): FileRow[] {
+  if (statusMap.size === 0) return fileRows.slice();
+  const dirtyBefore: FileRow[] = [];
+  const cleanOrTie: FileRow[] = [];
+  const dirtyAfter: FileRow[] = [];
+  for (const row of fileRows) {
+    const status = statusMap.get(row.path);
+    if (!status || !status.status_code) {
+      cleanOrTie.push(row);
+      continue;
+    }
+    const cmp = status.status_code.localeCompare("zz");
+    if (cmp < 0) dirtyBefore.push(row);
+    else if (cmp > 0) dirtyAfter.push(row);
+    else cleanOrTie.push(row);
+  }
+  if (dirtyBefore.length > 1) {
+    dirtyBefore.sort((a, b) =>
+      (statusMap.get(a.path)?.status_code || "zz").localeCompare(
+        statusMap.get(b.path)?.status_code || "zz",
+      ),
+    );
+  }
+  if (dirtyAfter.length > 1) {
+    dirtyAfter.sort((a, b) =>
+      (statusMap.get(a.path)?.status_code || "zz").localeCompare(
+        statusMap.get(b.path)?.status_code || "zz",
+      ),
+    );
+  }
+  if (dirtyBefore.length === 0 && dirtyAfter.length === 0) return cleanOrTie;
+  if (dirtyAfter.length === 0) return dirtyBefore.concat(cleanOrTie);
+  return dirtyBefore.concat(cleanOrTie, dirtyAfter);
+}
+
+/**
+ * Partitions flat file rows so only rows with non-zero churn are sorted
+ * descending by `additions + deletions`, preserving the existing relative
+ * order of all zero-churn / clean rows without sorting them.
+ */
+export function sortFileRowsByChurn(
+  fileRows: readonly FileRow[],
+  statusMap: ReadonlyMap<string, Pick<StatusLike, "additions" | "deletions">>,
+): FileRow[] {
+  if (statusMap.size === 0) return fileRows.slice();
+  const positive: FileRow[] = [];
+  const zero: FileRow[] = [];
+  const negative: FileRow[] = [];
+  for (const row of fileRows) {
+    const status = statusMap.get(row.path);
+    if (!status) {
+      zero.push(row);
+      continue;
+    }
+    const churn = (status.additions || 0) + (status.deletions || 0);
+    if (churn > 0) positive.push(row);
+    else if (churn < 0) negative.push(row);
+    else zero.push(row);
+  }
+  if (positive.length > 1) {
+    positive.sort((a, b) => {
+      const stA = statusMap.get(a.path);
+      const stB = statusMap.get(b.path);
+      const chA = (stA?.additions || 0) + (stA?.deletions || 0);
+      const chB = (stB?.additions || 0) + (stB?.deletions || 0);
+      return chB - chA;
+    });
+  }
+  if (negative.length > 1) {
+    negative.sort((a, b) => {
+      const stA = statusMap.get(a.path);
+      const stB = statusMap.get(b.path);
+      const chA = (stA?.additions || 0) + (stA?.deletions || 0);
+      const chB = (stB?.additions || 0) + (stB?.deletions || 0);
+      return chB - chA;
+    });
+  }
+  if (positive.length === 0 && negative.length === 0) return zero;
+  if (negative.length === 0) return positive.concat(zero);
+  return positive.concat(zero, negative);
 }
 
 export function mergeListedAndStatusPaths(
