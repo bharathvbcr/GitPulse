@@ -123,9 +123,12 @@ pub fn serve(repo: &str) -> Result<AppFacets, String> {
         // Background), so memory-pressure background shedding and the 48-token
         // background reserve do not starve MCP callers into fallback git scans.
         with_admission(Admission::Reactive, || {
-            serve_with(
+            let (observation, obs_age) = live_sessions::observe_within(APP_TTL);
+            serve_with_observer(
                 &reading,
-                &live_sessions::observe(),
+                &observation,
+                obs_age,
+                Some(&mut live_sessions::observe_fresh),
                 shared(),
                 APP_TTL,
                 budget,
@@ -443,9 +446,33 @@ fn unscanned(repo: String, reason: &str) -> AppFacets {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn serve_with(
     repo: &str,
     observation: &live_sessions::Observation,
+    memo: &CollisionMemo,
+    ttl: Duration,
+    budget: Duration,
+    refresh_budget: Duration,
+) -> AppFacets {
+    serve_with_observer(
+        repo,
+        observation,
+        Duration::ZERO,
+        None,
+        memo,
+        ttl,
+        budget,
+        refresh_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_with_observer(
+    repo: &str,
+    observation: &live_sessions::Observation,
+    obs_age: Duration,
+    refresh_observation: Option<&mut dyn FnMut() -> live_sessions::Observation>,
     memo: &CollisionMemo,
     ttl: Duration,
     budget: Duration,
@@ -455,6 +482,8 @@ fn serve_with(
     // A clock that began `ttl` ago: the status cell then hands over reads that
     // began within `ttl`, and nothing older. It ends `budget` after the ask.
     let floor = asked.checked_sub(ttl).unwrap_or(asked);
+    let mut obs_began = asked.checked_sub(obs_age).unwrap_or(floor);
+    let mut obs_from_cache = !obs_age.is_zero();
     let clock = ScanDeadline::after(floor, ttl + budget);
     let key = memo_key(repo);
     let (mut listing, mut list_age) = memo.listing(&key, repo);
@@ -500,53 +529,69 @@ fn serve_with(
 
     // A positive served from memory is read again where it was found before it
     // is believed. A party that was already read fresh for this ask needs no
-    // duplicate second read.
-    let parties: Vec<String> = positive_parties(&derived.collisions)
-        .into_iter()
+    // duplicate second read, while any positive still triggers an explicit
+    // fresh session scan when a refresher is supplied.
+    let all_positive_parties = positive_parties(&derived.collisions);
+    let parties: Vec<String> = all_positive_parties
+        .iter()
         .filter(|party| stamps.was_from_memory(party))
+        .cloned()
         .collect();
-    if !parties.is_empty() {
+    let should_refresh_obs = !all_positive_parties.is_empty() && refresh_observation.is_some();
+    if !parties.is_empty() || should_refresh_obs {
+        let fresh_obs = if should_refresh_obs {
+            let refreshed_at = Instant::now();
+            let obs = refresh_observation.map(|refresh_fn| refresh_fn());
+            obs_began = refreshed_at;
+            obs_from_cache = false;
+            obs
+        } else {
+            None
+        };
+        let active_observation = fresh_obs.as_ref().unwrap_or(observation);
         if let Ok(list) = &mut read.listed {
             let reread = Reread::new(Instant::now(), refresh_budget.min(clock.remaining()));
-            refresh(list, &parties, &reread.reading());
-            stamps.reread(&parties, reread.begun);
-            // The checkout `changes` describes was read before the re-read.
-            // When it is one of the positives its count is taken from the
-            // re-read, so the row's dirty count and `changes` are one moment;
-            // when the re-read did not complete, `changes` is not scanned,
-            // never the kept read.
-            if parties.iter().any(|party| super::same_path(party, repo)) {
-                let main_read = list
-                    .iter()
-                    .find(|info| super::same_path(&info.path, repo))
-                    .map(|info| &info.status_read);
-                read.changes = match main_read {
-                    Some(StatusRead::Read { .. }) => {
-                        match GitReader::get_status_summary_since(
-                            repo,
-                            Some(&reread.reading()),
-                            reread.begun,
-                        ) {
-                            Ok(files) => changes_from_status(&files, false),
-                            Err(error) => empty_changes(error.into_message()),
+            if !parties.is_empty() {
+                refresh(list, &parties, &reread.reading());
+                stamps.reread(&parties, reread.begun);
+                // The checkout `changes` describes was read before the re-read.
+                // When it is one of the positives its count is taken from the
+                // re-read, so the row's dirty count and `changes` are one moment;
+                // when the re-read did not complete, `changes` is not scanned,
+                // never the kept read.
+                if parties.iter().any(|party| super::same_path(party, repo)) {
+                    let main_read = list
+                        .iter()
+                        .find(|info| super::same_path(&info.path, repo))
+                        .map(|info| &info.status_read);
+                    read.changes = match main_read {
+                        Some(StatusRead::Read { .. }) => {
+                            match GitReader::get_status_summary_since(
+                                repo,
+                                Some(&reread.reading()),
+                                reread.begun,
+                            ) {
+                                Ok(files) => changes_from_status(&files, false),
+                                Err(error) => empty_changes(error.into_message()),
+                            }
                         }
-                    }
-                    // Refused (shed under load) or failed: say which. Calling
-                    // a 0 ms refusal "did not finish in time" sent the
-                    // diagnosis looking at budgets instead of the spawn gate.
-                    Some(StatusRead::Failed(error)) => empty_changes(format!(
-                        "the re-read of this checkout failed: {}",
-                        error.message()
-                    )),
-                    _ => empty_changes("the re-read of this checkout did not finish in time"),
-                };
-                stamps.changes = reread.begun;
+                        // Refused (shed under load) or failed: say which. Calling
+                        // a 0 ms refusal "did not finish in time" sent the
+                        // diagnosis looking at budgets instead of the spawn gate.
+                        Some(StatusRead::Failed(error)) => empty_changes(format!(
+                            "the re-read of this checkout failed: {}",
+                            error.message()
+                        )),
+                        _ => empty_changes("the re-read of this checkout did not finish in time"),
+                    };
+                    stamps.changes = reread.begun;
+                }
             }
             derived = derive_facets(
                 repo,
                 &reread.deriving(&clock),
                 MAX_SNAPSHOT_WORKTREES,
-                observation,
+                active_observation,
                 &read.listed,
                 read.deadline_expired,
             );
@@ -556,7 +601,12 @@ fn serve_with(
     // Taken here, with the facets just derived, from the stamps of the reads
     // they stand on: nothing a concurrent asker does to the cache afterwards
     // can lower it.
-    let age = stamps.oldest(Instant::now(), list_began, &read.listed);
+    let oldest_began = if obs_from_cache {
+        list_began.min(obs_began)
+    } else {
+        list_began
+    };
+    let age = stamps.oldest(Instant::now(), oldest_began, &read.listed);
 
     let mut not_scanned = Vec::new();
     let mut gap = |facet: &str, reason: &str| {

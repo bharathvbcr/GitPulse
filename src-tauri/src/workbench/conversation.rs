@@ -15,7 +15,10 @@
 use super::{query, terminal_command::is_canonical_uuid, WorkbenchError, WorkbenchState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// How many of Claude Code's per-project directories one answer will look in.
 /// One per checkout it has ever run in; a host past this is answered "could
@@ -276,6 +279,91 @@ fn read_agy_workspace_mapping(path: &Path) -> Result<AgyWorkspaceMapping, String
     serde_json::from_str::<AgyWorkspaceMapping>(&text).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AgyWorkspaceFileStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl AgyWorkspaceFileStamp {
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        Some(Self {
+            modified,
+            len: meta.len(),
+            #[cfg(unix)]
+            ino,
+        })
+    }
+}
+
+const MAX_AGY_WORKSPACE_CACHE_ENTRIES: usize = 4096;
+
+type CachedAgyWorkspace = Option<(AgyWorkspaceMapping, Option<u64>)>;
+
+static AGY_WORKSPACE_CACHE: OnceLock<
+    Mutex<HashMap<PathBuf, (AgyWorkspaceFileStamp, CachedAgyWorkspace)>>,
+> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static AGY_WORKSPACE_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_agy_workspace_mapping_cached(path: &Path) -> CachedAgyWorkspace {
+    let meta = std::fs::metadata(path).ok();
+    let stamp = meta.as_ref().and_then(AgyWorkspaceFileStamp::of);
+    let cache = AGY_WORKSPACE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(stamp) = stamp {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_stamp, cached)) = guard.get(path) {
+            if *cached_stamp == stamp {
+                return cached.clone();
+            }
+        }
+    }
+    #[cfg(test)]
+    AGY_WORKSPACE_PARSE_COUNT.with(|c| c.set(c.get() + 1));
+    let parsed = read_agy_workspace_mapping(path).ok().map(|mapping| {
+        let mtime_ms = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .or_else(|| std::fs::metadata(path).ok().and_then(|m| m.modified().ok()))
+            .and_then(system_time_ms);
+        (mapping, mtime_ms)
+    });
+    if let Some(stamp) = stamp {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_AGY_WORKSPACE_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (stamp, parsed.clone()));
+    }
+    parsed
+}
+
+fn prune_agy_workspace_cache_dir(dir: &Path, live_paths: &[PathBuf]) {
+    let Some(cache) = AGY_WORKSPACE_CACHE.get() else {
+        return;
+    };
+    let live: HashSet<&Path> = live_paths.iter().map(PathBuf::as_path).collect();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|path, _| path.parent() != Some(dir) || live.contains(path.as_path()));
+}
+
 /// Discovers active and hook-mapped Antigravity sessions using live
 /// [`antigravity_homes`] and [`waylode_config_dir`].
 pub(crate) fn discover_antigravity_sessions() -> AntigravityDiscoverySnapshot {
@@ -328,6 +416,7 @@ pub(crate) fn discover_antigravity_sessions_in(
                     ));
                     paths.truncate(MAX_MAPPING_ENTRIES);
                 }
+                prune_agy_workspace_cache_dir(&dir, &paths);
                 for path in paths {
                     let stem_sid = path
                         .file_stem()
@@ -335,7 +424,7 @@ pub(crate) fn discover_antigravity_sessions_in(
                         .map(str::trim)
                         .filter(|s| is_canonical_uuid(s))
                         .map(|s| s.to_ascii_lowercase());
-                    let Ok(mapping) = read_agy_workspace_mapping(&path) else {
+                    let Some((mapping, mtime_ms)) = read_agy_workspace_mapping_cached(&path) else {
                         continue;
                     };
                     let sid = if is_canonical_uuid(mapping.session_id.trim()) {
@@ -372,10 +461,6 @@ pub(crate) fn discover_antigravity_sessions_in(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let mtime_ms = std::fs::metadata(&path)
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(system_time_ms);
                     by_sid.insert(
                         sid.clone(),
                         DiscoveredAntigravitySession {
@@ -397,7 +482,9 @@ pub(crate) fn discover_antigravity_sessions_in(
                     );
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                prune_agy_workspace_cache_dir(&dir, &[]);
+            }
             Err(err) => out
                 .errors
                 .push(format!("cannot read {}: {err}", dir.display())),
@@ -1905,5 +1992,103 @@ mod tests {
 
         drop(ide_lock);
         drop(cli_lock);
+    }
+
+    #[test]
+    fn agy_workspace_cache_skips_unchanged_json_while_flock_stays_live() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let agy_home = sandbox.path().join("antigravity");
+        let waylode_cfg = sandbox.path().join("waylode-cfg");
+        let repo_a = sandbox.path().join("repo-a");
+        let repo_b = sandbox.path().join("repo-b");
+        std::fs::create_dir_all(agy_home.join("presence")).unwrap();
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let mapping_path = super::agy_workspace_mapping_path(&waylode_cfg, sid).unwrap();
+        std::fs::create_dir_all(mapping_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &mapping_path,
+            serde_json::json!({
+                "session_id": sid,
+                "workspacePaths": [repo_a.to_string_lossy()],
+                "cwd": repo_a.to_string_lossy(),
+                "surface": "ide"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let lock_path = agy_home.join("presence").join(format!("{sid}.lock"));
+        std::fs::write(&lock_path, b"").unwrap();
+        let homes = vec![agy_home];
+
+        // Cold read parses the workspace JSON once.
+        super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.set(0));
+        let first = super::discover_antigravity_sessions_in(&homes, Some(&waylode_cfg));
+        assert_eq!(super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.get()), 1);
+        assert_eq!(first.sessions.len(), 1);
+        assert!(!first.sessions[0].presence_locked);
+
+        // Second call with unchanged JSON performs 0 JSON parses.
+        super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.set(0));
+        let second = super::discover_antigravity_sessions_in(&homes, Some(&waylode_cfg));
+        assert_eq!(super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.get()), 0);
+        assert_eq!(second.sessions.len(), 1);
+
+        // Acquiring and releasing an advisory flock must be observed immediately
+        // without re-parsing the unchanged workspace JSON file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let lock_file = std::fs::File::open(&lock_path).unwrap();
+            let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(rc, 0);
+
+            super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.set(0));
+            let locked_snap = super::discover_antigravity_sessions_in(&homes, Some(&waylode_cfg));
+            assert_eq!(super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.get()), 0);
+            assert!(
+                locked_snap.sessions[0].presence_locked,
+                "live flock acquisition must be detected immediately"
+            );
+
+            drop(lock_file);
+            super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.set(0));
+            let unlocked_snap = super::discover_antigravity_sessions_in(&homes, Some(&waylode_cfg));
+            assert_eq!(super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.get()), 0);
+            assert!(
+                !unlocked_snap.sessions[0].presence_locked,
+                "live flock release must be detected immediately"
+            );
+        }
+
+        // Modifying the JSON triggers a targeted re-parse.
+        std::fs::write(
+            &mapping_path,
+            serde_json::json!({
+                "session_id": sid,
+                "workspacePaths": [repo_a.to_string_lossy(), repo_b.to_string_lossy()],
+                "cwd": repo_b.to_string_lossy(),
+                "surface": "ide"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.set(0));
+        let modified = super::discover_antigravity_sessions_in(&homes, Some(&waylode_cfg));
+        assert_eq!(super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.get()), 1);
+        assert_eq!(
+            modified.sessions[0].cwd.as_deref(),
+            Some(repo_b.to_string_lossy().as_ref())
+        );
+
+        // Deleting the JSON removes the session without re-parsing.
+        std::fs::remove_file(&mapping_path).unwrap();
+        super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.set(0));
+        let deleted = super::discover_antigravity_sessions_in(&homes, Some(&waylode_cfg));
+        assert_eq!(super::AGY_WORKSPACE_PARSE_COUNT.with(|c| c.get()), 0);
+        assert!(deleted.sessions.is_empty());
     }
 }

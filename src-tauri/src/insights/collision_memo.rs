@@ -235,11 +235,25 @@ impl CollisionMemo {
 
     /// The collision scan for an edit of `focus` in `repo_path`, with the
     /// symbol verdict for `focus` attached when it is contended.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn risk_for_path(
         &self,
         repo_path: &str,
         focus: &str,
         observation: &live_sessions::Observation,
+    ) -> MemoizedCollision {
+        self.risk_for_path_with_observer(repo_path, focus, observation, Duration::ZERO, None)
+    }
+
+    /// [`Self::risk_for_path`] with the age of `observation` and an optional
+    /// fresh-scan callback invoked during positive collision re-verification.
+    pub(crate) fn risk_for_path_with_observer(
+        &self,
+        repo_path: &str,
+        focus: &str,
+        observation: &live_sessions::Observation,
+        obs_age: Duration,
+        refresh_observation: Option<&mut dyn FnMut() -> live_sessions::Observation>,
     ) -> MemoizedCollision {
         let key = memo_key(repo_path);
         let oldest = AtomicU64::new(0);
@@ -255,18 +269,29 @@ impl CollisionMemo {
                 .0;
         }
 
-        // A positive is re-read where it was found before it is believed.
+        // A positive is re-read where it was found before it is believed, and
+        // any cached session observation is replaced by an explicit fresh scan.
         let contended: Vec<String> = risk
             .items
             .iter()
             .filter(|item| item.path == focus)
             .flat_map(|item| item.worktrees.iter().map(|party| party.path.clone()))
             .collect();
-        if !contended.is_empty() {
+        let has_positive = !contended.is_empty() || !risk.shared_worktrees.is_empty();
+        let mut effective_obs_age = obs_age;
+        if has_positive {
+            let fresh_obs = if let Some(refresh) = refresh_observation {
+                effective_obs_age = Duration::ZERO;
+                Some(refresh())
+            } else {
+                None
+            };
+            let active_obs = fresh_obs.as_ref().unwrap_or(observation);
             risk = self
-                .assemble(&key, repo_path, focus, observation, &oldest, &contended)
+                .assemble(&key, repo_path, focus, active_obs, &oldest, &contended)
                 .0;
         }
+        oldest.fetch_max(effective_obs_age.as_millis() as u64, Ordering::Relaxed);
 
         // The symbol verdict costs a DevMap open and two diffs per party. The
         // file-level positive above was just re-read, so what is kept here is
@@ -403,7 +428,15 @@ pub(super) fn shared() -> &'static CollisionMemo {
 /// is young enough. Only the running app calls this: a hook process has no
 /// memory between calls, so for it this would be the unmemoized scan.
 pub fn collision_for_path_memoized(repo_path: &str, path: &str) -> MemoizedCollision {
-    shared().risk_for_path(repo_path, path, &live_sessions::observe())
+    let memo = shared();
+    let (observation, obs_age) = live_sessions::observe_within(memo.ttl);
+    memo.risk_for_path_with_observer(
+        repo_path,
+        path,
+        &observation,
+        obs_age,
+        Some(&mut live_sessions::observe_fresh),
+    )
 }
 
 #[cfg(test)]
@@ -552,5 +585,114 @@ mod tests {
             assert_eq!(worker.join().unwrap(), Ok(1));
         }
         assert_eq!(fills.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn observation_age_is_reported_on_negative_and_refreshed_on_positive() {
+        let repo = crate::test_support::git_repo();
+        let wt_dir = repo
+            .path()
+            .parent()
+            .unwrap()
+            .join(format!("collision-memo-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wt_dir);
+        let add = std::process::Command::new("git")
+            .args([
+                "-C",
+                &repo.path().to_string_lossy(),
+                "worktree",
+                "add",
+                "-b",
+                "collision-memo-test-branch",
+                &wt_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("git worktree add");
+        assert!(
+            add.status.success(),
+            "worktree add failed: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(wt_dir.clone());
+
+        let memo = CollisionMemo::new(Duration::from_secs(30));
+        let observation = Vec::new();
+        let mut refreshes = 0usize;
+        let negative = memo.risk_for_path_with_observer(
+            &repo.path().to_string_lossy(),
+            "shared.txt",
+            &observation,
+            Duration::from_millis(850),
+            Some(&mut || {
+                refreshes += 1;
+                Vec::new()
+            }),
+        );
+        assert!(negative.risk.ok);
+        assert_eq!(
+            refreshes, 0,
+            "negative collision must not trigger a fresh session scan"
+        );
+        assert!(
+            negative.age_ms >= 850,
+            "negative collision age_ms must reflect observation age, got {}",
+            negative.age_ms
+        );
+
+        // Positive case: a fresh repo + linked worktree where both dirty `shared.txt`.
+        let pos_repo = crate::test_support::git_repo();
+        let pos_wt_dir = pos_repo
+            .path()
+            .parent()
+            .unwrap()
+            .join(format!("collision-memo-pos-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pos_wt_dir);
+        let pos_add = std::process::Command::new("git")
+            .args([
+                "-C",
+                &pos_repo.path().to_string_lossy(),
+                "worktree",
+                "add",
+                "-b",
+                "collision-memo-pos-branch",
+                &pos_wt_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("git worktree add");
+        assert!(
+            pos_add.status.success(),
+            "worktree add failed: {}",
+            String::from_utf8_lossy(&pos_add.stderr)
+        );
+        let _pos_cleanup = Cleanup(pos_wt_dir.clone());
+        std::fs::write(pos_repo.path().join("shared.txt"), "main edit\n").unwrap();
+        std::fs::write(pos_wt_dir.join("shared.txt"), "wt edit\n").unwrap();
+
+        let pos_memo = CollisionMemo::new(Duration::from_secs(30));
+        let positive = pos_memo.risk_for_path_with_observer(
+            &pos_repo.path().to_string_lossy(),
+            "shared.txt",
+            &observation,
+            Duration::from_millis(850),
+            Some(&mut || {
+                refreshes += 1;
+                Vec::new()
+            }),
+        );
+        assert!(positive.risk.ok);
+        assert!(
+            !positive.risk.items.is_empty(),
+            "contended file must report a collision"
+        );
+        assert_eq!(
+            refreshes, 1,
+            "positive collision re-verification must run a fresh session scan"
+        );
     }
 }

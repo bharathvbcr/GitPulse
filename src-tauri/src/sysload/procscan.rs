@@ -57,7 +57,8 @@ use super::{LEGACY_RUN_ID_ENV, RUN_ID_ENV};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// The environment variable every Waylode PTY child carries.
 pub(crate) const SESSION_ENV: &str = crate::alerts::bridge::SESSION_ENV;
@@ -584,12 +585,43 @@ fn descendants_of(root: i32, children: &HashMap<i32, Vec<i32>>) -> Vec<i32> {
 /// skipping [`is_tool_server`] and [`is_cargo_test_binary`] subtrees without
 /// counting or expanding them, and counting [`is_test_runner_command`] processes
 /// without expanding their children.
-fn work_repos_of(
+trait CwdAndHintArgv {
+    fn cwd(&self, pid: i32) -> Option<PathBuf>;
+    fn hint_argv(&mut self, pid: i32) -> Option<Vec<String>>;
+}
+
+struct FnCwdAndHintArgv<'a> {
+    cwd_of: &'a dyn Fn(i32) -> Option<PathBuf>,
+    argv_of: &'a mut dyn FnMut(i32) -> Option<Vec<String>>,
+}
+
+impl CwdAndHintArgv for FnCwdAndHintArgv<'_> {
+    fn cwd(&self, pid: i32) -> Option<PathBuf> {
+        (self.cwd_of)(pid)
+    }
+
+    fn hint_argv(&mut self, pid: i32) -> Option<Vec<String>> {
+        (self.argv_of)(pid)
+    }
+}
+
+struct SourceCwdAndHintArgv<'a>(&'a mut dyn ProcSource);
+
+impl CwdAndHintArgv for SourceCwdAndHintArgv<'_> {
+    fn cwd(&self, pid: i32) -> Option<PathBuf> {
+        self.0.cwd(pid)
+    }
+
+    fn hint_argv(&mut self, pid: i32) -> Option<Vec<String>> {
+        self.0.hint_argv(pid)
+    }
+}
+
+fn work_repos_of_with(
     pid: i32,
     children: &HashMap<i32, Vec<i32>>,
     stop_pids: &std::collections::HashSet<i32>,
-    cwd_of: &dyn Fn(i32) -> Option<PathBuf>,
-    argv_of: &mut dyn FnMut(i32) -> Option<Vec<String>>,
+    reader: &mut dyn CwdAndHintArgv,
 ) -> Vec<PathBuf> {
     let mut stats: HashMap<PathBuf, (usize, usize)> = HashMap::new();
     let mut order = 0usize;
@@ -610,7 +642,7 @@ fn work_repos_of(
                     continue;
                 }
                 visited += 1;
-                let Some(argv) = argv_of(child) else {
+                let Some(argv) = reader.hint_argv(child) else {
                     next.push(child);
                     continue;
                 };
@@ -622,7 +654,7 @@ fn work_repos_of(
                 child_roots.extend(
                     hint_paths(&argv)
                         .into_iter()
-                        .chain(cwd_of(child))
+                        .chain(reader.cwd(child))
                         .filter_map(|path| repo_root_of(&path)),
                 );
                 for root in child_roots {
@@ -654,6 +686,17 @@ fn work_repos_of(
     ranked.into_iter().map(|(path, _, _)| path).collect()
 }
 
+fn work_repos_of(
+    pid: i32,
+    children: &HashMap<i32, Vec<i32>>,
+    stop_pids: &std::collections::HashSet<i32>,
+    cwd_of: &dyn Fn(i32) -> Option<PathBuf>,
+    argv_of: &mut dyn FnMut(i32) -> Option<Vec<String>>,
+) -> Vec<PathBuf> {
+    let mut reader = FnCwdAndHintArgv { cwd_of, argv_of };
+    work_repos_of_with(pid, children, stop_pids, &mut reader)
+}
+
 /// The primary repository the work descendants of `pid` name, or `None` when
 /// no descendant yields repository evidence.
 #[allow(dead_code)]
@@ -674,12 +717,11 @@ fn work_repo_of(
 /// whose own directory is in no repository, which takes [`work_repo_of`] (and
 /// records every workspace root in `workspace_roots`). Reads arguments only,
 /// spawns nothing.
-fn session_cwds_and_roots(
+fn session_cwds_and_roots_with(
     rows: &[SessionRow],
     links: &HashMap<i32, ProcLink>,
     exclude_pid: Option<i32>,
-    cwd_of: &dyn Fn(i32) -> Option<PathBuf>,
-    argv_of: &mut dyn FnMut(i32) -> Option<Vec<String>>,
+    reader: &mut dyn CwdAndHintArgv,
 ) -> (HashMap<i32, Option<PathBuf>>, HashMap<i32, Vec<PathBuf>>) {
     let mut stop_pids: std::collections::HashSet<i32> = rows
         .iter()
@@ -693,7 +735,7 @@ fn session_cwds_and_roots(
     let mut cwds = HashMap::new();
     let mut workspace_roots = HashMap::new();
     for row in rows.iter().take(MAX_SESSIONS) {
-        let own = cwd_of(row.pid);
+        let own = reader.cwd(row.pid);
         let own_repo = own.as_deref().and_then(repo_root_of);
         let hinted = if row.ide_hosted && own_repo.is_none() {
             if children.is_empty() {
@@ -706,7 +748,7 @@ fn session_cwds_and_roots(
                     list.sort_unstable();
                 }
             }
-            let roots = work_repos_of(row.pid, &children, &stop_pids, cwd_of, argv_of);
+            let roots = work_repos_of_with(row.pid, &children, &stop_pids, reader);
             let primary = roots.first().cloned();
             if !roots.is_empty() {
                 workspace_roots.insert(row.pid, roots);
@@ -721,6 +763,18 @@ fn session_cwds_and_roots(
         cwds.insert(row.pid, hinted.or(own));
     }
     (cwds, workspace_roots)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn session_cwds_and_roots(
+    rows: &[SessionRow],
+    links: &HashMap<i32, ProcLink>,
+    exclude_pid: Option<i32>,
+    cwd_of: &dyn Fn(i32) -> Option<PathBuf>,
+    argv_of: &mut dyn FnMut(i32) -> Option<Vec<String>>,
+) -> (HashMap<i32, Option<PathBuf>>, HashMap<i32, Vec<PathBuf>>) {
+    let mut reader = FnCwdAndHintArgv { cwd_of, argv_of };
+    session_cwds_and_roots_with(rows, links, exclude_pid, &mut reader)
 }
 
 /// The nearest agent session above the process `pid` (parent `ppid`, started
@@ -985,6 +1039,16 @@ pub(crate) trait ProcSource: Send {
     fn reports_real_exe(&self) -> bool {
         false
     }
+    /// Bounded argv for repository-root hinting of IDE-hosted session
+    /// descendants. Default returns `None` (no hint arguments).
+    fn hint_argv(&mut self, _pid: i32) -> Option<Vec<String>> {
+        None
+    }
+    /// Fallback `(ppid, start_us)` for a process absent from the latest table
+    /// (for caller-ancestor resolution).
+    fn pid_ppid_start(&self, _pid: i32) -> Option<(i32, u64)> {
+        None
+    }
     /// Whether the sender can signal every process, and so whether the signal
     /// table must read the arguments of every process, not only its own.
     fn is_root(&self) -> bool {
@@ -1225,6 +1289,9 @@ pub struct Scanner {
     cpu_before: HashMap<(i32, u64), u64>,
     cpu_now: HashMap<(i32, u64), u64>,
     previous_us: Option<u64>,
+    /// Live-session scan with workspace roots derived from the same `facts`
+    /// table as the latest [`Scanner::scan`] pass.
+    last_session_scan: Option<Result<SessionScanWithRoots, String>>,
 }
 
 const UNSEEN: Option<u32> = None;
@@ -1244,6 +1311,7 @@ impl Scanner {
             cpu_before: HashMap::with_capacity(4096),
             cpu_now: HashMap::with_capacity(4096),
             previous_us: None,
+            last_session_scan: None,
         }
     }
 
@@ -1252,10 +1320,12 @@ impl Scanner {
         Self::new(Box::new(os::OsSource::new()))
     }
 
-    /// Reads the whole table once and attributes it.
+    /// Reads the whole table once and attributes it, also deriving the latest
+    /// [`SessionScanWithRoots`] from the same `facts` table.
     pub fn scan(&mut self, ctx: &ScanContext) -> ProcView {
         if let Err(error) = self.source.read(&mut self.facts) {
             self.previous_us = None;
+            self.last_session_scan = Some(Err(error.clone()));
             return ProcView::failed(error, ctx.governed);
         }
         let me_uid = self.source.me_uid();
@@ -1266,10 +1336,84 @@ impl Scanner {
         self.assign_trees();
         let sessions_at = self.assign_sessions(me_uid);
         let view = self.summarise(ctx, me_uid, &sessions_at);
+        self.last_session_scan = Some(self.derive_session_scan(ctx, me_uid));
         self.previous_us = Some(ctx.now_us);
         std::mem::swap(&mut self.written_before, &mut self.written_now);
         std::mem::swap(&mut self.cpu_before, &mut self.cpu_now);
         view
+    }
+
+    /// Takes the [`SessionScanWithRoots`] produced by the latest
+    /// [`Scanner::scan`] pass.
+    pub(crate) fn take_session_scan(&mut self) -> Option<Result<SessionScanWithRoots, String>> {
+        self.last_session_scan.take()
+    }
+
+    /// Reads the process table once through `self.source` (reusing its PID
+    /// buffers and identity cache) and derives [`SessionScanWithRoots`]
+    /// without computing host-load metrics.
+    pub(crate) fn scan_sessions_with_roots(
+        &mut self,
+        ctx: &ScanContext,
+    ) -> Result<SessionScanWithRoots, String> {
+        self.source.read(&mut self.facts)?;
+        let me_uid = self.source.me_uid();
+        let result = self.derive_session_scan(ctx, me_uid);
+        self.last_session_scan = Some(result.clone());
+        result
+    }
+
+    /// Derives [`SessionScanWithRoots`] from `self.facts`, querying `cwd` and
+    /// bounded descendant `hint_argv` only for classified agent PIDs.
+    fn derive_session_scan(
+        &mut self,
+        ctx: &ScanContext,
+        me_uid: u32,
+    ) -> Result<SessionScanWithRoots, String> {
+        let mut rows = Vec::new();
+        let mut links = HashMap::with_capacity(self.facts.len());
+        for f in &self.facts {
+            links.insert(
+                f.pid,
+                ProcLink {
+                    ppid: f.ppid,
+                    start_us: f.start_us,
+                },
+            );
+            if f.uid != me_uid {
+                continue;
+            }
+            if let Some(kind) = f.ident.kind {
+                rows.push(SessionRow {
+                    pid: f.pid,
+                    ppid: f.ppid,
+                    start_us: f.start_us,
+                    kind,
+                    ide_hosted: f.ident.ide_hosted,
+                    launch: f.ident.launch.clone(),
+                });
+            }
+        }
+        let exclude_pid = (ctx.me_pid > 0).then_some(ctx.me_pid);
+        let mut reader = SourceCwdAndHintArgv(&mut *self.source);
+        let (cwds, workspace_roots) =
+            session_cwds_and_roots_with(&rows, &links, exclude_pid, &mut reader);
+        let fallback = if ctx.me_pid > 0 && !links.contains_key(&ctx.me_pid) {
+            self.source.pid_ppid_start(ctx.me_pid)
+        } else {
+            None
+        };
+        let source = &*self.source;
+        assemble_scan_with_roots(
+            SessionTable {
+                rows,
+                links,
+                cwds,
+                workspace_roots,
+            },
+            |pid| source.cwd(pid),
+            (ctx.me_pid > 0).then_some((ctx.me_pid, fallback)),
+        )
     }
 
     fn parent_of(&self, i: usize) -> Option<usize> {
@@ -2964,6 +3108,7 @@ fn merge_child_roots(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn assemble_scan(
     table: SessionTable,
     cwd_of: impl FnMut(i32) -> Option<PathBuf>,
@@ -2973,6 +3118,7 @@ fn assemble_scan(
 }
 
 /// A failed table read stays an error. An empty `Ok` would mean no sessions.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sessions_from_read(
     read: Result<SessionTable, String>,
     cwd_of: impl FnMut(i32) -> Option<PathBuf>,
@@ -2990,19 +3136,57 @@ pub(crate) fn scan_from_read(
     assemble_scan(read?, cwd_of, Some((caller_pid, caller_link)))
 }
 
-/// Every agent session running now, for callers outside the sampler (the
-/// insights facet and `gitpulse-hook`).
-///
-/// A fresh process pays this once. It lists the table and reads arguments
-/// only for processes that could be agents, and it does not read footprints
-/// or disk writes. `Err` when the table could not be read or the session
-/// list is longer than [`MAX_SESSIONS`] — never an empty `Ok` for a scan
-/// that did not run.
-pub fn observe_sessions() -> Result<Vec<AgentSession>, String> {
+/// Shared on-demand scanner used when the desktop sampler is absent
+/// (`Role::NotSampling`), disabled, in `Role::Reader`, hibernated past the
+/// caller's `max_age`, or when a caller forces a fresh scan.
+static FALLBACK_SCANNER: OnceLock<Mutex<Scanner>> = OnceLock::new();
+
+/// Runs a fresh session scan using the persistent on-demand [`Scanner`],
+/// reusing its PID/argument buffers and PID-identity cache across calls.
+pub(crate) fn scan_sessions_with_roots_fresh() -> Result<SessionScanWithRoots, String> {
     if !os::SUPPORTED {
         return Err("this platform has no process scan".into());
     }
-    sessions_from_read(os::read_session_rows(), os::cwd)
+    let scanner = FALLBACK_SCANNER.get_or_init(|| Mutex::new(Scanner::os()));
+    let mut guard = scanner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.scan_sessions_with_roots(&ScanContext::here())
+}
+
+/// Returns the latest session scan with workspace roots and its age.
+///
+/// When `max_age` is `Some(bound)` with `bound > Duration::ZERO` and the
+/// running desktop sampler (`Role::Writer`, `enabled == true`) published a
+/// scan within `bound`, that snapshot is reused without another OS process
+/// scan. Otherwise, falls back to the persistent on-demand [`Scanner`] with
+/// age `Duration::ZERO`.
+pub(crate) fn observe_sessions_with_roots_within(
+    max_age: Option<Duration>,
+) -> (Result<SessionScanWithRoots, String>, Duration) {
+    if !os::SUPPORTED {
+        return (
+            Err("this platform has no process scan".into()),
+            Duration::ZERO,
+        );
+    }
+    if let Some(bound) = max_age.filter(|d| !d.is_zero()) {
+        if let Some((age, result)) = super::sampler::latest_session_scan(bound) {
+            return (result, age);
+        }
+    }
+    (scan_sessions_with_roots_fresh(), Duration::ZERO)
+}
+
+/// Every agent session running now, for callers outside the sampler (the
+/// insights facet and `gitpulse-hook`).
+///
+/// Reuses the desktop sampler's latest session scan when active and fresh,
+/// falling back to the persistent on-demand [`Scanner`] otherwise. `Err` when
+/// the table could not be read or the session list is longer than
+/// [`MAX_SESSIONS`] — never an empty `Ok` for a scan that did not run.
+pub fn observe_sessions() -> Result<Vec<AgentSession>, String> {
+    Ok(observe_sessions_with_roots()?.scan.sessions)
 }
 
 /// [`observe_sessions`] plus the nearest owning agent session above the
@@ -3014,21 +3198,7 @@ pub fn observe_sessions_with_caller() -> Result<SessionScan, String> {
 /// [`observe_sessions_with_caller`] plus all discovered workspace roots per
 /// kept IDE-hosted PID (for multi-workspace Antigravity IDE attribution).
 pub(crate) fn observe_sessions_with_roots() -> Result<SessionScanWithRoots, String> {
-    if !os::SUPPORTED {
-        return Err("this platform has no process scan".into());
-    }
-    let table = os::read_session_rows()?;
-    let self_pid = i32::try_from(std::process::id()).unwrap_or(-1);
-    let fallback = if self_pid > 0 && !table.links.contains_key(&self_pid) {
-        os::pid_ppid_start(self_pid)
-    } else {
-        None
-    };
-    assemble_scan_with_roots(
-        table,
-        os::cwd,
-        (self_pid > 0).then_some((self_pid, fallback)),
-    )
+    observe_sessions_with_roots_within(Some(Duration::from_millis(super::CADENCE_MS + 500))).0
 }
 
 /// The processes whose working directory is `dir` or inside it, other than
@@ -4534,6 +4704,14 @@ mod os {
             self.me
         }
 
+        fn hint_argv(&mut self, pid: i32) -> Option<Vec<String>> {
+            hint_argv_of(pid, &mut self.args)
+        }
+
+        fn pid_ppid_start(&self, pid: i32) -> Option<(i32, u64)> {
+            pid_ppid_start(pid)
+        }
+
         fn is_root(&self) -> bool {
             // SAFETY: `geteuid` has no preconditions and cannot fail.
             self.me == 0 || unsafe { libc::geteuid() } == 0
@@ -4608,6 +4786,7 @@ mod os {
 
     /// Classified agent processes only. `Err` when the pid list itself could
     /// not be read — never an empty list standing in for that failure.
+    #[allow(dead_code)]
     pub(super) fn read_session_rows() -> Result<super::SessionTable, String> {
         let mut pids = Vec::new();
         list_pids(&mut pids)?;
@@ -5152,6 +5331,14 @@ mod os {
             true
         }
 
+        fn hint_argv(&mut self, pid: i32) -> Option<Vec<String>> {
+            hint_argv_of(pid)
+        }
+
+        fn pid_ppid_start(&self, pid: i32) -> Option<(i32, u64)> {
+            pid_ppid_start(pid)
+        }
+
         fn is_root(&self) -> bool {
             // SAFETY: `geteuid` has no preconditions and cannot fail.
             self.me == 0 || unsafe { libc::geteuid() } == 0
@@ -5310,6 +5497,7 @@ mod os {
 
     /// Classified agent processes only. `Err` when the pid list itself could
     /// not be read — never an empty list standing in for that failure.
+    #[allow(dead_code)]
     pub(super) fn read_session_rows() -> Result<super::SessionTable, String> {
         let mut pids = Vec::new();
         list_pids(&mut pids)?;
@@ -5820,6 +6008,14 @@ mod os {
             UID_ME
         }
 
+        fn hint_argv(&mut self, pid: i32) -> Option<Vec<String>> {
+            hint_argv_of(pid)
+        }
+
+        fn pid_ppid_start(&self, pid: i32) -> Option<(i32, u64)> {
+            pid_ppid_start(pid)
+        }
+
         fn is_root(&self) -> bool {
             // An elevated process still reads no more of another user's than
             // `look` lets it: there is no root.
@@ -5891,6 +6087,7 @@ mod os {
 
     /// Classified agent processes only. `Err` when the process table itself
     /// could not be read: never an empty list standing in for that failure.
+    #[allow(dead_code)]
     pub(super) fn read_session_rows() -> Result<super::SessionTable, String> {
         let entries = snapshot()?;
         let mut rows = Vec::new();
@@ -6040,6 +6237,7 @@ mod os {
         None
     }
 
+    #[allow(dead_code)]
     pub(super) fn read_session_rows() -> Result<super::SessionTable, String> {
         Err("this platform has no process scan".into())
     }
@@ -10418,5 +10616,148 @@ pub(crate) mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn scanner_scan_derives_session_scan_with_roots_from_facts_and_bounds_cwd_queries() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        let repo_root = std::fs::canonicalize(repo.path()).unwrap();
+
+        struct CountingSource {
+            facts: Vec<ProcFacts>,
+            cwds: HashMap<i32, PathBuf>,
+            queried_cwds: Arc<Mutex<Vec<i32>>>,
+            fail: Arc<AtomicBool>,
+        }
+
+        impl ProcSource for CountingSource {
+            fn read(&mut self, out: &mut Vec<ProcFacts>) -> Result<(), String> {
+                if self.fail.load(Ordering::Acquire) {
+                    return Err("synthetic process table failure".into());
+                }
+                out.clear();
+                out.extend(self.facts.iter().cloned());
+                Ok(())
+            }
+
+            fn cwd(&self, pid: i32) -> Option<PathBuf> {
+                self.queried_cwds.lock().unwrap().push(pid);
+                self.cwds.get(&pid).cloned()
+            }
+
+            fn fd_path(&self, _pid: i32, _fd: i32) -> Reading<String> {
+                Reading::Unavailable(Why::Unsupported)
+            }
+
+            fn me_uid(&self) -> u32 {
+                ME
+            }
+        }
+
+        let queried_cwds = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let facts = vec![
+            ProcFacts {
+                pid: 50,
+                ppid: 1,
+                uid: ME,
+                start_us: 100,
+                ident: Arc::new(Identity::new(
+                    "zsh".into(),
+                    Some("/bin/zsh".into()),
+                    Vec::new(),
+                    None,
+                )),
+                footprint: Reading::Value(1024),
+                written: Reading::Value(0),
+                cpu_ns: Reading::Value(0),
+            },
+            ProcFacts {
+                pid: 100,
+                ppid: 50,
+                uid: ME,
+                start_us: 200,
+                ident: Arc::new(Identity::new(
+                    "claude".into(),
+                    Some("/usr/local/bin/claude".into()),
+                    vec!["claude".into()],
+                    None,
+                )),
+                footprint: Reading::Value(4096),
+                written: Reading::Value(0),
+                cpu_ns: Reading::Value(0),
+            },
+            ProcFacts {
+                pid: 200,
+                ppid: 100,
+                uid: ME,
+                start_us: 300,
+                ident: Arc::new(Identity::new(
+                    "waylode-mcp".into(),
+                    Some("/usr/local/bin/waylode-mcp".into()),
+                    Vec::new(),
+                    None,
+                )),
+                footprint: Reading::Value(2048),
+                written: Reading::Value(0),
+                cpu_ns: Reading::Value(0),
+            },
+        ];
+
+        let mut scanner = Scanner::new(Box::new(CountingSource {
+            facts,
+            cwds: HashMap::from([(100, repo_root.clone())]),
+            queried_cwds: Arc::clone(&queried_cwds),
+            fail: Arc::clone(&fail),
+        }));
+        let ctx = ScanContext {
+            me_pid: 200,
+            now_us: 1_000_000,
+            home: None,
+            governed: false,
+        };
+
+        let view = scanner.scan(&ctx);
+        assert!(view.ok);
+        let session_scan = scanner
+            .take_session_scan()
+            .expect("scan() must populate last_session_scan")
+            .expect("session scan should succeed");
+        assert_eq!(session_scan.scan.sessions.len(), 1);
+        assert_eq!(session_scan.scan.sessions[0].pid, 100);
+        assert_eq!(
+            session_scan.scan.caller,
+            Some(CallerIdentity {
+                pid: 100,
+                start_us: 200,
+            })
+        );
+        assert_eq!(
+            session_scan.workspace_roots.get(&100),
+            Some(&vec![repo_root.clone()])
+        );
+        assert!(
+            !queried_cwds.lock().unwrap().contains(&50),
+            "cwd must never be queried for non-agent host processes: {:?}",
+            queried_cwds.lock().unwrap()
+        );
+
+        // On-demand scan_sessions_with_roots reuses the same Scanner.
+        let direct = scanner
+            .scan_sessions_with_roots(&ctx)
+            .expect("direct scan should succeed");
+        assert_eq!(direct.scan.sessions.len(), 1);
+        assert_eq!(direct.scan.sessions[0].pid, 100);
+
+        // Read errors propagate fail-closed into take_session_scan().
+        fail.store(true, Ordering::Release);
+        let failed_view = scanner.scan(&ctx);
+        assert!(!failed_view.ok);
+        let failed_sessions = scanner
+            .take_session_scan()
+            .expect("failed scan must still publish Err");
+        assert!(failed_sessions.is_err());
     }
 }

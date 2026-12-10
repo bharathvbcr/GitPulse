@@ -504,6 +504,14 @@ impl ActivityHold {
 struct Shared {
     dir: PathBuf,
     status: Mutex<Option<HostLoadStatus>>,
+    /// Latest session scan captured by the sampler tick while this process is
+    /// an enabled `Role::Writer`. Cleared when disabled or in `Role::Reader`.
+    session_scan: Mutex<
+        Option<(
+            Instant,
+            Result<super::procscan::SessionScanWithRoots, String>,
+        )>,
+    >,
     /// Read once when the sampler starts; refreshed when the trace rotates.
     previous_boot: Mutex<Option<PreviousBoot>>,
     /// This sampler's governor. Only the app's is registered for the rest
@@ -541,6 +549,19 @@ impl StopHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// The latest session scan this sampler published, if no older than
+    /// `max_age`.
+    #[cfg(test)]
+    pub(crate) fn latest_session_scan(
+        &self,
+        max_age: Duration,
+    ) -> Option<(
+        Duration,
+        Result<super::procscan::SessionScanWithRoots, String>,
+    )> {
+        latest_session_scan_from(&self.shared, max_age)
     }
 }
 
@@ -590,6 +611,7 @@ pub fn start(options: SamplerOptions) -> Result<StopHandle, String> {
     let shared = Arc::new(Shared {
         dir: options.dir.clone(),
         status: Mutex::new(None),
+        session_scan: Mutex::new(None),
         previous_boot: Mutex::new(None),
         governor: Arc::new(Mutex::new(Governor::default())),
         stop: AtomicBool::new(false),
@@ -609,6 +631,41 @@ pub fn start(options: SamplerOptions) -> Result<StopHandle, String> {
         thread: Some(thread),
         probe: None,
     })
+}
+
+/// Returns `(age, result)` from the app sampler's latest session scan if it was
+/// captured within `max_age` while this process was an enabled `Role::Writer`.
+///
+/// Returns `None` when the sampler is not running (`Role::NotSampling`),
+/// disabled, in `Role::Reader`, has not yet completed a scan, or its latest
+/// scan is older than `max_age` (including when hibernated).
+pub(crate) fn latest_session_scan(
+    max_age: Duration,
+) -> Option<(
+    Duration,
+    Result<super::procscan::SessionScanWithRoots, String>,
+)> {
+    let shared = APP_SAMPLER.get()?;
+    latest_session_scan_from(shared, max_age)
+}
+
+fn latest_session_scan_from(
+    shared: &Shared,
+    max_age: Duration,
+) -> Option<(
+    Duration,
+    Result<super::procscan::SessionScanWithRoots, String>,
+)> {
+    let guard = shared
+        .session_scan
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (captured_at, scan) = guard.as_ref()?;
+    let age = captured_at.elapsed();
+    if age > max_age {
+        return None;
+    }
+    Some((age, scan.clone()))
 }
 
 /// Host load as this process can see it: the app's sampler's latest status,
@@ -969,7 +1026,15 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                 let mut snap = Snapshot::empty(Clock::now(), identity.clone(), enabled);
                 let mut procs = None;
                 if enabled {
+                    let scan_started = Instant::now();
                     let view = scanner.scan(&ScanContext::here());
+                    if let Some(session_scan) = scanner.take_session_scan() {
+                        *shared
+                            .session_scan
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some((scan_started, session_scan));
+                    }
                     #[cfg(test)]
                     fill(&mut snap, sensor.as_mut(), &mut trend, &view);
                     #[cfg(not(test))]
@@ -981,6 +1046,10 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                     snap.disk_fill_sustained = rates.sustained;
                     procs = Some(view);
                 } else {
+                    *shared
+                        .session_scan
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     // Off is not calm: the next run starts its probe delta,
                     // thrash count and free-space history from nothing rather
                     // than from samples hours old.
@@ -1038,6 +1107,10 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                 status
             }
             None => {
+                *shared
+                    .session_scan
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 let active_work = (options.active_work)(None);
                 hibernated_idle = hibernated_requested && !active_work && !awake_active;
                 let nap_allowed = hibernated_idle && last_governor_clear;
@@ -2698,5 +2771,60 @@ mod tests {
         );
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn real_sampler_publishes_session_scan_and_clears_when_disabled_or_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let enabled = Arc::new(AtomicBool::new(true));
+
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(80);
+        let enabled_read = enabled.clone();
+        options.enabled = Box::new(move || enabled_read.load(Ordering::Acquire));
+        options.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+
+        let sampler = start(options).unwrap();
+        let published = crate::test_support::wait_until(Duration::from_secs(20), || {
+            sampler
+                .latest_session_scan(Duration::from_secs(5))
+                .is_some_and(|(_, res)| res.is_ok())
+        });
+        assert!(
+            published,
+            "enabled writer sampler must publish SessionScanWithRoots"
+        );
+        // A zero max_age bound rejects any previously captured scan (simulating
+        // a hibernated snapshot exceeding the caller's max_age).
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(
+            sampler.latest_session_scan(Duration::ZERO).is_none(),
+            "expired max_age must return None instead of serving a stale snapshot"
+        );
+
+        // Disabling the sampler clears the published session scan.
+        enabled.store(false, Ordering::Release);
+        notify_wake();
+        let cleared = crate::test_support::wait_until(Duration::from_secs(20), || {
+            sampler
+                .status()
+                .and_then(|s| s.snapshot)
+                .is_some_and(|s| !s.enabled)
+                && sampler
+                    .latest_session_scan(Duration::from_secs(60))
+                    .is_none()
+        });
+        assert!(
+            cleared,
+            "disabled sampler must clear published session scan"
+        );
+
+        sampler.stop();
     }
 }

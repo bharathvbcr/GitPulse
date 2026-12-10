@@ -1020,3 +1020,61 @@ fn partial_app_facets_reuse_healthy_facets_and_scan_only_missing() {
     assert!(!expired.changes.ok, "{:?}", expired.changes);
     assert!(expired.deadline_expired);
 }
+
+#[test]
+fn observation_age_flows_into_age_ms_and_positive_triggers_fresh_observation() {
+    let clean_farm = farm(2, false);
+    let memo = CollisionMemo::new(MEMO_TTL);
+    let obs = crate::insights::live_sessions::Observation::new();
+    let mut refreshes = 0usize;
+    let budget = Duration::from_secs(30);
+    let negative = super::serve_with_observer(
+        &clean_farm.repo,
+        &obs,
+        Duration::from_millis(750),
+        Some(&mut || {
+            refreshes += 1;
+            crate::insights::live_sessions::Observation::new()
+        }),
+        &memo,
+        APP_TTL,
+        budget,
+        budget,
+    );
+    assert_eq!(
+        refreshes, 0,
+        "negative facets response must not trigger a fresh session scan"
+    );
+    assert!(
+        negative.age_ms >= 750,
+        "negative facets age_ms must include cached observation age, got {}",
+        negative.age_ms
+    );
+
+    let contended_farm = farm(2, true);
+    let positive_memo = CollisionMemo::new(MEMO_TTL);
+    let positive = super::serve_with_observer(
+        &contended_farm.repo,
+        &obs,
+        Duration::from_millis(750),
+        Some(&mut || {
+            refreshes += 1;
+            crate::insights::live_sessions::Observation::new()
+        }),
+        &positive_memo,
+        APP_TTL,
+        budget,
+        budget,
+    );
+    assert!(
+        positive
+            .collisions
+            .as_ref()
+            .is_some_and(|c| !c.items.is_empty()),
+        "contended farm must report a positive collision"
+    );
+    assert_eq!(
+        refreshes, 1,
+        "positive collision re-verification must run a fresh session scan"
+    );
+}

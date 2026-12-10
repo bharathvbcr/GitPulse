@@ -29,7 +29,8 @@ use crate::workbench::process_birth::{self, Liveness};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Registry entries one probe will read. Claude Code prunes its registry as
 /// sessions exit, so a real one holds tens of entries; past this the kind is
@@ -103,7 +104,7 @@ pub(crate) type Observation = Vec<KindObservation>;
 /// Only the fields read here are declared. The registry belongs to Claude
 /// Code, so an entry missing `pid` or `cwd` is unreadable — counted as
 /// unverified — rather than guessed at.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct ClaudeRegistryEntry {
     pid: u32,
     cwd: String,
@@ -178,11 +179,37 @@ fn fixture_observation(path: &Path) -> Observation {
     }
 }
 
+/// Default maximum age of a sampler session scan reused by [`observe`].
+/// Covers the 2-second sampler tick plus light scheduling jitter while never
+/// serving a hibernated 20-second snapshot.
+const DEFAULT_SCAN_MAX_AGE: Duration = Duration::from_millis(crate::sysload::CADENCE_MS + 500);
+
 /// Observes every agent kind on this machine.
 pub(crate) fn observe() -> Observation {
+    observe_within(DEFAULT_SCAN_MAX_AGE).0
+}
+
+/// Observes every agent kind on this machine, reusing the running desktop
+/// sampler's session scan when it is no older than `max_age`.
+///
+/// Returns `(observation, age)` where `age` is the elapsed time since the
+/// reused sampler scan began (`Duration::ZERO` when an on-demand fresh scan
+/// ran, a debug fixture was read, or the process-scan backend failed/is
+/// unsupported).
+pub(crate) fn observe_within(max_age: Duration) -> (Observation, Duration) {
+    observe_with_max_age(Some(max_age))
+}
+
+/// Observes every agent kind on this machine using an explicit fresh process
+/// scan, bypassing any cached sampler snapshot.
+pub(crate) fn observe_fresh() -> Observation {
+    observe_with_max_age(None).0
+}
+
+fn observe_with_max_age(max_age: Option<Duration>) -> (Observation, Duration) {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os(OBSERVATION_FIXTURE_ENV) {
-        return fixture_observation(Path::new(&path));
+        return (fixture_observation(Path::new(&path)), Duration::ZERO);
     }
     let configs = crate::workbench::conversation::claude_config_dirs();
     let registries: Vec<PathBuf> = configs
@@ -190,25 +217,35 @@ pub(crate) fn observe() -> Observation {
         .iter()
         .map(|dir| dir.join("sessions"))
         .collect();
-    match crate::sysload::procscan::observe_sessions_with_roots() {
+    let (scan_result, scan_age) =
+        crate::sysload::procscan::observe_sessions_with_roots_within(max_age);
+    match scan_result {
         Ok(scanned) => {
             let reg = read_claude_registry_snapshot(&registries, None);
             let agy_snap = crate::workbench::conversation::discover_antigravity_sessions();
-            from_scan_snapshot_with(
-                &scanned.scan.sessions,
-                scanned.scan.caller,
-                &reg,
-                &agy_snap,
-                &scanned.workspace_roots,
+            (
+                from_scan_snapshot_with(
+                    &scanned.scan.sessions,
+                    scanned.scan.caller,
+                    &reg,
+                    &agy_snap,
+                    &scanned.workspace_roots,
+                ),
+                scan_age,
             )
         }
         // A scan that exists and failed is a failed detector; falling back to
         // the registry would report its undercount as if it were the answer.
-        Err(error) if crate::sysload::procscan::SCAN_SUPPORTED => failed_scan(&error),
-        Err(_) => observe_registries(
-            &registries,
-            configs.error.as_deref(),
-            &process_birth::running_since,
+        Err(error) if crate::sysload::procscan::SCAN_SUPPORTED => {
+            (failed_scan(&error), Duration::ZERO)
+        }
+        Err(_) => (
+            observe_registries(
+                &registries,
+                configs.error.as_deref(),
+                &process_birth::running_since,
+            ),
+            Duration::ZERO,
         ),
     }
 }
@@ -535,9 +572,102 @@ fn failed_scan(error: &str) -> Observation {
         .collect()
 }
 
+#[derive(Clone)]
 struct ClaudeRegistryRecord {
     entry: ClaudeRegistryEntry,
     mtime_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RegistryFileStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl RegistryFileStamp {
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        Some(Self {
+            modified,
+            len: meta.len(),
+            #[cfg(unix)]
+            ino,
+        })
+    }
+}
+
+#[derive(Clone)]
+enum CachedClaudeEntry {
+    Valid(ClaudeRegistryRecord),
+    Corrupt,
+}
+
+const MAX_CLAUDE_REGISTRY_CACHE_ENTRIES: usize = 4096;
+
+static CLAUDE_REGISTRY_CACHE: OnceLock<
+    Mutex<HashMap<PathBuf, (RegistryFileStamp, CachedClaudeEntry)>>,
+> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static CLAUDE_REGISTRY_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_claude_entry_cached(path: &Path) -> CachedClaudeEntry {
+    let meta = std::fs::metadata(path).ok();
+    let stamp = meta.as_ref().and_then(RegistryFileStamp::of);
+    let cache = CLAUDE_REGISTRY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(stamp) = stamp {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_stamp, cached)) = guard.get(path) {
+            if *cached_stamp == stamp {
+                return cached.clone();
+            }
+        }
+    }
+    #[cfg(test)]
+    CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.set(c.get() + 1));
+    let parsed = match read_entry(path) {
+        Ok(entry) => {
+            let mtime_ms = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .or_else(|| std::fs::metadata(path).ok().and_then(|m| m.modified().ok()))
+                .and_then(system_time_ms);
+            CachedClaudeEntry::Valid(ClaudeRegistryRecord { entry, mtime_ms })
+        }
+        Err(_) => CachedClaudeEntry::Corrupt,
+    };
+    if let Some(stamp) = stamp {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_CLAUDE_REGISTRY_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (stamp, parsed.clone()));
+    }
+    parsed
+}
+
+fn prune_claude_registry_cache_dir(dir: &Path, live_paths: &[PathBuf]) {
+    let Some(cache) = CLAUDE_REGISTRY_CACHE.get() else {
+        return;
+    };
+    let live: HashSet<&Path> = live_paths.iter().map(PathBuf::as_path).collect();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|path, _| path.parent() != Some(dir) || live.contains(path.as_path()));
 }
 
 #[derive(Default)]
@@ -590,7 +720,10 @@ fn read_claude_registry_snapshot(
     for dir in dirs {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                prune_claude_registry_cache_dir(dir, &[]);
+                continue;
+            }
             Err(error) => {
                 out.errors
                     .push(format!("cannot read {}: {error}", dir.display()));
@@ -621,28 +754,19 @@ fn read_claude_registry_snapshot(
             ));
             paths.truncate(MAX_REGISTRY_ENTRIES);
         }
+        prune_claude_registry_cache_dir(dir, &paths);
         for path in paths {
-            match read_entry(&path) {
-                Ok(parsed) => {
-                    let mtime_ms = std::fs::metadata(&path)
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(system_time_ms);
+            match read_claude_entry_cached(&path) {
+                CachedClaudeEntry::Valid(record) => {
                     let replace = out
                         .entries
-                        .get(&parsed.pid)
-                        .is_none_or(|prev| parsed.started_at >= prev.entry.started_at);
+                        .get(&record.entry.pid)
+                        .is_none_or(|prev| record.entry.started_at >= prev.entry.started_at);
                     if replace {
-                        out.entries.insert(
-                            parsed.pid,
-                            ClaudeRegistryRecord {
-                                entry: parsed,
-                                mtime_ms,
-                            },
-                        );
+                        out.entries.insert(record.entry.pid, record);
                     }
                 }
-                Err(_) => {
+                CachedClaudeEntry::Corrupt => {
                     let parsed_pid = path
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -3787,5 +3911,117 @@ mod fixture_tests {
         let seen = fixture_observation(&path);
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(seen[0].ok && seen[0].kind == "manvi" && seen[0].unverified == vec![None]);
+    }
+
+    #[test]
+    fn claude_registry_snapshot_caches_unchanged_files_and_detects_changes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let work_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let p1 = sessions_dir.join("1001.json");
+        let p2 = sessions_dir.join("1002.json");
+        std::fs::write(
+            &p1,
+            serde_json::json!({
+                "pid": 1001,
+                "cwd": work_dir.to_string_lossy(),
+                "startedAt": 1_700_000_000_000u64,
+                "status": "idle"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &p2,
+            serde_json::json!({
+                "pid": 1002,
+                "cwd": work_dir.to_string_lossy(),
+                "startedAt": 1_700_000_000_000u64,
+                "status": "working"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let dirs = vec![sessions_dir.clone()];
+        super::CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.set(0));
+        let first = super::read_claude_registry_snapshot(&dirs, None);
+        assert_eq!(first.entries.len(), 2);
+        assert_eq!(
+            super::CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.get()),
+            2,
+            "cold read parses both files"
+        );
+
+        // Unchanged files skip JSON parsing completely.
+        super::CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.set(0));
+        let second = super::read_claude_registry_snapshot(&dirs, None);
+        assert_eq!(second.entries.len(), 2);
+        assert_eq!(
+            super::CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.get()),
+            0,
+            "unchanged files must be served from mtime+size cache"
+        );
+
+        // Creating a new file parses only the new file.
+        let p3 = sessions_dir.join("1003.json");
+        std::fs::write(
+            &p3,
+            serde_json::json!({
+                "pid": 1003,
+                "cwd": work_dir.to_string_lossy(),
+                "startedAt": 1_700_000_000_000u64,
+                "status": "running"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        super::CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.set(0));
+        let third = super::read_claude_registry_snapshot(&dirs, None);
+        assert_eq!(third.entries.len(), 3);
+        assert_eq!(
+            super::CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.get()),
+            1,
+            "only the newly created file should be parsed"
+        );
+
+        // Modifying one file (different size) parses only that file.
+        std::fs::write(
+            &p1,
+            serde_json::json!({
+                "pid": 1001,
+                "cwd": work_dir.to_string_lossy(),
+                "startedAt": 1_700_000_000_000u64,
+                "status": "busy_with_updated_task"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        super::CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.set(0));
+        let fourth = super::read_claude_registry_snapshot(&dirs, None);
+        assert_eq!(
+            fourth.entries.get(&1001).unwrap().entry.status,
+            "busy_with_updated_task"
+        );
+        assert_eq!(
+            super::CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.get()),
+            1,
+            "only the modified file should be re-parsed"
+        );
+
+        // Deleting a file removes it without re-parsing remaining files.
+        std::fs::remove_file(&p2).unwrap();
+        super::CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.set(0));
+        let fifth = super::read_claude_registry_snapshot(&dirs, None);
+        assert_eq!(fifth.entries.len(), 2);
+        assert!(!fifth.entries.contains_key(&1002));
+        assert_eq!(
+            super::CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.get()),
+            0,
+            "deleting a file must not re-parse unchanged siblings"
+        );
     }
 }
