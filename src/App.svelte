@@ -170,6 +170,7 @@
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
+  const loadWorkspaceImportModal = () => import("./lib/components/settings/WorkspaceImportModal.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
@@ -178,6 +179,7 @@
   import PromptModal from "./lib/components/PromptModal.svelte";
   import {
     FolderOpen,
+    FolderGit2,
     Download,
     Clock,
     Bug,
@@ -260,6 +262,7 @@
     });
   };
   let isBranchCleanupOpen = $state(false);
+  let isWorkspaceImportOpen = $state(false);
 
   // One latch per overlay: false until the first open, true forever after.
   // Unmounting on close would cut the exit transition and re-fetch nothing
@@ -271,6 +274,7 @@
   let shortcutsMounted = $state(false);
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
+  let workspaceImportMounted = $state(false);
   let setupWizardMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
@@ -280,6 +284,7 @@
   function openCloneDialog() { isCloneModalOpen = true; }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
+  function openWorkspaceImportDialog() { isWorkspaceImportOpen = true; }
 
   /** Arms the palette chunk and asks it to open once it is there. */
   function openCommandPalette() {
@@ -302,6 +307,7 @@
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
+    if (isWorkspaceImportOpen) workspaceImportMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
   });
   let dropActive = $state(false);
@@ -734,6 +740,7 @@
         isShortcutsOpen ||
         isDiagnosticsOpen ||
         isBranchCleanupOpen ||
+        isWorkspaceImportOpen ||
         get(setupWizard).open,
       onFlushBeforeHibernate: flushBeforeExit,
     });
@@ -1892,17 +1899,28 @@
           <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust & Svelte</p>
         </div>
 
-        <div class="w-full flex gap-3">
+        <div class="w-full flex flex-col gap-2.5">
+          <div class="w-full flex gap-3">
+            <button
+              onclick={() => repoStore.pickAndOpenRepo()}
+              class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
+            >
+              <FolderOpen size={15} />
+              <span>Open repository</span>
+            </button>
+            <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
+              <Download size={15} />
+              <span>Clone repository</span>
+            </button>
+          </div>
           <button
-            onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
+            type="button"
+            onclick={openWorkspaceImportDialog}
+            class="gp-btn w-full py-2.5! px-4!"
+            data-testid="welcome-import-workspace-btn"
           >
-            <FolderOpen size={15} />
-            <span>Open repository</span>
-          </button>
-          <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
-            <Download size={15} />
-            <span>Clone repository</span>
+            <FolderGit2 size={15} />
+            <span>Import workspace…</span>
           </button>
         </div>
 
@@ -2145,6 +2163,9 @@
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
+    {/if}
+    {#if workspaceImportMounted}
+      <LazyMount load={loadWorkspaceImportModal} name="The workspace importer" props={{ isOpen: isWorkspaceImportOpen, onClose: () => (isWorkspaceImportOpen = false) }} />
     {/if}
     <LeaderHud />
     <Tooltip />

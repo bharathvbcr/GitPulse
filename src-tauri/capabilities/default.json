@@ -487,6 +487,8 @@
     "allow-cmd-save-cloud-vms-config",
     "allow-cmd-custom-launchers-list",
     "allow-cmd-custom-launchers-save",
+    "allow-cmd-imported-mcp-servers-list",
+    "allow-cmd-imported-mcp-servers-save",
     "allow-cmd-best-of-n-list",
     "allow-cmd-best-of-n-start",
     "allow-cmd-best-of-n-promote",
@@ -496,6 +498,7 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
+    "allow-cmd-workspace-import-apply",
     "allow-cmd-export-diagnostics-bundle"
   ]
 }
