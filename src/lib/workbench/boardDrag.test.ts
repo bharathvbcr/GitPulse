@@ -6,6 +6,7 @@ import {
   insertIndexFromY,
   insertionNeighbors,
   insertionPosition,
+  insertionSlot,
   neighborStatus,
   parseColumnStatus,
   shouldCommitMove,
@@ -79,6 +80,38 @@ describe("insertionPosition", () => {
     expect(insertIndexFromY([10, 30, 50], 35)).toBe(2);
     expect(insertIndexFromY([10, 30, 50], 80)).toBe(3);
     expect(insertIndexFromY([], 0)).toBe(0);
+  });
+
+  it("resolves insertionSlot in a single pass across empty, single, same-column, negative, and cross-column drags", () => {
+    // Empty list
+    expect(insertionSlot([], "a", 0)).toEqual({ beforeId: null, atEnd: true });
+    expect(insertionSlot([], "a", 2)).toEqual({ beforeId: null, atEnd: true });
+    expect(insertionSlot([], "a", -1)).toEqual({ beforeId: null, atEnd: false });
+
+    // Single dragged card
+    expect(insertionSlot([{ id: "a" }], "a", 0)).toEqual({ beforeId: null, atEnd: true });
+    expect(insertionSlot([{ id: "a" }], "a", 1)).toEqual({ beforeId: null, atEnd: true });
+    expect(insertionSlot([{ id: "a" }], "a", -1)).toEqual({ beforeId: null, atEnd: false });
+
+    // Same-column drag (start, middle, end, past end, negative)
+    const items = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }];
+    expect(insertionSlot(items, "b", 0)).toEqual({ beforeId: "a", atEnd: false });
+    expect(insertionSlot(items, "b", 1)).toEqual({ beforeId: "c", atEnd: false });
+    expect(insertionSlot(items, "b", 2)).toEqual({ beforeId: "d", atEnd: false });
+    expect(insertionSlot(items, "b", 3)).toEqual({ beforeId: null, atEnd: true });
+    expect(insertionSlot(items, "b", 10)).toEqual({ beforeId: null, atEnd: true });
+    expect(insertionSlot(items, "b", -1)).toEqual({ beforeId: null, atEnd: false });
+
+    // Dragging first or last card
+    expect(insertionSlot(items, "a", 0)).toEqual({ beforeId: "b", atEnd: false });
+    expect(insertionSlot(items, "d", 2)).toEqual({ beforeId: "c", atEnd: false });
+    expect(insertionSlot(items, "d", 3)).toEqual({ beforeId: null, atEnd: true });
+
+    // Cross-column drag (draggedId not present in drawn)
+    expect(insertionSlot(items, "x", 0)).toEqual({ beforeId: "a", atEnd: false });
+    expect(insertionSlot(items, "x", 2)).toEqual({ beforeId: "c", atEnd: false });
+    expect(insertionSlot(items, "x", 4)).toEqual({ beforeId: null, atEnd: true });
+    expect(insertionSlot(items, "x", -1)).toEqual({ beforeId: null, atEnd: false });
   });
 
   it("commits a same-column drop only when the insert index actually moved", () => {
