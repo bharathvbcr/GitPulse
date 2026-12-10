@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
-import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
+import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, PUBLISH_UPLOAD_BUDGET_MS, UPLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
 const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
@@ -647,4 +647,31 @@ it("verifies per-leg installer names, macOS app bundle integrity, release waylod
   expect(verify).toContain("needs.prepare.result");
   expect(stateScript).toContain("verifyChecksumsMetadata(release)");
   expect(stateScript).toContain("verifyChecksumsManifest(");
+});
+
+it("delegates publish installer uploads to release-state.mjs publish after checking the draft and downloading artifacts", () => {
+  const publish = job("publish");
+  const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(publish)?.[1]);
+  expect(limit).toBe(20);
+  expect(publish).toContain("needs: [preflight, tests, prepare, release, macos-bundle]");
+  expect(writeGrants(publish)).toEqual(["contents: write"]);
+  expect(publish).not.toContain("bun install");
+  expect(publish).not.toContain('spawnSync("gh"');
+
+  const checkIndex = publish.indexOf("run: node scripts/release-state.mjs check");
+  const downloadIndex = publish.indexOf("- name: Download Built Installers");
+  const publishIndex = publish.indexOf("run: node scripts/release-state.mjs publish");
+  expect(checkIndex).toBeGreaterThan(-1);
+  expect(downloadIndex).toBeGreaterThan(checkIndex);
+  expect(publishIndex).toBeGreaterThan(downloadIndex);
+
+  const uploadStep = publish.slice(publish.lastIndexOf("      - name:", publishIndex), publishIndex);
+  expect(uploadStep).toContain("RELEASE_ASSETS_DIR: ${{ runner.temp }}/release-assets");
+
+  // Upload budget and per-upload timeout must fit comfortably inside publish's 20-minute limit.
+  const publishBudgetMinutes = PUBLISH_UPLOAD_BUDGET_MS / 60_000;
+  const perUploadMinutes = UPLOAD_TIMEOUT_MS / 60_000;
+  expect(perUploadMinutes).toBeGreaterThan(0);
+  expect(perUploadMinutes).toBeLessThanOrEqual(publishBudgetMinutes);
+  expect(limit - publishBudgetMinutes).toBeGreaterThanOrEqual(5);
 });

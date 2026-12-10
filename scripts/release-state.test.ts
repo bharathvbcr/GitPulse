@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { bundleSpecs, expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
-import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
+import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, MAX_UPLOAD_ATTEMPTS, MAX_WIPE_PASSES, parseChecksumsManifest, PUBLISH_UPLOAD_BUDGET_MS, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, UPLOAD_TIMEOUT_MS, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
 
 const commit = "a".repeat(40);
 const tag = "v1.2.3";
@@ -62,6 +62,7 @@ function fixture(change: {
   wipeResidualAssets?: unknown[][];
   corruptUpload?: boolean;
   flakyUploads?: number;
+  flakyStatus?: number;
   uploadStatus?: number;
 } = {}) {
   let release = change.release === undefined ? draft() : change.release;
@@ -123,17 +124,17 @@ function fixture(change: {
       if (change.uploadStatus) return respond({message: "upload error"}, change.uploadStatus);
       if (remainingUploadFailures > 0) {
         remainingUploadFailures -= 1;
-        // Simulate GitHub leaving a partial state="starter" asset with null digest after a 502.
+        // Simulate GitHub leaving a partial state="starter" asset with null digest after a transient upload failure.
         const assets = release && Array.isArray(release.assets) ? release.assets : [];
         release = {...release, assets: [...assets, {id: 1900 + assets.length, name, size: 0, state: "starter", digest: null}]};
-        return respond({message: "Bad Gateway"}, 502);
+        return respond({message: "Transient Upload Error"}, change.flakyStatus ?? 502);
       }
-      const payload = readFileSync(source, "utf8");
-      const hash = createHash("sha256").update(change.corruptUpload ? `${payload}!` : payload, "utf8").digest("hex");
+      const payload = readFileSync(source);
+      const hash = createHash("sha256").update(change.corruptUpload ? Buffer.concat([payload, Buffer.from("!")]) : payload).digest("hex");
       const assets = release && Array.isArray(release.assets) ? release.assets : [];
-      const asset = {id: 1000 + assets.length, name, size: Buffer.byteLength(payload), state: "uploaded", digest: `sha256:${hash}`};
+      const asset = {id: 1000 + assets.length, name, size: payload.length, state: "uploaded", digest: `sha256:${hash}`};
       release = {...release, assets: [...assets, asset]};
-      uploadedBytes.set(name, Buffer.from(payload, "utf8"));
+      uploadedBytes.set(name, payload);
       return respond(asset, 201);
     }
     if (args[3] === "POST") { release = {...draft(), ...JSON.parse(input ?? "{}")}; return change.uncertainPost ? {status: null, failed: true, stdout: ""} : respond(release, 201); }
@@ -1169,5 +1170,246 @@ describe.skipIf(process.platform === "win32")("finalize with the real download a
     } finally {
       process.env.PATH = prevPath;
     }
+  });
+});
+
+describe("publish stage", () => {
+  function stageInstallers(version = "1.2.3", overrides: Record<string, Buffer | null> = {}) {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-publish-assets-"));
+    scratch.push(dir);
+    for (const name of expectedInstallerNames(version)) {
+      if (Object.hasOwn(overrides, name) && overrides[name] === null) continue;
+      const bytes = overrides[name] ?? Buffer.from([0x00, 0xff, ...Buffer.from(`installer:${name}`)]);
+      writeFileSync(path.join(dir, name), bytes);
+    }
+    for (const [name, bytes] of Object.entries(overrides)) {
+      if (bytes !== null && !expectedInstallerNames(version).includes(name)) {
+        writeFileSync(path.join(dir, name), bytes);
+      }
+    }
+    return dir;
+  }
+
+  const uploads = (calls: string[][]) => calls.filter(call => String(call[5] ?? "").startsWith("https://uploads.github.com/"));
+
+  it("uploads every staged installer directly from disk with octet-stream content type and bounded timeout", () => {
+    const assetsDir = stageInstallers("1.2.3");
+    const emptyDraft = {...draft(), assets: []};
+    const {run, calls} = fixture({release: emptyDraft});
+    const seen: Array<{name: string; source: string; input: string | undefined; timeoutMs: number | undefined; contentType: string | undefined}> = [];
+    const spy: Runner = (program, args, input, timeoutMs) => {
+      if (String(args[4] ?? "").startsWith("https://uploads.github.com/")) {
+        const contentTypeIndex = args.indexOf("-H");
+        seen.push({
+          name: decodeURIComponent(args[4].split("?name=")[1]),
+          source: uploadBodyPath(args),
+          input,
+          timeoutMs,
+          contentType: contentTypeIndex >= 0 ? args[contentTypeIndex + 1] : undefined,
+        });
+      }
+      return run(program, args, input, timeoutMs);
+    };
+
+    const result = runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, spy);
+    expect(result).toEqual({release_id: "42", commit, tag, stage: "publish"});
+    const expected = expectedInstallerNames("1.2.3");
+    expect(seen.map(item => item.name)).toEqual(expected);
+    for (const item of seen) {
+      expect(item.source).toBe(path.join(assetsDir, item.name));
+      expect(item.input).toBeUndefined();
+      expect(item.contentType).toBe("Content-Type: application/octet-stream");
+      expect(item.timeoutMs).toBeGreaterThan(0);
+      expect(item.timeoutMs).toBeLessThanOrEqual(UPLOAD_TIMEOUT_MS);
+    }
+    expect(calls.some(call => call.includes("DELETE"))).toBe(false);
+  });
+
+  it("wipes prior uploaded installers, starter assets, and stale supplements on rerun before uploading", () => {
+    const assetsDir = stageInstallers("1.2.3");
+    const prior = {
+      ...draft(),
+      assets: [
+        {id: 11, name: "Waylode_1.2.3_x64-setup.exe", size: 10, state: "uploaded", digest: `sha256:${"b".repeat(64)}`},
+        {id: 12, name: "Waylode_1.2.3_amd64.deb", size: 0, state: "starter", digest: null},
+        {id: 13, name: supplementNames("1.2.3").checksums, size: 10, state: "uploaded", digest: `sha256:${"c".repeat(64)}`},
+      ],
+    };
+    const pass2Residual = [{id: 14, name: "Waylode_1.2.3_universal.dmg", size: 0, state: "starter", digest: null}];
+    const {run, calls} = fixture({release: prior, wipeResidualAssets: [pass2Residual]});
+
+    expect(runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, run).stage).toBe("publish");
+    const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
+    expect(deleted).toEqual([
+      "repos/owner/repo/releases/assets/11",
+      "repos/owner/repo/releases/assets/12",
+      "repos/owner/repo/releases/assets/13",
+      "repos/owner/repo/releases/assets/14",
+    ]);
+    expect(uploads(calls)).toHaveLength(expectedInstallerNames("1.2.3").length);
+  });
+
+  it("fails closed when pre-existing draft assets persist beyond MAX_WIPE_PASSES", () => {
+    const assetsDir = stageInstallers("1.2.3");
+    const persistent = [{id: 55, name: "Waylode_1.2.3_x64-setup.exe", size: 0, state: "starter", digest: null}];
+    const stuck = fixture({
+      release: {...draft(), assets: persistent},
+      wipeResidualAssets: Array.from({length: MAX_WIPE_PASSES}, () => persistent),
+    });
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, stuck.run))
+      .toThrow(/Draft still has installer assets after wipe/);
+    expect(uploads(stuck.calls)).toHaveLength(0);
+  });
+
+  it("validates staged installer filenames, types, and sizes before making any GitHub API call", () => {
+    const {run, calls} = fixture({release: {...draft(), assets: []}});
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42"}, run))
+      .toThrow(/RELEASE_ASSETS_DIR/);
+    expect(() => runReleaseStage({stage: "unknown", repo: "owner/repo", tag, commit, releaseId: "42"}, run))
+      .toThrow(/Expected prepare, check, publish, attest, finalize, or ready/);
+
+    const missingOne = stageInstallers("1.2.3", {"Waylode_1.2.3_amd64.deb": null});
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir: missingOne}, run))
+      .toThrow(/missing: Waylode_1\.2\.3_amd64\.deb/);
+
+    const extraFile = stageInstallers("1.2.3", {"stray.txt": Buffer.from("nope")});
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir: extraFile}, run))
+      .toThrow(/unexpected: stray\.txt/);
+
+    const emptyFile = stageInstallers("1.2.3", {"Waylode_1.2.3_amd64.deb": Buffer.alloc(0)});
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir: emptyFile}, run))
+      .toThrow(/size outside/);
+
+    expect(calls).toHaveLength(0);
+  });
+
+  it("rejects moved tags, published releases, or unexpected upload_url before mutating any asset", () => {
+    const assetsDir = stageInstallers("1.2.3");
+
+    const movedTag = fixture({remote: `${"b".repeat(40)}\trefs/tags/${tag}\n`});
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, movedTag.run))
+      .toThrow(/Remote release tag moved/);
+    expect(movedTag.calls.some(call => call[0] === "gh")).toBe(false);
+
+    const published = fixture({release: {...draft(), draft: false, published_at: "2026-10-01T00:00:00Z"}});
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, published.run))
+      .toThrow(/mutable unpublished draft/);
+    expect(published.calls.some(call => call.includes("DELETE") || call.includes("POST"))).toBe(false);
+
+    const wrongUrl = fixture({release: {...draft(), upload_url: "https://uploads.github.com/repos/owner/repo/releases/99/assets{?name,label}"}});
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, wrongUrl.run))
+      .toThrow(/Draft upload URL/);
+    expect(wrongUrl.calls.some(call => call.includes("DELETE") || call.includes("POST"))).toBe(false);
+  });
+
+  it.each([408, 429, 502])("retries transient HTTP %s upload errors after deleting partial starter assets", status => {
+    const assetsDir = stageInstallers("1.2.3");
+    const flaky = fixture({release: {...draft(), assets: []}, flakyUploads: 2, flakyStatus: status});
+    expect(runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, flaky.run).stage).toBe("publish");
+    expect(uploads(flaky.calls)).toHaveLength(expectedInstallerNames("1.2.3").length + 2);
+    expect(flaky.calls.filter(call => call.includes("DELETE"))).toHaveLength(2);
+  });
+
+  it("retries timed-out or signaled upload calls up to MAX_UPLOAD_ATTEMPTS and reports signal explicitly", () => {
+    const assetsDir = stageInstallers("1.2.3");
+    const {run, calls} = fixture({release: {...draft(), assets: []}});
+    const stalled: Runner = (program, args, input, timeoutMs) => {
+      if (!String(args[4] ?? "").startsWith("https://uploads.github.com/")) return run(program, args, input, timeoutMs);
+      calls.push([program, ...args]);
+      return {status: null, failed: true, stdout: "", signal: "SIGTERM", error: "spawnSync gh ETIMEDOUT"};
+    };
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, stalled))
+      .toThrow(/incomplete response \(signal SIGTERM, spawnSync gh ETIMEDOUT\)/);
+    expect(uploads(calls)).toHaveLength(MAX_UPLOAD_ATTEMPTS);
+  });
+
+  it("handles malformed JSON and non-zero exit codes cleanly without unchecked JSON.parse", () => {
+    const assetsDir = stageInstallers("1.2.3");
+    const {run, calls} = fixture({release: {...draft(), assets: []}});
+    const malformed: Runner = (program, args, input, timeoutMs) => {
+      if (!String(args[4] ?? "").startsWith("https://uploads.github.com/")) return run(program, args, input, timeoutMs);
+      calls.push([program, ...args]);
+      return {status: 0, failed: false, stdout: "HTTP/2.0 201 Created\r\nContent-Type: application/json\r\n\r\n{truncated"};
+    };
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, malformed))
+      .toThrow(/incomplete response \(malformed JSON\)/);
+    expect(uploads(calls)).toHaveLength(MAX_UPLOAD_ATTEMPTS);
+
+    const badExitCalls: string[][] = [];
+    const badExit: Runner = (program, args, input, timeoutMs) => {
+      if (!String(args[4] ?? "").startsWith("https://uploads.github.com/")) return run(program, args, input, timeoutMs);
+      badExitCalls.push([program, ...args]);
+      return {status: 1, failed: false, stdout: 'HTTP/2.0 201 Created\r\nContent-Type: application/json\r\n\r\n{"id":1}'};
+    };
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, badExit))
+      .toThrow(/HTTP 201 \(exit 1\)/);
+    expect(uploads(badExitCalls)).toHaveLength(1);
+  });
+
+  it.each([400, 403, 422])("fails fast on permanent HTTP %s upload error on attempt 1 without retrying", status => {
+    const assetsDir = stageInstallers("1.2.3");
+    const perm = fixture({release: {...draft(), assets: []}, uploadStatus: status});
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, perm.run))
+      .toThrow(new RegExp(`HTTP ${status}`));
+    expect(uploads(perm.calls)).toHaveLength(1);
+  });
+
+  it("enforces the overall publish upload budget on a fake clock and refuses by name when exhausted", () => {
+    const assetsDir = stageInstallers("1.2.3");
+    const {run} = fixture({release: {...draft(), assets: []}});
+    let clock = 0;
+    const timeouts: Array<number | undefined> = [];
+    const slow: Runner = (program, args, input, timeoutMs) => {
+      if (String(args[4] ?? "").startsWith("https://uploads.github.com/")) {
+        timeouts.push(timeoutMs);
+        clock += 100_000;
+      }
+      return run(program, args, input, timeoutMs);
+    };
+    expect(() => runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir,
+      now: () => clock, publishBudgetMs: 250_000,
+    }, slow)).toThrow(/publish upload budget exhausted after 3 of 12 installers/);
+    expect(timeouts).toEqual([UPLOAD_TIMEOUT_MS, UPLOAD_TIMEOUT_MS, 50_000]);
+  });
+
+  it("fails post-upload verification when GitHub's digest disagrees with local SHA-256 or the remote tag moved", () => {
+    const assetsDir = stageInstallers("1.2.3");
+    const corrupt = fixture({release: {...draft(), assets: []}, corruptUpload: true});
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, corrupt.run))
+      .toThrow(/does not match its local SHA-256/);
+
+    let lsRemoteCount = 0;
+    const {run} = fixture({release: {...draft(), assets: []}});
+    const movedMidUpload: Runner = (program, args, input, timeoutMs) => {
+      if (program === "git" && args[0] === "ls-remote") {
+        lsRemoteCount += 1;
+        if (lsRemoteCount > 1) return {status: 0, failed: false, stdout: `${"d".repeat(40)}\trefs/tags/${tag}\n`};
+      }
+      return run(program, args, input, timeoutMs);
+    };
+    expect(() => runReleaseStage({stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir}, movedMidUpload))
+      .toThrow(/Remote release tag moved/);
+  });
+
+  it("publishes the 10-installer beta set without RPMs for a beta tag", () => {
+    const betaTag = "v0.2.0-beta.1";
+    const assetsDir = stageInstallers("0.2.0-beta.1");
+    const betaDraft = {...draft(), tag_name: betaTag, name: `Waylode ${betaTag}`, prerelease: true, assets: []};
+    const {run, calls} = fixture({release: betaDraft, remote: `${commit}\trefs/tags/${betaTag}\n`});
+    expect(runReleaseStage({stage: "publish", repo: "owner/repo", tag: betaTag, commit, releaseId: "42", assetsDir}, run).stage).toBe("publish");
+    expect(uploads(calls)).toHaveLength(10);
+  });
+
+  it("enforces GH_PROMPT_DISABLED, GIT_TERMINAL_PROMPT, and custom timeout in runCommand", () => {
+    const envCheck = runCommand(process.execPath, ["-e", "process.stdout.write(JSON.stringify({gh: process.env.GH_PROMPT_DISABLED, git: process.env.GIT_TERMINAL_PROMPT}))"]);
+    expect(envCheck.failed).toBe(false);
+    expect(envCheck.status).toBe(0);
+    expect(JSON.parse(envCheck.stdout)).toEqual({gh: "1", git: "0"});
+
+    const timedOut = runCommand(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], undefined, 50);
+    expect(timedOut.failed).toBe(true);
+    expect(timedOut.signal || timedOut.error).toBeTruthy();
+    expect(PUBLISH_UPLOAD_BUDGET_MS).toBeGreaterThan(UPLOAD_TIMEOUT_MS);
   });
 });
