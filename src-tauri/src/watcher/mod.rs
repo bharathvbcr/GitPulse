@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 #[cfg(feature = "gui")]
 use tauri::{AppHandle, Emitter};
@@ -78,6 +78,12 @@ impl StopSignal {
 
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        Self::send_wake(crate::supervisor::lock_or_recover(&self.wake).as_ref());
+    }
+
+    /// Wakes a sleeping watch loop without stopping it (e.g. when an external
+    /// liveness probe observes that the repository's git directory is gone).
+    pub(crate) fn wake(&self) {
         Self::send_wake(crate::supervisor::lock_or_recover(&self.wake).as_ref());
     }
 
@@ -150,6 +156,141 @@ impl WatcherState {
             .collect();
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out
+    }
+
+    /// Checks whether the watched repository at `repo_path` still has its git
+    /// directory on disk. If the directory is gone, wakes that session's watch
+    /// loop so it confirms `WatchLoopExit::DeadRepo`, reaps its slot, and emits
+    /// `repo-gone`. Returns `true` if a dead session was woken.
+    pub fn check_liveness(&self, repo_path: &str) -> bool {
+        let keys = watch_lookup_keys(repo_path);
+        let lexical = lexical_normalizations(repo_path);
+        let targets: Vec<(PathBuf, Arc<StopSignal>)> = {
+            let guard = crate::supervisor::lock_or_recover(&self.sessions);
+            let mut matched = Vec::new();
+            for (key, session) in guard.iter() {
+                let is_match = keys.iter().any(|k| k == key)
+                    || lexical.iter().any(|candidate| {
+                        key == candidate || session.aliases.iter().any(|alias| alias == candidate)
+                    });
+                if is_match {
+                    if let Some(reg) = &session.registration {
+                        matched.push((reg.git_dir().to_path_buf(), session.stop.clone()));
+                    }
+                }
+            }
+            matched
+        };
+        let mut woken = false;
+        for (git_dir, stop) in targets {
+            if !git_dir.exists() {
+                stop.wake();
+                woken = true;
+            }
+        }
+        woken
+    }
+
+    /// Probes every active watch session's `git_dir` outside the sessions lock
+    /// and wakes any whose git directory has vanished. Returns the number of
+    /// dead sessions woken.
+    pub fn sweep_liveness(&self) -> usize {
+        let targets: Vec<(PathBuf, Arc<StopSignal>)> = {
+            let guard = crate::supervisor::lock_or_recover(&self.sessions);
+            guard
+                .values()
+                .filter_map(|session| {
+                    session
+                        .registration
+                        .as_ref()
+                        .map(|reg| (reg.git_dir().to_path_buf(), session.stop.clone()))
+                })
+                .collect()
+        };
+        let mut woken = 0;
+        for (git_dir, stop) in targets {
+            if !git_dir.exists() {
+                stop.wake();
+                woken += 1;
+            }
+        }
+        woken
+    }
+}
+
+/// How often the single shared liveness sweeper checks active watches while the
+/// main window is visible. When the window is hidden, the sweeper blocks with
+/// no timeout and wakes zero times.
+pub(crate) const LIVENESS_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+struct WindowVisibilityGate {
+    visible: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl WindowVisibilityGate {
+    fn new(visible: bool) -> Self {
+        Self {
+            visible: Mutex::new(visible),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn set(&self, visible: bool) {
+        let mut guard = crate::supervisor::lock_or_recover(&self.visible);
+        if *guard != visible {
+            *guard = visible;
+            self.changed.notify_all();
+        }
+    }
+}
+
+fn window_visibility_gate() -> &'static WindowVisibilityGate {
+    static GATE: OnceLock<WindowVisibilityGate> = OnceLock::new();
+    GATE.get_or_init(|| WindowVisibilityGate::new(true))
+}
+
+/// Records whether the main window is visible so the shared liveness sweeper
+/// sleeps without a timer while hidden and resumes its 5-minute cadence when
+/// shown.
+pub(crate) fn note_window_visible(visible: bool) {
+    window_visibility_gate().set(visible);
+}
+
+/// Spawns the single shared low-frequency liveness sweeper for `state`.
+/// Called once from app setup alongside `scan_watch::install`.
+pub fn install_liveness_sweeper(state: WatcherState) {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    if INSTALLED.set(()).is_err() {
+        return;
+    }
+    let started = crate::supervisor::spawn_once(
+        "gitpulse-liveness-sweep",
+        "watcher liveness sweep",
+        move || {
+            let gate = window_visibility_gate();
+            loop {
+                let mut guard = crate::supervisor::lock_or_recover(&gate.visible);
+                while !*guard {
+                    guard = gate
+                        .changed
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                let (next_guard, timeout) = gate
+                    .changed
+                    .wait_timeout(guard, LIVENESS_SWEEP_INTERVAL)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let still_visible = *next_guard;
+                drop(next_guard);
+                if timeout.timed_out() && still_visible {
+                    state.sweep_liveness();
+                }
+            }
+        },
+    );
+    if let Err(error) = started {
+        log::warn!(target: "watcher", "watcher liveness sweeper not started: {error}");
     }
 }
 
@@ -1153,14 +1294,8 @@ fn scan_is_due(
         && last_scan.is_none_or(|previous| now.saturating_duration_since(previous) >= SCAN_COALESCE)
 }
 
-/// How often a loop with nothing to do looks anyway. It is the bound on the
-/// two things no event announces: a repository that vanished without a
-/// filesystem event reaching us, and a backend that died. Everything else wakes
-/// the loop by sending to it.
-const IDLE_HEARTBEAT: Duration = Duration::from_secs(30);
 /// How soon a repository that has just been missed is looked for again, so
-/// that the loop's three consecutive misses take as long as they ever did
-/// rather than three heartbeats.
+/// that the loop's three consecutive misses take as long as they ever did.
 const DEAD_RECHECK: Duration = Duration::from_millis(200);
 
 /// When a failed ignore-rules query is next due for its retry, if one is.
@@ -1180,18 +1315,23 @@ struct WaitPlan {
     rules_retry_at: Option<Instant>,
 }
 
-/// How long the loop may sleep before something it owns is due.
+/// How long the loop may sleep before something it owns is due, or `None` when
+/// nothing is pending and the loop should block on the event channel with no
+/// timeout.
 ///
 /// The earliest of: the pending refresh becoming emittable (quiet for
 /// [`DEBOUNCE_QUIET`] or [`DEBOUNCE_MAX_WAIT`] old, but not before
 /// [`SCAN_COALESCE`] after the last scan, exactly [`scan_is_due`]'s rule), the
-/// ignore-rules retry, a repository that was just missed being looked at
-/// again, and [`IDLE_HEARTBEAT`]. An event or a stop ends the wait sooner by
+/// ignore-rules retry, and a repository that was just missed being looked at
+/// again. An event, callback teardown, or stop ends the wait sooner by
 /// arriving.
-fn next_wait(plan: &WaitPlan) -> Duration {
-    let mut wait = IDLE_HEARTBEAT;
+fn next_wait(plan: &WaitPlan) -> Option<Duration> {
+    let mut wait: Option<Duration> = None;
+    let mut consider = |candidate: Duration| {
+        wait = Some(wait.map_or(candidate, |current| current.min(candidate)));
+    };
     if plan.dead_misses > 0 {
-        wait = wait.min(DEAD_RECHECK);
+        consider(DEAD_RECHECK);
     }
     if plan.pending {
         let quiet_at = plan.last_event + DEBOUNCE_QUIET;
@@ -1201,10 +1341,10 @@ fn next_wait(plan: &WaitPlan) -> Duration {
         let due_at = plan
             .last_scan
             .map_or(emit_at, |scan| emit_at.max(scan + SCAN_COALESCE));
-        wait = wait.min(due_at.saturating_duration_since(plan.now));
+        consider(due_at.saturating_duration_since(plan.now));
     }
     if let Some(at) = plan.rules_retry_at {
-        wait = wait.min(at.saturating_duration_since(plan.now));
+        consider(at.saturating_duration_since(plan.now));
     }
     wait
 }
@@ -1244,11 +1384,12 @@ enum WatchLoopExit {
 /// with no sleeping. Monomorphised, so production pays nothing for the seam.
 trait LoopEnv {
     fn now(&self) -> Instant;
-    /// The next event, waiting at most `wait`.
+    /// The next event, waiting at most `wait`, or blocking indefinitely when
+    /// `wait` is `None`.
     fn recv(
         &self,
         watcher: &RepoFileWatcher,
-        wait: Duration,
+        wait: Option<Duration>,
     ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError>;
     /// An event already queued behind the one just received, without waiting.
     fn try_next(&self, watcher: &RepoFileWatcher) -> Option<Result<Event, notify::Error>>;
@@ -1263,9 +1404,15 @@ impl LoopEnv for RealLoopEnv {
     fn recv(
         &self,
         watcher: &RepoFileWatcher,
-        wait: Duration,
+        wait: Option<Duration>,
     ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError> {
-        watcher.receiver.recv_timeout(wait)
+        match wait {
+            Some(duration) => watcher.receiver.recv_timeout(duration),
+            None => watcher
+                .receiver
+                .recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+        }
     }
     fn try_next(&self, watcher: &RepoFileWatcher) -> Option<Result<Event, notify::Error>> {
         watcher.receiver.try_recv().ok()
@@ -1360,6 +1507,10 @@ where
     let mut dead_misses: u32 = 0;
     let mut exit = WatchLoopExit::Stopped;
     'outer: while !stop.is_stopped() {
+        if !watcher.backend_alive() {
+            exit = WatchLoopExit::EventStreamClosed;
+            break;
+        }
         if !git_dir.exists() {
             dead_misses += 1;
             if dead_misses >= DEAD_MISSES {
@@ -1410,6 +1561,11 @@ where
         match env.recv(watcher, wait) {
             // A stop wakes the loop with a path-less event; it is not a change.
             Ok(_) if stop.is_stopped() => break,
+            // Native callback teardown wakes the loop immediately via its drop guard.
+            Ok(_) if !watcher.backend_alive() => {
+                exit = WatchLoopExit::EventStreamClosed;
+                break;
+            }
             Ok(Ok(event)) => {
                 // Noise gate before any accumulation: a batch whose every
                 // path is git-internal churn must not open or extend the
@@ -1578,8 +1734,17 @@ pub struct RepoGonePayload {
     pub path: String,
 }
 
+/// Emitted once when a watched repository's watch loop exits unexpectedly
+/// (event stream closed or watch thread panicked). Its session slot has
+/// already been reaped; the frontend can re-establish the watch on demand.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WatchEndedPayload {
+    pub path: String,
+}
+
 /// Debounced git-directory watcher that emits `repo-changed` after writes
-/// settle, and `repo-gone` once if the repository disappears.
+/// settle, `repo-gone` once if the repository disappears, and `watch-ended` if
+/// the watch loop exits unexpectedly.
 ///
 /// Concurrent watches are keyed by canonical repository path. Re-watching an
 /// existing path is idempotent. Returns the canonical path used as the map key.
@@ -1591,7 +1756,8 @@ pub fn start_watch(
     scope: Option<WatchScope>,
 ) -> Result<String, CommandError> {
     let gone_app = app.clone();
-    start_watch_scoped(
+    let ended_app = app.clone();
+    start_watch_scoped_with_ended(
         state,
         repo_path,
         scope,
@@ -1603,6 +1769,11 @@ pub fn start_watch(
         move |payload| {
             if let Err(e) = gone_app.emit("repo-gone", &payload) {
                 log::warn!(target: "watcher", "repo-gone emit failed for {}: {e}", payload.path);
+            }
+        },
+        move |payload| {
+            if let Err(e) = ended_app.emit("watch-ended", &payload) {
+                log::warn!(target: "watcher", "watch-ended emit failed for {}: {e}", payload.path);
             }
         },
     )
@@ -1653,6 +1824,25 @@ pub(crate) fn start_watch_scoped<F, G>(
 where
     F: Fn(RepoChangedPayload) + Send + 'static,
     G: FnOnce(RepoGonePayload) + Send + 'static,
+{
+    start_watch_scoped_with_ended(state, repo_path, scope, on_change, on_gone, |_| {})
+}
+
+/// [`start_watch_scoped`] plus `on_ended`, called once when the watch loop
+/// exits unexpectedly (`WatchLoopExit::EventStreamClosed` or panic) so the
+/// frontend can repair the watch on demand without 60-second polling.
+pub(crate) fn start_watch_scoped_with_ended<F, G, H>(
+    state: &WatcherState,
+    repo_path: String,
+    scope: Option<WatchScope>,
+    on_change: F,
+    on_gone: G,
+    on_ended: H,
+) -> Result<String, CommandError>
+where
+    F: Fn(RepoChangedPayload) + Send + 'static,
+    G: FnOnce(RepoGonePayload) + Send + 'static,
+    H: FnOnce(WatchEndedPayload) + Send + 'static,
 {
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: validate repository");
@@ -1798,8 +1988,11 @@ where
                     log::warn!(
                         target: "watcher",
                         "watch event stream closed unexpectedly for {emit_path}; \
-                         UI refresh for this repo is dead until it is re-watched"
+                         emitting watch-ended so the UI can re-establish it"
                     );
+                    on_ended(WatchEndedPayload {
+                        path: emit_path.clone(),
+                    });
                 }
                 Err(panic) => {
                     crate::supervisor::note_stopped("file watcher", &*panic);
@@ -1816,6 +2009,9 @@ where
                             guard.remove(&emit_path);
                         }
                     }
+                    on_ended(WatchEndedPayload {
+                        path: emit_path.clone(),
+                    });
                 }
             }
             // Release the callback and native handles before acknowledging
@@ -5332,14 +5528,17 @@ mod tests {
         fn recv(
             &self,
             _watcher: &RepoFileWatcher,
-            wait: Duration,
+            wait: Option<Duration>,
         ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError> {
             self.calls.set(self.calls.get() + 1);
             assert!(
                 self.calls.get() < 10_000,
                 "the watch loop spun without time advancing"
             );
-            let limit = (self.elapsed.get() + wait).min(self.horizon);
+            let limit = match wait {
+                Some(duration) => (self.elapsed.get() + duration).min(self.horizon),
+                None => self.horizon,
+            };
             if let Some(event) = self.pop_due(limit) {
                 return Ok(Ok(event));
             }
@@ -5501,11 +5700,14 @@ mod tests {
         fn recv(
             &self,
             _watcher: &RepoFileWatcher,
-            wait: Duration,
+            wait: Option<Duration>,
         ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError> {
             self.calls.set(self.calls.get() + 1);
             assert!(self.calls.get() < 10_000, "the watch loop spun");
-            let limit = (self.elapsed.get() + wait).min(self.horizon);
+            let limit = match wait {
+                Some(duration) => (self.elapsed.get() + duration).min(self.horizon),
+                None => self.horizon,
+            };
             let due = self
                 .script
                 .borrow()
@@ -5727,9 +5929,12 @@ mod tests {
     }
 
     #[test]
-    fn adv_idle_loop_wakes_once_per_heartbeat() {
+    fn adv_idle_loop_never_wakes_on_a_timer() {
         let got = drive(&[], 100_000, Cfg::default());
-        assert_eq!(got.wakes, 3, "30 s, 60 s and 90 s");
+        assert_eq!(
+            got.wakes, 0,
+            "idle loop blocks without a periodic heartbeat"
+        );
         assert!(got.emits.is_empty());
     }
 
@@ -6001,6 +6206,109 @@ mod tests {
         assert!(!watcher.backend_alive());
     }
 
+    #[test]
+    fn idle_watcher_records_zero_timer_wakes_over_multi_minute_idle_period() {
+        let dir = TempDir::new().unwrap();
+        git_init(dir.path(), false);
+        let root = dir.path().canonicalize().unwrap();
+        let git_dir = root.join(".git");
+        let watcher = RepoFileWatcher::watch(&git_dir).unwrap();
+        let env = ScriptedEnv {
+            base: Instant::now(),
+            elapsed: std::cell::Cell::new(Duration::ZERO),
+            horizon: Duration::from_secs(10 * 60),
+            calls: std::cell::Cell::new(0),
+            script: std::cell::RefCell::new(std::collections::VecDeque::new()),
+        };
+        let timer_wakes = Arc::<std::sync::atomic::AtomicU64>::default();
+        let ctx = WatchLoopContext {
+            git_dir: git_dir.clone(),
+            internal_roots: vec![git_dir],
+            emit_path: root.to_string_lossy().into_owned(),
+            timer_wakes: Arc::clone(&timer_wakes),
+        };
+        let stop = StopSignal::new();
+        let exit = run_watch_loop_with(&env, &watcher, ctx, stop.clone(), None, stop, |_| {});
+        assert_eq!(exit, WatchLoopExit::EventStreamClosed);
+        assert_eq!(
+            timer_wakes.load(Ordering::Relaxed),
+            0,
+            "idle watch loop must record zero timer_wakes over 10 minutes"
+        );
+        assert_eq!(env.at(), Duration::from_secs(10 * 60));
+    }
+
+    #[test]
+    fn blocked_watch_loop_exits_immediately_when_backend_callback_drops() {
+        let dir = TempDir::new().unwrap();
+        git_init(dir.path(), false);
+        let root = dir.path().canonicalize().unwrap();
+        let git_dir = root.join(".git");
+        let watcher = RepoFileWatcher::watch(&git_dir).unwrap();
+        let registration = watcher.registration();
+        let stop = StopSignal::new();
+        stop.arm(watcher.waker());
+        let timer_wakes = Arc::<std::sync::atomic::AtomicU64>::default();
+        let ctx = WatchLoopContext {
+            git_dir: git_dir.clone(),
+            internal_roots: vec![git_dir],
+            emit_path: root.to_string_lossy().into_owned(),
+            timer_wakes: Arc::clone(&timer_wakes),
+        };
+        let (loop_stop, session_stop) = (stop.clone(), stop.clone());
+        let handle = thread::spawn(move || {
+            run_watch_loop(&watcher, ctx, loop_stop, None, session_stop, |_| {})
+        });
+
+        // Give the loop time to enter the indefinite recv() block.
+        thread::sleep(Duration::from_millis(80));
+        let dropped_at = Instant::now();
+        // Release the native backend callback without setting `stop`:
+        // CallbackLifeGuard::drop must immediately wake the blocked loop.
+        assert!(registration.shutdown());
+        let exit = handle.join().unwrap();
+        assert_eq!(exit, WatchLoopExit::EventStreamClosed);
+        assert!(
+            dropped_at.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
+            "loop took {:?} to exit after backend callback dropped",
+            dropped_at.elapsed()
+        );
+        assert_eq!(timer_wakes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn liveness_check_and_sweep_wake_a_dead_watched_repo() {
+        let dir = TempDir::new().unwrap();
+        git_init(dir.path(), false);
+        let root = dir.path().canonicalize().unwrap();
+        let state = WatcherState::default();
+        let (gone_tx, gone_rx) = std::sync::mpsc::channel();
+        let key = start_watch_observed(
+            &state,
+            root.to_string_lossy().into_owned(),
+            |_| {},
+            move |payload| {
+                let _ = gone_tx.send(payload);
+            },
+        )
+        .expect("start watch");
+
+        // While alive, neither check_liveness nor sweep_liveness wakes anything.
+        assert!(!state.check_liveness(&key));
+        assert_eq!(state.sweep_liveness(), 0);
+
+        // Delete the git directory and probe via check_liveness.
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        assert!(state.check_liveness(&key));
+
+        let payload = gone_rx
+            .recv_timeout(crate::test_support::coverage_relaxed(Duration::from_secs(
+                5,
+            )))
+            .expect("check_liveness must wake loop to emit repo-gone");
+        assert_eq!(payload.path, key);
+    }
+
     fn plan(now: Instant) -> WaitPlan {
         WaitPlan {
             now,
@@ -6014,8 +6322,8 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_loop_waits_for_its_heartbeat() {
-        assert_eq!(next_wait(&plan(Instant::now())), IDLE_HEARTBEAT);
+    fn an_idle_loop_blocks_without_a_timeout() {
+        assert_eq!(next_wait(&plan(Instant::now())), None);
     }
 
     #[test]
@@ -6023,7 +6331,7 @@ mod tests {
         let now = Instant::now();
         let mut p = plan(now);
         p.dead_misses = 1;
-        assert_eq!(next_wait(&p), DEAD_RECHECK);
+        assert_eq!(next_wait(&p), Some(DEAD_RECHECK));
     }
 
     #[test]
@@ -6032,14 +6340,17 @@ mod tests {
         let mut p = plan(now);
         p.pending = true;
         p.first_pending = Some(now);
-        assert_eq!(next_wait(&p), DEBOUNCE_QUIET);
+        assert_eq!(next_wait(&p), Some(DEBOUNCE_QUIET));
         p.last_event = now - Duration::from_millis(150);
-        assert_eq!(next_wait(&p), DEBOUNCE_QUIET - Duration::from_millis(150));
+        assert_eq!(
+            next_wait(&p),
+            Some(DEBOUNCE_QUIET - Duration::from_millis(150))
+        );
         // Quiet already: due now, not later.
         p.last_event = now - DEBOUNCE_QUIET;
-        assert_eq!(next_wait(&p), Duration::ZERO);
+        assert_eq!(next_wait(&p), Some(Duration::ZERO));
         p.last_event = now - DEBOUNCE_QUIET - Duration::from_secs(5);
-        assert_eq!(next_wait(&p), Duration::ZERO);
+        assert_eq!(next_wait(&p), Some(Duration::ZERO));
     }
 
     #[test]
@@ -6049,9 +6360,9 @@ mod tests {
         p.pending = true;
         p.last_event = now - Duration::from_millis(10);
         p.first_pending = Some(now - DEBOUNCE_MAX_WAIT + Duration::from_millis(100));
-        assert_eq!(next_wait(&p), Duration::from_millis(100));
+        assert_eq!(next_wait(&p), Some(Duration::from_millis(100)));
         p.first_pending = Some(now - DEBOUNCE_MAX_WAIT);
-        assert_eq!(next_wait(&p), Duration::ZERO);
+        assert_eq!(next_wait(&p), Some(Duration::ZERO));
     }
 
     /// Without this the loop would be told "due now" by the quiet rule and
@@ -6064,9 +6375,12 @@ mod tests {
         p.first_pending = Some(now - Duration::from_secs(1));
         p.last_event = now - DEBOUNCE_QUIET;
         p.last_scan = Some(now - Duration::from_millis(500));
-        assert_eq!(next_wait(&p), SCAN_COALESCE - Duration::from_millis(500));
+        assert_eq!(
+            next_wait(&p),
+            Some(SCAN_COALESCE - Duration::from_millis(500))
+        );
         p.last_scan = Some(now - SCAN_COALESCE);
-        assert_eq!(next_wait(&p), Duration::ZERO);
+        assert_eq!(next_wait(&p), Some(Duration::ZERO));
     }
 
     #[test]
@@ -6086,7 +6400,7 @@ mod tests {
             p.last_event = now - Duration::from_millis(quiet_for);
             p.first_pending = Some(now - Duration::from_millis(pending_for));
             p.last_scan = scanned_ago.map(|ms| now - Duration::from_millis(ms));
-            let wait = next_wait(&p);
+            let wait = next_wait(&p).expect("pending scan must have a deadline");
             let due =
                 |at: Instant| scan_is_due(true, p.last_event, p.first_pending, p.last_scan, at);
             assert!(
@@ -6107,11 +6421,11 @@ mod tests {
         let now = Instant::now();
         let mut p = plan(now);
         p.rules_retry_at = Some(now + Duration::from_secs(5));
-        assert_eq!(next_wait(&p), Duration::from_secs(5));
+        assert_eq!(next_wait(&p), Some(Duration::from_secs(5)));
         p.rules_retry_at = Some(now + Duration::from_secs(90));
-        assert_eq!(next_wait(&p), IDLE_HEARTBEAT);
+        assert_eq!(next_wait(&p), Some(Duration::from_secs(90)));
         p.rules_retry_at = Some(now - Duration::from_secs(1));
-        assert_eq!(next_wait(&p), Duration::ZERO);
+        assert_eq!(next_wait(&p), Some(Duration::ZERO));
     }
 
     #[test]
@@ -6123,7 +6437,7 @@ mod tests {
         p.first_pending = Some(now);
         p.last_event = now - Duration::from_millis(350);
         p.rules_retry_at = Some(now + Duration::from_secs(1));
-        assert_eq!(next_wait(&p), Duration::from_millis(50));
+        assert_eq!(next_wait(&p), Some(Duration::from_millis(50)));
     }
 
     #[test]
@@ -7060,12 +7374,15 @@ mod tests {
             fn recv(
                 &self,
                 _watcher: &RepoFileWatcher,
-                wait: Duration,
+                wait: Option<Duration>,
             ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError>
             {
                 if !self.sent.replace(true) {
                     return Ok(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
                 }
+                let Some(wait) = wait else {
+                    return Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+                };
                 let next = self.elapsed.get() + wait;
                 self.elapsed.set(next);
                 if next >= Duration::from_millis(2_000) {
