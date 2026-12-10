@@ -16,7 +16,7 @@
  * - Unknown line types are skipped, never an error.
  */
 import { parsePatch } from "./changes";
-import { MAVI_MODES } from "./client";
+import { MAVI_MODES, type MaviModeId } from "./client";
 import type {
   AssistantItem,
   BackgroundTask,
@@ -486,6 +486,41 @@ function onUser(state: ThreadState, line: Json): void {
   }
 }
 
+/** Maps Claude Code's wire mode names in `permission_suggestions` to Mavi mode ids. */
+const SUGGESTED_MODE_MAP: Readonly<Record<string, MaviModeId>> = {
+  plan: "inspect",
+  inspect: "inspect",
+  default: "ask",
+  ask: "ask",
+  acceptEdits: "edit",
+  edit: "edit",
+  auto: "auto_review",
+  auto_review: "auto_review",
+  dontAsk: "preapproved",
+  preapproved: "preapproved",
+  bypassPermissions: "bypass",
+  bypass: "bypass",
+};
+
+/**
+ * Extracts read-only `setMode` hints from a `can_use_tool` request's
+ * `permission_suggestions`. Other suggestion kinds (such as `addRules`) and
+ * malformed entries are ignored; filtering against thread placement happens at
+ * the UI boundary via `maviModesFor(remote)`.
+ */
+function parseSuggestedModes(raw: unknown): MaviModeId[] {
+  const out: MaviModeId[] = [];
+  for (const entry of arr(raw)) {
+    const suggestion = obj(entry);
+    if (!suggestion || suggestion.type !== "setMode") continue;
+    const rawMode = str(suggestion.mode);
+    if (!rawMode) continue;
+    const mapped = SUGGESTED_MODE_MAP[rawMode];
+    if (mapped && !out.includes(mapped)) out.push(mapped);
+  }
+  return out;
+}
+
 function onControlRequest(state: ThreadState, line: Json): void {
   const request = obj(line.request);
   const requestId = str(line.request_id);
@@ -501,6 +536,7 @@ function onControlRequest(state: ThreadState, line: Json): void {
   const ruleId = str(request.rule_id) ?? str(request.ruleId);
   const severity = str(request.severity);
   const requestedAtMs = num(request.requested_at_ms) ?? num(request.requestedAtMs) ?? state.lineAt;
+  const suggestedModes = parseSuggestedModes(request.permission_suggestions);
   tool.approval = {
     requestId,
     state: "open",
@@ -509,6 +545,7 @@ function onControlRequest(state: ThreadState, line: Json): void {
     ...(ruleId ? { ruleId } : {}),
     ...(severity ? { severity } : {}),
     ...(requestedAtMs !== null ? { requestedAtMs } : {}),
+    ...(suggestedModes.length > 0 ? { suggestedModes } : {}),
   };
 }
 
