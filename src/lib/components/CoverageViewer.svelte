@@ -94,8 +94,20 @@
   import ScrollCue from "./ScrollCue.svelte";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
-  import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
-  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import CoverageAgentPrompt, { type CoverageAgentScope } from "./CoverageAgentPrompt.svelte";
+  import {
+    buildChangedPathSet,
+    coverageScanReasons,
+    coverageScanStatus,
+    filterCoverageFiles,
+    mergeWorkingTreeCoverageFiles,
+    missedLineBlocks,
+    moveMissedBlock,
+    type CoverageFilter,
+    type CoverageSort,
+    type GitCoverageBadge,
+  } from "../coverage/explorer";
+  import type { CoverageAgentChangedFile } from "../coverage/report";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
@@ -124,7 +136,7 @@
   let fileScrollTop = $state(0);
   let sourceScrollTop = $state(0);
   let activeMissed = $state<number | null>(null);
-  let selectedScope = $state(false);
+  let agentScope = $state<CoverageAgentScope>("repo");
   let coverageRoot = $state<HTMLDivElement>();
   let languageStrip = $state<HTMLDivElement>();
   /** The report files list in the aside opens on LIST_PREVIEW_ROWS and resets per repository. */
@@ -136,13 +148,45 @@
     void artifactsRepo;
     artifactsExpanded = false;
   });
-  const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
-  const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
-  const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
+  const repoStatuses = $derived($repoStore.statuses);
+  const changedPathSet = $derived.by(() => buildChangedPathSet(repoStatuses));
+  const mergedFiles = $derived.by(() => mergeWorkingTreeCoverageFiles(report?.files ?? [], repoStatuses));
+  const changedFiles = $derived.by<CoverageAgentChangedFile[]>(() =>
+    mergedFiles
+      .filter((file): file is typeof file & { gitBadge: GitCoverageBadge } => file.gitBadge !== undefined)
+      .map((file) => ({
+        path: file.path,
+        language: file.language,
+        lines_found: file.lines_found,
+        lines_hit: file.lines_hit,
+        percentage: file.percentage,
+        gitBadge: file.gitBadge,
+      })),
+  );
+  const unmeasuredWorkingTreeCount = $derived.by(
+    () => mergedFiles.filter((file) => file.unmeasuredWorkingTree).length,
+  );
+  const visibleFiles = $derived.by(() =>
+    filterCoverageFiles(mergedFiles, fileQuery, languageFilter, coverageFilter, fileSort, changedPathSet),
+  );
+  const filterLanguages = $derived.by(() => [...new Set(mergedFiles.map(file => file.language))].sort());
+  const selectedFile = $derived.by(() => mergedFiles.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
   const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
   const selectedVisible = $derived(visibleFiles.some(file => file.path === selectedFile?.path));
+
+  function gitBadgeClass(badge: GitCoverageBadge): string {
+    if (badge === "A") return "bg-ok/15 text-ok";
+    if (badge === "?") return "bg-info/15 text-info";
+    return "bg-warn/15 text-warn";
+  }
+
+  function gitBadgeTitle(badge: GitCoverageBadge): string {
+    if (badge === "A") return "Added in Git";
+    if (badge === "?") return "Untracked in Git";
+    return "Modified in Git";
+  }
 
   $effect(() => {
     void visibleFiles;
@@ -151,7 +195,7 @@
     });
   });
   $effect(() => {
-    if (!selectedFile) untrack(() => { selectedScope = false; });
+    if (!selectedFile && agentScope === "file") untrack(() => { agentScope = "repo"; });
   });
 
   function clearFileFilters() {
@@ -206,7 +250,10 @@
     // recorded form must not be reset to files[0].
     const wanted = selectedPath;
     const retained =
-      wanted !== null && next.files.some((f) => f.path.toLowerCase() === wanted.toLowerCase());
+      wanted !== null &&
+      mergeWorkingTreeCoverageFiles(next.files, repoStatuses).some(
+        (f) => f.path.toLowerCase() === wanted.toLowerCase(),
+      );
     if (!retained) {
       const first = next.files[0]?.path ?? null;
       selectedPath = first;
@@ -427,6 +474,7 @@
    * repeat it.
    */
   let noCoverageFiles = $derived(((report as CoverageReport | null)?.files.length ?? -1) === 0);
+  let showEmptyCoverageGuidance = $derived(noCoverageFiles && !selectedPath);
   let stripFamilies = $derived(noCoverageFiles ? [] : unfoundViews);
   /** The family whose pipeline is running, so only its button says "Running…". */
   let activeFamily = $state<string | null>(null);
@@ -1280,7 +1328,7 @@
     return untrack(() => {
       clearFileFilters();
       fileSort = "missed";
-      selectedScope = false;
+      agentScope = "repo";
       lastScanAt = null;
       if (!repo) {
         scanInflight?.cancel();
@@ -1836,7 +1884,7 @@
        measurement down the page. -->
   {#key $repoStore.currentPath}
     <CoverageAgentPrompt repoPath={$repoStore.currentPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null}
-      onRescan={rescan} scanning={isScanning} bind:selectedScope
+      onRescan={rescan} scanning={isScanning} bind:agentScope {changedFiles}
       focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined} />
   {/key}
 
@@ -1844,7 +1892,7 @@
     <div class="gp-float-card w-72 max-w-[40%] min-w-40 shrink-0 flex flex-col p-1.5 min-h-0" data-coverage-file-card>
       {#if isScanning && !report}
         <div class="flex-1 flex items-center justify-center text-textMuted font-sans">Scanning coverage…</div>
-      {:else if report && report.files.length > 0}
+      {:else if report && mergedFiles.length > 0}
         <!-- The app's own field and select chrome (`gp-field` / `gp-select`),
              which ~20 other panels already wear. These four controls were the
              only square-cornered system widgets in the window, which is most
@@ -1856,14 +1904,22 @@
               <option value="">All languages</option>{#each filterLanguages as language}<option value={language}>{language}</option>{/each}
             </select>
             <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
-              <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
+              <option value="all">All files</option><option value="changed">Changed in Git</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
             </select>
           </div>
           <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
             <option value="missed">Sort: most missed lines</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
           </select>
           <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
-            <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
+            <span role="status">
+              {#if coverageFilter === "changed"}
+                Showing {visibleFiles.length} of {changedFiles.length} changed {changedFiles.length === 1 ? "file" : "files"}{report.truncated ? " · partial scan" : ""}
+              {:else if unmeasuredWorkingTreeCount > 0}
+                Showing {visibleFiles.length} of {mergedFiles.length} files ({report.files.length} scanned, {unmeasuredWorkingTreeCount} unmeasured){report.truncated ? " · partial scan" : ""}
+              {:else}
+                Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}
+              {/if}
+            </span>
             {#if fileQuery || languageFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
           </div>
         </div>
@@ -1890,7 +1946,20 @@
                       >{label.dir}</span
                     >{/if}</span
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                {#if file.gitBadge}
+                  <span
+                    data-git-status-badge={file.gitBadge}
+                    class="px-1.5 py-px rounded-full text-micro font-mono font-medium shrink-0 {gitBadgeClass(file.gitBadge)}"
+                    title={gitBadgeTitle(file.gitBadge)}
+                  >{file.gitBadge}</span>
+                {/if}
+                {#if file.lines_found > 0}
+                  <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{formatCoveragePercent(file.percentage)}</span>
+                {:else if file.unmeasuredWorkingTree}
+                  <span class="text-micro text-textMuted shrink-0" title="Not in any coverage report">Unmeasured</span>
+                {:else}
+                  <span class="tabular-nums shrink-0" title="0 missed lines" style="color: {coverageBarColor(file.percentage)}">—</span>
+                {/if}
               </button>
             {/if}
           {/snippet}
@@ -1958,7 +2027,7 @@
     </div>
 
     <div class="flex-1 min-h-0 min-w-0 font-mono flex flex-col">
-      {#if selectedPath && !noCoverageFiles}
+      {#if selectedPath && !showEmptyCoverageGuidance}
         <!-- One row. The path, the controls that walk it and the legend for
              the gutter beneath all belong to the same pane; the legend in
              particular used to sit in the app header, a pane away from the
@@ -1969,7 +2038,7 @@
             <button type="button" class="gp-btn" data-size="sm" aria-label="Previous missed block" title={prevBlockTip} aria-keyshortcuts="Alt+ArrowUp" disabled={!missedBlocks.length} onclick={() => jumpMissed(-1)}>↑ Prev</button>
             <button type="button" class="gp-btn" data-size="sm" aria-label="Next missed block" title={nextBlockTip} aria-keyshortcuts="Alt+ArrowDown" disabled={!missedBlocks.length} onclick={() => jumpMissed(1)}>↓ Next</button>
           </div>
-          <span class="text-meta text-textMuted shrink-0 tabular-nums" role="status">{isLoadingFile ? "Loading line details…" : !fileLoaded || fileError ? "Line details unavailable" : missedBlocks.length ? `${activeBlockIndex < 0 ? missedBlocks.length : `${activeBlockIndex + 1} of ${missedBlocks.length}`} missed blocks${activeBlock ? ` · lines ${activeBlock.start}–${activeBlock.end}` : ""}` : "No missed lines in available details"}</span>
+          <span class="text-meta text-textMuted shrink-0 tabular-nums" role="status">{isLoadingFile ? "Loading line details…" : !fileLoaded || fileError ? "Line details unavailable" : hitMap.size === 0 ? "Not in any coverage report" : missedBlocks.length ? `${activeBlockIndex < 0 ? missedBlocks.length : `${activeBlockIndex + 1} of ${missedBlocks.length}`} missed blocks${activeBlock ? ` · lines ${activeBlock.start}–${activeBlock.end}` : ""}` : "No missed lines in available details"}</span>
           {#if selectedFile && !selectedVisible}<span class="text-meta text-textMuted shrink-0">Selected file is outside the current filters.</span>{/if}
           <span class="w-px self-stretch bg-border/60 shrink-0" aria-hidden="true"></span>
           <div class="flex items-center gap-2 text-micro text-textMuted shrink-0" aria-label="Gutter legend">
@@ -1977,10 +2046,10 @@
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-danger/50"></span> missed</span>
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented</span>
           </div>
-          {#if selectedFile}<button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (selectedScope = true)}>Improve this file’s coverage</button>{/if}
+          {#if selectedFile}<button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (agentScope = "file")}>Improve this file’s coverage</button>{/if}
         </div>
       {/if}
-      {#if scanTruncated && !noCoverageFiles}
+      {#if scanTruncated && !showEmptyCoverageGuidance}
         <!-- Cause-neutral on purpose. This flag has three sources — the file
              listing came back a prefix, the entry cap stopped the classifier,
              or a directory window dropped candidates — and only some of them
@@ -1993,7 +2062,7 @@
           </div>
         </div>
       {/if}
-      {#if linesTruncated && !noCoverageFiles}
+      {#if linesTruncated && !showEmptyCoverageGuidance}
         <div class="px-4 py-1.5 font-sans shrink-0">
           <div class="gp-notice text-meta" data-tone="warn" role="status">
             <TriangleAlert size={12} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
@@ -2001,7 +2070,22 @@
           </div>
         </div>
       {/if}
-      {#if noCoverageFiles && report}
+      {#if selectedPath && !showEmptyCoverageGuidance && fileLoaded && !isLoadingFile && !fileError && hitMap.size === 0}
+        <div class="px-4 py-1.5 font-sans shrink-0" data-coverage-unmeasured-notice>
+          <div class="gp-notice text-meta" data-tone="info" role="status">
+            <FileCode size={12} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
+            <div class="min-w-0 flex-1">
+              <span class="font-medium">Not in any coverage report.</span>
+              <span class="text-textMuted">
+                {scanTruncated
+                  ? "The scan was capped, so this file's absence may be incomplete rather than a real zero."
+                  : "This file was not instrumented by the coverage artifacts found in the repository."}
+              </span>
+            </div>
+          </div>
+        </div>
+      {/if}
+      {#if showEmptyCoverageGuidance && report}
         <!-- The empty state belongs in the wide pane. It used to be packed
              into the 288px file sidebar — run buttons, every command and every
              searched path for each family in one column — beside a main pane

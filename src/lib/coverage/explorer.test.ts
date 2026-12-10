@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus } from "./explorer";
+import {
+  buildChangedPathSet,
+  coverageScanReasons,
+  coverageScanStatus,
+  filterCoverageFiles,
+  gitStatusBadge,
+  isBinaryArtifactPath,
+  mergeWorkingTreeCoverageFiles,
+  missedLineBlocks,
+  moveMissedBlock,
+  normalizeCoveragePath,
+} from "./explorer";
 import type { CoverageArtifact, CoverageFamilyStatus, FileCoverageSummary, CoverageReport } from "./types";
 
 const artifact = (skipped: boolean): CoverageArtifact =>
@@ -115,5 +126,72 @@ describe("coverage exploration", () => {
     }
     const unmeasured = { ...base, truncated: true, overall: { lines_found: 0, lines_hit: 0, percentage: 0 } };
     expect(coverageScanStatus(unmeasured, false, false, false)).toBe("Unmeasured · partial scan");
+  });
+
+  it("normalizes paths, classifies Git badges, and excludes deleted and binary artifacts", () => {
+    expect(normalizeCoveragePath(".\\src\\App.svelte")).toBe("src/App.svelte");
+    expect(normalizeCoveragePath("././lib/a.rs")).toBe("lib/a.rs");
+
+    expect(gitStatusBadge({ status_code: " M" })).toBe("M");
+    expect(gitStatusBadge({ status_code: "MM" })).toBe("M");
+    expect(gitStatusBadge({ status_code: "R " })).toBe("M");
+    expect(gitStatusBadge({ status_code: "A " })).toBe("A");
+    expect(gitStatusBadge({ status_code: "AM" })).toBe("A");
+    expect(gitStatusBadge({ status_code: "??" })).toBe("?");
+    expect(gitStatusBadge({ status_code: " ?" })).toBe("?");
+    expect(gitStatusBadge({ status_code: " D" })).toBeNull();
+    expect(gitStatusBadge({ status_code: "D " })).toBeNull();
+    expect(gitStatusBadge({ status_code: "AD" })).toBeNull();
+
+    expect(isBinaryArtifactPath("assets/logo.png")).toBe(true);
+    expect(isBinaryArtifactPath("target/default.profraw")).toBe(true);
+    expect(isBinaryArtifactPath(".coverage")).toBe(true);
+    expect(isBinaryArtifactPath(".DS_Store")).toBe(true);
+    expect(isBinaryArtifactPath("src/newModule.ts")).toBe(false);
+    expect(isBinaryArtifactPath("src/lib.rs")).toBe(false);
+  });
+
+  it("merges working-tree statuses with scanned files and filters by Changed in Git", () => {
+    const statuses = [
+      { path: "src\\Good.ts", status_code: " M" },
+      { path: "src/new_untested.ts", status_code: "??" },
+      { path: "src/staged_feature.py", status_code: "A " },
+      { path: "src/removed.ts", status_code: " D" },
+      { path: "brand/icon.png", status_code: "??" },
+      { path: "target/foo.profdata", status_code: "??" },
+    ];
+    const merged = mergeWorkingTreeCoverageFiles(files, statuses);
+    // Original report files array is never mutated.
+    expect(files).toHaveLength(4);
+    expect(merged.map((f) => [f.path, f.gitBadge, f.unmeasuredWorkingTree ?? false])).toEqual([
+      ["src/Good.ts", "M", false],
+      ["src/empty.ts", undefined, false],
+      ["lib/a.rs", undefined, false],
+      ["src/b.ts", undefined, false],
+      ["src/new_untested.ts", "?", true],
+      ["src/staged_feature.py", "A", true],
+    ]);
+
+    const newFile = merged.find((f) => f.path === "src/new_untested.ts");
+    expect(newFile?.language).toBe("TypeScript");
+    expect(newFile?.lines_found).toBe(0);
+    const pyFile = merged.find((f) => f.path === "src/staged_feature.py");
+    expect(pyFile?.language).toBe("Python");
+    expect(pyFile?.lines_found).toBe(0);
+
+    const changedSet = buildChangedPathSet(statuses);
+    // Changed in Git keeps both measured modified files and synthetic unmeasured files,
+    // hiding unchanged files, deleted files, and binary artifacts.
+    expect(filterCoverageFiles(merged, "", "", "changed", "missed", changedSet).map((f) => f.path)).toEqual([
+      "src/Good.ts",
+      "src/new_untested.ts",
+      "src/staged_feature.py",
+    ]);
+    // Combines cleanly with language and query filters.
+    expect(filterCoverageFiles(merged, "staged", "Python", "changed", "path", changedSet).map((f) => f.path)).toEqual([
+      "src/staged_feature.py",
+    ]);
+    // Empty changed set returns no rows under the changed filter.
+    expect(filterCoverageFiles(merged, "", "", "changed", "path", new Set())).toEqual([]);
   });
 });
