@@ -32,6 +32,12 @@ const FLEET_ACCEL: &str = "CmdOrCtrl+Shift+F";
 /// claim it, and it sits beside Fleet rather than on a reserved chord.
 const AGENTS_ACCEL: &str = "CmdOrCtrl+Shift+A";
 
+/// Repository Push accelerator.
+///
+/// Deliberately NOT `CmdOrCtrl+Shift+U`, which belongs to `agent.next_urgent`
+/// in `keymapStore.ts`.
+const PUSH_ACCEL: &str = "CmdOrCtrl+Shift+G";
+
 /// File-menu digit shortcuts: ⌘1–⌘8 select repository tab 1–8 and ⌘9 the last
 /// one, as a browser does. The same on every OS, and a native accelerator so it
 /// works while focus is in the terminal or an editor. The views must not reuse
@@ -450,7 +456,7 @@ pub fn build_native_menu<R: Runtime>(
         &[
             &item(app, actions::FETCH, "Fetch", Some("CmdOrCtrl+Shift+K"))?,
             &item(app, actions::PULL, "Pull", Some("CmdOrCtrl+Shift+P"))?,
-            &item(app, actions::PUSH, "Push", Some("CmdOrCtrl+Shift+U"))?,
+            &item(app, actions::PUSH, "Push", Some(PUSH_ACCEL))?,
             &PredefinedMenuItem::separator(app)?,
             &item(app, actions::STASH, "Stash Working Tree", None)?,
             &item(app, actions::STASH_POP, "Pop Stash", None)?,
@@ -751,6 +757,7 @@ mod tests {
             ("settings", SETTINGS_ACCEL),
             ("fleet", FLEET_ACCEL),
             ("agents", AGENTS_ACCEL),
+            ("push", PUSH_ACCEL),
         ]
         .into_iter()
         .map(|(owner, accel)| (owner.to_string(), resolved(accel, macos)))
@@ -783,6 +790,7 @@ mod tests {
             SETTINGS_ACCEL,
             FLEET_ACCEL,
             AGENTS_ACCEL,
+            PUSH_ACCEL,
         ] {
             assert!(
                 !accel.eq_ignore_ascii_case("Shift+F10"),
@@ -946,6 +954,20 @@ mod tests {
             table.iter().map(|(id, _, _)| *id).collect()
         }
         assert_eq!(ids(VIEW_TAB_BINDINGS_MACOS), ids(VIEW_TAB_BINDINGS_OTHER));
+    }
+
+    #[test]
+    fn push_accelerator_does_not_collide_with_next_urgent_agent() {
+        assert_ne!(
+            resolved(PUSH_ACCEL, true),
+            resolved("CmdOrCtrl+Shift+U", true),
+            "Repository Push must not share CmdOrCtrl+Shift+U with agent.next_urgent"
+        );
+        assert_ne!(
+            resolved(PUSH_ACCEL, false),
+            resolved("CmdOrCtrl+Shift+U", false),
+            "Repository Push must not share CmdOrCtrl+Shift+U with agent.next_urgent"
+        );
     }
 
     #[test]

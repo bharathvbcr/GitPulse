@@ -204,6 +204,8 @@
     maybeNotifyGithubAlerts,
   } from "./lib/health/githubAlerts";
   import { openExternal } from "./lib/desktop/openExternal";
+  import { dispatchNativeMenu } from "./lib/desktop/nativeActions";
+  import { isTerminalKeyTarget, shellOwnsKey } from "./lib/keyboard/terminalFocus";
   import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
   import { applyAccent } from "./lib/ui/accents";
@@ -1012,10 +1014,45 @@
         case "zoom.reset":
           interfaceStore.resetZoom();
           return true;
+        case "repo.open":
+          return dispatchNativeMenu({ id: "open" }, shellHandlers);
+        case "repo.clone":
+          return dispatchNativeMenu({ id: "clone" }, shellHandlers);
+        case "repo.close_tab":
+          return dispatchNativeMenu({ id: "close-tab" }, shellHandlers);
+        case "repo.reopen_tab":
+          return dispatchNativeMenu({ id: "reopen-repo-tab" }, shellHandlers);
+        case "repo.refresh":
+          return dispatchNativeMenu({ id: "refresh" }, shellHandlers);
+        case "repo.fetch":
+          return dispatchNativeMenu({ id: "fetch" }, shellHandlers);
+        case "repo.pull":
+          return dispatchNativeMenu({ id: "pull" }, shellHandlers);
+        case "repo.push":
+          return dispatchNativeMenu({ id: "push" }, shellHandlers);
+        case "theme.toggle":
+          return dispatchNativeMenu({ id: "toggle-theme" }, shellHandlers);
         default:
           return false;
       }
     };
+
+    /**
+     * Actions whose default chords are live native menu accelerators on macOS
+     * under Tauri. On Windows and Linux, native menus are display-only, so the
+     * webview dispatches these directly.
+     */
+    const MACOS_NATIVE_MENU_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
+      "repo.open",
+      "repo.clone",
+      "repo.close_tab",
+      "repo.reopen_tab",
+      "repo.refresh",
+      "repo.fetch",
+      "repo.pull",
+      "repo.push",
+      "theme.toggle",
+    ]);
 
     /**
      * Actions the app keymap (`resolveKeymap`: Settings overrides, feature
@@ -1036,8 +1073,11 @@
     ]);
 
     const handleGlobalKeydown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
+      const inTerminal = isTerminalKeyTarget(e.target);
       const isInput =
+        inTerminal ||
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
         (e.target as HTMLElement | null)?.isContentEditable;
@@ -1048,6 +1088,21 @@
         if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
         return eventMatchesBinding(e, b, os);
       });
+
+      // Synchronous focus ownership check: Control chords typed into a focused
+      // terminal belong to the shell (Ctrl+C/Z/Y/X/V/A/M/R/F/O//) unless the
+      // chord is the terminal dock toggle itself.
+      if (shellOwnsKey(e)) {
+        if (
+          matched?.id === "dock.toggle" &&
+          $repoStore.currentPath &&
+          !keymapStore.isTerminalPassthrough(e, macos)
+        ) {
+          e.preventDefault();
+          repoStore.toggleTerminal();
+        }
+        return;
+      }
 
       if (!isInput && keymapStore.getState().leaderActive) {
         e.preventDefault();
@@ -1097,7 +1152,14 @@
 
       // A chord the reader unbound in the Keybindings editor stays unbound
       // even where the app keymap below has a default for it.
-      const keymapHit = isInput ? null : keymapStore.resolve(e, "global", macos);
+      // Modified primary chords (Ctrl/Cmd+...) outside a terminal still reach
+      // global menu/workspace shortcuts even when focus is in a text field,
+      // while bare keys stay owned by the input.
+      const hasPrimaryMod = e.ctrlKey || e.metaKey;
+      const keymapHit =
+        inTerminal || (isInput && !hasPrimaryMod)
+          ? null
+          : keymapStore.resolve(e, "global", macos);
       if (keymapHit?.kind === "unbound") {
         e.preventDefault();
         e.stopPropagation();
@@ -1181,6 +1243,12 @@
           // `resolveKeymap` above owns these chords (Settings overrides and
           // feature gates, palette toggle included); answering them here too
           // would bypass a hidden feature or a rebinding.
+        } else if (
+          isTauri() &&
+          macos &&
+          MACOS_NATIVE_MENU_KEYMAP_ACTIONS.has(keymapHit.action)
+        ) {
+          // On macOS under Tauri, the native menu owns these chords directly.
         } else if (dispatchKeyAction(keymapHit.action)) {
           e.preventDefault();
           return;
