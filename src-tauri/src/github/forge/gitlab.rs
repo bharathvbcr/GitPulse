@@ -4,9 +4,11 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, truncate_forge_body, validate_https_api_base,
+    ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
+use crate::github::{parse_pr_diff, sanitize_gh_title, PullRequestDetail, PullRequestDiff};
 use crate::ipc_error::CommandError;
 use http::Method;
 use serde::Deserialize;
@@ -97,6 +99,30 @@ impl ForgeProvider for GitLabProvider {
     fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
         let body = self.get_json(repo, "issues?state=opened&per_page=30")?;
         parse_gitlab_issues(&body)
+    }
+
+    fn get_pull_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+    ) -> Result<PullRequestDetail, CommandError> {
+        if mr_iid == 0 {
+            return Err(CommandError::from("Invalid merge request number"));
+        }
+        let body = self.get_json(repo, &format!("merge_requests/{mr_iid}"))?;
+        parse_gitlab_mr_detail(&body)
+    }
+
+    fn get_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+    ) -> Result<PullRequestDiff, CommandError> {
+        if mr_iid == 0 {
+            return Err(CommandError::from("Invalid merge request number"));
+        }
+        let body = self.get_json(repo, &format!("merge_requests/{mr_iid}/diffs?per_page=100"))?;
+        parse_gitlab_mr_diffs(mr_iid, &body)
     }
 
     fn post_note(
@@ -203,6 +229,65 @@ struct GitLabNoteRaw {
     body: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct GitLabDiffRefsRaw {
+    #[serde(default)]
+    head_sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabMrDetailRaw {
+    iid: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    source_branch: String,
+    #[serde(default)]
+    target_branch: String,
+    #[serde(default)]
+    web_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    work_in_progress: bool,
+    #[serde(default)]
+    author: Option<GitLabUser>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    diff_refs: Option<GitLabDiffRefsRaw>,
+    #[serde(default)]
+    changes_count: Option<String>,
+    #[serde(default)]
+    has_conflicts: bool,
+    #[serde(default)]
+    merge_status: String,
+    #[serde(default)]
+    detailed_merge_status: String,
+    #[serde(default)]
+    head_pipeline: Option<GitLabPipelineRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabDiffEntryRaw {
+    #[serde(default)]
+    old_path: String,
+    #[serde(default)]
+    new_path: String,
+    #[serde(default)]
+    new_file: bool,
+    #[serde(default)]
+    renamed_file: bool,
+    #[serde(default)]
+    deleted_file: bool,
+    #[serde(default)]
+    diff: String,
+}
+
 pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
     let raw: Vec<GitLabMrRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
@@ -275,6 +360,113 @@ pub fn parse_gitlab_note(bytes: &[u8]) -> Result<ForgeNoteReceipt, CommandError>
         url: None,
         body: raw.body,
     })
+}
+
+pub fn parse_gitlab_mr_detail(bytes: &[u8]) -> Result<PullRequestDetail, CommandError> {
+    let mr: GitLabMrDetailRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab MR detail JSON: {e}")))?;
+    let (body, body_truncated) = truncate_forge_body(mr.description.as_deref().unwrap_or(""));
+    let head_oid = if !mr.sha.is_empty() {
+        mr.sha
+    } else {
+        mr.diff_refs.map(|r| r.head_sha).unwrap_or_default()
+    };
+    let changed_files = mr
+        .changes_count
+        .as_deref()
+        .and_then(|s| s.trim().trim_end_matches('+').parse::<u64>().ok())
+        .unwrap_or(0);
+    let mergeable = if mr.has_conflicts {
+        "CONFLICTING".to_string()
+    } else if mr.merge_status.eq_ignore_ascii_case("can_be_merged")
+        || mr.detailed_merge_status.eq_ignore_ascii_case("mergeable")
+    {
+        "MERGEABLE".to_string()
+    } else {
+        "UNKNOWN".to_string()
+    };
+    let merge_state = if !mr.detailed_merge_status.is_empty() {
+        mr.detailed_merge_status.clone()
+    } else {
+        mr.merge_status.clone()
+    };
+    let ci_status = if let Some(pipe) = mr.head_pipeline {
+        let (status, conclusion) = map_gitlab_pipeline_status(&pipe.status);
+        if !conclusion.is_empty() {
+            conclusion.to_string()
+        } else {
+            status.to_string()
+        }
+    } else {
+        String::new()
+    };
+
+    Ok(PullRequestDetail {
+        number: mr.iid,
+        title: sanitize_gh_title(&mr.title),
+        state: normalize_gitlab_mr_state(&mr.state),
+        url: mr.web_url,
+        is_draft: mr.draft || mr.work_in_progress,
+        author: mr.author.map(|u| u.username).unwrap_or_default(),
+        head_ref: mr.source_branch,
+        base_ref: mr.target_branch,
+        head_oid,
+        body,
+        body_truncated,
+        additions: 0,
+        deletions: 0,
+        changed_files,
+        mergeable,
+        merge_state,
+        review_decision: String::new(),
+        ci_status,
+    })
+}
+
+pub fn parse_gitlab_mr_diffs(mr_iid: u64, bytes: &[u8]) -> Result<PullRequestDiff, CommandError> {
+    let entries: Vec<GitLabDiffEntryRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab MR diffs JSON: {e}")))?;
+    let mut patch = String::new();
+    for entry in entries {
+        let old_path = if !entry.old_path.is_empty() {
+            entry.old_path.as_str()
+        } else {
+            entry.new_path.as_str()
+        };
+        let new_path = if !entry.new_path.is_empty() {
+            entry.new_path.as_str()
+        } else {
+            entry.old_path.as_str()
+        };
+        if old_path.is_empty() && new_path.is_empty() {
+            continue;
+        }
+        use std::fmt::Write;
+        let _ = writeln!(&mut patch, "diff --git a/{old_path} b/{new_path}");
+        if entry.new_file {
+            let _ = writeln!(&mut patch, "new file mode 100644");
+            let _ = writeln!(&mut patch, "--- /dev/null");
+            let _ = writeln!(&mut patch, "+++ b/{new_path}");
+        } else if entry.deleted_file {
+            let _ = writeln!(&mut patch, "deleted file mode 100644");
+            let _ = writeln!(&mut patch, "--- a/{old_path}");
+            let _ = writeln!(&mut patch, "+++ /dev/null");
+        } else {
+            if entry.renamed_file && old_path != new_path {
+                let _ = writeln!(&mut patch, "rename from {old_path}");
+                let _ = writeln!(&mut patch, "rename to {new_path}");
+            }
+            let _ = writeln!(&mut patch, "--- a/{old_path}");
+            let _ = writeln!(&mut patch, "+++ b/{new_path}");
+        }
+        if !entry.diff.is_empty() {
+            patch.push_str(&entry.diff);
+            if !entry.diff.ends_with('\n') {
+                patch.push('\n');
+            }
+        }
+    }
+    Ok(parse_pr_diff(mr_iid, &patch))
 }
 
 fn normalize_gitlab_mr_state(state: &str) -> String {
@@ -381,5 +573,63 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn parses_gitlab_mr_detail_and_unified_diffs() {
+        let detail_json = br#"{
+            "iid": 42,
+            "title": "feat: stacked merge requests",
+            "state": "opened",
+            "source_branch": "feat/stack",
+            "target_branch": "main",
+            "web_url": "https://gitlab.com/acme/app/-/merge_requests/42",
+            "draft": false,
+            "author": {"username": "ada"},
+            "description": "Adds native diff view.",
+            "sha": "0123456789abcdef0123456789abcdef01234567",
+            "changes_count": "2",
+            "has_conflicts": false,
+            "merge_status": "can_be_merged",
+            "detailed_merge_status": "mergeable",
+            "head_pipeline": {"id": 99, "status": "success"}
+        }"#;
+        let detail = parse_gitlab_mr_detail(detail_json).unwrap();
+        assert_eq!(detail.number, 42);
+        assert_eq!(detail.state, "OPEN");
+        assert_eq!(detail.author, "ada");
+        assert_eq!(detail.head_oid, "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(detail.body, "Adds native diff view.");
+        assert_eq!(detail.changed_files, 2);
+        assert_eq!(detail.mergeable, "MERGEABLE");
+        assert_eq!(detail.ci_status, "success");
+
+        let diffs_json = br#"[
+            {
+                "old_path": "src/lib.rs",
+                "new_path": "src/lib.rs",
+                "new_file": false,
+                "renamed_file": false,
+                "deleted_file": false,
+                "diff": "@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() {}\n"
+            },
+            {
+                "old_path": "src/new.rs",
+                "new_path": "src/new.rs",
+                "new_file": true,
+                "renamed_file": false,
+                "deleted_file": false,
+                "diff": "@@ -0,0 +1,1 @@\n+pub const OK: bool = true;"
+            }
+        ]"#;
+        let diff = parse_gitlab_mr_diffs(42, diffs_json).unwrap();
+        assert_eq!(diff.number, 42);
+        assert!(!diff.truncated);
+        assert!(diff.patch.contains("diff --git a/src/lib.rs b/src/lib.rs"));
+        assert!(diff.patch.contains("--- a/src/lib.rs\n+++ b/src/lib.rs"));
+        assert!(diff.patch.contains("+fn b() {}"));
+        assert!(diff
+            .patch
+            .contains("new file mode 100644\n--- /dev/null\n+++ b/src/new.rs"));
     }
 }

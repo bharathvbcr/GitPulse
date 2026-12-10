@@ -152,3 +152,25 @@ describe("GitHubPanel live-poll lifecycle contracts", () => {
     expect(source).toContain("driver.dispose()");
   });
 });
+
+describe("GitHubPanel GitLab and Bitbucket native remote routing", () => {
+  it("removes the non-github-forge-banner modal detour and routes loadFor through loadForgeContext", () => {
+    expect(source).not.toContain('data-testid="non-github-forge-banner"');
+    expect(source).toContain("await loadForgeContext(forge)");
+    expect(source).toContain('data-testid="remote-forge-modal-btn"');
+  });
+
+  it("skips GitHub-only polling and workflow listing for GitLab and Bitbucket remotes", () => {
+    const pollBody = source.slice(source.indexOf("async function pollRunsOnce"), source.indexOf("let livePoll:"));
+    expect(pollBody).toContain("if (isNonGitHubForge) return false;");
+    const wfBody = source.slice(source.indexOf("async function loadWorkflowsFor"), source.indexOf("async function loadAll"));
+    expect(wfBody).toContain('if (forge && forge.kind !== "git_hub")');
+  });
+
+  it("passes forge and headRef to PullRequestDetail and routes checkout/worktree natively", () => {
+    expect(source).toContain("forge={discoveredForge}");
+    expect(source).toContain("headRef={pr.head_ref}");
+    expect(source).toContain("checkoutForgePullRequest(repo, discoveredForge, number, headRef)");
+    expect(source).toContain("openForgePullRequestWorktree(repo, discoveredForge, number, headRef)");
+  });
+});

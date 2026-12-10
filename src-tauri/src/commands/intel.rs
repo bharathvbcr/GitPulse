@@ -593,6 +593,119 @@ pub async fn cmd_forge_post_note(
     .await
 }
 
+/// Load detailed metadata and description for a GitLab MR or Bitbucket PR.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_detail(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<crate::github::PullRequestDetail, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        match repo.kind {
+            ForgeKind::GitLab => GitLabProvider::new().get_pull_request_detail(&repo, pr_number),
+            ForgeKind::Bitbucket => {
+                BitbucketProvider::new().get_pull_request_detail(&repo, pr_number)
+            }
+            ForgeKind::GitHub => Err(CommandError::plain(
+                "Use GitHub CLI actions for GitHub pull requests.",
+            )),
+        }
+    })
+    .await
+}
+
+/// Load unified diff for a GitLab MR or Bitbucket PR.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_diff(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<crate::github::PullRequestDiff, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        match repo.kind {
+            ForgeKind::GitLab => GitLabProvider::new().get_pull_request_diff(&repo, pr_number),
+            ForgeKind::Bitbucket => {
+                BitbucketProvider::new().get_pull_request_diff(&repo, pr_number)
+            }
+            ForgeKind::GitHub => Err(CommandError::plain(
+                "Use GitHub CLI actions for GitHub pull requests.",
+            )),
+        }
+    })
+    .await
+}
+
+/// Check out a GitLab MR or Bitbucket PR in place via native Git fetch (never calling `gh`).
+#[tauri::command(async)]
+pub async fn cmd_forge_checkout_pr(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+    head_ref: Option<String>,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let gate = |path: &str, argv: &[&str]| -> Result<(), String> {
+            let verdict = guard(path, argv)?;
+            fold.record(verdict);
+            Ok(())
+        };
+        let output = crate::github::forge::checkout_forge_pull_request(
+            &repo_path,
+            &repo,
+            pr_number,
+            head_ref.as_deref(),
+            &gate,
+        )?;
+        let policy = fold
+            .finish()
+            .ok_or_else(|| CommandError::plain("Checking out the request judged no command."))?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Open a GitLab MR or Bitbucket PR in a new linked worktree via native Git fetch (never calling `gh`).
+#[tauri::command(async)]
+pub async fn cmd_forge_open_pr_worktree(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+    head_ref: Option<String>,
+    cow_caches: bool,
+    run_hooks: bool,
+) -> Result<Guarded<crate::github::pr_worktree::PrWorktreeOpened>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let gate = |path: &str, argv: &[&str]| -> Result<(), String> {
+            let verdict = guard(path, argv)?;
+            fold.record(verdict);
+            Ok(())
+        };
+        let opened = crate::github::pr_worktree::open_forge_pull_request_worktree(
+            &repo_path,
+            &repo,
+            pr_number,
+            head_ref.as_deref(),
+            cow_caches,
+            run_hooks,
+            &gate,
+        )?;
+        let policy = fold.finish().ok_or_else(|| {
+            CommandError::plain("Opening the request worktree judged no command.")
+        })?;
+        Ok(Guarded {
+            policy,
+            output: opened,
+        })
+    })
+    .await
+}
+
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(

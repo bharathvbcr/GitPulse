@@ -4,9 +4,11 @@
 //! (`com.gitpulse.desktop.forge.bitbucket`) with `BITBUCKET_TOKEN` / `BITBUCKET_APP_PASSWORD` fallback.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, truncate_forge_body, validate_https_api_base,
+    ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
+use crate::github::{parse_pr_diff, sanitize_gh_title, PullRequestDetail, PullRequestDiff};
 use crate::ipc_error::CommandError;
 use base64::Engine;
 use http::Method;
@@ -54,10 +56,15 @@ impl BitbucketProvider {
         }
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+    fn get_raw(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+        accept: &str,
+    ) -> Result<Vec<u8>, CommandError> {
         let url = Self::repo_endpoint(repo, suffix)?;
         let auth = Self::auth_header_value(&repo.host);
-        let mut headers = Vec::new();
+        let mut headers = vec![("Accept", accept, false)];
         if let Some(ref value) = auth {
             headers.push(("Authorization", value.as_str(), true));
         }
@@ -77,6 +84,10 @@ impl BitbucketProvider {
             )));
         }
         Ok(resp.body)
+    }
+
+    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+        self.get_raw(repo, suffix, "application/json")
     }
 
     /// Fetches per-file diffstat for a Bitbucket pull request.
@@ -111,6 +122,32 @@ impl ForgeProvider for BitbucketProvider {
     fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
         let body = self.get_json(repo, "issues?pagelen=30")?;
         parse_bitbucket_issues(&body)
+    }
+
+    fn get_pull_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_id: u64,
+    ) -> Result<PullRequestDetail, CommandError> {
+        if pr_id == 0 {
+            return Err(CommandError::from("Invalid pull request number"));
+        }
+        let body = self.get_json(repo, &format!("pullrequests/{pr_id}"))?;
+        let diffstat = self.fetch_pr_diffstat(repo, pr_id).unwrap_or_default();
+        parse_bitbucket_pr_detail(&body, &diffstat)
+    }
+
+    fn get_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_id: u64,
+    ) -> Result<PullRequestDiff, CommandError> {
+        if pr_id == 0 {
+            return Err(CommandError::from("Invalid pull request number"));
+        }
+        let body = self.get_raw(repo, &format!("pullrequests/{pr_id}/diff"), "text/plain")?;
+        let text = String::from_utf8_lossy(&body);
+        Ok(parse_pr_diff(pr_id, &text))
     }
 
     fn post_note(
@@ -167,9 +204,17 @@ struct BbBranch {
 }
 
 #[derive(Debug, Deserialize)]
+struct BbCommitRef {
+    #[serde(default)]
+    hash: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct BbEndpoint {
     #[serde(default)]
     branch: Option<BbBranch>,
+    #[serde(default)]
+    commit: Option<BbCommitRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,6 +232,12 @@ struct BbPrRaw {
     title: String,
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    summary: Option<BbCommentContent>,
     #[serde(default)]
     source: Option<BbEndpoint>,
     #[serde(default)]
@@ -466,6 +517,80 @@ pub fn parse_bitbucket_comment(bytes: &[u8]) -> Result<ForgeNoteReceipt, Command
     })
 }
 
+pub fn parse_bitbucket_pr_detail(
+    bytes: &[u8],
+    diffstat: &[BitbucketDiffStatEntry],
+) -> Result<PullRequestDetail, CommandError> {
+    let pr: BbPrRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR detail JSON: {e}")))?;
+    let raw_body = if !pr.description.is_empty() {
+        pr.description.as_str()
+    } else {
+        pr.summary
+            .as_ref()
+            .map(|s| s.raw.as_str())
+            .unwrap_or_default()
+    };
+    let (body, body_truncated) = truncate_forge_body(raw_body);
+    let author = pr
+        .author
+        .map(|a| {
+            if !a.nickname.is_empty() {
+                a.nickname
+            } else {
+                a.display_name
+            }
+        })
+        .unwrap_or_default();
+    let head_ref = pr
+        .source
+        .as_ref()
+        .and_then(|s| s.branch.as_ref())
+        .map(|b| b.name.clone())
+        .unwrap_or_default();
+    let head_oid = pr
+        .source
+        .as_ref()
+        .and_then(|s| s.commit.as_ref())
+        .map(|c| c.hash.clone())
+        .unwrap_or_default();
+    let base_ref = pr
+        .destination
+        .as_ref()
+        .and_then(|d| d.branch.as_ref())
+        .map(|b| b.name.clone())
+        .unwrap_or_default();
+    let url = pr
+        .links
+        .and_then(|l| l.html)
+        .map(|h| h.href)
+        .unwrap_or_default();
+    let additions: u64 = diffstat.iter().map(|e| e.lines_added).sum();
+    let deletions: u64 = diffstat.iter().map(|e| e.lines_removed).sum();
+    let changed_files = diffstat.len() as u64;
+
+    Ok(PullRequestDetail {
+        number: pr.id,
+        title: sanitize_gh_title(&pr.title),
+        state: pr.state.to_ascii_uppercase(),
+        url,
+        is_draft: pr.draft,
+        author,
+        head_ref,
+        base_ref,
+        head_oid,
+        body,
+        body_truncated,
+        additions,
+        deletions,
+        changed_files,
+        mergeable: String::new(),
+        merge_state: String::new(),
+        review_decision: String::new(),
+        ci_status: String::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +638,45 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+    }
+
+    #[test]
+    fn parses_bitbucket_pr_detail_with_diffstat() {
+        let pr_json = br#"{
+            "id": 12,
+            "title": "Add Bitbucket provider",
+            "state": "OPEN",
+            "draft": false,
+            "description": "Implements native diff inspection.",
+            "source": {"branch": {"name": "feat/bb"}, "commit": {"hash": "abc123def456"}},
+            "destination": {"branch": {"name": "main"}},
+            "links": {"html": {"href": "https://bitbucket.org/acme/app/pull-requests/12"}},
+            "author": {"nickname": "linus", "display_name": "Linus"}
+        }"#;
+        let diffstat = vec![
+            BitbucketDiffStatEntry {
+                path: "src/lib.rs".to_string(),
+                status: "modified".to_string(),
+                lines_added: 14,
+                lines_removed: 3,
+            },
+            BitbucketDiffStatEntry {
+                path: "src/main.rs".to_string(),
+                status: "added".to_string(),
+                lines_added: 20,
+                lines_removed: 0,
+            },
+        ];
+        let detail = parse_bitbucket_pr_detail(pr_json, &diffstat).unwrap();
+        assert_eq!(detail.number, 12);
+        assert_eq!(detail.state, "OPEN");
+        assert_eq!(detail.author, "linus");
+        assert_eq!(detail.head_ref, "feat/bb");
+        assert_eq!(detail.base_ref, "main");
+        assert_eq!(detail.head_oid, "abc123def456");
+        assert_eq!(detail.body, "Implements native diff inspection.");
+        assert_eq!(detail.additions, 34);
+        assert_eq!(detail.deletions, 3);
+        assert_eq!(detail.changed_files, 2);
     }
 }

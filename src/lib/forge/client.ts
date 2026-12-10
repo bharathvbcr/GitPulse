@@ -1,5 +1,7 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type { GitHubContext, PullRequestDetail, PullRequestDiff } from "../github/types";
+import type { PrWorktreeOpened } from "../github/prActions";
+import { harnessStore, type Guarded } from "../stores/harnessStore";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -61,12 +63,82 @@ export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
+export function forgeNewRequestUrl(repo: ForgeRepoRef, htmlUrl: string): string | null {
+  const base = htmlUrl.trim().replace(/\/+$/, "");
+  if (!base) return null;
+  switch (repo.kind) {
+    case "git_lab":
+      return `${base}/-/merge_requests/new`;
+    case "bitbucket":
+      return `${base}/pull-requests/new`;
+    case "git_hub":
+    default:
+      return null;
+  }
+}
+
+export function forgePipelinesUrl(repo: ForgeRepoRef | null, htmlUrl: string): string {
+  const base = htmlUrl.trim().replace(/\/+$/, "");
+  if (!base) return "";
+  if (repo?.kind === "git_lab") return `${base}/-/pipelines`;
+  if (repo?.kind === "bitbucket") return `${base}/pipelines`;
+  return `${base}/actions`;
+}
+
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
 
 export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+}
+
+export function getForgePullRequestDetail(
+  repo: ForgeRepoRef,
+  prNumber: number,
+): Promise<PullRequestDetail> {
+  return invoke<PullRequestDetail>("cmd_forge_pr_detail", { repo, prNumber });
+}
+
+export function getForgePullRequestDiff(
+  repo: ForgeRepoRef,
+  prNumber: number,
+): Promise<PullRequestDiff> {
+  return invoke<PullRequestDiff>("cmd_forge_pr_diff", { repo, prNumber });
+}
+
+export async function checkoutForgePullRequest(
+  repoPath: string,
+  repo: ForgeRepoRef,
+  prNumber: number,
+  headRef?: string,
+): Promise<Guarded<string>> {
+  const result = await invoke<Guarded<string>>("cmd_forge_checkout_pr", {
+    repoPath,
+    repo,
+    prNumber,
+    headRef: headRef?.trim() ? headRef.trim() : null,
+  });
+  harnessStore.recordVerdict(result.policy, repoPath);
+  return result;
+}
+
+export async function openForgePullRequestWorktree(
+  repoPath: string,
+  repo: ForgeRepoRef,
+  prNumber: number,
+  headRef?: string,
+): Promise<Guarded<PrWorktreeOpened>> {
+  const result = await invoke<Guarded<PrWorktreeOpened>>("cmd_forge_open_pr_worktree", {
+    repoPath,
+    repo,
+    prNumber,
+    headRef: headRef?.trim() ? headRef.trim() : null,
+    cowCaches: true,
+    runHooks: false,
+  });
+  harnessStore.recordVerdict(result.policy, repoPath);
+  return result;
 }
 
 export function postForgeNote(

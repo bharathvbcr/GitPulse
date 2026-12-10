@@ -84,4 +84,14 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
   });
+
+  it("exposes non-GitHub note posting, forge detail/diff loaders, and Open on GitLab/Bitbucket handoff", () => {
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain("getForgePullRequestDetail(forge, number)");
+    expect(prSource).toContain("getForgePullRequestDiff(forge, number)");
+    expect(prSource).toContain("postForgeNote(forge, number, trimmed)");
+    expect(prSource).toContain('data-testid="forge-pr-post-note"');
+    expect(prSource).toContain('data-testid="forge-pr-open-external"');
+    expect(prSource).toContain("Open on {forgeLabel}");
+  });
 });
