@@ -8620,8 +8620,10 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
                 .map_err(CommandError::into_message)?;
         } else if let Some(ref paths) = a.paths {
             if !paths.is_empty() {
-                crate::harness::guard_command(wt_str, &["git", "add", "--"])?;
-                let outcomes = crate::engine::GitWriter::stage_files_attributed(wt_str, paths);
+                let outcomes =
+                    crate::engine::GitWriter::stage_files_attributed_with(wt_str, paths, |argv| {
+                        crate::harness::guard_command(wt_str, argv).map_err(CommandError::from)
+                    });
                 for (path, outcome) in paths.iter().zip(outcomes) {
                     if let Err(err) = outcome {
                         return Err(format!("failed to stage {path:?}: {}", err.into_message()));
@@ -18403,6 +18405,153 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_commit_passes_explicit_paths_through_harness_command_gate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::harness::sidecar::test_serial();
+        let gate_dir = tempfile::tempdir().expect("gate tempdir");
+        let log_path = gate_dir.path().join("requests.log");
+        let script_path = gate_dir.path().join("fake-manvi");
+        let script = format!(
+            r#"#!/bin/sh
+reply() {{
+  id=$(printf '%s' "$1" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
+  printf '{{"id":"%s","ok":true,"result":%s}}\n' "$id" "$2"
+}}
+IFS= read -r line || exit 1
+reply "$line" '{{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *restricted.txt*)
+      reply "$line" '{{"action":"deny","rule":"path.restricted","severity":"hard","reason":"restricted.txt is blocked by policy","target":"","task_id":"","demoted":"","degraded":[]}}'
+      ;;
+    *)
+      reply "$line" '{{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}}'
+      ;;
+  esac
+done
+"#,
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("write fake manvi");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake manvi");
+        let _binding = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            script_path.to_string_lossy().into_owned(),
+        );
+
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        std::fs::write(repo.path().join("seed.txt"), "seed\n").unwrap();
+        crate::engine::git_cli::git_text(repo.path(), &["add", "seed.txt"]).expect("add seed");
+        crate::engine::git_cli::git_text(repo.path(), &["commit", "-m", "initial seed"])
+            .expect("commit seed");
+        std::fs::write(repo.path().join("restricted.txt"), "blocked\n").unwrap();
+        std::fs::write(repo.path().join("allowed.txt"), "permitted\n").unwrap();
+
+        let head_before = crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+            .expect("rev-parse HEAD before")
+            .trim()
+            .to_string();
+
+        // 1. Single restricted path must be denied before staging or committing.
+        let err = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["restricted.txt"],
+                "message": "commit restricted marker",
+            }),
+        )
+        .expect_err("policy gate must deny staging restricted.txt");
+        assert!(
+            err.contains("restricted.txt is blocked by policy"),
+            "expected policy denial reason, got: {err}"
+        );
+
+        let log = std::fs::read_to_string(&log_path).expect("read sidecar request log");
+        assert!(
+            log.lines().any(|line| {
+                line.contains("policy.check.command") && line.contains("restricted.txt")
+            }),
+            "expected policy.check.command containing restricted.txt in log:\n{log}"
+        );
+
+        let staged_after_single =
+            crate::engine::git_cli::git_text(repo.path(), &["diff", "--cached", "--name-only"])
+                .expect("diff cached");
+        assert!(
+            staged_after_single.trim().is_empty(),
+            "nothing should be staged after denial: {staged_after_single:?}"
+        );
+        let head_after_single =
+            crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+                .expect("rev-parse HEAD after single")
+                .trim()
+                .to_string();
+        assert_eq!(head_after_single, head_before, "HEAD must not advance");
+
+        // 2. Mixed batch must fail closed without staging or committing allowed.txt.
+        let mixed_err = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["allowed.txt", "restricted.txt"],
+                "message": "commit mixed batch",
+            }),
+        )
+        .expect_err("mixed batch containing restricted.txt must fail closed");
+        assert!(
+            mixed_err.contains("restricted.txt is blocked by policy"),
+            "expected policy denial reason for mixed batch, got: {mixed_err}"
+        );
+
+        let staged_after_mixed =
+            crate::engine::git_cli::git_text(repo.path(), &["diff", "--cached", "--name-only"])
+                .expect("diff cached after mixed");
+        assert!(
+            staged_after_mixed.trim().is_empty(),
+            "mixed batch denial must not stage allowed.txt: {staged_after_mixed:?}"
+        );
+        let head_after_mixed =
+            crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+                .expect("rev-parse HEAD after mixed")
+                .trim()
+                .to_string();
+        assert_eq!(head_after_mixed, head_before, "HEAD must not advance");
+
+        // 3. Allowed path alone still stages and commits cleanly.
+        let ok = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["allowed.txt"],
+                "message": "commit allowed marker",
+            }),
+        )
+        .expect("allowed path should commit");
+        assert_eq!(ok["ok"], true, "{ok}");
+        let committed_files = crate::engine::git_cli::git_text(
+            repo.path(),
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+        )
+        .expect("diff-tree HEAD");
+        assert!(
+            committed_files.lines().any(|l| l.trim() == "allowed.txt"),
+            "expected allowed.txt in HEAD: {committed_files:?}"
+        );
+        assert!(
+            !committed_files
+                .lines()
+                .any(|l| l.trim() == "restricted.txt"),
+            "restricted.txt must not be in HEAD: {committed_files:?}"
+        );
     }
 }
 
