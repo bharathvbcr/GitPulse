@@ -735,8 +735,11 @@ mod tests {
             HarnessError::Protocol("undecodable response".into()),
             HarnessError::Refused(crate::harness::protocol::WireError {
                 code: "E_INTERNAL".into(),
-                message: "boom".into(),
+                category: crate::harness::protocol::ErrorCategory::Internal,
                 retryable: false,
+                side_effects: crate::harness::protocol::ErrorSideEffects::Unknown,
+                message: "boom".into(),
+                diagnostic_id: None,
             }),
         ] {
             let v = PolicyVerdict::unchecked("git push --force origin main", &err);

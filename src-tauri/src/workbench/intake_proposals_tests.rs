@@ -775,7 +775,7 @@ mod host {
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) result='{{"protocol":1,"ops":{ops},"posture":"host"}}' ;;
+    *'"op":"hello"'*) result='{{"protocol":2,"ops":{ops},"posture":"host"}}' ;;
     *'"op":"work.scan.get"'*) result='{partial}' ;;
     *) result='{{"scan_id":"scan-1","state":"running"}}' ;;
   esac
@@ -819,9 +819,9 @@ done
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) printf '{"id":"%s","ok":true,"result":{"protocol":1,"ops":["hello","work.enhancements.refine"],"posture":"host"}}\n' "$id" ;;
+    *'"op":"hello"'*) printf '{"id":"%s","ok":true,"result":{"protocol":2,"ops":["hello","work.enhancements.refine"],"posture":"host"}}\n' "$id" ;;
     *'"repo_root":"/'*) printf '{"id":"%s","ok":true,"result":{"ok":true,"saw_root":true}}\n' "$id" ;;
-    *) printf '{"id":"%s","ok":false,"error":{"code":"E_BAD_ROOT","message":"repo_root is required"}}\n' "$id" ;;
+    *) printf '{"id":"%s","ok":false,"error":{"code":"E_BAD_ROOT","category":"validation","retryable":false,"side_effects":"none","message":"repo_root is required"}}\n' "$id" ;;
   esac
 done
 "#;
@@ -859,7 +859,7 @@ done
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) result='{"protocol":1,"ops":["hello","work.enhancements.configuration"],"posture":"host"}' ;;
+    *'"op":"hello"'*) result='{"protocol":2,"ops":["hello","work.enhancements.configuration"],"posture":"host"}' ;;
     *) result='{"ok":true}' ;;
   esac
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$result"

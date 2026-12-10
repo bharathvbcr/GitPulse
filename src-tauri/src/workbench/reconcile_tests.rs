@@ -1290,7 +1290,7 @@ reply() { printf '{"id":"%s","ok":true,"result":%s}\n' "$1" "$2"; }
 handle() {
   id=$(printf '%s' "$1" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$1" in
-    *'"op":"hello"'*) reply "$id" '{"protocol":1,"ops":["hello","work.runs.managed.prepare","work.runs.managed.stop"],"posture":"host"}' ;;
+    *'"op":"hello"'*) reply "$id" '{"protocol":2,"ops":["hello","work.runs.managed.prepare","work.runs.managed.stop"],"posture":"host"}' ;;
     *'"id":"wedge"'*) sleep 30; reply "$id" '{}' ;;
     *) reply "$id" '{}' ;;
   esac

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Protocol major version this client was written against.
-pub const PROTOCOL_VERSION: i64 = 1;
+pub const PROTOCOL_VERSION: i64 = 2;
 
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
@@ -43,17 +43,50 @@ pub struct Response {
     pub error: Option<WireError>,
 }
 
+/// Canonical failure category carried on Protocol v2 wire errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCategory {
+    Validation,
+    Conflict,
+    Busy,
+    Auth,
+    Dependency,
+    Internal,
+}
+
+/// Side-effect classification carried on Protocol v2 wire errors.
+///
+/// Any unrecognised future value deserialises as [`ErrorSideEffects::Unknown`]
+/// so the client never assumes "nothing was written" when it cannot know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorSideEffects {
+    None,
+    Applied,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireError {
     pub code: String,
-    pub message: String,
-    #[serde(default)]
+    pub category: ErrorCategory,
     pub retryable: bool,
+    pub side_effects: ErrorSideEffects,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_id: Option<String>,
 }
 
 impl std::fmt::Display for WireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
+        match &self.diagnostic_id {
+            Some(id) if !id.is_empty() => {
+                write!(f, "{}: {} (diagnostic_id={})", self.code, self.message, id)
+            }
+            _ => write!(f, "{}: {}", self.code, self.message),
+        }
     }
 }
 
@@ -138,7 +171,7 @@ mod managed_adapter_tests {
 
     fn hello(managed: Option<&[&str]>) -> HelloResult {
         HelloResult {
-            protocol: 1,
+            protocol: PROTOCOL_VERSION,
             ops: vec!["work.runs.managed.prepare".into()],
             posture: "host".into(),
             managed_providers: managed
@@ -201,7 +234,7 @@ mod managed_adapter_tests {
         // `null` is silence, not "no adapters". A harness that sends it has
         // told us nothing, and Unknown is the only honest reading.
         let null: HelloResult = serde_json::from_str(
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":null}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":null}"#,
         )
         .unwrap();
         assert!(matches!(
@@ -214,10 +247,10 @@ mod managed_adapter_tests {
         // gate comes to pass on a payload nobody understood. Loud beats quiet:
         // the caller already treats a failed handshake as "not verified".
         for hostile in [
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":"codex"}"#,
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":[1,2]}"#,
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":{"codex":true}}"#,
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":[null]}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":"codex"}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":[1,2]}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":{"codex":true}}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":[null]}"#,
         ] {
             assert!(
                 serde_json::from_str::<HelloResult>(hostile).is_err(),
@@ -229,7 +262,7 @@ mod managed_adapter_tests {
         // does not break an older host. Only a *type* change on a field we do
         // read is a break, which is the case above.
         let newer: HelloResult = serde_json::from_str(
-            r#"{"protocol":1,"ops":[],"posture":"host","managed_providers":["codex"],"future":{"x":1}}"#,
+            r#"{"protocol":2,"ops":[],"posture":"host","managed_providers":["codex"],"future":{"x":1}}"#,
         )
         .unwrap();
         assert_eq!(newer.managed_adapter("codex"), ManagedAdapter::Present);
@@ -263,7 +296,7 @@ mod managed_adapter_tests {
         many.push("claude".into());
         many.extend(std::iter::repeat_n("codex".to_string(), 100));
         let hello = HelloResult {
-            protocol: 1,
+            protocol: PROTOCOL_VERSION,
             ops: vec![],
             posture: "host".into(),
             managed_providers: Some(many),
@@ -284,16 +317,52 @@ mod managed_adapter_tests {
     #[test]
     fn an_older_harnesss_handshake_decodes_as_unknown() {
         let old: HelloResult =
-            serde_json::from_str(r#"{"protocol":1,"ops":["hello"],"posture":"host"}"#).unwrap();
+            serde_json::from_str(r#"{"protocol":2,"ops":["hello"],"posture":"host"}"#).unwrap();
         assert!(matches!(
             old.managed_adapter("codex"),
             ManagedAdapter::Unknown { .. }
         ));
         let new: HelloResult = serde_json::from_str(
-            r#"{"protocol":1,"ops":["hello"],"posture":"host","managed_providers":["codex"]}"#,
+            r#"{"protocol":2,"ops":["hello"],"posture":"host","managed_providers":["codex"]}"#,
         )
         .unwrap();
         assert_eq!(new.managed_adapter("codex"), ManagedAdapter::Present);
+    }
+
+    #[test]
+    fn wire_error_v2_requires_structured_fields_and_handles_diagnostic_id() {
+        let parsed: WireError = serde_json::from_str(
+            r#"{"code":"E_INTERNAL","category":"internal","retryable":false,"side_effects":"unknown","message":"internal error","diagnostic_id":"diag-0123456789ab"}"#,
+        )
+        .expect("valid v2 WireError");
+        assert_eq!(parsed.code, "E_INTERNAL");
+        assert_eq!(parsed.category, ErrorCategory::Internal);
+        assert!(!parsed.retryable);
+        assert_eq!(parsed.side_effects, ErrorSideEffects::Unknown);
+        assert_eq!(parsed.diagnostic_id.as_deref(), Some("diag-0123456789ab"));
+
+        // Explicit retryable is mandatory in Protocol v2.
+        let missing_retryable = r#"{"code":"E_BAD_REQUEST","category":"validation","side_effects":"none","message":"bad"}"#;
+        assert!(
+            serde_json::from_str::<WireError>(missing_retryable).is_err(),
+            "WireError without retryable must fail deserialization"
+        );
+
+        // Missing category or side_effects must also fail deserialization.
+        let missing_category =
+            r#"{"code":"E_BAD_REQUEST","retryable":false,"side_effects":"none","message":"bad"}"#;
+        assert!(serde_json::from_str::<WireError>(missing_category).is_err());
+        let missing_side_effects =
+            r#"{"code":"E_BAD_REQUEST","category":"validation","retryable":false,"message":"bad"}"#;
+        assert!(serde_json::from_str::<WireError>(missing_side_effects).is_err());
+
+        // Forward compatibility: an unrecognized side_effects token maps to Unknown.
+        let future_side_effects: WireError = serde_json::from_str(
+            r#"{"code":"E_FUTURE","category":"conflict","retryable":false,"side_effects":"partial_rollback","message":"future"}"#,
+        )
+        .expect("future side_effects token should decode to Unknown");
+        assert_eq!(future_side_effects.side_effects, ErrorSideEffects::Unknown);
+        assert!(future_side_effects.diagnostic_id.is_none());
     }
 }
 

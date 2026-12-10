@@ -104,6 +104,14 @@ pub(crate) fn is_record_id(id: &str) -> bool {
 pub struct WorkbenchError {
     pub code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<crate::harness::protocol::ErrorCategory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_effects: Option<crate::harness::protocol::ErrorSideEffects>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic_id: Option<String>,
 }
 
 impl WorkbenchError {
@@ -111,6 +119,21 @@ impl WorkbenchError {
         Self {
             code: code.into(),
             message: message.into(),
+            category: None,
+            retryable: None,
+            side_effects: None,
+            diagnostic_id: None,
+        }
+    }
+
+    pub(crate) fn from_wire(error: crate::harness::protocol::WireError) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+            category: Some(error.category),
+            retryable: Some(error.retryable),
+            side_effects: Some(error.side_effects),
+            diagnostic_id: error.diagnostic_id,
         }
     }
 }
@@ -1022,6 +1045,10 @@ impl WorkbenchState {
                 answer.map_err(|e| crate::ai::ManviError {
                     code: e.code,
                     message: e.message,
+                    category: e.category,
+                    retryable: e.retryable,
+                    side_effects: e.side_effects,
+                    diagnostic_id: e.diagnostic_id,
                 })
             }),
         }
@@ -1429,19 +1456,19 @@ const SCHEMA_UPGRADE_REQUIRED: &str = "The task profile is on an older schema an
 
 fn worker_error(profile: &Path, error: crate::harness::HarnessError) -> WorkbenchError {
     match error {
-        crate::harness::HarnessError::Refused(error) if error.code == "schema_upgrade_required" => {
+        crate::harness::HarnessError::Refused(error)
+            if error.code == "E_SCHEMA_UPGRADE_REQUIRED"
+                || error.code == "schema_upgrade_required" =>
+        {
             crate::supervisor::note_degraded(
                 &profile_upgrade_subsystem(profile),
                 &format!("the profile worker refused: {}", error.message),
             );
-            WorkbenchError::new(
-                "schema_upgrade_required",
-                format!("{SCHEMA_UPGRADE_REQUIRED} ({})", error.message),
-            )
+            let mut out = WorkbenchError::from_wire(error);
+            out.message = format!("{SCHEMA_UPGRADE_REQUIRED} ({})", out.message);
+            out
         }
-        crate::harness::HarnessError::Refused(error) => {
-            WorkbenchError::new(&error.code, error.message)
-        }
+        crate::harness::HarnessError::Refused(error) => WorkbenchError::from_wire(error),
         crate::harness::HarnessError::Busy(message) => WorkbenchError::new("busy", message),
         crate::harness::HarnessError::NotInstalled(message) => {
             WorkbenchError::new("not_installed", message)
@@ -1838,9 +1865,9 @@ echo spawn >> '{spawns}'
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) printf '{{"id":"%s","ok":true,"result":{{"protocol":1,"ops":["hello","work.assist.complete","work.runs.managed.prepare","work.runs.managed.stop"],"posture":"host",%s}}}}\n' "$id" "$promise" ;;
+    *'"op":"hello"'*) printf '{{"id":"%s","ok":true,"result":{{"protocol":2,"ops":["hello","work.assist.complete","work.runs.managed.prepare","work.runs.managed.stop"],"posture":"host",%s}}}}\n' "$id" "$promise" ;;
     *) code=$(cat '{answer}' 2>/dev/null)
-       if [ -n "$code" ]; then printf '{{"id":"%s","ok":false,"error":{{"code":"%s","message":"refused","retryable":false}}}}\n' "$id" "$code"
+       if [ -n "$code" ]; then printf '{{"id":"%s","ok":false,"error":{{"code":"%s","category":"dependency","retryable":false,"side_effects":"none","message":"refused"}}}}\n' "$id" "$code"
        else printf '{{"id":"%s","ok":true,"result":{{"ok":true,"provider":"anthropic","model":"m","text":"ok"}}}}\n' "$id"; fi ;;
   esac
 done
@@ -2104,7 +2131,7 @@ done
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) result='{"protocol":1,"ops":["hello","work.enhancements.configuration","work.tasks.suggest"],"posture":"host"}' ;;
+    *'"op":"hello"'*) result='{"protocol":2,"ops":["hello","work.enhancements.configuration","work.tasks.suggest"],"posture":"host"}' ;;
     *) result="{\"ok\":true,\"provider\":\"local\",\"model\":\"${MANVI_MODEL:-none}\",\"model_source\":\"env\",\"providers\":[\"local\"]}" ;;
   esac
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$result"

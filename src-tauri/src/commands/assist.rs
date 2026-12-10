@@ -401,12 +401,7 @@ mod assist_tests {
             model,
             provider,
             destination: "via Manvi".into(),
-            complete: Arc::new(|_| {
-                Err(crate::ai::ManviError {
-                    code: "x".into(),
-                    message: "x".into(),
-                })
-            }),
+            complete: Arc::new(|_| Err(crate::ai::ManviError::new("x", "x"))),
         }
     }
 

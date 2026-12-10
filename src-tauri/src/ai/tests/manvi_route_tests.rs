@@ -156,10 +156,7 @@ fn a_cloud_failure_is_surfaced_and_never_replaced_by_loopback() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (probes, _clear) = no_probe_installed();
-    let failure = ManviError {
-        code: "timeout".into(),
-        message: "the model call exceeded its deadline".into(),
-    };
+    let failure = ManviError::new("timeout", "the model call exceeded its deadline");
     let (cloud, _calls) = fake_manvi(Value::Null, Some(failure), 200_000);
 
     let error = run_with(
@@ -181,12 +178,10 @@ fn a_cloud_failure_is_surfaced_and_never_replaced_by_loopback() {
 
 #[test]
 fn a_manvi_without_the_op_gets_the_one_clear_update_message() {
-    let refusal = ManviError {
-        code: "unsupported_operation".into(),
-        message:
-            "This Manvi binary does not advertise work.assist.complete. Update Manvi to use x."
-                .into(),
-    };
+    let refusal = ManviError::new(
+        "unsupported_operation",
+        "This Manvi binary does not advertise work.assist.complete. Update Manvi to use x.",
+    );
     let complete: ManviComplete = Arc::new(move |_| Err(refusal.clone()));
     let error = run_with(
         Feature::ExplainCommit,
@@ -230,10 +225,7 @@ fn an_answer_from_another_provider_is_not_used() {
 #[test]
 fn a_commit_message_falls_back_to_the_patch_and_names_the_cloud_failure() {
     let repo = repo_with_staged_change();
-    let failure = ManviError {
-        code: "unavailable".into(),
-        message: "Manvi is not running".into(),
-    };
+    let failure = ManviError::new("unavailable", "Manvi is not running");
     let (cloud, _calls) = fake_manvi(Value::Null, Some(failure), 200_000);
     let sweeps = Arc::new(AtomicUsize::new(0));
     let counted = sweeps.clone();
@@ -360,10 +352,7 @@ fn a_local_mode_route_goes_through_manvi_and_expects_the_local_provider() {
 
 #[test]
 fn a_busy_manvi_gets_its_own_message() {
-    let busy = ManviError {
-        code: "E_BUSY".into(),
-        message: "two assist calls are in flight".into(),
-    };
+    let busy = ManviError::new("E_BUSY", "two assist calls are in flight");
     let (cloud, _calls) = fake_manvi(Value::Null, Some(busy), 200_000);
     let error = run_with(
         Feature::ExplainCommit,
@@ -385,10 +374,10 @@ fn a_busy_manvi_gets_its_own_message() {
 fn every_claude_route_call_tells_the_steward_what_it_learned_about_the_key() {
     use crate::harness::steward::take_key_answers_noted_here;
     let model = || "claude-sonnet-5-5".to_string();
-    let rejected = ManviError {
-        code: crate::ai::MANVI_PROVIDER_AUTH.into(),
-        message: "assist completion unavailable: anthropic: 401".into(),
-    };
+    let rejected = ManviError::new(
+        crate::ai::MANVI_PROVIDER_AUTH,
+        "assist completion unavailable: anthropic: 401",
+    );
     take_key_answers_noted_here();
 
     let (cloud, _calls) = fake_manvi(Value::Null, Some(rejected.clone()), 200_000);
@@ -441,10 +430,10 @@ fn every_claude_route_call_tells_the_steward_what_it_learned_about_the_key() {
 #[test]
 fn a_key_anthropic_rejected_says_to_replace_the_key_whatever_the_text() {
     // The code decides; text that merely mentions a key does not.
-    let rejected = ManviError {
-        code: crate::ai::MANVI_PROVIDER_AUTH.into(),
-        message: "assist completion unavailable: anthropic: 401".into(),
-    };
+    let rejected = ManviError::new(
+        crate::ai::MANVI_PROVIDER_AUTH,
+        "assist completion unavailable: anthropic: 401",
+    );
     let (cloud, _calls) = fake_manvi(Value::Null, Some(rejected), 200_000);
     let error = run_with(
         Feature::ExplainCommit,
@@ -456,10 +445,7 @@ fn a_key_anthropic_rejected_says_to_replace_the_key_whatever_the_text() {
     .expect_err("rejected key");
     assert_eq!(error.message(), crate::ai::REJECTED_KEY_MESSAGE);
 
-    let outage = ManviError {
-        code: "E_DEPENDENCY".into(),
-        message: "invalid x-api-key".into(),
-    };
+    let outage = ManviError::new("E_DEPENDENCY", "invalid x-api-key");
     let (cloud, _calls) = fake_manvi(Value::Null, Some(outage), 200_000);
     let error = run_with(
         Feature::ExplainCommit,

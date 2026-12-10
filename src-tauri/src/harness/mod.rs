@@ -2702,7 +2702,7 @@ reply() {
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
 }
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "@REQUESTS@"
   reply "$line" '{"action":"deny","rule":"scope.unplanned","severity":"soft","reason":"outside the plan","target":"docs/elsewhere.md","task_id":"TASK-7","demoted":"","degraded":["repo_map.unavailable"]}'
@@ -2716,7 +2716,7 @@ reply() {
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
 }
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 while IFS= read -r line; do
   reply "$line" '{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}'
 done
@@ -3127,7 +3127,7 @@ reply() {
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
 }
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "@REQUESTS@"
   case "$line" in
@@ -3315,7 +3315,7 @@ reply() {
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
 }
 IFS= read -r line || exit 1
-reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+reply "$line" '{"protocol":2,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
 while IFS= read -r line; do
   reply "$line" '{"action":"allow","rule":"","severity":"","reason":"allowed","target":"","task_id":"","demoted":"","degraded":[]}'
 done

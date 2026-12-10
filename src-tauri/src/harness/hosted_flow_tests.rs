@@ -46,7 +46,7 @@ impl Shared {
         }
         Ok(match op {
             "serve.status" => json!({
-                "protocol": 1,
+                "protocol": 2,
                 "owner_id": self.owner,
                 "process_id": self.process_id,
                 "controller": controller,
@@ -70,7 +70,7 @@ impl Shared {
                 .into_iter()
                 .filter(|op| Some(*op) != missing)
                 .collect();
-                json!({"protocol": 1, "ops": ops, "posture": "host"})
+                json!({"protocol": 2, "ops": ops, "posture": "host"})
             }
             "serve.stop_all" => {
                 let stopped: Vec<String> = relock(&self.jobs).drain(..).map(|(id, _)| id).collect();
@@ -157,7 +157,7 @@ fn serve_connection(stream: std::os::unix::net::UnixStream, shared: Arc<Shared>)
             Ok(result) => json!({"id": id, "ok": true, "result": result}),
             Err((code, message)) => json!({
                 "id": id, "ok": false,
-                "error": {"code": code, "message": message, "retryable": true}
+                "error": {"code": code, "category": "busy", "retryable": true, "side_effects": "none", "message": message}
             }),
         };
         if writeln!(writer, "{answer}").is_err() {
@@ -205,7 +205,7 @@ fn record_for(plan: &hosted::HostPlan, shared: &Shared, profile: &Path, selectio
             socket: plan.paths.socket.display().to_string(),
             owner_id: shared.owner.clone(),
             process_id: std::process::id(),
-            protocol: 1,
+            protocol: 2,
             selection: selection.to_string(),
             profile: profile.display().to_string(),
             restart: false,
@@ -452,7 +452,7 @@ fi
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) result='{"protocol":1,"ops":["hello","work.enhancements.configuration"],"posture":"host"}' ;;
+    *'"op":"hello"'*) result='{"protocol":2,"ops":["hello","work.enhancements.configuration"],"posture":"host"}' ;;
     *) result='{"ok":true,"model":"fixture-model"}' ;;
   esac
   printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$result"
@@ -546,7 +546,7 @@ fn a_server_cannot_be_ended_when_it_holds_runs_or_is_not_the_recorded_process() 
     let dir = short_dir();
     let paths = hosted::HostPaths::under(&dir.path().join("h"));
     let status = |pid: u32, jobs: &[&str]| hosted::ServeStatus {
-        protocol: 1,
+        protocol: 2,
         owner_id: format!("manvi-{pid}-1-ab"),
         process_id: pid,
         controller: true,
@@ -563,7 +563,7 @@ fn a_server_cannot_be_ended_when_it_holds_runs_or_is_not_the_recorded_process() 
         socket: paths.socket.display().to_string(),
         owner_id: format!("manvi-{pid}-1-ab"),
         process_id: pid,
-        protocol: 1,
+        protocol: 2,
         selection: "default".into(),
         profile: "/p".into(),
         restart: false,
@@ -606,7 +606,7 @@ fn a_live_process_that_is_not_the_one_recorded_is_not_signalled() {
         socket: paths.socket.display().to_string(),
         owner_id: format!("manvi-{pid}-1-ab"),
         process_id: pid,
-        protocol: 1,
+        protocol: 2,
         selection: "default".into(),
         profile: "/p".into(),
         restart: false,
@@ -614,7 +614,7 @@ fn a_live_process_that_is_not_the_one_recorded_is_not_signalled() {
         start_us: 1,
     };
     let status = hosted::ServeStatus {
-        protocol: 1,
+        protocol: 2,
         owner_id: record.owner_id.clone(),
         process_id: pid,
         controller: true,
