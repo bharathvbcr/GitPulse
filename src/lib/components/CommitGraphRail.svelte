@@ -22,7 +22,7 @@
   import { filterStore } from "../stores/filterStore";
   import { graphStore } from "../stores/graphStore";
   import { nextLoadLimit } from "../stores/graphLimits";
-  import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoState } from "../stores/repoStore";
   import { formatError } from "../ui/formatError";
 
   let {
@@ -54,7 +54,7 @@
 
   // Nothing here costs IPC: the graph store already holds every row it drew.
   const rows = $derived($graphStore.rows);
-  const refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  const refsByCommit = $derived(buildRefsByCommit($graphStore.refs, repoState.tags));
   const closeTargets = $derived(buildCloseTargets(rows));
   const authorCounts = $derived(countCommitsByAuthor(rows));
   const hasMore = $derived($graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null);
@@ -62,7 +62,7 @@
   let loadError = $state<string | null>(null);
 
   async function loadOlderHistory(): Promise<void> {
-    const path = $repoStore.currentPath;
+    const path = repoState.currentPath;
     if (!path || loadingMore) return;
     loadingMore = true;
     loadError = null;
@@ -116,13 +116,13 @@
   const freshness = untrack(() => freshnessStore.consumer(consumer));
 
   function hoverCommit(commitId: string | null): void {
-    const repo = $repoStore.currentPath;
+    const repo = repoState.currentPath;
     if (!repo || !commitId) commitHover.hide();
     else commitHover.show(repo, commitId);
   }
 
   function visible(commitIds: string[]): void {
-    const repo = $repoStore.currentPath;
+    const repo = repoState.currentPath;
     if (repo) void freshness.load(repo, commitIds);
   }
 </script>
@@ -140,7 +140,7 @@
   {loadError}
   {selectedCommitId}
   {compareBase}
-  workingTreeCount={$repoStore.statuses.length}
+  workingTreeCount={repoState.statuses.length}
   {width}
   hover={$commitHover}
   freshness={$freshnessStore.byRevision}

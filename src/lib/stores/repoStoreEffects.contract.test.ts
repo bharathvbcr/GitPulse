@@ -138,7 +138,8 @@ describe("file tree array identity", () => {
  * This is a ratchet. `KNOWN` is what the tree does today, per file; a new
  * whole-store array read in a component fails here, and so does fixing one
  * without lowering its count, so the list can only shrink. Migrate a file to
- * the field stores and delete its line.
+ * `repoState` (fine-grained Svelte 5 `$state.raw` properties, preferred) or
+ * the legacy field stores and delete its line.
  */
 describe("array operations on $repoStore", () => {
   const LISTS = "statuses|branches|openTabs|tags|stashEntries|recentRepos";
@@ -185,7 +186,6 @@ describe("array operations on $repoStore", () => {
   const KNOWN: Record<string, number> = {
     "App.svelte": 1,
     "lib/components/BlameViewer.svelte": 2,
-    "lib/components/BranchList.svelte": 6,
     "lib/components/CommandPalette.svelte": 1,
     "lib/components/CommitComposer.svelte": 1,
     "lib/components/ConflictEditor.svelte": 2,
@@ -196,7 +196,6 @@ describe("array operations on $repoStore", () => {
     "lib/components/RepoPanel.svelte": 1,
     "lib/components/RepoTabBar.svelte": 11,
     "lib/components/TaskAgentPanel.svelte": 1,
-    "lib/components/TaskBoard.svelte": 1,
     "lib/components/TerminalDock.svelte": 2,
     "lib/components/WorkView.svelte": 1,
     "lib/components/WorkspaceActions.svelte": 1,

@@ -8,14 +8,16 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
 // for it through `src/lib/testing/wallClock.ts`, which reads this flag.
 const coverageRun = process.argv.includes("--coverage") || process.env.npm_lifecycle_event === "coverage";
 
+const sharedDefine = {
+  __APP_VERSION__: JSON.stringify(appVersion()),
+  __APP_BUILD_ID__: JSON.stringify("vitest"),
+};
+
 export default defineConfig({
   // `vitest` watch mode runs on a vite dev server and its file watcher.
   plugins: [tailwindcss(), svelte(), gitpulseIgnoreNestedWorktrees()],
   // Same definition as the production build, from the same source.
-  define: {
-    __APP_VERSION__: JSON.stringify(appVersion()),
-    __APP_BUILD_ID__: JSON.stringify("vitest"),
-  },
+  define: sharedDefine,
   test: {
     environment: "node",
     env: { GITPULSE_COVERAGE_RUN: coverageRun ? "1" : "" },
@@ -27,7 +29,6 @@ export default defineConfig({
     // Tests whose cost is serial process spawns rather than CPU derive their
     // own budget from case count (src/lib/commit/agentCommit.stress.test.ts).
     maxWorkers: 4,
-    include: ["src/**/*.{test,spec}.{js,ts}", "scripts/**/*.test.ts", "harness/**/*.test.ts"],
     coverage: {
       provider: "v8",
       reporter: ["text", "lcov", "json-summary"],
@@ -64,5 +65,40 @@ export default defineConfig({
         "**/*.svelte", // owner: bharath; review by 2027-01-31; components run in the browser harnesses (bun run test:browser), not under v8 coverage
       ],
     },
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: "node",
+          include: ["src/**/*.{test,spec}.{js,ts}", "scripts/**/*.test.ts", "harness/**/*.test.ts"],
+          exclude: ["src/**/*.svelte.test.ts"],
+        },
+      },
+      {
+        extends: false,
+        plugins: [
+          tailwindcss(),
+          svelte({ dynamicCompileOptions: () => ({ generate: "client" }) }),
+          gitpulseIgnoreNestedWorktrees(),
+        ],
+        define: sharedDefine,
+        resolve: {
+          conditions: ["browser"],
+        },
+        ssr: {
+          resolve: {
+            conditions: ["browser"],
+          },
+        },
+        test: {
+          name: "svelte-client",
+          environment: "node",
+          env: { GITPULSE_COVERAGE_RUN: coverageRun ? "1" : "" },
+          globals: true,
+          maxWorkers: 4,
+          include: ["src/**/*.svelte.test.ts"],
+        },
+      },
+    ],
   },
 });

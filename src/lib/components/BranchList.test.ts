@@ -63,7 +63,7 @@ describe("BranchList header", () => {
     // The section label is the sentence-case gp-label (design-lint rules 1 and
     // 2 refuse the uppercase + tracking + text-[10px] spelling).
     const titleRow = header.match(
-      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{\$repoStore\.branches\.length\}\)\s*<\/div>/
+      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{repoState\.branches\.length\}\)\s*<\/div>/
     );
     expect(header).not.toContain("uppercase");
     expect(titleRow).not.toBeNull();
@@ -235,7 +235,7 @@ describe("BranchList", () => {
     // …and the handler re-checks in flight: two same-tick clicks cannot fire
     // two racing AI invokes before Svelte flushes the disabled attribute.
     expect(source).toContain("if (suggesting) return;");
-    expect(source).toContain("const repo = $repoStore.currentPath;");
+    expect(source).toContain("const repo = repoState.currentPath;");
   });
 
   it("routes menu copies through the shared fallback and exposes failures", () => {
@@ -256,7 +256,7 @@ describe("BranchList", () => {
 describe("BranchList create-form safety", () => {
   it("bails out of suggestName when the repo changed mid-flight (race)", () => {
     const fn = source.slice(source.indexOf("async function suggestName"), source.indexOf("function openBranchMenu"));
-    expect(fn).toContain("const repo = $repoStore.currentPath");
+    expect(fn).toContain("const repo = repoState.currentPath");
     // The guard counts switches rather than comparing the endpoints: a path
     // comparison lets A -> B -> A through, and BranchList outlives the switch.
     expect(fn).toContain("const epoch = tabScope.epoch");
@@ -658,7 +658,7 @@ describe("BranchList freshness badges", () => {
     expect(repo).not.toContain("$repoStore");
     expect(repo).toContain("freshnessStore.forRepo($currentRepoPath);");
     expect(source).toContain('const freshness = freshnessStore.consumer("branches");');
-    expect(source).toContain("const branchInfos = $derived($repoStore.branches);");
+    expect(source).toContain("const branchInfos = $derived(repoState.branches);");
   });
 
   it("never resets the shared store unconditionally", () => {

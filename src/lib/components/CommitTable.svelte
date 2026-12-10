@@ -2,7 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { get } from "svelte/store";
   import { graphStore } from "../stores/graphStore";
-  import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoState, repoStore } from "../stores/repoStore";
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
   import { filterStore } from "../stores/filterStore";
   import { themeStore } from "../stores/themeStore";
@@ -91,7 +91,7 @@
   });
 
   async function loadMore() {
-    const path = $repoStore.currentPath;
+    const path = repoState.currentPath;
     if (!path || isLoadingMore) return;
     isLoadingMore = true;
     try {
@@ -330,7 +330,7 @@
     schedulePaint();
   }
 
-  let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, repoState.tags));
 
   let totalCommits = $derived(filteredRows.length);
 
@@ -452,7 +452,7 @@
    * The commit every pane describes: row highlight, canvas ring, header and
    * diff all key on this one id (see graph/currentCommit.ts).
    */
-  const repoSelectedId = $derived($repoStore.selectedCommitId);
+  const repoSelectedId = $derived(repoState.selectedCommitId);
   const graphSelectedId = $derived($graphStore.selectedCommit?.id ?? null);
   let currentId = $derived(
     resolveCurrentCommitId(repoSelectedId, graphSelectedId, $graphStore.rows),
@@ -722,7 +722,7 @@
     });
   });
 
-  const selectedCommitId = $derived($repoStore.selectedCommitId);
+  const selectedCommitId = $derived(repoState.selectedCommitId);
   $effect(() => {
     filteredRows;
     startIndex;
@@ -959,7 +959,7 @@
           class="gp-btn shrink-0"
           data-size="sm"
           onclick={() => {
-            const path = $repoStore.currentPath;
+            const path = repoState.currentPath;
             if (!path) return;
             // Repeat the request that failed, page size included: a bare
             // reload would ask for the old, smaller page.

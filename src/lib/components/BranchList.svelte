@@ -1,7 +1,7 @@
 <script lang="ts">
   import { harnessStore } from "../stores/harnessStore";
   import { onMount, tick, untrack } from "svelte";
-  import { currentRepoPath, repoStore, type BranchInfo, type TagInfo } from "../stores/repoStore";
+  import { currentRepoPath, repoState, repoStore, type BranchInfo, type TagInfo } from "../stores/repoStore";
   import { askConfirm, askText } from "../stores/modalStore";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
@@ -193,13 +193,13 @@
   let scrollTop = $state(0);
   let viewportHeight = $state(450);
 
-  let workAdd = $derived($repoStore.statuses.reduce((n, s) => n + (s.additions || 0), 0));
-  let workDel = $derived($repoStore.statuses.reduce((n, s) => n + (s.deletions || 0), 0));
-  let statsPending = $derived($repoStore.statsPending ?? false);
-  let statsFailed = $derived($repoStore.statsFailed ?? false);
+  let workAdd = $derived(repoState.statuses.reduce((n, s) => n + (s.additions || 0), 0));
+  let workDel = $derived(repoState.statuses.reduce((n, s) => n + (s.deletions || 0), 0));
+  let statsPending = $derived(repoState.statsPending ?? false);
+  let statsFailed = $derived(repoState.statsFailed ?? false);
 
   // Grouping, filtering, and flattening pipeline
-  let groupedSections = $derived(groupBranches($repoStore.branches, $repoStore.tags, pinnedNames));
+  let groupedSections = $derived(groupBranches(repoState.branches, repoState.tags, pinnedNames));
   let filteredSections = $derived(filterBranchSections(groupedSections, debouncedQuery, activeTab));
   let allRows = $derived(flattenRows(filteredSections, isCollapsed));
 
@@ -238,15 +238,15 @@
   // Counts for quick filter tabs. The pinned chip mirrors the Pinned SECTION,
   // which only lists names that still resolve to live branches — counting the
   // stored set would advertise pins whose branches were deleted elsewhere.
-  let localCount = $derived($repoStore.branches.filter((b) => !b.is_remote).length);
-  let remoteCount = $derived($repoStore.branches.filter((b) => b.is_remote).length);
+  let localCount = $derived(repoState.branches.filter((b) => !b.is_remote).length);
+  let remoteCount = $derived(repoState.branches.filter((b) => b.is_remote).length);
   let pinnedCount = $derived(
     groupedSections.find((s) => s.kind === "pinned")?.branchCount ?? 0
   );
   let staleCount = $derived(
-    $repoStore.branches.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
+    repoState.branches.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
   );
-  let activeCount = $derived($repoStore.branches.length - staleCount);
+  let activeCount = $derived(repoState.branches.length - staleCount);
 
   function isCollapsed(id: string, kind: BranchSection["kind"]): boolean {
     if (id in collapsed) return collapsed[id];
@@ -312,7 +312,7 @@
   let pinnedSignature: string | null = null;
 
   function loadPinned() {
-    const path = $repoStore.currentPath;
+    const path = repoState.currentPath;
     if (!path) return;
     let raw: string | null = null;
     try {
@@ -331,7 +331,7 @@
   }
 
   function savePinned() {
-    const path = $repoStore.currentPath;
+    const path = repoState.currentPath;
     if (!path) return;
     // saveRepoPins writes the blob and bumps the repo to the front of the
     // pinned-index (MRU), which is what lets prunePinnedIndex later evict
@@ -340,7 +340,7 @@
   }
 
   function locateCurrentBranch() {
-    const curr = $repoStore.currentBranch;
+    const curr = repoState.currentBranch;
     if (!curr) return;
 
     const nextCollapsed: Record<string, boolean> = { ...collapsed, local: false };
@@ -403,7 +403,7 @@
    * otherwise. The reset depends on the repository alone.
    */
   const freshness = freshnessStore.consumer("branches");
-  const branchInfos = $derived($repoStore.branches);
+  const branchInfos = $derived(repoState.branches);
   const branchTips = $derived([...new Set(branchInfos.map((b) => b.tip_commit_id))]);
   const defaultBranchName = $derived(
     branchInfos.find((b) => b.is_default && !b.is_remote)?.name ?? null,
@@ -523,7 +523,7 @@
     // In-flight flag guards same-tick double clicks: the disabled attribute
     // only updates after Svelte flushes, so two rapid clicks could both pass.
     if (suggesting) return;
-    const repo = $repoStore.currentPath;
+    const repo = repoState.currentPath;
     if (!repo) return;
     const epoch = tabScope.epoch;
     suggesting = true;
@@ -648,7 +648,7 @@
   // against the branch as it exists NOW (is_current/is_remote gating), not
   // the snapshot captured at right-click time.
   function liveBranch(stale: BranchInfo): BranchInfo {
-    return $repoStore.branches.find((b) => b.name === stale.name && b.is_remote === stale.is_remote) ?? stale;
+    return repoState.branches.find((b) => b.name === stale.name && b.is_remote === stale.is_remote) ?? stale;
   }
 
   async function copyText(value: string) {
@@ -662,11 +662,11 @@
 
   function runMerge(branch?: BranchInfo, mode: MergeMode = "default") {
     closeMenu({ restoreFocus: true });
-    const repoPath = $repoStore.currentPath;
+    const repoPath = repoState.currentPath;
     if (!repoPath) return;
     mergeRequest = {
       repoPath,
-      targetBranch: $repoStore.currentBranch,
+      targetBranch: repoState.currentBranch,
       sourceRef: branch ? mergeRef(branch) : "",
       mode,
     };
@@ -759,7 +759,7 @@
 
   async function runCompare(branch: BranchInfo) {
     closeMenu();
-    const from = $repoStore.currentBranch || $repoStore.defaultBranch || "main";
+    const from = repoState.currentBranch || repoState.defaultBranch || "main";
     await repoStore.selectRangeDiff(from, localNameFor(branch));
   }
 
@@ -1274,7 +1274,7 @@
   <!-- Header Bar -->
   <div class="flex flex-col gap-1 px-2 min-w-0 {gapBand}">
     <div class="gp-label">
-      Branches ({$repoStore.branches.length})
+      Branches ({repoState.branches.length})
     </div>
     <div class="flex flex-nowrap gap-1 min-w-0">
       <button
@@ -1328,21 +1328,21 @@
   </div>
 
   <div class="px-1 {gapBand}">
-    <button type="button" class="gp-btn w-full justify-center gap-1.5" data-size="sm" aria-label="Merge branches" disabled={!$repoStore.currentPath} onclick={() => runMerge()}>
+    <button type="button" class="gp-btn w-full justify-center gap-1.5" data-size="sm" aria-label="Merge branches" disabled={!repoState.currentPath} onclick={() => runMerge()}>
       <GitMerge size={13} /> Merge…
     </button>
   </div>
 
-  {#if $repoStore.tagsFailed}
+  {#if repoState.tagsFailed}
     <!-- An unreadable tag list must not render as "no tags". -->
     <p class="px-2 {gapBand} flex items-start gap-1.5 text-meta text-unknown">
       <AlertTriangle size={11} class="mt-0.5 shrink-0" />
       <span>The tag list couldn't be read, so this may not be complete.</span>
     </p>
-  {:else if $repoStore.tagsTruncated}
+  {:else if repoState.tagsTruncated}
     <p class="px-2 {gapBand} flex items-start gap-1.5 text-meta text-warn">
       <AlertTriangle size={11} class="mt-0.5 shrink-0" />
-      <span>Showing the newest {$repoStore.tags.length} tags. Older tags exist and are not listed.</span>
+      <span>Showing the newest {repoState.tags.length} tags. Older tags exist and are not listed.</span>
     </p>
   {/if}
 

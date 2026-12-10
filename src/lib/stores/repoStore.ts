@@ -144,6 +144,7 @@ import type {
   RepoStoreDeps,
 } from "../repos/storeTypes";
 import { createProjectionCache, emptyProjected, project } from "../repos/projection";
+import { createRepoReactiveState } from "./repoState.svelte";
 
 export type {
   MutationOutcome,
@@ -213,20 +214,26 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     workspaceError: null,
   };
 
-  const { subscribe, set: setPublished } = writable<RepoState>(emptyProjected());
+  const initialProjected = emptyProjected();
+  const reactiveState = createRepoReactiveState(initialProjected);
+  const { subscribe, set: setPublished } = writable<RepoState>(initialProjected);
   // The projection as the sessions say it, before features are subtracted:
   // turning a feature back on must restore what was saved, so the clamp is
   // applied where the view is read and never written into a session.
-  let projected: RepoState = emptyProjected();
+  let projected: RepoState = initialProjected;
   let disabledNow: readonly string[] = [];
+  function commitPublished(next: RepoState) {
+    reactiveState.apply(next);
+    setPublished(next);
+  }
   function set(state: RepoState) {
     projected = state;
-    setPublished(applyFeatureClamp(state, disabledNow));
+    commitPublished(applyFeatureClamp(state, disabledNow));
   }
   featureStore.subscribe(({ disabled }) => {
     if (disabled === disabledNow) return;
     disabledNow = disabled;
-    setPublished(applyFeatureClamp(projected, disabled));
+    commitPublished(applyFeatureClamp(projected, disabled));
   });
 
   function field<T>(select: (state: RepoState) => T): Readable<T> {
@@ -772,6 +779,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
 
   const store = {
     subscribe,
+    /** Fine-grained Svelte 5 reactive state (`$state.raw` per property). */
+    state: reactiveState as Readonly<RepoState>,
     currentPath: derived({ subscribe }, (state) => state.currentPath),
     statuses: field((state) => state.statuses),
     branches: field((state) => state.branches),
@@ -1447,5 +1456,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
 }
 
 export const repoStore = createRepoStore();
+/** Fine-grained Svelte 5 reactive view of `repoStore`. Reading `repoState.x` tracks only `x`. */
+export const repoState: Readonly<RepoState> = repoStore.state;
 /** `repoStore.currentPath`, importable as a store of its own. */
 export const currentRepoPath = repoStore.currentPath;

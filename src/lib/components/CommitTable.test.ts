@@ -132,7 +132,7 @@ describe("tag standing on graph chips", () => {
     // The graph reloads on every repo switch; a second command here would be a
     // per-load cost for a chip. repoStore.tags already carries the comparison.
     // How the standing attaches is graph/graphDecorations' (tested there).
-    expect(source).toContain("buildRefsByCommit($graphStore.refs, $repoStore.tags)");
+    expect(source).toContain("buildRefsByCommit($graphStore.refs, repoState.tags)");
     expect(source).not.toContain("cmd_tag_cleanup_plan");
     expect(source).not.toContain("cmd_list_tags");
   });
