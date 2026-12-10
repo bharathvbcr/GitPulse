@@ -36,6 +36,7 @@ pub mod desktop;
 pub mod desktop;
 pub mod devmap;
 pub mod diff;
+#[cfg(feature = "gui")]
 pub mod docs;
 pub mod engine;
 pub mod env_compat;
@@ -64,6 +65,7 @@ pub mod listeners;
 pub mod local_socket;
 pub mod logging;
 pub mod lru_map;
+#[cfg(feature = "gui")]
 pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;
@@ -94,6 +96,7 @@ pub mod singleflight;
 pub mod stack;
 pub mod storage;
 pub mod supervisor;
+#[cfg(feature = "gui")]
 pub mod syntax;
 pub mod sysload;
 pub mod task_source;
