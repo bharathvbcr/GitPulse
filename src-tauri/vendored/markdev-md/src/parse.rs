@@ -157,24 +157,49 @@ impl DerefMut for ParseAccumulator {
     }
 }
 
-/// Parser options MarkDev renders with.
+/// Markdown syntax dialect used when parsing.
+///
+/// [`Dialect::ObsidianVault`] is the default for MarkDev notes and enables
+/// Obsidian extensions (wikilinks, `#tags`, `==highlights==`, `%%comments%%`,
+/// `^[inline footnotes]`, `^block-id` anchors, and custom task statuses).
+/// [`Dialect::StrictGfm`] disables Obsidian-only syntax so portable CommonMark
+/// and GitHub-flavored Markdown documents are parsed without mutating literal
+/// prose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dialect {
+    /// MarkDev's default Obsidian-compatible vault dialect.
+    #[default]
+    ObsidianVault,
+    /// Portable CommonMark + GitHub-flavored Markdown without Obsidian syntax.
+    StrictGfm,
+}
+
+/// Parser options for the given [`Dialect`].
 ///
 /// Deliberately excludes `ENABLE_SUBSCRIPT`/`ENABLE_SUPERSCRIPT`: subscript
 /// re-reads `~x~` as subscript rather than strikethrough, which would quietly
 /// change how existing notes render. Also excludes `ENABLE_SMART_PUNCTUATION`,
 /// which rewrites text content and would desynchronise offsets from the
 /// characters actually in the buffer.
-pub fn options() -> Options {
-    Options::ENABLE_TABLES
+pub fn options_for(dialect: Dialect) -> Options {
+    let base = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH
         | Options::ENABLE_GFM
-        | Options::ENABLE_WIKILINKS
         | Options::ENABLE_DEFINITION_LIST
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
+        | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
+    match dialect {
+        Dialect::ObsidianVault => base | Options::ENABLE_WIKILINKS,
+        Dialect::StrictGfm => base,
+    }
+}
+
+/// Parser options MarkDev renders with ([`Dialect::ObsidianVault`]).
+pub fn options() -> Options {
+    options_for(Dialect::ObsidianVault)
 }
 
 /// Column alignment for the table currently being walked.
@@ -261,11 +286,23 @@ struct Frame {
     extra_markers: Vec<Range<usize>>,
 }
 
-/// Parses `source` into the flat model the editor renders from.
+/// Parses `source` into the flat model the editor renders from using
+/// [`Dialect::ObsidianVault`].
 ///
 /// The result is atomic: every source, event, nesting, record, and string cap
 /// is enforced while building, and no partial [`ParseResult`] is returned.
 pub fn parse_checked(source: &str) -> Result<ParseResult, ParseError> {
+    parse_checked_with_dialect(source, Dialect::ObsidianVault)
+}
+
+/// Parses `source` into the flat model using the requested [`Dialect`].
+///
+/// The result is atomic: every source, event, nesting, record, and string cap
+/// is enforced while building, and no partial [`ParseResult`] is returned.
+pub fn parse_checked_with_dialect(
+    source: &str,
+    dialect: Dialect,
+) -> Result<ParseResult, ParseError> {
     if source.len() > MAX_DOCUMENT_BYTES {
         return Err(ParseError::SourceTooLarge);
     }
@@ -290,7 +327,7 @@ pub fn parse_checked(source: &str) -> Result<ParseResult, ParseError> {
     let mut tables = TableState::default();
     let mut event_count = 0usize;
 
-    for (event, range) in Parser::new_ext(source, options()).into_offset_iter() {
+    for (event, range) in Parser::new_ext(source, options_for(dialect)).into_offset_iter() {
         charge_event(&mut event_count)?;
         match event {
             Event::Start(tag) => {
@@ -484,7 +521,7 @@ pub fn parse_checked(source: &str) -> Result<ParseResult, ParseError> {
 
             // Plain content: covered, never a marker.
             Event::Text(_) => {
-                if verbatim == 0 {
+                if verbatim == 0 && dialect == Dialect::ObsidianVault {
                     scan_text_extensions(source, &range, &mapper, &mut result, &block_stack)?;
                 }
                 cover(&mut stack, range);
@@ -511,8 +548,10 @@ pub fn parse_checked(source: &str) -> Result<ParseResult, ParseError> {
 
     collect_delimited_math(source, &mapper, &mut result)?;
     collect_link_reference_definitions(source, &mapper, &mut result)?;
-    collect_obsidian_extensions(source, &mapper, &mut result)?;
-    collect_cross_run_highlights(source, &mapper, &mut result)?;
+    if dialect == Dialect::ObsidianVault {
+        collect_obsidian_extensions(source, &mapper, &mut result)?;
+        collect_cross_run_highlights(source, &mapper, &mut result)?;
+    }
 
     result.spans.sort_by_key(|s| (s.start, s.end));
     result.markers.sort_by_key(|m| (m.start, m.end));
