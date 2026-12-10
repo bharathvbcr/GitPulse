@@ -74,7 +74,7 @@
   const loadError = onboardingStore.loadError;
   const actionError = onboardingStore.actionError;
 
-  const steps: { id: WizardStep; label: string }[] = [
+  const allSteps: { id: WizardStep; label: string }[] = [
     { id: "explain", label: t("setup.step.explain") },
     { id: "source", label: t("setup.step.source") },
     { id: "preflight", label: t("setup.step.preflight") },
@@ -83,6 +83,20 @@
     { id: "connect", label: t("setup.step.connect") },
     { id: "done", label: t("setup.step.done") },
   ];
+
+  const bundledSteps: { id: WizardStep; label: string }[] = [
+    { id: "explain", label: "Ready" },
+    { id: "verify", label: t("setup.step.verify") },
+    { id: "connect", label: t("setup.step.connect") },
+  ];
+
+  const BUNDLED_SIDECAR_LIST = [
+    { id: "devmap", label: "devmap", role: "Code map & symbol graph" },
+    { id: "dcstore", label: "dcstore", role: "Workbench store" },
+    { id: "dcverify", label: "dcverify", role: "Verification gate" },
+    { id: "dcgrep", label: "dcgrep", role: "Fast repo search" },
+    { id: "manvi", label: "manvi", role: "Policy & agent host" },
+  ] as const;
 
   let cloneParent = $state("");
   let cloneNote = $state<string | null>(null);
@@ -107,12 +121,16 @@
   const recommendedReady = $derived(
     Boolean($status?.devmap?.installed && $status?.manvi?.installed && analysisComplete),
   );
+  const devmapBundled = $derived($status?.devmap?.lookup === "bundled_sidecar");
+  const manviBundled = $derived($status?.manvi?.lookup === "bundled_sidecar");
+  const bundledReady = $derived(recommendedReady && (devmapBundled || manviBundled));
+  const activeSteps = $derived(bundledReady ? bundledSteps : allSteps);
   const bestRung = $derived(bestInstallRung($ladder));
   const anyMissingInstallReady = $derived(
     (!analysisComplete && ($status?.devmap?.install_ready ?? true)) ||
       (!$status?.manvi?.installed && ($status?.manvi?.install_ready ?? true)),
   );
-  const stepIndex = $derived(steps.findIndex((s) => s.id === $wizard.step));
+  const stepIndex = $derived(Math.max(0, activeSteps.findIndex((s) => s.id === $wizard.step)));
   const otherTool = $derived<ExternalTool>($wizard.tool === "devmap" ? "manvi" : "devmap");
   const otherStatus = $derived(
     $status ? (otherTool === "devmap" ? $status.devmap : $status.manvi) : null,
@@ -184,7 +202,7 @@
   }
 
   function stepBack() {
-    if (stepIndex > 0) setWizardStep(steps[stepIndex - 1].id);
+    if (stepIndex > 0) setWizardStep(activeSteps[stepIndex - 1].id);
   }
 
   function onDialogKeydown(event: KeyboardEvent) {
@@ -258,7 +276,7 @@
       <!-- Stepper & Tool Switcher -->
       <div class="bg-background/40 px-5 py-2.5 space-y-2.5">
         <nav aria-label="Setup steps" class="flex items-center gap-1 overflow-x-auto pb-0.5">
-          {#each steps as s, idx (s.id)}
+          {#each activeSteps as s, idx (s.id)}
             <button
               type="button"
               aria-current={$wizard.step === s.id ? "step" : undefined}
@@ -298,7 +316,11 @@
                   data-tone={rowStatus.installed ? "ok" : "warn"}
                   data-kind="label"
                 >
-                  {rowStatus.installed ? "Ready" : "Not installed"}
+                  {rowStatus.installed
+                    ? rowStatus.lookup === "bundled_sidecar"
+                      ? "Bundled · Ready"
+                      : "Ready"
+                    : "Not installed"}
                 </span>
               {/if}
             </button>
@@ -307,7 +329,7 @@
       </div>
 
       <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs text-textSecondary">
-        {#if $wizard.tool === "devmap"}
+        {#if $wizard.tool === "devmap" && !bundledReady}
           <div class="space-y-1.5">
             <p class="gp-label">DevCouncil components</p>
             <div class="grid gap-2 sm:grid-cols-3">
@@ -328,6 +350,54 @@
         {/if}
 
         {#if $wizard.step === "explain"}
+          {#if bundledReady}
+            <div class="rounded-xl border border-accent/35 bg-accent/8 p-3.5 space-y-3" data-testid="setup-bundled-ready">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="text-meta font-semibold text-textPrimary">Companion tools bundled with Waylode</div>
+                  <p class="text-micro text-textMuted">
+                    Schema-matched DevCouncil and Manvi binaries are included in this app — no compilers or downloads needed.
+                  </p>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <span class="gp-chip text-micro" data-tone="ok" data-kind="label">
+                    Analysis {$suite ? `${analysisReadyCount}/4` : "4/4"}
+                  </span>
+                  <span class="gp-chip text-micro" data-tone="ok" data-kind="label">
+                    manvi Ready
+                  </span>
+                </div>
+              </div>
+
+              <ul class="grid gap-1.5 sm:grid-cols-2" data-testid="setup-bundled-list">
+                {#each BUNDLED_SIDECAR_LIST as item (item.id)}
+                  <li class="flex items-center justify-between gap-2 rounded-lg border border-edge bg-background/60 px-2.5 py-1.5">
+                    <div class="min-w-0">
+                      <span class="font-mono text-meta font-medium text-textPrimary">{item.label}</span>
+                      <span class="ml-1.5 text-micro text-textMuted">{item.role}</span>
+                    </div>
+                    <span class="gp-chip text-micro shrink-0" data-tone="ok" data-kind="label">
+                      Bundled · Ready
+                    </span>
+                  </li>
+                {/each}
+              </ul>
+
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <button
+                  type="button"
+                  class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1.5"
+                  onclick={() => setWizardStep("connect")}
+                >
+                  Continue to Connect
+                  <ChevronRight size={12} />
+                </button>
+                <button type="button" class="gp-btn text-meta" onclick={() => setWizardStep("verify")}>
+                  Verify binaries
+                </button>
+              </div>
+            </div>
+          {:else}
           <div class="rounded-xl border border-accent/35 bg-accent/8 p-3.5 space-y-2.5" data-testid="setup-express-install">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -481,6 +551,7 @@
               <p>{bundleInstallTip($hostPlatform.os)}</p>
             {/if}
           </div>
+          {/if}
 
         {:else if $wizard.step === "source"}
           <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-3 space-y-2">
@@ -898,10 +969,14 @@
             Back
           </button>
           <span class="text-micro text-textMuted font-mono">
-            Step {stepIndex + 1} of {steps.length}
+            Step {stepIndex + 1} of {activeSteps.length}
           </span>
           {#if $wizard.step === "explain"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("source")}>
+            <button
+              type="button"
+              class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
+              onclick={() => setWizardStep(bundledReady ? "verify" : "source")}
+            >
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "source"}
@@ -921,9 +996,15 @@
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "connect"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("done")}>
-              Continue <ChevronRight size={12} />
-            </button>
+            {#if bundledReady}
+              <button type="button" class="gp-btn gp-btn-primary text-meta" onclick={() => void finishSetup()}>
+                Done
+              </button>
+            {:else}
+              <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("done")}>
+                Continue <ChevronRight size={12} />
+              </button>
+            {/if}
           {/if}
         </div>
       {/if}

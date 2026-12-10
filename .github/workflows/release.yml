@@ -377,18 +377,22 @@ jobs:
           # AppImage. Building on 24.04 would silently drop older distros.
           # The aarch64 leg keeps the same floor on GitHub's native ARM image.
           - platform: 'ubuntu-22.04'
+            target: 'x86_64-unknown-linux-gnu'
             args: ''
             limit: 90
           - platform: 'ubuntu-22.04-arm'
+            target: 'aarch64-unknown-linux-gnu'
             args: ''
             limit: 90
           - platform: 'windows-latest'
+            target: 'x86_64-pc-windows-msvc'
             args: ''
             limit: 90
           # Native arm64 runner, not a cross build: libsqlite3-sys's bundled
           # C build does not cross-compile to MSVC from another host. The
           # ci.yml arm-bundle job proves both ARM legs on demand.
           - platform: 'windows-11-arm'
+            target: 'aarch64-pc-windows-msvc'
             args: ''
             limit: 90
 
@@ -430,6 +434,13 @@ jobs:
         with:
           toolchain: '1.100.0'
 
+      - name: Setup Go (Linux Sidecars)
+        if: startsWith(matrix.platform, 'ubuntu-')
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.24'
+          cache: false
+
       - name: Key the Rust cache to this runner image
         shell: bash
         run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
@@ -446,6 +457,39 @@ jobs:
 
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Restore Bundled Sidecars Cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/waylode-sidecars
+          key: waylode-sidecars-${{ matrix.target }}-${{ hashFiles('src-tauri/src/tool_install/mod.rs', 'scripts/build-sidecars.mjs') }}
+
+      - name: Build Bundled Sidecars
+        shell: bash
+        run: node scripts/build-sidecars.mjs --target "${{ matrix.target }}"
+
+      - name: Save Bundled Sidecars Cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/waylode-sidecars
+          key: waylode-sidecars-${{ matrix.target }}-${{ hashFiles('src-tauri/src/tool_install/mod.rs', 'scripts/build-sidecars.mjs') }}
+
+      - name: Sign Bundled Sidecars (Windows)
+        if: startsWith(matrix.platform, 'windows-')
+        shell: pwsh
+        run: |
+          $target = "${{ matrix.target }}"
+          $bins = @("devmap", "dcstore", "dcverify", "dcgrep")
+          foreach ($name in $bins) {
+            $exe = "src-tauri/binaries/$name-$target.exe"
+            if (-not (Test-Path $exe) -or (Get-Item $exe).Length -eq 0) {
+              throw "Missing or empty Windows sidecar: $exe"
+            }
+            if ($env:WINDOWS_SIGN_CERT_THUMBPRINT) {
+              signtool sign /sha1 $env:WINDOWS_SIGN_CERT_THUMBPRINT /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe
+            }
+          }
 
       # A beta (X.Y.Z-beta.N) ships no .rpm: RPM forbids `-` in a version, and
       # Tauri has no rpm-only version setting, so its bundler fails on one. The
@@ -468,6 +512,8 @@ jobs:
       - name: Build Tauri Desktop Application
         id: tauri
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        env:
+          WAYLODE_REQUIRE_SIDECARS: '1'
         with:
           # No updater plugin is configured in tauri.conf.json, so there is no
           # latest.json to publish. v1 renamed the v0 updater-json input; the
@@ -675,6 +721,12 @@ jobs:
           toolchain: '1.100.0'
           targets: ${{ matrix.triple }}
 
+      - name: Setup Go (macOS Sidecars)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.24'
+          cache: false
+
       - name: Key the Rust cache to this runner image
         shell: bash
         run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
@@ -691,6 +743,22 @@ jobs:
 
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Restore Bundled Sidecars Cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/waylode-sidecars
+          key: waylode-sidecars-${{ matrix.triple }}-${{ hashFiles('src-tauri/src/tool_install/mod.rs', 'scripts/build-sidecars.mjs') }}
+
+      - name: Build Bundled Sidecars
+        run: node scripts/build-sidecars.mjs --target "${{ matrix.triple }}"
+
+      - name: Save Bundled Sidecars Cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/waylode-sidecars
+          key: waylode-sidecars-${{ matrix.triple }}-${{ hashFiles('src-tauri/src/tool_install/mod.rs', 'scripts/build-sidecars.mjs') }}
 
       - name: Download The Frontend
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -726,6 +794,7 @@ jobs:
       - name: Compile Every Binary For This Architecture
         env:
           TRIPLE: ${{ matrix.triple }}
+          WAYLODE_REQUIRE_SIDECARS: '1'
         run: |
           set -euo pipefail
           bun tauri build --target "$TRIPLE" --no-bundle --config '{"build":{"beforeBuildCommand":""}}' -- --locked
@@ -767,10 +836,23 @@ jobs:
           }
           const outDir = path.join(process.env.RUNNER_TEMP, "bins");
           mkdirSync(outDir, { recursive: true });
-          execFileSync("tar", ["-cf", path.join(outDir, "bins.tar"), "-C", dir, ...names], {
-            stdio: "inherit",
-            env: { ...process.env, COPYFILE_DISABLE: "1" },
-          });
+          const sidecarDir = path.join("src-tauri", "binaries");
+          const sidecarNames = ["devmap", "dcstore", "dcverify", "dcgrep", "manvi"].map((n) => `${n}-${triple}`);
+          for (const sidecar of sidecarNames) {
+            const file = path.join(sidecarDir, sidecar);
+            if (!existsSync(file)) throw new Error(`${file} was not built`);
+            const archs = execFileSync("lipo", ["-archs", file], { encoding: "utf8" }).trim();
+            if (archs !== expected) throw new Error(`${file} is ${archs}, expected ${expected}`);
+            console.log(`sidecar ${sidecar}: ${statSync(file).size} bytes, ${archs}`);
+          }
+          execFileSync(
+            "tar",
+            ["-cf", path.join(outDir, "bins.tar"), "-C", dir, ...names, "-C", path.resolve(sidecarDir), ...sidecarNames],
+            {
+              stdio: "inherit",
+              env: { ...process.env, COPYFILE_DISABLE: "1" },
+            },
+          );
           NODE
 
       - name: Upload The Binaries
@@ -846,6 +928,21 @@ jobs:
             mkdir -p "src-tauri/target/$triple/release"
             tar -xf "$RUNNER_TEMP/bins/macos-bins-$triple/bins.tar" -C "src-tauri/target/$triple/release"
           done
+          mkdir -p src-tauri/binaries
+          for sidecar in devmap dcstore dcverify dcgrep manvi; do
+            arm="src-tauri/target/aarch64-apple-darwin/release/${sidecar}-aarch64-apple-darwin"
+            x64="src-tauri/target/x86_64-apple-darwin/release/${sidecar}-x86_64-apple-darwin"
+            uni="src-tauri/binaries/${sidecar}-universal-apple-darwin"
+            lipo -create -output "$uni" "$arm" "$x64"
+            chmod 755 "$uni"
+            rm -f "$arm" "$x64"
+            archs=$(lipo -archs "$uni")
+            echo "sidecar ${sidecar}: $archs"
+            case "$archs" in
+              "x86_64 arm64"|"arm64 x86_64") ;;
+              *) echo "::error::$uni is not universal ($archs)."; exit 1 ;;
+            esac
+          done
           main=$(node -p 'JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).mainBinaryName')
           out=src-tauri/target/universal-apple-darwin/release
           mkdir -p "$out"
@@ -864,6 +961,8 @@ jobs:
       # compiles nothing and needs no dist/. The extra arguments are the bundle
       # targets for this version (see "Bundle Targets For This Version").
       - name: Bundle Without Compiling
+        env:
+          WAYLODE_REQUIRE_SIDECARS: '1'
         run: |
           set -euo pipefail
           read -r -a extra <<< "$(node scripts/check-release-assets.mjs --bundle-args macos-latest)"
@@ -872,6 +971,17 @@ jobs:
 
       - name: Inspect macOS Universal App Bundle
         run: node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal
+
+      - name: Verify Signed Bundled Sidecars (macOS)
+        run: |
+          set -euo pipefail
+          app="src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app"
+          for bin in waylode waylode-mcp waylode-hook devmap dcstore dcverify dcgrep manvi; do
+            path="$app/Contents/MacOS/$bin"
+            test -x "$path"
+            codesign --verify --strict --verbose=2 "$path"
+          done
+          codesign --verify --deep --strict --verbose=2 "$app"
 
       # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
       # into the release terminal daemon binary.

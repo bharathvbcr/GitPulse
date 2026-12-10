@@ -92,6 +92,12 @@
     "resources": {
       "../plugins/waylode/": "plugin/"
     },
+    "externalBin": [
+      "binaries/devmap",
+      "binaries/dcstore",
+      "binaries/dcverify",
+      "binaries/dcgrep"
+    ],
     "fileAssociations": [
       {
         "ext": [

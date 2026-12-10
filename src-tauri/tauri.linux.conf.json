@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/devmap",
+      "binaries/dcstore",
+      "binaries/dcverify",
+      "binaries/dcgrep",
+      "binaries/manvi"
+    ]
+  }
+}

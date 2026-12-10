@@ -265,15 +265,51 @@ fn locate(spec: &Spec<'_>) -> Option<String> {
 }
 
 /// Where the Manvi host finds `id`: the path its override variable names, as
-/// given, or a bare name there or `id` itself looked up — the same rule
-/// Manvi's own resolution follows, so the binary probed is the one it runs.
+/// given, or a bare name there or `id` itself looked up — checking the bundled
+/// Tauri sidecar ahead of `PATH` so Manvi uses the schema-matched companion
+/// binaries shipped with Waylode.
 fn host_located(id: &str, host_choice: Option<&std::ffi::OsStr>) -> Option<String> {
     match host_choice {
         Some(choice) if std::path::Path::new(choice).components().count() > 1 => {
             Some(choice.to_string_lossy().into_owned())
         }
         Some(choice) => process::find_external_tool(&choice.to_string_lossy()),
-        None => process::find_external_tool(id),
+        None => {
+            super::sidecar::resolve_bundled_sidecar(id).or_else(|| process::find_external_tool(id))
+        }
+    }
+}
+
+fn verified_component_binary(id: &str) -> Option<String> {
+    let spec = catalogue().into_iter().find(|spec| spec.id == id)?;
+    let status = probe(&spec);
+    if status.installed {
+        status.path
+    } else {
+        None
+    }
+}
+
+/// Verified DevCouncil analysis-plane binaries handed to the Manvi host via
+/// `MANVI_STORE_BINARY`, `MANVI_VERIFY_BINARY`, and `MANVI_GREP_BINARY`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct VerifiedHostBinaries {
+    pub store: Option<String>,
+    pub verify: Option<String>,
+    pub grep: Option<String>,
+}
+
+impl VerifiedHostBinaries {
+    pub(crate) fn apply_to_command(&self, command: &mut Command) {
+        if let Some(store) = self.store.as_deref() {
+            command.env("MANVI_STORE_BINARY", store);
+        }
+        if let Some(verify) = self.verify.as_deref() {
+            command.env("MANVI_VERIFY_BINARY", verify);
+        }
+        if let Some(grep) = self.grep.as_deref() {
+            command.env("MANVI_GREP_BINARY", grep);
+        }
     }
 }
 
@@ -282,12 +318,25 @@ fn host_located(id: &str, host_choice: Option<&std::ffi::OsStr>) -> Option<Strin
 /// its identity, and that it opens the workbench schema GitPulse's vendored
 /// store opens. `None` when no such binary is installed.
 pub(crate) fn verified_store_binary() -> Option<String> {
-    let spec = catalogue().into_iter().find(|spec| spec.id == "dcstore")?;
-    let status = probe(&spec);
-    if status.installed {
-        status.path
-    } else {
-        None
+    verified_component_binary("dcstore")
+}
+
+/// Verified `dcverify` binary handed to Manvi as `MANVI_VERIFY_BINARY`.
+pub(crate) fn verified_verify_binary() -> Option<String> {
+    verified_component_binary("dcverify")
+}
+
+/// Verified `dcgrep` binary handed to Manvi as `MANVI_GREP_BINARY`.
+pub(crate) fn verified_grep_binary() -> Option<String> {
+    verified_component_binary("dcgrep")
+}
+
+/// Resolve and verify all three host-resolved DevCouncil binaries for Manvi.
+pub(crate) fn verified_host_binaries() -> VerifiedHostBinaries {
+    VerifiedHostBinaries {
+        store: verified_store_binary(),
+        verify: verified_verify_binary(),
+        grep: verified_grep_binary(),
     }
 }
 
@@ -1204,5 +1253,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_sidecars_wire_manvi_host_binary_env_vars() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let write_sidecar = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).expect("write sidecar");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod sidecar");
+            p
+        };
+
+        let store = write_sidecar(
+            "dcstore",
+            &format!(
+                "#!/bin/sh\necho '{{\"component\":\"dcstore\",\"version\":\"0.2.5\",\"workbench_schema\":{}}}'\n",
+                crate::workbench::WORKBENCH_SCHEMA
+            ),
+        );
+        let verify = write_sidecar(
+            "dcverify",
+            "#!/bin/sh\necho '{\"component\":\"dcverify\",\"version\":\"0.2.5\"}'\n",
+        );
+        let grep = write_sidecar(
+            "dcgrep",
+            "#!/bin/sh\necho '{\"component\":\"dcgrep\",\"version\":\"0.2.5\"}'\n",
+        );
+
+        let serial = crate::test_support::env::env_serial();
+        let _sidecar = super::super::sidecar::TestBundledSidecarDir::with_env_guard(
+            &serial,
+            Some(dir.path().to_path_buf()),
+        );
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("MANVI_STORE_BINARY")
+            .remove("MANVI_VERIFY_BINARY")
+            .remove("MANVI_GREP_BINARY")
+            .remove("WAYLODE_DCGREP_BIN")
+            .remove("GITPULSE_DCGREP_BIN");
+
+        let bins = verified_host_binaries();
+        assert_eq!(
+            bins.store.as_deref(),
+            Some(store.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            bins.verify.as_deref(),
+            Some(verify.to_string_lossy().as_ref())
+        );
+        assert_eq!(bins.grep.as_deref(), Some(grep.to_string_lossy().as_ref()));
+
+        let mut cmd = Command::new("manvi");
+        bins.apply_to_command(&mut cmd);
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get("MANVI_STORE_BINARY").and_then(|v| v.as_deref()),
+            Some(store.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("MANVI_VERIFY_BINARY").and_then(|v| v.as_deref()),
+            Some(verify.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("MANVI_GREP_BINARY").and_then(|v| v.as_deref()),
+            Some(grep.to_string_lossy().as_ref())
+        );
     }
 }

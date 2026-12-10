@@ -84,4 +84,17 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("collapses to a 3-step bundled-ready flow showing all five bundled sidecars", () => {
+    expect(source).toContain('data-testid="setup-bundled-ready"');
+    expect(source).toContain('data-testid="setup-bundled-list"');
+    expect(source).toContain("Bundled · Ready");
+    expect(source).toContain("Continue to Connect");
+    expect(source).toContain("bundledSteps");
+    expect(source).toContain('"devmap"');
+    expect(source).toContain('"dcstore"');
+    expect(source).toContain('"dcverify"');
+    expect(source).toContain('"dcgrep"');
+    expect(source).toContain('"manvi"');
+  });
 });

@@ -18,6 +18,7 @@ set -euo pipefail
 self_dir=$(cd "$(dirname "$0")" && pwd -P)
 manifest="$self_dir/../../src-tauri/Cargo.toml"
 tauri_conf="$self_dir/../../src-tauri/tauri.conf.json"
+tauri_macos_conf="$self_dir/../../src-tauri/tauri.macos.conf.json"
 
 REAL_CODESIGN="${WAYLODE_REAL_CODESIGN:-${GITPULSE_REAL_CODESIGN:-}}"
 if [ -z "$REAL_CODESIGN" ]; then
@@ -49,6 +50,30 @@ declared_binaries() {
       in_bin = 0
     }
   ' "$manifest"
+}
+
+declared_external_bins() {
+  for cfg in "$tauri_conf" "$tauri_macos_conf"; do
+    [ -f "$cfg" ] || continue
+    awk '
+      /"externalBin"[[:space:]]*:/ { in_ext = 1; next }
+      in_ext && /\]/               { in_ext = 0; next }
+      in_ext && /"/ {
+        line = $0
+        sub(/^[^"]*"/, "", line)
+        sub(/".*$/, "", line)
+        sub(/^.*\//, "", line)
+        if (length(line) > 0) print line
+      }
+    ' "$cfg"
+  done
+}
+
+declared_nested_helpers() {
+  {
+    declared_binaries
+    declared_external_bins
+  } | sort -u
 }
 
 main_binary_name() {
@@ -110,7 +135,7 @@ while read -r helper; do
     echo "[waylode-codesign] failed to sign nested helper $helper_path" >&2
     status=1
   fi
-done < <(declared_binaries)
+done < <(declared_nested_helpers)
 
 [ "$status" -eq 0 ] || exit "$status"
 exec "$REAL_CODESIGN" "$@"
