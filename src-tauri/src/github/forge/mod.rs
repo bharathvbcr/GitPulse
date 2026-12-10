@@ -9,9 +9,11 @@ pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
 
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::{git_text, git_text_network, validate_repo};
+use crate::engine::git_writer::validate_ref_name;
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, sanitize_gh_body, GitHubContext, IssueInfo, PullRequestDetail,
+    PullRequestDiff, PullRequestInfo, WorkflowRunInfo, PR_BODY_DISPLAY_BYTES,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -200,12 +202,36 @@ pub trait ForgeProvider: Send + Sync {
     ) -> Result<Vec<ForgePullRequest>, CommandError>;
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError>;
     fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError>;
+    fn get_pull_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<PullRequestDetail, CommandError>;
+    fn get_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<PullRequestDiff, CommandError>;
     fn post_note(
         &self,
         repo: &ForgeRepoRef,
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+}
+
+/// Sanitizes and truncates a forge MR/PR description at [`PR_BODY_DISPLAY_BYTES`].
+pub(crate) fn truncate_forge_body(raw: &str) -> (String, bool) {
+    let clean = sanitize_gh_body(raw);
+    let truncated = clean.len() > PR_BODY_DISPLAY_BYTES;
+    if !truncated {
+        return (clean, false);
+    }
+    let mut cut = PR_BODY_DISPLAY_BYTES;
+    while cut > 0 && !clean.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (clean[..cut].to_string(), true)
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
@@ -374,10 +400,145 @@ pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
 
 /// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
 pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
+    Ok(discover_named_forge_remote(repo_path)?.map(|named| named.repo))
+}
+
+/// Discovers the primary forge remote along with its Git remote name (e.g. `origin`).
+pub fn discover_named_forge_remote(
+    repo_path: &str,
+) -> Result<Option<NamedForgeRemote>, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stdout = git_text(&repo, &["remote", "-v"])?;
     let extra_hosts = configured_self_hosted_gitlab_hosts();
-    Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+    Ok(pick_forge_remote(&stdout, &extra_hosts))
+}
+
+/// Resolves the remote fetch ref and local branch name for a GitLab MR or Bitbucket PR.
+///
+/// GitLab advertises `refs/merge-requests/{iid}/head`; Bitbucket uses the remote
+/// source branch `refs/heads/{head_ref}`.
+pub fn forge_fetch_ref(
+    repo: &ForgeRepoRef,
+    pr_number: u64,
+    head_ref: Option<&str>,
+) -> Result<(String, String), CommandError> {
+    if pr_number == 0 {
+        return Err(CommandError::from("Invalid pull request number"));
+    }
+    match repo.kind {
+        ForgeKind::GitLab => {
+            let local_branch = format!("mr/{pr_number}");
+            validate_ref_name(&local_branch)?;
+            Ok((
+                format!("refs/merge-requests/{pr_number}/head"),
+                local_branch,
+            ))
+        }
+        ForgeKind::Bitbucket => {
+            let raw_branch = head_ref.map(str::trim).unwrap_or("");
+            let branch = raw_branch
+                .strip_prefix("refs/heads/")
+                .unwrap_or(raw_branch)
+                .trim();
+            if branch.is_empty() || branch.starts_with('-') {
+                return Err(CommandError::from(
+                    "Bitbucket pull request source branch name is missing or invalid",
+                ));
+            }
+            validate_ref_name(branch)?;
+            let local_branch = format!("pr/{pr_number}");
+            validate_ref_name(&local_branch)?;
+            Ok((format!("refs/heads/{branch}"), local_branch))
+        }
+        ForgeKind::GitHub => Err(CommandError::from(
+            "Use GitHub checkout actions for GitHub pull requests.",
+        )),
+    }
+}
+
+/// Resolves the Bitbucket source branch via the Bitbucket API when the caller did not supply one.
+pub(crate) fn resolve_forge_head_ref(
+    repo: &ForgeRepoRef,
+    pr_number: u64,
+    head_ref: Option<&str>,
+) -> Result<Option<String>, CommandError> {
+    let provided = head_ref.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(branch) = provided {
+        return Ok(Some(branch.to_string()));
+    }
+    if repo.kind == ForgeKind::Bitbucket {
+        let detail =
+            bitbucket::BitbucketProvider::new().get_pull_request_detail(repo, pr_number)?;
+        if !detail.head_ref.trim().is_empty() {
+            return Ok(Some(detail.head_ref));
+        }
+    }
+    Ok(None)
+}
+
+/// Checks out a GitLab merge request or Bitbucket pull request in place using native `git` commands
+/// (never calling `gh`). Every `git` invocation is judged by `gate` before execution.
+pub fn checkout_forge_pull_request(
+    repo_path: &str,
+    repo: &ForgeRepoRef,
+    pr_number: u64,
+    head_ref: Option<&str>,
+    gate: &dyn Fn(&str, &[&str]) -> Result<(), String>,
+) -> Result<String, CommandError> {
+    if pr_number == 0 {
+        return Err(CommandError::from("Invalid pull request number"));
+    }
+    if repo.kind == ForgeKind::GitHub {
+        return Err(CommandError::from(
+            "Use GitHub checkout actions for GitHub pull requests.",
+        ));
+    }
+    let repo_dir = validate_repo(repo_path)?;
+    let repo_key = repo_dir
+        .to_str()
+        .ok_or_else(|| CommandError::from("Repository path is not valid UTF-8"))?;
+
+    gate(repo_key, &["git", "remote", "-v"]).map_err(CommandError::plain)?;
+    let remote_v = git_text(&repo_dir, &["remote", "-v"])?;
+    let extra_hosts = configured_self_hosted_gitlab_hosts();
+    let named = pick_forge_remote(&remote_v, &extra_hosts)
+        .filter(|n| n.repo.kind == repo.kind)
+        .ok_or_else(|| CommandError::from(format!("No {} remote configured", repo.kind.label())))?;
+    if named.remote_name.is_empty() || named.remote_name.starts_with('-') {
+        return Err(CommandError::from(format!(
+            "The remote name {:?} cannot be fetched from safely",
+            named.remote_name
+        )));
+    }
+
+    let resolved_head = resolve_forge_head_ref(repo, pr_number, head_ref)?;
+    let (remote_ref, local_branch) = forge_fetch_ref(repo, pr_number, resolved_head.as_deref())?;
+
+    let fetch_argv = [
+        "git",
+        "fetch",
+        "--no-tags",
+        "--",
+        named.remote_name.as_str(),
+        remote_ref.as_str(),
+    ];
+    gate(repo_key, &fetch_argv).map_err(CommandError::plain)?;
+    git_text_network(&repo_dir, &fetch_argv[1..])?;
+
+    let checkout_argv = ["git", "checkout", "-B", local_branch.as_str(), "FETCH_HEAD"];
+    gate(repo_key, &checkout_argv).map_err(CommandError::plain)?;
+    git_text(&repo_dir, &checkout_argv[1..])?;
+
+    let sigil = if repo.kind == ForgeKind::GitLab {
+        "!"
+    } else {
+        "#"
+    };
+    Ok(format!(
+        "Checked out {} {} {sigil}{pr_number} on branch {local_branch}.",
+        repo.kind.label(),
+        repo.kind.pr_noun().to_ascii_lowercase()
+    ))
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
@@ -612,9 +773,13 @@ pub(crate) fn forge_http_request(
 ) -> Result<ForgeHttpResponse, CommandError> {
     let client = forge_http_client()?;
 
-    let mut req = client
-        .request(method, url)
-        .header(header::ACCEPT, "application/json");
+    let has_accept = headers
+        .iter()
+        .any(|(name, _, _)| name.eq_ignore_ascii_case("accept"));
+    let mut req = client.request(method, url);
+    if !has_accept {
+        req = req.header(header::ACCEPT, "application/json");
+    }
     for &(name, value, sensitive) in headers {
         let mut hv = HeaderValue::from_str(value)
             .map_err(|_| CommandError::from(format!("Invalid HTTP header '{name}'")))?;
@@ -764,5 +929,51 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn forge_fetch_ref_builds_gitlab_mr_and_bitbucket_branch_refs() {
+        let gl = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".to_string(),
+            owner: "acme/core".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/core/app".to_string(),
+        };
+        assert_eq!(
+            forge_fetch_ref(&gl, 42, None).unwrap(),
+            (
+                "refs/merge-requests/42/head".to_string(),
+                "mr/42".to_string()
+            )
+        );
+        assert!(forge_fetch_ref(&gl, 0, None).is_err());
+
+        let bb = ForgeRepoRef {
+            kind: ForgeKind::Bitbucket,
+            host: "bitbucket.org".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/app".to_string(),
+        };
+        assert_eq!(
+            forge_fetch_ref(&bb, 12, Some("feat/bb")).unwrap(),
+            ("refs/heads/feat/bb".to_string(), "pr/12".to_string())
+        );
+        assert_eq!(
+            forge_fetch_ref(&bb, 12, Some("refs/heads/feat/bb")).unwrap(),
+            ("refs/heads/feat/bb".to_string(), "pr/12".to_string())
+        );
+        assert!(forge_fetch_ref(&bb, 12, None).is_err());
+        assert!(forge_fetch_ref(&bb, 12, Some("--upload-pack=bad")).is_err());
+
+        let gh = ForgeRepoRef {
+            kind: ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/app".to_string(),
+        };
+        assert!(forge_fetch_ref(&gh, 5, Some("feat")).is_err());
     }
 }

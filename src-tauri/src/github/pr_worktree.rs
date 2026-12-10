@@ -14,6 +14,10 @@
 //! worktree whose add returned. Two opens of one pull request therefore
 //! cannot tear each other down.
 
+use super::forge::{
+    configured_self_hosted_gitlab_hosts, forge_fetch_ref, pick_forge_remote,
+    resolve_forge_head_ref, ForgeKind, ForgeRepoRef,
+};
 use super::{
     bounded_error, gh_repo_flags, gh_unavailable_reason, pick_named_github_remote, probe_gh_cli,
     GitHubRepoRef,
@@ -253,6 +257,7 @@ pub fn open_pull_request_worktree(
     }
 
     let view = view_pull_request(&repo, &repo_key, &named.github, number, gate)?;
+    let remote_ref = format!("pull/{number}/head");
     let mut attempt = Attempt {
         repo: repo.clone(),
         repo_key: repo_key.clone(),
@@ -266,7 +271,111 @@ pub fn open_pull_request_worktree(
     create_worktree(
         &mut attempt,
         &named.name,
+        &remote_ref,
+        &view,
+        cow_caches,
+        run_hooks,
+        gate,
+    )
+}
+
+/// Opens a GitLab merge request or Bitbucket pull request in a new linked worktree using
+/// native `git fetch` (never calling `gh`).
+///
+/// GitLab fetches `refs/merge-requests/{number}/head` onto local branch `mr/{number}`;
+/// Bitbucket fetches `refs/heads/{head_ref}` onto local branch `pr/{number}`.
+#[allow(clippy::too_many_arguments)]
+pub fn open_forge_pull_request_worktree(
+    repo_path: &str,
+    forge: &ForgeRepoRef,
+    number: u64,
+    head_ref: Option<&str>,
+    cow_caches: bool,
+    run_hooks: bool,
+    gate: Gate<'_>,
+) -> Result<PrWorktreeOpened, PrWorktreeError> {
+    if number == 0 {
+        return Err(refused(
+            PrWorktreeRefusalCode::InvalidNumber,
+            "Invalid pull request number",
+        ));
+    }
+    if forge.kind == ForgeKind::GitHub {
+        return Err(refused(
+            PrWorktreeRefusalCode::FetchFailed,
+            "Use GitHub worktree opener for GitHub pull requests",
+        ));
+    }
+
+    let repo = validate_repo(repo_path).map_err(PrWorktreeError::Command)?;
+    let repo_key = utf8_path(&repo, "repository path")?;
+    let remote_text = judged_git(&repo, &repo_key, &["remote", "-v"], gate).map_err(step_error)?;
+    let extra_hosts = configured_self_hosted_gitlab_hosts();
+    let named = pick_forge_remote(&remote_text, &extra_hosts)
+        .filter(|n| n.repo.kind == forge.kind)
+        .ok_or_else(|| {
+            refused(
+                PrWorktreeRefusalCode::FetchFailed,
+                format!("No {} remote configured", forge.kind.label()),
+            )
+        })?;
+    fetchable_remote_name(&named.remote_name)?;
+
+    let resolved_head =
+        resolve_forge_head_ref(forge, number, head_ref).map_err(PrWorktreeError::Command)?;
+    let (remote_ref, branch) = forge_fetch_ref(forge, number, resolved_head.as_deref())
+        .map_err(PrWorktreeError::Command)?;
+    let target_buf = resolve_worktree_path_for_branch(&repo_key, &branch, None)
+        .map_err(PrWorktreeError::Command)?;
+    let target = utf8_path(&target_buf, "worktree path")?;
+
+    let main_checkout = list_entries(&repo, &repo_key, gate)?
+        .first()
+        .map(|entry| PathBuf::from(&entry.path))
+        .unwrap_or_else(|| repo.clone());
+    let open_lock = pull_request_open_lock(&main_checkout, number);
+    let _open_guard = open_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let view = GhPrWorktreeView {
         number,
+        is_cross_repository: false,
+        head_ref_name: resolved_head.unwrap_or_default(),
+        head_repository_owner: Some(GhPrHeadOwner {
+            login: named.repo.owner.clone(),
+        }),
+    };
+
+    let entries = list_entries(&repo, &repo_key, gate)?;
+    if let Plan::Reuse(path) = plan(&entries, &repo, &branch, &target_buf)? {
+        let update_error = update_in_worktree(
+            Path::new(&path),
+            &repo_key,
+            &named.remote_name,
+            &remote_ref,
+            gate,
+        )?;
+        let head_oid = head_oid(&repo, &repo_key, &format!("refs/heads/{branch}"), gate)?;
+        let mut opened = opened_from(path, branch, true, head_oid, &view, None);
+        opened.update_error = update_error;
+        return Ok(opened);
+    }
+
+    let mut attempt = Attempt {
+        repo: repo.clone(),
+        repo_key: repo_key.clone(),
+        target: target.clone(),
+        branch: branch.clone(),
+        staging: staging_ref(number),
+        owns_worktree: false,
+        created_branch: false,
+        fetched_staging: false,
+    };
+    create_worktree(
+        &mut attempt,
+        &named.remote_name,
+        &remote_ref,
         &view,
         cow_caches,
         run_hooks,
@@ -304,7 +413,7 @@ fn pull_request_open_lock(main_checkout: &Path, number: u64) -> Arc<Mutex<()>> {
 fn create_worktree(
     attempt: &mut Attempt,
     remote_name: &str,
-    number: u64,
+    remote_ref: &str,
     view: &GhPrWorktreeView,
     cow_caches: bool,
     run_hooks: bool,
@@ -319,7 +428,7 @@ fn create_worktree(
     let mut existed = ref_exists(&repo, &repo_key, &branch_ref, gate)?;
     if !existed {
         // `fetch_staging` rolls this call back itself when it fails.
-        fetch_staging(attempt, remote_name, number, gate)?;
+        fetch_staging(attempt, remote_name, remote_ref, gate)?;
         // Create the branch only if it is still absent. A branch somebody
         // else made in the meantime (GitHub's own `git fetch origin
         // pull/N/head:pr/N` recipe makes one at this very commit) is theirs:
@@ -373,7 +482,7 @@ fn create_worktree(
 
     let mut update_error = None;
     if existed {
-        match update_in_worktree(Path::new(&target), &repo_key, remote_name, number, gate) {
+        match update_in_worktree(Path::new(&target), &repo_key, remote_name, remote_ref, gate) {
             Ok(outcome) => update_error = outcome,
             Err(error) => return Err(rollback(attempt, error, gate)),
         }
@@ -495,14 +604,16 @@ fn reuse_worktree(
     let view = view_pull_request(repo, repo_key, github, number, gate)?;
     // Update only this worktree. A gate refusal stops here; this worktree
     // already existed, so it is not removed.
-    let update_error = update_in_worktree(Path::new(&path), repo_key, remote_name, number, gate)?;
+    let remote_ref = format!("pull/{number}/head");
+    let update_error =
+        update_in_worktree(Path::new(&path), repo_key, remote_name, &remote_ref, gate)?;
     let head_oid = head_oid(repo, repo_key, &format!("refs/heads/{branch}"), gate)?;
     let mut opened = opened_from(path, branch.to_string(), true, head_oid, &view, None);
     opened.update_error = update_error;
     Ok(opened)
 }
 
-/// Fast-forward the branch checked out in `cwd` to `pull/<number>/head`.
+/// Fast-forward the branch checked out in `cwd` to `remote_ref`.
 ///
 /// `Ok(None)` is an update (or nothing to do). `Ok(Some(reason))` is a failed
 /// fetch or a branch that cannot fast-forward; the checked-out tip stays where
@@ -514,14 +625,13 @@ fn update_in_worktree(
     cwd: &Path,
     repo_key: &str,
     remote_name: &str,
-    number: u64,
+    remote_ref: &str,
     gate: Gate<'_>,
 ) -> Result<Option<String>, PrWorktreeError> {
-    let pull = format!("pull/{number}/head");
     match judged_git_network(
         cwd,
         repo_key,
-        &["fetch", "--no-tags", "--", remote_name, &pull],
+        &["fetch", "--no-tags", "--", remote_name, remote_ref],
         gate,
     ) {
         Err(StepError::Gate(message)) => Err(PrWorktreeError::Command(CommandError::plain(message))),
@@ -549,10 +659,10 @@ fn update_in_worktree(
 fn fetch_staging(
     attempt: &mut Attempt,
     remote_name: &str,
-    number: u64,
+    remote_ref: &str,
     gate: Gate<'_>,
 ) -> Result<(), PrWorktreeError> {
-    let spec = format!("+pull/{number}/head:{}", attempt.staging);
+    let spec = format!("+{remote_ref}:{}", attempt.staging);
     // Recorded before the fetch: a fetch that fails after creating the ref
     // must still be cleaned up, and deleting an absent ref is a no-op.
     attempt.fetched_staging = true;
@@ -2311,5 +2421,120 @@ exec "$real" "$@"
         .lines()
         .map(str::to_string)
         .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opens_gitlab_mr_and_bitbucket_pr_worktree_and_checkout_without_gh() {
+        // GitLab: refs/merge-requests/17/head -> local branch mr/17, zero gh calls.
+        with_pr_repo(
+            "https://gitlab.com/acme/service.git",
+            false,
+            false,
+            |case| {
+                let bare = case.repo.parent().unwrap().join("origin.git");
+                crate::test_support::git_in(
+                    &bare,
+                    &["update-ref", "refs/merge-requests/17/head", &case.oid_a],
+                );
+                let gl = ForgeRepoRef {
+                    kind: ForgeKind::GitLab,
+                    host: "gitlab.com".to_string(),
+                    owner: "acme".to_string(),
+                    name: "service".to_string(),
+                    full_path: "acme/service".to_string(),
+                };
+                let opened = open_forge_pull_request_worktree(
+                    &case.repo_s,
+                    &gl,
+                    17,
+                    Some("feat/gl"),
+                    false,
+                    false,
+                    &real_gate,
+                )
+                .expect("open gitlab MR 17 worktree");
+                assert_eq!(opened.branch, "mr/17");
+                assert!(!opened.reused);
+                assert_eq!(opened.head_oid, case.oid_a);
+                assert_eq!(
+                    git_text(Path::new(&opened.path), &["rev-parse", "HEAD"])
+                        .unwrap()
+                        .trim(),
+                    case.oid_a
+                );
+                assert!(staging_refs(&case.repo).is_empty());
+
+                // In-place checkout for a second GitLab MR ref (18).
+                crate::test_support::git_in(
+                    &bare,
+                    &["update-ref", "refs/merge-requests/18/head", &case.oid_a],
+                );
+                let msg = crate::github::forge::checkout_forge_pull_request(
+                    &case.repo_s,
+                    &gl,
+                    18,
+                    None,
+                    &real_gate,
+                )
+                .expect("checkout gitlab MR 18 in place");
+                assert!(msg.contains("GitLab"));
+                assert_eq!(
+                    git_text(&case.repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+                        .unwrap()
+                        .trim(),
+                    "mr/18"
+                );
+                assert_eq!(
+                    git_text(&case.repo, &["rev-parse", "HEAD"]).unwrap().trim(),
+                    case.oid_a
+                );
+            },
+        );
+
+        // Bitbucket: refs/heads/feat/bb -> local branch pr/12, zero gh calls.
+        with_pr_repo("https://bitbucket.org/acme/web.git", false, false, |case| {
+            let bare = case.repo.parent().unwrap().join("origin.git");
+            crate::test_support::git_in(&bare, &["update-ref", "refs/heads/feat/bb", &case.oid_a]);
+            let bb = ForgeRepoRef {
+                kind: ForgeKind::Bitbucket,
+                host: "bitbucket.org".to_string(),
+                owner: "acme".to_string(),
+                name: "web".to_string(),
+                full_path: "acme/web".to_string(),
+            };
+            let opened = open_forge_pull_request_worktree(
+                &case.repo_s,
+                &bb,
+                12,
+                Some("feat/bb"),
+                false,
+                false,
+                &real_gate,
+            )
+            .expect("open bitbucket PR 12 worktree");
+            assert_eq!(opened.branch, "pr/12");
+            assert!(!opened.reused);
+            assert_eq!(opened.head_oid, case.oid_a);
+            assert_eq!(opened.head_ref, "feat/bb");
+            assert!(staging_refs(&case.repo).is_empty());
+
+            // In-place checkout for a second Bitbucket PR (13).
+            let msg = crate::github::forge::checkout_forge_pull_request(
+                &case.repo_s,
+                &bb,
+                13,
+                Some("feat/bb"),
+                &real_gate,
+            )
+            .expect("checkout bitbucket PR 13 in place");
+            assert!(msg.contains("Bitbucket"));
+            assert_eq!(
+                git_text(&case.repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .unwrap()
+                    .trim(),
+                "pr/13"
+            );
+        });
     }
 }

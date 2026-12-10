@@ -7,13 +7,19 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   buildWorkbenchTaskFromImport,
+  checkoutForgePullRequest,
   discoverForgeRemote,
   forgeKindLabel,
+  forgeNewRequestUrl,
+  forgePipelinesUrl,
   forgePrNoun,
+  getForgePullRequestDetail,
+  getForgePullRequestDiff,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
+  openForgePullRequestWorktree,
   postForgeNote,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
@@ -30,6 +36,77 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(forgeKindLabel("git_hub")).toBe("GitHub");
     expect(forgePrNoun("git_lab")).toBe("Merge Request");
     expect(forgePrNoun("bitbucket")).toBe("Pull Request");
+
+    const gl: ForgeRepoRef = {
+      kind: "git_lab",
+      host: "gitlab.com",
+      owner: "acme/core",
+      name: "app",
+      full_path: "acme/core/app",
+    };
+    const bb: ForgeRepoRef = {
+      kind: "bitbucket",
+      host: "bitbucket.org",
+      owner: "acme",
+      name: "app",
+      full_path: "acme/app",
+    };
+    expect(forgeNewRequestUrl(gl, "https://gitlab.com/acme/core/app")).toBe(
+      "https://gitlab.com/acme/core/app/-/merge_requests/new",
+    );
+    expect(forgeNewRequestUrl(bb, "https://bitbucket.org/acme/app")).toBe(
+      "https://bitbucket.org/acme/app/pull-requests/new",
+    );
+    expect(forgePipelinesUrl(gl, "https://gitlab.com/acme/core/app")).toBe(
+      "https://gitlab.com/acme/core/app/-/pipelines",
+    );
+    expect(forgePipelinesUrl(bb, "https://bitbucket.org/acme/app")).toBe(
+      "https://bitbucket.org/acme/app/pipelines",
+    );
+    expect(forgePipelinesUrl(null, "https://github.com/acme/app")).toBe(
+      "https://github.com/acme/app/actions",
+    );
+  });
+
+  it("invokes forge detail, diff, checkout, and worktree IPCs with exact Rust arg names", async () => {
+    const repo: ForgeRepoRef = {
+      kind: "bitbucket",
+      host: "bitbucket.org",
+      owner: "acme",
+      name: "app",
+      full_path: "acme/app",
+    };
+
+    invokeMock.mockResolvedValueOnce({ number: 12, title: "BB PR" });
+    await getForgePullRequestDetail(repo, 12);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_detail", { repo, prNumber: 12 });
+
+    invokeMock.mockResolvedValueOnce({ number: 12, patch: "", truncated: false, total_bytes: 0 });
+    await getForgePullRequestDiff(repo, 12);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_diff", { repo, prNumber: 12 });
+
+    invokeMock.mockResolvedValueOnce({ policy: null, output: "Checked out" });
+    await checkoutForgePullRequest("/repo", repo, 12, " feat/bb ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_checkout_pr", {
+      repoPath: "/repo",
+      repo,
+      prNumber: 12,
+      headRef: "feat/bb",
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      policy: null,
+      output: { path: "/tmp/wt", branch: "pr/12", reused: false, head_oid: "abc", cross_repository: false, head_ref: "feat/bb", head_owner: "acme", created: null, update_error: null },
+    });
+    await openForgePullRequestWorktree("/repo", repo, 12, "feat/bb");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_open_pr_worktree", {
+      repoPath: "/repo",
+      repo,
+      prNumber: 12,
+      headRef: "feat/bb",
+      cowCaches: true,
+      runHooks: false,
+    });
   });
 
   it("invokes discover, load_context, post_note, linear, and jira with exact Rust arg names", async () => {

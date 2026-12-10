@@ -41,7 +41,12 @@
       const C = "/fixture/gamma";
       const D = "/fixture/delta";
       const E = "/fixture/epsilon";
-      const BRANCH = { [A]: "feat/search", [B]: "main", [C]: "main", [D]: "main", [E]: "main" };
+      const F = "/fixture/gitlab-app";
+      const G = "/fixture/bitbucket-web";
+      const BRANCH = {
+        [A]: "feat/search", [B]: "main", [C]: "main", [D]: "main", [E]: "main",
+        [F]: "main", [G]: "main",
+      };
       // What the Outgoing commits card reads: A is two commits ahead of its upstream,
       // B and C are level with theirs, D tracks nothing (so its count is unknown).
       const TRACKING = {
@@ -50,6 +55,8 @@
         [C]: { upstream: "origin/main", ahead_count: 0, behind_count: 0 },
         [D]: { upstream: null, ahead_count: 0, behind_count: 0 },
         [E]: { upstream: "origin/main", ahead_count: 3, behind_count: 0 },
+        [F]: { upstream: "origin/main", ahead_count: 0, behind_count: 0 },
+        [G]: { upstream: "origin/main", ahead_count: 0, behind_count: 0 },
       };
       const branches = (path) => {
         const current = BRANCH[path];
@@ -129,6 +136,73 @@
       };
       // Never fetched before the failing read, and ahead of its upstream: the local check must show without gh.
       contexts[E] = { ...structuredClone(contexts[D]), owner: "acme", repo: "epsilon", html_url: "https://github.com/acme/epsilon", pull_requests: [] };
+      const forgeRemotes = {
+        [F]: { kind: "git_lab", host: "gitlab.com", owner: "group/sub", name: "gitlab-app", full_path: "group/sub/gitlab-app" },
+        [G]: { kind: "bitbucket", host: "bitbucket.org", owner: "acme-ws", name: "bitbucket-web", full_path: "acme-ws/bitbucket-web" },
+      };
+      const forgeContexts = {
+        [F]: {
+          available: true, cli_present: true, host: "gitlab.com", owner: "group/sub", repo: "gitlab-app",
+          html_url: "https://gitlab.com/group/sub/gitlab-app",
+          pull_requests: [
+            pr(17, {
+              title: "Refresh OAuth tokens before expiry",
+              head_ref: "feat/oauth-refresh",
+              base_ref: "main",
+              url: "https://gitlab.com/group/sub/gitlab-app/-/merge_requests/17",
+              review_decision: "",
+              first_review_at: "",
+            }),
+          ],
+          prs_truncated: false, prs_error: null,
+          issues: [{
+            number: 42, title: "Rotate webhook secret", state: "OPEN",
+            url: "https://gitlab.com/group/sub/gitlab-app/-/issues/42",
+            labels: ["security"], updated_at: iso(25), author: "linus",
+          }],
+          issues_truncated: false, issues_error: null,
+          workflow_runs: [run(9001, {
+            name: "GitLab CI", title: "Pipeline #9001", head_branch: "main",
+            url: "https://gitlab.com/group/sub/gitlab-app/-/pipelines/9001",
+          })],
+          runs_error: null, runs_truncated: false,
+          releases: [], releases_truncated: false, releases_error: null, warnings: [], error: null,
+        },
+        [G]: {
+          available: true, cli_present: true, host: "bitbucket.org", owner: "acme-ws", repo: "bitbucket-web",
+          html_url: "https://bitbucket.org/acme-ws/bitbucket-web",
+          pull_requests: [
+            pr(8, {
+              title: "Tighten session cookie SameSite policy",
+              head_ref: "fix/cookie-samesite",
+              base_ref: "main",
+              url: "https://bitbucket.org/acme-ws/bitbucket-web/pull-requests/8",
+              review_decision: "",
+              first_review_at: "",
+            }),
+          ],
+          prs_truncated: false, prs_error: null,
+          issues: [], issues_truncated: false, issues_error: null,
+          workflow_runs: [run(7001, {
+            name: "Bitbucket Pipelines", title: "Pipeline #7001", head_branch: "main",
+            url: "https://bitbucket.org/acme-ws/bitbucket-web/pipelines/results/7001",
+          })],
+          runs_error: null, runs_truncated: false,
+          releases: [], releases_truncated: false, releases_error: null, warnings: [], error: null,
+        },
+      };
+      const FORGE_SAMPLE_DIFF = [
+        "diff --git a/src/auth.ts b/src/auth.ts",
+        "index 1111111..2222222 100644",
+        "--- a/src/auth.ts",
+        "+++ b/src/auth.ts",
+        "@@ -1,3 +1,4 @@",
+        " export function getToken() {",
+        "-  return cached;",
+        "+  if (isExpiringSoon(cached)) return refreshToken();",
+        "+  return cached;",
+        " }",
+      ].join("\n");
       const workflowsFor = (path) => path === A
         ? { available: true, cli_present: true, truncated: true, error: null,
             workflows: Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Workflow ${i + 1}`, path: `.github/workflows/w${i + 1}.yml`, state: "active" })) }
@@ -160,12 +234,65 @@
       const fixtures = {
         cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
         cmd_list_branches: (a) => branches(a.repoPath),
-        // The panel asks which forge the origin remote names, to offer GitLab or Bitbucket
-        // imports; every fixture repository is on github.com, so it names GitHub.
+        // The panel asks which forge the origin remote names; F is GitLab, G is Bitbucket,
+        // and the remaining fixtures are on github.com.
         cmd_forge_discover: (a) => {
+          if (forgeRemotes[a.repoPath]) return structuredClone(forgeRemotes[a.repoPath]);
           const c = contexts[a.repoPath];
           return c ? { kind: "git_hub", host: c.host, owner: c.owner, name: c.repo, full_path: `${c.owner}/${c.repo}` } : null;
         },
+        cmd_forge_load_context: (a) => structuredClone(forgeContexts[a.repo.kind === "git_lab" ? F : G]),
+        cmd_forge_pr_detail: (a) => {
+          const isGl = a.repo.kind === "git_lab";
+          return {
+            number: a.prNumber,
+            title: isGl ? "Refresh OAuth tokens before expiry" : "Tighten session cookie SameSite policy",
+            state: "OPEN",
+            url: isGl
+              ? `https://gitlab.com/group/sub/gitlab-app/-/merge_requests/${a.prNumber}`
+              : `https://bitbucket.org/acme-ws/bitbucket-web/pull-requests/${a.prNumber}`,
+            is_draft: false,
+            author: isGl ? "linus" : "grace",
+            head_ref: isGl ? "feat/oauth-refresh" : "fix/cookie-samesite",
+            base_ref: "main",
+            head_oid: "b".repeat(40),
+            body: isGl ? "Refreshes expiring OAuth tokens ahead of API calls." : "Sets SameSite=Lax on auth session cookies.",
+            body_truncated: false,
+            additions: 2,
+            deletions: 1,
+            changed_files: 1,
+            mergeable: "MERGEABLE",
+            merge_state: "CLEAN",
+            review_decision: "",
+            ci_status: "success",
+          };
+        },
+        cmd_forge_pr_diff: () => ({ patch: FORGE_SAMPLE_DIFF, truncated: false }),
+        cmd_forge_post_note: (a) => ({
+          id: a.repo.kind === "git_lab" ? "note_9" : "comment-4",
+          url: a.repo.kind === "git_lab"
+            ? `https://gitlab.com/group/sub/gitlab-app/-/merge_requests/${a.prNumber}#note_9`
+            : `https://bitbucket.org/acme-ws/bitbucket-web/pull-requests/${a.prNumber}#comment-4`,
+          body: a.body,
+        }),
+        cmd_forge_checkout_pr: (a) => ({
+          policy: VERDICT,
+          output: `Checked out branch '${a.repo.kind === "git_lab" ? `mr/${a.prNumber}` : `pr/${a.prNumber}`}' from origin`,
+        }),
+        cmd_forge_open_pr_worktree: (a) => ({
+          policy: VERDICT,
+          output: {
+            path: `/tmp/${a.repoPath.split("/").pop()}.pr-${a.prNumber}`,
+            branch: a.repo.kind === "git_lab" ? `mr/${a.prNumber}` : `pr/${a.prNumber}`,
+            reused: false,
+            head_oid: "b".repeat(40),
+            cross_repository: false,
+            head_ref: a.headRef ?? "feat/branch",
+            head_owner: a.repo.kind === "git_lab" ? "group/sub" : "acme-ws",
+            created: null,
+            update_error: null,
+          },
+        }),
         cmd_get_status: () => [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,
@@ -882,6 +1009,82 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          // ---- Native GitLab and Bitbucket rendering, diffs, notes, and checkout ------------
+          const ghWorkflowsBeforeForge = count("cmd_github_workflows");
+          const ghRunsBeforeForge = count("cmd_github_runs");
+          const ghContextBeforeForge = count("cmd_github_context");
+
+          await repoStore.openRepo(F);
+          await settle();
+          await until(() => text().includes("Refresh OAuth tokens before expiry"));
+          await settle();
+          check("GitLab renders natively without the legacy import detour banner", () =>
+            !document.querySelector('[data-testid="non-github-forge-banner"]') &&
+            text().includes("Refresh OAuth tokens before expiry") &&
+            text().includes("Pipeline #9001"));
+          check("GitLab skips GitHub-only context, workflows, and runs IPCs", () =>
+            count("cmd_github_context") === ghContextBeforeForge &&
+            count("cmd_github_workflows") === ghWorkflowsBeforeForge &&
+            count("cmd_github_runs") === ghRunsBeforeForge &&
+            count("cmd_forge_load_context") >= 1);
+
+          // Expand GitLab MR !17: overview, files diff, top-level note, browser handoff, checkout, worktree.
+          buttonLabelled("Show details for pull request #17").click();
+          await until(() => detailOf(17)?.textContent.includes("Refreshes expiring OAuth tokens ahead of API calls."));
+          await settle();
+          const glDetail = detailOf(17);
+          check("GitLab MR detail loads via cmd_forge_pr_detail and replaces Approve/Merge with Open on GitLab", () =>
+            count("cmd_forge_pr_detail") === 1 &&
+            !!button("Open on GitLab", glDetail) &&
+            !button("Approve", glDetail) &&
+            !button("Merge…", glDetail));
+          button("Files (1)", glDetail).click();
+          await until(() => words(glDetail).includes("refreshToken()"));
+          await settle();
+          check("GitLab MR Files tab fetches and renders unified diff via UnifiedPatchView", () =>
+            count("cmd_forge_pr_diff") === 1 && words(glDetail).includes("src/auth.ts") && words(glDetail).includes("refreshToken()"));
+          button("Overview", glDetail).click();
+          await settle();
+          await input($("textarea", glDetail), "Looks good — token refresh handles skew.");
+          button("Post note", glDetail).click();
+          await until(() => text().includes("Note posted on GitLab."));
+          await settle();
+          check("GitLab top-level note posts via cmd_forge_post_note and confirms", () =>
+            lastArgs("cmd_forge_post_note")?.prNumber === 17 &&
+            lastArgs("cmd_forge_post_note")?.body === "Looks good — token refresh handles skew.");
+          button("Checkout in place", detailOf(17)).click();
+          await until(() => text().includes("Checked out branch 'mr/17' from origin"));
+          await settle();
+          check("GitLab checkout uses native cmd_forge_checkout_pr without gh", () =>
+            lastArgs("cmd_forge_checkout_pr")?.prNumber === 17 && lastArgs("cmd_forge_checkout_pr")?.headRef === "feat/oauth-refresh");
+          button("Open in new worktree", detailOf(17)).click();
+          await until(() => text().includes("Opened worktree mr/17 at /tmp/gitlab-app.pr-17"));
+          await settle();
+          check("GitLab worktree uses native cmd_forge_open_pr_worktree without gh", () =>
+            lastArgs("cmd_forge_open_pr_worktree")?.prNumber === 17 && lastArgs("cmd_forge_open_pr_worktree")?.headRef === "feat/oauth-refresh");
+
+          // Switch to Bitbucket repository G and verify native PR detail, diff, checkout, and Open on Bitbucket.
+          await repoStore.openRepo(G);
+          await settle();
+          await until(() => text().includes("Tighten session cookie SameSite policy"));
+          await settle();
+          check("Bitbucket renders natively without the legacy import detour banner or GitHub polling", () =>
+            !document.querySelector('[data-testid="non-github-forge-banner"]') &&
+            text().includes("Pipeline #7001") &&
+            count("cmd_github_workflows") === ghWorkflowsBeforeForge &&
+            count("cmd_github_runs") === ghRunsBeforeForge);
+          buttonLabelled("Show details for pull request #8").click();
+          await until(() => detailOf(8)?.textContent.includes("Sets SameSite=Lax on auth session cookies."));
+          await settle();
+          const bbDetail = detailOf(8);
+          check("Bitbucket PR detail replaces Approve/Merge with Open on Bitbucket", () =>
+            !!button("Open on Bitbucket", bbDetail) && !button("Approve", bbDetail) && !button("Merge…", bbDetail));
+          button("Files (1)", bbDetail).click();
+          await until(() => words(bbDetail).includes("refreshToken()"));
+          await settle();
+          check("Bitbucket PR Files tab renders unified diff", () =>
+            count("cmd_forge_pr_diff") === 2 && words(bbDetail).includes("src/auth.ts"));
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);

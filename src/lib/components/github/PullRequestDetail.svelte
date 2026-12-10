@@ -11,10 +11,22 @@
    * looked makes gh refuse instead of merging what was never shown.
    */
   import { invoke } from "../../ipc/invoke";
+  import { openExternal as openExternalUrl } from "../../desktop/openExternal";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { verdictLabel } from "../../stores/harnessStore";
+  import { ExternalLink } from "@lucide/svelte";
+  import {
+    checkoutForgePullRequest,
+    forgeKindLabel,
+    forgePrNoun,
+    getForgePullRequestDetail,
+    getForgePullRequestDiff,
+    openForgePullRequestWorktree,
+    postForgeNote,
+    type ForgeRepoRef,
+  } from "../../forge/client";
   import {
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
@@ -44,6 +56,8 @@
     repoPath,
     number,
     slug,
+    forge = null,
+    headRef = "",
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +67,10 @@
     repoPath: string;
     number: number;
     slug: string;
+    /** Active forge remote when non-GitHub (GitLab or Bitbucket); null or GitHub uses gh CLI. */
+    forge?: ForgeRepoRef | null;
+    /** Head branch name from the list item (used for Bitbucket native checkout). */
+    headRef?: string;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -90,16 +108,23 @@
     return () => onBusyChange?.(false);
   });
 
+  const isNonGitHub = $derived(forge !== null && forge.kind !== "git_hub");
+  const forgeLabel = $derived(forge ? forgeKindLabel(forge.kind) : "GitHub");
+  const requestSigil = $derived(forge?.kind === "git_lab" ? "!" : "#");
+
   async function load() {
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
     loadError = null;
     try {
-      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      const next =
+        isNonGitHub && forge
+          ? await getForgePullRequestDetail(forge, number)
+          : await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) detail = next;
     } catch (error) {
-      if (guard.isLive()) loadError = failure("load", `#${number}`, error);
+      if (guard.isLive()) loadError = failure("load", `${requestSigil}${number}`, error);
     }
   }
 
@@ -137,10 +162,15 @@
     busy = true;
     actionError = null;
     try {
-      const result = await checkoutPullRequestInPlace(repoPath, number);
-      onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
+      const result =
+        isNonGitHub && forge
+          ? await checkoutForgePullRequest(repoPath, forge, number, detail?.head_ref || headRef)
+          : await checkoutPullRequestInPlace(repoPath, number);
+      onCheckedOut(
+        withVerdict(result.output || `Checked out pull request ${requestSigil}${number} in place.`, result.policy),
+      );
     } catch (error) {
-      actionError = failure("check out", `#${number}`, error);
+      actionError = failure("check out", `${requestSigil}${number}`, error);
     } finally {
       busy = false;
     }
@@ -151,12 +181,45 @@
     busy = true;
     actionError = null;
     try {
-      const result = await openPullRequestWorktree(repoPath, number);
+      const result =
+        isNonGitHub && forge
+          ? await openForgePullRequestWorktree(repoPath, forge, number, detail?.head_ref || headRef)
+          : await openPullRequestWorktree(repoPath, number);
       (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
     } catch (error) {
-      actionError = failure("open", `#${number} in a worktree`, error);
+      actionError = failure("open", `${requestSigil}${number} in a worktree`, error);
     } finally {
       busy = false;
+    }
+  }
+
+  async function submitForgeNote() {
+    if (!forge || !isNonGitHub || busy || locked) return;
+    const trimmed = reviewBody.trim();
+    if (!trimmed) return;
+    busy = true;
+    actionError = null;
+    try {
+      const receipt = await postForgeNote(forge, number, trimmed);
+      reviewBody = "";
+      onChanged(
+        `Posted note on ${forgePrNoun(forge.kind).toLowerCase()} ${requestSigil}${number} (#${receipt.id}).`,
+      );
+    } catch (error) {
+      actionError = failure("post", "the review note", error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function openOnForge() {
+    const url = detail?.url;
+    if (!url) return;
+    actionError = null;
+    try {
+      await openExternalUrl(url);
+    } catch (error) {
+      actionError = failure("open", `the ${forgeLabel} link`, error);
     }
   }
 
@@ -223,13 +286,16 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next =
+        isNonGitHub && forge
+          ? await getForgePullRequestDiff(forge, number)
+          : await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
       if (guard.isLive()) {
         diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
       }
     } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
+      if (guard.isLive()) diffError = failure("load", `${requestSigil}${number} files`, error);
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
@@ -272,10 +338,19 @@
   {:else}
     <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta text-textMuted font-mono">
       <span>by {detail.author || "unknown"}</span>
-      <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
-      <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
-      <span>CI {detail.ci_status}</span>
-      <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
+      <span>{detail.head_ref} → {detail.base_ref}{#if detail.head_oid} @ {shortHash(detail.head_oid)}{/if}</span>
+      {#if detail.changed_files > 0 || detail.additions > 0 || detail.deletions > 0}
+        <span>
+          {#if detail.additions > 0 || detail.deletions > 0}
+            <span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in
+          {/if}
+          {detail.changed_files} files
+        </span>
+      {/if}
+      {#if detail.ci_status}<span>CI {detail.ci_status}</span>{/if}
+      {#if detail.mergeable || detail.merge_state}
+        <span>{[detail.mergeable.toLowerCase(), detail.merge_state.toLowerCase()].filter(Boolean).join(" · ")}</span>
+      {/if}
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
@@ -377,7 +452,7 @@
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
       {#if detail.body_truncated}
-        <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
+        <div class="text-meta text-warn">The description is longer than shown here; open it on {forgeLabel} for the rest.</div>
       {/if}
     {:else}
       <div class="text-textMuted italic">No description.</div>
@@ -401,43 +476,78 @@
     </div>
 
     {#if open}
-      <div class="space-y-1.5">
-        <textarea
-          class="gp-field-multi w-full min-h-16 font-sans"
-          placeholder="Review comment (required to comment or request changes)"
-          aria-label="Review comment for #{number}"
-          bind:value={reviewBody}
-          disabled={busy || locked}
-        ></textarea>
-        <div class="flex flex-wrap gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+      {#if isNonGitHub}
+        <div class="space-y-1.5">
+          <textarea
+            class="gp-field-multi w-full min-h-16 font-sans"
+            placeholder="Write a review note…"
+            aria-label="Review note for {requestSigil}{number}"
+            bind:value={reviewBody}
+            disabled={busy || locked}
+          ></textarea>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              data-testid="forge-pr-post-note"
+              disabled={busy || locked || !reviewBody.trim()}
+              onclick={() => void submitForgeNote()}
+            >Post note</button>
+            <button
+              type="button"
+              class="gp-btn inline-flex items-center gap-1.5"
+              data-size="sm"
+              data-testid="forge-pr-open-external"
+              disabled={!detail.url}
+              title="Approve or merge on {forgeLabel}"
+              onclick={() => void openOnForge()}
+            >
+              <ExternalLink size={12} />
+              <span>Open on {forgeLabel}</span>
+            </button>
+          </div>
         </div>
-      </div>
-      <div class="flex flex-wrap items-center gap-2 pt-3">
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          Merge as
-          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
-            <option value="squash">squash</option>
-            <option value="merge">merge commit</option>
-            <option value="rebase">rebase</option>
-          </select>
-        </label>
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
-          delete branch
-        </label>
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="danger"
-          data-size="sm"
-          disabled={busy || locked || detail.is_draft}
-          title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
-          onclick={merge}
-        >Merge…</button>
-      </div>
+      {:else}
+        <div class="space-y-1.5">
+          <textarea
+            class="gp-field-multi w-full min-h-16 font-sans"
+            placeholder="Review comment (required to comment or request changes)"
+            aria-label="Review comment for #{number}"
+            bind:value={reviewBody}
+            disabled={busy || locked}
+          ></textarea>
+          <div class="flex flex-wrap gap-1.5">
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 pt-3">
+          <label class="flex items-center gap-1.5 text-meta text-textMuted">
+            Merge as
+            <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
+              <option value="squash">squash</option>
+              <option value="merge">merge commit</option>
+              <option value="rebase">rebase</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1.5 text-meta text-textMuted">
+            <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
+            delete branch
+          </label>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="danger"
+            data-size="sm"
+            disabled={busy || locked || detail.is_draft}
+            title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
+            onclick={merge}
+          >Merge…</button>
+        </div>
+      {/if}
     {/if}
     {/if}
   {/if}

@@ -2217,7 +2217,7 @@ fn is_unsafe_gh_control_or_bidi(c: char, preserve_body_whitespace: bool) -> bool
 
 /// Strips Unicode bidirectional-override/hidden format characters and control
 /// characters from inbound GitHub issue/PR titles.
-fn sanitize_gh_title(title: &str) -> String {
+pub(crate) fn sanitize_gh_title(title: &str) -> String {
     title
         .chars()
         .filter(|&c| !is_unsafe_gh_control_or_bidi(c, false))
@@ -2226,7 +2226,7 @@ fn sanitize_gh_title(title: &str) -> String {
 
 /// Strips Unicode bidirectional-override/hidden format characters and unsafe
 /// control characters (keeping `\n`, `\r`, `\t`) from inbound GitHub issue/PR bodies.
-fn sanitize_gh_body(body: &str) -> String {
+pub(crate) fn sanitize_gh_body(body: &str) -> String {
     body.chars()
         .filter(|&c| !is_unsafe_gh_control_or_bidi(c, true))
         .collect()
