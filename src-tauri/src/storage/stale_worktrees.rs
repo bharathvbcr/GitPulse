@@ -124,17 +124,13 @@ pub(crate) fn stale_worktrees_with(
     }
     // The task store is per checkout: branch leases for the lanes live in the
     // main checkout's, whichever worktree of the repository was named.
-    let tasks = match main {
-        Some(main) => crate::tasks::view(&main.path),
-        None => crate::tasks::TaskView {
-            error: "the main checkout could not be found".into(),
-            ..crate::tasks::view(&repo.to_string_lossy())
-        },
+    let main_leases = match main {
+        Some(main) => crate::tasks::leases(&main.path),
+        None => Err("the main checkout could not be found".into()),
     };
-    if !tasks.error.is_empty() {
+    if let Err(err) = &main_leases {
         report.issues.push(format!(
-            "Task leases could not be read, so no worktree is called stale: {}",
-            tasks.error
+            "Task leases could not be read, so no worktree is called stale: {err}"
         ));
     }
     let sizing_deadline = Instant::now() + SIZING_BUDGET;
@@ -216,22 +212,26 @@ pub(crate) fn stale_worktrees_with(
                 )),
             }
         }
-        if !tasks.error.is_empty() {
-            row.reasons.push("task leases could not be read".into());
-        } else if tasks.leases.iter().any(|lease| {
-            lease.branch.is_none() || lease.branch.as_deref() == info.branch.as_deref()
-        }) {
-            row.reasons
-                .push("an active task lease may name its branch".into());
+        match &main_leases {
+            Err(_) => row.reasons.push("task leases could not be read".into()),
+            Ok(leases) => {
+                if leases.iter().any(|lease| {
+                    lease.branch.is_none() || lease.branch.as_deref() == info.branch.as_deref()
+                }) {
+                    row.reasons
+                        .push("an active task lease may name its branch".into());
+                }
+            }
         }
         // The task store is per checkout: a lane can hold leases in its own.
-        let own = crate::tasks::view(&info.path);
-        if !own.error.is_empty() {
-            row.reasons
-                .push("its own task store could not be read".into());
-        } else if !own.leases.is_empty() {
-            row.reasons
-                .push("its own task store holds an active lease".into());
+        match crate::tasks::leases(&info.path) {
+            Err(_) => row
+                .reasons
+                .push("its own task store could not be read".into()),
+            Ok(leases) if !leases.is_empty() => row
+                .reasons
+                .push("its own task store holds an active lease".into()),
+            Ok(_) => {}
         }
         match last_activity(path) {
             Ok(at) => row.idle_days = Some(now.saturating_sub(at) / 86_400),
@@ -607,6 +607,86 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("git worktree prune")),
             "{done:?}"
+        );
+    }
+
+    #[test]
+    fn stale_worktrees_reads_leases_without_evidence_gaps_or_runs_tables() {
+        let (_temp, root) = fixture();
+        std::fs::write(root.join("repo/.git/info/exclude"), ".devcouncil/\n").unwrap();
+
+        let main_path = root.join("repo");
+        let main_db = crate::tasks::store_path(main_path.to_str().unwrap());
+        std::fs::create_dir_all(main_db.parent().unwrap()).unwrap();
+        drop(dc_store::Store::open(&main_db).unwrap());
+        rusqlite::Connection::open(&main_db)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO task_leases (id, task_id, owner, lease_token, status, branch, created_at, expires_at)
+                 VALUES ('l-main', 'TASK-1', 'agent', 'token', 'active', 'done', '2026-01-01T00:00:00Z', '2999-01-01T00:00:00Z');
+                 DROP TABLE evidence;
+                 DROP TABLE gaps;
+                 DROP TABLE verification_runs;",
+            )
+            .unwrap();
+
+        let busy_path = root.join("busy");
+        let busy_db = crate::tasks::store_path(busy_path.to_str().unwrap());
+        std::fs::create_dir_all(busy_db.parent().unwrap()).unwrap();
+        drop(dc_store::Store::open(&busy_db).unwrap());
+        rusqlite::Connection::open(&busy_db)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO task_leases (id, task_id, owner, lease_token, status, created_at, expires_at)
+                 VALUES ('l-busy', 'TASK-2', 'agent', 'token', 'active', '2026-01-01T00:00:00Z', '2999-01-01T00:00:00Z');
+                 DROP TABLE evidence;
+                 DROP TABLE gaps;
+                 DROP TABLE verification_runs;",
+            )
+            .unwrap();
+
+        assert!(
+            !crate::tasks::view(main_path.to_str().unwrap())
+                .error
+                .is_empty(),
+            "tasks::view must fail when evidence/gaps/runs tables are dropped"
+        );
+        assert!(
+            !crate::tasks::view(busy_path.to_str().unwrap())
+                .error
+                .is_empty(),
+            "tasks::view must fail when evidence/gaps/runs tables are dropped"
+        );
+
+        let none: ProcessesIn<'_> = &|_| Ok(vec![]);
+        let report =
+            stale_worktrees_with(main_path.to_str().unwrap(), 7, none, false, later(10)).unwrap();
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+
+        let done = row(&report, "done");
+        assert!(!done.stale, "{done:?}");
+        assert!(
+            done.reasons
+                .iter()
+                .any(|r| r.contains("may name its branch")),
+            "{done:?}"
+        );
+        assert!(
+            !done.reasons.iter().any(|r| r.contains("could not be read")),
+            "{done:?}"
+        );
+
+        let busy = row(&report, "busy");
+        assert!(!busy.stale, "{busy:?}");
+        assert!(
+            busy.reasons
+                .iter()
+                .any(|r| r.contains("own task store holds an active lease")),
+            "{busy:?}"
+        );
+        assert!(
+            !busy.reasons.iter().any(|r| r.contains("could not be read")),
+            "{busy:?}"
         );
     }
 }

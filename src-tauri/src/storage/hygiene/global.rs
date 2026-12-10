@@ -2584,15 +2584,13 @@ fn status_in(root: &Path, under: Option<&str>) -> Result<Vec<u8>, CommandError> 
 /// that branch or names none (then it could be anywhere); without, every lease
 /// applies.
 pub(crate) fn leases_clear(repo: &str, branch: Option<Option<&str>>) -> Result<(), CommandError> {
-    let tasks = crate::tasks::view(repo);
-    if !tasks.error.is_empty() {
-        return Err(format!("Task activity could not be checked: {}", tasks.error).into());
-    }
+    let leases = crate::tasks::leases(repo)
+        .map_err(|e| format!("Task activity could not be checked: {e}"))?;
     let applies = |lease: &crate::tasks::TaskLease| match branch {
         None => true,
         Some(branch) => lease.branch.is_none() || lease.branch.as_deref() == branch,
     };
-    if tasks.leases.iter().any(applies) {
+    if leases.iter().any(applies) {
         return Err("Repository has active task leases".into());
     }
     Ok(())
