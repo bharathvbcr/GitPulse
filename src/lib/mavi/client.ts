@@ -4,6 +4,7 @@
  */
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import type { EffortLevel } from "../terminal/agentDefaults";
 import type {
   HarnessDescriptor,
   MaviAttachmentInfo,
@@ -63,6 +64,7 @@ export interface StartRequest {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  effort?: EffortLevel;
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;

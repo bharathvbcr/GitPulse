@@ -24,6 +24,7 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
+import { isEffortLevel, type EffortLevel } from "../terminal/agentDefaults";
 import { maviClient, MAVI_MODES, MAVI_SSH_MODES, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import { FALLBACK_HARNESSES, harnessForRecord, resolveThreadHarnessMeta } from "./harnesses";
 import { maviPrefs } from "./prefs.svelte";
@@ -278,6 +279,7 @@ export interface NewThreadOptions {
   model?: string;
   /** Registry harness id (`claude`, `codex`, `agy`, or `acp:<id>`). */
   harnessId?: string;
+  effort?: EffortLevel;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
@@ -370,6 +372,7 @@ class MaviStore {
   /** The Mavi thread that handed off to the Diff tab, for one-click return & comment delivery. */
   diffOrigin = $state<DiffMaviOrigin | null>(null);
   errors = $state<Record<string, MaviError>>({});
+  reconfiguring = $state<Record<string, boolean>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
@@ -845,6 +848,10 @@ class MaviStore {
         record.mode = summary.mode;
         changed = true;
       }
+      if (summary.phase !== "ended" && summary.effort && isEffortLevel(summary.effort) && record.effort !== summary.effort) {
+        record.effort = summary.effort;
+        changed = true;
+      }
       if (Number.isFinite(summary.cost_usd) && summary.cost_usd > (record.costUsd ?? 0)) {
         record.costUsd = summary.cost_usd;
         changed = true;
@@ -1117,6 +1124,7 @@ class MaviStore {
       request.backend = harnessMeta.backend;
       if (harnessMeta.launcherId) request.launcherId = harnessMeta.launcherId;
     }
+    if (options.effort) request.effort = options.effort;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -1142,6 +1150,7 @@ class MaviStore {
       mode: options.mode,
       model: options.model ?? null,
       harnessId: harnessMeta.harnessId,
+      ...(options.effort ? { effort: options.effort } : {}),
       conversationId: null,
       createdAt: now,
       lastActivityAt: now,
@@ -1194,6 +1203,7 @@ class MaviStore {
     if (backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.effort) base.effort = record.effort;
     if (acknowledged) base.acknowledged = true;
     if (harnessMeta.backend !== "claude" || record.harnessId) {
       base.harnessId = harnessMeta.harnessId;
@@ -1587,6 +1597,86 @@ class MaviStore {
     this.#persist();
   }
 
+  /**
+   * Switches a Claude thread's model and/or reasoning effort in place by
+   * stopping the idle agent and relaunching it with `--resume`. Refuses before
+   * `conversation_id` is observed or while a turn or background task is active
+   * so in-flight work is never silently killed.
+   */
+  async reconfigure(
+    key: string,
+    options: { model?: string | null; effort?: EffortLevel | null; acknowledged?: boolean },
+  ): Promise<void> {
+    const record = this.record(key);
+    if (!record) throw new Error("That thread is no longer available.");
+    if (this.reconfiguring[key]) throw new Error("Already reconnecting this thread with new settings.");
+    const summary = this.summaryOf(record);
+    const harnessMeta = resolveThreadHarnessMeta(record);
+    if (harnessMeta.backend !== "claude" || (summary && summary.backend !== "claude")) {
+      throw new Error("Switching model or effort in place is supported only for Claude Code threads.");
+    }
+    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+      throw new Error("Wait for the current turn to finish or stop it before changing model or effort.");
+    }
+    if (summary && summary.background_tasks > 0) {
+      throw new Error("Wait for running background tasks to finish before changing model or effort.");
+    }
+    const conversationId = record.conversationId ?? summary?.conversation_id ?? null;
+    if (!conversationId) {
+      throw new Error("Wait for the conversation to initialize before changing model or effort.");
+    }
+    const nextModel = options.model !== undefined ? (options.model?.trim() || null) : (record.model ?? null);
+    const nextEffort: EffortLevel | null =
+      options.effort !== undefined
+        ? (options.effort && isEffortLevel(options.effort) ? options.effort : null)
+        : (record.effort ?? null);
+    if (nextModel === (record.model ?? null) && nextEffort === (record.effort ?? null)) {
+      return;
+    }
+
+    const live = Boolean(record.sessionId && summary && summary.phase !== "ended");
+    const liveInBypass = live && record.mode === "bypass";
+    this.reconfiguring[key] = true;
+    delete this.errors[key];
+    try {
+      if (live && record.sessionId) {
+        await maviClient.stop(record.sessionId);
+        const ended = await this.waitForEnd(key, 6000);
+        if (!ended) {
+          throw new Error("The previous agent session did not stop in time. Try again in a moment.");
+        }
+      }
+      const current = this.record(key);
+      if (!current) return;
+      const request: StartRequest =
+        current.target.kind === "local"
+          ? { repoPath: current.target.root, mode: current.mode as MaviModeId }
+          : { host: current.target.host, dir: current.target.dir, mode: current.mode as MaviModeId };
+      request.resume = conversationId;
+      if (nextModel) request.model = nextModel;
+      if (nextEffort) request.effort = nextEffort;
+      if (current.harnessId) request.harnessId = harnessMeta.harnessId;
+      if (current.mode === "bypass" && (options.acknowledged ?? liveInBypass)) {
+        request.acknowledged = true;
+      }
+      request.threadKey = key;
+
+      const nextSummary = await maviClient.start(request);
+      const after = this.record(key);
+      if (!after) return;
+      after.sessionId = nextSummary.id;
+      after.conversationId = conversationId;
+      after.model = nextModel;
+      after.effort = nextEffort;
+      this.summaries[nextSummary.id] = nextSummary;
+      this.timelines[key] = emptyThread();
+      await this.#load(after);
+      this.#persist();
+    } finally {
+      delete this.reconfiguring[key];
+    }
+  }
+
   async interrupt(key: string): Promise<void> {
     const record = this.record(key);
     if (record?.sessionId) await maviClient.interrupt(record.sessionId);
@@ -1703,6 +1793,7 @@ class MaviStore {
     delete this.sharedContext[key];
     this.#saveUnsent();
     delete this.errors[key];
+    delete this.reconfiguring[key];
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);

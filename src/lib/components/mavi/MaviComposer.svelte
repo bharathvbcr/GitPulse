@@ -32,6 +32,7 @@
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
+  import type { EffortLevel } from "../../terminal/agentDefaults";
   import type { MaviModeId } from "../../mavi/client";
   import type { MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import { findHarness } from "../../mavi/harnesses";
@@ -51,6 +52,7 @@
   import { createTriggerComboboxIds, triggerComboboxAttrs } from "../../mavi/triggerCombobox";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
+  import MaviModelEffortPicker from "./MaviModelEffortPicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
 
   let {
@@ -73,6 +75,12 @@
     supportsAttachments = true,
     modeSwitchDisabledReason = null,
     onChangeMode,
+    model = null,
+    detectedModel = null,
+    effort = null,
+    reconfiguring = false,
+    reconfigureBlockedReason = null,
+    onReconfigure,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
     textSize = "md",
@@ -114,6 +122,12 @@
     /** Set when the active harness does not support live mode switching. */
     modeSwitchDisabledReason?: string | null;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
+    model?: string | null;
+    detectedModel?: string | null;
+    effort?: EffortLevel | null;
+    reconfiguring?: boolean;
+    reconfigureBlockedReason?: string | null;
+    onReconfigure?: (next: { model: string | null; effort: EffortLevel | null }) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
@@ -818,9 +832,21 @@
     {/if}
     {#if pendingHandoff}
       {@const handoffHarness = findHarness(pendingHandoff.agent, maviStore.harnesses)}
-      <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
+      {@const isClaudeSwitch = pendingHandoff.agent === "claude" && Boolean(onReconfigure)}
+      {@const blocked = isClaudeSwitch && Boolean(reconfigureBlockedReason)}
+      <div
+        class="mavi-handoff gp-notice flex items-center gap-2"
+        data-tone={blocked ? "warn" : "info"}
+        data-testid="mavi-composer-handoff-banner"
+      >
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {#if handoffHarness.id === pendingHandoff.agent}
+          {#if isClaudeSwitch}
+            {#if blocked}
+              Switch to {pendingHandoff.model || "Default"} · {reconfigureBlockedReason}
+            {:else}
+              Reconnect with {pendingHandoff.model || "Default"} via --resume (keeps this thread)
+            {/if}
+          {:else if handoffHarness.id === pendingHandoff.agent}
             {handoffHarness.terminalFallback
               ? `Hand off to ${handoffHarness.label}`
               : `New ${handoffHarness.label} thread`}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
@@ -834,7 +860,16 @@
                   : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
           {/if}
         </span>
-        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          disabled={blocked || reconfiguring}
+          data-testid="mavi-composer-handoff-confirm"
+          onclick={() => onConfirmHandoff?.()}
+        >
+          {isClaudeSwitch ? (reconfiguring ? "Reconnecting…" : "Reconnect") : "Open"}
+        </button>
         <button
           type="button"
           class="gp-icon-btn shrink-0"
@@ -932,6 +967,19 @@
               busy={changingMode}
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}
+            />
+          {/if}
+          {#if onReconfigure}
+            <MaviModelEffortPicker
+              {model}
+              {detectedModel}
+              {effort}
+              {disabled}
+              busy={reconfiguring}
+              blockedReason={reconfigureBlockedReason}
+              place="above"
+              testId="mavi-composer-model-effort-pill"
+              onApply={onReconfigure}
             />
           {/if}
           <div class="flex items-center gap-0.5 shrink-0">

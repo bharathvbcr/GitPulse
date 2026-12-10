@@ -59,7 +59,7 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
-  import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
+  import { EFFORT_LEVELS, effectiveMode, modelChoiceOf, type EffortLevel } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
   import { queryWorkspaceFiles } from "../../files/workspaceTreeClient";
@@ -117,6 +117,14 @@
     "Review uncommitted changes",
   ] as const;
 
+  const EFFORT_LABELS: Record<EffortLevel, string> = {
+    low: "Low",
+    medium: "Med",
+    high: "High",
+    xhigh: "XHigh",
+    max: "Max",
+  };
+
   function seededMode(): MaviModeId {
     try {
       return (effectiveMode(agentDefaults().defaults, "claude") ?? "ask") as MaviModeId;
@@ -129,6 +137,15 @@
     if (!launcher) return "";
     try {
       return modelChoiceOf(agentDefaults().defaults, launcher).model ?? "";
+    } catch {
+      return "";
+    }
+  }
+  function seededEffortFor(id: string): EffortLevel | "" {
+    const launcher = modelCatalogLauncherFor(findHarness(id, maviStore.harnesses));
+    if (!launcher) return "";
+    try {
+      return modelChoiceOf(agentDefaults().defaults, launcher).effort ?? "";
     } catch {
       return "";
     }
@@ -234,6 +251,9 @@
   }
   let model = $state(
     untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
+  );
+  let effort = $state<EffortLevel | "">(
+    untrack(() => seededEffortFor(initialAgent ?? maviPrefs.defaultAgent)),
   );
   let applyAgyModelAsDefault = $state(true);
   let message = $state(untrack(() => prefill));
@@ -631,10 +651,14 @@
   }
 
   async function selectAgentModel(opt: AgentModelOption) {
+    const agentChanged = opt.agent !== agent;
     agentChosen = true;
     harnessId = opt.agent;
     const next = findHarness(opt.agent, maviStore.harnesses);
     model = opt.model ?? seededModelFor(next.id);
+    if (agentChanged) {
+      effort = seededEffortFor(next.id);
+    }
     if (!next.capabilities.supportsSsh || next.terminalFallback) {
       where = "local";
     }
@@ -676,6 +700,7 @@
     agentChosen = true;
     harnessId = nextId;
     model = seededModelFor(next.id);
+    effort = seededEffortFor(next.id);
     if (!next.capabilities.supportsSsh || next.terminalFallback) {
       where = "local";
     }
@@ -936,6 +961,7 @@
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
+        effort: agent === "claude" && effort ? effort : undefined,
         firstMessage: finalMessage,
         attachments: supportsAttachments && attachments.length > 0 ? [...attachments] : undefined,
         branch: createdWorktree?.branch ?? (where === "local" && repoPath ? checkoutBranch(repoPath) : null),
@@ -1105,6 +1131,9 @@
             {/if}
             <span class="font-medium text-textPrimary">{selectedAgentLabel}</span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
+            {#if agent === "claude" && effort}
+              <span class="text-textMuted">· {EFFORT_LABELS[effort]}</span>
+            {/if}
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
 
@@ -1273,6 +1302,45 @@
                       </button>
                     {/if}
                   </div>
+
+                  {#if agent === "claude"}
+                    <div class="flex flex-col gap-1.5 pt-1">
+                      <div class="flex items-center justify-between gap-2 px-1">
+                        <span class="gp-label">Reasoning effort</span>
+                        {#if effort}
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-variant="ghost"
+                            data-size="sm"
+                            onclick={() => (effort = "")}
+                          >
+                            Default
+                          </button>
+                        {/if}
+                      </div>
+                      <div
+                        class="gp-segmented w-full"
+                        data-size="sm"
+                        role="group"
+                        aria-label="Reasoning effort"
+                        data-testid="mavi-start-effort-selector"
+                      >
+                        {#each EFFORT_LEVELS as level (level)}
+                          <button
+                            type="button"
+                            class="gp-seg-btn flex-1"
+                            data-active={effort === level}
+                            aria-pressed={effort === level}
+                            data-effort={level}
+                            onclick={() => (effort = effort === level ? "" : level)}
+                          >
+                            {EFFORT_LABELS[level]}
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+                  {/if}
 
                   <p class="mavi-cap-footer text-micro text-textMuted leading-snug pt-1.5">
                     {harnessCapabilitySummary(activeHarness)}

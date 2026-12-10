@@ -66,6 +66,7 @@ export interface MaviSummary {
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;
+  readonly effort?: string | null;
   readonly phase: MaviPhase;
   readonly conversation_id: string | null;
   readonly pending: number;

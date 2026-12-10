@@ -233,6 +233,17 @@ describe("thread records in storage", () => {
     expect(sshOwned.ownedByMavi).toBeUndefined();
     expect(ownedMaviWorktreeOf(sshOwned)).toBeNull();
   });
+
+  it("persists valid effort levels and drops unknown ones", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("with-effort", { effort: "xhigh", lastActivityAt: 10 }),
+      record("bad-effort", { effort: "turbo" as never, lastActivityAt: 5 }),
+    ]);
+    const read = readThreadRecords(storage);
+    expect(read[0]!.effort).toBe("xhigh");
+    expect(read[1]!.effort).toBeUndefined();
+  });
 });
 
 describe("labels", () => {

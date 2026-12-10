@@ -35,6 +35,8 @@ const host = vi.hoisted(() => {
     setModeError: null as Error | null,
     statusError: null as Error | null,
     eventsUnlistens: 0,
+    stopped: [] as string[],
+    autoEndOnStop: false,
   };
   return state;
 });
@@ -55,7 +57,7 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string; backend?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; model?: string; effort?: string; resume?: string; backend?: string }) => {
       const err = host.startError?.(request);
       if (err) throw err;
       host.started.push(request);
@@ -68,6 +70,8 @@ vi.mock("./client", () => ({
         backend: request.backend ?? "claude",
         target,
         mode: request.mode,
+        model: request.model ?? null,
+        effort: request.effort ?? null,
         conversation_id: request.resume ?? null,
       });
     }),
@@ -113,7 +117,12 @@ vi.mock("./client", () => ({
       host.steers.push({ id, text, attachments });
       if (host.failSteer) throw new Error(host.failSteer);
     }),
-    stop: vi.fn(async () => {}),
+    stop: vi.fn(async (id: string) => {
+      host.stopped.push(id);
+      if (host.autoEndOnStop) {
+        host.status?.(summary(id, { phase: "ended", exit_ok: true }));
+      }
+    }),
   },
 }));
 
@@ -208,6 +217,8 @@ beforeEach(() => {
   host.setModeError = null;
   host.statusError = null;
   host.eventsUnlistens = 0;
+  host.stopped = [];
+  host.autoEndOnStop = false;
 });
 
 afterEach(() => {
@@ -1182,6 +1193,78 @@ describe("maviStore panes and shared context", () => {
     host.status!(summary("s1", { phase: "idle", last_activity_ms: 99 }));
     await vi.waitFor(() => expect(host.sent.at(-1)).toEqual({ id: "s1", text: "follow-up while paused" }));
     expect(store.queues[key]).toEqual([]);
+  });
+
+  it("forwards effort on create and resume, and switches model/effort in place via reconfigure", async () => {
+    const store = await freshStore();
+    host.autoEndOnStop = true;
+    const convId = "0d235a3d-03cf-44a9-ad04-effb59321456";
+    const key = await store.create({
+      target: local,
+      mode: "edit",
+      model: "sonnet",
+      effort: "medium",
+      firstMessage: "Map the module",
+    });
+    expect(host.started[0]).toMatchObject({ mode: "edit", model: "sonnet", effort: "medium", threadKey: key });
+    expect(store.record(key)).toMatchObject({ key, model: "sonnet", effort: "medium", sessionId: "s1" });
+
+    // Refuses before conversationId is observed.
+    await expect(store.reconfigure(key, { model: "opus", effort: "high" })).rejects.toThrow(/initialize/i);
+    expect(host.stopped).toEqual([]);
+
+    // Observe conversation id while still working -> refuses.
+    host.status!(summary("s1", { phase: "working", conversation_id: convId, mode: "edit" }));
+    await expect(store.reconfigure(key, { model: "opus", effort: "high" })).rejects.toThrow(/turn/i);
+    expect(host.stopped).toEqual([]);
+
+    // Waiting for approval -> refuses.
+    host.status!(summary("s1", { phase: "approval", conversation_id: convId, mode: "edit" }));
+    await expect(store.reconfigure(key, { model: "opus" })).rejects.toThrow(/turn/i);
+    expect(host.stopped).toEqual([]);
+
+    // Background task running while idle -> refuses.
+    host.status!(summary("s1", { phase: "idle", conversation_id: convId, mode: "edit", background_tasks: 1 }));
+    await expect(store.reconfigure(key, { model: "opus" })).rejects.toThrow(/background/i);
+    expect(host.stopped).toEqual([]);
+
+    // Idle with no background tasks -> stops old session and restarts with --resume, keeping key and timeline.
+    host.status!(summary("s1", { phase: "idle", conversation_id: convId, mode: "edit", background_tasks: 0 }));
+    host.replays.set("s2", {
+      entries: [
+        { seq: 1, line: line({ type: "mavi_history", available: true, turns: 1 }) },
+        { seq: 2, line: line({ type: "mavi_user", text: "Map the module", turn: 1 }) },
+      ],
+    });
+    await store.reconfigure(key, { model: "opus", effort: "high" });
+    expect(host.stopped).toEqual(["s1"]);
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      mode: "edit",
+      model: "opus",
+      effort: "high",
+      resume: convId,
+      threadKey: key,
+    });
+    expect(store.record(key)).toMatchObject({
+      key,
+      sessionId: "s2",
+      conversationId: convId,
+      model: "opus",
+      effort: "high",
+    });
+    expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["notice", "user"]);
+
+    // Subsequent resume after ending carries the updated model and effort.
+    host.status!(summary("s2", { phase: "ended", conversation_id: convId, mode: "edit" }));
+    await store.resume(key);
+    expect(host.started.at(-1)).toMatchObject({
+      mode: "edit",
+      model: "opus",
+      effort: "high",
+      resume: convId,
+      threadKey: key,
+    });
   });
 });
 
