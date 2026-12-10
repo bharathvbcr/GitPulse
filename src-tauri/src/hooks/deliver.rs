@@ -455,7 +455,7 @@ pub(crate) fn format_teammate_xml(
 }
 
 /// The wait for this run: [`DELIVER_WAIT`], or less if [`WAIT_ENV`] says so.
-fn wait_limit(requested: Option<&str>) -> Duration {
+pub(crate) fn wait_limit(requested: Option<&str>) -> Duration {
     requested
         .and_then(|ms| ms.trim().parse::<u64>().ok())
         .map(Duration::from_millis)
@@ -474,7 +474,7 @@ fn recognized_pool(input: &HookInput) -> Option<(WaitPool, Option<std::path::Pat
     }
     let root = trusted_root?;
     let env_opt_in =
-        crate::env_compat::is_truthy_compat(EXTERNAL_OPT_IN_ENV, LEGACY_EXTERNAL_OPT_IN_ENV);
+        super::ctx_env_is_truthy_compat(EXTERNAL_OPT_IN_ENV, LEGACY_EXTERNAL_OPT_IN_ENV);
     if env_opt_in
         || crate::engine::agent_bus::is_external_peer_auto_wake_opted_in(
             &root.to_string_lossy(),
@@ -534,7 +534,7 @@ pub(super) fn run(input: &HookInput) -> Result<HookOutput, HookError> {
         Ok(mailbox) => mailbox,
         Err(error) => return Err(HookError::Failed(format!("no mailbox to wait on: {error}"))),
     };
-    let wait = wait_limit(crate::env_compat::var_compat(WAIT_ENV, LEGACY_WAIT_ENV).as_deref());
+    let wait = wait_limit(super::ctx_env_compat(WAIT_ENV, LEGACY_WAIT_ENV).as_deref());
     run_in_pool(&mailbox, input, wait, pool, trusted_root.as_deref())
 }
 
