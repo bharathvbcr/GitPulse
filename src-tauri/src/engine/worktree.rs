@@ -8626,7 +8626,7 @@ pub(crate) fn agent_hold(
             }
         }
     }
-    let observation = crate::insights::live_sessions::observe();
+    let observation = crate::insights::live_sessions::observe_fresh();
     let facet =
         crate::insights::live_sessions::attribute(&observation, &[worktree_path.to_string()]);
     session_hold(&facet)

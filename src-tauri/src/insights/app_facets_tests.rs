@@ -1020,3 +1020,107 @@ fn partial_app_facets_reuse_healthy_facets_and_scan_only_missing() {
     assert!(!expired.changes.ok, "{:?}", expired.changes);
     assert!(expired.deadline_expired);
 }
+
+#[test]
+fn cached_observation_age_is_folded_into_app_facets_and_positives_re_verify() {
+    let clean_farm = farm(2, false);
+    let memo = CollisionMemo::new(MEMO_TTL);
+    // Warm listing & status caches.
+    ask(&clean_farm, &memo);
+
+    // 1. Clean farm with a cached observation reports age_ms >= obs_age and
+    //    does not call fresh_obs.
+    let obs_age = Duration::from_millis(800);
+    let fresh_calls = std::cell::Cell::new(0usize);
+    let clean = serve_with_observer(
+        &clean_farm.repo,
+        |ttl| {
+            assert_eq!(ttl, APP_TTL);
+            (Vec::new(), obs_age)
+        },
+        || {
+            fresh_calls.set(fresh_calls.get() + 1);
+            Vec::new()
+        },
+        &memo,
+        APP_TTL,
+        APP_BUDGET,
+        APP_BUDGET,
+    );
+    assert_eq!(fresh_calls.get(), 0, "clean ask must not re-scan sessions");
+    assert!(
+        clean.age_ms >= obs_age.as_millis() as u64,
+        "age_ms {} understated observation age {}",
+        clean.age_ms,
+        obs_age.as_millis()
+    );
+
+    // 2. Dirty shared checkout (positive party) must call fresh_obs and clear
+    //    the stale shared-worktree positive when the second session has exited.
+    let dirty_farm = farm(2, false);
+    let dirty_memo = CollisionMemo::new(MEMO_TTL);
+    let stale_two = busy_main(&dirty_farm, true);
+    ask_observed(&dirty_farm, &stale_two, &dirty_memo);
+    let mut fresh_one = stale_two.clone();
+    fresh_one[0].live.truncate(1);
+    let fresh_calls = std::cell::Cell::new(0usize);
+    let verified = serve_with_observer(
+        &dirty_farm.repo,
+        |_| (stale_two.clone(), Duration::from_millis(600)),
+        || {
+            fresh_calls.set(fresh_calls.get() + 1);
+            fresh_one.clone()
+        },
+        &dirty_memo,
+        APP_TTL,
+        APP_BUDGET,
+        APP_BUDGET,
+    );
+    assert_eq!(
+        fresh_calls.get(),
+        1,
+        "positive shared worktree must trigger observe_fresh()"
+    );
+    let risk = verified.collisions.as_ref().expect("collisions scanned");
+    assert_eq!(
+        risk.shared_worktree_files, 0,
+        "stale shared worktree positive should clear after fresh re-verification: {risk:?}"
+    );
+}
+
+#[test]
+fn refreshed_observation_newly_shared_worktree_gets_status_reread() {
+    let farm = farm(1, false);
+    let memo = CollisionMemo::new(MEMO_TTL);
+    let wt0 = farm.dirs[1].to_string_lossy().into_owned();
+
+    // Warm the caches: wt-0 has `own-0.txt` dirty in memory, main is clean.
+    ask(&farm, &memo);
+
+    // Clean wt-0 on disk so its cached dirty status in memory is now stale.
+    std::fs::remove_file(farm.dirs[1].join("own-0.txt")).expect("clean wt-0");
+
+    // Cached observation reports two sessions in clean main (triggering a
+    // fresh observation refresh) and zero in wt-0. The fresh observation
+    // reveals two sessions in wt-0 instead.
+    let cached_main_shared = busy_main(&farm, false);
+    let mut fresh_wt0_shared = cached_main_shared.clone();
+    for session in &mut fresh_wt0_shared[0].live {
+        session.cwd = wt0.clone();
+    }
+
+    let verified = serve_with_observer(
+        &farm.repo,
+        |_| (cached_main_shared.clone(), Duration::from_millis(500)),
+        || fresh_wt0_shared.clone(),
+        &memo,
+        APP_TTL,
+        APP_BUDGET,
+        APP_BUDGET,
+    );
+    let risk = verified.collisions.as_ref().expect("collisions scanned");
+    assert_eq!(
+        risk.shared_worktree_files, 0,
+        "wt-0 must be re-read from disk after fresh_obs() discovers it is shared: {risk:?}"
+    );
+}

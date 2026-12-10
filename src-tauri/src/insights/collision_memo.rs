@@ -235,15 +235,39 @@ impl CollisionMemo {
 
     /// The collision scan for an edit of `focus` in `repo_path`, with the
     /// symbol verdict for `focus` attached when it is contended.
+    #[cfg(test)]
     pub(crate) fn risk_for_path(
         &self,
         repo_path: &str,
         focus: &str,
         observation: &live_sessions::Observation,
     ) -> MemoizedCollision {
+        self.risk_for_path_with_observer(
+            repo_path,
+            focus,
+            |_| (observation.clone(), Duration::ZERO),
+            || observation.clone(),
+        )
+    }
+
+    /// Like [`Self::risk_for_path`], obtaining the initial live-session
+    /// observation from `initial_obs` (folding its age into
+    /// [`MemoizedCollision::age_ms`]) and re-verifying any positive collision
+    /// (overlapping dirty file or shared worktree occupancy) with `fresh_obs`.
+    pub(crate) fn risk_for_path_with_observer(
+        &self,
+        repo_path: &str,
+        focus: &str,
+        initial_obs: impl FnOnce(Duration) -> (live_sessions::Observation, Duration),
+        fresh_obs: impl FnOnce() -> live_sessions::Observation,
+    ) -> MemoizedCollision {
         let key = memo_key(repo_path);
         let oldest = AtomicU64::new(0);
-        let (mut risk, list_age) = self.assemble(&key, repo_path, focus, observation, &oldest, &[]);
+        let obs_ttl = self.ttl.min(live_sessions::OBSERVATION_TTL);
+        let (observation, obs_age) = initial_obs(obs_ttl);
+        let obs_started = Instant::now().checked_sub(obs_age);
+        let (mut risk, list_age) =
+            self.assemble(&key, repo_path, focus, &observation, &oldest, &[]);
 
         // A failure beside a listing served from memory may be the listing
         // itself being out of date. One scan from scratch settles it; a failure
@@ -251,21 +275,47 @@ impl CollisionMemo {
         if !risk.ok && list_age > Duration::ZERO {
             self.lists.forget(&key);
             risk = self
-                .assemble(&key, repo_path, focus, observation, &oldest, &[])
+                .assemble(&key, repo_path, focus, &observation, &oldest, &[])
                 .0;
         }
 
-        // A positive is re-read where it was found before it is believed.
-        let contended: Vec<String> = risk
+        // A positive is re-read where it was found before it is believed, and
+        // live sessions are re-verified with a fresh observation so a recently
+        // exited agent never causes a false-positive block.
+        let mut contended: Vec<String> = risk
             .items
             .iter()
             .filter(|item| item.path == focus)
             .flat_map(|item| item.worktrees.iter().map(|party| party.path.clone()))
             .collect();
-        if !contended.is_empty() {
+        let has_shared_worktree = risk
+            .shared_worktrees
+            .iter()
+            .any(|shared| super::same_path(&shared.path, repo_path));
+        for shared in &risk.shared_worktrees {
+            if super::same_path(&shared.path, repo_path)
+                && shared.files.iter().any(|f| f == focus)
+                && !contended.iter().any(|p| p == &shared.path)
+            {
+                contended.push(shared.path.clone());
+            }
+        }
+        let mut refreshed_obs = false;
+        if !contended.is_empty() || has_shared_worktree {
+            let fresh = fresh_obs();
+            let verified_obs = if live_sessions::refresh_preserves_coverage(&observation, &fresh) {
+                refreshed_obs = true;
+                &fresh
+            } else {
+                &observation
+            };
             risk = self
-                .assemble(&key, repo_path, focus, observation, &oldest, &contended)
+                .assemble(&key, repo_path, focus, verified_obs, &oldest, &contended)
                 .0;
+        }
+        if !refreshed_obs {
+            let elapsed_obs_age = obs_started.map_or(obs_age, |t| t.elapsed());
+            oldest.fetch_max(elapsed_obs_age.as_millis() as u64, Ordering::Relaxed);
         }
 
         // The symbol verdict costs a DevMap open and two diffs per party. The
@@ -403,7 +453,12 @@ pub(super) fn shared() -> &'static CollisionMemo {
 /// is young enough. Only the running app calls this: a hook process has no
 /// memory between calls, so for it this would be the unmemoized scan.
 pub fn collision_for_path_memoized(repo_path: &str, path: &str) -> MemoizedCollision {
-    shared().risk_for_path(repo_path, path, &live_sessions::observe())
+    shared().risk_for_path_with_observer(
+        repo_path,
+        path,
+        live_sessions::observe_cached,
+        live_sessions::observe_fresh,
+    )
 }
 
 #[cfg(test)]
@@ -552,5 +607,95 @@ mod tests {
             assert_eq!(worker.join().unwrap(), Ok(1));
         }
         assert_eq!(fills.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn negative_collision_folds_cached_observation_age_and_skips_fresh_scan() {
+        let memo = CollisionMemo::new(TTL);
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().canonicalize().expect("canonical");
+        let repo_str = repo_path.to_string_lossy().into_owned();
+        let fresh_calls = std::cell::Cell::new(0usize);
+        let obs_age = Duration::from_millis(750);
+
+        let answer = memo.risk_for_path_with_observer(
+            &repo_str,
+            "src/uncontended.rs",
+            |ttl| {
+                assert_eq!(ttl, live_sessions::OBSERVATION_TTL);
+                (Vec::new(), obs_age)
+            },
+            || {
+                fresh_calls.set(fresh_calls.get() + 1);
+                Vec::new()
+            },
+        );
+
+        assert_eq!(fresh_calls.get(), 0, "negative collision must not re-scan");
+        assert!(
+            answer.age_ms >= obs_age.as_millis() as u64,
+            "age_ms {} understated observation age {}",
+            answer.age_ms,
+            obs_age.as_millis()
+        );
+    }
+
+    #[test]
+    fn positive_shared_worktree_re_verifies_with_fresh_observation() {
+        let memo = CollisionMemo::new(TTL);
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().canonicalize().expect("canonical");
+        let repo_str = repo_path.to_string_lossy().into_owned();
+        let session = |pid: u32| super::super::LiveSession {
+            kind: "claude".into(),
+            pid,
+            entrypoint: "cli".into(),
+            status: "busy".into(),
+            cwd: repo_str.clone(),
+            tree: None,
+            run_id: None,
+            parent_pid: None,
+            session_id: Some(format!("s{pid}")),
+            proc_start: None,
+            registry_cwd: None,
+            start_us: None,
+            is_caller: false,
+            ide_hosted: false,
+            terminal_session_id: None,
+        };
+        let stale_two_sessions = vec![live_sessions::KindObservation {
+            kind: "claude".into(),
+            ok: true,
+            live: vec![session(101), session(102)],
+            ..Default::default()
+        }];
+        let fresh_one_session = vec![live_sessions::KindObservation {
+            kind: "claude".into(),
+            ok: true,
+            live: vec![session(101)],
+            ..Default::default()
+        }];
+        let fresh_calls = std::cell::Cell::new(0usize);
+
+        let answer = memo.risk_for_path_with_observer(
+            &repo_str,
+            "src/planned.rs",
+            |_| (stale_two_sessions.clone(), Duration::from_millis(900)),
+            || {
+                fresh_calls.set(fresh_calls.get() + 1);
+                fresh_one_session.clone()
+            },
+        );
+
+        assert_eq!(
+            fresh_calls.get(),
+            1,
+            "shared worktree positive must trigger fresh live-session re-verification"
+        );
+        assert!(
+            answer.risk.shared_worktrees.is_empty(),
+            "stale shared-worktree positive should clear after fresh re-verification: {:?}",
+            answer.risk.shared_worktrees
+        );
     }
 }
