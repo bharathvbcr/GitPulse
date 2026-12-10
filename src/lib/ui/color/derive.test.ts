@@ -67,6 +67,7 @@ describe.each(["dark", "light"] as const)("the shipped %s ladder", (appearance) 
     expect(shipped.border).toEqual(cssTriplet(selector, "c-border"));
     expect(shipped.text).toEqual(cssTriplet(selector, "c-text"));
     expect(shipped.textMuted).toEqual(cssTriplet(selector, "c-text-muted"));
+    expect(shipped.textMutedOnTint).toEqual(cssTriplet(selector, "c-text-muted-on-tint"));
     expect(parseHex(SHIPPED_BASE_HEX[appearance])).toEqual(cssTriplet(selector, "c-bg"));
   });
 
@@ -85,6 +86,7 @@ describe.each(["dark", "light"] as const)("the shipped %s ladder", (appearance) 
     for (const [token, name] of [
       ["--c-text", "c-text"],
       ["--c-text-muted", "c-text-muted"],
+      ["--c-text-muted-on-tint", "c-text-muted-on-tint"],
     ] as const) {
       const got = triplet(tokens[token]);
       const want = cssTriplet(selector, name);
@@ -104,6 +106,7 @@ describe.each(["dark", "light"] as const)("the shipped %s ladder", (appearance) 
       ["border", shipped.border],
       ["text", shipped.text],
       ["textMuted", shipped.textMuted],
+      ["textMutedOnTint", shipped.textMutedOnTint],
     ] as const) {
       expect(bg.l + offsets[role].dl).toBeCloseTo(rgbToOklch(rgb).l, 12);
     }
@@ -147,6 +150,7 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
     for (const key of [
       "--c-text",
       "--c-text-muted",
+      "--c-text-muted-on-tint",
       "--c-text-faint",
       "--c-accent",
       "--c-ok",

@@ -46,6 +46,22 @@ export const TAB_COLOR_INK: Record<TabColor, string> = {
   pink: "#db2777",
 };
 
+/**
+ * Foreground ink paired with each `TAB_COLOR_INK` fill so monogram initials
+ * meet WCAG 2.2 SC 1.4.3 / Technique G18 (>= 4.5:1) without darkening the
+ * vibrant swatch hues used on dark tab bars.
+ */
+export const TAB_COLOR_ON_INK: Record<TabColor, string> = {
+  red: "#ffffff",
+  orange: "#030306",
+  amber: "#030306",
+  green: "#030306",
+  teal: "#030306",
+  blue: "#ffffff",
+  violet: "#ffffff",
+  pink: "#ffffff",
+};
+
 export interface GroupColor {
   readonly group: string;
   readonly color: TabColor;

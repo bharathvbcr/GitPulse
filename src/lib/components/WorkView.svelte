@@ -526,18 +526,19 @@
 {/snippet}
 
 {#snippet metricTile(target: WorkFacet, Icon: typeof Layers, label: string, value: string | number, sub: string, disabled = false, tone = "text-textPrimary")}
+  {@const active = facet === target}
   <button
     type="button"
-    aria-pressed={facet === target}
+    aria-pressed={active}
     {disabled}
     onclick={() => toggleFacet(target)}
     class="text-left rounded-xl border px-3 py-2 transition-[border-color,background-color] duration-(--gp-dur-instant) disabled:cursor-default {tileClass(target)}"
   >
-    <div class="gp-label flex items-center gap-1">
+    <div class="gp-label flex items-center gap-1 {active ? 'text-textMutedOnTint' : ''}">
       <Icon size={11} /> {label}
     </div>
     <div class="overview-metric-value {tone}">{value}</div>
-    <div class="text-micro text-textMuted truncate">{sub}</div>
+    <div class="text-micro {active ? 'text-textMutedOnTint' : 'text-textMuted'} truncate">{sub}</div>
   </button>
 {/snippet}
 
@@ -1362,6 +1363,10 @@
     min-width: 0;
     padding: 10px 14px;
     border-radius: var(--gp-r-md);
+  }
+
+  .overview-metrics > button[aria-pressed="true"] .gp-label {
+    color: rgb(var(--c-text-muted-on-tint));
   }
 
   .overview-metric-value {

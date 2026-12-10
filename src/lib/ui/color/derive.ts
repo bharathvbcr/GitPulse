@@ -37,6 +37,7 @@ export const TOKEN_KEYS = [
   "--c-border",
   "--c-text",
   "--c-text-muted",
+  "--c-text-muted-on-tint",
   "--c-text-faint",
   "--c-accent",
   "--c-on-accent",
@@ -144,6 +145,7 @@ export const SHIPPED_LADDER = {
     border: [44, 54, 78],
     text: [233, 237, 248],
     textMuted: [148, 161, 190],
+    textMutedOnTint: [148, 161, 190],
   },
   light: {
     bg: [243, 244, 250],
@@ -152,6 +154,7 @@ export const SHIPPED_LADDER = {
     border: [96, 104, 136],
     text: [34, 40, 62],
     textMuted: [99, 108, 134],
+    textMutedOnTint: [85, 93, 117],
   },
 } as const satisfies Record<Appearance, Record<string, Rgb>>;
 
@@ -202,7 +205,7 @@ interface Offset {
   readonly dh: number;
 }
 
-type LadderRole = "surface" | "surfaceHover" | "border" | "text" | "textMuted";
+type LadderRole = "surface" | "surfaceHover" | "border" | "text" | "textMuted" | "textMutedOnTint";
 
 function signedHueDelta(from: number, to: number): number {
   const wrapped = normalizeHue(to - from);
@@ -230,6 +233,7 @@ function measureLadder(appearance: Appearance): Record<LadderRole, Offset> {
     border: measureOffset(ladder.border, ladder.bg),
     text: measureOffset(ladder.text, ladder.bg),
     textMuted: measureOffset(ladder.textMuted, ladder.bg),
+    textMutedOnTint: measureOffset(ladder.textMutedOnTint, ladder.bg),
   };
 }
 
@@ -387,11 +391,25 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     l: Math.min(1, Math.max(0, mutedPlaced.l + faintDirection * FAINT_LIGHTNESS_STEP * scale)),
   };
   guard("--c-text", overrides.text ?? oklchToRgb(placeAt(anchor, offsets.text, scale)), surfaces, TEXT_MIN);
-  guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), surfaces, TEXT_MIN);
+  const mutedColor = guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), surfaces, TEXT_MIN);
   guard("--c-text-faint", oklchToRgb(faintPlaced), surfaces, TEXT_MIN);
 
   // Accent, and the ink that sits on an accent fill.
   const accentColor = guard("--c-accent", accent, surfaces, TEXT_MIN);
+  const accentTints: Rgb[] = [];
+  for (const surfaceRgb of surfaces) {
+    for (const alpha of [0.1, 0.12] as const) {
+      accentTints.push([
+        accentColor[0] * alpha + surfaceRgb[0] * (1 - alpha),
+        accentColor[1] * alpha + surfaceRgb[1] * (1 - alpha),
+        accentColor[2] * alpha + surfaceRgb[2] * (1 - alpha),
+      ]);
+    }
+  }
+  const placedOnTint = overrides.textMuted ?? oklchToRgb(placeAt(anchor, offsets.textMutedOnTint, scale));
+  const requestedOnTint =
+    contrastRatio(placedOnTint, bg) >= contrastRatio(mutedColor, bg) ? placedOnTint : mutedColor;
+  guard("--c-text-muted-on-tint", requestedOnTint, [...surfaces, ...accentTints], TEXT_MIN);
   const darkInk = oklchToRgb({ l: 0.1, c: 0.01, h: anchor.h });
   const WHITE: Rgb = [255, 255, 255];
   /** White when it reads on the fill, otherwise a near-black. */
@@ -463,6 +481,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     "--c-border": pick("--c-border"),
     "--c-text": pick("--c-text"),
     "--c-text-muted": pick("--c-text-muted"),
+    "--c-text-muted-on-tint": pick("--c-text-muted-on-tint"),
     "--c-text-faint": pick("--c-text-faint"),
     "--c-accent": pick("--c-accent"),
     "--c-on-accent": pick("--c-on-accent"),
