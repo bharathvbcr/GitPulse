@@ -3,7 +3,8 @@
 //! alias to the same path as the listed name: same schema, same refusals, same
 //! answer, nothing legacy listed by default, opt-in `WAYLODE_MCP_EXPOSE_LEGACY=1`
 //! listing all 74 legacy aliases alongside the 86 canonical tools, and
-//! `WAYLODE_MCP_NO_DEVMAP=1` suppressing the 12 embedded `devmap_*` tools.
+//! `WAYLODE_MCP_NO_DEVMAP=1` suppressing the 12 embedded `devmap_*` tools and
+//! the 5 overlapping `waylode_codeintel_*` tools.
 
 use super::*;
 
@@ -131,16 +132,24 @@ fn no_devmap_env_suppresses_embedded_devmap_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        74,
-        "expected 74 waylode_* tools with NO_DEVMAP=1"
+        69,
+        "expected 69 waylode_* tools with NO_DEVMAP=1 (74 minus 5 overlapping codeintel tools)"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
+    for suppressed in devmap_parity::OVERLAPPING_CODEINTEL_TOOLS {
+        assert!(
+            !names.iter().any(|n| n == suppressed),
+            "{suppressed} should be suppressed when NO_DEVMAP=1"
+        );
+    }
+    assert!(names.contains(&"waylode_codeintel_suspects".to_string()));
+    assert!(names.contains(&"waylode_codeintel_blast".to_string()));
     assert!(names.contains(&"waylode_insights".to_string()));
     assert!(names.contains(&"waylode_host_load".to_string()));
 }
 
 #[test]
-fn no_devmap_and_expose_legacy_combined_lists_148_tools() {
+fn no_devmap_and_expose_legacy_combined_lists_138_tools() {
     let serial = crate::test_support::env::env_serial();
     let _guard = crate::test_support::env::bind_env(&serial)
         .set(NO_DEVMAP_ENV, "1")
@@ -149,10 +158,18 @@ fn no_devmap_and_expose_legacy_combined_lists_148_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        148,
-        "expected 74 canonical waylode_* + 74 legacy gitpulse_* tools"
+        138,
+        "expected 69 canonical waylode_* + 69 legacy gitpulse_* tools"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
+    for suppressed in devmap_parity::OVERLAPPING_CODEINTEL_TOOLS {
+        assert!(
+            !names.iter().any(|n| n == suppressed),
+            "{suppressed} should be suppressed when NO_DEVMAP=1"
+        );
+    }
+    assert!(names.contains(&"waylode_codeintel_suspects".to_string()));
+    assert!(names.contains(&"waylode_codeintel_blast".to_string()));
 }
 
 #[test]

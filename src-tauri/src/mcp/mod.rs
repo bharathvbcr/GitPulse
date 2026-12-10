@@ -129,8 +129,10 @@ pub const EXPOSE_LEGACY_ENV: &str = "WAYLODE_MCP_EXPOSE_LEGACY";
 /// Legacy spelling for [`EXPOSE_LEGACY_ENV`].
 pub const LEGACY_EXPOSE_LEGACY_ENV: &str = "GITPULSE_MCP_EXPOSE_LEGACY";
 
-/// Opt-in environment flag to suppress the 11 embedded `devmap_*` tools when
-/// standalone `devmap mcp` is loaded alongside `waylode-mcp`.
+/// Opt-in environment flag to suppress the 12 embedded `devmap_*` tools and
+/// the 5 overlapping `waylode_codeintel_*` tools when standalone `devmap mcp`
+/// is loaded alongside `waylode-mcp` (leaves `waylode_codeintel_suspects` and
+/// `waylode_codeintel_blast` active).
 pub const NO_DEVMAP_ENV: &str = "WAYLODE_MCP_NO_DEVMAP";
 /// Legacy spelling for [`NO_DEVMAP_ENV`].
 pub const LEGACY_NO_DEVMAP_ENV: &str = "GITPULSE_MCP_NO_DEVMAP";
@@ -672,6 +674,12 @@ tool_args! {
         repo_path: String = repo_spec(),
         query: String = path_spec("Symbol name or prefix"),
         budget: Option<u32> = budget_spec(),
+        paths: Option<Vec<String>> = devmap_parity::paths_spec(),
+        path: Option<String> = path_spec("One path prefix; same as a single entry of paths"),
+        languages: Option<Vec<String>> = devmap_parity::languages_spec(),
+        language: Option<String> = Spec::chars("One language; same as a single entry of languages", 1, 64),
+        kinds: Option<Vec<String>> = devmap_parity::kinds_spec(),
+        kind: Option<String> = Spec::chars("One symbol kind; same as a single entry of kinds", 1, 64),
     }
 }
 
@@ -2410,14 +2418,20 @@ tool_args! {
         repo_path: String = repo_spec(),
         target: String = path_spec("Symbol or file path"),
         budget: Option<u32> = budget_spec(),
+        depth: Option<usize> = devmap_parity::depth_spec(),
+        min_confidence: Option<f32> = devmap_parity::confidence_spec(),
+        min_rung: Option<String> = devmap_parity::min_rung_spec(),
     }
 }
 
 tool_args! {
     struct CodeintelDependenciesArgs {
         repo_path: String = repo_spec(),
-        file_path: String = path_spec("Repo-relative file whose dependencies to read"),
+        file_path: Option<String> = path_spec("Repo-relative file or symbol whose dependencies to read (legacy alias for `target`)"),
+        target: Option<String> = path_spec("File or symbol whose dependencies to read"),
         budget: Option<u32> = budget_spec(),
+        min_confidence: Option<f32> = devmap_parity::confidence_spec(),
+        min_rung: Option<String> = devmap_parity::min_rung_spec(),
     }
 }
 
@@ -2427,6 +2441,9 @@ tool_args! {
         from: String = path_spec("Symbol to trace from"),
         to: String = path_spec("Symbol to trace to"),
         budget: Option<u32> = budget_spec(),
+        depth: Option<usize> = devmap_parity::depth_spec(),
+        min_confidence: Option<f32> = devmap_parity::confidence_spec(),
+        min_rung: Option<String> = devmap_parity::min_rung_spec(),
     }
 }
 
@@ -2878,9 +2895,10 @@ pub fn tools() -> Vec<Value> {
         .iter()
         .filter(|entry| {
             !hide_devmap
-                || !entry["name"]
-                    .as_str()
-                    .is_some_and(|n| devmap_parity::TOOL_NAMES.contains(&n))
+                || !entry["name"].as_str().is_some_and(|n| {
+                    devmap_parity::TOOL_NAMES.contains(&n)
+                        || devmap_parity::OVERLAPPING_CODEINTEL_TOOLS.contains(&n)
+                })
         })
         .cloned()
         .collect();
@@ -4987,7 +5005,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_codeintel_search",
             "Symbol search",
-            "Search symbols across indexed code files via in-process devmap",
+            "[DEPRECATED: prefer `devmap_search`] Search symbols across indexed code files via in-process devmap (shares `devmap_search` freshness checks and scope filters).",
             SearchArgs::properties(),
             &SearchArgs::required(),
             codeintel_output(),
@@ -4995,7 +5013,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_codeintel_impact",
             "Impact / blast radius",
-            "Compute downstream blast radius / affected callers for a symbol or file",
+            "[DEPRECATED: prefer `devmap_impact`] Compute downstream blast radius / affected callers for a symbol or file (shares `devmap_impact` depth-3 default and filters).",
             CodeintelImpactArgs::properties(),
             &CodeintelImpactArgs::required(),
             codeintel_output(),
@@ -5003,7 +5021,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_codeintel_dependencies",
             "File dependencies",
-            "What a file depends on — the mirror of impact. Answers outgoing edges from the devmap code graph",
+            "[DEPRECATED: prefer `devmap_dependencies`] What a file or symbol depends on — the mirror of impact. Accepts `target` or legacy `file_path` and shares `devmap_dependencies` filters.",
             CodeintelDependenciesArgs::properties(),
             &CodeintelDependenciesArgs::required(),
             codeintel_output(),
@@ -5011,7 +5029,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_codeintel_trace",
             "Trace between symbols",
-            "Shortest edge path between two symbols in the devmap code graph",
+            "[DEPRECATED: prefer `devmap_trace`] Shortest edge path between two symbols in the devmap code graph (shares `devmap_trace` depth-3 default and filters).",
             CodeintelTraceArgs::properties(),
             &CodeintelTraceArgs::required(),
             codeintel_output(),
@@ -5019,7 +5037,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_codeintel_dead_symbols",
             "Dead symbols",
-            "Unreferenced symbols in the indexed code graph. Unavailable is reported, never an empty list that reads as none found.",
+            "[DEPRECATED: prefer `devmap_dead_symbols`] Unreferenced symbols in the indexed code graph. Unavailable is reported, never an empty list that reads as none found.",
             BudgetArgs::properties(),
             &BudgetArgs::required(),
             codeintel_output(),
@@ -5200,7 +5218,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded to suppress the 12 embedded devmap_* tools and 5 overlapping waylode_codeintel_* tools). Prefer `devmap_*` for code-graph queries over the five overlapping legacy `waylode_codeintel_*` tools (`waylode_codeintel_search`, `waylode_codeintel_impact`, `waylode_codeintel_dependencies`, `waylode_codeintel_trace`, `waylode_codeintel_dead_symbols`); `waylode_codeintel_suspects` and `waylode_codeintel_blast` are the Git-integrated extensions. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, devmap_* (preferred for code-graph queries), waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, and waylode_landed. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7264,43 +7282,61 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_codeintel_search" => {
             let a: SearchArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::search(
+            let options = devmap_parity::name_query_options(
+                a.paths,
+                a.path,
+                a.languages,
+                a.language,
+                a.kinds,
+                a.kind,
+                false,
+            );
+            Ok(devmap_parity::run_search(
                 &a.repo_path,
                 &a.query,
-                a.budget
-            )))
+                a.budget,
+                &options,
+            ))
         }
         "waylode_codeintel_impact" => {
             let a: CodeintelImpactArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::impact(
+            Ok(devmap_parity::run_impact(
                 &a.repo_path,
                 &a.target,
-                a.budget
-            )))
+                a.budget,
+                a.depth,
+                a.min_confidence,
+                a.min_rung.as_deref(),
+            ))
         }
         "waylode_codeintel_dependencies" => {
             let a: CodeintelDependenciesArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dependencies(
+            let target = a.target.or(a.file_path).ok_or_else(|| {
+                "waylode_codeintel_dependencies requires `target` or `file_path`".to_string()
+            })?;
+            Ok(devmap_parity::run_dependencies(
                 &a.repo_path,
-                &a.file_path,
-                a.budget
-            )))
+                &target,
+                a.budget,
+                a.min_rung.as_deref(),
+                a.min_confidence,
+            ))
         }
         "waylode_codeintel_trace" => {
             let a: CodeintelTraceArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::trace_between(
+            Ok(devmap_parity::run_trace(
                 &a.repo_path,
                 &a.from,
                 &a.to,
-                a.budget
-            )))
+                a.budget,
+                a.depth,
+                a.min_confidence,
+                a.min_rung.as_deref(),
+            ))
         }
         "waylode_codeintel_dead_symbols" => {
             let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dead_symbols(
-                &a.repo_path,
-                a.budget
-            )))
+            Ok(devmap_parity::run_dead_symbols(&a.repo_path, a.budget))
         }
         "waylode_codeintel_suspects" => {
             let a: SuspectsArgs = parse(name, arguments)?;
