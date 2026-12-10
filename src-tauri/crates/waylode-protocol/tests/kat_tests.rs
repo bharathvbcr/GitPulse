@@ -473,6 +473,10 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
     ));
 
     // Positive + tamper check when signed with step_up_confirmed = true:
+    let mut step_up_nonce_bytes = [0u8; 16];
+    getrandom::fill(&mut step_up_nonce_bytes).expect("os rng");
+    let step_up_nonce =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(step_up_nonce_bytes);
     let step_up_decision = sign_approval_decision_software(
         &MOBILE_P256_SECRET,
         "dev_mobile_01",
@@ -480,7 +484,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
         "tkt_1001",
         &input_hash,
         ApprovalDecisionKind::AllowOnce,
-        "nonce_step_up",
+        &step_up_nonce,
         NOW - 5,
         NOW + 120,
         true,

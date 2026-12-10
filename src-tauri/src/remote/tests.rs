@@ -1326,7 +1326,10 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
 
     // Tampering step_up_confirmed after signing must fail P-256 signature verification
     // under RemoteApprovalPolicy::StepUp instead of granting!
-    let mut tampered = make_decision(false, false, "mn-tamper");
+    let mut tamper_nonce_bytes = [0u8; 16];
+    getrandom::fill(&mut tamper_nonce_bytes).expect("os rng");
+    let tamper_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tamper_nonce_bytes);
+    let mut tampered = make_decision(false, false, &tamper_nonce);
     tampered.signed.step_up_confirmed = true;
     assert!(matches!(
         bridge.apply_mobile_decision(&tampered, &mob_cert, &rev_cache, now),
@@ -1334,8 +1337,11 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
     ));
 
     // Legacy outer unsigned `step_up_confirmed` field must be rejected by deny_unknown_fields.
+    let mut legacy_nonce_bytes = [0u8; 16];
+    getrandom::fill(&mut legacy_nonce_bytes).expect("os rng");
+    let legacy_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(legacy_nonce_bytes);
     let legacy_json = serde_json::json!({
-        "signed": make_decision(false, false, "mn-legacy").signed,
+        "signed": make_decision(false, false, &legacy_nonce).signed,
         "cache_requested": false,
         "step_up_confirmed": true
     });
@@ -1445,6 +1451,9 @@ fn manvi_action_hash_frames_fields_and_blocks_newline_collision_redemption() {
             now,
         )
         .expect("soft rule ticket opens");
+    let mut frame_nonce_bytes = [0u8; 16];
+    getrandom::fill(&mut frame_nonce_bytes).expect("os rng");
+    let frame_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(frame_nonce_bytes);
     let signed = sign_approval_decision_software(
         &mob_p256_secret,
         "mob-iphone-1",
@@ -1452,7 +1461,7 @@ fn manvi_action_hash_frames_fields_and_blocks_newline_collision_redemption() {
         &ticket.ticket_id,
         &ticket.action_sha256,
         ApprovalDecisionKind::AllowOnce,
-        "mn-frame-1",
+        &frame_nonce,
         now,
         now + 60,
         true,
