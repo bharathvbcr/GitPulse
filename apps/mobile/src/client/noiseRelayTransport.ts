@@ -198,8 +198,11 @@ function classifyOutboundFrame(rawJson: string): OuterFrame["class"] {
       return "approval";
     }
     if (
-      parsed.type === "pty_input" ||
+      parsed.type === "pty_subscribe" ||
+      parsed.type === "pty_snapshot" ||
       parsed.type === "pty_output" ||
+      parsed.type === "pty_unlock_session" ||
+      parsed.type === "pty_input" ||
       parsed.type === "pty_resize"
     ) {
       return "pty";
@@ -372,6 +375,7 @@ export function createNoiseRelayTransport(
             const plaintext = pendingOutbound.shift()!;
             const ct = await crypto.tunnelEncrypt(tunnelSessionId, utf8ToBase64(plaintext));
             outSeq += 1;
+            const frameClass = classifyOutboundFrame(plaintext);
             const frame: OuterFrame = {
               v: 1,
               frame_id: `${activeStreamId}:${outSeq}`,
@@ -379,8 +383,8 @@ export function createNoiseRelayTransport(
               seq: outSeq,
               from_device: options.getDeviceId(),
               to_devices: [pairedHost.hostId],
-              ttl_sec: 120,
-              class: classifyOutboundFrame(plaintext),
+              ttl_sec: frameClass === "pty" ? 0 : 120,
+              class: frameClass,
               ciphertext_b64: ct,
             };
             rawWs.send(JSON.stringify(frame));

@@ -630,6 +630,30 @@ pub enum ControlPlaneEvent {
         /// Client-generated correlation identifier.
         request_id: String,
     },
+    /// Subscribe to live PTY output and request bounded initial scrollback (`FrameClass::Pty`).
+    PtySubscribe {
+        /// Target session key.
+        session_key: String,
+        /// Optional upper bound on initial scrollback bytes requested from `waylode-ptyd`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_snapshot_bytes: Option<usize>,
+    },
+    /// Bounded initial PTY scrollback snapshot hydrated before live output chunks (`FrameClass::Pty`).
+    PtySnapshot {
+        /// Target session key.
+        session_key: String,
+        /// Standard base64-encoded UTF-8/VT100 scrollback bytes.
+        data_b64: String,
+        /// True when older transcript bytes were clipped or rotated out.
+        #[serde(default)]
+        truncated: bool,
+        /// Optional terminal column count at snapshot time (0 if unknown).
+        #[serde(default)]
+        cols: u16,
+        /// Optional terminal row count at snapshot time (0 if unknown).
+        #[serde(default)]
+        rows: u16,
+    },
     /// Read-only PTY output chunk (`FrameClass::Pty`, never buffered).
     PtyOutput {
         /// Target session key.
@@ -638,6 +662,16 @@ pub enum ControlPlaneEvent {
         chunk_seq: u64,
         /// Standard base64-encoded UTF-8/VT100 bytes.
         data_b64: String,
+    },
+    /// Session-scoped hardware P-256 biometric unlock for an active Desktop consent window
+    /// (`FrameClass::Pty`, Opus P0-7 / Review Board #23).
+    PtyUnlockSession {
+        /// Target session key.
+        session_key: String,
+        /// Consent grant identifier issued by Desktop.
+        consent_grant_id: String,
+        /// Hardware P-256 step-up authorization with single-use nonce.
+        step_up: SignedApprovalDecision,
     },
     /// Opt-in PTY keyboard input (Opus P0-7: requires Desktop-granted time-boxed consent + step-up).
     ///
@@ -651,6 +685,21 @@ pub enum ControlPlaneEvent {
         consent_grant_id: String,
         /// Standard base64-encoded input bytes.
         data_b64: String,
+    },
+    /// Opt-in PTY terminal resize request (`FrameClass::Pty`).
+    ///
+    /// Read-only mobile viewers MUST NOT emit `pty_resize` frames that shrink the active
+    /// Desktop terminal dimensions.
+    PtyResize {
+        /// Target session key.
+        session_key: String,
+        /// Consent grant identifier authorizing resize for this unlocked session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consent_grant_id: Option<String>,
+        /// Requested terminal columns.
+        cols: u16,
+        /// Requested terminal rows.
+        rows: u16,
     },
     /// Updated IdentityKey-signed revocation list pushed over the tunnel.
     RevocationListUpdate {
@@ -667,4 +716,115 @@ pub enum ControlPlaneEvent {
         /// Echoed ping timestamp in ms.
         ts_ms: i64,
     },
+}
+
+impl ControlPlaneEvent {
+    /// Returns the `GPTF` v1 [`FrameClass`] used for relay routing and buffering.
+    pub fn frame_class(&self) -> FrameClass {
+        match self {
+            ControlPlaneEvent::ApprovalCreated { .. }
+            | ControlPlaneEvent::ApprovalDecide { .. }
+            | ControlPlaneEvent::ApprovalResolved { .. } => FrameClass::Approval,
+            ControlPlaneEvent::PtySubscribe { .. }
+            | ControlPlaneEvent::PtySnapshot { .. }
+            | ControlPlaneEvent::PtyOutput { .. }
+            | ControlPlaneEvent::PtyUnlockSession { .. }
+            | ControlPlaneEvent::PtyInput { .. }
+            | ControlPlaneEvent::PtyResize { .. } => FrameClass::Pty,
+            _ => FrameClass::Control,
+        }
+    }
+}
+
+#[cfg(test)]
+mod pty_wire_tests {
+    use super::*;
+
+    #[test]
+    fn pty_events_serialize_with_canonical_fields_and_pty_frame_class() {
+        let sub = ControlPlaneEvent::PtySubscribe {
+            session_key: "term-1".into(),
+            max_snapshot_bytes: Some(65536),
+        };
+        assert_eq!(sub.frame_class(), FrameClass::Pty);
+        let sub_json = serde_json::to_value(&sub).unwrap();
+        assert_eq!(sub_json["type"], "pty_subscribe");
+        assert_eq!(sub_json["session_key"], "term-1");
+        assert_eq!(sub_json["max_snapshot_bytes"], 65536);
+        assert_eq!(
+            serde_json::from_value::<ControlPlaneEvent>(sub_json).unwrap(),
+            sub
+        );
+
+        let snap = ControlPlaneEvent::PtySnapshot {
+            session_key: "term-1".into(),
+            data_b64: "SGVsbG8=".into(),
+            truncated: true,
+            cols: 80,
+            rows: 24,
+        };
+        assert_eq!(snap.frame_class(), FrameClass::Pty);
+        let snap_json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(snap_json["type"], "pty_snapshot");
+        assert_eq!(snap_json["data_b64"], "SGVsbG8=");
+        assert_eq!(snap_json["truncated"], true);
+        assert_eq!(
+            serde_json::from_value::<ControlPlaneEvent>(snap_json).unwrap(),
+            snap
+        );
+
+        let unlock = ControlPlaneEvent::PtyUnlockSession {
+            session_key: "term-1".into(),
+            consent_grant_id: "ptyc_abc".into(),
+            step_up: SignedApprovalDecision {
+                host_id: "host-1".into(),
+                ticket_id: "ptyc_abc".into(),
+                input_sha256: "a".repeat(64),
+                decision: ApprovalDecisionKind::AllowOnce,
+                nonce: "nonce-1".into(),
+                issued_at: 100,
+                expires_at: 200,
+                device_id: "mob-1".into(),
+                sig_p256_der_b64: "MEUCIQ==".into(),
+            },
+        };
+        assert_eq!(unlock.frame_class(), FrameClass::Pty);
+        let unlock_json = serde_json::to_value(&unlock).unwrap();
+        assert_eq!(unlock_json["type"], "pty_unlock_session");
+        assert_eq!(unlock_json["consent_grant_id"], "ptyc_abc");
+        assert_eq!(
+            serde_json::from_value::<ControlPlaneEvent>(unlock_json).unwrap(),
+            unlock
+        );
+
+        let resize = ControlPlaneEvent::PtyResize {
+            session_key: "term-1".into(),
+            consent_grant_id: Some("ptyc_abc".into()),
+            cols: 120,
+            rows: 40,
+        };
+        assert_eq!(resize.frame_class(), FrameClass::Pty);
+        let resize_json = serde_json::to_value(&resize).unwrap();
+        assert_eq!(resize_json["type"], "pty_resize");
+        assert_eq!(resize_json["cols"], 120);
+        assert_eq!(resize_json["rows"], 40);
+        assert_eq!(
+            serde_json::from_value::<ControlPlaneEvent>(resize_json).unwrap(),
+            resize
+        );
+
+        let out = ControlPlaneEvent::PtyOutput {
+            session_key: "term-1".into(),
+            chunk_seq: 7,
+            data_b64: "bHM=".into(),
+        };
+        assert_eq!(out.frame_class(), FrameClass::Pty);
+
+        let input = ControlPlaneEvent::PtyInput {
+            session_key: "term-1".into(),
+            consent_grant_id: "ptyc_abc".into(),
+            data_b64: "DQ==".into(),
+        };
+        assert_eq!(input.frame_class(), FrameClass::Pty);
+    }
 }

@@ -19,13 +19,13 @@ use super::manvi_tickets::{
     ManviTicketError,
 };
 use super::pty_gate::{
-    sha256_hex, LossyPtyStreamBuffer, PtyGateDenial, PtyInputGate, SignedPtyInputRequest,
-    MAX_PTY_CHUNK_BYTES,
+    pty_unlock_challenge_sha256, sha256_hex, LossyPtyStreamBuffer, PtyGateDenial, PtyInputGate,
+    PtyUnlockSessionRequest, SignedPtyInputRequest, UnlockedPtyInputRequest, MAX_PTY_CHUNK_BYTES,
 };
 #[cfg(unix)]
 use super::ptyd_handoff::{
-    desktop_takeover_and_connect, HandoffRetryPolicy, PtydHandoffCoordinator, TakeoverPtydRequest,
-    HANDOFF_GRACE,
+    desktop_takeover_and_connect, drain_lossy_pty_output, HandoffRetryPolicy,
+    PtydHandoffCoordinator, TakeoverPtydRequest, HANDOFF_GRACE,
 };
 use super::revocations::{
     issue_device_certificate, issue_revocation_list, DeviceCertificate, DeviceKind,
@@ -1096,6 +1096,158 @@ fn pty_input_is_denied_by_default_and_requires_consent_plus_p256_step_up_plus_au
     assert_eq!(buf.dropped_chunks(), 1);
     assert_eq!(buf.dropped_bytes(), MAX_PTY_CHUNK_BYTES as u64);
     assert_eq!(buf.pop().unwrap().len(), MAX_PTY_CHUNK_BYTES);
+}
+
+#[test]
+fn two_phase_pty_unlock_authorizes_noise_input_until_expiry_or_revocation_and_audits_sha256() {
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+
+    let gate = PtyInputGate::new("host-1", true, RemoteApprovalPolicy::StepUp);
+    let consent = gate
+        .grant_desktop_consent("sess-live", "mob-iphone-1", 120, now)
+        .expect("desktop consent granted");
+
+    let keystroke_a = b"echo hello\r";
+    let keystroke_a_b64 = base64::engine::general_purpose::STANDARD.encode(keystroke_a);
+    let keystroke_b = b"\x04"; // Ctrl-D
+    let keystroke_b_b64 = base64::engine::general_purpose::STANDARD.encode(keystroke_b);
+
+    // 1. Before Phase 1 P-256 unlock, Noise-authenticated PtyInput and PtyResize MUST be rejected.
+    let pre_unlock_req = UnlockedPtyInputRequest {
+        session_id: "sess-live".into(),
+        consent_token_id: consent.token_id.clone(),
+        mobile_device_id: "mob-iphone-1".into(),
+        payload_b64: keystroke_a_b64.clone(),
+    };
+    assert_eq!(
+        gate.authorize_unlocked_input(&pre_unlock_req, &rev_cache, now),
+        Err(PtyGateDenial::SessionNotUnlocked)
+    );
+    assert_eq!(
+        gate.authorize_resize(
+            "sess-live",
+            &consent.token_id,
+            "mob-iphone-1",
+            &rev_cache,
+            now
+        ),
+        Err(PtyGateDenial::SessionNotUnlocked)
+    );
+
+    // 2. Phase 1: Single hardware P-256 unlock + nonce activates the session window.
+    let challenge = pty_unlock_challenge_sha256("sess-live", &consent.token_id);
+    let step_up = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &consent.token_id,
+        &challenge,
+        ApprovalDecisionKind::AllowOnce,
+        "unlock-nonce-1",
+        now - 5,
+        now + 60,
+    )
+    .unwrap();
+    let unlock_req = PtyUnlockSessionRequest {
+        session_id: "sess-live".into(),
+        consent_token_id: consent.token_id.clone(),
+        step_up,
+    };
+    gate.unlock_session(&unlock_req, &mob_cert, &rev_cache, now)
+        .expect("phase 1 P-256 unlock succeeds");
+    assert!(gate.is_session_unlocked("sess-live", &consent.token_id, "mob-iphone-1", now));
+
+    // Replaying the same unlock nonce is rejected.
+    assert_eq!(
+        gate.unlock_session(&unlock_req, &mob_cert, &rev_cache, now),
+        Err(PtyGateDenial::NonceReplayed)
+    );
+
+    // 3. Phase 2: Subsequent Noise IK PtyInput frames succeed without per-keystroke P-256 signatures.
+    let bytes_a = gate
+        .authorize_unlocked_input(&pre_unlock_req, &rev_cache, now + 1)
+        .expect("first keystroke allowed in unlocked window");
+    assert_eq!(bytes_a, keystroke_a);
+
+    let req_b = UnlockedPtyInputRequest {
+        session_id: "sess-live".into(),
+        consent_token_id: consent.token_id.clone(),
+        mobile_device_id: "mob-iphone-1".into(),
+        payload_b64: keystroke_b_b64,
+    };
+    let bytes_b = gate
+        .authorize_unlocked_input(&req_b, &rev_cache, now + 2)
+        .expect("second keystroke allowed in unlocked window");
+    assert_eq!(bytes_b, keystroke_b);
+
+    // Resize is now permitted for the unlocked session.
+    gate.authorize_resize(
+        "sess-live",
+        &consent.token_id,
+        "mob-iphone-1",
+        &rev_cache,
+        now + 2,
+    )
+    .expect("resize allowed while unlocked");
+
+    // 4. Rejects immediately after consent expiry.
+    assert_eq!(
+        gate.authorize_unlocked_input(&pre_unlock_req, &rev_cache, now + 121),
+        Err(PtyGateDenial::ConsentExpired)
+    );
+
+    // 5. Rejects immediately after Desktop consent revocation.
+    assert!(gate.revoke_consent(&consent.token_id));
+    assert!(!gate.is_session_unlocked("sess-live", &consent.token_id, "mob-iphone-1", now + 3));
+    assert_eq!(
+        gate.authorize_unlocked_input(&pre_unlock_req, &rev_cache, now + 3),
+        Err(PtyGateDenial::ConsentMissing)
+    );
+
+    // 6. Audit log records SHA-256 digests and byte lengths, never raw keystrokes.
+    let audits = gate.audit_entries();
+    let allowed_entries: Vec<_> = audits
+        .iter()
+        .filter(|e| e.allowed && e.payload_bytes > 0)
+        .collect();
+    assert_eq!(allowed_entries.len(), 2);
+    assert_eq!(allowed_entries[0].payload_sha256, sha256_hex(keystroke_a));
+    assert_eq!(allowed_entries[0].payload_bytes, keystroke_a.len());
+    assert_eq!(allowed_entries[1].payload_sha256, sha256_hex(keystroke_b));
+    assert_eq!(allowed_entries[1].payload_bytes, keystroke_b.len());
+    let audit_json = serde_json::to_string(&audits).unwrap();
+    assert!(
+        !audit_json.contains("echo hello"),
+        "raw keystrokes must never appear in audit logs"
+    );
+
+    // 7. LossyPtyStreamBuffer drains cleanly into ControlPlaneEvent::PtyOutput chunks.
+    #[cfg(unix)]
+    {
+        let mut stream_buf = LossyPtyStreamBuffer::new(4);
+        stream_buf.push(b"\x1b[32mhello\x1b[0m");
+        let mut seq = 1u64;
+        let events = drain_lossy_pty_output("sess-live", &mut stream_buf, &mut seq);
+        assert_eq!(events.len(), 1);
+        assert_eq!(seq, 2);
+        match &events[0] {
+            ControlPlaneEvent::PtyOutput {
+                session_key,
+                chunk_seq,
+                data_b64,
+            } => {
+                assert_eq!(session_key, "sess-live");
+                assert_eq!(*chunk_seq, 1);
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(data_b64)
+                    .unwrap();
+                assert_eq!(decoded, b"\x1b[32mhello\x1b[0m");
+            }
+            other => panic!("expected PtyOutput, got {other:?}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -159,6 +159,7 @@ export interface TunnelInitiatorParams {
 export interface BiometricStepUpResult {
   readonly ok: boolean;
   readonly attested_at_ms?: number;
+  readonly signed_decision?: SignedApprovalDecision;
   readonly error_message?: string;
 }
 

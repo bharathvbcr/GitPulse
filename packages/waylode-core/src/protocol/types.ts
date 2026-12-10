@@ -368,16 +368,42 @@ export type ControlPlaneEvent =
       request_id: string;
     }
   | {
+      type: "pty_subscribe";
+      session_key: string;
+      max_snapshot_bytes?: number;
+    }
+  | {
+      type: "pty_snapshot";
+      session_key: string;
+      data_b64: string;
+      truncated?: boolean;
+      cols?: number;
+      rows?: number;
+    }
+  | {
       type: "pty_output";
       session_key: string;
       chunk_seq: number;
       data_b64: string;
     }
   | {
+      type: "pty_unlock_session";
+      session_key: string;
+      consent_grant_id: string;
+      step_up: SignedApprovalDecision;
+    }
+  | {
       type: "pty_input";
       session_key: string;
       consent_grant_id: string;
       data_b64: string;
+    }
+  | {
+      type: "pty_resize";
+      session_key: string;
+      consent_grant_id?: string;
+      cols: number;
+      rows: number;
     }
   | {
       type: "revocation_list_update";
