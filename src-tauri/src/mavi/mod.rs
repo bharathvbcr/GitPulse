@@ -101,7 +101,7 @@ impl Drop for Claim {
 }
 
 impl MaviState {
-    fn get(&self, id: &str) -> Result<Arc<Session>, CommandError> {
+    pub(crate) fn get(&self, id: &str) -> Result<Arc<Session>, CommandError> {
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -681,6 +681,7 @@ pub async fn cmd_mavi_send(
     text: String,
     attachments: Option<Vec<MaviAttachmentInput>>,
 ) -> Result<u64, IpcError> {
+    crate::workbench::rate_limit_dispatcher::dequeue_on_user_activity(&id);
     let state = state.inner().clone();
     let attachments = attachments.unwrap_or_default();
     off_thread(move || Ok(state.get(&id)?.send_with_attachments(&text, &attachments)?)).await

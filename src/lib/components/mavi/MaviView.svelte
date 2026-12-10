@@ -34,6 +34,10 @@
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import {
+    formatCountdown,
+    rateLimitQueueStore,
+  } from "../../stores/rateLimitQueue.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -233,6 +237,9 @@
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let focusedComposing = $derived(!!composingPanes[maviStore.focusedPaneId]);
+  let focusedQueuedLane = $derived(
+    record ? rateLimitQueueStore.entryForSession(record.sessionId ?? record.key) : null,
+  );
 
   let laneMax = $derived(MAVI_CHAT_WIDTH_CSS[maviPrefs.chatWidth]);
   let densityCss = $derived(MAVI_DENSITY_CSS[maviPrefs.density]);
@@ -380,6 +387,20 @@
   </div>
 
   {#snippet customize()}
+    {#if focusedQueuedLane}
+      <button
+        type="button"
+        onclick={() => rateLimitQueueStore.openDrawer()}
+        data-testid="mavi-inline-queue-pill"
+        title="Paused in rate-limit queue — click to manage recovery order"
+        class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-warn/15 border border-warn/35 text-warn text-meta font-medium hover:bg-warn/20 transition-colors cursor-pointer shrink-0 tabular-nums"
+      >
+        <span>Paused in queue (#{focusedQueuedLane.rank})</span>
+        {#if !focusedQueuedLane.entry.stale_requires_confirm && focusedQueuedLane.remainingMs > 0}
+          <span class="font-mono">· {formatCountdown(focusedQueuedLane.remainingMs)}</span>
+        {/if}
+      </button>
+    {/if}
     <MaviCustomizePopover bind:open={customizeOpen} />
   {/snippet}
 

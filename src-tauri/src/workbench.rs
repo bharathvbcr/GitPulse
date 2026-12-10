@@ -41,6 +41,7 @@ mod organize;
 pub(crate) mod process_birth;
 mod queue_driver;
 pub(crate) mod rate_governor;
+pub(crate) mod rate_limit_dispatcher;
 mod receipts;
 mod reconcile;
 pub(crate) mod retention;

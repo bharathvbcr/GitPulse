@@ -1545,6 +1545,56 @@ impl Session {
                     confirmed_mode = Some(mapped.to_owned());
                 }
             }
+            Signal::RateLimit {
+                reset_at_ms,
+                retry_after_secs,
+                message,
+            } => {
+                let provider = match self.backend {
+                    MaviBackend::Claude => "claude",
+                    MaviBackend::Codex => "codex",
+                    MaviBackend::Acp => "acp",
+                };
+                let now = now_ms();
+                let hint = retry_after_secs
+                    .filter(|&s| s > 0)
+                    .map(Duration::from_secs);
+                let backoff = crate::workbench::rate_governor::RateGovernor::shared()
+                    .record_rate_limit(provider, hint);
+                let resume_at_ms = reset_at_ms
+                    .filter(|&ts| ts > now)
+                    .or_else(|| {
+                        retry_after_secs
+                            .filter(|&s| s > 0)
+                            .map(|s| now.saturating_add(s.saturating_mul(1000)))
+                    })
+                    .unwrap_or_else(|| {
+                        let backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(60_000);
+                        now.saturating_add(backoff_ms.max(
+                            crate::workbench::rate_limit_dispatcher::DEFAULT_FALLBACK_COOLDOWN_MS,
+                        ))
+                    });
+                let repo_path = match &self.target {
+                    MaviTarget::Local { root } => Some(root.clone()),
+                    MaviTarget::Ssh { host, dir } => Some(format!("{host}:{dir}")),
+                };
+                crate::workbench::rate_limit_dispatcher::enqueue_rate_limited_lane(
+                    crate::terminal::session_ledger::RateLimitQueueEntry {
+                        session_id: self.id.clone(),
+                        provider: provider.to_owned(),
+                        conversation_id: core.conversation_id.clone(),
+                        resume_at_ms,
+                        priority: 0,
+                        target_kind: crate::terminal::session_ledger::RateLimitTargetKind::Mavi,
+                        title: None,
+                        repo_path,
+                        enqueued_at_ms: now,
+                        attempts: 0,
+                        stale_requires_confirm: false,
+                        last_error: message.clone(),
+                    },
+                );
+            }
             Signal::None => {}
         }
         if let Some(value) = &prepared.value {

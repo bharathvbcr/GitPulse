@@ -703,7 +703,13 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "rate_limit_event": {
       const status = str(obj(json.rate_limit_info)?.status);
       if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+        push(state, {
+          kind: "notice",
+          id: `n${uid(state)}`,
+          turn: state.turn,
+          tone: "warn",
+          text: "The agent hit a usage limit. Session queued for automatic resume in the Rate-Limit Queue.",
+        });
       }
       return;
     }

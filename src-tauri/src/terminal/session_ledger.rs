@@ -55,6 +55,20 @@ pub const MAX_RECONCILE_RETRIES: u32 = 6;
 pub const SESSION_LEDGER_FILE: &str = "terminal-sessions.v1.jsonl";
 /// Tauri event emitted whenever the visible recovery offers change.
 pub const SESSION_LEDGER_EVENT: &str = "terminal-session-ledger";
+/// Durable JSON filename for the cross-session rate-limit recovery queue.
+pub const RATE_LIMIT_QUEUE_FILE: &str = "rate-limit-queue.v1.json";
+/// Tauri event emitted whenever the durable rate-limit queue changes.
+pub const RATE_LIMIT_QUEUE_EVENT: &str = "rate-limit-queue-updated";
+/// Downtime threshold past `resume_at_ms` (2 hours) after which persisted
+/// entries require explicit user confirmation before dispatching.
+pub const RATE_LIMIT_STALE_THRESHOLD_MS: u64 = 2 * 60 * 60 * 1000;
+/// Default maximum automatic resume attempts per queued lane.
+pub const DEFAULT_MAX_RESUME_ATTEMPTS: u32 = 3;
+/// Default stagger spacing (ms) between consecutive wakes for the same provider.
+pub const DEFAULT_STAGGER_INTERVAL_MS: u64 = 4_000;
+/// Maximum queued lanes persisted to keep the queue file bounded.
+const MAX_RATE_LIMIT_QUEUE_ENTRIES: usize = 256;
+const RATE_LIMIT_QUEUE_SCHEMA_VERSION: u32 = 1;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -134,6 +148,120 @@ pub struct ForeignHolds {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionReopenCheck {
     pub offer: SessionLedgerOffer,
+}
+
+/// Target surface of a queued rate-limited lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitTargetKind {
+    Mavi,
+    Terminal,
+}
+
+/// One durable rate-limit queue record. Stores only session metadata and
+/// conversation IDs — never file contents, prompts, or secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitQueueEntry {
+    pub session_id: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub resume_at_ms: u64,
+    pub priority: u32,
+    pub target_kind: RateLimitTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub enqueued_at_ms: u64,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub stale_requires_confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Per-provider auto-resume policy persisted in the rate-limit queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderResumePolicy {
+    pub provider: String,
+    pub auto_resume_enabled: bool,
+    pub max_attempts: u32,
+    pub stagger_interval_ms: u64,
+}
+
+impl ProviderResumePolicy {
+    pub fn default_for(provider: &str) -> Self {
+        Self {
+            provider: canonical_rate_limit_provider(provider),
+            auto_resume_enabled: true,
+            max_attempts: DEFAULT_MAX_RESUME_ATTEMPTS,
+            stagger_interval_ms: DEFAULT_STAGGER_INTERVAL_MS,
+        }
+    }
+}
+
+/// Snapshot of the durable rate-limit queue projected to the frontend drawer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitQueueSnapshot {
+    pub entries: Vec<RateLimitQueueEntry>,
+    pub paused: bool,
+    pub policies: Vec<ProviderResumePolicy>,
+    pub stale_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_resume_at_ms: Option<u64>,
+    pub server_now_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredRateLimitQueue {
+    v: u32,
+    #[serde(default)]
+    paused: bool,
+    #[serde(default)]
+    entries: Vec<RateLimitQueueEntry>,
+    #[serde(default)]
+    policies: Vec<ProviderResumePolicy>,
+}
+
+impl Default for StoredRateLimitQueue {
+    fn default() -> Self {
+        Self {
+            v: RATE_LIMIT_QUEUE_SCHEMA_VERSION,
+            paused: false,
+            entries: Vec::new(),
+            policies: default_provider_policies(),
+        }
+    }
+}
+
+fn default_provider_policies() -> Vec<ProviderResumePolicy> {
+    vec![
+        ProviderResumePolicy::default_for("claude"),
+        ProviderResumePolicy::default_for("codex"),
+    ]
+}
+
+pub fn canonical_rate_limit_provider(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "claude" | "claude-code" | "claude_code" | "anthropic" => "claude".to_owned(),
+        "codex" | "openai" => "codex".to_owned(),
+        "" => "claude".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn sanitize_queue_text(raw: Option<String>, max_chars: usize) -> Option<String> {
+    let raw = raw?;
+    let redacted = dc_redact::redact_secrets(&raw);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(max_chars).collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +475,10 @@ pub struct SessionLedger {
     /// (or may hold) them: terminal id to the reason shown. Rebuilt on every
     /// reconcile, never persisted.
     elsewhere: Mutex<HashMap<String, &'static str>>,
+    /// Durable path for the sibling `rate-limit-queue.v1.json` file (`None` in memory).
+    rate_limit_queue_path: Option<PathBuf>,
+    /// Durable cross-session rate-limit queue state.
+    rate_limit_queue: Mutex<StoredRateLimitQueue>,
 }
 
 /// What a close needs to know about a session, from its ledger row.
@@ -375,6 +507,8 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            rate_limit_queue_path: None,
+            rate_limit_queue: Mutex::new(StoredRateLimitQueue::default()),
         }
     }
 
@@ -396,6 +530,13 @@ impl SessionLedger {
         let archive = path
             .parent()
             .map(|dir| RotatingJsonl::standard(dir.join(lifecycle::ARCHIVE_FILE)));
+        let rate_limit_queue_path = path.parent().map(|dir| dir.join(RATE_LIMIT_QUEUE_FILE));
+        let mut rate_limit_queue = rate_limit_queue_path
+            .as_deref()
+            .map(load_rate_limit_queue)
+            .unwrap_or_default();
+        let stale_marked_on_open =
+            mark_stale_entries(&mut rate_limit_queue.entries, now_ms(), RATE_LIMIT_STALE_THRESHOLD_MS);
         let mut trimmed_on_load = false;
         let (entries, load_error) = match load_entries(&path) {
             Ok((entries, evicted)) => {
@@ -426,7 +567,16 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            rate_limit_queue_path,
+            rate_limit_queue: Mutex::new(rate_limit_queue),
         };
+        if stale_marked_on_open {
+            let guard = ledger
+                .rate_limit_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ledger.persist_rate_limit_queue_locked(&guard);
+        }
         // Before anything can deliver an exit: rows an older build recorded
         // as clean for sessions whose outcome it never saw become offers.
         let repaired = ledger.repair_unobserved_exits();
@@ -1498,6 +1648,527 @@ impl SessionLedger {
             );
         }
     }
+
+    fn persist_rate_limit_queue_locked(&self, queue: &StoredRateLimitQueue) {
+        let Some(path) = &self.rate_limit_queue_path else {
+            return;
+        };
+        if let Err(error) = write_rate_limit_queue_atomically(path, queue) {
+            log::warn!(
+                target: "terminal",
+                "could not persist rate-limit queue to {}: {error}",
+                path.display()
+            );
+        }
+    }
+
+    /// Returns a sorted snapshot of the durable rate-limit queue.
+    pub fn rate_limit_queue_snapshot(&self, now_override: Option<u64>) -> RateLimitQueueSnapshot {
+        let now = now_override.unwrap_or_else(now_ms);
+        let guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        build_rate_limit_snapshot(&guard, now)
+    }
+
+    /// Enqueues or updates a rate-limited session lane in the durable queue.
+    pub fn rate_limit_queue_enqueue(
+        &self,
+        mut entry: RateLimitQueueEntry,
+    ) -> RateLimitQueueSnapshot {
+        let now = now_ms();
+        entry.provider = canonical_rate_limit_provider(&entry.provider);
+        entry.session_id = entry.session_id.trim().to_owned();
+        entry.conversation_id = entry
+            .conversation_id
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty());
+        entry.title = sanitize_queue_text(entry.title, 160);
+        entry.repo_path = entry
+            .repo_path
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty());
+        entry.last_error = sanitize_queue_text(entry.last_error, 240);
+        if entry.enqueued_at_ms == 0 {
+            entry.enqueued_at_ms = now;
+        }
+
+        let mut guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_provider_policy(&mut guard.policies, &entry.provider);
+
+        if let Some(existing) = guard
+            .entries
+            .iter_mut()
+            .find(|e| e.session_id == entry.session_id)
+        {
+            existing.provider = entry.provider;
+            if entry.conversation_id.is_some() {
+                existing.conversation_id = entry.conversation_id;
+            }
+            existing.resume_at_ms = entry.resume_at_ms;
+            existing.target_kind = entry.target_kind;
+            if entry.title.is_some() {
+                existing.title = entry.title;
+            }
+            if entry.repo_path.is_some() {
+                existing.repo_path = entry.repo_path;
+            }
+            existing.stale_requires_confirm = false;
+            existing.last_error = entry.last_error;
+        } else {
+            let next_priority = guard
+                .entries
+                .iter()
+                .filter(|e| e.provider == entry.provider)
+                .map(|e| e.priority)
+                .max()
+                .map_or(0, |p| p.saturating_add(1));
+            if entry.priority == 0 && next_priority > 0 {
+                entry.priority = next_priority;
+            }
+            guard.entries.push(entry);
+            if guard.entries.len() > MAX_RATE_LIMIT_QUEUE_ENTRIES {
+                let overflow = guard.entries.len() - MAX_RATE_LIMIT_QUEUE_ENTRIES;
+                guard.entries.drain(0..overflow);
+            }
+        }
+        normalize_priorities(&mut guard.entries);
+        self.persist_rate_limit_queue_locked(&guard);
+        build_rate_limit_snapshot(&guard, now)
+    }
+
+    /// Promotes `session_id` to the front (`priority = 0`) within its provider group.
+    pub fn rate_limit_queue_promote(&self, session_id: &str) -> RateLimitQueueSnapshot {
+        let now = now_ms();
+        let mut guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let provider = guard
+            .entries
+            .iter()
+            .find(|e| e.session_id == session_id)
+            .map(|e| e.provider.clone());
+        if let Some(provider) = provider {
+            let mut provider_ids: Vec<String> = guard
+                .entries
+                .iter()
+                .filter(|e| e.provider == provider)
+                .map(|e| (e.priority, e.enqueued_at_ms, e.session_id.clone()))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|(_, _, id)| id)
+                .collect();
+            provider_ids.retain(|id| id != session_id);
+            provider_ids.insert(0, session_id.to_owned());
+            apply_provider_order(&mut guard.entries, &provider, &provider_ids);
+            self.persist_rate_limit_queue_locked(&guard);
+        }
+        build_rate_limit_snapshot(&guard, now)
+    }
+
+    /// Applies an explicit priority ordering for `provider`.
+    pub fn rate_limit_queue_reorder(
+        &self,
+        provider: &str,
+        ordered_session_ids: &[String],
+    ) -> RateLimitQueueSnapshot {
+        let now = now_ms();
+        let canonical = canonical_rate_limit_provider(provider);
+        let mut guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        apply_provider_order(&mut guard.entries, &canonical, ordered_session_ids);
+        self.persist_rate_limit_queue_locked(&guard);
+        build_rate_limit_snapshot(&guard, now)
+    }
+
+    /// Removes one lane by `session_id`. Returns `(removed, snapshot)`.
+    pub fn rate_limit_queue_remove(&self, session_id: &str) -> (bool, RateLimitQueueSnapshot) {
+        let now = now_ms();
+        let mut guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.entries.len();
+        guard.entries.retain(|e| e.session_id != session_id);
+        let removed = guard.entries.len() != before;
+        if removed {
+            normalize_priorities(&mut guard.entries);
+            self.persist_rate_limit_queue_locked(&guard);
+        }
+        (removed, build_rate_limit_snapshot(&guard, now))
+    }
+
+    /// Removes any queued lane matching `conversation_id`. Returns `(removed, snapshot)`.
+    pub fn rate_limit_queue_remove_by_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> (bool, RateLimitQueueSnapshot) {
+        let now = now_ms();
+        let trimmed = conversation_id.trim();
+        if trimmed.is_empty() {
+            return (false, self.rate_limit_queue_snapshot(Some(now)));
+        }
+        let mut guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.entries.len();
+        guard
+            .entries
+            .retain(|e| e.conversation_id.as_deref() != Some(trimmed));
+        let removed = guard.entries.len() != before;
+        if removed {
+            normalize_priorities(&mut guard.entries);
+            self.persist_rate_limit_queue_locked(&guard);
+        }
+        (removed, build_rate_limit_snapshot(&guard, now))
+    }
+
+    /// Looks up a single queued entry by `session_id`.
+    pub fn rate_limit_queue_get(&self, session_id: &str) -> Option<RateLimitQueueEntry> {
+        let guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entries
+            .iter()
+            .find(|e| e.session_id == session_id)
+            .cloned()
+    }
+
+    /// Pauses or resumes automatic dispatch across all providers.
+    pub fn rate_limit_queue_set_paused(&self, paused: bool) -> RateLimitQueueSnapshot {
+        let now = now_ms();
+        let mut guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.paused != paused {
+            guard.paused = paused;
+            self.persist_rate_limit_queue_locked(&guard);
+        }
+        build_rate_limit_snapshot(&guard, now)
+    }
+
+    /// Updates the persisted auto-resume policy for one provider.
+    pub fn rate_limit_queue_update_policy(
+        &self,
+        policy: ProviderResumePolicy,
+    ) -> RateLimitQueueSnapshot {
+        let now = now_ms();
+        let normalized = ProviderResumePolicy {
+            provider: canonical_rate_limit_provider(&policy.provider),
+            auto_resume_enabled: policy.auto_resume_enabled,
+            max_attempts: policy.max_attempts.clamp(1, 20),
+            stagger_interval_ms: policy.stagger_interval_ms.clamp(500, 120_000),
+        };
+        let mut guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard
+            .policies
+            .iter_mut()
+            .find(|p| p.provider == normalized.provider)
+        {
+            *existing = normalized;
+        } else {
+            guard.policies.push(normalized);
+        }
+        self.persist_rate_limit_queue_locked(&guard);
+        build_rate_limit_snapshot(&guard, now)
+    }
+
+    /// Returns the effective auto-resume policy for `provider`.
+    pub fn rate_limit_queue_policy_for(&self, provider: &str) -> ProviderResumePolicy {
+        let canonical = canonical_rate_limit_provider(provider);
+        let guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .policies
+            .iter()
+            .find(|p| p.provider == canonical)
+            .cloned()
+            .unwrap_or_else(|| ProviderResumePolicy::default_for(&canonical))
+    }
+
+    /// Marks entries whose `resume_at_ms` is older than `threshold_ms` as requiring
+    /// explicit user confirmation before automatic dispatch.
+    pub fn rate_limit_queue_mark_stale(&self, now: u64, threshold_ms: u64) -> bool {
+        let mut guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = mark_stale_entries(&mut guard.entries, now, threshold_ms);
+        if changed {
+            self.persist_rate_limit_queue_locked(&guard);
+        }
+        changed
+    }
+
+    /// Confirms stale entries: when `confirm_resume` is `true`, clears
+    /// `stale_requires_confirm` and sets `resume_at_ms = now` so the dispatcher
+    /// resumes them in priority order; when `false`, removes all stale entries.
+    pub fn rate_limit_queue_confirm_stale(
+        &self,
+        confirm_resume: bool,
+        now: u64,
+    ) -> (Vec<RateLimitQueueEntry>, RateLimitQueueSnapshot) {
+        let mut guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut affected = Vec::new();
+        if confirm_resume {
+            for entry in &mut guard.entries {
+                if entry.stale_requires_confirm {
+                    entry.stale_requires_confirm = false;
+                    entry.resume_at_ms = now;
+                    affected.push(entry.clone());
+                }
+            }
+        } else {
+            guard.entries.retain(|entry| {
+                if entry.stale_requires_confirm {
+                    affected.push(entry.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            normalize_priorities(&mut guard.entries);
+        }
+        if !affected.is_empty() {
+            self.persist_rate_limit_queue_locked(&guard);
+        }
+        (affected, build_rate_limit_snapshot(&guard, now))
+    }
+
+    /// Returns all currently due, non-stale entries whose provider has auto-resume
+    /// enabled and whose attempts have not exceeded `max_attempts`, ordered by
+    /// `(priority ASC, resume_at_ms ASC, enqueued_at_ms ASC)`.
+    pub fn rate_limit_queue_due_entries(&self, now: u64) -> Vec<RateLimitQueueEntry> {
+        let guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.paused {
+            return Vec::new();
+        }
+        let mut due: Vec<RateLimitQueueEntry> = guard
+            .entries
+            .iter()
+            .filter(|entry| {
+                if entry.stale_requires_confirm || entry.resume_at_ms > now {
+                    return false;
+                }
+                let policy = guard
+                    .policies
+                    .iter()
+                    .find(|p| p.provider == entry.provider)
+                    .cloned()
+                    .unwrap_or_else(|| ProviderResumePolicy::default_for(&entry.provider));
+                policy.auto_resume_enabled && entry.attempts < policy.max_attempts
+            })
+            .cloned()
+            .collect();
+        sort_rate_limit_entries(&mut due);
+        due
+    }
+
+    /// Records a failed or retried dispatch attempt for `session_id`, rescheduling
+    /// it to `next_resume_at_ms`.
+    pub fn rate_limit_queue_record_attempt(
+        &self,
+        session_id: &str,
+        next_resume_at_ms: u64,
+        error: Option<String>,
+    ) -> RateLimitQueueSnapshot {
+        let now = now_ms();
+        let mut guard = self
+            .rate_limit_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard
+            .entries
+            .iter_mut()
+            .find(|e| e.session_id == session_id)
+        {
+            entry.attempts = entry.attempts.saturating_add(1);
+            entry.resume_at_ms = next_resume_at_ms;
+            entry.last_error = sanitize_queue_text(error, 240);
+            self.persist_rate_limit_queue_locked(&guard);
+        }
+        build_rate_limit_snapshot(&guard, now)
+    }
+
+    /// Emits `RATE_LIMIT_QUEUE_EVENT` to all webview listeners with the current snapshot.
+    #[cfg(feature = "gui")]
+    pub fn emit_rate_limit_queue<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>) {
+        use tauri::Emitter;
+        let snapshot = self.rate_limit_queue_snapshot(None);
+        if let Err(error) = app.emit(RATE_LIMIT_QUEUE_EVENT, snapshot) {
+            log::warn!(target: "terminal", "failed to emit {RATE_LIMIT_QUEUE_EVENT}: {error}");
+        }
+    }
+}
+
+fn ensure_provider_policy(policies: &mut Vec<ProviderResumePolicy>, provider: &str) {
+    let canonical = canonical_rate_limit_provider(provider);
+    if !policies.iter().any(|p| p.provider == canonical) {
+        policies.push(ProviderResumePolicy::default_for(&canonical));
+    }
+}
+
+fn sort_rate_limit_entries(entries: &mut [RateLimitQueueEntry]) {
+    entries.sort_by(|a, b| {
+        a.provider
+            .cmp(&b.provider)
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| a.resume_at_ms.cmp(&b.resume_at_ms))
+            .then_with(|| a.enqueued_at_ms.cmp(&b.enqueued_at_ms))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+}
+
+fn normalize_priorities(entries: &mut [RateLimitQueueEntry]) {
+    sort_rate_limit_entries(entries);
+    let mut current_provider = String::new();
+    let mut rank = 0u32;
+    for entry in entries.iter_mut() {
+        if entry.provider != current_provider {
+            current_provider = entry.provider.clone();
+            rank = 0;
+        }
+        entry.priority = rank;
+        rank = rank.saturating_add(1);
+    }
+}
+
+fn apply_provider_order(
+    entries: &mut [RateLimitQueueEntry],
+    provider: &str,
+    ordered_session_ids: &[String],
+) {
+    let rank_map: HashMap<&str, u32> = ordered_session_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.as_str(), idx as u32))
+        .collect();
+    let fallback_base = ordered_session_ids.len() as u32;
+    for entry in entries.iter_mut() {
+        if entry.provider == provider {
+            if let Some(&rank) = rank_map.get(entry.session_id.as_str()) {
+                entry.priority = rank;
+            } else {
+                entry.priority = fallback_base.saturating_add(entry.priority);
+            }
+        }
+    }
+    normalize_priorities(entries);
+}
+
+fn mark_stale_entries(entries: &mut [RateLimitQueueEntry], now: u64, threshold_ms: u64) -> bool {
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        if !entry.stale_requires_confirm && now.saturating_sub(entry.resume_at_ms) > threshold_ms {
+            entry.stale_requires_confirm = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn build_rate_limit_snapshot(queue: &StoredRateLimitQueue, now: u64) -> RateLimitQueueSnapshot {
+    let mut entries = queue.entries.clone();
+    sort_rate_limit_entries(&mut entries);
+    let stale_count = entries.iter().filter(|e| e.stale_requires_confirm).count();
+    let next_resume_at_ms = entries
+        .iter()
+        .filter(|e| !e.stale_requires_confirm)
+        .map(|e| e.resume_at_ms)
+        .min();
+    let mut policies = queue.policies.clone();
+    ensure_provider_policy(&mut policies, "claude");
+    ensure_provider_policy(&mut policies, "codex");
+    policies.sort_by(|a, b| a.provider.cmp(&b.provider));
+    RateLimitQueueSnapshot {
+        entries,
+        paused: queue.paused,
+        policies,
+        stale_count,
+        next_resume_at_ms,
+        server_now_ms: now,
+    }
+}
+
+fn load_rate_limit_queue(path: &Path) -> StoredRateLimitQueue {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return StoredRateLimitQueue::default();
+    };
+    match serde_json::from_str::<StoredRateLimitQueue>(&raw) {
+        Ok(mut queue) if queue.v == RATE_LIMIT_QUEUE_SCHEMA_VERSION => {
+            for entry in &mut queue.entries {
+                entry.provider = canonical_rate_limit_provider(&entry.provider);
+                entry.title = sanitize_queue_text(entry.title.take(), 160);
+                entry.last_error = sanitize_queue_text(entry.last_error.take(), 240);
+            }
+            ensure_provider_policy(&mut queue.policies, "claude");
+            ensure_provider_policy(&mut queue.policies, "codex");
+            normalize_priorities(&mut queue.entries);
+            queue
+        }
+        Ok(_) => StoredRateLimitQueue::default(),
+        Err(error) => {
+            log::warn!(
+                target: "terminal",
+                "rate-limit queue at {} could not be parsed: {error}",
+                path.display()
+            );
+            StoredRateLimitQueue::default()
+        }
+    }
+}
+
+fn write_rate_limit_queue_atomically(
+    path: &Path,
+    queue: &StoredRateLimitQueue,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string_pretty(queue)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("v1.json.tmp.{}.{seq}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn clone_transcript(t: &conversation::Transcript) -> conversation::Transcript {

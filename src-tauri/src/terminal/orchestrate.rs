@@ -1029,15 +1029,20 @@ impl Drop for OrchestrationRegistry {
 /// (for a host session) telemetry scanner. Holds the registry lock for that
 /// one batch only (`BATCH_BYTES`), so a reader waits behind at most one.
 fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &Batch) {
-    let mut guard = inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A reset since the batch was taken means a screen rebuilt from a replay
-    // already covers these bytes.
-    if !feed.is_current(batch) {
-        return;
-    }
-    if let Some(record) = guard.sessions.get_mut(&batch.session) {
+    let mut rate_limit_scan: Option<(String, String)> = None;
+    {
+        let mut guard = inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A reset since the batch was taken means a screen rebuilt from a replay
+        // already covers these bytes.
+        if !feed.is_current(batch) {
+            return;
+        }
+        if let Some(record) = guard.sessions.get_mut(&batch.session) {
+            if !batch.bytes.is_empty() && record.launcher != "shell" {
+                rate_limit_scan = Some((record.launcher.clone(), record.repo_path.clone()));
+            }
         let (rows, cols) = (record.rows, record.cols);
         if record.parser.is_some() {
             if batch.resync {
@@ -1080,6 +1085,17 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                 }
             }
         }
+        }
+    }
+    if let Some((launcher, repo_path)) = rate_limit_scan {
+        let text = String::from_utf8_lossy(&batch.bytes);
+        let _ = record_agent_output_rate_limit_for_session(
+            &batch.session,
+            &launcher,
+            Some(&repo_path),
+            &text,
+            crate::workbench::rate_governor::RateGovernor::shared(),
+        );
     }
     feed.applied(batch);
 }
@@ -1893,6 +1909,8 @@ impl OrchestrationRegistry {
             }
             _ => return,
         }
+        let mut rate_limit_enqueue: Option<crate::terminal::session_ledger::RateLimitQueueEntry> =
+            None;
         {
             let mut inner = self.lock();
             let Some(rec) = inner.sessions.get_mut(&notice.key) else {
@@ -1900,6 +1918,50 @@ impl OrchestrationRegistry {
             };
             if rec.ended {
                 return;
+            }
+            if event_name == "error" {
+                if let Some(detail) = notice.detail.as_deref() {
+                    if let Some(hint) =
+                        crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(
+                            detail,
+                        )
+                    {
+                        let provider = if rec.launcher.trim().is_empty() || rec.launcher == "shell" {
+                            "claude"
+                        } else {
+                            rec.launcher.as_str()
+                        };
+                        let now = crate::workbench::rate_limit_dispatcher::now_ms();
+                        let delay = crate::workbench::rate_governor::RateGovernor::shared()
+                            .record_rate_limit(provider, (!hint.is_zero()).then_some(hint));
+                        let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(60_000);
+                        let resume_at_ms = if !hint.is_zero() {
+                            now.saturating_add(
+                                u64::try_from(hint.as_millis()).unwrap_or(delay_ms),
+                            )
+                        } else {
+                            now.saturating_add(delay_ms.max(
+                                crate::workbench::rate_limit_dispatcher::DEFAULT_FALLBACK_COOLDOWN_MS,
+                            ))
+                        };
+                        rate_limit_enqueue =
+                            Some(crate::terminal::session_ledger::RateLimitQueueEntry {
+                                session_id: notice.key.clone(),
+                                provider: provider.to_owned(),
+                                conversation_id: None,
+                                resume_at_ms,
+                                priority: 0,
+                                target_kind:
+                                    crate::terminal::session_ledger::RateLimitTargetKind::Terminal,
+                                title: None,
+                                repo_path: Some(rec.repo_path.clone()),
+                                enqueued_at_ms: now,
+                                attempts: 0,
+                                stale_requires_confirm: false,
+                                last_error: Some(detail.to_owned()),
+                            });
+                    }
+                }
             }
             if clear_dirty_prompt {
                 rec.human_dirty_prompt = false;
@@ -1915,6 +1977,9 @@ impl OrchestrationRegistry {
                 crate::terminal::apply_telemetry_events(&mut state, events);
             }
             cvar.notify_all();
+        }
+        if let Some(entry) = rate_limit_enqueue {
+            crate::workbench::rate_limit_dispatcher::enqueue_rate_limited_lane(entry);
         }
         self.changed.notify_all();
     }
@@ -3848,7 +3913,6 @@ fn acquire_agent_launch_permit(
         .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn record_agent_output_rate_limit(
     launcher: &str,
     text: &str,
@@ -3859,6 +3923,38 @@ fn record_agent_output_rate_limit(
     }
     let hint = crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(text)?;
     Some(governor.record_rate_limit(launcher, (!hint.is_zero()).then_some(hint)))
+}
+
+pub(crate) fn record_agent_output_rate_limit_for_session(
+    session_id: &str,
+    launcher: &str,
+    repo_path: Option<&str>,
+    text: &str,
+    governor: &crate::workbench::rate_governor::RateGovernor,
+) -> Option<Duration> {
+    let delay = record_agent_output_rate_limit(launcher, text, governor)?;
+    let now = crate::workbench::rate_limit_dispatcher::now_ms();
+    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(60_000);
+    let resume_at_ms = now.saturating_add(
+        delay_ms.max(crate::workbench::rate_limit_dispatcher::DEFAULT_FALLBACK_COOLDOWN_MS),
+    );
+    crate::workbench::rate_limit_dispatcher::enqueue_rate_limited_lane(
+        crate::terminal::session_ledger::RateLimitQueueEntry {
+            session_id: session_id.to_owned(),
+            provider: launcher.to_owned(),
+            conversation_id: None,
+            resume_at_ms,
+            priority: 0,
+            target_kind: crate::terminal::session_ledger::RateLimitTargetKind::Terminal,
+            title: None,
+            repo_path: repo_path.map(str::to_owned),
+            enqueued_at_ms: now,
+            attempts: 0,
+            stale_requires_confirm: false,
+            last_error: Some(text.chars().take(200).collect()),
+        },
+    );
+    Some(delay)
 }
 
 fn spawn_child_internal(

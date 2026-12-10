@@ -116,6 +116,15 @@ struct ProviderState {
     cap_override: Option<usize>,
     consecutive_429s: u32,
     blocked_until: Option<Instant>,
+    /// Wall-clock deadline (Unix ms) corresponding to `blocked_until` so
+    /// cooldowns reconcile accurately across macOS sleep and app restarts.
+    blocked_until_ms: Option<u64>,
+}
+
+fn wall_clock_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[derive(Debug)]
@@ -390,13 +399,80 @@ impl RateGovernor {
         let delay = Duration::from_millis(jittered_ms);
 
         let new_until = now + delay;
+        let new_until_ms = wall_clock_now_ms().saturating_add(jittered_ms);
         entry.blocked_until = Some(match entry.blocked_until {
             Some(existing) if existing > new_until => existing,
             _ => new_until,
         });
+        entry.blocked_until_ms = Some(match entry.blocked_until_ms {
+            Some(existing) if existing > new_until_ms => existing,
+            _ => new_until_ms,
+        });
         drop(guard);
         self.inner.changed.notify_all();
         delay
+    }
+
+    /// Sets or extends a provider's cooldown deadline using a wall-clock Unix
+    /// timestamp (`resume_at_ms`), keeping both monotonic and wall-clock clocks
+    /// aligned across sleep and restarts.
+    pub fn set_provider_cooldown_until_ms(&self, provider: &str, resume_at_ms: u64) {
+        let key = Self::canonical_provider(provider);
+        let now_wall = wall_clock_now_ms();
+        let now = Instant::now();
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.providers.entry(key).or_default();
+        if resume_at_ms <= now_wall {
+            entry.blocked_until = None;
+            entry.blocked_until_ms = None;
+        } else {
+            let rem = Duration::from_millis(resume_at_ms.saturating_sub(now_wall));
+            let new_until = now + rem;
+            entry.blocked_until = Some(match entry.blocked_until {
+                Some(existing) if existing > new_until => existing,
+                _ => new_until,
+            });
+            entry.blocked_until_ms = Some(match entry.blocked_until_ms {
+                Some(existing) if existing > resume_at_ms => existing,
+                _ => resume_at_ms,
+            });
+        }
+        drop(guard);
+        self.inner.changed.notify_all();
+    }
+
+    /// Reconciles every provider's monotonic `blocked_until` against wall-clock
+    /// `now_ms`. Essential after laptop sleep where `Instant` pauses while real
+    /// time advances past a provider's quota reset window.
+    pub fn reconcile_wall_clock(&self, now_ms: u64) -> Vec<String> {
+        let now = Instant::now();
+        let mut cleared = Vec::new();
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (provider, entry) in guard.providers.iter_mut() {
+            if let Some(until_ms) = entry.blocked_until_ms {
+                if until_ms <= now_ms {
+                    entry.blocked_until = None;
+                    entry.blocked_until_ms = None;
+                    cleared.push(provider.clone());
+                } else {
+                    let rem = Duration::from_millis(until_ms.saturating_sub(now_ms));
+                    entry.blocked_until = Some(now + rem);
+                }
+            }
+        }
+        drop(guard);
+        if !cleared.is_empty() {
+            self.inner.changed.notify_all();
+        }
+        cleared
     }
 
     /// Records a clean provider completion, decaying any accumulated `429`
@@ -413,6 +489,7 @@ impl RateGovernor {
             entry.consecutive_429s /= 2;
             if entry.blocked_until.is_some_and(|until| until <= now) {
                 entry.blocked_until = None;
+                entry.blocked_until_ms = None;
             }
         }
         drop(guard);
@@ -473,7 +550,12 @@ impl RateGovernor {
             || lower.contains("status 429")
             || lower.contains("status: 429")
             || lower.contains("rate_limit_error")
-            || lower.contains("rate limit exceeded");
+            || lower.contains("rate_limit_exceeded")
+            || lower.contains("rate limit exceeded")
+            || lower.contains("rate limit reached")
+            || lower.contains("usage limit reached")
+            || lower.contains("hit your usage limit")
+            || lower.contains("overloaded_error");
         if !is_429 {
             return None;
         }
