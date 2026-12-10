@@ -149,6 +149,7 @@
   import { DEFAULT_TERMINAL_SESSIONS, MAX_TERMINAL_SESSIONS } from "../terminal/sessionLimit";
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
+  import TurnCheckpointsSetting from "./TurnCheckpointsSetting.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
@@ -1742,6 +1743,12 @@
                       active={isOpen && activeSection === "agents"}
                       repoPath={$repoStore.currentPath}
                     />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["turn-checkpoints"])}>
+                  <h3 class="gp-label">Turn checkpoints</h3>
+                  <div data-setting="turn-checkpoints" hidden={!shown("turn-checkpoints")}>
+                    <TurnCheckpointsSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>

@@ -368,6 +368,8 @@
     "allow-cmd-verify-status-save",
     "allow-cmd-watch-repo",
     "allow-cmd-webview-idle-hint",
+    "allow-cmd-turn-checkpoint-settings",
+    "allow-cmd-turn-checkpoint-settings-save",
     "allow-cmd-workbench-launch-terminal",
     "allow-cmd-workbench-register-repository",
     "allow-cmd-workbench-relink-repository",
