@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 /// A kept read older than this is not served. A silently dead stream (or a
 /// global git setting no worktree watch can see) leaves the answer stale for at
 /// most this long; the real read at the cap is also what convicts it.
-pub(crate) const KEPT_STATUS_MAX_AGE: Duration = Duration::from_secs(60);
+pub(crate) const KEPT_STATUS_MAX_AGE: Duration = Duration::from_secs(300);
 /// How long a suspect watch is given for an event to arrive before it is
 /// convicted. The stream's own latency is milliseconds.
 pub(crate) const SUSPECT_GRACE: Duration = Duration::from_secs(3);
@@ -600,6 +600,30 @@ mod tests {
         let epoch = skip.cover_at(now).expect("armed");
         skip.settle(epoch, rows, now);
         epoch
+    }
+
+    #[test]
+    fn kept_status_serves_up_to_300_seconds_and_still_convicts_after_cap() {
+        assert_eq!(KEPT_STATUS_MAX_AGE, Duration::from_secs(300));
+        let (_temp, skip) = armed();
+        let t0 = Instant::now();
+        let clean = vec![row("a.rs")];
+        let epoch = read_and_keep(&skip, &clean, t0);
+
+        // Still served at 299 s (well past the old 60 s cap).
+        assert!(skip.serve(epoch, t0 + Duration::from_secs(299)).is_some());
+        // Expires at 300 s.
+        assert!(skip.serve(epoch, t0 + Duration::from_secs(300)).is_none());
+
+        // Real read at 300 s disagrees while epoch stayed unchanged -> suspect -> convicted after SUSPECT_GRACE.
+        let aged = skip.begin(t0 + Duration::from_secs(300), true);
+        assert!(aged.served.is_none());
+        let drifted = vec![row("a.rs"), row("b.rs")];
+        skip.settle(epoch, &drifted, t0 + Duration::from_secs(300));
+        let after_grace = skip.begin(t0 + Duration::from_secs(300) + SUSPECT_GRACE, true);
+        assert!(after_grace.served.is_none());
+        assert!(after_grace.keep_under.is_none());
+        assert_eq!(skip.counted(Outcome::ReadConvicted), 1);
     }
 
     #[test]

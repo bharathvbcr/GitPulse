@@ -108,3 +108,71 @@ describe("a watch refused for want of trust", () => {
     expect(state.reason).not.toBe(WATCH_NOT_TRUSTED);
   });
 });
+
+describe("handleWatchEnded and visibility resume", () => {
+  function eventHarness(initialHidden = false) {
+    let hidden = initialHidden;
+    const calls: [string, Record<string, unknown>][] = [];
+    const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      calls.push([command, args ?? {}]);
+      return undefined;
+    });
+    const sessions: Record<string, RepoSession> = {};
+    const deps = {
+      invoke,
+      options: { caseInsensitive: false },
+      sessionBook: createSessionBook((a, b) => a === b),
+      sessionById: (id: string) => sessions[id],
+      activeSession: () => Object.values(sessions)[0],
+      findSessionByPath: (repoPath: string) =>
+        Object.values(sessions).find((item) => item.path === repoPath),
+      applyToSession: () => true,
+      refresh: async () => {},
+      holdsPath: () => false,
+      isHidden: () => hidden,
+    } as unknown as WatchCoordinatorDeps;
+    const coordinator = createWatchCoordinator(deps);
+    const open = (id: string, path: string, extra: Partial<RepoSession> = {}) => {
+      sessions[id] = { id, path, generation: 1, ...extra } as RepoSession;
+    };
+    const watchCalls = () =>
+      calls.filter(([command]) => command === "cmd_watch_repo").map(([, args]) => args);
+    return {
+      coordinator,
+      open,
+      watchCalls,
+      setHidden: (next: boolean) => {
+        hidden = next;
+      },
+    };
+  }
+
+  it("repairs an admitted watch immediately when visible and ignores unadmitted or missing tabs", async () => {
+    const h = eventHarness(false);
+    h.open("a", "/r/a");
+    h.open("b", "/r/b");
+    h.open("c", "/r/c", { missing: true });
+    await h.coordinator.acquireWatch("a", "/r/a", true);
+    expect(h.watchCalls()).toHaveLength(1);
+
+    await h.coordinator.handleWatchEnded("/r/a");
+    expect(h.watchCalls()).toHaveLength(2);
+    expect(h.watchCalls()[1]).toEqual({ repoPath: "/r/a" });
+
+    // Unadmitted and missing sessions are ignored.
+    await h.coordinator.handleWatchEnded("/r/b");
+    await h.coordinator.handleWatchEnded("/r/c");
+    expect(h.watchCalls()).toHaveLength(2);
+  });
+
+  it("defers watch-ended repair while hidden", async () => {
+    const h = eventHarness(false);
+    h.open("a", "/r/a");
+    await h.coordinator.acquireWatch("a", "/r/a", true);
+    expect(h.watchCalls()).toHaveLength(1);
+
+    h.setHidden(true);
+    await h.coordinator.handleWatchEnded("/r/a");
+    expect(h.watchCalls()).toHaveLength(1);
+  });
+});

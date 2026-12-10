@@ -682,7 +682,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     applyToSession,
     refresh,
     selectFileDiff: viewNav.selectFileDiff,
-    markEchoSuccess: watchCoordinator.markEchoSuccess,
+    markEchoSuccess: (path) => {
+      statusPoller.resetBackoff();
+      watchCoordinator.markEchoSuccess(path);
+    },
     replayDroppedEchoes: watchCoordinator.replayDroppedEchoes,
     requestTrust: (path) => requestRepositoryTrust(path, "Trust Repository", invokeFn),
   });
@@ -805,7 +808,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     loadBranchGraphFacet: hydration.loadBranchGraphFacet,
     loadMetadataFacet: hydration.loadMetadataFacet,
     onPolledChange: statusPoller.onPolledChange,
-    handleRepoChanged: watchCoordinator.handleRepoChanged,
+    handleRepoChanged: async (changedPath?: string | null, change?: RepoChange | null) => {
+      statusPoller.resetBackoff();
+      await watchCoordinator.handleRepoChanged(changedPath, change);
+    },
+    handleWatchEnded: watchCoordinator.handleWatchEnded,
     markRepoGone: watchCoordinator.markRepoGone,
     flushPersistedWorkspace: () => {
       flushPersist(true);
