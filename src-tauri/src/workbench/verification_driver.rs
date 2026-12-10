@@ -65,6 +65,7 @@ pub(crate) const MAX_ACTIVE: usize = 2;
 /// as one that could not run. Manvi bounds a job at 15 minutes itself.
 const WAIT_LIMIT: Duration = Duration::from_secs(20 * 60);
 const SWEEP_PERIOD: Duration = Duration::from_secs(3);
+const RELAXED_SWEEP_PERIOD: Duration = Duration::from_secs(30);
 const TARGET_PREFIX: &str = "verification-target: ";
 /// How long a landed-commit pass the gate held is left alone before the gate
 /// is asked again (the lane may be merged later).
@@ -331,6 +332,11 @@ fn could_not_run_record(item_id: &str, request: &str, target: &Target, why: &str
 }
 
 impl Driver {
+    /// True when at least one verification attempt is currently in flight.
+    pub(crate) fn has_active_attempts(&self) -> bool {
+        !self.attempts.is_empty()
+    }
+
     /// One pass over the held cards. Never panics on a bad card: each card's
     /// failure is that card's only.
     pub(crate) fn sweep(&mut self, store: &Store, backend: &dyn Backend) -> Report {
@@ -1144,6 +1150,18 @@ pub(crate) fn driver_store(
     held.as_ref().map(|(store, _)| store)
 }
 
+/// Selects the sleep duration between verification driver sweeps.
+///
+/// Stretches from `SWEEP_PERIOD` (3s) to 30s when the app is hibernated or
+/// off-screen and no verification attempts are currently in flight.
+pub(crate) fn sweep_sleep_period(hibernated: bool, on_screen: bool, has_active: bool) -> Duration {
+    if (hibernated || !on_screen) && !has_active {
+        RELAXED_SWEEP_PERIOD
+    } else {
+        SWEEP_PERIOD
+    }
+}
+
 /// Start the driver thread. A thread that fails to start costs automatic
 /// verification only: the Verify action still works.
 pub(crate) fn install(host: WorkbenchState) {
@@ -1176,7 +1194,12 @@ pub(crate) fn install(host: WorkbenchState) {
                     );
                 }
             }
-            std::thread::sleep(SWEEP_PERIOD);
+            let sleep_for = sweep_sleep_period(
+                crate::sysload::sampler::is_app_hibernated(),
+                super::external_changes::is_main_window_on_screen(),
+                driver.has_active_attempts(),
+            );
+            std::thread::sleep(sleep_for);
         }
     }) {
         log::warn!(target: "workbench", "verification driver did not start: {error}");
@@ -1186,3 +1209,80 @@ pub(crate) fn install(host: WorkbenchState) {
 #[cfg(test)]
 #[path = "verification_driver_measure.rs"]
 mod measure;
+
+#[cfg(test)]
+mod sleep_period_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_sleep_period_relaxes_when_hibernated_or_off_screen_and_idle() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::sysload::sampler::set_app_hibernated(false);
+            }
+        }
+        let _reset = Reset;
+
+        let mut driver = Driver::default();
+        assert!(!driver.has_active_attempts());
+
+        // Active & on-screen uses 3s SWEEP_PERIOD.
+        crate::sysload::sampler::set_app_hibernated(false);
+        assert_eq!(
+            sweep_sleep_period(
+                crate::sysload::sampler::is_app_hibernated(),
+                true,
+                driver.has_active_attempts(),
+            ),
+            SWEEP_PERIOD
+        );
+
+        // Hibernated with no active attempts stretches to 30s.
+        crate::sysload::sampler::set_app_hibernated(true);
+        assert_eq!(
+            sweep_sleep_period(
+                crate::sysload::sampler::is_app_hibernated(),
+                true,
+                driver.has_active_attempts(),
+            ),
+            RELAXED_SWEEP_PERIOD
+        );
+
+        // Off-screen with no active attempts stretches to 30s.
+        assert_eq!(
+            sweep_sleep_period(false, false, false),
+            RELAXED_SWEEP_PERIOD
+        );
+
+        // Active attempt in flight keeps 3s SWEEP_PERIOD even while hibernated/off-screen.
+        driver.attempts.insert(
+            ("task-1".into(), "abc123".into()),
+            Attempt {
+                started: Instant::now(),
+                baseline: 1,
+            },
+        );
+        assert!(driver.has_active_attempts());
+        assert_eq!(
+            sweep_sleep_period(
+                crate::sysload::sampler::is_app_hibernated(),
+                false,
+                driver.has_active_attempts(),
+            ),
+            SWEEP_PERIOD
+        );
+
+        // Waking restores 3s SWEEP_PERIOD even when idle.
+        driver.attempts.clear();
+        crate::sysload::sampler::set_app_hibernated(false);
+        assert_eq!(
+            sweep_sleep_period(
+                crate::sysload::sampler::is_app_hibernated(),
+                true,
+                driver.has_active_attempts(),
+            ),
+            SWEEP_PERIOD
+        );
+    }
+}

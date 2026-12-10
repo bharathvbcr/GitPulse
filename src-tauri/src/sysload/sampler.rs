@@ -81,6 +81,9 @@ pub fn set_app_hibernated(hibernated: bool) {
     let prev = APP_HIBERNATED.swap(hibernated, Ordering::SeqCst);
     if prev != hibernated {
         notify_wake();
+        if !hibernated {
+            crate::desktop::awake::wake_monitor();
+        }
     }
 }
 
@@ -150,25 +153,91 @@ pub fn active_agent_work_present(dir: &Path) -> bool {
     false
 }
 
-fn active_workbench_runs_present(db_path: &Path) -> bool {
-    if !db_path.is_file() {
-        return false;
+struct CachedWorkbenchConn {
+    path: PathBuf,
+    file_id: crate::workbench::store_probe::FileId,
+    conn: rusqlite::Connection,
+}
+
+#[derive(Default)]
+struct WorkbenchRunsProbe {
+    cached: Option<CachedWorkbenchConn>,
+    #[cfg(test)]
+    opens: u64,
+}
+
+impl WorkbenchRunsProbe {
+    fn active_runs_present(&mut self, db_path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(db_path) else {
+            self.cached = None;
+            return false;
+        };
+        if !meta.is_file() {
+            self.cached = None;
+            return false;
+        }
+        let current_id = crate::workbench::store_probe::FileId::of_metadata(&meta);
+        let needs_reopen = match &self.cached {
+            Some(cached) => cached.path != db_path || cached.file_id.replaced_by(&current_id),
+            None => true,
+        };
+        if needs_reopen {
+            self.cached = None;
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
+                return false;
+            };
+            let _ = conn.busy_timeout(Duration::from_millis(50));
+            #[cfg(test)]
+            {
+                self.opens += 1;
+            }
+            self.cached = Some(CachedWorkbenchConn {
+                path: db_path.to_path_buf(),
+                file_id: current_id,
+                conn,
+            });
+        }
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0i64, |d| d.as_secs() as i64);
+        let result = self
+            .cached
+            .as_ref()
+            .expect("connection just ensured")
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved') OR (state='prepared' AND expires_at>?1))",
+                rusqlite::params![now_s],
+                |row| row.get::<_, bool>(0),
+            );
+        match result {
+            Ok(present) => present,
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::DatabaseBusy
+                    || err.code == rusqlite::ErrorCode::DatabaseLocked =>
+            {
+                false
+            }
+            Err(_) => {
+                self.cached = None;
+                false
+            }
+        }
     }
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
-        return false;
-    };
-    let _ = conn.busy_timeout(Duration::from_millis(50));
-    let now_s = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0i64, |d| d.as_secs() as i64);
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved') OR (state='prepared' AND expires_at>?1))",
-        rusqlite::params![now_s],
-        |row| row.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+}
+
+fn workbench_runs_probe() -> &'static Mutex<WorkbenchRunsProbe> {
+    static PROBE: OnceLock<Mutex<WorkbenchRunsProbe>> = OnceLock::new();
+    PROBE.get_or_init(|| Mutex::new(WorkbenchRunsProbe::default()))
+}
+
+fn active_workbench_runs_present(db_path: &Path) -> bool {
+    let mut probe = workbench_runs_probe()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    probe.active_runs_present(db_path)
 }
 
 fn active_agent_terminals_present(dir: &Path) -> bool {
@@ -2698,11 +2767,83 @@ mod tests {
             }
         }
         let _reset = Reset;
-        assert!(!APP_HIBERNATED.load(Ordering::Acquire));
+        assert!(!is_app_hibernated());
         set_app_hibernated(true);
-        assert!(APP_HIBERNATED.load(Ordering::Acquire));
+        assert!(is_app_hibernated());
         set_app_hibernated(false);
-        assert!(!APP_HIBERNATED.load(Ordering::Acquire));
+        assert!(!is_app_hibernated());
+    }
+
+    #[test]
+    fn workbench_runs_probe_reuses_connection_and_reopens_on_inode_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("workbench.sqlite");
+        let mut probe = WorkbenchRunsProbe::default();
+
+        // Missing file returns false without creating it.
+        assert!(!probe.active_runs_present(&db_path));
+        assert!(!db_path.exists());
+        assert_eq!(probe.opens, 0);
+
+        // Create database with work_runs table (no active rows).
+        let create_db = |path: &Path, state: Option<&str>| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE work_runs (id TEXT PRIMARY KEY, state TEXT NOT NULL, expires_at INTEGER);",
+            )
+            .unwrap();
+            if let Some(st) = state {
+                conn.execute(
+                    "INSERT INTO work_runs (id, state, expires_at) VALUES ('r1', ?1, 0)",
+                    [st],
+                )
+                .unwrap();
+            }
+        };
+        create_db(&db_path, None);
+
+        // Repeated calls reuse the same single read-only connection.
+        assert!(!probe.active_runs_present(&db_path));
+        assert!(!probe.active_runs_present(&db_path));
+        assert_eq!(probe.opens, 1);
+
+        // Another connection inserts an active run; reused connection sees it.
+        {
+            let writer = rusqlite::Connection::open(&db_path).unwrap();
+            writer
+                .execute(
+                    "INSERT INTO work_runs (id, state, expires_at) VALUES ('r1', 'running', 0)",
+                    [],
+                )
+                .unwrap();
+        }
+        assert!(probe.active_runs_present(&db_path));
+        assert_eq!(probe.opens, 1, "must reuse cached connection");
+
+        #[cfg(unix)]
+        {
+            // Replace database file with a new inode containing no active runs.
+            let replacement = dir.path().join("replacement.sqlite");
+            create_db(&replacement, None);
+            for suffix in ["-wal", "-shm"] {
+                let mut companion = db_path.clone().into_os_string();
+                companion.push(suffix);
+                let _ = std::fs::remove_file(companion);
+            }
+            std::fs::rename(&replacement, &db_path).unwrap();
+
+            assert!(!probe.active_runs_present(&db_path));
+            assert_eq!(
+                probe.opens, 2,
+                "must reopen connection after inode replacement"
+            );
+
+            // Removing the database drops the cached handle cleanly.
+            std::fs::remove_file(&db_path).unwrap();
+            assert!(!probe.active_runs_present(&db_path));
+            assert!(probe.cached.is_none());
+        }
     }
 
     #[test]
