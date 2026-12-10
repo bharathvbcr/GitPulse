@@ -11,6 +11,11 @@
   // the result away.
   const secretsCache = createRepoPanelCache<SecretsReport>();
 
+  /** Last cached secrets scan for `repoPath`, if any, without triggering a scan. */
+  export function cachedSecretsReport(repoPath: string): SecretsReport | null {
+    return secretsCache.get(repoPath) ?? null;
+  }
+
   /**
    * The scan in flight for each repository.
    *

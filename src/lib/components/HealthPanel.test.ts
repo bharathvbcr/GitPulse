@@ -4,7 +4,11 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import HealthPanel, { dependabotFreshness } from "./HealthPanel.svelte";
-import { HEALTH_SECTIONS } from "../health/sections";
+import {
+  HEALTH_DOMAINS,
+  HEALTH_SECTIONS,
+  healthSectionsInGroup,
+} from "../health/sections";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "HealthPanel.svelte"),
@@ -136,5 +140,77 @@ describe("HealthPanel missing-code-map notice", () => {
 
   it("rebuilds the scan after a successful Build index", () => {
     expect(source).toContain("onBuilt={() => void scan()}");
+  });
+});
+
+describe("HealthPanel domain tabs", () => {
+  it("groups all 11 diagnostic sections into the four domain tabs in catalog order", () => {
+    expect(HEALTH_DOMAINS.map((d) => [d.id, d.label])).toEqual([
+      ["security", "Security"],
+      ["dependencies", "Dependencies"],
+      ["code-map", "Code map"],
+      ["agent-host", "Agent & host"],
+    ]);
+    expect(healthSectionsInGroup("security").map((s) => s.id)).toEqual([
+      "vulnerabilities",
+      "dependabot",
+      "code-scanning",
+      "secrets",
+    ]);
+    expect(healthSectionsInGroup("dependencies").map((s) => s.id)).toEqual([
+      "issues",
+      "outdated",
+      "packages",
+    ]);
+    expect(healthSectionsInGroup("code-map").map((s) => s.id)).toEqual([
+      "code-graph",
+      "dead-code",
+    ]);
+    expect(healthSectionsInGroup("agent-host").map((s) => s.id)).toEqual([
+      "terminal-incidents",
+      "host-load",
+    ]);
+  });
+
+  it("renders sections inside each domain branch in catalog order", () => {
+    const panelStart = source.indexOf('role="tabpanel"');
+    expect(panelStart).toBeGreaterThan(-1);
+    const panelBody = source.slice(panelStart);
+    const secBranch = panelBody.slice(
+      panelBody.indexOf('activeDomain === "security"'),
+      panelBody.indexOf('activeDomain === "dependencies"'),
+    );
+    const depsBranch = panelBody.slice(
+      panelBody.indexOf('activeDomain === "dependencies"'),
+      panelBody.indexOf('activeDomain === "code-map"'),
+    );
+    const codeBranch = panelBody.slice(
+      panelBody.indexOf('activeDomain === "code-map"'),
+      panelBody.indexOf('activeDomain === "agent-host"'),
+    );
+    const agentBranch = panelBody.slice(panelBody.indexOf('activeDomain === "agent-host"'));
+
+    expect(secBranch.indexOf('id="vulnerabilities"')).toBeLessThan(secBranch.indexOf("{@render githubSections()}"));
+    expect(secBranch.indexOf("{@render githubSections()}")).toBeLessThan(secBranch.indexOf("{@render secretsSection()}"));
+
+    expect(depsBranch.indexOf('id="issues"')).toBeLessThan(depsBranch.indexOf('id="outdated"'));
+    expect(depsBranch.indexOf('id="outdated"')).toBeLessThan(depsBranch.indexOf('id="packages"'));
+
+    expect(codeBranch.indexOf('id="code-graph"')).toBeLessThan(codeBranch.indexOf('id="dead-code"'));
+
+    expect(agentBranch.indexOf("<TerminalIncidentsSection")).toBeLessThan(agentBranch.indexOf('id="host-load"'));
+  });
+
+  it("implements an accessible tablist with roving keyboard navigation and pinned summary/plan above it", () => {
+    expect(source).toContain('role="tablist"');
+    expect(source).toContain('role="tabpanel"');
+    expect(source).toContain("handleTablistKeydown");
+    expect(source).toContain("activeDomainByRepo");
+    const summaryPos = source.indexOf('<HealthSection id="summary">');
+    const planPos = source.indexOf('<HealthSection id="plan">');
+    const tablistPos = source.indexOf('role="tablist"');
+    expect(summaryPos).toBeGreaterThan(-1);
+    expect(planPos).toBeGreaterThan(summaryPos);
+    expect(tablistPos).toBeGreaterThan(planPos);
   });
 });

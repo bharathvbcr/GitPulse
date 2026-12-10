@@ -255,7 +255,7 @@
       const { repoStore } = await import("../src/lib/stores/repoStore");
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
       const { createChecks, CheckFailed } = await import("./checks.ts");
-      const { HEALTH_SECTIONS } = await import("../src/lib/health/sections.ts");
+      const { HEALTH_DOMAINS, HEALTH_SECTIONS, healthSectionsInGroup } = await import("../src/lib/health/sections.ts");
       const { get } = await import("svelte/store");
       at.repo = () => get(repoStore.currentPath);
       const { diagnostics } = await import("../src/lib/diagnostics/diagnostics.ts");
@@ -293,6 +293,11 @@
       const button = name => [...root.querySelectorAll("button")]
         .find(node => (node.getAttribute("aria-label") || node.textContent.trim()).includes(name));
       const section = id => root.querySelector(`[data-health-section="${id}"]`);
+      const domainTab = id => root.querySelector(`[data-health-domain-tab="${id}"]`);
+      const selectDomain = async id => {
+        domainTab(id)?.click();
+        await tick();
+      };
       const scroller = () => root.querySelector("[data-page-body]");
       const header = () => root.querySelector(".gp-header");
       const agentBar = () => root.querySelector('[aria-label="Send a health task to a coding agent"]');
@@ -330,7 +335,8 @@
 
           // ---- Information architecture -------------------------------------
           // The complaint this panel was rewritten for: the verdict was nowhere
-          // and the inventory outranked the findings.
+          // and the inventory outranked the findings. Diagnostic sections are
+          // now grouped into four domain tabs beneath the pinned verdict card.
           check("the verdict is the first thing in the scroll", () => {
             const summary = section("summary").getBoundingClientRect();
             const box = scroller().getBoundingClientRect();
@@ -338,20 +344,52 @@
           });
           check("the verdict is above the fold", () =>
             section("summary").getBoundingClientRect().bottom < scroller().getBoundingClientRect().bottom);
-          check("findings come before inventory", () =>
-            section("vulnerabilities").getBoundingClientRect().top
-              < section("packages").getBoundingClientRect().top);
-          check("the high-severity finding is reachable without a long scroll", () => {
+          check("Security tab is active by default with four domain tabs", () => {
+            const tabs = [...root.querySelectorAll('[role="tablist"][aria-label="Health domains"] [role="tab"]')];
+            return tabs.length === 4
+              && domainTab("security")?.getAttribute("aria-selected") === "true"
+              && !!section("vulnerabilities")
+              && !section("packages");
+          });
+          check("the high-severity finding is reachable above the fold on the default Security tab", () => {
             const box = scroller().getBoundingClientRect();
             return section("vulnerabilities").getBoundingClientRect().top - box.top < box.height;
           });
-          check("every catalog section renders", () =>
-            HEALTH_SECTIONS.filter(s => s.id !== "plan").every(s => !!section(s.id)));
-          check("sections render in catalog order", () => {
-            const tops = HEALTH_SECTIONS.filter(s => s.id !== "plan" && section(s.id))
-              .map(s => section(s.id).getBoundingClientRect().top);
-            return tops.every((top, i) => i === 0 || top >= tops[i - 1]);
+          check("inactive domain tabs display non-clear badges when they hold findings or shortfalls", () => {
+            const depBadge = root.querySelector('[data-health-domain-badge="dependencies"]');
+            const codeBadge = root.querySelector('[data-health-domain-badge="code-map"]');
+            return !!depBadge && depBadge.getAttribute("data-tone") !== "ok"
+              && !!codeBadge && codeBadge.getAttribute("data-tone") !== "ok";
           });
+          {
+            const scansBeforeTabs = ipcLog.filter(e => e.cmd === "cmd_scan_deps_health").length;
+            let allInOrder = true;
+            let allPresent = true;
+            for (const domain of HEALTH_DOMAINS) {
+              await selectDomain(domain.id);
+              const expected = healthSectionsInGroup(domain.id);
+              if (!expected.every(s => !!section(s.id))) allPresent = false;
+              const tops = expected.map(s => section(s.id).getBoundingClientRect().top);
+              if (!tops.every((top, i) => i === 0 || top >= tops[i - 1])) allInOrder = false;
+            }
+            const scansAfterTabs = ipcLog.filter(e => e.cmd === "cmd_scan_deps_health").length;
+            check("every catalog section renders in its domain tab", () => allPresent);
+            check("sections render in catalog order within each domain tab", () => allInOrder);
+            check("switching domain tabs triggers no backend rescan", () => scansAfterTabs === scansBeforeTabs);
+          }
+          // Keyboard arrow navigation across the domain tabs.
+          await selectDomain("security");
+          domainTab("security").focus();
+          domainTab("security").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+          await tick();
+          check("ArrowRight moves selection and focus to the next domain tab", () =>
+            domainTab("dependencies")?.getAttribute("aria-selected") === "true"
+              && document.activeElement === domainTab("dependencies"));
+          domainTab("dependencies").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+          await tick();
+          check("ArrowLeft moves selection and focus back to the previous domain tab", () =>
+            domainTab("security")?.getAttribute("aria-selected") === "true"
+              && document.activeElement === domainTab("security"));
 
           // ---- The header stopped clipping its own summary -------------------
           check("the header does not clip its contents", () =>
@@ -364,8 +402,10 @@
             !has(header(), "Action needed: Vulnerabilities"));
           check("the header no longer carries the quiet GitHub states", () =>
             !has(header(), "not checked") && !has(header(), "0 open"));
+          await selectDomain("dependencies");
           check("the toolchain line left the button row", () =>
             !has(header(), "node 22") && has(section("packages"), "node 22"));
+          await selectDomain("security");
 
           // ---- The permission wall became a disclosure ----------------------
           const disclosure = root.querySelector("[data-health-github-freshness]");
@@ -429,6 +469,7 @@
           });
           check("the capped-coverage note points at a facet, not at 'above'", () =>
             has(root, "Vulnerabilities facet"));
+          await selectDomain("code-map");
           check("a bounded section heading discloses the shortfall", () =>
             has(section("dead-code").querySelector("h3"), "showing"));
           check("the dead-code caveat renders above its table", () => {
@@ -437,6 +478,7 @@
             return !!caveat && caveat.getBoundingClientRect().top
               < section("dead-code").querySelector("table").getBoundingClientRect().top;
           });
+          await selectDomain("security");
 
           // ---- Navigation ---------------------------------------------------
           check("facet chips are controls when their section is present", () => {
@@ -448,22 +490,18 @@
             return chips.length > 0 && chips.every(chip => chip.textContent.trim().length > 3);
           });
           {
-            // An in-page jump that the viewport follows but keyboard focus
-            // does not is unusable without a mouse: the next Tab resumes from
-            // the top of the page. Both halves are asserted.
+            // Clicking a facet chip activates the owning domain tab and moves
+            // keyboard focus to the target HealthSection.
             const chip = [...root.querySelectorAll('[aria-label="Health summary by area"] button')]
               .find(node => has(node, "Outdated"));
-            const before = scroller().scrollTop;
             chip.click();
-            // A smooth scroll takes as long as the engine makes it. Chrome was
-            // done inside a fixed 400 ms and WebKit was not, so this failed on
-            // the WKWebView leg only; it waits for movement, bounded.
-            const settleBy = Date.now() + 2500;
-            while (scroller().scrollTop <= before && Date.now() < settleBy) await wait(40);
-            check("a facet chip scrolls to its section", () => scroller().scrollTop > before);
+            await until(() => !!section("outdated") && document.activeElement === section("outdated"));
+            check("a facet chip activates its domain tab", () =>
+              domainTab("dependencies")?.getAttribute("aria-selected") === "true" && !!section("outdated"));
             check("the jump moves keyboard focus to the section", () =>
               document.activeElement === section("outdated"));
           }
+          await selectDomain("security");
 
           // ---- Accessibility -------------------------------------------------
           check("every table has an accessible name", () => {
@@ -508,9 +546,9 @@
 
           // ---- Stress: a large report ----------------------------------------
           await rescan("huge");
-          check("a large report renders every findings table", () =>
-            !!section("vulnerabilities").querySelector("table")
-              && !!section("outdated").querySelector("table"));
+          await selectDomain("security");
+          check("a large report renders the vulnerabilities table", () =>
+            !!section("vulnerabilities").querySelector("table"));
           check("a large report still does not scroll sideways", () =>
             scroller().scrollWidth <= scroller().clientWidth + 1);
           check("a large report keeps one right edge", () => {
@@ -523,23 +561,36 @@
           // The heading states the scan's count; the list itself opens short.
           const previewRows = id => section(id).querySelectorAll("tbody tr").length;
           const previewToggle = id => section(id).querySelector("[data-list-preview-toggle]");
-          for (const [id, label] of [["vulnerabilities", "Show all 400 vulnerabilities"], ["outdated", "Show all 400 outdated packages"], ["dead-code", "Show all 250 candidates"]]) {
-            check(`a long ${id} list opens on its first 5 rows, with "${label}" beneath it`, () =>
-              previewRows(id) === 5 && has(previewToggle(id), label) && previewToggle(id).getAttribute("aria-expanded") === "false");
-          }
+          check('a long vulnerabilities list opens on its first 5 rows, with "Show all 400 vulnerabilities" beneath it', () =>
+            previewRows("vulnerabilities") === 5
+              && has(previewToggle("vulnerabilities"), "Show all 400 vulnerabilities")
+              && previewToggle("vulnerabilities").getAttribute("aria-expanded") === "false");
+          await selectDomain("dependencies");
+          check("a large report renders the outdated table", () =>
+            !!section("outdated").querySelector("table"));
+          check('a long outdated list opens on its first 5 rows, with "Show all 400 outdated packages" beneath it', () =>
+            previewRows("outdated") === 5
+              && has(previewToggle("outdated"), "Show all 400 outdated packages")
+              && previewToggle("outdated").getAttribute("aria-expanded") === "false");
           check("the issue list opens on its first 5 issues, with Show all beneath it", () =>
             section("issues").querySelectorAll(".gp-notice").length === 5
               && has(previewToggle("issues"), "Show all 60 issues"));
           previewToggle("outdated").click();
           await tick();
           check("Show all reveals every row of that list, and only that list", () =>
-            previewRows("outdated") === 400 && previewToggle("outdated").getAttribute("aria-expanded") === "true"
-              && previewRows("vulnerabilities") === 5);
+            previewRows("outdated") === 400 && previewToggle("outdated").getAttribute("aria-expanded") === "true");
           check("an expanded large list still does not scroll sideways", () =>
             scroller().scrollWidth <= scroller().clientWidth + 1);
           previewToggle("outdated").click();
           await tick();
           check("Show fewer collapses it again", () => previewRows("outdated") === 5);
+          await selectDomain("code-map");
+          check('a long dead-code list opens on its first 5 rows, with "Show all 250 candidates" beneath it', () =>
+            previewRows("dead-code") === 5
+              && has(previewToggle("dead-code"), "Show all 250 candidates")
+              && previewToggle("dead-code").getAttribute("aria-expanded") === "false");
+          await selectDomain("security");
+          check("expanding outdated left vulnerabilities collapsed", () => previewRows("vulnerabilities") === 5);
           check("the header still does not clip under a large report", () =>
             header().scrollWidth <= header().clientWidth + 1);
           check("the agent bar still renders and does not clip under a large report", () =>
@@ -568,10 +619,15 @@
             if (!(w[0] + 8 < w[1] && w[3] + 8 < w[1])) {
               throw new Error(w.map((n) => Math.round(n)).join(","));
             }
+            return true;
+          });
+          await selectDomain("dependencies");
+          check("outdated rows are top-aligned", () => {
             const td = section("outdated").querySelector("tbody td");
             if (getComputedStyle(td).verticalAlign !== "top") throw new Error("row is not top-aligned");
             return true;
           });
+          await selectDomain("security");
           // The harness stage is 1280px wide, which hides this: `overflow-wrap:
           // anywhere` on the table lets a header word's minimum fall to one
           // character, and a pane the width of the real window beside the
@@ -606,8 +662,10 @@
               .map(node => Math.round(node.getBoundingClientRect().right));
             return new Set(rights).size === 1;
           });
+          await selectDomain("code-map");
           check("an incomplete walk is reported as incomplete", () =>
             has(section("dead-code"), "Dead-code analysis is incomplete"));
+          await selectDomain("security");
 
           // ---- Stress: nothing found, and nothing run -------------------------
           // The all-clear has to be *reachable*, or `clearClaimable` could be
@@ -626,14 +684,20 @@
           check("and says so without a caveat list", () =>
             has(root, "Every scanner this repository supports ran to completion.")
               && !has(root, "not a complete all-clear"));
+          await selectDomain("dependencies");
           check("empty sections state their emptiness", () =>
             has(section("issues"), "No repository configuration issues")
               && has(section("outdated"), "No outdated npm packages"));
+          await selectDomain("security");
 
           await rescan("unrun");
           check("an audit that never ran is never shown as clean", () =>
             has(root, "did not run")
               && !has(root, "Every scan completed with no findings"));
+          check("an unestablished check in an inactive tab shows a non-clear badge", () =>
+            root.querySelector('[data-health-domain-badge="code-map"]')?.getAttribute("data-tone") === "unknown"
+              && root.querySelector('[data-health-domain-badge="dependencies"]')?.getAttribute("data-tone") === "unknown");
+          await selectDomain("code-map");
           check("a missing code graph is named as missing", () =>
             has(section("code-graph"), "This repository has no code map yet.")
               || has(section("code-graph"), "The code map tool is not installed."));
@@ -645,6 +709,7 @@
               .some(b => ["Build index", "Set up code map"].includes(b.textContent.trim())));
           check("a missing code graph's notice is mounted on the dead-code card too", () =>
             section("dead-code").querySelector('[data-testid="missing-tool-notice"]') !== null);
+          await selectDomain("security");
 
           // ---- Stress: failure and recovery ----------------------------------
           mode = "failed";
@@ -694,16 +759,32 @@
           check("rapid switching leaves no stale error banner", () =>
             !has(root, "Fixture health scan failed"));
 
+          // Active domain tab is preserved per repository session.
+          await repoStore.openRepo("/fixture/Other");
+          await until(() => !!section("summary"));
+          await selectDomain("dependencies");
+          await repoStore.openRepo("/fixture/GitPulse");
+          await until(() => !!section("summary"));
+          check("each repository keeps its own active domain tab", () =>
+            domainTab("security")?.getAttribute("aria-selected") === "true");
+          await repoStore.openRepo("/fixture/Other");
+          await until(() => !!section("summary"));
+          check("returning to a repository restores its active domain tab", () =>
+            domainTab("dependencies")?.getAttribute("aria-selected") === "true" && !!section("outdated"));
+          await selectDomain("security");
+          await repoStore.openRepo("/fixture/GitPulse");
+          await until(() => !!section("summary"));
+
           // Remediation, agent launch, GitHub separation, lifecycle and states
           // (healthChecks.js); it hands the page back on the GitPulse tab.
           const { runHealthChecks } = await import("./healthChecks.js");
           await runHealthChecks({
-            check, root, section, has, flat, wait, until, button, scroller, header, agentBar, rescan,
+            check, root, section, domainTab, selectDomain, has, flat, wait, until, button, scroller, header, agentBar, rescan,
             ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS,
             setMode: next => { mode = next; }, setGithub: next => { githubMode = next; },
           });
           const { runHostLoadChecks } = await import("./healthChecks.js");
-          await runHostLoadChecks({ check, root, section, has, flat, wait, until, tick, knobs, remount });
+          await runHostLoadChecks({ check, root, section, domainTab, selectDomain, has, flat, wait, until, tick, knobs, remount });
           check("no unhandled runtime errors", () => errors.length === 0);
           checksButton.textContent = `${results.length}/${results.length} health checks passed`;
         } catch (error) {

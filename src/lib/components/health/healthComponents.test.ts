@@ -7,7 +7,7 @@ import GithubAlertsSection from "./GithubAlertsSection.svelte";
 import HealthSection from "./HealthSection.svelte";
 import HealthTable from "./HealthTable.svelte";
 import * as sections from "../../health/sections";
-import { HEALTH_SECTIONS } from "../../health/sections";
+import { HEALTH_DOMAINS, HEALTH_SECTIONS } from "../../health/sections";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = (file: string) => readFileSync(join(here, file), "utf8");
@@ -272,6 +272,17 @@ describe("Health components fill the pane and share one link affordance", () => 
         continue;
       }
       expect(known, `HealthPanel renders section "${id}" with no catalog entry`).toContain(id);
+    }
+  });
+
+  it("maps every diagnostic catalog section to a declared domain tab", () => {
+    const domainIds = new Set(HEALTH_DOMAINS.map((domain) => domain.id));
+    for (const section of HEALTH_SECTIONS) {
+      if (section.id === "summary" || section.id === "plan") {
+        expect(section.group).toBeUndefined();
+      } else {
+        expect(domainIds, `section "${section.id}" is missing a valid domain group`).toContain(section.group);
+      }
     }
   });
 });

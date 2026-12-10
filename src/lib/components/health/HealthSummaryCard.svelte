@@ -35,12 +35,19 @@
      * but as text rather than as a control that would scroll nowhere.
      */
     rendered,
+    /**
+     * Activates the domain tab owning `id` before the jump locates and focuses
+     * the section in the DOM.
+     */
+    onSelectSection,
   }: {
     summary: HealthSummary;
     rendered: ReadonlySet<string>;
+    onSelectSection?: (id: string) => void | Promise<void>;
   } = $props();
 
-  function jump(id: string) {
+  async function jump(id: string) {
+    await onSelectSection?.(id);
     const target = document.getElementById(healthSectionDomId(id));
     if (!target) return;
     target.scrollIntoView({ behavior: "smooth", block: "start" });
