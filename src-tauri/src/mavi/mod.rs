@@ -157,6 +157,8 @@ pub struct StartRequest {
     acknowledged: bool,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
     /// A conversation to continue.
     #[serde(default)]
     resume: Option<String>,
@@ -234,6 +236,17 @@ fn reconnect_args(
     claude_args(&req)
 }
 
+/// Validates a reasoning-effort level against the shared `EFFORT_LEVELS` table.
+fn validate_effort(effort: &str) -> Result<(), String> {
+    if crate::workbench::terminal_command::EFFORT_LEVELS.contains(&effort) {
+        return Ok(());
+    }
+    Err(format!(
+        "{effort:?} is not an effort level ({}).",
+        crate::workbench::terminal_command::EFFORT_LEVELS.join(", ")
+    ))
+}
+
 fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
     let mode = request.mode.trim();
     if mode.is_empty() {
@@ -277,6 +290,16 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         crate::workbench::terminal_command::validate_model_id("model", model)?;
         args.push("--model".into());
         args.push(model.to_owned());
+    }
+    if let Some(effort) = request
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_effort(effort)?;
+        args.push("--effort".into());
+        args.push(effort.to_owned());
     }
     let expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
@@ -505,9 +528,23 @@ fn start(
         state.counter.fetch_add(1, Ordering::Relaxed)
     );
     let mode = request.mode.trim().to_owned();
-    let model = request.model.clone().filter(|m| !m.trim().is_empty());
+    let model = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
+    }
+    let effort = request
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned);
+    if let Some(e) = effort.as_deref() {
+        validate_effort(e)?;
     }
 
     let session = match request.backend {
@@ -546,6 +583,7 @@ fn start(
                 target,
                 mode,
                 model,
+                effort,
                 command,
                 emit,
                 history,
@@ -948,6 +986,7 @@ mod tests {
             mode: mode.into(),
             acknowledged,
             model: None,
+            effort: None,
             resume: None,
             thread_key: None,
             backend: MaviBackend::Claude,
@@ -1166,6 +1205,64 @@ mod tests {
         let mut m = request("edit", false);
         m.model = Some("--settings".into());
         assert!(claude_args(&m).is_err());
+    }
+
+    #[test]
+    fn effort_is_validated_appended_and_preserved_across_reconnects() {
+        for level in crate::workbench::terminal_command::EFFORT_LEVELS {
+            let mut r = request("ask", false);
+            r.effort = Some(level.into());
+            let args = claude_args(&r).expect("valid effort level");
+            let at = args
+                .iter()
+                .position(|a| a == "--effort")
+                .expect("--effort flag present");
+            assert_eq!(args[at + 1], level);
+        }
+        let mut trimmed = request("ask", false);
+        trimmed.effort = Some("  high  ".into());
+        let args = claude_args(&trimmed).expect("trimmed effort accepted");
+        let at = args.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(args[at + 1], "high");
+
+        let mut empty = request("ask", false);
+        empty.effort = Some("   ".into());
+        assert!(!claude_args(&empty).unwrap().iter().any(|a| a == "--effort"));
+
+        for bad in ["turbo", "HIGH", "--model", "extreme"] {
+            let mut r = request("ask", false);
+            r.effort = Some(bad.into());
+            assert!(claude_args(&r).is_err(), "expected error for {bad:?}");
+        }
+
+        // StartRequest JSON accepts camelCase effort.
+        let parsed: StartRequest = serde_json::from_value(serde_json::json!({
+            "repoPath": "/r",
+            "mode": "ask",
+            "model": "opus",
+            "effort": "xhigh"
+        }))
+        .expect("effort deserializes on StartRequest");
+        assert_eq!(parsed.effort.as_deref(), Some("xhigh"));
+
+        // SSH reconnect preserves effort alongside --resume and current mode.
+        let mut ssh_start = request("edit", false);
+        ssh_start.host = Some("devbox".into());
+        ssh_start.dir = Some("/srv/app".into());
+        ssh_start.model = Some("opus".into());
+        ssh_start.effort = Some("max".into());
+        let conv = "0d235a3d-03cf-44a9-ad04-effb59321456";
+        let reconnected = reconnect_args(&ssh_start, Some(conv), "inspect").unwrap();
+        let effort_at = reconnected
+            .iter()
+            .position(|a| a == "--effort")
+            .expect("reconnect preserves --effort");
+        assert_eq!(reconnected[effort_at + 1], "max");
+        let model_at = reconnected
+            .iter()
+            .position(|a| a == "--model")
+            .expect("reconnect preserves --model");
+        assert_eq!(reconnected[model_at + 1], "opus");
     }
 
     #[test]

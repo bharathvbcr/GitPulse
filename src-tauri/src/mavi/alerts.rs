@@ -187,6 +187,7 @@ mod tests {
             },
             mode: "bypass".into(),
             model: None,
+            effort: None,
             phase,
             conversation_id: Some("b8617512-2b9a-48b7-9c4f-ec65e24e71fe".into()),
             pending,

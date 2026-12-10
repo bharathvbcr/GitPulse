@@ -45,6 +45,7 @@
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
+  import type { EffortLevel } from "../../terminal/agentDefaults";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -285,9 +286,18 @@
     pendingHandoff = { agent: nextAgent, model: nextModel };
   }
 
-  function confirmHandoff() {
+  async function confirmHandoff() {
     if (!pendingHandoff) return;
     const chosen = pendingHandoff;
+    if (chosen.agent === "claude" && record && isClaudeThread) {
+      try {
+        await maviStore.reconfigure(record.key, { model: chosen.model ?? null });
+        pendingHandoff = null;
+      } catch (e) {
+        toastStore.warning(e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
     const draft = record ? (maviStore.drafts[record.key] ?? "").trim() : "";
     composeId += 1;
     prefill = draft;
@@ -297,6 +307,11 @@
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
     composing = true;
+  }
+
+  async function reconfigureThread(next: { model: string | null; effort: EffortLevel | null }) {
+    if (!record) return;
+    await maviStore.reconfigure(record.key, next);
   }
 
   function mergeDraftAttachments(key: string, incoming: readonly MaviAttachmentDraft[], preSkipped = 0) {
@@ -451,6 +466,21 @@
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
   let running = $derived(!!summary && summary.phase !== "ended");
+  let isClaudeThread = $derived(!summary || summary.backend === "claude");
+  let reconfiguring = $derived(record ? !!maviStore.reconfiguring[record.key] : false);
+  let reconfigureBlockedReason = $derived.by(() => {
+    if (!record) return null;
+    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+      return "Wait for this turn to finish or stop it first before changing model or effort.";
+    }
+    if (summary && summary.background_tasks > 0) {
+      return "Wait for running background tasks to finish before changing model or effort.";
+    }
+    if (!record.conversationId && !summary?.conversation_id) {
+      return "Wait for the conversation to initialize before changing model or effort.";
+    }
+    return null;
+  });
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
@@ -618,6 +648,7 @@
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
             {#if thread?.model}<span>· {thread.model}</span>{/if}
+            {#if record.effort}<span>· {record.effort}</span>{/if}
             {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
           </div>
         </div>
@@ -793,6 +824,12 @@
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            model={record.model}
+            detectedModel={thread?.model ?? null}
+            effort={record.effort ?? null}
+            {reconfiguring}
+            {reconfigureBlockedReason}
+            onReconfigure={isClaudeThread ? reconfigureThread : undefined}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
