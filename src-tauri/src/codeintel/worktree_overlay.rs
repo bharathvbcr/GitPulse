@@ -26,14 +26,15 @@ use crate::engine::git_cli::{git_captured, validate_repo};
 use crate::engine::process::BoundedRun;
 use crate::ipc_error::CommandError;
 use devmap_query::WorktreeOverlay;
-use devmap_store::{IncrementalDigestEngine, Store};
+use devmap_store::{IncrementalDigestEngine, Store, StoredSymbol};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Marker written above `.git/info/exclude` entries when seeding a DevMap state directory.
 const DEVMAP_EXCLUDE_MARKER: &str =
@@ -47,6 +48,14 @@ pub const MAX_OVERLAY_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Maximum number of dirty/untracked paths inspected in one delta scan pass.
 pub const MAX_OVERLAY_DIRTY_FILES: usize = 10_000;
+
+/// Busy timeout for read-only batched SQLite symbol queries, matching `devmap_store::Store::BUSY_TIMEOUT`.
+const BATCH_SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum path parameters bound per chunked symbol query (`1 generation_id + 511 paths = 512`
+/// SQLite bind parameters, keeping queries well below `SQLITE_MAX_VARIABLE_NUMBER` even at
+/// [`MAX_OVERLAY_DIRTY_FILES`]).
+const BATCH_SYMBOL_CHUNK_SIZE: usize = 511;
 
 /// Verified metadata for a worktree opened over a canonical `StackedStore` lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1191,12 +1200,208 @@ fn file_scoped_symbol_id(rel_path: &str, sym: &str) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_BATCH_SQL_STATEMENT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_BATCH_FALLBACK_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_batch_symbol_counters() {
+    TEST_BATCH_SQL_STATEMENT_COUNT.with(|c| c.set(0));
+    TEST_BATCH_FALLBACK_CALL_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn batch_symbol_counters() -> (usize, usize) {
+    let sql = TEST_BATCH_SQL_STATEMENT_COUNT.with(std::cell::Cell::get);
+    let fallback = TEST_BATCH_FALLBACK_CALL_COUNT.with(std::cell::Cell::get);
+    (sql, fallback)
+}
+
+#[cfg(test)]
+fn record_batch_sql_statement() {
+    TEST_BATCH_SQL_STATEMENT_COUNT.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn record_batch_fallback_call() {
+    TEST_BATCH_FALLBACK_CALL_COUNT.with(|c| c.set(c.get() + 1));
+}
+
+/// Validates a stored symbol byte span identically to `devmap-store`'s `checked_span`.
+fn checked_stored_span(
+    path: &str,
+    name: &str,
+    start: i64,
+    end: i64,
+) -> Result<(usize, usize), rusqlite::Error> {
+    let corrupt = || {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Integer,
+            format!(
+                "stored span for symbol {name:?} in {path} is not a byte range: \
+                 span_start={start}, span_end={end}"
+            )
+            .into(),
+        )
+    };
+    if end < start {
+        return Err(corrupt());
+    }
+    let start = usize::try_from(start).map_err(|_| corrupt())?;
+    let end = usize::try_from(end).map_err(|_| corrupt())?;
+    Ok((start, end))
+}
+
+/// Loads latest-generation [`StoredSymbol`] rows for a batch of repository-relative `paths`.
+///
+/// For file-backed stores (`store.path().is_some()`), opens a strictly read-only SQLite
+/// connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`) with a 5-second busy timeout,
+/// pins one `DEFERRED` read snapshot, resolves the latest generation ID once, and queries
+/// deduplicated paths in chunks of at most [`BATCH_SYMBOL_CHUNK_SIZE`] (<= 512 bind parameters
+/// total per statement). This replaces `3 * D` per-file queries with `1 + ceil(D / 511)`
+/// without creating files or mutating WAL state (`Owner Stop #1`).
+///
+/// For in-memory stores (`store.path().is_none()`), falls back to `store.latest_symbols_for_file`
+/// per deduplicated path so in-memory unit tests continue to work identically.
+///
+/// Schema coupling: the five-table join below mirrors `devmap-store`'s
+/// `Store::latest_symbols_for_file` (`src-tauri/vendored/devmap-store/src/db/generation.rs:L972-L999`)
+/// and is pinned by `batch_latest_symbols_matches_store_latest_symbols_for_file_parity`.
+fn batch_latest_symbols_for_files(
+    store: &Store,
+    paths: &[String],
+) -> Result<HashMap<String, Vec<StoredSymbol>>, rusqlite::Error> {
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut seen = HashSet::with_capacity(paths.len());
+    let mut unique_paths: Vec<&str> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if seen.insert(p.as_str()) {
+            unique_paths.push(p.as_str());
+        }
+    }
+
+    let Some(db_path) = store.path() else {
+        let mut out = HashMap::new();
+        for path in unique_paths {
+            #[cfg(test)]
+            record_batch_fallback_call();
+            if let Some(page) = store.latest_symbols_for_file(path)? {
+                if !page.rows.is_empty() {
+                    out.insert(path.to_string(), page.rows);
+                }
+            }
+        }
+        return Ok(out);
+    };
+
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut conn = rusqlite::Connection::open_with_flags(db_path, flags)?;
+    conn.busy_timeout(BATCH_SQLITE_BUSY_TIMEOUT)?;
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    #[cfg(test)]
+    record_batch_sql_statement();
+    let generation: Option<u32> = tx
+        .query_row(
+            "SELECT id FROM generations ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(generation) = generation else {
+        return Ok(HashMap::new());
+    };
+
+    let mut out: HashMap<String, Vec<StoredSymbol>> = HashMap::new();
+    let gen_val = i64::from(generation);
+
+    for chunk in unique_paths.chunks(BATCH_SYMBOL_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, f.content_hash
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN file_payloads f ON f.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ? AND p.path IN ({placeholders})
+             ORDER BY p.path, n.span_start, n.ord_in_file"
+        );
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+        params.push(&gen_val);
+        for path in chunk {
+            params.push(path);
+        }
+
+        #[cfg(test)]
+        record_batch_sql_statement();
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+            let name: String = row.get(0)?;
+            let path: String = row.get(3)?;
+            let (span_start, span_end) =
+                checked_stored_span(&path, &name, row.get(4)?, row.get(5)?)?;
+            Ok(StoredSymbol {
+                name,
+                qualified_name: row.get(1)?,
+                kind: row.get(2)?,
+                path,
+                span_start,
+                span_end,
+                is_exported: row.get::<_, i64>(6)? != 0,
+                content_hash: row.get::<_, i64>(7)? as u64,
+            })
+        })?;
+        for row in rows {
+            let sym = row?;
+            out.entry(sym.path.clone()).or_default().push(sym);
+        }
+    }
+
+    Ok(out)
+}
+
 /// Replaces `StackedStore::overlay().dirty_nodes` (which carries ordinal delta file
 /// indices) with true CSR node IDs from `csr_reader`, and ensures file-scoped
-/// symbol tombstones are populated from `base_store.latest_symbols_for_file`.
+/// symbol tombstones are populated from `base_store` via [`batch_latest_symbols_for_files`].
 fn enrich_stacked_overlay_with_csr(
     overlay: &mut WorktreeOverlay,
     base_store: &Store,
+    csr_reader: Option<&devmap_store::CsrGraphReader>,
+) {
+    let mut all_paths: Vec<String> =
+        Vec::with_capacity(overlay.tombstoned_files.len() + overlay.modified_files.len());
+    all_paths.extend(
+        overlay
+            .tombstoned_files
+            .iter()
+            .filter_map(|p| p.to_str().map(str::to_owned)),
+    );
+    all_paths.extend(
+        overlay
+            .modified_files
+            .keys()
+            .filter_map(|p| p.to_str().map(str::to_owned)),
+    );
+    let symbols_by_path =
+        batch_latest_symbols_for_files(base_store, &all_paths).unwrap_or_default();
+    enrich_stacked_overlay_with_csr_symbols(overlay, &symbols_by_path, csr_reader);
+}
+
+fn enrich_stacked_overlay_with_csr_symbols(
+    overlay: &mut WorktreeOverlay,
+    symbols_by_path: &HashMap<String, Vec<StoredSymbol>>,
     csr_reader: Option<&devmap_store::CsrGraphReader>,
 ) {
     overlay.dirty_nodes = devmap_query::RoaringBitmap::new();
@@ -1216,14 +1421,12 @@ fn enrich_stacked_overlay_with_csr(
         .collect();
 
     for rel_path in &tombstoned_paths {
-        let rows = base_store
-            .latest_symbols_for_file(rel_path)
-            .ok()
-            .flatten()
-            .map(|p| p.rows)
-            .unwrap_or_default();
+        let rows = symbols_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(rows.len() * 2);
-        for row in &rows {
+        for row in rows {
             if !row.kind.eq_ignore_ascii_case("file") {
                 overlay.mark_symbol_tombstone(file_scoped_symbol_id(rel_path, &row.name), None);
                 overlay.mark_symbol_tombstone(
@@ -1244,12 +1447,10 @@ fn enrich_stacked_overlay_with_csr(
     }
 
     for rel_path in &modified_paths {
-        let rows = base_store
-            .latest_symbols_for_file(rel_path)
-            .ok()
-            .flatten()
-            .map(|p| p.rows)
-            .unwrap_or_default();
+        let rows = symbols_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(rows.len() * 2);
         let missing_tombstones: Vec<String> = if let Some(ext) =
             overlay.added_extractions.get(rel_path.as_str())
@@ -1261,7 +1462,7 @@ fn enrich_stacked_overlay_with_csr(
                 .map(|s| s.name.as_str())
                 .collect();
             let mut missing = Vec::new();
-            for row in &rows {
+            for row in rows {
                 if !row.kind.eq_ignore_ascii_case("file") && !live_names.contains(row.name.as_str())
                 {
                     missing.push(file_scoped_symbol_id(rel_path, &row.name));
@@ -1275,7 +1476,7 @@ fn enrich_stacked_overlay_with_csr(
         for tomb in missing_tombstones {
             overlay.mark_symbol_tombstone(tomb, None);
         }
-        for row in &rows {
+        for row in rows {
             qnames.push(row.name.clone());
             if row.qualified_name != row.name {
                 qnames.push(row.qualified_name.clone());
@@ -1581,22 +1782,26 @@ pub(super) fn verify_zero_copy_affected_tests_disjoint_from_deltas(
         return false;
     }
 
+    if modified_paths
+        .iter()
+        .any(|rel_path| cone_paths.contains(rel_path.as_str()))
+    {
+        return false;
+    }
+
+    let Ok(symbols_by_path) = batch_latest_symbols_for_files(anchor_store, &modified_paths) else {
+        return false;
+    };
+
     for rel_path in &modified_paths {
-        if cone_paths.contains(rel_path.as_str()) {
-            return false;
-        }
-        match anchor_store.latest_symbols_for_file(rel_path) {
-            Ok(Some(page)) => {
-                if page.rows.iter().any(|row| {
-                    cone_symbols.contains(row.name.as_str())
-                        || cone_symbols.contains(row.qualified_name.as_str())
-                        || cone_identifiers.contains(row.name.as_str())
-                }) {
-                    return false;
-                }
+        if let Some(rows) = symbols_by_path.get(rel_path.as_str()) {
+            if rows.iter().any(|row| {
+                cone_symbols.contains(row.name.as_str())
+                    || cone_symbols.contains(row.qualified_name.as_str())
+                    || cone_identifiers.contains(row.name.as_str())
+            }) {
+                return false;
             }
-            Ok(None) => {}
-            Err(_) => return false,
         }
         let lang = devmap_extract::detect_language(Path::new(rel_path));
         if devmap_extract::fallback::applies_to(lang) {
@@ -1841,14 +2046,22 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
     let mut dirty_nodes = devmap_query::RoaringBitmap::new();
     let mut skipped_large_files = 0usize;
 
+    let symbols_by_path = if deltas.is_empty() {
+        HashMap::new()
+    } else if let Some(store) = local_store.as_ref() {
+        let delta_paths: Vec<String> = deltas.iter().map(|(p, _)| p.clone()).collect();
+        batch_latest_symbols_for_files(store, &delta_paths).unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
     for (rel_path, kind) in deltas {
-        let indexed_rows = local_store
-            .as_ref()
-            .and_then(|s| s.latest_symbols_for_file(&rel_path).ok().flatten())
-            .map(|p| p.rows)
-            .unwrap_or_default();
+        let indexed_rows = symbols_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(indexed_rows.len() * 2);
-        for r in &indexed_rows {
+        for r in indexed_rows {
             qnames.push(r.name.clone());
             if r.qualified_name != r.name {
                 qnames.push(r.qualified_name.clone());
@@ -1862,7 +2075,7 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
         match kind {
             DeltaKind::Deleted => {
                 tombstoned_files += 1;
-                for row in &indexed_rows {
+                for row in indexed_rows {
                     if !row.kind.eq_ignore_ascii_case("file") {
                         tombstoned_symbols.insert(file_scoped_symbol_id(&rel_path, &row.name));
                         tombstoned_symbols
@@ -1876,7 +2089,7 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
                     Some(_) => modified_files += 1,
                     None if !full_path.exists() => {
                         tombstoned_files += 1;
-                        for row in &indexed_rows {
+                        for row in indexed_rows {
                             if !row.kind.eq_ignore_ascii_case("file") {
                                 tombstoned_symbols
                                     .insert(file_scoped_symbol_id(&rel_path, &row.name));
@@ -1981,20 +2194,6 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
         return Ok(DirtyNodeScan::default());
     };
 
-    let mut dirty = devmap_query::RoaringBitmap::new();
-    if let Some((ref base_store, _, ref stacked)) = stacked_open {
-        if stacked.delta_present() {
-            let mut ov = stacked.overlay().clone();
-            enrich_stacked_overlay_with_csr(&mut ov, base_store, Some(&csr_reader));
-            if ov.generation == csr_reader.generation() {
-                for nid in ov.dirty_nodes.to_vec() {
-                    dirty.insert(nid);
-                }
-            }
-        }
-    }
-
-    let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
     let base_head_sha = store
         .latest_generation_head_sha()
         .ok()
@@ -2006,18 +2205,58 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
         });
 
     let (deltas, truncated) = collect_worktree_deltas(&repo, base_head_sha.as_deref())?;
+
+    let mut stacked_overlay = stacked_open.as_ref().and_then(|(_, _, stacked)| {
+        if stacked.delta_present() {
+            Some(stacked.overlay().clone())
+        } else {
+            None
+        }
+    });
+
+    let mut all_paths: Vec<String> = Vec::with_capacity(
+        deltas.len()
+            + stacked_overlay
+                .as_ref()
+                .map_or(0, |ov| ov.tombstoned_files.len() + ov.modified_files.len()),
+    );
+    if let Some(ref ov) = stacked_overlay {
+        all_paths.extend(
+            ov.tombstoned_files
+                .iter()
+                .filter_map(|p| p.to_str().map(str::to_owned)),
+        );
+        all_paths.extend(
+            ov.modified_files
+                .keys()
+                .filter_map(|p| p.to_str().map(str::to_owned)),
+        );
+    }
+    all_paths.extend(deltas.iter().map(|(p, _)| p.clone()));
+
+    let symbols_by_path = batch_latest_symbols_for_files(store, &all_paths).unwrap_or_default();
+
+    let mut dirty = devmap_query::RoaringBitmap::new();
+    if let Some(ref mut ov) = stacked_overlay {
+        enrich_stacked_overlay_with_csr_symbols(ov, &symbols_by_path, Some(&csr_reader));
+        if ov.generation == csr_reader.generation() {
+            for nid in ov.dirty_nodes.to_vec() {
+                dirty.insert(nid);
+            }
+        }
+    }
+
+    let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
     for (rel_path, _kind) in deltas {
-        let indexed_symbols: Vec<String> = store
-            .latest_symbols_for_file(&rel_path)
-            .ok()
-            .flatten()
-            .map(|page| {
-                let mut names = Vec::with_capacity(page.rows.len() * 2);
-                for r in page.rows {
+        let indexed_symbols: Vec<String> = symbols_by_path
+            .get(rel_path.as_str())
+            .map(|rows| {
+                let mut names = Vec::with_capacity(rows.len() * 2);
+                for r in rows {
                     if r.qualified_name != r.name {
-                        names.push(r.qualified_name);
+                        names.push(r.qualified_name.clone());
                     }
-                    names.push(r.name);
+                    names.push(r.name.clone());
                 }
                 names
             })
@@ -3716,5 +3955,418 @@ mod tests {
             csr_err.message().contains("CSR") || csr_err.message().contains("sha256"),
             "unexpected CSR verification error: {csr_err:?}"
         );
+    }
+
+    /// Seeds a real file-backed git repo + DevMap SQLite store + CSR sidecar with `file_count`
+    /// Rust files (each declaring two symbols: one exported, one private), plus an older
+    /// superseded generation row so generation filtering is exercised.
+    fn seed_multi_file_repo_with_store(
+        file_count: usize,
+    ) -> (tempfile::TempDir, PathBuf, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        let mut rel_paths = Vec::with_capacity(file_count);
+        for i in 0..file_count {
+            let rel = format!("src/mod_{i:04}.rs");
+            let body = format!("pub fn exported_{i}() {{}}\nfn helper_{i}() {{}}\n");
+            fs::write(root.join(&rel), body).unwrap();
+            rel_paths.push(rel);
+        }
+        git(root, &["add", "."]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "seed multi-file repo",
+            ],
+        );
+
+        let canon = crate::engine::process::canonicalize_plain(root).unwrap();
+        let mut head_cmd = Command::new("git");
+        crate::test_support::pin_git(&mut head_cmd);
+        let head_out = head_cmd
+            .current_dir(&canon)
+            .args(["rev-parse", "HEAD"])
+            .output_locked()
+            .unwrap();
+        let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+        crate::test_support::trust_repo(&canon);
+        crate::devmap::ensure_state_dir_excluded(&canon);
+
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let db = devmap_query::paths::store_path(&canon);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = Store::open(&db).unwrap();
+        store.bind_repo_root(&canon).unwrap();
+        drop(store);
+
+        let root_str = canon.to_string_lossy().into_owned();
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        let tx = conn.transaction().unwrap();
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+
+        // Generation 1 (superseded) + Generation 2 (latest) to verify valid_from/valid_to filtering.
+        tx.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3),
+                    (2, 1.0, ?1, ?2, ?3)",
+            (
+                &head_sha,
+                format!(
+                    r#"{{"total_files":{file_count},"total_symbols":{},"total_edges":{file_count},"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}}"#,
+                    file_count * 2
+                ),
+                &root_str,
+            ),
+        )
+        .unwrap();
+        crate::test_support::stamp_current_resolver_epoch(&tx);
+
+        // Insert one superseded row for gen 1 only (valid_to = 2) that must NOT appear in gen 2.
+        let stale_payload_id = (file_count as i64) + 10_000;
+        let stale_file_id = (file_count as i64) + 10_000;
+        tx.execute(
+            "INSERT INTO paths (id, path) VALUES (?1, 'src/mod_0000.rs.stale')",
+            [stale_file_id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO file_payloads
+               (payload_id, file_id, content_hash, language,
+                parse_outcome_json, engine_json, extraction_json,
+                entry_wiring_json, grammar_version, analyzer_version)
+             VALUES (?1, ?2, 999, 'rust', '\"Clean\"', ?3, '{}', '[]', ?4, ?5)",
+            (
+                stale_payload_id,
+                stale_file_id,
+                &engine_json,
+                &grammar_ver,
+                &analyzer_ver,
+            ),
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+             VALUES (?1, ?2, 1, 2)",
+            (stale_file_id, stale_payload_id),
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO payload_nodes
+               (payload_id, ord_in_file, name, qualified_name, kind,
+                span_start, span_end, is_exported)
+             VALUES (?1, 0, 'stale_fn', 'src/mod_0000.rs.stale::stale_fn', 'Function', 0, 10, 1)",
+            [stale_payload_id],
+        )
+        .unwrap();
+
+        {
+            let mut ins_path = tx
+                .prepare("INSERT INTO paths (id, path) VALUES (?1, ?2)")
+                .unwrap();
+            let mut ins_payload = tx
+                .prepare(
+                    "INSERT INTO file_payloads
+                       (payload_id, file_id, content_hash, language,
+                        parse_outcome_json, engine_json, extraction_json,
+                        entry_wiring_json, grammar_version, analyzer_version)
+                     VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, '{}', '[]', ?4, ?5)",
+                )
+                .unwrap();
+            let mut ins_file_row = tx
+                .prepare(
+                    "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                     VALUES (?1, ?1, 2, NULL)",
+                )
+                .unwrap();
+            let mut ins_node = tx
+                .prepare(
+                    "INSERT INTO payload_nodes
+                       (payload_id, ord_in_file, name, qualified_name, kind,
+                        span_start, span_end, is_exported)
+                     VALUES (?1, ?2, ?3, ?4, 'Function', ?5, ?6, ?7)",
+                )
+                .unwrap();
+
+            for (idx, rel) in rel_paths.iter().enumerate() {
+                let id = (idx + 1) as i64;
+                let content_hash = (idx as i64 + 1) * 1_000_003;
+                ins_path.execute((id, rel.as_str())).unwrap();
+                ins_payload
+                    .execute((id, content_hash, &engine_json, &grammar_ver, &analyzer_ver))
+                    .unwrap();
+                ins_file_row.execute([id]).unwrap();
+
+                let exp_name = format!("exported_{idx}");
+                let exp_qname = format!("{rel}::{exp_name}");
+                let priv_name = format!("helper_{idx}");
+                let priv_qname = format!("{rel}::{priv_name}");
+                // Insert out-of-order span/ord to verify ORDER BY p.path, n.span_start, n.ord_in_file.
+                ins_node
+                    .execute((id, 1i64, &priv_name, &priv_qname, 26i64, 45i64, 0i64))
+                    .unwrap();
+                ins_node
+                    .execute((id, 0i64, &exp_name, &exp_qname, 0i64, 25i64, 1i64))
+                    .unwrap();
+            }
+
+            let mut ins_edge = tx
+                .prepare(
+                    "INSERT INTO edge_rows
+                       (edge_id, source_file_id, target_file_id,
+                        source_symbol, target_symbol, edge_kind, confidence,
+                        valid_from, valid_to)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'Calls', 0.95, 2, NULL)",
+                )
+                .unwrap();
+            for idx in 0..file_count {
+                let next_idx = (idx + 1) % file_count;
+                let src_id = (idx + 1) as i64;
+                let dst_id = (next_idx + 1) as i64;
+                let src_sym = format!("exported_{idx}");
+                let dst_sym = format!("exported_{next_idx}");
+                ins_edge
+                    .execute((idx as i64, src_id, dst_id, &src_sym, &dst_sym))
+                    .unwrap();
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO build_history
+               (generation_id, built_at, head_sha, files, symbols, edges,
+                dead_confident, dead_ambiguous, parse_failed, languages_covered,
+                build_ms, db_bytes)
+             VALUES (2, 1.0, ?1, ?2, ?3, ?4, 0, 0, 0, 1, NULL, 0)",
+            (
+                &head_sha,
+                file_count as i64,
+                (file_count * 2) as i64,
+                file_count as i64,
+            ),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+
+        // Materialize CSR sidecar for the seeded database.
+        let _csr = crate::codeintel::open_repo_csr_graph(canon.to_str().unwrap()).unwrap();
+
+        (dir, canon, rel_paths)
+    }
+
+    /// Schema-parity guard test against `devmap-store`'s `Store::latest_symbols_for_file`
+    /// (`src-tauri/vendored/devmap-store/src/db/generation.rs:L972-L999`).
+    ///
+    /// Because `batch_latest_symbols_for_files` queries `devmap-store`'s internal tables
+    /// (`generations`, `file_rows`, `payload_nodes`, `file_payloads`, `paths`) directly,
+    /// any upstream schema or row-mapping drift will break this test immediately.
+    #[test]
+    fn batch_latest_symbols_matches_store_latest_symbols_for_file_parity() {
+        let (_dir, canon, rel_paths) = seed_multi_file_repo_with_store(600);
+        let db = devmap_query::paths::store_path(&canon);
+        let store = Store::open_read_only(&db).unwrap();
+
+        // Include >512 unique paths, duplicates, missing paths, and a superseded gen-1 path.
+        let mut query_paths = rel_paths.clone();
+        query_paths.push(rel_paths[0].clone());
+        query_paths.push(rel_paths[599].clone());
+        query_paths.push("src/does_not_exist.rs".to_string());
+        query_paths.push("src/mod_0000.rs.stale".to_string());
+
+        let batched = batch_latest_symbols_for_files(&store, &query_paths).unwrap();
+
+        for path in &query_paths {
+            let expected = store
+                .latest_symbols_for_file(path)
+                .unwrap()
+                .map(|p| p.rows)
+                .unwrap_or_default();
+            let actual = batched.get(path).cloned().unwrap_or_default();
+            assert_eq!(
+                actual, expected,
+                "batched symbols diverged from Store::latest_symbols_for_file for {path}"
+            );
+        }
+
+        // Empty input short-circuits cleanly.
+        reset_batch_symbol_counters();
+        assert!(batch_latest_symbols_for_files(&store, &[])
+            .unwrap()
+            .is_empty());
+        assert_eq!(batch_symbol_counters(), (0, 0));
+
+        // Store with no generations returns an empty map cleanly.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_db = empty_dir.path().join("empty.sqlite");
+        let empty_store = Store::open(&empty_db).unwrap();
+        assert!(
+            batch_latest_symbols_for_files(&empty_store, &["src/a.rs".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+
+        // In-memory store (`store.path() == None`) falls back cleanly to `latest_symbols_for_file`.
+        let mem_store = Store::open_in_memory().unwrap();
+        assert!(mem_store.path().is_none());
+        reset_batch_symbol_counters();
+        let mem_res = batch_latest_symbols_for_files(
+            &mem_store,
+            &[
+                "src/a.rs".to_string(),
+                "src/a.rs".to_string(),
+                "src/b.rs".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(mem_res.is_empty());
+        assert_eq!(
+            batch_symbol_counters(),
+            (0, 2),
+            "in-memory store must deduplicate paths and fall back to Store::latest_symbols_for_file"
+        );
+
+        // Span validation parity: negative start or end < start must return Err.
+        assert!(checked_stored_span("src/a.rs", "sym", 10, 5).is_err());
+        assert!(checked_stored_span("src/a.rs", "sym", -1, 5).is_err());
+        assert_eq!(
+            checked_stored_span("src/a.rs", "sym", 5, 10).unwrap(),
+            (5, 10)
+        );
+    }
+
+    #[test]
+    fn batch_latest_symbols_query_count_regression_600_dirty_files() {
+        let (_dir, canon, rel_paths) = seed_multi_file_repo_with_store(600);
+        // Dirty all 600 tracked files on disk.
+        for (i, rel) in rel_paths.iter().enumerate() {
+            fs::write(
+                canon.join(rel),
+                format!("pub fn exported_{i}() {{ let _ = {i}; }}\nfn helper_{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let canon_str = canon.to_str().unwrap();
+
+        // 1. Read-only dirty node scan (radar path).
+        reset_batch_symbol_counters();
+        let scan = compute_worktree_dirty_nodes_readonly(canon_str, None).unwrap();
+        let (sql_stmts, fallback_calls) = batch_symbol_counters();
+        assert!(
+            sql_stmts <= 3,
+            "expected at most 3 SQLite statements (1 gen lookup + 2 chunks) for 600 dirty files, got {sql_stmts}"
+        );
+        assert_eq!(
+            sql_stmts, 3,
+            "expected 1 generation lookup + 2 chunk queries"
+        );
+        assert_eq!(
+            fallback_calls, 0,
+            "file-backed store must not use per-file fallback"
+        );
+        assert!(
+            scan.dirty_nodes.len() >= 600,
+            "expected dirty CSR nodes for all 600 dirty files, got {}",
+            scan.dirty_nodes.len()
+        );
+
+        // 2. Non-stacked worktree overlay sync.
+        reset_batch_symbol_counters();
+        let report = sync_worktree_overlay(canon_str).unwrap();
+        let (sync_sql_stmts, sync_fallback) = batch_symbol_counters();
+        assert!(
+            sync_sql_stmts <= 3,
+            "expected at most 3 SQLite statements for sync_worktree_overlay on 600 dirty files, got {sync_sql_stmts}"
+        );
+        assert_eq!(sync_sql_stmts, 3);
+        assert_eq!(sync_fallback, 0);
+        assert_eq!(report.modified_files, 600);
+        assert!(report.dirty_nodes >= 600);
+    }
+
+    #[test]
+    fn batch_latest_symbols_propagates_corrupt_span_error() {
+        let (_dir, canon, _) = seed_multi_file_repo_with_store(2);
+        let db = devmap_query::paths::store_path(&canon);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE payload_nodes SET span_start = 50, span_end = 10 WHERE payload_id = 1 AND ord_in_file = 0",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open_read_only(&db).unwrap();
+        let err = batch_latest_symbols_for_files(&store, &["src/mod_0000.rs".to_string()]);
+        assert!(
+            err.is_err(),
+            "corrupt span (span_end < span_start) must fail closed with Err"
+        );
+    }
+
+    #[test]
+    #[ignore = "performance benchmark: run with --ignored --nocapture"]
+    fn bench_multi_file_dirty_nodes_before_and_after() {
+        for &count in &[100usize, 500, 2000] {
+            let (_dir, canon, rel_paths) = seed_multi_file_repo_with_store(count);
+            for (i, rel) in rel_paths.iter().enumerate() {
+                fs::write(
+                    canon.join(rel),
+                    format!("pub fn exported_{i}() {{ let _ = {i}; }}\nfn helper_{i}() {{}}\n"),
+                )
+                .unwrap();
+            }
+            let db = devmap_query::paths::store_path(&canon);
+            let store = Store::open_read_only(&db).unwrap();
+            let canon_str = canon.to_str().unwrap();
+
+            // Baseline: per-file Store::latest_symbols_for_file loop (old behavior).
+            let t0 = Instant::now();
+            let mut baseline_total_rows = 0usize;
+            for rel in &rel_paths {
+                if let Some(page) = store.latest_symbols_for_file(rel).unwrap() {
+                    baseline_total_rows += page.rows.len();
+                }
+            }
+            let baseline_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            // Post-fix: batched SQLite symbol helper.
+            reset_batch_symbol_counters();
+            let t1 = Instant::now();
+            let batched = batch_latest_symbols_for_files(&store, &rel_paths).unwrap();
+            let batched_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            let (batch_stmts, _) = batch_symbol_counters();
+            let batched_total_rows: usize = batched.values().map(Vec::len).sum();
+            assert_eq!(batched_total_rows, baseline_total_rows);
+
+            // End-to-end compute_worktree_dirty_nodes_readonly & sync_worktree_overlay.
+            let t2 = Instant::now();
+            let scan = compute_worktree_dirty_nodes_readonly(canon_str, None).unwrap();
+            let dirty_nodes_ms = t2.elapsed().as_secs_f64() * 1000.0;
+            assert!(scan.dirty_nodes.len() >= count);
+
+            let t3 = Instant::now();
+            let report = sync_worktree_overlay(canon_str).unwrap();
+            let sync_ms = t3.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(report.modified_files, count);
+
+            eprintln!(
+                "dirty_files={count:4} | baseline_per_file={baseline_ms:8.2}ms ({} stmts) | batched={batched_ms:6.2}ms ({batch_stmts} stmts, {:.1}x faster) | dirty_nodes_e2e={dirty_nodes_ms:7.2}ms | sync_overlay_e2e={sync_ms:7.2}ms",
+                count * 3,
+                baseline_ms / batched_ms.max(0.001)
+            );
+        }
     }
 }
