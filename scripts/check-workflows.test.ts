@@ -284,6 +284,44 @@ describe("check:workflows", () => {
     expect(coverage).toMatch(/toolchain:\s*nightly-\d{4}-\d{2}-\d{2}/);
   });
 
+  it("instruments waylode-worktree, waylode-gate-proxy, and waylode-vt with --branch and never disables floors with --rust-lines 0", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    for (const manifest of [
+      "crates/waylode-worktree/Cargo.toml",
+      "crates/waylode-gate-proxy/Cargo.toml",
+      "src-tauri/crates/waylode-vt/Cargo.toml",
+    ]) {
+      expect(coverage, `coverage.yml missing ${manifest}`).toContain(manifest);
+    }
+    const lcovLines = coverage
+      .split("\n")
+      .filter((line) => line.includes("cargo llvm-cov") && line.includes("--lcov"));
+    expect(lcovLines.length).toBeGreaterThanOrEqual(3);
+    for (const line of lcovLines) {
+      expect(line).toContain("--branch");
+      expect(line).toContain("--test-threads=1");
+      expect(line).not.toContain("--no-run");
+    }
+    const summaryLines = coverage
+      .split("\n")
+      .filter((line) => line.includes("cargo llvm-cov") && line.includes("--summary-only"));
+    expect(summaryLines.length).toBeGreaterThanOrEqual(3);
+    for (const line of summaryLines) {
+      expect(line).toContain("--branch");
+      expect(line).toContain("--no-run");
+    }
+    expect(coverage).toContain("name: Companion Crate Coverage (${{ matrix.crate }})");
+    expect(coverage).toMatch(/crate:\s*\[waylode-gate-proxy,\s*waylode-vt\]/);
+    for (const artifact of ["rust-lcov", "worktree-lcov", "gate-proxy-lcov", "vt-lcov"]) {
+      expect(coverage, `coverage.yml missing artifact ${artifact}`).toContain(artifact);
+    }
+    expect(coverage).not.toMatch(/--rust-lines(?:=|\s+)0(?:\.0+)?(?:\s|$)/);
+    expect(coverage).not.toContain("--allow-zero-floor");
+  });
+
   // The release gate refuses a commit unless this job is green on its push run, so a
   // limit the job can overrun is a limit nothing can release through. Measured on
   // 15 runs on 2026-12-03/04 that reached the Rust step: 8 finished green in 77-89

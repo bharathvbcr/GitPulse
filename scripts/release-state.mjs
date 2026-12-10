@@ -75,6 +75,8 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
   ]),
   "coverage.yml": Object.freeze([
     "Generate Code Coverage Reports",
+    "Companion Crate Coverage (waylode-gate-proxy)",
+    "Companion Crate Coverage (waylode-vt)",
   ]),
 });
 
