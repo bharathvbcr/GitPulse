@@ -658,6 +658,13 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
     case "task_summary":
       state.activity = str(line.detail);
       break;
+    case "status": {
+      const status = str(line.status);
+      if (status === "requesting") state.activity = "Requesting…";
+      else if (status === "compacting") state.activity = "Compacting context…";
+      else if (line.status === null) state.activity = null;
+      break;
+    }
     case "post_turn_summary": {
       const summary: TurnSummary = {
         category: str(line.status_category) ?? "",

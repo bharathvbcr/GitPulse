@@ -981,3 +981,20 @@ describe("control_request permission_suggestions", () => {
   });
 });
 
+describe("system/status", () => {
+  it("maps system/status requesting, compacting, and null into state.activity", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "requesting" }));
+    expect(state.activity).toBe("Requesting…");
+
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "compacting" }));
+    expect(state.activity).toBe("Compacting context…");
+
+    // Unknown status leaves existing activity intact.
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "custom_phase" }));
+    expect(state.activity).toBe("Compacting context…");
+
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: null }));
+    expect(state.activity).toBeNull();
+  });
+});
