@@ -125,6 +125,8 @@ pub fn semantic_snapshots(
     let resp = budget_take(out, req.token_budget, snapshot_tokens);
     let hidden = total.saturating_sub(resp.shown);
     Response {
+        index_state: resp.index_state,
+        recovery_action: resp.recovery_action,
         source_freshness: crate::model::SourceFreshness::unverified(
             "whole-tree source freshness was not checked for this answer",
         ),

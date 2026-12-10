@@ -180,36 +180,36 @@ impl std::error::Error for FtsDamage {
 /// Carried inside `rusqlite::Error::ToSqlConversionFailure` so existing
 /// `Result` signatures stay one type, but callers can downcast instead of
 /// matching substrings of the Display text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnsupportedSchema {
     pub found: i32,
     pub expected: i32,
+    pub index_state: crate::IndexState,
+    pub recovery_action: crate::RecoveryAction,
     message: String,
 }
 
 impl UnsupportedSchema {
     fn new(store: &str, found: i32) -> Self {
         let expected = CURRENT_SCHEMA_VERSION;
-        let remedy = if found > expected {
-            "this devmap binary is older than the store; rebuild it with \
-             `cargo build --release -p devmap-cli` or set DEVMAP_BINARY to a newer build"
-                .to_string()
+        let recovery_action = if found > expected {
+            crate::RecoveryAction::upgrade_devmap(found, expected)
         } else if (1..=PYTHON_INDEX_SCHEMA_VERSION).contains(&found) {
-            format!(
-                "this is the Python engine's database (`.devcouncil/codeintel/index.sqlite`, \
-                 schema {PYTHON_INDEX_SCHEMA_VERSION}), not a devmap store, and this kernel \
-                 cannot convert it — point `--db` at `devmap.sqlite`"
-            )
+            crate::RecoveryAction::replace_legacy_python_store(found)
         } else {
-            "run `devmap build` to migrate the store".to_string()
+            crate::RecoveryAction::migrate_store(found, expected)
         };
+        let message = format!(
+            "devmap store {store}: schema version {found} is not supported by this binary \
+             (schema {expected}); {}",
+            recovery_action.summary
+        );
         Self {
             found,
             expected,
-            message: format!(
-                "devmap store {store}: schema version {found} is not supported by this binary \
-                 (schema {expected}); {remedy}"
-            ),
+            index_state: crate::IndexState::SchemaMismatch,
+            recovery_action,
+            message,
         }
     }
 }

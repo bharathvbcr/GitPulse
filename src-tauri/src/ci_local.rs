@@ -1270,6 +1270,8 @@ pub fn plan_ci_with_affected(repo_root: &Path, seeds: &[String]) -> CiPlan {
             repo_root,
             seeds,
             &crate::codeintel::CodeintelAffectedTests {
+                index_state: crate::codeintel::IndexState::Degraded,
+                recovery_action: None,
                 available: false,
                 reason: Some("no seeds provided".into()),
                 targets: Vec::new(),

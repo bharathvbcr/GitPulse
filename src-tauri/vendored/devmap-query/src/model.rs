@@ -54,6 +54,8 @@ pub struct Neighbors {
     pub callees: Response<ResolvedEdge>,
 }
 
+pub use devmap_store::{IndexError, IndexState, RecoveryAction};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolutionAvailability {
     Available,
@@ -174,6 +176,13 @@ impl SourceFreshness {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response<T> {
+    /// Machine-readable health state of the index backing this answer.
+    #[serde(default)]
+    pub index_state: IndexState,
+    /// Structured recovery action when `index_state` is not `Ready`; omitted
+    /// from JSON on healthy `Ready` answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     /// Last verified whole-tree freshness for the generation behind this
     /// answer, or an explicit unverified reason. Never infer freshness from an
     /// empty result or from `walk_incomplete` being absent.
@@ -809,6 +818,10 @@ pub struct LiteralSite {
 /// never loaded.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiteralReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub query: String,
     pub exact: bool,
     pub items: Vec<LiteralSite>,
@@ -981,6 +994,10 @@ pub struct SkeletonSymbol {
 /// File signatures without bodies, budgeted like every other query envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkeletonReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub file: String,
     pub presence: SkeletonPresence,
     pub items: Vec<SkeletonSymbol>,

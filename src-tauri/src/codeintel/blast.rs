@@ -361,7 +361,7 @@ pub fn blast_report(
         Err(reason) => {
             return refused(
                 since_trimmed.or(at_trimmed).unwrap_or_default(),
-                reason.into_message(),
+                reason.message,
             );
         }
     };

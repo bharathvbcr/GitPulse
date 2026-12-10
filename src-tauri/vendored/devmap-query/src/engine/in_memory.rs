@@ -34,6 +34,8 @@ impl<'a> QueryEngine<'a> {
     pub fn search(&self, req: Request<String>) -> Response<SymbolHit> {
         if req.query.trim().is_empty() {
             return Response {
+                index_state: crate::model::IndexState::Ready,
+                recovery_action: None,
                 source_freshness: crate::model::SourceFreshness::unverified(
                     "whole-tree source freshness was not checked for this answer",
                 ),
