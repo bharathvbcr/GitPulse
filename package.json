@@ -30,6 +30,8 @@
   "type": "module",
   "packageManager": "bun@1.4.2",
   "scripts": {
+    "prepare": "node scripts/install-git-hooks.mjs",
+    "hooks:install": "node scripts/install-git-hooks.mjs",
     "dev": "node scripts/vite-dev.mjs",
     "build": "vite build",
     "preview": "vite preview",
