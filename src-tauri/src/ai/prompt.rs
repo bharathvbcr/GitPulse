@@ -4,6 +4,9 @@
 //! server: what gets sent, how a diff too large for the window is cut down,
 //! and how a reply is read back into a commit message.
 
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
 /// Roughly how many characters a token is worth for budgeting purposes.
 ///
 /// Deliberately conservative: under-filling the window costs a little context,
@@ -386,6 +389,529 @@ pub fn session_summary_user(digest: &str) -> String {
         "Coding-agent session digest:\n\n```\n{}\n```\n\nWrite the session summary.",
         digest
     )
+}
+
+/// Severity level for a structured AI pre-review finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreReviewSeverity {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+impl PreReviewSeverity {
+    fn from_loose_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "critical" | "blocker" | "sev0" | "p0" => Self::Critical,
+            "high" | "error" | "major" | "sev1" | "p1" => Self::High,
+            "medium" | "warn" | "warning" | "moderate" | "sev2" | "p2" => Self::Medium,
+            _ => Self::Low,
+        }
+    }
+}
+
+/// How tightly a finding is anchored to the scanned diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreReviewAnchorStatus {
+    /// Anchored to a verified file path and valid hunk line number.
+    Line,
+    /// File path exists in the diff, but the line number was missing or outside all hunks.
+    File,
+    /// File path was not present in the diff; preserved as a general finding.
+    Unanchored,
+}
+
+/// One structured finding returned by an AI pre-review pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreReviewFinding {
+    pub id: String,
+    pub file_path: String,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub side: String,
+    pub severity: PreReviewSeverity,
+    pub category: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+    pub anchor_status: PreReviewAnchorStatus,
+}
+
+/// Result of parsing the model's visible text into structured findings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreReviewParseOutcome {
+    pub findings: Vec<PreReviewFinding>,
+    pub parse_warning: Option<String>,
+}
+
+/// System prompt for structured diff pre-review.
+pub fn pre_review_system() -> String {
+    String::from(
+        "You are a senior code reviewer performing an automated pre-review pass on a unified Git diff.\n\
+         Rules:\n\
+         - Reply with ONLY a valid JSON object of the form {\"findings\": [...]}. No prose, no markdown fences, no commentary outside JSON.\n\
+         - Focus on real bugs, regressions, security issues, data races, error-handling gaps, and risky edge cases visible in the diff. Skip style nits.\n\
+         - If there are no issues worth flagging, reply with {\"findings\": []}.\n\
+         - Every item in \"findings\" MUST have these fields:\n\
+           - \"file_path\": string matching the exact relative path in the diff (without leading a/ or b/)\n\
+           - \"start_line\": positive integer line number present in the diff hunk (or null for a file-level issue)\n\
+           - \"end_line\": positive integer >= start_line (or null)\n\
+           - \"side\": \"new\" for added/context lines, \"old\" for removed lines, or \"ctx\" for unchanged context\n\
+           - \"severity\": one of \"critical\", \"high\", \"medium\", \"low\"\n\
+           - \"category\": short tag such as \"bug\", \"regression\", \"security\", \"error-handling\", \"performance\", or \"correctness\"\n\
+           - \"title\": concise one-line headline (<= 90 chars)\n\
+           - \"body\": concrete explanation of why this is a risk and what fails\n\
+           - \"suggestion\": optional concrete fix or code snippet (string or null)\n\
+         - Describe only what the diff shows. Never invent files, symbols, or line numbers not present in the diff.",
+    )
+}
+
+/// User turn carrying the budgeted unified diff for pre-review.
+pub fn pre_review_user(diff: &str) -> String {
+    format!(
+        "Unified diff to pre-review:\n```diff\n{}\n```\n\n\
+         Return the JSON object {{\"findings\": [...]}}.",
+        diff
+    )
+}
+
+/// Returns the file paths omitted when `budget_diff` truncates `diff` to `max_bytes`.
+pub fn omitted_diff_file_names(diff: &str, max_bytes: usize) -> Vec<String> {
+    if diff.len() <= max_bytes {
+        return Vec::new();
+    }
+    let mut kept_len = 0usize;
+    let mut stopped = false;
+    let mut omitted = Vec::new();
+    for line in diff.split_inclusive('\n') {
+        let starts_file = line.starts_with("diff --git ");
+        if !stopped && kept_len + line.len() > max_bytes {
+            stopped = true;
+        }
+        if stopped {
+            if starts_file {
+                if let Some(path) = parse_git_diff_header_path(line) {
+                    omitted.push(path);
+                }
+            }
+            continue;
+        }
+        kept_len += line.len();
+    }
+    omitted
+}
+
+fn normalize_diff_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let stripped = trimmed
+        .strip_prefix("a/")
+        .or_else(|| trimmed.strip_prefix("b/"))
+        .or_else(|| trimmed.strip_prefix("./"))
+        .unwrap_or(trimmed);
+    stripped.replace('\\', "/")
+}
+
+fn parse_git_diff_header_path(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("diff --git ")?.trim();
+    // Standard form: `a/path/to/file b/path/to/file`
+    if let Some((_, b_side)) = rest.rsplit_once(" b/") {
+        return Some(normalize_diff_path(b_side));
+    }
+    let last = rest.split_whitespace().last()?;
+    Some(normalize_diff_path(last))
+}
+
+fn normalize_side(raw: Option<&str>) -> String {
+    match raw.unwrap_or("new").trim().to_ascii_lowercase().as_str() {
+        "old" | "left" | "del" | "deleted" | "removed" => "old".to_string(),
+        "ctx" | "context" => "ctx".to_string(),
+        _ => "new".to_string(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPreReviewEnvelope {
+    findings: Vec<RawPreReviewFinding>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPreReviewFinding {
+    #[serde(default)]
+    file_path: String,
+    #[serde(default)]
+    start_line: Option<u32>,
+    #[serde(default)]
+    end_line: Option<u32>,
+    #[serde(default)]
+    side: Option<String>,
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    suggestion: Option<String>,
+}
+
+/// Extracts a JSON object or array slice from a model reply that may contain
+/// think tags, markdown code fences, or brief surrounding prose.
+fn extract_json_payload(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip outer markdown fence if present.
+    if let Some(after_open) = trimmed.strip_prefix("```") {
+        let after_lang = after_open
+            .find('\n')
+            .map(|i| &after_open[i + 1..])
+            .unwrap_or(after_open);
+        if let Some(end) = after_lang.rfind("```") {
+            let inner = after_lang[..end].trim();
+            if !inner.is_empty() {
+                return Some(inner);
+            }
+        }
+    }
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        return Some(trimmed);
+    }
+    // Fall back to locating the outermost `{ ... }` or `[ ... ]` block.
+    let first_obj = trimmed.find('{');
+    let first_arr = trimmed.find('[');
+    match (first_obj, first_arr) {
+        (Some(o), Some(a)) if o <= a => {
+            let last = trimmed.rfind('}')?;
+            (last > o).then(|| trimmed[o..=last].trim())
+        }
+        (Some(o), None) => {
+            let last = trimmed.rfind('}')?;
+            (last > o).then(|| trimmed[o..=last].trim())
+        }
+        (_, Some(a)) => {
+            let last = trimmed.rfind(']')?;
+            (last > a).then(|| trimmed[a..=last].trim())
+        }
+        (None, None) => None,
+    }
+}
+
+/// Strictly parses model output into typed `PreReviewFinding` records.
+///
+/// Malformed JSON or prose falls back gracefully with an empty findings list
+/// and a user-visible warning rather than failing the request.
+pub fn parse_pre_review_findings(raw: &str) -> PreReviewParseOutcome {
+    let cleaned = strip_think_tags(raw);
+    let Some(json_slice) = extract_json_payload(&cleaned) else {
+        return PreReviewParseOutcome {
+            findings: Vec::new(),
+            parse_warning: Some(
+                "The model did not return structured JSON findings; no findings could be parsed."
+                    .to_string(),
+            ),
+        };
+    };
+
+    let raw_items: Vec<RawPreReviewFinding> =
+        if let Ok(env) = serde_json::from_str::<RawPreReviewEnvelope>(json_slice) {
+            env.findings
+        } else if let Ok(list) = serde_json::from_str::<Vec<RawPreReviewFinding>>(json_slice) {
+            list
+        } else {
+            return PreReviewParseOutcome {
+            findings: Vec::new(),
+            parse_warning: Some(
+                "The model returned malformed JSON for pre-review findings; falling back safely."
+                    .to_string(),
+            ),
+        };
+        };
+
+    let mut findings = Vec::with_capacity(raw_items.len());
+    for (idx, item) in raw_items.into_iter().enumerate() {
+        let title = item.title.trim().to_string();
+        let body = item.body.trim().to_string();
+        if title.is_empty() && body.is_empty() {
+            continue;
+        }
+        let start_line = item.start_line.filter(|&n| n > 0);
+        let end_line = match (start_line, item.end_line.filter(|&n| n > 0)) {
+            (Some(s), Some(e)) => Some(e.max(s)),
+            (Some(s), None) => Some(s),
+            (None, _) => None,
+        };
+        let suggestion = item
+            .suggestion
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let category = {
+            let c = item.category.trim();
+            if c.is_empty() {
+                "review".to_string()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        };
+        let file_path = normalize_diff_path(&item.file_path);
+        let anchor_status = if file_path.is_empty() {
+            PreReviewAnchorStatus::Unanchored
+        } else if start_line.is_some() {
+            PreReviewAnchorStatus::Line
+        } else {
+            PreReviewAnchorStatus::File
+        };
+        let final_title = if title.is_empty() {
+            body.lines()
+                .next()
+                .unwrap_or("Pre-review finding")
+                .to_string()
+        } else {
+            title
+        };
+        let final_body = if body.is_empty() {
+            final_title.clone()
+        } else {
+            body
+        };
+        findings.push(PreReviewFinding {
+            id: format!("pre-review-{idx}"),
+            file_path,
+            start_line,
+            end_line,
+            side: normalize_side(item.side.as_deref()),
+            severity: PreReviewSeverity::from_loose_str(&item.severity),
+            category,
+            title: final_title,
+            body: final_body,
+            suggestion,
+            anchor_status,
+        });
+    }
+
+    PreReviewParseOutcome {
+        findings,
+        parse_warning: None,
+    }
+}
+
+#[derive(Debug, Default)]
+struct FileHunkLines {
+    old_lines: HashSet<u32>,
+    new_lines: HashSet<u32>,
+}
+
+fn parse_hunk_start(token: &str) -> Option<u32> {
+    let stripped = token
+        .strip_prefix('-')
+        .or_else(|| token.strip_prefix('+'))?;
+    let start_str = stripped.split(',').next()?;
+    start_str.parse::<u32>().ok()
+}
+
+fn parse_unified_diff_hunk_lines(diff: &str) -> HashMap<String, FileHunkLines> {
+    let mut files: HashMap<String, FileHunkLines> = HashMap::new();
+    let mut current_file: Option<String> = None;
+    let mut old_line: u32 = 0;
+    let mut new_line: u32 = 0;
+    let mut in_hunk = false;
+
+    for raw_line in diff.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            current_file = parse_git_diff_header_path(line);
+            if let Some(ref path) = current_file {
+                files.entry(path.clone()).or_default();
+            }
+            continue;
+        }
+        if let Some(plus_path) = line.strip_prefix("+++ ") {
+            if plus_path.trim() != "/dev/null" {
+                let path = normalize_diff_path(plus_path);
+                if !path.is_empty() {
+                    files.entry(path.clone()).or_default();
+                    current_file = Some(path);
+                }
+            }
+            continue;
+        }
+        if let Some(minus_path) = line.strip_prefix("--- ") {
+            if current_file.is_none() && minus_path.trim() != "/dev/null" {
+                let path = normalize_diff_path(minus_path);
+                if !path.is_empty() {
+                    files.entry(path.clone()).or_default();
+                    current_file = Some(path);
+                }
+            }
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                if let (Some(o), Some(n)) = (parse_hunk_start(parts[1]), parse_hunk_start(parts[2]))
+                {
+                    old_line = o;
+                    new_line = n;
+                    in_hunk = true;
+                }
+            }
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let Some(ref path) = current_file else {
+            continue;
+        };
+        let entry = files.entry(path.clone()).or_default();
+        if line.starts_with('+') && !line.starts_with("+++") {
+            entry.new_lines.insert(new_line);
+            new_line = new_line.saturating_add(1);
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            entry.old_lines.insert(old_line);
+            old_line = old_line.saturating_add(1);
+        } else if line.starts_with(' ') || line.is_empty() {
+            entry.old_lines.insert(old_line);
+            entry.new_lines.insert(new_line);
+            old_line = old_line.saturating_add(1);
+            new_line = new_line.saturating_add(1);
+        } else if line.starts_with('\\') {
+            // "\ No newline at end of file" — does not advance line numbers.
+        } else {
+            in_hunk = false;
+        }
+    }
+
+    files
+}
+
+fn resolve_diff_file_path<'a>(
+    candidate: &str,
+    files: &'a HashMap<String, FileHunkLines>,
+) -> Option<&'a String> {
+    if candidate.is_empty() {
+        return None;
+    }
+    if let Some((k, _)) = files.get_key_value(candidate) {
+        return Some(k);
+    }
+    // Unique suffix match (e.g. model wrote `assist.rs` instead of `src-tauri/src/commands/assist.rs`).
+    let suffix = format!("/{candidate}");
+    let mut matches = files.keys().filter(|k| k.ends_with(&suffix));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+/// Validates every parsed finding against the unified diff's actual files and
+/// hunk line numbers.
+///
+/// Unknown file paths are downgraded to `PreReviewAnchorStatus::Unanchored`,
+/// and out-of-range line numbers are downgraded to `PreReviewAnchorStatus::File`
+/// instead of dropping the finding or failing the request. Returns the
+/// severity-sorted findings and the count of downgraded anchors.
+pub fn validate_pre_review_findings(
+    findings: Vec<PreReviewFinding>,
+    diff: &str,
+) -> (Vec<PreReviewFinding>, usize) {
+    let file_map = parse_unified_diff_hunk_lines(diff);
+    let mut downgraded = 0usize;
+    let mut out = Vec::with_capacity(findings.len());
+
+    for mut finding in findings {
+        let Some(canonical_path) = resolve_diff_file_path(&finding.file_path, &file_map).cloned()
+        else {
+            if finding.anchor_status != PreReviewAnchorStatus::Unanchored {
+                downgraded += 1;
+            }
+            finding.anchor_status = PreReviewAnchorStatus::Unanchored;
+            finding.start_line = None;
+            finding.end_line = None;
+            out.push(finding);
+            continue;
+        };
+
+        finding.file_path = canonical_path.clone();
+        let hunk_lines = &file_map[&canonical_path];
+
+        match finding.start_line {
+            Some(start) if start > 0 => {
+                let primary_set = if finding.side == "old" {
+                    &hunk_lines.old_lines
+                } else {
+                    &hunk_lines.new_lines
+                };
+                let alt_set = if finding.side == "old" {
+                    &hunk_lines.new_lines
+                } else {
+                    &hunk_lines.old_lines
+                };
+
+                if primary_set.contains(&start) {
+                    finding.anchor_status = PreReviewAnchorStatus::Line;
+                    let end = finding.end_line.unwrap_or(start).max(start);
+                    finding.end_line = Some(if primary_set.contains(&end) {
+                        end
+                    } else {
+                        start
+                    });
+                } else if alt_set.contains(&start) {
+                    // Auto-correct side when the line number exists on the opposite side of the hunk.
+                    finding.side = if finding.side == "old" {
+                        "new".to_string()
+                    } else {
+                        "old".to_string()
+                    };
+                    finding.anchor_status = PreReviewAnchorStatus::Line;
+                    let end = finding.end_line.unwrap_or(start).max(start);
+                    finding.end_line = Some(if alt_set.contains(&end) { end } else { start });
+                } else {
+                    downgraded += 1;
+                    finding.anchor_status = PreReviewAnchorStatus::File;
+                    finding.start_line = None;
+                    finding.end_line = None;
+                }
+            }
+            _ => {
+                if finding.anchor_status == PreReviewAnchorStatus::Line {
+                    downgraded += 1;
+                }
+                finding.anchor_status = PreReviewAnchorStatus::File;
+                finding.start_line = None;
+                finding.end_line = None;
+            }
+        }
+        out.push(finding);
+    }
+
+    out.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| {
+                a.start_line
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.start_line.unwrap_or(u32::MAX))
+            })
+    });
+
+    // Re-assign stable sequential ids after sorting.
+    for (idx, finding) in out.iter_mut().enumerate() {
+        finding.id = format!("pre-review-{idx}");
+    }
+
+    (out, downgraded)
 }
 
 /// Reads a model reply back into a commit message.
@@ -830,5 +1356,128 @@ mod tests {
         let user = session_summary_user("DIGEST BODY");
         assert!(user.contains("```\nDIGEST BODY\n```"));
         assert!(user.ends_with("Write the session summary."));
+    }
+
+    #[test]
+    fn pre_review_prompts_require_strict_json_and_grounding() {
+        let system = pre_review_system();
+        assert!(system.contains("{\"findings\": [...]}"));
+        assert!(system.contains("file_path"));
+        assert!(system.contains("start_line"));
+        assert!(system.contains("Never invent files"));
+
+        let user = pre_review_user("diff --git a/a.rs b/a.rs\n");
+        assert!(user.contains("```diff\ndiff --git a/a.rs b/a.rs\n\n```"));
+    }
+
+    #[test]
+    fn parse_pre_review_findings_handles_clean_fenced_and_think_wrapped_json() {
+        let raw = "<think>let me check this diff</think>\n```json\n{\n  \"findings\": [\n    {\n      \"file_path\": \"b/src/main.rs\",\n      \"start_line\": 12,\n      \"end_line\": 14,\n      \"side\": \"new\",\n      \"severity\": \"CRITICAL\",\n      \"category\": \"bug\",\n      \"title\": \"Null dereference\",\n      \"body\": \"Pointer may be null.\",\n      \"suggestion\": \"Check before dereferencing.\"\n    }\n  ]\n}\n```";
+        let outcome = parse_pre_review_findings(raw);
+        assert!(outcome.parse_warning.is_none());
+        assert_eq!(outcome.findings.len(), 1);
+        let f = &outcome.findings[0];
+        assert_eq!(f.file_path, "src/main.rs");
+        assert_eq!(f.start_line, Some(12));
+        assert_eq!(f.end_line, Some(14));
+        assert_eq!(f.side, "new");
+        assert_eq!(f.severity, PreReviewSeverity::Critical);
+        assert_eq!(f.anchor_status, PreReviewAnchorStatus::Line);
+        assert_eq!(f.suggestion.as_deref(), Some("Check before dereferencing."));
+    }
+
+    #[test]
+    fn parse_pre_review_findings_falls_back_gracefully_on_malformed_json() {
+        let outcome = parse_pre_review_findings("Sure! Here are my thoughts: looks mostly fine.");
+        assert!(outcome.findings.is_empty());
+        assert!(outcome.parse_warning.is_some());
+
+        let broken = parse_pre_review_findings("{\"findings\": [{\"title\": ");
+        assert!(broken.findings.is_empty());
+        assert!(broken.parse_warning.is_some());
+    }
+
+    #[test]
+    fn validate_pre_review_findings_anchors_valid_lines_and_downgrades_invalid_ones() {
+        let diff = "\
+diff --git a/src/router.rs b/src/router.rs
+--- a/src/router.rs
++++ b/src/router.rs
+@@ -10,3 +10,5 @@ fn route() {
+ let a = 1;
+-let old_val = 2;
++let new_val = 3;
++let another = 4;
++let third = 5;
+ let end = 6;
+";
+        let raw = r#"{
+            "findings": [
+                {
+                    "file_path": "router.rs",
+                    "start_line": 12,
+                    "end_line": 13,
+                    "side": "new",
+                    "severity": "medium",
+                    "category": "bug",
+                    "title": "Valid added line via suffix match",
+                    "body": "Anchored cleanly."
+                },
+                {
+                    "file_path": "src/router.rs",
+                    "start_line": 999,
+                    "end_line": 999,
+                    "side": "new",
+                    "severity": "critical",
+                    "category": "regression",
+                    "title": "Out of range line",
+                    "body": "Should downgrade to file-level."
+                },
+                {
+                    "file_path": "src/nonexistent.rs",
+                    "start_line": 5,
+                    "end_line": 5,
+                    "side": "new",
+                    "severity": "high",
+                    "category": "security",
+                    "title": "Unknown file",
+                    "body": "Should downgrade to unanchored."
+                }
+            ]
+        }"#;
+
+        let parsed = parse_pre_review_findings(raw);
+        let (validated, downgraded) = validate_pre_review_findings(parsed.findings, diff);
+        assert_eq!(downgraded, 2);
+        assert_eq!(validated.len(), 3);
+
+        // Sorted by severity: critical -> high -> medium.
+        assert_eq!(validated[0].severity, PreReviewSeverity::Critical);
+        assert_eq!(validated[0].file_path, "src/router.rs");
+        assert_eq!(validated[0].anchor_status, PreReviewAnchorStatus::File);
+        assert_eq!(validated[0].start_line, None);
+
+        assert_eq!(validated[1].severity, PreReviewSeverity::High);
+        assert_eq!(
+            validated[1].anchor_status,
+            PreReviewAnchorStatus::Unanchored
+        );
+        assert_eq!(validated[1].start_line, None);
+
+        assert_eq!(validated[2].severity, PreReviewSeverity::Medium);
+        assert_eq!(validated[2].file_path, "src/router.rs");
+        assert_eq!(validated[2].anchor_status, PreReviewAnchorStatus::Line);
+        assert_eq!(validated[2].start_line, Some(12));
+        assert_eq!(validated[2].end_line, Some(13));
+    }
+
+    #[test]
+    fn omitted_diff_file_names_lists_files_dropped_by_budget() {
+        let diff = format!(
+            "diff --git a/one.rs b/one.rs\n{}\ndiff --git a/two.rs b/two.rs\n+hello\n",
+            "+a\n".repeat(40)
+        );
+        let omitted = omitted_diff_file_names(&diff, 60);
+        assert_eq!(omitted, vec!["two.rs".to_string()]);
     }
 }
