@@ -1,32 +1,73 @@
-import { StyleSheet, Text, View } from "react-native";
+import { useEffect, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { SubagentSummary } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
 
-export function SubagentTree({ subagents }: { subagents: readonly SubagentSummary[] }) {
+export interface SubagentTreeProps {
+  readonly subagents: readonly SubagentSummary[];
+  /**
+   * When true, collapses the subagent list into a one-line summary toggle
+   * suitable for dense Inbox cards. Defaults to false (fully expanded).
+   */
+  readonly compact?: boolean;
+}
+
+export function SubagentTree({ subagents, compact = false }: SubagentTreeProps) {
+  const [expanded, setExpanded] = useState(false);
+  const parentKey = subagents[0]?.parent_session_id ?? "";
+
+  // Reset local collapse state when FlashList recycles the cell for a different session.
+  useEffect(() => {
+    setExpanded(false);
+  }, [parentKey]);
+
   if (subagents.length === 0) {
     return null;
   }
 
+  const workingCount = subagents.filter((s) => s.status === "working").length;
+  const summaryLabel = `${subagents.length} ${subagents.length === 1 ? "sub-agent" : "sub-agents"}${
+    workingCount > 0 ? ` • ${workingCount} working` : ""
+  }`;
+
+  const showRows = !compact || expanded;
+
   return (
     <View style={styles.container}>
-      <Text style={styles.heading}>
-        Active Swarm / Sub-Agents ({subagents.length})
-      </Text>
-      {subagents.map((sub) => (
-        <View key={sub.agent_id} style={styles.row}>
-          <View style={styles.branchLine} />
-          <View style={styles.body}>
-            <View style={styles.titleRow}>
-              <Text style={styles.name}>{sub.label ?? sub.agent_id}</Text>
-              <Text style={styles.status}>{sub.status.toUpperCase()}</Text>
+      {compact ? (
+        <Pressable
+          style={styles.compactToggle}
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          onPress={(event) => {
+            event.stopPropagation?.();
+            setExpanded((prev) => !prev);
+          }}
+        >
+          <Text style={styles.compactSummary}>{summaryLabel}</Text>
+          <Text style={styles.chevron}>{expanded ? "▴" : "▾"}</Text>
+        </Pressable>
+      ) : (
+        <Text style={styles.heading}>
+          Active Swarm / Sub-Agents ({subagents.length})
+        </Text>
+      )}
+      {showRows &&
+        subagents.map((sub) => (
+          <View key={sub.agent_id} style={styles.row}>
+            <View style={styles.branchLine} />
+            <View style={styles.body}>
+              <View style={styles.titleRow}>
+                <Text style={styles.name}>{sub.label ?? sub.agent_id}</Text>
+                <Text style={styles.status}>{sub.status.toUpperCase()}</Text>
+              </View>
+              <Text style={styles.meta}>
+                {sub.kind} • {sub.agent_id}
+                {sub.attention_observed === false ? " • attention unobserved" : ""}
+              </Text>
             </View>
-            <Text style={styles.meta}>
-              {sub.kind} • {sub.agent_id}
-              {sub.attention_observed === false ? " • attention unobserved" : ""}
-            </Text>
           </View>
-        </View>
-      ))}
+        ))}
     </View>
   );
 }
@@ -45,6 +86,21 @@ const styles = StyleSheet.create({
     marginBottom: spacing.xs,
     textTransform: "uppercase",
     letterSpacing: 0.4,
+  },
+  compactToggle: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingVertical: 2,
+  },
+  compactSummary: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: colors.textMuted,
+  },
+  chevron: {
+    fontSize: 13,
+    color: colors.textMuted,
   },
   row: {
     flexDirection: "row",

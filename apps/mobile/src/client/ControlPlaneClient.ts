@@ -457,20 +457,48 @@ export class ControlPlaneClient {
         const filtered = this.state.openTickets.filter(
           (t) => t.ticket_id !== event.ticket.ticket_id,
         );
+        const ticketId = event.ticket.ticket_id;
+        const ticketSessionId = event.ticket.session_id;
+        const nextSessions = this.state.sessions.map((session) => {
+          const matchesSession =
+            session.session_key === ticketSessionId ||
+            (session.provider_session_id !== undefined &&
+              session.provider_session_id === ticketSessionId);
+          if (!matchesSession || session.pending_approval_ids.includes(ticketId)) {
+            return session;
+          }
+          return {
+            ...session,
+            pending_approval_ids: [...session.pending_approval_ids, ticketId],
+          };
+        });
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
           openTickets: [event.ticket, ...filtered],
+          sessions: nextSessions,
         });
         break;
       }
 
       case "approval_resolved": {
         const remaining = this.state.openTickets.filter((t) => t.ticket_id !== event.ticket_id);
+        const nextSessions = this.state.sessions.map((session) => {
+          if (!session.pending_approval_ids.includes(event.ticket_id)) {
+            return session;
+          }
+          return {
+            ...session,
+            pending_approval_ids: session.pending_approval_ids.filter(
+              (id) => id !== event.ticket_id,
+            ),
+          };
+        });
         this.setState({
           hostEpoch: event.host_epoch ?? this.state.hostEpoch,
           lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
           openTickets: remaining,
+          sessions: nextSessions,
         });
         if (event.outcome === "not_applied") {
           this.pushBanner({
