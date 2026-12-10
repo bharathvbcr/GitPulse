@@ -211,12 +211,22 @@ pub fn save_tracker_token(
 // Linear GraphQL Client & Parser
 // ---------------------------------------------------------------------------
 
+/// Paginated tracker import response returned by Linear and Jira commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerImportPage {
+    pub items: Vec<WorkbenchImportedTask>,
+    pub total_count: Option<u64>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+}
+
 /// Fetches issues from Linear's GraphQL API (`https://api.linear.app/graphql`) filtered by
-/// optional team key (e.g. `ENG`).
+/// optional team key (e.g. `ENG`) and optional cursor.
 pub fn fetch_linear_issues(
     team_key: Option<&str>,
     limit: usize,
-) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
+    cursor: Option<&str>,
+) -> Result<TrackerImportPage, CommandError> {
     let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"], true)
         .ok_or_else(|| {
             CommandError::from(
@@ -224,22 +234,49 @@ pub fn fetch_linear_issues(
             )
         })?;
     let url = validate_https_api_base(LINEAR_API_URL)?;
-    let cap = limit.clamp(1, 50);
+    let cap = limit.clamp(1, 100);
+    let after = cursor.map(str::trim).filter(|c| !c.is_empty());
 
     let (query, variables) = if let Some(team) = team_key.map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(after_cursor) = after {
+            (
+                "query WaylodeLinearIssues($team: String!, $first: Int!, $after: String) { \
+                   issues(first: $first, after: $after, filter: { team: { key: { eq: $team } } }) { \
+                     pageInfo { hasNextPage endCursor } \
+                     nodes { id identifier title description priorityLabel url updatedAt \
+                       state { name type } assignee { name } labels { nodes { name } } } \
+                   } \
+                 }",
+                serde_json::json!({ "team": team, "first": cap, "after": after_cursor }),
+            )
+        } else {
+            (
+                "query WaylodeLinearIssues($team: String!, $first: Int!) { \
+                   issues(first: $first, filter: { team: { key: { eq: $team } } }) { \
+                     pageInfo { hasNextPage endCursor } \
+                     nodes { id identifier title description priorityLabel url updatedAt \
+                       state { name type } assignee { name } labels { nodes { name } } } \
+                   } \
+                 }",
+                serde_json::json!({ "team": team, "first": cap }),
+            )
+        }
+    } else if let Some(after_cursor) = after {
         (
-            "query WaylodeLinearIssues($team: String!, $first: Int!) { \
-               issues(first: $first, filter: { team: { key: { eq: $team } } }) { \
+            "query WaylodeLinearIssues($first: Int!, $after: String) { \
+               issues(first: $first, after: $after) { \
+                 pageInfo { hasNextPage endCursor } \
                  nodes { id identifier title description priorityLabel url updatedAt \
                    state { name type } assignee { name } labels { nodes { name } } } \
                } \
              }",
-            serde_json::json!({ "team": team, "first": cap }),
+            serde_json::json!({ "first": cap, "after": after_cursor }),
         )
     } else {
         (
             "query WaylodeLinearIssues($first: Int!) { \
                issues(first: $first) { \
+                 pageInfo { hasNextPage endCursor } \
                  nodes { id identifier title description priorityLabel url updatedAt \
                    state { name type } assignee { name } labels { nodes { name } } } \
                } \
@@ -257,11 +294,22 @@ pub fn fetch_linear_issues(
             resp.status
         )));
     }
-    let issues = parse_linear_issues_response(&resp.body)?;
-    Ok(issues
+    let (issues, has_more, next_cursor) = parse_linear_issues_page(&resp.body)?;
+    let items: Vec<WorkbenchImportedTask> = issues
         .iter()
         .map(map_tracker_issue_to_workbench_task)
-        .collect())
+        .collect();
+    let total_count = if after.is_none() && !has_more {
+        Some(items.len() as u64)
+    } else {
+        None
+    };
+    Ok(TrackerImportPage {
+        items,
+        total_count,
+        has_more,
+        next_cursor,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -284,9 +332,19 @@ struct LinearData {
 }
 
 #[derive(Debug, Deserialize)]
+struct LinearPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct LinearIssueConnection {
     #[serde(default)]
     nodes: Vec<LinearIssueNode>,
+    #[serde(rename = "pageInfo", default)]
+    page_info: Option<LinearPageInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -330,8 +388,11 @@ struct LinearIssueNode {
     labels: Option<LinearLabels>,
 }
 
-/// Parses a Linear GraphQL `issues` response into normalized [`TrackerIssue`] entries.
-pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, CommandError> {
+/// Parses a Linear GraphQL `issues` response into normalized [`TrackerIssue`] entries
+/// plus `(has_more, next_cursor)`.
+pub fn parse_linear_issues_page(
+    bytes: &[u8],
+) -> Result<(Vec<TrackerIssue>, bool, Option<String>), CommandError> {
     let parsed: LinearGraphQlResp = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Linear GraphQL response: {e}")))?;
     if !parsed.errors.is_empty() {
@@ -341,8 +402,19 @@ pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, C
             joined.join("; ")
         )));
     }
-    let nodes = parsed.data.map(|d| d.issues.nodes).unwrap_or_default();
-    Ok(nodes
+    let (nodes, page_info) = parsed
+        .data
+        .map(|d| (d.issues.nodes, d.issues.page_info))
+        .unwrap_or_default();
+    let has_more = page_info.as_ref().is_some_and(|p| p.has_next_page);
+    let next_cursor = if has_more {
+        page_info
+            .and_then(|p| p.end_cursor)
+            .filter(|c| !c.trim().is_empty())
+    } else {
+        None
+    };
+    let issues = nodes
         .into_iter()
         .map(|n| {
             let status_raw = n
@@ -373,14 +445,21 @@ pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, C
                 updated_at: n.updated_at,
             }
         })
-        .collect())
+        .collect();
+    Ok((issues, has_more, next_cursor))
+}
+
+/// Parses a Linear GraphQL `issues` response into normalized [`TrackerIssue`] entries.
+pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, CommandError> {
+    Ok(parse_linear_issues_page(bytes)?.0)
 }
 
 // ---------------------------------------------------------------------------
 // Jira REST v3 Client & Parser
 // ---------------------------------------------------------------------------
 
-/// Fetches issues from Jira Cloud REST v3 (`/rest/api/3/search/jql`) with SSRF validation.
+/// Fetches issues from Jira Cloud REST v3 (`/rest/api/3/search/jql`) with SSRF validation
+/// and optional `nextPageToken` cursor pagination.
 ///
 /// Ambient `JIRA_API_TOKEN` fallback is restricted to hosts explicitly listed in
 /// `WAYLODE_JIRA_HOSTS`; host-scoped OS Keychain entries remain active for any exact host.
@@ -389,8 +468,9 @@ pub fn fetch_jira_issues(
     jql: &str,
     email: Option<&str>,
     limit: usize,
-) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
-    fetch_jira_issues_with_env_fallback(site_base_url, jql, email, limit, false)
+    cursor: Option<&str>,
+) -> Result<TrackerImportPage, CommandError> {
+    fetch_jira_issues_with_env_fallback(site_base_url, jql, email, limit, cursor, false)
 }
 
 /// Internal Jira fetch helper allowing callers with a saved, explicitly consented
@@ -402,8 +482,9 @@ pub(crate) fn fetch_jira_issues_with_env_fallback(
     jql: &str,
     email: Option<&str>,
     limit: usize,
+    cursor: Option<&str>,
     allow_env_fallback_override: bool,
-) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
+) -> Result<TrackerImportPage, CommandError> {
     let base = validate_https_api_base(site_base_url)?;
     let host = normalize_forge_host(base.host_str().unwrap_or("jira"));
     let allow_env_fallback =
@@ -422,7 +503,8 @@ pub(crate) fn fetch_jira_issues_with_env_fallback(
 
     let mut search_url = base.clone();
     search_url.set_path("/rest/api/3/search/jql");
-    let cap = limit.clamp(1, 50);
+    let cap = limit.clamp(1, 100);
+    let page_token = cursor.map(str::trim).filter(|c| !c.is_empty());
 
     let auth_header = if let Some(addr) = email.map(str::trim).filter(|e| !e.is_empty()) {
         let encoded =
@@ -435,11 +517,14 @@ pub(crate) fn fetch_jira_issues_with_env_fallback(
         format!("Bearer {}", token.as_str())
     };
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "jql": jql,
         "maxResults": cap,
         "fields": ["summary", "description", "status", "priority", "labels", "assignee", "updated"]
     });
+    if let Some(tok) = page_token {
+        payload["nextPageToken"] = serde_json::Value::String(tok.to_string());
+    }
     let headers = [("Authorization", auth_header.as_str(), true)];
     let resp = forge_http_request(Method::POST, search_url, &headers, Some(&payload))?;
     if !(200..300).contains(&resp.status) {
@@ -448,17 +533,37 @@ pub(crate) fn fetch_jira_issues_with_env_fallback(
             resp.status
         )));
     }
-    let issues = parse_jira_search_response(&resp.body, base.as_str().trim_end_matches('/'))?;
-    Ok(issues
+    let (issues, total_count, has_more, next_cursor) =
+        parse_jira_search_page(&resp.body, base.as_str().trim_end_matches('/'))?;
+    let items: Vec<WorkbenchImportedTask> = issues
         .iter()
         .map(map_tracker_issue_to_workbench_task)
-        .collect())
+        .collect();
+    let resolved_total = total_count.or_else(|| {
+        if page_token.is_none() && !has_more {
+            Some(items.len() as u64)
+        } else {
+            None
+        }
+    });
+    Ok(TrackerImportPage {
+        items,
+        total_count: resolved_total,
+        has_more,
+        next_cursor,
+    })
 }
 
 #[derive(Debug, Deserialize)]
 struct JiraSearchResp {
     #[serde(default)]
     issues: Vec<JiraIssueRaw>,
+    #[serde(rename = "nextPageToken", default)]
+    next_page_token: Option<String>,
+    #[serde(rename = "isLast", default)]
+    is_last: Option<bool>,
+    #[serde(default)]
+    total: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -494,15 +599,22 @@ struct JiraIssueRaw {
     fields: JiraFields,
 }
 
-/// Parses a Jira REST v3 search response (including Atlassian Document Format descriptions).
-pub fn parse_jira_search_response(
+/// Parses a Jira REST v3 search response into `(issues, total_count, has_more, next_cursor)`.
+pub fn parse_jira_search_page(
     bytes: &[u8],
     site_base_url: &str,
-) -> Result<Vec<TrackerIssue>, CommandError> {
+) -> Result<(Vec<TrackerIssue>, Option<u64>, bool, Option<String>), CommandError> {
     let parsed: JiraSearchResp = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Jira REST v3 JSON: {e}")))?;
     let base = site_base_url.trim_end_matches('/');
-    Ok(parsed
+    let next_cursor = parsed
+        .next_page_token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let has_more = next_cursor.is_some() && parsed.is_last != Some(true);
+    let next_cursor = if has_more { next_cursor } else { None };
+    let total_count = parsed.total;
+    let issues = parsed
         .issues
         .into_iter()
         .map(|issue| {
@@ -535,7 +647,16 @@ pub fn parse_jira_search_response(
                 updated_at: issue.fields.updated,
             }
         })
-        .collect())
+        .collect();
+    Ok((issues, total_count, has_more, next_cursor))
+}
+
+/// Parses a Jira REST v3 search response (including Atlassian Document Format descriptions).
+pub fn parse_jira_search_response(
+    bytes: &[u8],
+    site_base_url: &str,
+) -> Result<Vec<TrackerIssue>, CommandError> {
+    Ok(parse_jira_search_page(bytes, site_base_url)?.0)
 }
 
 /// Extracts readable plain text from Jira's Atlassian Document Format (ADF) JSON tree
@@ -678,7 +799,7 @@ mod tests {
             super::super::test_env::ScopedEnvVar::set("JIRA_API_TOKEN", "jira-canary-inert-0000");
 
         let jira_err =
-            fetch_jira_issues("https://jira.untrusted.invalid", "project = TEST", None, 1)
+            fetch_jira_issues("https://jira.untrusted.invalid", "project = TEST", None, 1, None)
                 .expect_err("must reject untrusted host")
                 .into_message();
         assert!(
@@ -722,5 +843,54 @@ mod tests {
             "valid_token_123"
         )
         .is_err());
+    }
+
+    #[test]
+    fn parses_linear_and_jira_cursor_pagination_metadata() {
+        let linear_json = br#"{
+            "data": {
+                "issues": {
+                    "pageInfo": { "hasNextPage": true, "endCursor": "lin-cur-2" },
+                    "nodes": [{
+                        "id": "lin-1",
+                        "identifier": "ENG-10",
+                        "title": "Cursor test",
+                        "description": "",
+                        "priority": 2,
+                        "url": "https://linear.app/acme/issue/ENG-10",
+                        "updatedAt": "2026-04-01T00:00:00Z",
+                        "state": { "name": "Todo", "type": "unstarted" },
+                        "labels": { "nodes": [] }
+                    }]
+                }
+            }
+        }"#;
+        let (lin_issues, lin_has_more, lin_cursor) = parse_linear_issues_page(linear_json).unwrap();
+        assert_eq!(lin_issues.len(), 1);
+        assert!(lin_has_more);
+        assert_eq!(lin_cursor.as_deref(), Some("lin-cur-2"));
+
+        let jira_json = br#"{
+            "total": 91,
+            "isLast": false,
+            "nextPageToken": "jira-tok-2",
+            "issues": [{
+                "id": "2001",
+                "key": "WAY-90",
+                "fields": {
+                    "summary": "Jira cursor test",
+                    "status": { "name": "Open" },
+                    "priority": { "name": "Medium" },
+                    "labels": [],
+                    "updated": "2026-04-01T00:00:00Z"
+                }
+            }]
+        }"#;
+        let (jira_issues, jira_total, jira_has_more, jira_cursor) =
+            parse_jira_search_page(jira_json, "https://acme.atlassian.net").unwrap();
+        assert_eq!(jira_issues.len(), 1);
+        assert_eq!(jira_total, Some(91));
+        assert!(jira_has_more);
+        assert_eq!(jira_cursor.as_deref(), Some("jira-tok-2"));
     }
 }

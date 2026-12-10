@@ -46,6 +46,9 @@
   let trackerToken = $state("");
   let savingToken = $state(false);
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
+  let trackerTotalCount = $state<number | null>(null);
+  let trackerHasMore = $state(false);
+  let trackerNextCursor = $state<string | null>(null);
   let selectedIds = $state<Set<string>>(new Set());
   let existingRevisions = $state<Record<string, number>>({});
   let wasOpen = false;
@@ -121,7 +124,7 @@
     }
   }
 
-  async function handleFetchTrackerIssues() {
+  async function handleFetchTrackerIssues(append = false) {
     if (trackerKind === "jira" && !jiraBaseUrl.trim()) {
       error = "Enter your Jira site URL (e.g. https://your-org.atlassian.net) before fetching issues.";
       return;
@@ -130,22 +133,45 @@
     error = null;
     notice = null;
     try {
-      const items =
+      const cursor = append ? trackerNextCursor : null;
+      const page =
         trackerKind === "linear"
-          ? await importLinearIssues(linearTeamKey || null, fetchLimit)
+          ? await importLinearIssues(linearTeamKey || null, fetchLimit, cursor)
           : await importJiraIssues({
               siteBaseUrl: jiraBaseUrl,
               jql: jiraJql,
               email: jiraEmail || null,
               limit: fetchLimit,
+              cursor,
             });
-      fetchedTasks = items;
-      selectedIds = new Set(items.map((item) => item.id));
-      existingRevisions = await lookupExistingTaskRevisions(
-        items.map((item) => item.id),
+      if (append) {
+        const seen = new Set(fetchedTasks.map((item) => item.id));
+        const merged = [...fetchedTasks];
+        const nextSelected = new Set(selectedIds);
+        for (const item of page.items) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            merged.push(item);
+            nextSelected.add(item.id);
+          }
+        }
+        fetchedTasks = merged;
+        selectedIds = nextSelected;
+      } else {
+        fetchedTasks = page.items;
+        selectedIds = new Set(page.items.map((item) => item.id));
+      }
+      const pageRevisions = await lookupExistingTaskRevisions(
+        page.items.map((item) => item.id),
         getTask,
       );
-      notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
+      existingRevisions = append ? { ...existingRevisions, ...pageRevisions } : pageRevisions;
+      trackerTotalCount = page.total_count ?? trackerTotalCount;
+      trackerHasMore = page.has_more;
+      trackerNextCursor = page.next_cursor ?? null;
+      const totalSuffix =
+        typeof trackerTotalCount === "number" ? ` of ${trackerTotalCount}` : "";
+      notice = `Loaded ${fetchedTasks.length}${totalSuffix} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -346,7 +372,9 @@
         {#if fetchedTasks.length > 0}
           <div class="flex flex-col gap-2" data-testid="tracker-results">
             <div class="flex items-center justify-between gap-2">
-              <span class="text-meta text-textMuted">{selectedIds.size} of {fetchedTasks.length} selected</span>
+              <span class="text-meta text-textMuted">
+                {selectedIds.size} of {fetchedTasks.length}{typeof trackerTotalCount === "number" ? ` (${trackerTotalCount} remote)` : ""} selected
+              </span>
               <button
                 type="button"
                 class="gp-btn"
@@ -386,6 +414,26 @@
                 </li>
               {/each}
             </ul>
+            {#if trackerHasMore && trackerNextCursor}
+              <div class="flex justify-center pt-1">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  disabled={busy}
+                  onclick={() => void handleFetchTrackerIssues(true)}
+                  data-testid="tracker-load-more-btn"
+                >
+                  {#if busy}<LoaderCircle size={11} class="animate-spin" />{/if}
+                  <span>
+                    Load more{typeof trackerTotalCount === "number" && trackerTotalCount > fetchedTasks.length
+                      ? ` (${trackerTotalCount - fetchedTasks.length} remaining)`
+                      : ""}
+                  </span>
+                </button>
+              </div>
+            {/if}
           </div>
         {/if}
       </div>

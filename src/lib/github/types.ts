@@ -76,6 +76,9 @@ export interface GitHubRunsReport {
   repo: string;
   runs: WorkflowRunInfo[];
   truncated: boolean;
+  total_count?: number | null;
+  has_more?: boolean;
+  next_cursor?: string | null;
   error: string | null;
   /**
    * Runs that finished red (`outcome: "failed"`) since the previous look at
@@ -102,7 +105,55 @@ export interface WorkflowsReport {
   cli_present: boolean;
   workflows: WorkflowInfo[];
   truncated: boolean;
+  total_count?: number | null;
+  has_more?: boolean;
+  next_cursor?: string | null;
   error: string | null;
+}
+
+/** One cursor-paginated page of open pull requests (`cmd_github_prs_page`). */
+export interface PullRequestsPage {
+  items: PullRequestInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
+}
+
+/** One cursor-paginated page of open issues (`cmd_github_issues_page`). */
+export interface IssuesPage {
+  items: IssueInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
+}
+
+/** One cursor-paginated page of releases (`cmd_github_releases_page`). */
+export interface ReleasesPage {
+  items: ReleaseInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
+}
+
+/** One cursor-paginated page of GitHub Actions workflows (`cmd_github_workflows_page`). */
+export interface WorkflowsPage {
+  items: WorkflowInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
+}
+
+/** One cursor-paginated page of workflow runs (`cmd_github_runs_page`). */
+export interface WorkflowRunsPage {
+  items: WorkflowRunInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
 }
 
 /** One executed (or skipped) step of a local CI run. */
@@ -175,12 +226,18 @@ export interface GitHubContextBase {
   workflow_runs: WorkflowRunInfo[];
   releases: ReleaseInfo[];
   releases_truncated?: boolean;
+  releases_total_count?: number | null;
+  releases_has_more?: boolean;
+  releases_next_cursor?: string | null;
   releases_error?: string | null;
   error?: string | null;
   /** Set when the workflow-run listing could not run or be parsed. */
   runs_error?: string | null;
   /** True when more workflow runs exist than the display cap kept. */
   runs_truncated?: boolean;
+  runs_total_count?: number | null;
+  runs_has_more?: boolean;
+  runs_next_cursor?: string | null;
   /**
    * Section-level degradations that did not fail the whole context (e.g. a
    * PR-listing parse failure). Empty while everything fetched cleanly.
@@ -345,11 +402,17 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  prs_total_count?: number | null;
+  prs_has_more?: boolean;
+  prs_next_cursor?: string | null;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
+  issues_total_count?: number | null;
+  issues_has_more?: boolean;
+  issues_next_cursor?: string | null;
   issues_error?: string | null;
 }
 
@@ -367,9 +430,15 @@ export interface RemoteContext extends GitHubContextBase {
   html_url: string;
   pull_requests: PullRequestInfo[];
   prs_truncated?: boolean;
+  prs_total_count?: number | null;
+  prs_has_more?: boolean;
+  prs_next_cursor?: string | null;
   prs_error?: string | null;
   issues: IssueInfo[];
   issues_truncated: boolean;
+  issues_total_count?: number | null;
+  issues_has_more?: boolean;
+  issues_next_cursor?: string | null;
   issues_error?: string | null;
   pipelines: ForgePipelineRun[];
   pipelines_truncated: boolean;

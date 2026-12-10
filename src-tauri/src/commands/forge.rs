@@ -41,9 +41,94 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         repo: String::new(),
         runs: Vec::new(),
         truncated: false,
+        total_count: None,
+        has_more: false,
+        next_cursor: None,
         error: Some(e),
         went_red: Vec::new(),
     })
+}
+
+/// Fetch one page of open GitHub pull requests via GraphQL cursor pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_prs_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::PullRequestsPage, IpcError> {
+    off_thread(move || crate::github::load_prs_page(&repo_path, cursor.as_deref(), page_size)).await
+}
+
+/// Fetch one page of open GitHub issues via GraphQL cursor pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_issues_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::IssuesPage, IpcError> {
+    off_thread(move || crate::github::load_issues_page(&repo_path, cursor.as_deref(), page_size))
+        .await
+}
+
+/// Fetch one page of GitHub releases via GraphQL cursor pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_releases_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::ReleasesPage, IpcError> {
+    off_thread(move || crate::github::load_releases_page(&repo_path, cursor.as_deref(), page_size))
+        .await
+}
+
+/// Fetch one page of GitHub Actions workflows via REST pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_workflows_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::actions::WorkflowsPage, IpcError> {
+    off_thread(move || {
+        crate::github::actions::load_workflows_page(&repo_path, cursor.as_deref(), page_size)
+    })
+    .await
+}
+
+/// Fetch one page of GitHub Actions workflow runs via REST pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_runs_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::WorkflowRunsPage, IpcError> {
+    off_thread(move || crate::github::load_runs_page(&repo_path, cursor.as_deref(), page_size))
+        .await
+}
+
+/// Fetch one page of open Dependabot alerts via REST cursor pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_dependabot_alerts_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::DependabotAlertsPage, IpcError> {
+    off_thread(move || {
+        crate::github::load_dependabot_alerts_page(&repo_path, cursor.as_deref(), page_size)
+    })
+    .await
+}
+
+/// Fetch one page of open GitHub code scanning alerts via REST pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_code_scanning_alerts_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::CodeScanningAlertsPage, IpcError> {
+    off_thread(move || {
+        crate::github::load_code_scanning_alerts_page(&repo_path, cursor.as_deref(), page_size)
+    })
+    .await
 }
 
 /// Open Dependabot alerts for the Health view, via `gh api`. Like

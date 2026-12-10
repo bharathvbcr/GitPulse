@@ -66,7 +66,17 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    PullRequestsPage,
+    IssuesPage,
+    ReleasesPage,
+    WorkflowsPage,
+    WorkflowRunsPage,
   } from "../github/types";
+  import {
+    formatLoadedVsTotal,
+    formatLoadMoreLabel,
+    mergeUniqueByKey,
+  } from "../github/pagination";
   import {
     canCancelRun,
     canRerunRun,
@@ -194,6 +204,16 @@
   let workflows = $state<WorkflowsReport | null>(null);
   let workflowsLoading = $state(false);
   let workflowsInflight: AsyncGuard | null = null;
+  let prsLoadingMore = $state(false);
+  let prsPageError = $state<string | null>(null);
+  let issuesLoadingMore = $state(false);
+  let issuesPageError = $state<string | null>(null);
+  let releasesLoadingMore = $state(false);
+  let releasesPageError = $state<string | null>(null);
+  let workflowsLoadingMore = $state(false);
+  let workflowsPageError = $state<string | null>(null);
+  let runsLoadingMore = $state(false);
+  let runsPageError = $state<string | null>(null);
   /** Ref a dispatched workflow runs at; prefilled from the current branch. */
   let dispatchRef = $state("");
   /** Selector of the one trigger in flight; non-null disables every action. */
@@ -261,6 +281,15 @@
   const runs = $derived(runsFromPoll ? (liveRuns?.runs ?? []) : (ctx?.workflow_runs ?? []));
   const runsTruncated = $derived(
     runsFromPoll ? (liveRuns?.truncated ?? false) : (ctx?.runs_truncated ?? false),
+  );
+  const runsTotalCount = $derived(
+    runsFromPoll ? (liveRuns?.total_count ?? null) : (ctx?.runs_total_count ?? null),
+  );
+  const runsHasMore = $derived(
+    runsFromPoll ? (liveRuns?.has_more ?? false) : (ctx?.runs_has_more ?? false),
+  );
+  const runsNextCursor = $derived(
+    runsFromPoll ? (liveRuns?.next_cursor ?? null) : (ctx?.runs_next_cursor ?? null),
   );
   /**
    * Whether the source the rows on screen actually came from ran.
@@ -526,6 +555,7 @@
     creatingPr = false;
     actionNotice = null;
     actionError = null;
+    resetPaginationState();
     void loadFor(repo, true, nextRemote);
   }
 
@@ -605,12 +635,209 @@
     }
   }
 
+  function resetPaginationState() {
+    prsLoadingMore = false;
+    prsPageError = null;
+    issuesLoadingMore = false;
+    issuesPageError = null;
+    releasesLoadingMore = false;
+    releasesPageError = null;
+    workflowsLoadingMore = false;
+    workflowsPageError = null;
+    runsLoadingMore = false;
+    runsPageError = null;
+  }
+
   async function loadAll() {
     const repo = $repoStore.currentPath;
     if (!repo) return;
     actionNotice = null;
     actionError = null;
+    resetPaginationState();
     await Promise.all([loadFor(repo), loadWorkflowsFor(repo)]);
+  }
+
+  async function loadMorePrs() {
+    const repo = $repoStore.currentPath;
+    const current = ctx;
+    if (!repo || !current || !current.prs_has_more || !current.prs_next_cursor || prsLoadingMore) {
+      return;
+    }
+    prsLoadingMore = true;
+    prsPageError = null;
+    try {
+      const page = await invoke<PullRequestsPage>("cmd_github_prs_page", {
+        repoPath: repo,
+        cursor: current.prs_next_cursor,
+        pageSize: 50,
+      });
+      if ($repoStore.currentPath !== repo || ctx !== current) return;
+      const merged = mergeUniqueByKey(current.pull_requests, page.items, (pr) => pr.number);
+      const next: RemoteContext = {
+        ...current,
+        pull_requests: merged,
+        prs_total_count: page.total_count ?? current.prs_total_count ?? null,
+        prs_has_more: page.has_more,
+        prs_truncated: page.has_more,
+        prs_next_cursor: page.next_cursor ?? null,
+      };
+      ctx = next;
+      ctxCache.set(repo, next);
+      if (page.warning) prsPageError = page.warning;
+    } catch (err) {
+      if ($repoStore.currentPath === repo) prsPageError = formatError(err);
+    } finally {
+      prsLoadingMore = false;
+    }
+  }
+
+  async function loadMoreIssues() {
+    const repo = $repoStore.currentPath;
+    const current = ctx;
+    if (!repo || !current || !current.issues_has_more || !current.issues_next_cursor || issuesLoadingMore) {
+      return;
+    }
+    issuesLoadingMore = true;
+    issuesPageError = null;
+    try {
+      const page = await invoke<IssuesPage>("cmd_github_issues_page", {
+        repoPath: repo,
+        cursor: current.issues_next_cursor,
+        pageSize: 50,
+      });
+      if ($repoStore.currentPath !== repo || ctx !== current) return;
+      const merged = mergeUniqueByKey(current.issues, page.items, (issue) => issue.number);
+      const next: RemoteContext = {
+        ...current,
+        issues: merged,
+        issues_total_count: page.total_count ?? current.issues_total_count ?? null,
+        issues_has_more: page.has_more,
+        issues_truncated: page.has_more,
+        issues_next_cursor: page.next_cursor ?? null,
+      };
+      ctx = next;
+      ctxCache.set(repo, next);
+      if (page.warning) issuesPageError = page.warning;
+    } catch (err) {
+      if ($repoStore.currentPath === repo) issuesPageError = formatError(err);
+    } finally {
+      issuesLoadingMore = false;
+    }
+  }
+
+  async function loadMoreReleases() {
+    const repo = $repoStore.currentPath;
+    const current = ctx;
+    if (!repo || !current || !current.releases_has_more || !current.releases_next_cursor || releasesLoadingMore) {
+      return;
+    }
+    releasesLoadingMore = true;
+    releasesPageError = null;
+    try {
+      const page = await invoke<ReleasesPage>("cmd_github_releases_page", {
+        repoPath: repo,
+        cursor: current.releases_next_cursor,
+        pageSize: 50,
+      });
+      if ($repoStore.currentPath !== repo || ctx !== current) return;
+      const merged = mergeUniqueByKey(current.releases, page.items, (r) => r.tag_name || r.name);
+      const next: RemoteContext = {
+        ...current,
+        releases: merged,
+        releases_total_count: page.total_count ?? current.releases_total_count ?? null,
+        releases_has_more: page.has_more,
+        releases_truncated: page.has_more,
+        releases_next_cursor: page.next_cursor ?? null,
+      };
+      ctx = next;
+      ctxCache.set(repo, next);
+      if (page.warning) releasesPageError = page.warning;
+    } catch (err) {
+      if ($repoStore.currentPath === repo) releasesPageError = formatError(err);
+    } finally {
+      releasesLoadingMore = false;
+    }
+  }
+
+  async function loadMoreWorkflows() {
+    const repo = $repoStore.currentPath;
+    const current = workflows;
+    if (!repo || !current || !current.has_more || !current.next_cursor || workflowsLoadingMore) {
+      return;
+    }
+    workflowsLoadingMore = true;
+    workflowsPageError = null;
+    try {
+      const page = await invoke<WorkflowsPage>("cmd_github_workflows_page", {
+        repoPath: repo,
+        cursor: current.next_cursor,
+        pageSize: 50,
+      });
+      if ($repoStore.currentPath !== repo || workflows !== current) return;
+      const merged = mergeUniqueByKey(current.workflows, page.items, (wf) => wf.id);
+      const next: WorkflowsReport = {
+        ...current,
+        workflows: merged,
+        total_count: page.total_count ?? current.total_count ?? null,
+        has_more: page.has_more,
+        truncated: page.has_more,
+        next_cursor: page.next_cursor ?? null,
+      };
+      workflows = next;
+      workflowsCache.set(repo, next);
+      if (page.warning) workflowsPageError = page.warning;
+    } catch (err) {
+      if ($repoStore.currentPath === repo) workflowsPageError = formatError(err);
+    } finally {
+      workflowsLoadingMore = false;
+    }
+  }
+
+  async function loadMoreRuns() {
+    const repo = $repoStore.currentPath;
+    const cursor = runsNextCursor;
+    if (!repo || !runsHasMore || !cursor || runsLoadingMore) {
+      return;
+    }
+    runsLoadingMore = true;
+    runsPageError = null;
+    try {
+      const page = await invoke<WorkflowRunsPage>("cmd_github_runs_page", {
+        repoPath: repo,
+        cursor,
+        pageSize: 20,
+      });
+      if ($repoStore.currentPath !== repo) return;
+      if (runsFromPoll && liveRuns) {
+        const merged = mergeUniqueByKey(liveRuns.runs, page.items, (run) => run.id);
+        liveRuns = {
+          ...liveRuns,
+          runs: merged,
+          total_count: page.total_count ?? liveRuns.total_count ?? null,
+          has_more: page.has_more,
+          truncated: page.has_more,
+          next_cursor: page.next_cursor ?? null,
+        };
+      }
+      if (ctx) {
+        const merged = mergeUniqueByKey(ctx.workflow_runs, page.items, (run) => run.id);
+        const next: RemoteContext = {
+          ...ctx,
+          workflow_runs: merged,
+          runs_total_count: page.total_count ?? ctx.runs_total_count ?? null,
+          runs_has_more: page.has_more,
+          runs_truncated: page.has_more,
+          runs_next_cursor: page.next_cursor ?? null,
+        };
+        ctx = next;
+        ctxCache.set(repo, next);
+      }
+      if (page.warning) runsPageError = page.warning;
+    } catch (err) {
+      if ($repoStore.currentPath === repo) runsPageError = formatError(err);
+    } finally {
+      runsLoadingMore = false;
+    }
   }
 
   /**
@@ -712,6 +939,7 @@
       actionNotice = null;
       actionError = null;
       backgroundError = null;
+      resetPaginationState();
       // Dispatch ref is repo-scoped: default to the checked-out branch.
       dispatchRef = branch ?? "";
       if (!repo) {
@@ -1250,7 +1478,14 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open {activePrNounPlural.toLowerCase()}</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open {activePrNounPlural.toLowerCase()}</h3>
+              {#if ctx.pull_requests.length > 0 || (ctx.prs_total_count ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="github-prs-count">
+                  {formatLoadedVsTotal(ctx.pull_requests.length, ctx.prs_total_count, Boolean(ctx.prs_has_more || ctx.prs_truncated))}
+                </span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
@@ -1449,7 +1684,34 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
+            {#if prsPageError}
+              <div role="status" class="gp-notice mt-2" data-tone="warn" data-testid="github-prs-page-error">
+                <div class="min-w-0 flex-1">{prsPageError}</div>
+                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadAll()}>
+                  Refresh from page 1
+                </button>
+              </div>
+            {/if}
+            {#if ctx.prs_has_more && ctx.prs_next_cursor}
+              <div class="mt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  disabled={prsLoadingMore}
+                  onclick={() => void loadMorePrs()}
+                  data-testid="github-prs-load-more"
+                >
+                  {#if prsLoadingMore}
+                    <LoaderCircle size={12} class="animate-spin" />
+                    <span>Loading more pull requests…</span>
+                  {:else}
+                    <span>{formatLoadMoreLabel(ctx.pull_requests.length, ctx.prs_total_count, 50)}</span>
+                  {/if}
+                </button>
+              </div>
+            {:else if ctx.prs_truncated}
               <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
             {/if}
           {/if}
@@ -1457,7 +1719,14 @@
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              {#if ctx.issues.length > 0 || (ctx.issues_total_count ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="github-issues-count">
+                  {formatLoadedVsTotal(ctx.issues.length, ctx.issues_total_count, Boolean(ctx.issues_has_more || ctx.issues_truncated))}
+                </span>
+              {/if}
+            </div>
             {#if ctx.issues.length > 3}
               <label class="relative w-48">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
@@ -1524,7 +1793,34 @@
               {/each}
             </div>
           {/if}
-          {#if c.issues_truncated}
+          {#if issuesPageError}
+            <div role="status" class="gp-notice mt-2" data-tone="warn" data-testid="github-issues-page-error">
+              <div class="min-w-0 flex-1">{issuesPageError}</div>
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadAll()}>
+                Refresh from page 1
+              </button>
+            </div>
+          {/if}
+          {#if c.issues_has_more && c.issues_next_cursor}
+            <div class="mt-2 flex items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                disabled={issuesLoadingMore}
+                onclick={() => void loadMoreIssues()}
+                data-testid="github-issues-load-more"
+              >
+                {#if issuesLoadingMore}
+                  <LoaderCircle size={12} class="animate-spin" />
+                  <span>Loading more issues…</span>
+                {:else}
+                  <span>{formatLoadMoreLabel(c.issues.length, c.issues_total_count, 50)}</span>
+                {/if}
+              </button>
+            </div>
+          {:else if c.issues_truncated}
             <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
           {/if}
             {/snippet}
@@ -1536,7 +1832,14 @@
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
         <section>
-          <h3 class="gp-label mb-2">Workflows</h3>
+          <div class="flex items-center gap-2 mb-2">
+            <h3 class="gp-label">Workflows</h3>
+            {#if workflows && (workflows.workflows.length > 0 || (workflows.total_count ?? 0) > 0)}
+              <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="github-workflows-count">
+                {formatLoadedVsTotal(workflows.workflows.length, workflows.total_count, Boolean(workflows.has_more || workflows.truncated))}
+              </span>
+            {/if}
+          </div>
           {#if workflows?.error}
             <div class="gp-notice" data-tone="unknown" role="status">
               Workflow listing unavailable: {workflows.error}
@@ -1601,7 +1904,34 @@
               noun="workflows"
               bind:expanded={workflowsExpanded}
             />
-            {#if workflows.truncated}
+            {#if workflowsPageError}
+              <div role="status" class="gp-notice mt-2" data-tone="warn" data-testid="github-workflows-page-error">
+                <div class="min-w-0 flex-1">{workflowsPageError}</div>
+                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadAll()}>
+                  Refresh from page 1
+                </button>
+              </div>
+            {/if}
+            {#if workflows.has_more && workflows.next_cursor}
+              <div class="mt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  disabled={workflowsLoadingMore}
+                  onclick={() => void loadMoreWorkflows()}
+                  data-testid="github-workflows-load-more"
+                >
+                  {#if workflowsLoadingMore}
+                    <LoaderCircle size={12} class="animate-spin" />
+                    <span>Loading more workflows…</span>
+                  {:else}
+                    <span>{formatLoadMoreLabel(workflows.workflows.length, workflows.total_count, 50)}</span>
+                  {/if}
+                </button>
+              </div>
+            {:else if workflows.truncated}
               <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
             {/if}
           {/if}
@@ -1624,7 +1954,14 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Workflow runs</h3>
+              {#if runs.length > 0 || (runsTotalCount ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="github-runs-count">
+                  {formatLoadedVsTotal(runs.length, runsTotalCount, Boolean(runsHasMore || runsTruncated))}
+                </span>
+              {/if}
+            </div>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1769,7 +2106,34 @@
               bind:expanded={runsExpanded}
             />
           {/if}
-          {#if runsTruncated}
+          {#if runsPageError}
+            <div role="status" class="gp-notice mt-2" data-tone="warn" data-testid="github-runs-page-error">
+              <div class="min-w-0 flex-1">{runsPageError}</div>
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadAll()}>
+                Refresh from page 1
+              </button>
+            </div>
+          {/if}
+          {#if runsHasMore && runsNextCursor}
+            <div class="mt-2 flex items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                disabled={runsLoadingMore}
+                onclick={() => void loadMoreRuns()}
+                data-testid="github-runs-load-more"
+              >
+                {#if runsLoadingMore}
+                  <LoaderCircle size={12} class="animate-spin" />
+                  <span>Loading more runs…</span>
+                {:else}
+                  <span>{formatLoadMoreLabel(runs.length, runsTotalCount, 20)}</span>
+                {/if}
+              </button>
+            </div>
+          {:else if runsTruncated}
             <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
           {/if}
         </section>
@@ -1778,8 +2142,10 @@
           <div class="flex items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
-              {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+              {#if (ctx.releases?.length ?? 0) > 0 || (ctx.releases_total_count ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="github-releases-count">
+                  {formatLoadedVsTotal(ctx.releases.length, ctx.releases_total_count, Boolean(ctx.releases_has_more || ctx.releases_truncated))}
+                </span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1852,7 +2218,34 @@
                 </div>
               {/each}
             </div>
-            {#if ctx.releases_truncated}
+            {#if releasesPageError}
+              <div role="status" class="gp-notice mt-2" data-tone="warn" data-testid="github-releases-page-error">
+                <div class="min-w-0 flex-1">{releasesPageError}</div>
+                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadAll()}>
+                  Refresh from page 1
+                </button>
+              </div>
+            {/if}
+            {#if ctx.releases_has_more && ctx.releases_next_cursor}
+              <div class="mt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  disabled={releasesLoadingMore}
+                  onclick={() => void loadMoreReleases()}
+                  data-testid="github-releases-load-more"
+                >
+                  {#if releasesLoadingMore}
+                    <LoaderCircle size={12} class="animate-spin" />
+                    <span>Loading more releases…</span>
+                  {:else}
+                    <span>{formatLoadMoreLabel(ctx.releases.length, ctx.releases_total_count, 50)}</span>
+                  {/if}
+                </button>
+              </div>
+            {:else if ctx.releases_truncated}
               <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
             {/if}
           {/if}

@@ -93,25 +93,28 @@ describe("forge/client — multi-forge account store & tracker IPCs", () => {
       host: "gitlab.corp.internal",
     });
 
-    invokeMock.mockResolvedValueOnce([]);
-    await importLinearIssues(" ENG ", 15);
+    invokeMock.mockResolvedValueOnce({ items: [], total_count: null, has_more: false, next_cursor: null });
+    await importLinearIssues(" ENG ", 15, "cur-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_linear", {
       teamKey: "ENG",
       limit: 15,
+      cursor: "cur-1",
     });
 
-    invokeMock.mockResolvedValueOnce([]);
+    invokeMock.mockResolvedValueOnce({ items: [], total_count: 10, has_more: false, next_cursor: null });
     await importJiraIssues({
       siteBaseUrl: "https://acme.atlassian.net",
       jql: "project = WAY",
       email: "ada@example.com",
       limit: 10,
+      cursor: "tok-2",
     });
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_jira", {
       siteBaseUrl: "https://acme.atlassian.net",
       jql: "project = WAY",
       email: "ada@example.com",
       limit: 10,
+      cursor: "tok-2",
     });
 
     invokeMock.mockResolvedValueOnce(undefined);
