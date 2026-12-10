@@ -74,6 +74,7 @@ export function ControlPlaneProvider({
   const deviceIdRef = useRef("mobile-pending");
   const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
   const hostEpochRef = useRef(0);
+  const minRevocationVersionRef = useRef(0);
 
   pairedHostRef.current = pairedHost;
 
@@ -84,6 +85,35 @@ export function ControlPlaneProvider({
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
+        getMinRevocationVersion: () => {
+          try {
+            const storage = (globalThis as { localStorage?: { getItem(k: string): string | null } })
+              .localStorage;
+            const raw = storage?.getItem("waylode.min_revocation_version");
+            if (raw !== null && raw !== undefined) {
+              const parsed = Number.parseInt(raw, 10);
+              if (Number.isFinite(parsed) && parsed > minRevocationVersionRef.current) {
+                minRevocationVersionRef.current = parsed;
+              }
+            }
+          } catch {
+            // Storage unavailable outside browser/RN web runtime; fall back to in-memory high-water ref.
+          }
+          return minRevocationVersionRef.current;
+        },
+        setMinRevocationVersion: (version: number) => {
+          if (version > minRevocationVersionRef.current) {
+            minRevocationVersionRef.current = version;
+          }
+          try {
+            const storage = (
+              globalThis as { localStorage?: { setItem(k: string, v: string): void } }
+            ).localStorage;
+            storage?.setItem("waylode.min_revocation_version", String(minRevocationVersionRef.current));
+          } catch {
+            // Best-effort persistence when localStorage is unavailable.
+          }
+        },
       }),
     [relayWsBaseUrl],
   );

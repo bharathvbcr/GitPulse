@@ -7,7 +7,9 @@
 
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
 use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
-use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorProvider};
+use crate::remote::revocations::{
+    RevocationCache, SignedRevocationList, TrustAnchorError, TrustAnchorProvider,
+};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -82,6 +84,22 @@ pub const RECONNECT_BACKOFF_MIN: Duration = Duration::from_millis(250);
 
 /// Maximum reconnect backoff delay (`15s`).
 pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
+
+/// Default interval between live host `GET /v1/identity/revocations` refreshes (5 minutes).
+pub const DEFAULT_REVOCATION_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Wire overhead added by `TunnelSession::encrypt`: 8-byte big-endian sequence
+/// prefix plus 16-byte Poly1305 AEAD tag.
+const TUNNEL_WIRE_OVERHEAD_BYTES: usize = 8 + 16;
+
+/// HTTP timeout for host `GET /v1/identity/revocations` refresh requests.
+const REVOCATION_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TCP/TLS connect timeout for host `GET /v1/identity/revocations` requests.
+const REVOCATION_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum response body size accepted from `GET /v1/identity/revocations` (1 MiB).
+const MAX_REVOCATION_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
@@ -319,6 +337,109 @@ pub fn build_host_tunnel_url(
     Ok((full, request_uri))
 }
 
+/// Builds the HTTP(S) URL for `GET /v1/identity/revocations` from the relay base URL.
+///
+/// Non-loopback hosts strictly require `https` (`wss`/`https` inputs). Cleartext
+/// `http` is permitted only for loopback hosts (`127.0.0.1`, `localhost`, `::1`).
+fn build_revocations_url(base_relay_url: &str) -> Result<(String, String, bool), String> {
+    let mut parsed = url::Url::parse(base_relay_url.trim())
+        .map_err(|e| format!("invalid relay url {base_relay_url:?}: {e}"))?;
+    let is_loopback = matches!(
+        parsed.host_str(),
+        Some("127.0.0.1") | Some("localhost") | Some("::1") | Some("[::1]")
+    );
+    match parsed.scheme() {
+        "wss" | "https" => {
+            parsed
+                .set_scheme("https")
+                .map_err(|_| "failed to set https scheme for revocations url".to_string())?;
+        }
+        "ws" | "http" => {
+            if !is_loopback {
+                return Err(format!(
+                    "refusing cleartext revocation refresh for non-loopback host {:?}",
+                    parsed.host_str()
+                ));
+            }
+            parsed.set_scheme("http").map_err(|_| {
+                "failed to set http scheme for loopback revocations url".to_string()
+            })?;
+        }
+        other => {
+            return Err(format!("unsupported relay url scheme {other:?}"));
+        }
+    }
+    let request_uri = "/v1/identity/revocations".to_string();
+    parsed.set_path(&request_uri);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok((parsed.to_string(), request_uri, is_loopback))
+}
+
+/// Fetches a fresh [`SignedRevocationList`] from `GET /v1/identity/revocations`
+/// using `reqwest` configured with the host's `rustls` native root store and
+/// Ed25519 request authentication headers.
+async fn fetch_revocation_list(
+    base_relay_url: &str,
+    host_device_id: &str,
+    seed: &[u8; 32],
+) -> Result<SignedRevocationList, String> {
+    let (full_url, request_uri, is_loopback) = build_revocations_url(base_relay_url)?;
+    let headers = sign_relay_request(
+        host_device_id,
+        seed,
+        "GET",
+        &request_uri,
+        now_unix_ms(),
+        &[],
+    )
+    .map_err(|e| format!("sign revocations request: {e}"))?;
+
+    let tls = relay_tls_client_config().map_err(|e| format!("revocations tls config: {e}"))?;
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+        .https_only(!is_loopback)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(REVOCATION_HTTP_TIMEOUT)
+        .connect_timeout(REVOCATION_HTTP_CONNECT_TIMEOUT)
+        .user_agent(concat!("Waylode/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("build revocations http client: {e}"))?;
+
+    let mut req = client.get(&full_url);
+    for (name, value) in headers.pairs() {
+        req = req.header(name, value);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("fetch revocations failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("fetch revocations HTTP {}", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_REVOCATION_RESPONSE_BYTES as u64 {
+            return Err(format!(
+                "revocations response {len} bytes exceeds {MAX_REVOCATION_RESPONSE_BYTES}"
+            ));
+        }
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("read revocations body: {e}"))?;
+    if body.len() > MAX_REVOCATION_RESPONSE_BYTES {
+        return Err(format!(
+            "revocations response {} bytes exceeds {MAX_REVOCATION_RESPONSE_BYTES}",
+            body.len()
+        ));
+    }
+    serde_json::from_slice::<SignedRevocationList>(&body)
+        .map_err(|e| format!("parse SignedRevocationList: {e}"))
+}
+
 /// Manages per-mobile-device `waylode_protocol::crypto::TunnelSession`s on the
 /// host, tied to a single `host_epoch`, `EpochHandshakeReplayGuard`, and
 /// mandatory [`RevocationCache`].
@@ -415,14 +536,20 @@ impl HostNoiseManager {
     ) -> Result<Vec<OuterFrame>, ProtocolError> {
         let plaintext =
             serde_json::to_vec(event).map_err(|e| ProtocolError::Json(e.to_string()))?;
+        let max_wire = match class {
+            FrameClass::Pty => MAX_PTY_FRAME_BYTES,
+            FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+        };
+        let projected_wire_len = plaintext.len().saturating_add(TUNNEL_WIRE_OVERHEAD_BYTES);
+        if projected_wire_len > max_wire {
+            return Err(ProtocolError::TooLarge(format!(
+                "encrypted frame {projected_wire_len} bytes exceeds {max_wire}"
+            )));
+        }
         let stream_id = self.stream_id();
         let mut frames = Vec::with_capacity(self.sessions.len());
         for (peer_id, session) in self.sessions.iter_mut() {
             let wire_ct = session.encrypt(&plaintext)?;
-            let max_wire = match class {
-                FrameClass::Pty => MAX_PTY_FRAME_BYTES,
-                FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
-            };
             if wire_ct.len() > max_wire {
                 return Err(ProtocolError::TooLarge(format!(
                     "encrypted frame {} bytes exceeds {max_wire}",
@@ -446,17 +573,34 @@ impl HostNoiseManager {
     }
 
     /// Decrypts an inbound `GPTF` v1 [`OuterFrame`] from `frame.from_device`
-    /// via `TunnelSession::decrypt` (1024-bit sliding replay window + Poly1305 AEAD).
+    /// via `TunnelSession::decrypt` (1024-bit sliding replay window + Poly1305 AEAD),
+    /// failing closed if `revocations` is stale or `frame.from_device` is revoked.
     pub fn open_from_mobile(
         &mut self,
         frame: &OuterFrame,
         revocations: &RevocationCache,
+    ) -> Result<ControlPlaneEvent, ProtocolError> {
+        self.open_from_mobile_at(frame, revocations, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::open_from_mobile`] that enforces
+    /// `revocations.is_stale(now_secs)` before checking revocation or decrypting.
+    pub fn open_from_mobile_at(
+        &mut self,
+        frame: &OuterFrame,
+        revocations: &RevocationCache,
+        now_secs: i64,
     ) -> Result<ControlPlaneEvent, ProtocolError> {
         if frame.v != GPTF_VERSION {
             return Err(ProtocolError::Malformed(format!(
                 "unsupported GPTF version {}",
                 frame.v
             )));
+        }
+        if revocations.is_stale(now_secs) {
+            return Err(ProtocolError::Expired(
+                "revocation list missing or stale past TTL; failing closed".into(),
+            ));
         }
         if revocations.is_revoked(&frame.from_device) {
             self.sessions.remove(&frame.from_device);
@@ -659,8 +803,37 @@ pub async fn run_host_tunnel_once(
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    run_host_tunnel_once_with_refresh_interval(
+        params,
+        trust,
+        revocations,
+        noise_mgr,
+        snapshot_provider,
+        inbound_tx,
+        outbound_rx,
+        shutdown,
+        DEFAULT_REVOCATION_REFRESH_INTERVAL,
+    )
+    .await
+}
+
+/// Variant of [`run_host_tunnel_once`] with an explicit revocation refresh tick
+/// interval so live refresh, revocation eviction, and staleness fail-closed
+/// transitions can be exercised deterministically.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_once_with_refresh_interval(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
     mut shutdown: watch::Receiver<bool>,
+    revocation_refresh_interval: Duration,
 ) -> TunnelSessionEnd {
     match trust.keychain_status() {
         KeychainStatus::KeychainLocked { reason } => {
@@ -798,6 +971,11 @@ pub async fn run_host_tunnel_once(
         return TunnelSessionEnd::TransportError(err);
     }
 
+    let mut revocation_tick = tokio::time::interval(revocation_refresh_interval);
+    revocation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate tick; staleness was already verified before connect.
+    revocation_tick.tick().await;
+
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -811,6 +989,76 @@ pub async fn run_host_tunnel_once(
                         },
                     );
                     return TunnelSessionEnd::Shutdown;
+                }
+            }
+            _ = revocation_tick.tick() => {
+                match fetch_revocation_list(&params.relay_url, &params.host_device_id, &seed).await {
+                    Ok(list) => {
+                        let update_res = {
+                            let mut rev = revocations
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let res = rev.update(list, now_unix_secs());
+                            if res.is_ok() {
+                                let mut mgr = noise_mgr
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let evicted = mgr.evict_revoked(&rev);
+                                if !evicted.is_empty() {
+                                    log::warn!(
+                                        target: "wayloded",
+                                        "evicted {} revoked mobile Noise session(s): {:?}",
+                                        evicted.len(),
+                                        evicted
+                                    );
+                                }
+                                let next_version = rev.current_version();
+                                let cur_epoch = mgr.host_epoch();
+                                drop(mgr);
+                                drop(rev);
+                                let _ = write_remote_approval_state(
+                                    &params.state_dir,
+                                    &RemoteApprovalState::Active {
+                                        host_device: params.host_device_id.clone(),
+                                        host_epoch: cur_epoch,
+                                        revocation_version: next_version,
+                                        updated_at_ms: now_unix_ms(),
+                                    },
+                                );
+                            }
+                            res
+                        };
+                        if let Err(err) = update_res {
+                            log::warn!(
+                                target: "wayloded",
+                                "rejected refreshed revocation list: {err}"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            target: "wayloded",
+                            "periodic revocation refresh failed: {err}"
+                        );
+                    }
+                }
+
+                let is_stale = {
+                    let rev = revocations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    rev.is_stale(now_unix_secs())
+                };
+                if is_stale {
+                    let _ = ws_sink.send(Message::Close(None)).await;
+                    let _ = write_remote_approval_state(
+                        &params.state_dir,
+                        &RemoteApprovalState::ReleasedToNative {
+                            reason: "revocation_list_stale".into(),
+                            updated_at_ms: now_unix_ms(),
+                        },
+                    );
+                    return TunnelSessionEnd::RevocationStale;
                 }
             }
             maybe_out = async {
@@ -885,15 +1133,29 @@ pub async fn run_host_tunnel_once(
                                     }
                                 }
                                 RelayWireMessage::Frame(outer) => {
-                                    let opened = {
+                                    let (opened, cache_stale) = {
                                         let rev = revocations
                                             .lock()
                                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                                         let mut mgr = noise_mgr
                                             .lock()
                                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        mgr.open_from_mobile(&outer, &rev)
+                                        let res = mgr.open_from_mobile(&outer, &rev);
+                                        let stale = matches!(res, Err(ProtocolError::Expired(_)))
+                                            && rev.is_stale(now_unix_secs());
+                                        (res, stale)
                                     };
+                                    if cache_stale {
+                                        let _ = ws_sink.send(Message::Close(None)).await;
+                                        let _ = write_remote_approval_state(
+                                            &params.state_dir,
+                                            &RemoteApprovalState::ReleasedToNative {
+                                                reason: "revocation_list_stale".into(),
+                                                updated_at_ms: now_unix_ms(),
+                                            },
+                                        );
+                                        return TunnelSessionEnd::RevocationStale;
+                                    }
                                     if let Ok(event) = opened {
                                         if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
                                             snapshot_seq += 1;
@@ -922,6 +1184,89 @@ pub async fn run_host_tunnel_once(
     }
 }
 
+fn fits_control_frame(event: &ControlPlaneEvent) -> bool {
+    serde_json::to_vec(event).is_ok_and(|bytes| {
+        bytes.len().saturating_add(TUNNEL_WIRE_OVERHEAD_BYTES) <= MAX_CONTROL_FRAME_BYTES
+    })
+}
+
+/// Constructs an [`ControlPlaneEvent::InboxSnapshot`] guaranteed to fit within
+/// [`MAX_CONTROL_FRAME_BYTES`] after Noise framing overhead (`+24` bytes).
+///
+/// Open approval tickets are prioritized over session snapshots: if the full
+/// snapshot exceeds `MAX_CONTROL_FRAME_BYTES`, `sessions` is trimmed first via
+/// binary search, and `open_approvals` is trimmed only if needed.
+pub(crate) fn build_bounded_inbox_snapshot(
+    host_device_id: &str,
+    host_epoch: u64,
+    seq: u64,
+    sessions: Vec<SessionSnapshot>,
+    open_approvals: Vec<ApprovalTicket>,
+    generated_at_ms: i64,
+) -> ControlPlaneEvent {
+    let make_snapshot =
+        |sess: &[SessionSnapshot], appr: &[ApprovalTicket]| ControlPlaneEvent::InboxSnapshot {
+            host_id: host_device_id.to_string(),
+            host_epoch,
+            seq,
+            sessions: sess.to_vec(),
+            open_approvals: appr.to_vec(),
+            generated_at_ms,
+        };
+
+    let full = make_snapshot(&sessions, &open_approvals);
+    if fits_control_frame(&full) {
+        return full;
+    }
+
+    let total_sessions = sessions.len();
+    let total_approvals = open_approvals.len();
+
+    // First, find the largest prefix of `open_approvals` that fits with zero sessions.
+    let kept_approvals = if fits_control_frame(&make_snapshot(&[], &open_approvals)) {
+        total_approvals
+    } else {
+        let mut lo = 0usize;
+        let mut hi = total_approvals;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if fits_control_frame(&make_snapshot(&[], &open_approvals[..mid])) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+
+    // Next, if all approvals fit, pack as many `sessions` as fit alongside them.
+    let kept_sessions = if kept_approvals == total_approvals && total_sessions > 0 {
+        let mut lo = 0usize;
+        let mut hi = total_sessions;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if fits_control_frame(&make_snapshot(&sessions[..mid], &open_approvals)) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    } else {
+        0
+    };
+
+    log::warn!(
+        target: "wayloded",
+        "bounded inbox_snapshot to fit MAX_CONTROL_FRAME_BYTES: kept {kept_approvals}/{total_approvals} approvals and {kept_sessions}/{total_sessions} sessions"
+    );
+
+    make_snapshot(
+        &sessions[..kept_sessions],
+        &open_approvals[..kept_approvals],
+    )
+}
+
 async fn emit_inbox_snapshot<S, E>(
     ws_sink: &mut S,
     host_device_id: &str,
@@ -939,14 +1284,14 @@ where
         let mut mgr = noise_mgr
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let snapshot = ControlPlaneEvent::InboxSnapshot {
-            host_id: host_device_id.to_string(),
-            host_epoch: mgr.host_epoch(),
+        let snapshot = build_bounded_inbox_snapshot(
+            host_device_id,
+            mgr.host_epoch(),
             seq,
             sessions,
             open_approvals,
-            generated_at_ms: now_unix_ms(),
-        };
+            now_unix_ms(),
+        );
         mgr.broadcast_event(FrameClass::Control, 300, &snapshot)
             .map_err(|e| e.to_string())?
     };

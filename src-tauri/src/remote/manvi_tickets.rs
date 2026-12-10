@@ -396,7 +396,6 @@ impl ManviTicketBridge {
         }
         if self.policy == RemoteApprovalPolicy::StepUp
             && decision.signed.decision == ApprovalDecisionKind::AllowOnce
-            && !decision.step_up_confirmed
         {
             self.record_audit(
                 now_secs,
@@ -406,7 +405,7 @@ impl ManviTicketBridge {
                 Some(&decision.signed.device_id),
                 "",
                 &decision.signed.input_sha256,
-                "step_up_required",
+                "step_up_remote_disabled",
             );
             return Err(ManviTicketError::StepUpRequired);
         }
