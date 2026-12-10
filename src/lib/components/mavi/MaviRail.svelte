@@ -7,7 +7,7 @@
    * Each thread can be renamed in place (the pencil, or a double-click on its
    * title) and removed after a confirmation that says what removal ends.
    */
-  import { tick } from "svelte";
+  import { tick, type Snippet } from "svelte";
   import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
@@ -20,7 +20,13 @@
     onNew,
     onOpen,
     onOpenSplit,
-  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } = $props();
+    headerActions,
+  }: {
+    onNew: () => void;
+    onOpen: (key: string) => void;
+    onOpenSplit?: (key: string) => void;
+    headerActions?: Snippet;
+  } = $props();
 
   // Relative ages only need re-rendering while the rail is on screen.
   let now = $state(Date.now());
@@ -149,9 +155,18 @@
     {#if maviStore.records.length > 0}
       <span class="gp-chip" data-kind="count" data-tone="neutral">{maviStore.records.length}</span>
     {/if}
-    <button class="gp-btn ml-auto" data-variant="primary" onclick={onNew} title="Start a new thread">
-      <Plus size={12} aria-hidden="true" /> New
-    </button>
+    {#if headerActions}
+      <div class="ml-auto flex items-center gap-1 shrink-0">
+        {@render headerActions()}
+        <button class="gp-btn" data-variant="primary" onclick={onNew} title="Start a new thread">
+          <Plus size={12} aria-hidden="true" /> New
+        </button>
+      </div>
+    {:else}
+      <button class="gp-btn ml-auto" data-variant="primary" onclick={onNew} title="Start a new thread">
+        <Plus size={12} aria-hidden="true" /> New
+      </button>
+    {/if}
   </div>
   {#if maviStore.records.length >= 6}
     <div class="mavi-rail-search">

@@ -55,6 +55,7 @@
   import EmptyState from "./EmptyState.svelte";
   import VirtualList from "./VirtualList.svelte";
   import ScrollCue from "./ScrollCue.svelte";
+  import PaneResizeMenu from "./PaneResizeMenu.svelte";
   import type { PreviewMarker } from "../codeintel/previewSummary";
 
   let {
@@ -349,6 +350,20 @@
       <span class="text-meta font-semibold text-textPrimary">{filesHeading}</span>
     {/if}
     <span class="flex-1"></span>
+    {#if onResize}
+      <PaneResizeMenu
+        label="Resize the file list"
+        value={width}
+        min={MIN_WIDTH}
+        max={MAX_WIDTH}
+        defaultValue={248}
+        step={24}
+        orientation="horizontal"
+        align="end"
+        testid="diff-file-rail-resize-menu"
+        onChange={(next) => onResize(Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, next)))}
+      />
+    {/if}
     <button
       type="button"
       class="gp-icon-btn"

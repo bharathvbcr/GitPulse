@@ -587,7 +587,7 @@ describe("RepoTabBar", () => {
       const stripMenu = source.slice(source.indexOf("{#if stripMenu}"));
 
       // The tab menu acts on one tab only.
-      for (const label of ["Pin", "Move to start", "Move to end", "Add to group", "Change group (", "Remove from group",
+      for (const label of ["Pin", "Move left", "Move right", "Move to start", "Move to end", "Add to group", "Change group (", "Remove from group",
         "Copy path", "Revoke repository trust…", "Close others", "Close tabs to the right"]) {
         expect(tabMenu).toContain(label);
       }
@@ -597,11 +597,11 @@ describe("RepoTabBar", () => {
       expect(tabMenu).toContain("<RepoGroupPicker");
       expect(tabMenu).not.toContain("Add to group…");
       expect(tabMenu).not.toContain("Change group…");
-      for (const label of ["Move left", "Move right", "Move to group", "Collapse", "Expand", "Ungroup",
+      for (const label of ["Move to group", "Collapse", "Expand", "Ungroup",
         "Group all by parent folder", "active shells", "Close group", "Open repository…"]) {
         expect(tabMenu).not.toContain(label);
       }
-      expect(tabMenu.match(/role="menuitem"/g)?.length ?? 0).toBeLessThanOrEqual(12);
+      expect(tabMenu.match(/role="menuitem"/g)?.length ?? 0).toBeLessThanOrEqual(14);
 
       // Its stacked-tab switcher lists checkouts, not group controls.
       expect(stackMenu).not.toContain("Collapse inactive");

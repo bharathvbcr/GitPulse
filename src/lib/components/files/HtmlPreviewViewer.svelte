@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import PaneResizeMenu from "../PaneResizeMenu.svelte";
   import { get } from "svelte/store";
   import {
     Eye,
@@ -931,6 +932,32 @@
 
         <!-- Right: Split Orientation, Live Toggle, Refresh, Copy & Open in Browser -->
         <div class="flex items-center gap-1 @md/htmlview:gap-1.5 shrink-0">
+          {#if viewMode === "split"}
+            <PaneResizeMenu
+              label={effectiveSplitDirection === "horizontal"
+                ? "Resize HTML code and preview panes"
+                : "Resize HTML code and preview panes vertically"}
+              value={effectiveSplitDirection === "horizontal"
+                ? Math.round(splitRatio)
+                : Math.round(splitVerticalRatio)}
+              min={25}
+              max={75}
+              defaultValue={50}
+              compactValue={35}
+              wideValue={65}
+              step={5}
+              unit="%"
+              orientation={effectiveSplitDirection === "horizontal" ? "horizontal" : "vertical"}
+              align="end"
+              testid="html-split-resize-menu"
+              onChange={(next) => {
+                const clamped = Math.min(75, Math.max(25, next));
+                if (effectiveSplitDirection === "horizontal") splitRatio = clamped;
+                else splitVerticalRatio = clamped;
+              }}
+            />
+          {/if}
+
           {#if viewMode === "split" && canToggleSplitDirection}
             <button
               type="button"
