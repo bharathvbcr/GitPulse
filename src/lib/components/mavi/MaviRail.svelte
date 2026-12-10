@@ -8,13 +8,26 @@
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import { Columns2, GitBranch, GitPullRequest, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
+  import { toastStore } from "../../stores/toastStore";
   import { maviStore } from "../../mavi/store.svelte";
+  import { maviGitStatus } from "../../mavi/gitStatus.svelte";
+  import { threadRepoPath } from "../../mavi/gitStatus";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import {
+    STATUS_LABEL,
+    STATUS_PRIORITY,
+    ownedMaviWorktreeOf,
+    statusTone,
+    targetLabel,
+    type OwnedMaviWorktree,
+    type ThreadRecord,
+  } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
+  import Dialog from "../Dialog.svelte";
+  import Checkbox from "../Checkbox.svelte";
 
   let {
     onNew,
@@ -28,6 +41,15 @@
 
   let query = $state("");
 
+  $effect(() => {
+    const repos = new Set<string>();
+    for (const record of maviStore.records) {
+      const repo = threadRepoPath(record);
+      if (repo) repos.add(repo);
+    }
+    if (repos.size > 0) maviGitStatus.ensureRepos(repos);
+  });
+
   let groups = $derived.by(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const byTarget = new Map<string, { label: string; ssh: boolean; records: ThreadRecord[] }>();
@@ -35,7 +57,8 @@
       const label = targetLabel(record.target);
       if (tokens.length > 0) {
         const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText}`;
+        const branchText = record.branch?.toLowerCase() ?? "";
+        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText} ${branchText}`;
         if (!tokens.every((token) => haystack.includes(token))) continue;
       }
       const key = `${record.target.kind}:${label}`;
@@ -113,9 +136,35 @@
     renaming = null;
   }
 
+  let removeDialogOpen = $state(false);
+  let removeTarget = $state<{ record: ThreadRecord; owned: OwnedMaviWorktree; live: boolean } | null>(null);
+  let removeWorktree = $state(false);
+  let deleteBranch = $state(false);
+  let removeBusy = $state(false);
+  let removeError = $state<string | null>(null);
+  let removeDirtyBlocked = $state(false);
+
+  function closeRemoveDialog() {
+    if (removeBusy) return;
+    removeDialogOpen = false;
+    removeTarget = null;
+    removeError = null;
+    removeDirtyBlocked = false;
+  }
+
   async function remove(record: ThreadRecord) {
     const summary = maviStore.summaryOf(record);
     const live = !!summary && summary.phase !== "ended";
+    const owned = ownedMaviWorktreeOf(record);
+    if (owned) {
+      removeTarget = { record, owned, live };
+      removeWorktree = false;
+      deleteBranch = Boolean(owned.branch?.startsWith("mavi/"));
+      removeError = null;
+      removeDirtyBlocked = false;
+      removeDialogOpen = true;
+      return;
+    }
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
@@ -125,7 +174,33 @@
         (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
       confirmLabel: "Remove",
     });
-    if (ok) maviStore.forget(record.key);
+    if (ok) void maviStore.forget(record.key);
+  }
+
+  async function confirmRemove(mode: "default" | "force" | "keep-worktree") {
+    const target = removeTarget;
+    if (!target || removeBusy) return;
+    removeBusy = true;
+    removeError = null;
+    try {
+      const shouldRemoveWorktree = mode !== "keep-worktree" && removeWorktree;
+      const result = await maviStore.forget(target.record.key, {
+        removeWorktree: shouldRemoveWorktree,
+        deleteBranch: shouldRemoveWorktree && deleteBranch,
+        forceWorktree: mode === "force",
+      });
+      if (result.ok) {
+        for (const notice of result.notices) toastStore.warning(notice);
+        removeDialogOpen = false;
+        removeTarget = null;
+        removeDirtyBlocked = false;
+        return;
+      }
+      removeError = result.error ?? "Couldn't remove the worktree; the thread was kept.";
+      removeDirtyBlocked = Boolean(result.dirtyBlocked);
+    } finally {
+      removeBusy = false;
+    }
   }
 
   function age(ms: number): string {
@@ -206,6 +281,7 @@
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const git = maviGitStatus.statusFor(record)}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -252,6 +328,31 @@
                   <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
                     {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
                   </span>
+                  {#if git.branch || git.pr || git.ci || git.degraded}
+                    <span class="mt-0.5 flex flex-wrap items-center gap-1 text-micro text-textMuted min-w-0">
+                      {#if git.branch}
+                        <span class="inline-flex items-center gap-0.5 font-mono truncate max-w-32" title={`Branch: ${git.branch}`} data-testid="mavi-rail-branch">
+                          <GitBranch size={9} class="shrink-0" aria-hidden="true" />
+                          <span class="truncate">{git.branch}</span>
+                        </span>
+                      {/if}
+                      {#if git.pr}
+                        <span class="gp-chip font-mono" data-tone={git.pr.isDraft ? "neutral" : "accent"} title={`PR #${git.pr.number}: ${git.pr.title}`} data-testid="mavi-rail-pr">
+                          <GitPullRequest size={9} aria-hidden="true" />
+                          <span>#{git.pr.number}</span>
+                        </span>
+                      {/if}
+                      {#if git.ci}
+                        <span class="gp-chip" data-tone={git.ci.tone} data-ci-outcome={git.ci.outcome} title={`${git.ci.workflowName}: ${git.ci.label}`} data-testid="mavi-rail-ci">
+                          {git.ci.shortLabel}
+                        </span>
+                      {:else if git.degraded}
+                        <span class="gp-chip" data-tone="warn" data-github-degraded={git.degraded.kind} title={git.degraded.detail} data-testid="mavi-rail-github-degraded">
+                          {git.degraded.label}
+                        </span>
+                      {/if}
+                    </span>
+                  {/if}
                 </span>
               </button>
               <span class="mavi-thread-actions rounded-full flex items-center gap-0.5">
@@ -292,6 +393,95 @@
     {/each}
   </div>
 </nav>
+
+<Dialog bind:open={removeDialogOpen} size="md" title="Remove this thread" onclose={closeRemoveDialog}>
+  {#if removeTarget}
+    <p class="text-xs font-medium text-textPrimary truncate mb-2" title={removeTarget.record.title}>
+      {removeTarget.record.title}
+    </p>
+    <p class="text-xs text-textMuted leading-relaxed">
+      Removes “{removeTarget.record.title}” from Mavi's list{removeTarget.live ? " and ends its agent" : ""}.
+      Claude Code keeps the conversation's transcript{removeTarget.record.conversationId
+        ? `, so it can still be resumed in a terminal with its id ${removeTarget.record.conversationId}.`
+        : "."}
+    </p>
+
+    <div class="rounded-xl bg-background/50 px-3 py-2.5 flex flex-col gap-2 mt-3" data-testid="mavi-rail-worktree-cleanup">
+      <Checkbox
+        label="Also remove Mavi worktree"
+        description={`Deletes the clean sibling worktree at ${removeTarget.owned.worktreePath}. Uncommitted files block removal unless force-confirmed.`}
+        checked={removeWorktree}
+        disabled={removeBusy}
+        onchange={(next) => {
+          removeWorktree = next;
+          removeError = null;
+          removeDirtyBlocked = false;
+        }}
+      />
+      {#if removeWorktree && removeTarget.owned.branch?.startsWith("mavi/")}
+        <div class="pl-5">
+          <Checkbox
+            label={`Delete local branch ${removeTarget.owned.branch}`}
+            description="Only deletes the branch if Git considers it merged."
+            checked={deleteBranch}
+            disabled={removeBusy}
+            onchange={(next) => (deleteBranch = next)}
+          />
+        </div>
+      {/if}
+    </div>
+
+    {#if removeError}
+      <div class="gp-notice text-meta mx-0 mt-3" data-tone={removeDirtyBlocked ? "warn" : "danger"} role="alert" data-testid="mavi-rail-remove-error">
+        <p>{removeError}</p>
+        {#if removeDirtyBlocked}
+          <p class="mt-1">
+            The thread and worktree were preserved. You can cancel, remove only the thread while keeping the worktree, or force-remove the worktree to discard uncommitted files.
+          </p>
+        {/if}
+      </div>
+    {/if}
+  {/if}
+
+  {#snippet footer()}
+    <button type="button" class="gp-btn" data-variant="ghost" disabled={removeBusy} onclick={closeRemoveDialog}>
+      Cancel
+    </button>
+    {#if removeDirtyBlocked}
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="secondary"
+        data-testid="mavi-rail-keep-worktree-btn"
+        disabled={removeBusy}
+        onclick={() => void confirmRemove("keep-worktree")}
+      >
+        Keep worktree &amp; remove thread
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="danger"
+        data-testid="mavi-rail-force-remove-btn"
+        disabled={removeBusy}
+        onclick={() => void confirmRemove("force")}
+      >
+        Force remove worktree
+      </button>
+    {:else}
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant={removeWorktree ? "danger" : "primary"}
+        data-testid="mavi-rail-remove-confirm"
+        disabled={removeBusy}
+        onclick={() => void confirmRemove("default")}
+      >
+        {removeWorktree ? "Remove thread & worktree" : "Remove"}
+      </button>
+    {/if}
+  {/snippet}
+</Dialog>
 
 <style>
   .mavi-rail {

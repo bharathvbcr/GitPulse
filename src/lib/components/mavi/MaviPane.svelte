@@ -1,10 +1,13 @@
 <script lang="ts" module>
+  import type { OwnedMaviWorktree } from "../../mavi/threads";
+
   /** What the page's end-agent dialog needs about the thread a pane asks to end. */
   export interface EndRequest {
     key: string;
     title: string;
     working: boolean;
     hasActivity: boolean;
+    ownedWorktree: OwnedMaviWorktree | null;
   }
 </script>
 
@@ -23,6 +26,8 @@
   import {
     ArrowRightLeft,
     Columns2,
+    GitBranch,
+    GitPullRequest,
     Laptop,
     MessagesSquare,
     PanelLeftClose,
@@ -55,7 +60,9 @@
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
-  import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { STATUS_LABEL, ownedMaviWorktreeOf, statusTone, targetLabel } from "../../mavi/threads";
+  import { maviGitStatus } from "../../mavi/gitStatus.svelte";
+  import { threadRepoPath } from "../../mavi/gitStatus";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
@@ -252,7 +259,13 @@
       hasChanges ||
       (summary?.turns ?? 0) > 0 ||
       (summary?.touched.length ?? 0) > 0;
-    onRequestEnd({ key: record.key, title: record.title, working, hasActivity });
+    onRequestEnd({
+      key: record.key,
+      title: record.title,
+      working,
+      hasActivity,
+      ownedWorktree: ownedMaviWorktreeOf(record),
+    });
   }
 
   function handleSlashAction(actionId: string) {
@@ -453,6 +466,16 @@
   let running = $derived(!!summary && summary.phase !== "ended");
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
+  let fallbackBranch = $derived(
+    root && $currentRepoPath && root.replace(/[\\/]+$/, "") === $currentRepoPath.replace(/[\\/]+$/, "")
+      ? $repoStore.currentBranch || null
+      : null,
+  );
+  let gitStatus = $derived(record ? maviGitStatus.statusFor(record, fallbackBranch) : null);
+  $effect(() => {
+    const repo = threadRepoPath(record);
+    if (repo) maviGitStatus.ensureRepos([repo]);
+  });
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
   let canSummarizeEnded = $derived(
@@ -617,6 +640,44 @@
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
+            {#if gitStatus?.branch}
+              <span class="inline-flex items-center gap-1 font-mono text-textSecondary truncate max-w-44" title={`Branch: ${gitStatus.branch}`} data-testid="mavi-pane-branch">
+                <GitBranch size={10} class="shrink-0 text-textMuted" aria-hidden="true" />
+                <span class="truncate">{gitStatus.branch}</span>
+              </span>
+            {/if}
+            {#if gitStatus?.pr}
+              <span
+                class="gp-chip shrink-0 font-mono"
+                data-tone={gitStatus.pr.isDraft ? "neutral" : "accent"}
+                title={`PR #${gitStatus.pr.number}: ${gitStatus.pr.title}`}
+                data-testid="mavi-pane-pr"
+              >
+                <GitPullRequest size={10} aria-hidden="true" />
+                <span>#{gitStatus.pr.number}</span>
+              </span>
+            {/if}
+            {#if gitStatus?.ci}
+              <span
+                class="gp-chip shrink-0"
+                data-tone={gitStatus.ci.tone}
+                data-ci-outcome={gitStatus.ci.outcome}
+                title={`${gitStatus.ci.workflowName}: ${gitStatus.ci.label}`}
+                data-testid="mavi-pane-ci"
+              >
+                {gitStatus.ci.label}
+              </span>
+            {:else if gitStatus?.degraded}
+              <span
+                class="gp-chip shrink-0"
+                data-tone="warn"
+                data-github-degraded={gitStatus.degraded.kind}
+                title={gitStatus.degraded.detail}
+                data-testid="mavi-pane-github-degraded"
+              >
+                {gitStatus.degraded.label}
+              </span>
+            {/if}
             {#if thread?.model}<span>· {thread.model}</span>{/if}
             {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
           </div>

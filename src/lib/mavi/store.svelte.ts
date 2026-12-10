@@ -7,9 +7,12 @@
  * summary (`mavi-status`), so the rail never has to replay a thread it is not
  * showing.
  */
+import { get } from "svelte/store";
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
+import { worktreeSetupNotices } from "../branches/types";
+import { repoStore } from "../stores/repoStore";
 import {
   MAX_SHARED_BYTES,
   MAX_SHARED_CONTEXTS,
@@ -23,6 +26,7 @@ import {
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
+  ownedMaviWorktreeOf,
   readThreadRecords,
   threadStatus,
   titleFrom,
@@ -185,6 +189,13 @@ function newKey(): string {
   }
 }
 
+export interface NewThreadWorktree {
+  parentRepo: string;
+  worktreePath: string;
+  branch: string;
+  ownedByMavi: boolean;
+}
+
 export interface NewThreadOptions {
   target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
   mode: MaviModeId;
@@ -194,6 +205,33 @@ export interface NewThreadOptions {
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
   paneId?: string;
+  /** Branch checked out when the thread starts (for existing checkouts or new worktrees). */
+  branch?: string | null;
+  /** Ownership metadata when Mavi created a sibling worktree for this thread. */
+  worktree?: NewThreadWorktree;
+}
+
+export interface ForgetThreadOptions {
+  /** Remove the Mavi-created sibling worktree from disk before forgetting the thread. */
+  removeWorktree?: boolean;
+  /** Also delete the local `mavi/*` branch after removing the worktree. */
+  deleteBranch?: boolean;
+  /** Force-remove a dirty worktree (only after explicit user confirmation). */
+  forceWorktree?: boolean;
+}
+
+export interface ForgetThreadResult {
+  ok: boolean;
+  forgotten: boolean;
+  worktreeRemoved: boolean;
+  branchDeleted: boolean;
+  dirtyBlocked?: boolean;
+  error?: string;
+  notices: string[];
+}
+
+function isDirtyWorktreeError(message: string): boolean {
+  return /modified or untracked|uncommitted|dirty|contains modified|use --force/i.test(message);
 }
 
 class MaviStore {
@@ -586,6 +624,8 @@ class MaviStore {
     const summary = await maviClient.start(request);
     const target: MaviTarget = summary.target;
     const now = Date.now();
+    const worktree = options.worktree;
+    const branch = worktree?.branch ?? options.branch ?? null;
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
@@ -598,6 +638,10 @@ class MaviStore {
       lastActivityAt: now,
       seenAt: now,
       movedToTerminalAt: null,
+      ...(worktree?.parentRepo ? { parentRepo: worktree.parentRepo } : {}),
+      ...(worktree?.worktreePath ? { worktreePath: worktree.worktreePath } : {}),
+      ...(branch ? { branch } : {}),
+      ...(worktree?.ownedByMavi && target.kind === "local" ? { ownedByMavi: true } : {}),
     };
     this.records = [record, ...this.records];
     this.summaries[summary.id] = summary;
@@ -970,14 +1014,7 @@ class MaviStore {
     }
   }
 
-  forget(key: string): void {
-    const record = this.record(key);
-    if (record?.sessionId && this.summaries[record.sessionId]?.phase !== "ended") void maviClient.stop(record.sessionId);
-    // Forgetting a thread ends its terminal tabs too; a stop or interrupt does not.
-    if (record) {
-      childTabs.forget(key);
-      void closeThreadChildren(key).catch(() => {});
-    }
+  #dropRecord(key: string, record: ThreadRecord | undefined): void {
     this.records = this.records.filter((r) => r.key !== key);
     delete this.timelines[key];
     delete this.queues[key];
@@ -1000,6 +1037,138 @@ class MaviStore {
     }
     if (emptied) this.#persistPanes();
     this.#persist();
+  }
+
+  forget(key: string, options: ForgetThreadOptions = {}): Promise<ForgetThreadResult> {
+    const record = this.record(key);
+    const owned = options.removeWorktree ? ownedMaviWorktreeOf(record) : null;
+    if (!owned) {
+      if (record?.sessionId && this.summaries[record.sessionId]?.phase !== "ended") void maviClient.stop(record.sessionId);
+      // Forgetting a thread ends its terminal tabs too; a stop or interrupt does not.
+      if (record) {
+        childTabs.forget(key);
+        void closeThreadChildren(key).catch(() => {});
+      }
+      this.#dropRecord(key, record);
+      return Promise.resolve({
+        ok: true,
+        forgotten: true,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        notices: [],
+      });
+    }
+    return this.#forgetWithWorktree(key, record!, owned, options);
+  }
+
+  async #forgetWithWorktree(
+    key: string,
+    record: ThreadRecord,
+    owned: { readonly parentRepo: string; readonly worktreePath: string; readonly branch: string | null },
+    options: ForgetThreadOptions,
+  ): Promise<ForgetThreadResult> {
+    if (record.sessionId && this.summaries[record.sessionId]?.phase !== "ended") {
+      try {
+        await maviClient.stop(record.sessionId);
+      } catch (error) {
+        return {
+          ok: false,
+          forgotten: false,
+          worktreeRemoved: false,
+          branchDeleted: false,
+          error: `Couldn't stop the thread's agent: ${error instanceof Error ? error.message : String(error)}`,
+          notices: [],
+        };
+      }
+      const exited = await this.waitForEnd(key, 5000);
+      if (!exited) {
+        return {
+          ok: false,
+          forgotten: false,
+          worktreeRemoved: false,
+          branchDeleted: false,
+          error: "The thread's agent did not exit in time; the worktree and thread were kept.",
+          notices: [],
+        };
+      }
+    }
+
+    childTabs.forget(key);
+    await closeThreadChildren(key).catch(() => {});
+
+    const target = await repoStore.targetForPath(owned.parentRepo);
+    if (!target) {
+      return {
+        ok: false,
+        forgotten: false,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        error: `Couldn't open parent repository ${owned.parentRepo}; the worktree and thread were kept.`,
+        notices: [],
+      };
+    }
+
+    let trusted: string | null;
+    try {
+      trusted = await repoStore.trustRepo(owned.worktreePath);
+    } catch (error) {
+      return {
+        ok: false,
+        forgotten: false,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        error: error instanceof Error ? error.message : String(error),
+        notices: [],
+      };
+    }
+    if (!trusted) {
+      return {
+        ok: false,
+        forgotten: false,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        error: "Worktree removal was cancelled because the checkout is not trusted; the thread was kept.",
+        notices: [],
+      };
+    }
+
+    const force = options.forceWorktree === true;
+    const removed = await repoStore.removeWorktree(owned.worktreePath, force, target, true);
+    if (!removed.ok) {
+      const error = removed.error ?? "Couldn't remove the worktree.";
+      return {
+        ok: false,
+        forgotten: false,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        dirtyBlocked: !force && isDirtyWorktreeError(error),
+        error,
+        notices: [],
+      };
+    }
+
+    const notices = [...worktreeSetupNotices(removed.output ?? {}, "remove")];
+    const stranded = get(repoStore).openTabs.find((tab) => tab.path === owned.worktreePath);
+    if (stranded) await repoStore.closeTab(stranded.id);
+
+    let branchDeleted = false;
+    if (options.deleteBranch && owned.branch?.startsWith("mavi/")) {
+      const deleted = await repoStore.deleteBranch(owned.branch, false, target, true);
+      if (deleted.ok) {
+        branchDeleted = true;
+      } else {
+        notices.push(`Branch ${owned.branch} was kept: ${deleted.error ?? "it may have unmerged commits."}`);
+      }
+    }
+
+    this.#dropRecord(key, record);
+    return {
+      ok: true,
+      forgotten: true,
+      worktreeRemoved: true,
+      branchDeleted,
+      notices,
+    };
   }
 
   /** Records that the conversation now lives in a terminal tab, or no longer does. */

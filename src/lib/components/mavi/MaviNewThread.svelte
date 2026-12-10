@@ -46,6 +46,7 @@
     type TriggerKind,
   } from "../../mavi/composerTriggers";
   import { isTauri } from "../../platform";
+  import { invoke } from "../../ipc/invoke";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
@@ -55,7 +56,7 @@
   import { listRepoFiles } from "../../files/repoListing";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
-  import { worktreeSetupNotices } from "../../branches/types";
+  import { worktreeSetupNotices, type WorktreeHooksPreview } from "../../branches/types";
   import { toastStore } from "../../stores/toastStore";
   import { runningAgents, terminalSessions } from "../../terminal/sessionRegistry";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
@@ -312,6 +313,77 @@
     if (busyHere) newWorktree = true;
   });
 
+  // Repository setup hooks run shell commands from a file the working tree
+  // controls, so they stay opt-in and require explicit byte-for-byte consent.
+  let runHooks = $state(false);
+  let hooksPreview = $state<WorktreeHooksPreview | null>(null);
+  let hooksError = $state<string | null>(null);
+  let hooksBusy = $state(false);
+  let hooksRequestSeq = 0;
+  let lastHooksRepo: string | null = untrack(() => $currentRepoPath);
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (repo !== lastHooksRepo) {
+      lastHooksRepo = repo;
+      hooksRequestSeq += 1;
+      runHooks = false;
+      hooksPreview = null;
+      hooksError = null;
+      hooksBusy = false;
+    }
+  });
+
+  $effect(() => {
+    if (!newWorktree) {
+      hooksRequestSeq += 1;
+      hooksPreview = null;
+      hooksError = null;
+      hooksBusy = false;
+    }
+  });
+
+  async function readHooksPreview() {
+    const repo = $currentRepoPath;
+    const seq = ++hooksRequestSeq;
+    hooksPreview = null;
+    hooksError = null;
+    if (!repo || !newWorktree || !runHooks) {
+      hooksBusy = false;
+      return;
+    }
+    hooksBusy = true;
+    try {
+      const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
+      if (seq === hooksRequestSeq && $currentRepoPath === repo) hooksPreview = preview;
+    } catch (err: unknown) {
+      if (seq === hooksRequestSeq && $currentRepoPath === repo) {
+        hooksError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (seq === hooksRequestSeq) hooksBusy = false;
+    }
+  }
+
+  async function approveHooks() {
+    const repo = $currentRepoPath;
+    const shown = hooksPreview;
+    if (!repo || !shown) return;
+    const seq = ++hooksRequestSeq;
+    hooksBusy = true;
+    hooksError = null;
+    try {
+      await invoke("cmd_approve_worktree_hooks", { repoPath: repo, content: shown.content });
+    } catch (err: unknown) {
+      if (seq === hooksRequestSeq && $currentRepoPath === repo) {
+        hooksError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (seq === hooksRequestSeq) hooksBusy = false;
+    }
+    if (seq === hooksRequestSeq && $currentRepoPath === repo) await readHooksPreview();
+  }
+
   let starting = $state(false);
   let error = $state<string | null>(null);
 
@@ -343,8 +415,15 @@
     maviPrefs.sendKey === "enter" ? "↵" : shortcutTextLabel("⌘↵", $hostPlatform.os),
   );
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
+  let hooksApprovalBlocked = $derived(
+    (where === "local" || agent === "agy") &&
+      newWorktree &&
+      runHooks &&
+      (hooksBusy || (hooksPreview !== null && !hooksPreview.approved)),
+  );
   let ready = $derived(
     (message.trim().length > 0 || attachments.length > 0) &&
+      !hooksApprovalBlocked &&
       (agent === "agy"
         ? !!$currentRepoPath
         : (mode !== "bypass" || acknowledged) &&
@@ -632,8 +711,9 @@
           await persistAgyModelDefault(model);
         }
         if (newWorktree) {
-          repoPath = await createWorktree(repoPath);
-          if (!repoPath) return;
+          const created = await createWorktree(repoPath);
+          if (!created) return;
+          repoPath = created.worktreePath;
           await repoStore.trustRepo(repoPath);
           await repoStore.openRepo(repoPath, { activate: true });
         }
@@ -649,9 +729,11 @@
       }
 
       let repoPath = $currentRepoPath;
+      let createdWorktree: { parentRepo: string; worktreePath: string; branch: string } | null = null;
       if (where === "local" && newWorktree && repoPath) {
-        repoPath = await createWorktree(repoPath);
-        if (!repoPath) return;
+        createdWorktree = await createWorktree(repoPath);
+        if (!createdWorktree) return;
+        repoPath = createdWorktree.worktreePath;
       }
       const key = await maviStore.create({
         target:
@@ -663,6 +745,15 @@
         model: model.trim() || undefined,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
+        branch: createdWorktree?.branch ?? (where === "local" ? $repoStore.currentBranch || null : null),
+        worktree: createdWorktree
+          ? {
+              parentRepo: createdWorktree.parentRepo,
+              worktreePath: createdWorktree.worktreePath,
+              branch: createdWorktree.branch,
+              ownedByMavi: true,
+            }
+          : undefined,
       });
       onStarted(key);
     } catch (e) {
@@ -672,8 +763,14 @@
     }
   }
 
-  /** Creates the sibling worktree; its path, or null after saying why not. */
-  async function createWorktree(repo: string): Promise<string | null> {
+  /** Creates the sibling worktree; its metadata, or null after saying why not. */
+  async function createWorktree(
+    repo: string,
+  ): Promise<{ parentRepo: string; worktreePath: string; branch: string } | null> {
+    if (runHooks && hooksPreview && !hooksPreview.approved) {
+      error = `Approve ${hooksPreview.file} or disable setup hooks before creating the worktree.`;
+      return null;
+    }
     const plan = planWorktree(repo, slugFromMessage(message || fallbackTitleForAttachments(attachments)));
     if (!plan) {
       error = "Couldn't work out where to put a sibling worktree for this repository.";
@@ -686,7 +783,7 @@
         startPoint: null,
         detach: false,
         cowCaches: true,
-        runHooks: false,
+        runHooks: runHooks && Boolean(hooksPreview?.approved),
         zeroCopyDevmap: false,
         seedDevmap: true,
         sparsePaths: null,
@@ -700,7 +797,11 @@
       return null;
     }
     for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
-    return outcome.output?.path ?? plan.path;
+    return {
+      parentRepo: repo,
+      worktreePath: outcome.output?.path ?? plan.path,
+      branch: outcome.output?.branch ?? plan.branch,
+    };
   }
 
   function onKeydown(event: KeyboardEvent) {
@@ -1047,8 +1148,54 @@
                         ? "Another Mavi thread is working in this repository; a thread needs a worktree of its own."
                         : "A sibling worktree on a new mavi/ branch, so this thread's changes stay apart."}
                       checked={newWorktree}
-                      onchange={(next) => (newWorktree = next)}
+                      onchange={(next) => {
+                        newWorktree = next;
+                        if (next && runHooks) void readHooksPreview();
+                      }}
                     />
+                    {#if newWorktree}
+                      <Checkbox
+                        label="Run setup hooks (.gitpulse/hooks)"
+                        description="Runs approved post_create commands in the new worktree."
+                        checked={runHooks}
+                        onchange={(next) => {
+                          runHooks = next;
+                          void readHooksPreview();
+                        }}
+                      />
+                      {#if runHooks}
+                        <div class="rounded-xl bg-surface p-2 text-micro text-textMuted" data-testid="mavi-worktree-hooks-consent">
+                          {#if hooksError}
+                            <p class="text-danger">{hooksError}</p>
+                          {:else if hooksBusy && !hooksPreview}
+                            <p>Reading the hooks file…</p>
+                          {:else if !hooksPreview}
+                            <p>This repository has no hooks file.</p>
+                          {:else}
+                            <p>
+                              {hooksPreview.file} runs these shell commands in the new worktree:
+                            </p>
+                            <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
+                            {#if hooksPreview.approved}
+                              <p class="mt-1 text-ok">Approved. Editing the file asks again.</p>
+                            {:else}
+                              <p class="mt-1 text-warn">Not approved: nothing runs until you approve exactly this text.</p>
+                              <button
+                                type="button"
+                                class="gp-btn mt-1.5"
+                                data-variant="primary"
+                                data-size="sm"
+                                data-testid="mavi-approve-hooks-btn"
+                                disabled={hooksBusy}
+                                onclick={() => void approveHooks()}
+                              >
+                                Approve these hooks
+                              </button>
+                            {/if}
+                          {/if}
+                        </div>
+                      {/if}
+                    {/if}
                   {:else}
                     <p class="text-meta text-textMuted">Open a repository first.</p>
                   {/if}
@@ -1139,6 +1286,15 @@
 
   {#if error}
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
+  {/if}
+
+  {#if hooksApprovalBlocked && openPopover !== "target" && hooksPreview && !hooksPreview.approved}
+    <div class="gp-notice text-meta w-full mx-0 flex flex-wrap items-center justify-between gap-2" data-tone="warn" role="status">
+      <span>Setup hooks in <span class="font-mono">{hooksPreview.file}</span> require approval before starting.</span>
+      <button type="button" class="gp-btn" data-size="sm" data-variant="primary" onclick={() => togglePopover("target")}>
+        Review &amp; approve hooks
+      </button>
+    </div>
   {/if}
 
   {#if where === "ssh" && agent === "claude"}
