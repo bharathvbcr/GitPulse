@@ -69,13 +69,16 @@ pub trait HotspotSecretStore: Send + Sync {
     fn delete_secret(&self, ssid: &str) -> Result<(), String>;
 }
 
-/// Non-macOS / test fallback secret store that reports unsupported on writes.
+/// Fallback secret store for platforms without a supported OS keychain backend.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnsupportedHotspotSecretStore;
 
 impl HotspotSecretStore for UnsupportedHotspotSecretStore {
     fn save_secret(&self, _ssid: &str, _password: &str) -> Result<(), String> {
-        Err("Hotspot Keychain storage is supported only on macOS.".into())
+        Err(
+            "Hotspot OS keychain storage requires macOS Keychain, Linux Secret Service, or Windows Credential Manager."
+                .into(),
+        )
     }
 
     fn read_secret(&self, _ssid: &str) -> Result<Option<String>, String> {
@@ -84,6 +87,48 @@ impl HotspotSecretStore for UnsupportedHotspotSecretStore {
 
     fn delete_secret(&self, _ssid: &str) -> Result<(), String> {
         Ok(())
+    }
+}
+
+/// Cross-platform OS keychain secret store backed by [`crate::secitem::SecItems`]
+/// (`Security.framework` on macOS, Secret Service on Linux, Credential Manager on Windows).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KeychainHotspotSecrets;
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+impl KeychainHotspotSecrets {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+impl HotspotSecretStore for KeychainHotspotSecrets {
+    fn save_secret(&self, ssid: &str, password: &str) -> Result<(), String> {
+        let ssid = validate_ssid(ssid)?;
+        if password.is_empty() {
+            return Err("Hotspot password cannot be empty.".into());
+        }
+        crate::secitem::SecItems.upsert(KEYCHAIN_SERVICE, ssid, password.as_bytes())
+    }
+
+    fn read_secret(&self, ssid: &str) -> Result<Option<String>, String> {
+        use crate::secitem::GenericPasswords as _;
+        let ssid = validate_ssid(ssid)?;
+        crate::secitem::SecItems
+            .read(KEYCHAIN_SERVICE, ssid)?
+            .map(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|_| "Keychain hotspot secret is not valid UTF-8".to_string())
+            })
+            .transpose()
+    }
+
+    fn delete_secret(&self, ssid: &str) -> Result<(), String> {
+        use crate::secitem::GenericPasswords as _;
+        let ssid = validate_ssid(ssid)?;
+        crate::secitem::SecItems.delete(KEYCHAIN_SERVICE, ssid)
     }
 }
 
@@ -392,45 +437,6 @@ mod imp {
     use objc2_foundation::{NSError, NSSet, NSString};
     use std::sync::OnceLock;
 
-    use crate::secitem::{GenericPasswords, SecItems};
-
-    /// Keychain secret store backed directly by `Security.framework` C FFI,
-    /// through the shared [`crate::secitem`] client.
-    #[derive(Debug, Default, Clone, Copy)]
-    pub struct KeychainHotspotSecrets;
-
-    impl KeychainHotspotSecrets {
-        pub const fn new() -> Self {
-            Self
-        }
-    }
-
-    impl HotspotSecretStore for KeychainHotspotSecrets {
-        fn save_secret(&self, ssid: &str, password: &str) -> Result<(), String> {
-            let ssid = validate_ssid(ssid)?;
-            if password.is_empty() {
-                return Err("Hotspot password cannot be empty.".into());
-            }
-            SecItems.upsert(KEYCHAIN_SERVICE, ssid, password.as_bytes())
-        }
-
-        fn read_secret(&self, ssid: &str) -> Result<Option<String>, String> {
-            let ssid = validate_ssid(ssid)?;
-            SecItems
-                .read(KEYCHAIN_SERVICE, ssid)?
-                .map(|bytes| {
-                    String::from_utf8(bytes)
-                        .map_err(|_| "Keychain hotspot secret is not valid UTF-8".to_string())
-                })
-                .transpose()
-        }
-
-        fn delete_secret(&self, ssid: &str) -> Result<(), String> {
-            let ssid = validate_ssid(ssid)?;
-            SecItems.delete(KEYCHAIN_SERVICE, ssid)
-        }
-    }
-
     static CORE_WLAN_LOADED: OnceLock<Result<(), String>> = OnceLock::new();
 
     /// Ensures `CoreWLAN.framework` is loaded into the process before calling
@@ -667,13 +673,13 @@ mod imp {
 #[cfg(target_os = "macos")]
 pub use imp::{
     connect_hotspot_in_process, ensure_corewlan, probe_wifi_status, try_restore_primary_wifi,
-    KeychainHotspotSecrets, WifiStatus,
+    WifiStatus,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub type PlatformHotspotSecretStore = KeychainHotspotSecrets;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub type PlatformHotspotSecretStore = UnsupportedHotspotSecretStore;
 
 #[cfg(not(target_os = "macos"))]

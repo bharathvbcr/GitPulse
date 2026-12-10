@@ -252,6 +252,47 @@ fn default_remote_config_version() -> u32 {
     REMOTE_CONFIG_SCHEMA_VERSION
 }
 
+/// Fail-closed E2EE cryptography audit gate (constitution rule 4; `[T-11]` in
+/// `specs/003-primary-and-labs-editions/tasks.md`).
+///
+/// Must remain `false` until external cryptography audit sign-off closes `[T-11]`.
+pub const CRYPTO_AUDIT_APPROVED: bool = false;
+
+/// Error returned when an E2EE secret-bundle operation is blocked by the
+/// fail-closed cryptography audit gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CryptoAuditGateError {
+    pub message: String,
+}
+
+impl std::fmt::Display for CryptoAuditGateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CryptoAuditGateError {}
+
+/// Evaluates the local fail-closed crypto-audit gate for encrypted secret bundles.
+///
+/// Operates fully offline (`requires_sign_in: false`, zero relay calls).
+/// Refuses bundle creation, decryption, and re-keying by default while
+/// [`CRYPTO_AUDIT_APPROVED`] is `false` unless `allow_unreviewed_crypto` is
+/// explicitly set for local audit/testing harnesses.
+pub fn evaluate_crypto_audit_gate(
+    allow_unreviewed_crypto: bool,
+) -> Result<(), CryptoAuditGateError> {
+    if CRYPTO_AUDIT_APPROVED || allow_unreviewed_crypto {
+        Ok(())
+    } else {
+        Err(CryptoAuditGateError {
+            message: "crypto_audit_gate_active: encrypted secret bundle operations are disabled \
+                      until external cryptography audit sign-off closes [T-11]"
+                .to_string(),
+        })
+    }
+}
+
 /// Persisted remote-control configuration loaded by `wayloded --relay`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteControlConfig {
@@ -261,6 +302,10 @@ pub struct RemoteControlConfig {
     pub tier: Tier,
     #[serde(default)]
     pub remote_control_enabled: bool,
+    /// Explicit local override for audit/testing harnesses while `[T-11]` is
+    /// still open; defaults to `false` (fail closed).
+    #[serde(default)]
+    pub allow_unreviewed_crypto: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     /// Separate entitlement for `pty.input` RCE surface (Opus P0-7); off by default.
@@ -290,6 +335,7 @@ impl Default for RemoteControlConfig {
             version: REMOTE_CONFIG_SCHEMA_VERSION,
             tier: Tier::Free,
             remote_control_enabled: false,
+            allow_unreviewed_crypto: false,
             relay_url: None,
             pty_input_entitled: false,
             keychain_access_group: default_keychain_access_group(),
@@ -684,7 +730,7 @@ mod macos_keychain_probe {
     }
 }
 
-/// Non-blocking (<1ms) Keychain probe. Never triggers a GUI prompt or hangs.
+/// Non-blocking Keychain probe. Never triggers a GUI prompt or hangs.
 pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
     if access_group.trim().is_empty() {
         return KeychainStatus::Unavailable {
@@ -695,11 +741,25 @@ pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
     {
         macos_keychain_probe::probe(access_group)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        match crate::secitem::probe_os_keychain_status() {
+            crate::secitem::KeychainProbeOutcome::Unlocked => KeychainStatus::Unlocked {
+                access_group: access_group.to_string(),
+            },
+            crate::secitem::KeychainProbeOutcome::Locked(reason) => {
+                KeychainStatus::KeychainLocked { reason }
+            }
+            crate::secitem::KeychainProbeOutcome::Unavailable(reason) => {
+                KeychainStatus::Unavailable { reason }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = access_group;
         KeychainStatus::Unavailable {
-            reason: "OS Secret Service trust anchor is not provisioned on this platform".into(),
+            reason: "OS keychain trust anchor is not supported on this platform".into(),
         }
     }
 }
