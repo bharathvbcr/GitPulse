@@ -32,6 +32,7 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -187,6 +188,8 @@ function newKey(): string {
 
 export interface NewThreadOptions {
   target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
+  backend?: MaviBackend;
+  launcherId?: string;
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
@@ -432,6 +435,10 @@ class MaviStore {
         record.lastActivityAt = summary.last_activity_ms;
         changed = true;
       }
+      if (summary.backend && record.backend !== summary.backend) {
+        record.backend = summary.backend;
+        changed = true;
+      }
       if (summary.conversation_id && record.conversationId !== summary.conversation_id) {
         record.conversationId = summary.conversation_id;
         changed = true;
@@ -580,17 +587,22 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.backend) request.backend = options.backend;
+    if (options.launcherId) request.launcherId = options.launcherId;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
     const summary = await maviClient.start(request);
     const target: MaviTarget = summary.target;
     const now = Date.now();
+    const backend = options.backend ?? summary.backend;
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
       title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
+      ...(backend ? { backend } : {}),
+      ...(options.launcherId ? { launcherId: options.launcherId } : {}),
       mode: options.mode,
       model: options.model ?? null,
       conversationId: null,
@@ -630,6 +642,8 @@ class MaviStore {
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.backend) base.backend = record.backend;
+    if (record.launcherId) base.launcherId = record.launcherId;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];

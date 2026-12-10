@@ -44,9 +44,9 @@ describe("thread records in storage", () => {
         { key: 1, target: { kind: "local", root: "/r" } },
         { key: "no-target" },
         { key: "bad-target", target: { kind: "ftp" } },
-        // A session id the host never issues, a conversation id that is not a
-        // uuid, and missing fields: kept as a record, with those fields cleared.
-        { key: "loose", target: { kind: "ssh", host: "gpu", dir: "~/x" }, sessionId: "s1", conversationId: "nope", title: 7 },
+        // A session id the host never issues, a blank conversation id, and
+        // missing fields: kept as a record, with those fields cleared.
+        { key: "loose", target: { kind: "ssh", host: "gpu", dir: "~/x" }, sessionId: "s1", conversationId: "   ", title: 7 },
       ]),
     );
     expect(readThreadRecords(storage)).toEqual([
@@ -63,6 +63,28 @@ describe("thread records in storage", () => {
         seenAt: 0,
         movedToTerminalAt: null,
       },
+    ]);
+  });
+
+  it("preserves opaque non-UUID conversation IDs and backend/launcherId metadata", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("codex-thread", {
+        backend: "codex",
+        conversationId: "thr_codex_01abc",
+        lastActivityAt: 20,
+      }),
+      record("acp-thread", {
+        backend: "acp",
+        launcherId: "opencode",
+        conversationId: "acp-session-99",
+        lastActivityAt: 10,
+      }),
+    ]);
+    const read = readThreadRecords(storage);
+    expect(read.map((r) => ({ key: r.key, backend: r.backend, launcherId: r.launcherId, conversationId: r.conversationId }))).toEqual([
+      { key: "codex-thread", backend: "codex", launcherId: undefined, conversationId: "thr_codex_01abc" },
+      { key: "acp-thread", backend: "acp", launcherId: "opencode", conversationId: "acp-session-99" },
     ]);
   });
 
