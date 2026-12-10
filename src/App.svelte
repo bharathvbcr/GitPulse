@@ -992,24 +992,6 @@
       }
     };
 
-    /**
-     * Actions the app keymap (`resolveKeymap`: Settings overrides, feature
-     * gates) answers. `keymapStore` also binds chords for them by default; the
-     * global handler leaves those to the app keymap so there is one owner per
-     * chord. A leader stroke still dispatches them through `dispatchKeyAction`.
-     */
-    const APP_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
-      "palette.open",
-      "shortcuts.open",
-      "settings.open",
-      "terminal.dock",
-      "agents.open",
-      "fleet.open",
-      "zoom.in",
-      "zoom.out",
-      "zoom.reset",
-    ]);
-
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
       const isInput =
@@ -1151,15 +1133,9 @@
         }
       }
 
-      if (keymapHit?.kind === "action") {
-        if (APP_KEYMAP_ACTIONS.has(keymapHit.action)) {
-          // `resolveKeymap` above owns these chords (Settings overrides and
-          // feature gates, palette toggle included); answering them here too
-          // would bypass a hidden feature or a rebinding.
-        } else if (dispatchKeyAction(keymapHit.action)) {
-          e.preventDefault();
-          return;
-        }
+      if (keymapHit?.kind === "action" && dispatchKeyAction(keymapHit.action)) {
+        e.preventDefault();
+        return;
       }
 
       if (
@@ -2138,7 +2114,7 @@
       <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
     {/if}
     {#if shortcutsMounted}
-      <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
+      <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false), onOpenSettings: () => { isShortcutsOpen = false; void openSettingsSection("keybindings"); } }} />
     {/if}
     {#if paletteMounted}
       <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }} />

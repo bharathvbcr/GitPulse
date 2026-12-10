@@ -39,7 +39,8 @@ Configure visual appearance in **Settings → Appearance** (see [macOS appearanc
 ## Mods & Custom Keybindings
 
 - **Declarative Mods (`Settings → Mods`, `waylode-mod/1`)**: extend Waylode with scoped, sanitized CSS, custom Command Palette commands, and status-bar slots. Every mod stays off until you explicitly enable its card (consent-gated by content hash), and **Help → Enable Safe Mode (Disable Mods)** disables all mods at once.
-- **Custom Keybindings**: open the keyboard shortcuts window, click any chord to record a replacement, or click **Reset all** to restore defaults.
+- **Custom Keybindings (`Settings → Keybindings`)**: the single editor for all shortcuts—edit **App & Navigation** chords (Command Palette, Settings, Views, Fleet, Agents, Terminal Dock, Zoom, Zen Mode), scoped **Global / Diff / Terminal / Tasks / Leader** bindings, switch between the **Default** and **Vim Triage** presets, inspect cross-store chord conflicts, and export/import dotfiles config JSON.
+- **Keyboard Shortcuts Window (`?` or `⌘/` / `Ctrl+/`)**: a live, searchable reference sheet that reflects your active custom chords and links directly to **Settings → Keybindings** via **Customize in Settings…**.
 - **Command Palette (`⌘K`)**: 8 modes (`>`, `/`, `%`, `#`, `@`, `:`, `::`, `?`, with `~` suffix support on `::` queries).
 
 ## Portable Profiles
