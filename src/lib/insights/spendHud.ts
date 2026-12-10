@@ -6,6 +6,92 @@ export interface SpendBreakerConfig {
   enabled: boolean;
   daily_cap_usd: number | null;
   session_cap_usd: number | null;
+  daily_override_until_utc?: string;
+  waived_sessions?: string[];
+}
+
+export const SPEND_BREAKER_MAX_USD = 100_000;
+
+export const SPEND_BREAKER_DEFAULTS: SpendBreakerConfig = {
+  enabled: true,
+  daily_cap_usd: 25,
+  session_cap_usd: 5,
+  waived_sessions: [],
+};
+
+export const SPEND_BREAKERS_UPDATED_EVENT = "waylode:spend-breakers-updated";
+
+export const SPEND_BREAKERS_SETTING_ID = "spend-breakers";
+
+/** Opens Settings directly to the Spend Breakers card in the Agents section. */
+export function openSpendBreakersSettings(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent("waylode:open-settings", {
+      detail: { section: "agents", setting: SPEND_BREAKERS_SETTING_ID },
+    }),
+  );
+}
+
+/**
+ * Validates a USD cap input string using the same bounds as Rust's
+ * `validate_breaker_config` (blank = unbounded, otherwise finite and in `(0, $100,000]`).
+ */
+export function validateSpendCapInput(
+  raw: string | number | null | undefined,
+  label: string,
+): { value: number | null; error: string | null } {
+  if (raw === null || raw === undefined) {
+    return { value: null, error: null };
+  }
+  const trimmed = String(raw).trim();
+  if (trimmed.length === 0) {
+    return { value: null, error: null };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > SPEND_BREAKER_MAX_USD) {
+    return {
+      value: null,
+      error: `${label} must be greater than $0.00 and at most $${SPEND_BREAKER_MAX_USD}.`,
+    };
+  }
+  return { value: parsed, error: null };
+}
+
+/** Returns true when `daily_override_until_utc` is a valid ISO timestamp strictly after `nowMs`. */
+export function isDailyOverrideActive(
+  config: Pick<SpendBreakerConfig, "daily_override_until_utc"> | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  const raw = config?.daily_override_until_utc?.trim();
+  if (!raw) return false;
+  const untilMs = Date.parse(raw);
+  return Number.isFinite(untilMs) && untilMs > nowMs;
+}
+
+/**
+ * Computes a future UTC ISO-8601 expiry timestamp for a daily cap snooze:
+ * - `"1h"`: one hour from `nowMs`
+ * - `"utc_day"`: next UTC midnight (`00:00:00.000Z`), i.e. rest of the current UTC day
+ */
+export function computeDailySnoozeUntilUtc(
+  mode: "1h" | "utc_day",
+  nowMs: number = Date.now(),
+): string {
+  if (mode === "1h") {
+    return new Date(nowMs + 3_600_000).toISOString();
+  }
+  const now = new Date(nowMs);
+  const nextUtcMidnight = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + 1,
+    0,
+    0,
+    0,
+    0,
+  );
+  return new Date(nextUtcMidnight).toISOString();
 }
 
 export interface SessionSpendRow {
@@ -173,6 +259,7 @@ export function computeLiveSpendHud(input: {
   } else if (
     summary?.breakers.enabled &&
     summary.breakers.daily_cap_usd &&
+    !isDailyOverrideActive(summary.breakers) &&
     costUsd >= summary.breakers.daily_cap_usd * 0.8
   ) {
     alertLevel = "warn";

@@ -287,13 +287,17 @@
     paletteOpenSignal += 1;
   }
 
-  /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
-  async function openSettingsSection(section: SettingsSectionId) {
+  /** Opens Settings directly to a section (and optional setting card), waiting for the lazy chunk on first open. */
+  async function openSettingsSection(section: SettingsSectionId, setting: string | null = null) {
     requestedSettingsSection = section;
     isSettingsModalOpen = true;
     await loadSettingsModal();
     await tick();
-    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
+    window.dispatchEvent(
+      new CustomEvent("waylode:open-settings", {
+        detail: setting ? { section, setting } : { section },
+      }),
+    );
   }
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
@@ -831,12 +835,14 @@
     track(() => window.removeEventListener("gitpulse:settings", openSettings));
 
     const openSettingsWithSection = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
+      const detail = (event as CustomEvent<{ section?: unknown; setting?: unknown }>).detail;
+      const section = detail?.section;
       if (typeof section !== "string" || section.length === 0) return;
       const typed = section as SettingsSectionId;
+      const setting = typeof detail?.setting === "string" && detail.setting.length > 0 ? detail.setting : null;
       requestedSettingsSection = typed;
       if (!isSettingsModalOpen) {
-        void openSettingsSection(typed);
+        void openSettingsSection(typed, setting);
       }
     };
     window.addEventListener("waylode:open-settings", openSettingsWithSection);

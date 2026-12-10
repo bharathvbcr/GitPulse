@@ -415,6 +415,10 @@ pub struct SpendBreakerConfig {
     pub daily_cap_usd: Option<f64>,
     #[serde(default)]
     pub session_cap_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_override_until_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waived_sessions: Vec<String>,
 }
 
 impl Default for SpendBreakerConfig {
@@ -423,8 +427,30 @@ impl Default for SpendBreakerConfig {
             enabled: true,
             daily_cap_usd: Some(25.0),
             session_cap_usd: Some(5.0),
+            daily_override_until_utc: None,
+            waived_sessions: Vec::new(),
         }
     }
+}
+
+const MAX_WAIVED_SESSIONS: usize = 256;
+const MAX_WAIVED_SESSION_ID_BYTES: usize = 256;
+
+/// Returns `true` when `daily_override_until_utc` is a valid UTC timestamp strictly after `now_ms`.
+pub fn is_daily_override_active_at(breakers: &SpendBreakerConfig, now_ms: u64) -> bool {
+    breakers
+        .daily_override_until_utc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(crate::ledger::ids::parse_event_time)
+        .is_some_and(|until_ms| until_ms > now_ms)
+}
+
+/// Returns `true` when `session_id` is explicitly waived in `breakers.waived_sessions`.
+pub fn is_session_waived(breakers: &SpendBreakerConfig, session_id: &str) -> bool {
+    let sid = session_id.trim();
+    !sid.is_empty() && breakers.waived_sessions.iter().any(|w| w.trim() == sid)
 }
 
 pub fn validate_breaker_config(cfg: &SpendBreakerConfig) -> Result<(), String> {
@@ -440,7 +466,51 @@ pub fn validate_breaker_config(cfg: &SpendBreakerConfig) -> Result<(), String> {
             }
         }
     }
+    if let Some(raw_ts) = cfg.daily_override_until_utc.as_deref() {
+        let trimmed = raw_ts.trim();
+        if trimmed.is_empty() || crate::ledger::ids::parse_event_time(trimmed).is_none() {
+            return Err(
+                "Daily override expiry must be a valid UTC ISO-8601 timestamp.".to_string(),
+            );
+        }
+    }
+    if cfg.waived_sessions.len() > MAX_WAIVED_SESSIONS {
+        return Err(format!(
+            "At most {MAX_WAIVED_SESSIONS} waived sessions can be stored."
+        ));
+    }
+    for sid in &cfg.waived_sessions {
+        let trimmed = sid.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_WAIVED_SESSION_ID_BYTES {
+            return Err(format!(
+                "Waived session IDs must be non-empty and at most {MAX_WAIVED_SESSION_ID_BYTES} bytes."
+            ));
+        }
+    }
     Ok(())
+}
+
+fn normalize_breaker_config(cfg: &SpendBreakerConfig) -> SpendBreakerConfig {
+    let daily_override_until_utc = cfg
+        .daily_override_until_utc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut waived_sessions = Vec::new();
+    for sid in &cfg.waived_sessions {
+        let trimmed = sid.trim();
+        if !trimmed.is_empty() && !waived_sessions.iter().any(|existing| existing == trimmed) {
+            waived_sessions.push(trimmed.to_string());
+        }
+    }
+    SpendBreakerConfig {
+        enabled: cfg.enabled,
+        daily_cap_usd: cfg.daily_cap_usd,
+        session_cap_usd: cfg.session_cap_usd,
+        daily_override_until_utc,
+        waived_sessions,
+    }
 }
 
 pub fn load_breaker_config_in_dir(config_dir: Option<&Path>) -> SpendBreakerConfig {
@@ -461,7 +531,7 @@ pub fn load_breaker_config_in_dir(config_dir: Option<&Path>) -> SpendBreakerConf
         return SpendBreakerConfig::default();
     };
     if validate_breaker_config(&cfg).is_ok() {
-        cfg
+        normalize_breaker_config(&cfg)
     } else {
         SpendBreakerConfig::default()
     }
@@ -472,11 +542,12 @@ pub fn save_breaker_config_in_dir(
     cfg: &SpendBreakerConfig,
 ) -> Result<SpendBreakerConfig, String> {
     validate_breaker_config(cfg)?;
+    let normalized = normalize_breaker_config(cfg);
     let path = config_dir.join(SPEND_BREAKERS_FILE);
-    let bytes = serde_json::to_vec_pretty(cfg)
+    let bytes = serde_json::to_vec_pretty(&normalized)
         .map_err(|e| format!("Could not serialize {SPEND_BREAKERS_FILE}: {e}"))?;
     write_private_file_atomic(&path, &bytes, SPEND_BREAKERS_FILE)?;
-    Ok(cfg.clone())
+    Ok(normalized)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -603,11 +674,12 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
     Some((usage, model))
 }
 
-/// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
-pub fn evaluate_breakers(
+/// Evaluates solo daily/session runaway circuit breakers at `now_ms` (100% local & free in Primary).
+pub fn evaluate_breakers_at(
     breakers: &SpendBreakerConfig,
     today_cost_usd: f64,
     sessions: &[SessionSpendRow],
+    now_ms: u64,
 ) -> SpendBreakerStatus {
     if !breakers.enabled {
         return SpendBreakerStatus {
@@ -618,15 +690,19 @@ pub fn evaluate_breakers(
             reason: None,
         };
     }
-    let daily_tripped = breakers
-        .daily_cap_usd
-        .is_some_and(|cap| cap > 0.0 && today_cost_usd >= cap);
+    let daily_override_active = is_daily_override_active_at(breakers, now_ms);
+    let daily_tripped = !daily_override_active
+        && breakers
+            .daily_cap_usd
+            .is_some_and(|cap| cap > 0.0 && today_cost_usd >= cap);
     let tripped_sessions: Vec<String> = breakers
         .session_cap_usd
         .map(|cap| {
             sessions
                 .iter()
-                .filter(|s| cap > 0.0 && s.cost_usd >= cap)
+                .filter(|s| {
+                    cap > 0.0 && s.cost_usd >= cap && !is_session_waived(breakers, &s.session_id)
+                })
                 .map(|s| s.session_id.clone())
                 .collect()
         })
@@ -654,6 +730,20 @@ pub fn evaluate_breakers(
         tripped_sessions,
         reason,
     }
+}
+
+/// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
+pub fn evaluate_breakers(
+    breakers: &SpendBreakerConfig,
+    today_cost_usd: f64,
+    sessions: &[SessionSpendRow],
+) -> SpendBreakerStatus {
+    evaluate_breakers_at(
+        breakers,
+        today_cost_usd,
+        sessions,
+        crate::ledger::ids::now_millis(),
+    )
 }
 
 /// Computes local AI spend summary and circuit-breaker verdict from ingested
@@ -775,7 +865,8 @@ pub fn spend_summary_in_dir(
         .into_iter()
         .map(|(session_id, acc)| {
             let cost_usd = nano_to_usd(acc.cost_nano);
-            let tripped = session_cap.is_some_and(|cap| cap > 0.0 && cost_usd >= cap);
+            let tripped = session_cap.is_some_and(|cap| cap > 0.0 && cost_usd >= cap)
+                && !is_session_waived(&breakers, &session_id);
             SessionSpendRow {
                 session_id,
                 agent_kind: acc.agent_kind,
@@ -1022,6 +1113,7 @@ mod tests {
                 enabled: true,
                 daily_cap_usd: Some(1.0),
                 session_cap_usd: Some(0.5),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1149,24 +1241,142 @@ mod tests {
                 enabled: true,
                 daily_cap_usd: Some(0.0),
                 session_cap_usd: None,
+                ..Default::default()
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: Some(-5.0),
                 session_cap_usd: None,
+                ..Default::default()
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: Some(f64::NAN),
                 session_cap_usd: None,
+                ..Default::default()
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: None,
                 session_cap_usd: Some(250_000.0),
+                ..Default::default()
+            },
+            SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(5.0),
+                daily_override_until_utc: Some("not-a-timestamp".to_string()),
+                waived_sessions: Vec::new(),
+            },
+            SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(5.0),
+                daily_override_until_utc: None,
+                waived_sessions: vec!["   ".to_string()],
             },
         ] {
             assert!(validate_breaker_config(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn legacy_breaker_config_without_overrides_loads_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(SPEND_BREAKERS_FILE),
+            r#"{"enabled":true,"daily_cap_usd":40.0,"session_cap_usd":8.5}"#,
+        )
+        .unwrap();
+
+        let loaded = load_breaker_config_in_dir(Some(dir.path()));
+        assert!(loaded.enabled);
+        assert_eq!(loaded.daily_cap_usd, Some(40.0));
+        assert_eq!(loaded.session_cap_usd, Some(8.5));
+        assert_eq!(loaded.daily_override_until_utc, None);
+        assert!(loaded.waived_sessions.is_empty());
+    }
+
+    #[test]
+    fn daily_snooze_and_session_waiver_clear_tripped_breakers_and_rearm_on_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let (today, period) = utc_today_and_period();
+        for sid in ["sess-waived", "sess-other"] {
+            append(Draft {
+                repo_path: repo_str.clone(),
+                action: "session.usage".into(),
+                actor_kind: Some(ActorKind::Agent),
+                actor_id: Some("claude".into()),
+                session_id: Some(sid.into()),
+                outcome: Some(Outcome::Ok),
+                detail_json: Some(
+                    serde_json::json!({
+                        "model": "claude-sonnet-4-6",
+                        "usage": {
+                            "input": 200_000.0,
+                            "output": 50_000.0,
+                            "cache_read": 0,
+                            "cache_creation": 0
+                        }
+                    })
+                    .to_string(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let now_ms = crate::ledger::ids::now_millis();
+        let future_until = crate::ledger::ids::iso8601_utc(now_ms + 3_600_000);
+
+        // Activate a 1-hour daily snooze and waive only `sess-waived`.
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(1.0),
+                session_cap_usd: Some(0.5),
+                daily_override_until_utc: Some(future_until),
+                waived_sessions: vec!["sess-waived".to_string()],
+            },
+        )
+        .unwrap();
+
+        let summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        assert!(!summary.breaker_status.daily_tripped);
+        assert_eq!(summary.breaker_status.tripped_sessions, vec!["sess-other"]);
+        assert!(summary.breaker_status.tripped);
+
+        // Waived session is allowed while the other over-cap session stays blocked.
+        assert!(hook_refusal_in_dir(&repo_str, "sess-waived", Some(dir.path())).is_none());
+        let other_refusal = hook_refusal_in_dir(&repo_str, "sess-other", Some(dir.path()))
+            .expect("non-waived session must remain blocked");
+        assert!(other_refusal.contains("sess-other"), "{other_refusal}");
+
+        // Once the daily override expires, daily enforcement resumes automatically.
+        let expired_ms = now_ms + 3_600_001;
+        crate::ledger::ids::with_test_clock(expired_ms, || {
+            let expired_summary =
+                spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period))
+                    .unwrap();
+            assert!(expired_summary.breaker_status.daily_tripped);
+            let daily_refusal = hook_refusal_in_dir(&repo_str, "sess-waived", Some(dir.path()))
+                .expect("expired daily override must re-arm daily cap refusal");
+            assert!(
+                daily_refusal.contains("Daily AI spend cap reached"),
+                "{daily_refusal}"
+            );
+        });
     }
 }

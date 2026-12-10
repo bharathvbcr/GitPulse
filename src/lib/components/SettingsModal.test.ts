@@ -798,6 +798,15 @@ describe("SettingsModal Privacy & Permissions panel", () => {
     expect(source).toContain('window.addEventListener("waylode:open-settings"');
     expect(source).toContain("requestedSection = null");
   });
+
+  it("matches spend breakers in Agents for spend, budget, and breaker queries", () => {
+    for (const query of ["spend", "budget", "breaker"]) {
+      const result = matchSettings(query);
+      expect(result.settings, query).toContain("spend-breakers");
+      expect(result.sections, query).toContain("agents");
+    }
+    expect(source).toContain("revealSetting(");
+  });
 });
 
 describe("SettingsModal Updates panel", () => {

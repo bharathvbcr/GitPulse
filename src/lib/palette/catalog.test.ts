@@ -338,6 +338,15 @@ describe("command catalog and context", () => {
     expect((dispatchEvent.mock.lastCall?.[0] as CustomEvent).detail).toEqual({
       section: "permissions",
     });
+    const spendBreakersCmd = commands.find(command => command.id === "spend_breakers");
+    expect(spendBreakersCmd?.label).toBe("Open Spend Breakers settings");
+    expect(spendBreakersCmd?.closeBefore).toBe(true);
+    await spendBreakersCmd?.action();
+    expect(dispatchEvent.mock.lastCall?.[0].type).toBe("waylode:open-settings");
+    expect((dispatchEvent.mock.lastCall?.[0] as CustomEvent).detail).toEqual({
+      section: "agents",
+      setting: "spend-breakers",
+    });
     await helpCommands(() => {}).find(command => command.id === "help_shortcuts")?.action();
     expect(dispatchEvent.mock.lastCall?.[0].type).toBe("gitpulse:shortcuts");
     await commands.find(command => command.id === "optional_tools_setup")?.action();

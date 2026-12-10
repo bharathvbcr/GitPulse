@@ -548,7 +548,6 @@ pub async fn cmd_spend_summary(
 
 /// Persist solo daily & per-session USD runaway circuit breakers locally.
 #[tauri::command(async)]
-#[allow(dead_code)]
 pub async fn cmd_spend_breakers_save(
     config: crate::insights::spend::SpendBreakerConfig,
 ) -> Result<crate::insights::spend::SpendBreakerConfig, IpcError> {

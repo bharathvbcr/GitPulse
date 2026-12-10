@@ -145,6 +145,7 @@
     type EditorSegmentValue,
   } from "../desktop/editorChoice";
   import AgentLimitSetting from "./AgentLimitSetting.svelte";
+  import SpendBreakersSetting from "./SpendBreakersSetting.svelte";
   import { DEFAULT_LIVE_RUNS, MAX_LIVE_RUNS } from "../workbench/vocabulary";
   import { DEFAULT_TERMINAL_SESSIONS, MAX_TERMINAL_SESSIONS } from "../terminal/sessionLimit";
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
@@ -196,16 +197,49 @@
   const CLI_NAMES = { codeMap: "devmap", policy: "manvi" } as const;
 
   let activeSection = $state<SettingsSectionId>("appearance");
+  let pendingSettingFocus = $state<{ section: SettingsSectionId; setting: string } | null>(null);
+
+  async function revealSetting(section: SettingsSectionId, settingId: string) {
+    query = "";
+    activeSection = section;
+    await tick();
+    const panelEl = document.getElementById(`settings-panel-${section}`);
+    if (!panelEl) return;
+    const row = Array.from(panelEl.querySelectorAll<HTMLElement>("[data-setting]")).find(
+      (el) => el.dataset.setting === settingId,
+    );
+    if (!row) return;
+    const card = row.closest<HTMLElement>(".gp-card");
+    const target = card && card !== panelEl && panelEl.contains(card) ? card : row;
+    if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+    revealCard(target);
+  }
 
   $effect(() => {
     const onOpenSettings = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
+      const detail = (event as CustomEvent<{ section?: unknown; setting?: unknown }>).detail;
+      const section = detail?.section;
       if (!isSettingsSectionId(section)) return;
       query = "";
       activeSection = section;
+      const setting = typeof detail?.setting === "string" && detail.setting.length > 0 ? detail.setting : null;
+      if (setting) {
+        if (isOpen) {
+          void revealSetting(section, setting);
+        } else {
+          pendingSettingFocus = { section, setting };
+        }
+      }
     };
     window.addEventListener("waylode:open-settings", onOpenSettings);
     return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
+  });
+
+  $effect(() => {
+    if (!isOpen || !pendingSettingFocus) return;
+    const next = pendingSettingFocus;
+    pendingSettingFocus = null;
+    void revealSetting(next.section, next.setting);
   });
 
   $effect(() => {
@@ -1778,6 +1812,14 @@
                   </div>
                   <div data-setting="agent-shell-reads" hidden={!shown("agent-shell-reads")}>
                     <AgentShellReadsSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["spend-breakers"])}>
+                  <div data-setting="spend-breakers" hidden={!shown("spend-breakers")}>
+                    <SpendBreakersSetting
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$repoStore.currentPath}
+                    />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks"])}>
