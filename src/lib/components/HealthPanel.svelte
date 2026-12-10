@@ -107,6 +107,7 @@
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
+  import { HEALTH_LENSES, healthLensForSection, type HealthLensId } from "../health/sections";
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
@@ -115,12 +116,9 @@
   import { keyedList } from "../ui/eachKeys";
   import HealthSection from "./health/HealthSection.svelte";
   import HealthTable from "./health/HealthTable.svelte";
-  import HostLoadSection from "./health/HostLoadSection.svelte";
   import HealthSummaryCard from "./health/HealthSummaryCard.svelte";
   import GithubAlertsSection from "./health/GithubAlertsSection.svelte";
   import AlertLinkButton from "./health/AlertLinkButton.svelte";
-  import TerminalIncidentsSection from "./health/TerminalIncidentsSection.svelte";
-  import HostReliefSection from "./health/HostReliefSection.svelte";
   import SecretsSection from "./health/SecretsSection.svelte";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { runManviAction } from "../terminal/manviAction";
@@ -898,6 +896,8 @@
 
   let agentLauncher = $state<PromptLauncher>("claude");
   let agentAction = $state<HealthAgentAction>("deps");
+  let agentBarOpen = $state(false);
+  let activeLens = $state<HealthLensId>("security");
   let agentLaunching = $state(false);
   let agentPreviewOpen = $state(false);
   let agentCopied = $state(false);
@@ -934,10 +934,20 @@
    * what will be sent and chooses the agent before anything starts.
    */
   async function sendSecretsToAgent() {
+    agentBarOpen = true;
     agentAction = "secrets";
     agentPreviewOpen = true;
     await tick();
     agentRunButton?.focus();
+  }
+
+  /** Activates the owning lens before HealthSummaryCard scrolls and focuses a section. */
+  async function jumpToSection(id: string) {
+    const lens = healthLensForSection(id);
+    if (lens && activeLens !== lens) {
+      activeLens = lens;
+      await tick();
+    }
   }
 
   $effect(() => {
@@ -1063,6 +1073,7 @@
     cancelHealthAgentLaunch();
     untrack(() => {
       agentNotice = null;
+      activeLens = "security";
       expandedLists = { ...COLLAPSED_LISTS };
     });
     // Hydrate last-known data synchronously so a revisit renders instantly
@@ -1318,6 +1329,22 @@
       {/if}
     {/snippet}
     {#snippet actions()}
+      {#if $repoStore.currentPath}
+        <button
+          type="button"
+          onclick={() => (agentBarOpen = !agentBarOpen)}
+          aria-expanded={agentBarOpen}
+          aria-controls="health-agent-bar"
+          data-active={agentBarOpen ? "true" : "false"}
+          data-testid="health-agent-toggle"
+          class="gp-btn"
+          data-size="md"
+          title="Send a health task to a coding agent"
+        >
+          <Terminal size={13} />
+          Send to agent
+        </button>
+      {/if}
       <button
         type="button"
         aria-describedby="dependabot-permission-note"
@@ -1375,8 +1402,9 @@
        clipping at 1280px and has no room for two selects and three buttons.
        No `<details>` and no `overflow-auto` here — the health harness finds
        the permission disclosure and the scroller by position. -->
-  {#if $repoStore.currentPath}
+  {#if $repoStore.currentPath && agentBarOpen}
     <div
+      id="health-agent-bar"
       role="group"
       aria-label="Send a health task to a coding agent"
       class="px-4 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 shrink-0 text-meta"
@@ -1527,7 +1555,7 @@
       {/if}
       {#if summary}
         <HealthSection id="summary">
-          <HealthSummaryCard {summary} rendered={renderedSections} />
+          <HealthSummaryCard {summary} rendered={renderedSections} onJump={jumpToSection} />
         </HealthSection>
       {/if}
       {@render githubFreshness()}
@@ -1685,6 +1713,33 @@
         </HealthSection>
       {/if}
 
+      <div class="flex items-center justify-between gap-2 pt-1">
+        <div class="gp-segmented" role="tablist" aria-label="Health lenses">
+          {#each HEALTH_LENSES as lens (lens.id)}
+            <button
+              type="button"
+              role="tab"
+              id={`health-lens-tab-${lens.id}`}
+              aria-selected={activeLens === lens.id}
+              aria-controls={`health-lens-panel-${lens.id}`}
+              data-active={activeLens === lens.id ? "true" : "false"}
+              data-testid={`health-lens-${lens.id}`}
+              class="gp-seg-btn"
+              onclick={() => (activeLens = lens.id)}
+            >
+              {lens.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div
+        id={`health-lens-panel-${activeLens}`}
+        role="tabpanel"
+        aria-labelledby={`health-lens-tab-${activeLens}`}
+        class="space-y-6"
+      >
+      {#if activeLens === "security"}
       <HealthSection
         id="vulnerabilities"
         count={vulnerabilityCount}
@@ -1767,6 +1822,7 @@
 
       {@render githubSections()}
       {@render secretsSection()}
+      {:else if activeLens === "packages"}
 
       <HealthSection id="issues" count={issuesCount} tone={facetTone("issues")}>
         {#if shownReport.issues.length === 0}
@@ -1923,6 +1979,7 @@
           />
         {/if}
       </HealthSection>
+      {:else}
 
       <!-- Stated whether or not there is anything to show. Impact edges,
            symbol search and the dead-code table all go quiet without a code
@@ -2036,16 +2093,8 @@
           </div>
         {/if}
       </HealthSection>
-
-      <TerminalIncidentsSection />
-
-      <!-- Machine-wide, not this repository's: the same readings under every
-           repository's Health. Last, because it is context for the findings
-           above rather than one of them. -->
-      <HealthSection id="host-load">
-        <HostLoadSection />
-        <HostReliefSection />
-      </HealthSection>
+      {/if}
+      </div>
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}

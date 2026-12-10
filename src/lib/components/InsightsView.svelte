@@ -6,8 +6,6 @@
   /** Named once: the tab and its panel must agree on the id. */
   const view = "insights" as const;
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
-  const loadSearchInspector: ViewLoader = () => import("./insights/InsightsSearchInspector.svelte");
-  let toolsMode = $state<"closed" | "fts" | "mcp">("closed");
 
   /**
    * Insights: what this repository is like, as opposed to what is happening
@@ -38,34 +36,6 @@
 </script>
 
 <div class="flex-1 flex flex-col min-h-0">
-  <div class="shrink-0 px-4 py-1.5 flex items-center gap-2 bg-surface/40">
-    <span class="text-micro text-textMuted">Provenance &amp; MCP:</span>
-    <button
-      type="button"
-      class="gp-btn"
-      data-size="sm"
-      aria-pressed={toolsMode === "fts"}
-      data-testid="insights-fts-toggle"
-      onclick={() => (toolsMode = toolsMode === "fts" ? "closed" : "fts")}
-    >
-      Cross-Session FTS5 Search
-    </button>
-    <button
-      type="button"
-      class="gp-btn"
-      data-size="sm"
-      aria-pressed={toolsMode === "mcp"}
-      data-testid="insights-mcp-toggle"
-      onclick={() => (toolsMode = toolsMode === "mcp" ? "closed" : "mcp")}
-    >
-      Live MCP Inspector
-    </button>
-  </div>
-  {#if toolsMode !== "closed"}
-    <div class="shrink-0 p-3 bg-surface/60">
-      <LazyView load={loadSearchInspector} name="Search & MCP Inspector" props={{ initialTab: toolsMode }} />
-    </div>
-  {/if}
   <ViewSectionPanel {view} {section}>
 
     {#if section === "coverage"}

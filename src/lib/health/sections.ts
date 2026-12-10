@@ -124,24 +124,50 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     heading: "Dead-code candidates",
     summary: "Symbols the code map found no reference to.",
   },
-  {
-    id: "terminal-incidents",
-    label: "Terminal incidents",
-    heading: "Terminal incidents",
-    summary: "Terminal sessions that were killed together from outside Waylode, and who sent the signal.",
-  },
-  {
-    id: "host-load",
-    label: "Host load",
-    heading: "Host load",
-    summary:
-      "This machine's memory pressure, the agent sessions running on it, and what is using memory — for every repository, not just this one.",
-  },]);
+]);
 
 /** Section ids in rendered order. */
 export const HEALTH_SECTION_IDS: readonly string[] = Object.freeze(
   HEALTH_SECTIONS.map((section) => section.id),
 );
+
+export type HealthLensId = "security" | "packages" | "code-map";
+
+export interface HealthLensSpec {
+  id: HealthLensId;
+  label: string;
+  sectionIds: readonly string[];
+}
+
+/**
+ * Inline lenses organizing repository-scoped findings below the summary card.
+ * Machine-wide telemetry (terminal incidents, host load) lives in Diagnostics.
+ */
+export const HEALTH_LENSES: readonly HealthLensSpec[] = Object.freeze([
+  {
+    id: "security",
+    label: "Security & Dependencies",
+    sectionIds: Object.freeze(["vulnerabilities", "dependabot", "code-scanning", "secrets"]),
+  },
+  {
+    id: "packages",
+    label: "Packages & Config",
+    sectionIds: Object.freeze(["issues", "outdated", "packages"]),
+  },
+  {
+    id: "code-map",
+    label: "Code Map & Dead Code",
+    sectionIds: Object.freeze(["code-graph", "dead-code"]),
+  },
+]);
+
+/** Returns the Health lens that owns a catalog section, or null if always visible. */
+export function healthLensForSection(sectionId: string): HealthLensId | null {
+  for (const lens of HEALTH_LENSES) {
+    if (lens.sectionIds.includes(sectionId)) return lens.id;
+  }
+  return null;
+}
 
 /** DOM id of a section's region, used by both the section and its jump chip. */
 export function healthSectionDomId(id: string): string {

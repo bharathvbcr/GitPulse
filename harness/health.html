@@ -255,7 +255,7 @@
       const { repoStore } = await import("../src/lib/stores/repoStore");
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
       const { createChecks, CheckFailed } = await import("./checks.ts");
-      const { HEALTH_SECTIONS } = await import("../src/lib/health/sections.ts");
+      const { HEALTH_SECTIONS, HEALTH_LENSES } = await import("../src/lib/health/sections.ts");
       const { get } = await import("svelte/store");
       at.repo = () => get(repoStore.currentPath);
       const { diagnostics } = await import("../src/lib/diagnostics/diagnostics.ts");
@@ -293,9 +293,23 @@
       const button = name => [...root.querySelectorAll("button")]
         .find(node => (node.getAttribute("aria-label") || node.textContent.trim()).includes(name));
       const section = id => root.querySelector(`[data-health-section="${id}"]`);
+      const selectLens = async id => {
+        const tab = root.querySelector(`[data-testid="health-lens-${id}"]`);
+        if (tab && tab.getAttribute("aria-selected") !== "true") {
+          tab.click();
+          await tick();
+        }
+      };
       const scroller = () => root.querySelector("[data-page-body]");
       const header = () => root.querySelector(".gp-header");
+      const agentToggle = () => root.querySelector('[data-testid="health-agent-toggle"]');
       const agentBar = () => root.querySelector('[aria-label="Send a health task to a coding agent"]');
+      const openAgentBar = async () => {
+        if (!agentBar() && agentToggle()) {
+          agentToggle().click();
+          await tick();
+        }
+      };
       const rescan = async next => {
         mode = next;
         button("Scan local").click();
@@ -338,20 +352,30 @@
           });
           check("the verdict is above the fold", () =>
             section("summary").getBoundingClientRect().bottom < scroller().getBoundingClientRect().bottom);
-          check("findings come before inventory", () =>
-            section("vulnerabilities").getBoundingClientRect().top
-              < section("packages").getBoundingClientRect().top);
+          check("defaults to the Security & Dependencies lens", () =>
+            root.querySelector('[data-testid="health-lens-security"]')?.getAttribute("aria-selected") === "true"
+              && !!section("vulnerabilities")
+              && !!section("dependabot")
+              && !!section("code-scanning")
+              && !!section("secrets")
+              && !section("outdated")
+              && !section("code-graph")
+              && !section("terminal-incidents")
+              && !section("host-load"));
           check("the high-severity finding is reachable without a long scroll", () => {
             const box = scroller().getBoundingClientRect();
             return section("vulnerabilities").getBoundingClientRect().top - box.top < box.height;
           });
-          check("every catalog section renders", () =>
-            HEALTH_SECTIONS.filter(s => s.id !== "plan").every(s => !!section(s.id)));
-          check("sections render in catalog order", () => {
-            const tops = HEALTH_SECTIONS.filter(s => s.id !== "plan" && section(s.id))
-              .map(s => section(s.id).getBoundingClientRect().top);
-            return tops.every((top, i) => i === 0 || top >= tops[i - 1]);
-          });
+          let allLensesOrdered = true;
+          for (const lens of HEALTH_LENSES) {
+            await selectLens(lens.id);
+            const present = lens.sectionIds.every(id => !!section(id));
+            const tops = lens.sectionIds.map(id => section(id).getBoundingClientRect().top);
+            const ordered = tops.every((top, i) => i === 0 || top >= tops[i - 1]);
+            if (!present || !ordered) allLensesOrdered = false;
+          }
+          await selectLens("security");
+          check("every lens renders its catalog sections in catalog order", () => allLensesOrdered);
 
           // ---- The header stopped clipping its own summary -------------------
           check("the header does not clip its contents", () =>
@@ -364,8 +388,10 @@
             !has(header(), "Action needed: Vulnerabilities"));
           check("the header no longer carries the quiet GitHub states", () =>
             !has(header(), "not checked") && !has(header(), "0 open"));
+          await selectLens("packages");
           check("the toolchain line left the button row", () =>
             !has(header(), "node 22") && has(section("packages"), "node 22"));
+          await selectLens("security");
 
           // ---- The permission wall became a disclosure ----------------------
           const disclosure = root.querySelector("[data-health-github-freshness]");
@@ -399,6 +425,9 @@
           // ---- Coding-agent prompt bar --------------------------------------
           // Controls only. Run is not clicked: this page mounts HealthPanel
           // without the terminal dock, so a launch would wait out its timeout.
+          check("the agent prompt bar starts collapsed behind Send to agent in the header", () =>
+            !!agentToggle() && header().contains(agentToggle()) && !agentBar());
+          await openAgentBar();
           check("the agent prompt bar renders below the header, not inside it", () => {
             const bar = agentBar();
             return !!bar && !header().contains(bar)
@@ -429,6 +458,7 @@
           });
           check("the capped-coverage note points at a facet, not at 'above'", () =>
             has(root, "Vulnerabilities facet"));
+          await selectLens("code-map");
           check("a bounded section heading discloses the shortfall", () =>
             has(section("dead-code").querySelector("h3"), "showing"));
           check("the dead-code caveat renders above its table", () => {
@@ -437,6 +467,7 @@
             return !!caveat && caveat.getBoundingClientRect().top
               < section("dead-code").querySelector("table").getBoundingClientRect().top;
           });
+          await selectLens("security");
 
           // ---- Navigation ---------------------------------------------------
           check("facet chips are controls when their section is present", () => {
@@ -448,21 +479,19 @@
             return chips.length > 0 && chips.every(chip => chip.textContent.trim().length > 3);
           });
           {
-            // An in-page jump that the viewport follows but keyboard focus
-            // does not is unusable without a mouse: the next Tab resumes from
-            // the top of the page. Both halves are asserted.
+            // Clicking a facet chip for a section in another lens activates
+            // that lens, scrolls to the section, and moves keyboard focus.
+            await selectLens("security");
             const chip = [...root.querySelectorAll('[aria-label="Health summary by area"] button')]
               .find(node => has(node, "Outdated"));
-            const before = scroller().scrollTop;
             chip.click();
-            // A smooth scroll takes as long as the engine makes it. Chrome was
-            // done inside a fixed 400 ms and WebKit was not, so this failed on
-            // the WKWebView leg only; it waits for movement, bounded.
-            const settleBy = Date.now() + 2500;
-            while (scroller().scrollTop <= before && Date.now() < settleBy) await wait(40);
-            check("a facet chip scrolls to its section", () => scroller().scrollTop > before);
+            await until(() => !!section("outdated") && document.activeElement === section("outdated"));
+            check("a facet chip switches to the owning lens and renders its section", () =>
+              root.querySelector('[data-testid="health-lens-packages"]')?.getAttribute("aria-selected") === "true"
+                && !!section("outdated"));
             check("the jump moves keyboard focus to the section", () =>
               document.activeElement === section("outdated"));
+            await selectLens("security");
           }
 
           // ---- Accessibility -------------------------------------------------
@@ -508,9 +537,13 @@
 
           // ---- Stress: a large report ----------------------------------------
           await rescan("huge");
+          await selectLens("security");
+          const hasVulnTable = !!section("vulnerabilities").querySelector("table");
+          await selectLens("packages");
+          const hasOutdatedTable = !!section("outdated").querySelector("table");
           check("a large report renders every findings table", () =>
-            !!section("vulnerabilities").querySelector("table")
-              && !!section("outdated").querySelector("table"));
+            hasVulnTable && hasOutdatedTable);
+          await selectLens("security");
           check("a large report still does not scroll sideways", () =>
             scroller().scrollWidth <= scroller().clientWidth + 1);
           check("a large report keeps one right edge", () => {
@@ -523,23 +556,35 @@
           // The heading states the scan's count; the list itself opens short.
           const previewRows = id => section(id).querySelectorAll("tbody tr").length;
           const previewToggle = id => section(id).querySelector("[data-list-preview-toggle]");
-          for (const [id, label] of [["vulnerabilities", "Show all 400 vulnerabilities"], ["outdated", "Show all 400 outdated packages"], ["dead-code", "Show all 250 candidates"]]) {
+          for (const [lensId, id, label] of [
+            ["security", "vulnerabilities", "Show all 400 vulnerabilities"],
+            ["packages", "outdated", "Show all 400 outdated packages"],
+            ["code-map", "dead-code", "Show all 250 candidates"],
+          ]) {
+            await selectLens(lensId);
             check(`a long ${id} list opens on its first 5 rows, with "${label}" beneath it`, () =>
               previewRows(id) === 5 && has(previewToggle(id), label) && previewToggle(id).getAttribute("aria-expanded") === "false");
           }
+          await selectLens("packages");
           check("the issue list opens on its first 5 issues, with Show all beneath it", () =>
             section("issues").querySelectorAll(".gp-notice").length === 5
               && has(previewToggle("issues"), "Show all 60 issues"));
           previewToggle("outdated").click();
           await tick();
+          const outdatedExpandedCount = previewRows("outdated");
+          const outdatedExpandedAttr = previewToggle("outdated").getAttribute("aria-expanded");
+          await selectLens("security");
+          const vulnCollapsedCount = previewRows("vulnerabilities");
           check("Show all reveals every row of that list, and only that list", () =>
-            previewRows("outdated") === 400 && previewToggle("outdated").getAttribute("aria-expanded") === "true"
-              && previewRows("vulnerabilities") === 5);
+            outdatedExpandedCount === 400 && outdatedExpandedAttr === "true"
+              && vulnCollapsedCount === 5);
+          await selectLens("packages");
           check("an expanded large list still does not scroll sideways", () =>
             scroller().scrollWidth <= scroller().clientWidth + 1);
           previewToggle("outdated").click();
           await tick();
           check("Show fewer collapses it again", () => previewRows("outdated") === 5);
+          await selectLens("security");
           check("the header still does not clip under a large report", () =>
             header().scrollWidth <= header().clientWidth + 1);
           check("the agent bar still renders and does not clip under a large report", () =>
@@ -560,16 +605,20 @@
           // Equal shares gave the severity badge the same width as the package
           // name. The short columns are pinned; the name columns have to be
           // wider than they are, at the stage width, or the pin was dropped.
+          await selectLens("security");
+          const vulnWidths = [...section("vulnerabilities").querySelectorAll("th")]
+            .map((el) => el.getBoundingClientRect().width);
+          await selectLens("packages");
+          const outdatedTd = section("outdated").querySelector("tbody td");
+          const outdatedAlign = outdatedTd ? getComputedStyle(outdatedTd).verticalAlign : "";
+          await selectLens("security");
           check("short columns leave the spare width to the name", () => {
-            const th = [...section("vulnerabilities").querySelectorAll("th")];
-            const w = th.map((el) => el.getBoundingClientRect().width);
             // Severity and fix are pinned. At the stage width the package
             // column has to be wider than either, which equal shares are not.
-            if (!(w[0] + 8 < w[1] && w[3] + 8 < w[1])) {
-              throw new Error(w.map((n) => Math.round(n)).join(","));
+            if (!(vulnWidths[0] + 8 < vulnWidths[1] && vulnWidths[3] + 8 < vulnWidths[1])) {
+              throw new Error(vulnWidths.map((n) => Math.round(n)).join(","));
             }
-            const td = section("outdated").querySelector("tbody td");
-            if (getComputedStyle(td).verticalAlign !== "top") throw new Error("row is not top-aligned");
+            if (outdatedAlign !== "top") throw new Error("row is not top-aligned");
             return true;
           });
           // The harness stage is 1280px wide, which hides this: `overflow-wrap:
@@ -606,8 +655,10 @@
               .map(node => Math.round(node.getBoundingClientRect().right));
             return new Set(rights).size === 1;
           });
+          await selectLens("code-map");
           check("an incomplete walk is reported as incomplete", () =>
             has(section("dead-code"), "Dead-code analysis is incomplete"));
+          await selectLens("security");
 
           // ---- Stress: nothing found, and nothing run -------------------------
           // The all-clear has to be *reachable*, or `clearClaimable` could be
@@ -626,14 +677,17 @@
           check("and says so without a caveat list", () =>
             has(root, "Every scanner this repository supports ran to completion.")
               && !has(root, "not a complete all-clear"));
+          await selectLens("packages");
           check("empty sections state their emptiness", () =>
             has(section("issues"), "No repository configuration issues")
               && has(section("outdated"), "No outdated npm packages"));
+          await selectLens("security");
 
           await rescan("unrun");
           check("an audit that never ran is never shown as clean", () =>
             has(root, "did not run")
               && !has(root, "Every scan completed with no findings"));
+          await selectLens("code-map");
           check("a missing code graph is named as missing", () =>
             has(section("code-graph"), "This repository has no code map yet.")
               || has(section("code-graph"), "The code map tool is not installed."));
@@ -645,6 +699,7 @@
               .some(b => ["Build index", "Set up code map"].includes(b.textContent.trim())));
           check("a missing code graph's notice is mounted on the dead-code card too", () =>
             section("dead-code").querySelector('[data-testid="missing-tool-notice"]') !== null);
+          await selectLens("security");
 
           // ---- Stress: failure and recovery ----------------------------------
           mode = "failed";
@@ -698,12 +753,10 @@
           // (healthChecks.js); it hands the page back on the GitPulse tab.
           const { runHealthChecks } = await import("./healthChecks.js");
           await runHealthChecks({
-            check, root, section, has, flat, wait, until, button, scroller, header, agentBar, rescan,
+            check, root, section, selectLens, has, flat, wait, until, button, scroller, header, agentBar, openAgentBar, rescan,
             ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS,
             setMode: next => { mode = next; }, setGithub: next => { githubMode = next; },
           });
-          const { runHostLoadChecks } = await import("./healthChecks.js");
-          await runHostLoadChecks({ check, root, section, has, flat, wait, until, tick, knobs, remount });
           check("no unhandled runtime errors", () => errors.length === 0);
           checksButton.textContent = `${results.length}/${results.length} health checks passed`;
         } catch (error) {

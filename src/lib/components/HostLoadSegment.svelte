@@ -28,7 +28,6 @@
     hostLoadStatus,
   } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
-  import { repoStore } from "../stores/repoStore";
   import { LAYERS } from "../ui/layers";
   import { fileManagerName } from "../ui/platformCopy";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
@@ -68,8 +67,8 @@
     else openPanel();
   }
 
-  function openHealthView(): void {
-    repoStore.setActiveTab("insights", "health");
+  function openSystemDiagnostics(): void {
+    window.dispatchEvent(new CustomEvent("gitpulse:diagnostics", { detail: { tab: "system" } }));
     closePanel(false);
   }
 
@@ -306,12 +305,12 @@
         <button
           bind:this={openHealthBtnEl}
           type="button"
-          onclick={openHealthView}
+          onclick={openSystemDiagnostics}
           class="gp-btn shrink-0"
           data-size="sm"
-          data-testid="host-load-open-health"
+          data-testid="host-load-open-diagnostics"
         >
-          Open Health
+          Open System Diagnostics
         </button>
       </div>
 

@@ -78,6 +78,18 @@
     cmd_diagnostic_log_forward: () => ({accepted:0,dropped:0}),
     cmd_diagnostic_set_detailed: ({enabled}) => !!enabled,
     cmd_diagnostic_reveal_logs: () => null,
+    cmd_terminal_incidents: () => [],
+    cmd_session_ledger_view: () => ({ offers: [], reopenable_count: 0, unreadable_count: 0 }),
+    cmd_host_load_status: () => null,
+    cmd_host_load_leases: () => null,
+    cmd_host_load_idle: () => null,
+    cmd_host_relief_status: () => ({ state: "none" }),
+    cmd_manvi_steward_status: () => null,
+    cmd_terminal_session_ledger: () => ({ entries: [] }),
+    cmd_mcp_inspector_recent: () => ({ entries: [], total_recorded: 0, error_count: 0, truncated_count: 0 }),
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener: () => {},
   };
   window.__TAURI_INTERNALS__ = {
     invoke: async (cmd,args) => {
@@ -443,6 +455,25 @@
     diagnostics.clear();
     await settle();
     check("an empty ring still says nothing was recorded",target.textContent.includes("No frontend diagnostics recorded"));
+    // Verify System & Recovery and Agent & MCP tabs inside DiagnosticsModal.
+    target.querySelector('[data-testid="diagnostics-tab-system"]')?.click();
+    await settle();
+    check("System & Recovery tab renders terminal incidents and host load sections",
+      !!target.querySelector('[data-diagnostics-section="terminal-incidents"]')
+        && !!target.querySelector('[data-diagnostics-section="host-load"]'));
+    target.querySelector('[data-testid="diagnostics-tab-agent-mcp"]')?.click();
+    await settle();
+    const mcpWaitEnd = Date.now() + 3000;
+    while (!target.querySelector('[data-testid="insights-search-inspector"]') && Date.now() < mcpWaitEnd) await sleep(40);
+    check("Agent & MCP tab lazily loads Session Search and MCP Call Log with plain-language labels",
+      !!target.querySelector('[data-testid="insights-search-inspector"]')
+        && target.textContent.includes("Session Search")
+        && target.textContent.includes("MCP Call Log")
+        && !target.textContent.includes("FTS5")
+        && !target.textContent.includes("BM25")
+        && !target.textContent.includes("ring buffer"));
+    target.querySelector('[data-testid="diagnostics-tab-logs"]')?.click();
+    await settle();
     // Capture the platform's real ResizeObserver loop ErrorEvent before
     // installing the classifier, so filename/lineno/error are not filtered.
     const captureGenuine = event => {

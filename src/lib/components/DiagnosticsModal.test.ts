@@ -363,3 +363,31 @@ describe("DiagnosticsModal log files section", () => {
     expect(source).toMatch(/logsOpen = false;\s+logFiles = null;/);
   });
 });
+
+describe("DiagnosticsModal tabs", () => {
+  it("renders App Logs, System & Recovery, and Agent & MCP tabs", () => {
+    const { body } = render(DiagnosticsModal, { props: { isOpen: true } });
+    expect(body).toContain('role="tablist"');
+    expect(body).toContain("App Logs");
+    expect(body).toContain("System &amp; Recovery");
+    expect(body).toContain("Agent &amp; MCP");
+    expect(body).toContain('data-testid="diagnostics-tab-logs"');
+    expect(body).toContain('data-testid="diagnostics-tab-system"');
+    expect(body).toContain('data-testid="diagnostics-tab-agent-mcp"');
+  });
+
+  it("renders TerminalIncidentsSection, HostLoadSection, and HostReliefSection on the System & Recovery tab", () => {
+    const { body } = render(DiagnosticsModal, { props: { isOpen: true, initialTab: "system" } });
+    expect(body).toContain('data-testid="diagnostics-system-panel"');
+    expect(body).toContain('data-diagnostics-section="terminal-incidents"');
+    expect(body).toContain('data-diagnostics-section="host-load"');
+    expect(body).not.toContain('aria-label="Filter by severity"');
+  });
+
+  it("lazily mounts InsightsSearchInspector on the Agent & MCP tab", () => {
+    const { body } = render(DiagnosticsModal, { props: { isOpen: true, initialTab: "agent-mcp" } });
+    expect(body).toContain('data-testid="diagnostics-agent-mcp-panel"');
+    expect(source).toContain('import("./insights/InsightsSearchInspector.svelte")');
+    expect(source).not.toMatch(/^\s*import\s+InsightsSearchInspector\b/m);
+  });
+});

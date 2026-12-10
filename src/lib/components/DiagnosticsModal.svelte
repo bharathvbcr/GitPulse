@@ -26,6 +26,7 @@
   }
 
   export type SeverityFilter = "all" | DiagnosticSeverity;
+  export type DiagnosticsTab = "logs" | "system" | "agent-mcp";
 
   /**
    * What the list says when the active filter leaves it empty, or null when the
@@ -110,19 +111,45 @@
   import { hostPlatformNow } from "../stores/platformStore";
   import Checkbox from "./Checkbox.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import TerminalIncidentsSection from "./health/TerminalIncidentsSection.svelte";
+  import HostLoadSection from "./health/HostLoadSection.svelte";
+  import HostReliefSection from "./health/HostReliefSection.svelte";
   import Toggle from "./Toggle.svelte";
   import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug } from "@lucide/svelte";
 
+  const loadSearchInspector: ViewLoader = () => import("./insights/InsightsSearchInspector.svelte");
+
+  const TABS: readonly { id: DiagnosticsTab; label: string }[] = [
+    { id: "logs", label: "App Logs" },
+    { id: "system", label: "System & Recovery" },
+    { id: "agent-mcp", label: "Agent & MCP" },
+  ];
+
   let {
     isOpen = false,
+    initialTab = "logs",
+    tabRequestSeq = 0,
     onClose,
     onReportIssue,
   }: {
     isOpen?: boolean;
+    initialTab?: DiagnosticsTab;
+    tabRequestSeq?: number;
     onClose?: () => void;
     /** Opens the project's new-issue page; the report itself goes on the clipboard. */
     onReportIssue?: () => void;
   } = $props();
+
+  let tabOverride = $state<DiagnosticsTab | null>(null);
+  let activeTab = $derived<DiagnosticsTab>(tabOverride ?? initialTab);
+
+  $effect(() => {
+    void isOpen;
+    void initialTab;
+    void tabRequestSeq;
+    tabOverride = null;
+  });
 
   const FILTERS: Array<{ value: SeverityFilter; label: string }> = [
     { value: "all", label: "All" },
@@ -575,34 +602,63 @@
       out:scale={cardScaleOut()}
       class="w-full max-w-4xl max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
     >
-      <div class="p-4 gp-section-edge flex items-center justify-between gap-3">
-        <div class="flex items-center gap-2 text-sm font-semibold text-textPrimary shrink-0">
-          <Activity size={16} class="text-accent" />
-          <span>Diagnostics</span>
-          <span class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal" data-app-version>v{APP_VERSION}</span>
+      <div class="p-4 gp-section-edge flex flex-col gap-3">
+        <div class="flex items-center justify-between gap-3 flex-wrap">
+          <div class="flex items-center gap-2 text-sm font-semibold text-textPrimary shrink-0">
+            <Activity size={16} class="text-accent" />
+            <span>Diagnostics</span>
+            <span class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal" data-app-version>v{APP_VERSION}</span>
+          </div>
+          {#if activeTab === "logs"}
+            <div class="gp-segmented" role="group" aria-label="Filter by severity">
+              {#each FILTERS as option (option.value)}
+                <button
+                  type="button"
+                  onclick={() => (filter = option.value)}
+                  aria-pressed={filter === option.value}
+                  data-active={filter === option.value ? "true" : "false"}
+                  class="gp-seg-btn"
+                  title="Show {option.label.toLowerCase()} only"
+                >
+                  <span>{option.label}</span>
+                  {#if option.value === "error" && errorCount > 0}
+                    <span class="ml-1 px-1 rounded-full bg-danger/20 text-danger text-micro font-semibold">{errorCount}</span>
+                  {:else if option.value === "warning" && warningCount > 0}
+                    <span class="ml-1 px-1 rounded-full bg-warn/20 text-warn text-micro font-semibold">{warningCount}</span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
         </div>
-        <div class="gp-segmented" role="group" aria-label="Filter by severity">
-          {#each FILTERS as option (option.value)}
+        <div class="gp-segmented self-start" role="tablist" aria-label="Diagnostics sections">
+          {#each TABS as tab (tab.id)}
             <button
               type="button"
-              onclick={() => (filter = option.value)}
-              aria-pressed={filter === option.value}
-              data-active={filter === option.value ? "true" : "false"}
+              role="tab"
+              id={`diagnostics-tab-${tab.id}`}
+              aria-selected={activeTab === tab.id}
+              aria-controls={`diagnostics-panel-${tab.id}`}
+              data-active={activeTab === tab.id ? "true" : "false"}
+              data-testid={`diagnostics-tab-${tab.id}`}
               class="gp-seg-btn"
-              title="Show {option.label.toLowerCase()} only"
+              onclick={() => (tabOverride = tab.id)}
             >
-              <span>{option.label}</span>
-              {#if option.value === "error" && errorCount > 0}
-                <span class="ml-1 px-1 rounded-full bg-danger/20 text-danger text-micro font-semibold">{errorCount}</span>
-              {:else if option.value === "warning" && warningCount > 0}
-                <span class="ml-1 px-1 rounded-full bg-warn/20 text-warn text-micro font-semibold">{warningCount}</span>
-              {/if}
+              {tab.label}
             </button>
           {/each}
         </div>
       </div>
 
-      <div class="min-h-0 flex-1 overflow-y-auto p-2 space-y-2 scroll-py-8" data-dialog-body use:scrollEdgeFade>
+      <div
+        id={`diagnostics-panel-${activeTab}`}
+        role="tabpanel"
+        aria-labelledby={`diagnostics-tab-${activeTab}`}
+        class="min-h-0 flex-1 overflow-y-auto p-3 space-y-3 scroll-py-8"
+        data-dialog-body
+        use:scrollEdgeFade
+      >
+        {#if activeTab === "logs"}
         <section
           aria-label="Backend diagnostics"
           class="rounded-xl border border-edge bg-background px-3 py-2 space-y-2"
@@ -894,6 +950,36 @@
             {/if}
           </div>
         </details>
+        {:else if activeTab === "system"}
+          <div class="space-y-4" data-testid="diagnostics-system-panel">
+            <TerminalIncidentsSection />
+            <section
+              id="diagnostics-section-host-load"
+              tabindex="-1"
+              aria-labelledby="diagnostics-heading-host-load"
+              aria-describedby="diagnostics-heading-host-load-desc"
+              data-diagnostics-section="host-load"
+              class="scroll-mt-2 space-y-2 focus:outline-hidden"
+            >
+              <span id="diagnostics-heading-host-load-desc" class="sr-only">
+                This machine's memory pressure, the agent sessions running on it, and what is using memory — for every repository, not just this one.
+              </span>
+              <div class="flex items-center justify-between gap-3 flex-wrap">
+                <h3 id="diagnostics-heading-host-load" class="gp-label">Host load</h3>
+              </div>
+              <HostLoadSection />
+              <HostReliefSection />
+            </section>
+          </div>
+        {:else}
+          <div data-testid="diagnostics-agent-mcp-panel">
+            <LazyView
+              load={loadSearchInspector}
+              name="Session Search & MCP Call Log"
+              props={{ initialTab: "fts" }}
+            />
+          </div>
+        {/if}
       </div>
 
       {#snippet copyButtonContent(target: CopyTarget, idleLabel: string)}
@@ -913,37 +999,43 @@
       {/snippet}
 
       <div class="p-3 gp-section-edge bg-surfaceHover/30 shrink-0 space-y-2">
-        <p class="text-micro leading-relaxed text-textMuted">
-          Review local paths and command output before sharing. Copy only places the report on your
-          clipboard; it does not upload or delete any logs.
-        </p>
+        {#if activeTab === "logs"}
+          <p class="text-micro leading-relaxed text-textMuted">
+            Review local paths and command output before sharing. Copy only places the report on your
+            clipboard; it does not upload or delete any logs.
+          </p>
+        {/if}
         <div class="flex justify-between gap-2">
           <div class="flex items-center gap-2">
-            {#if selectedGroups.length > 0}
-              <button type="button" class="gp-btn" data-variant="primary" onclick={copySelected} disabled={copying !== null}>
-                {@render copyButtonContent("selected", `Copy selected (${selectedGroups.length})`)}
-              </button>
-              <button type="button" class="gp-btn" onclick={copyReport} disabled={copying !== null}>
-                {@render copyButtonContent("report", "Copy full report")}
-              </button>
-            {:else}
-              <button type="button" class="gp-btn" onclick={copyReport} disabled={copying !== null}>
-                {@render copyButtonContent("report", "Copy report")}
-              </button>
+            {#if activeTab === "logs"}
+              {#if selectedGroups.length > 0}
+                <button type="button" class="gp-btn" data-variant="primary" onclick={copySelected} disabled={copying !== null}>
+                  {@render copyButtonContent("selected", `Copy selected (${selectedGroups.length})`)}
+                </button>
+                <button type="button" class="gp-btn" onclick={copyReport} disabled={copying !== null}>
+                  {@render copyButtonContent("report", "Copy full report")}
+                </button>
+              {:else}
+                <button type="button" class="gp-btn" onclick={copyReport} disabled={copying !== null}>
+                  {@render copyButtonContent("report", "Copy report")}
+                </button>
+              {/if}
+              <DiagnosticsBundleCard compact />
             {/if}
-            <DiagnosticsBundleCard compact />
           </div>
           <div class="flex gap-2">
-            <button
-              type="button"
-              class="gp-btn"
-              onclick={clearFrontend}
-              disabled={$diagnostics.length === 0}
-              title="Clear only the frontend diagnostics shown in this app; backend logs remain on disk"
-            >
-              <Trash2 size={13} />
-              <span>Clear frontend</span>
-            </button>
+            {#if activeTab === "logs"}
+              <button
+                type="button"
+                class="gp-btn"
+                onclick={clearFrontend}
+                disabled={$diagnostics.length === 0}
+                title="Clear only the frontend diagnostics shown in this app; backend logs remain on disk"
+              >
+                <Trash2 size={13} />
+                <span>Clear frontend</span>
+              </button>
+            {/if}
             <button type="button" class="gp-btn" onclick={onClose}>Done</button>
           </div>
         </div>

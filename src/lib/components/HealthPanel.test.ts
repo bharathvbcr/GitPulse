@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import HealthPanel, { dependabotFreshness } from "./HealthPanel.svelte";
-import { HEALTH_SECTIONS } from "../health/sections";
+import { HEALTH_LENSES, HEALTH_SECTIONS, healthLensForSection } from "../health/sections";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "HealthPanel.svelte"),
@@ -121,10 +121,33 @@ describe("HealthPanel missing-code-map notice", () => {
     const graphCard = source.slice(source.indexOf('<HealthSection id="code-graph">'), source.indexOf('id="dead-code"'));
     expect(graphCard).toContain("<MissingToolNotice");
     expect(graphCard).toContain("graph={codegraph}");
-    const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("<TerminalIncidentsSection"));
+    const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("{:else}\n      <EmptyState icon={FolderOpen}"));
     expect(deadCard).toContain("<MissingToolNotice");
     // The raw reason is no longer printed inline.
     expect(graphCard).not.toContain("({codegraph.reason})");
+  });
+
+  it("excludes machine-wide telemetry sections from HealthPanel and HEALTH_SECTIONS", () => {
+    expect(HEALTH_SECTIONS.some((s) => s.id === "terminal-incidents" || s.id === "host-load")).toBe(false);
+    expect(source).not.toContain("<TerminalIncidentsSection");
+    expect(source).not.toContain("<HostLoadSection");
+    expect(source).not.toContain("<HostReliefSection");
+  });
+
+  it("organizes repository findings into three inline lenses and collapses the agent bar behind Send to agent", () => {
+    expect(HEALTH_LENSES.map((l) => l.label)).toEqual([
+      "Security & Dependencies",
+      "Packages & Config",
+      "Code Map & Dead Code",
+    ]);
+    expect(healthLensForSection("vulnerabilities")).toBe("security");
+    expect(healthLensForSection("outdated")).toBe("packages");
+    expect(healthLensForSection("dead-code")).toBe("code-map");
+    expect(healthLensForSection("summary")).toBeNull();
+    expect(source).toContain('data-testid="health-agent-toggle"');
+    expect(source).toContain("Send to agent");
+    expect(source).toContain("{#if $repoStore.currentPath && agentBarOpen}");
+    expect(source).toContain("onJump={jumpToSection}");
   });
 
   it("does not offer install when the status read itself failed", () => {
