@@ -154,6 +154,201 @@ pub fn budget_text(text: &str, max_bytes: usize) -> BudgetedDiff {
     }
 }
 
+fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
+    let mut cut = max_bytes.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+fn ceil_char_boundary(text: &str, start: usize) -> usize {
+    let mut idx = start.min(text.len());
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Cuts conversation or digest text to at most `max_bytes` while preserving the
+/// opening prompt (and any header lines before it) and filling the remaining
+/// budget from the latest lines, inserting an omission marker in between.
+pub fn budget_text_head_tail(text: &str, max_bytes: usize) -> BudgetedDiff {
+    let total_bytes = text.len();
+    if total_bytes <= max_bytes {
+        return BudgetedDiff {
+            text: text.to_string(),
+            truncated: false,
+            used_bytes: total_bytes,
+            total_bytes,
+            omitted_files: 0,
+        };
+    }
+
+    if max_bytes == 0 {
+        return BudgetedDiff {
+            text: String::new(),
+            truncated: true,
+            used_bytes: 0,
+            total_bytes,
+            omitted_files: 0,
+        };
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    // Reserve space for the omission marker so the final text never exceeds `max_bytes`.
+    let marker_reserve = 112usize;
+    if max_bytes <= marker_reserve + 32 || lines.is_empty() {
+        let cut = floor_char_boundary(text, max_bytes);
+        let kept = text[..cut].to_string();
+        let used_bytes = kept.len();
+        return BudgetedDiff {
+            text: kept,
+            truncated: true,
+            used_bytes,
+            total_bytes,
+            omitted_files: 0,
+        };
+    }
+
+    let usable = max_bytes.saturating_sub(marker_reserve);
+    // Keep at most 1/3 of the usable budget (capped at 6 KiB) for the opening head
+    // so the latest turns always receive the majority of the context window.
+    let head_cap = (usable / 3).min(6_000).max(1);
+
+    // Find the opening prompt line (`User: `) if present; include any header lines
+    // before it (such as `Thread title:` / `Touched files:`) up to `head_cap`.
+    let opening_idx = lines
+        .iter()
+        .position(|line| line.starts_with("User: "))
+        .unwrap_or(0);
+
+    let mut head_lines: Vec<String> = Vec::new();
+    let mut head_bytes = 0usize;
+    let mut head_end_idx = 0usize;
+    for (idx, line) in lines.iter().enumerate().take(opening_idx + 1) {
+        let sep = usize::from(!head_lines.is_empty());
+        if head_bytes + sep + line.len() <= head_cap {
+            head_bytes += sep + line.len();
+            head_lines.push((*line).to_owned());
+            head_end_idx = idx + 1;
+        } else {
+            // If we haven't kept anything yet, or this is the opening `User:` line,
+            // keep a UTF-8-safe prefix of it so the opening prompt is preserved.
+            if head_lines.is_empty() || idx == opening_idx {
+                let remaining = head_cap.saturating_sub(head_bytes + sep);
+                if remaining > 0 {
+                    let cut = floor_char_boundary(line, remaining);
+                    if cut > 0 {
+                        head_lines.push(line[..cut].to_owned());
+                        head_end_idx = idx + 1;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    let head = head_lines.join("\n");
+    let tail_budget = usable.saturating_sub(head.len());
+
+    // Fill the remaining budget from the latest lines in reverse order.
+    let mut tail_rev: Vec<String> = Vec::new();
+    let mut tail_bytes = 0usize;
+    let mut tail_start_idx = lines.len();
+    for idx in (head_end_idx..lines.len()).rev() {
+        let line = lines[idx];
+        let sep = usize::from(!tail_rev.is_empty());
+        if tail_bytes + sep + line.len() > tail_budget {
+            break;
+        }
+        tail_bytes += sep + line.len();
+        tail_rev.push(line.to_owned());
+        tail_start_idx = idx;
+    }
+
+    // If the final line alone exceeds `tail_budget`, keep its UTF-8-safe suffix so
+    // the latest turn's conclusion is still preserved.
+    if tail_rev.is_empty() && head_end_idx < lines.len() && tail_budget > 0 {
+        let last = lines[lines.len() - 1];
+        let start = ceil_char_boundary(last, last.len().saturating_sub(tail_budget));
+        if start < last.len() {
+            let slice = &last[start..];
+            tail_rev.push(slice.to_owned());
+            tail_start_idx = lines.len() - 1;
+        }
+    }
+    tail_rev.reverse();
+
+    let mut omitted_lines = tail_start_idx.saturating_sub(head_end_idx);
+    let make_marker = |omitted: usize, used: usize| {
+        if omitted > 0 {
+            format!(
+                "\n\n[context truncated: {omitted} earlier line(s) omitted; {used} of {total_bytes} bytes shown]\n\n"
+            )
+        } else {
+            format!("\n\n[context truncated: {used} of {total_bytes} bytes shown]\n\n")
+        }
+    };
+
+    // Trim oldest kept tail lines if the exact marker pushes over `max_bytes`.
+    loop {
+        let tail_len: usize = if tail_rev.is_empty() {
+            0
+        } else {
+            tail_rev.iter().map(String::len).sum::<usize>() + tail_rev.len() - 1
+        };
+        let used = head.len() + tail_len;
+        let marker = make_marker(omitted_lines, used);
+        if head.len() + marker.len() + tail_len <= max_bytes {
+            let tail = tail_rev.join("\n");
+            let mut out = String::with_capacity(head.len() + marker.len() + tail.len());
+            out.push_str(&head);
+            out.push_str(&marker);
+            out.push_str(&tail);
+            return BudgetedDiff {
+                text: out,
+                truncated: true,
+                used_bytes: used,
+                total_bytes,
+                omitted_files: 0,
+            };
+        }
+        if tail_rev.len() > 1 {
+            tail_rev.remove(0);
+            omitted_lines += 1;
+        } else {
+            // Single tail line or empty tail: trim tail to exact remaining bytes.
+            let marker = make_marker(omitted_lines, head.len());
+            let rem = max_bytes.saturating_sub(head.len() + marker.len());
+            let trimmed_tail = tail_rev
+                .first()
+                .map(|last| {
+                    let start = ceil_char_boundary(last, last.len().saturating_sub(rem));
+                    &last[start..]
+                })
+                .unwrap_or("");
+            let used = head.len() + trimmed_tail.len();
+            let final_marker = make_marker(omitted_lines, used);
+            let mut out = String::new();
+            out.push_str(&head);
+            out.push_str(&final_marker);
+            out.push_str(trimmed_tail);
+            if out.len() > max_bytes {
+                let cut = floor_char_boundary(&out, max_bytes);
+                out.truncate(cut);
+            }
+            return BudgetedDiff {
+                text: out,
+                truncated: true,
+                used_bytes: used,
+                total_bytes,
+                omitted_files: 0,
+            };
+        }
+    }
+}
+
 /// System prompt for commit-message generation.
 pub fn commit_message_system(style_hint: &str) -> String {
     let mut s = String::from(
@@ -830,5 +1025,73 @@ mod tests {
         let user = session_summary_user("DIGEST BODY");
         assert!(user.contains("```\nDIGEST BODY\n```"));
         assert!(user.ends_with("Write the session summary."));
+    }
+
+    #[test]
+    fn head_tail_budget_passes_short_text_unchanged() {
+        let text = "User: Fix auth\nAssistant: Done.";
+        let out = budget_text_head_tail(text, 1_000);
+        assert!(!out.truncated);
+        assert_eq!(out.text, text);
+        assert_eq!(out.used_bytes, text.len());
+    }
+
+    #[test]
+    fn head_tail_budget_preserves_opening_prompt_and_latest_turns() {
+        let mut lines = vec![
+            "Thread title: Fix auth timeout".to_string(),
+            "Session activity:".to_string(),
+            "User: Investigate intermittent 401 failures on refresh".to_string(),
+        ];
+        for i in 0..80 {
+            lines.push(format!(
+                "Assistant: Middle exploration step {i} checking logs and intermediate state."
+            ));
+        }
+        lines.push("User: Did the regression test pass?".to_string());
+        lines.push(
+            "Assistant: Final conclusion: all 42 auth tests pass after fixing clock skew."
+                .to_string(),
+        );
+        let raw = lines.join("\n");
+
+        let out = budget_text_head_tail(&raw, 1_000);
+        assert!(out.truncated);
+        assert!(
+            out.text.len() <= 1_000,
+            "expected <= 1000 bytes, got {}",
+            out.text.len()
+        );
+        assert!(out.text.contains("Thread title: Fix auth timeout"));
+        assert!(out
+            .text
+            .contains("User: Investigate intermittent 401 failures on refresh"));
+        assert!(out.text.contains("[context truncated:"));
+        assert!(out.text.contains("earlier line(s) omitted;"));
+        assert!(out.text.contains("User: Did the regression test pass?"));
+        assert!(out
+            .text
+            .contains("Final conclusion: all 42 auth tests pass after fixing clock skew."));
+        assert!(!out.text.contains("Middle exploration step 10"));
+    }
+
+    #[test]
+    fn head_tail_budget_handles_multibyte_utf8_and_single_huge_line() {
+        let multibyte = format!(
+            "User: 日本語のプロンプト\n{}Assistant: 最終結論 🎉",
+            "Assistant: 中間ログ データ 🚀\n".repeat(60)
+        );
+        let out = budget_text_head_tail(&multibyte, 320);
+        assert!(out.truncated);
+        assert!(out.text.len() <= 320);
+        assert!(out.text.contains("User: 日本語のプロンプト"));
+        assert!(out.text.contains("Assistant: 最終結論 🎉"));
+        assert!(out.text.contains("[context truncated:"));
+
+        let single = format!("User: {}END_MARKER", "a".repeat(2_000));
+        let single_out = budget_text_head_tail(&single, 240);
+        assert!(single_out.truncated);
+        assert!(single_out.text.len() <= 240);
+        assert!(single_out.text.starts_with("User: "));
     }
 }

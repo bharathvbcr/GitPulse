@@ -293,12 +293,49 @@ export interface MaviWorkSummary {
   readonly warnings: string[];
 }
 
+/** `HistoryRequest` in src-tauri/src/mavi/mod.rs (`cmd_mavi_history`). */
+export interface MaviHistoryRequest {
+  readonly repoPath?: string;
+  readonly host?: string;
+  readonly dir?: string;
+  readonly conversationId: string;
+}
+
+/** `MaviHistory` in src-tauri/src/mavi/mod.rs (`cmd_mavi_history`). */
+export interface MaviHistory {
+  readonly lines: string[];
+  readonly turns: number;
+  readonly available: boolean;
+  readonly truncated: boolean;
+  readonly reason?: string | null;
+}
+
+/** `BuildContextRequest` in src-tauri/src/mavi/mod.rs (`cmd_mavi_build_context`). */
+export interface BuildContextRequest {
+  readonly sessionId?: string;
+  readonly conversationId?: string;
+  readonly repoPath?: string;
+  readonly host?: string;
+  readonly dir?: string;
+  readonly maxChars?: number;
+}
+
+/** `MaviContextDigest` in src-tauri/src/mavi/mod.rs (`cmd_mavi_build_context`). */
+export interface MaviContextDigest {
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly source: string;
+}
+
 export interface SummarizeRequest {
   readonly sessionId?: string;
+  readonly conversationId?: string;
   readonly title?: string;
   readonly transcript?: string;
   readonly touched?: readonly string[];
   readonly repoPath?: string;
+  readonly host?: string;
+  readonly dir?: string;
   readonly engine?: MaviSummaryEngine;
   readonly model?: string;
   readonly baseUrl?: string;

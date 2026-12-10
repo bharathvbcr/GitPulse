@@ -43,6 +43,8 @@ pub(crate) struct History {
     pub lines: Vec<String>,
     /// Prompts seen, so the next turn continues the numbering.
     pub turns: u32,
+    /// Whether the transcript was bounded by `MAX_READ_BYTES` or `MAX_LINES`.
+    pub truncated: bool,
     /// The conversation being resumed, when this is a resume.
     pub resumed: Option<String>,
 }
@@ -472,6 +474,7 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
     History {
         lines,
         turns,
+        truncated,
         resumed: None,
     }
 }
@@ -484,6 +487,7 @@ pub(crate) fn unavailable(reason: &str) -> History {
             json!({"available": false, "reason": reason}),
         )],
         turns: 0,
+        truncated: false,
         resumed: None,
     }
 }

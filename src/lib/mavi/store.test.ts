@@ -26,6 +26,10 @@ const host = vi.hoisted(() => {
     modes: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
+    histories: new Map<string, { lines: string[]; turns: number; available: boolean; truncated: boolean; reason?: string }>(),
+    historyCalls: [] as unknown[],
+    contextDigests: new Map<string, { text: string; truncated: boolean; source: string }>(),
+    contextCalls: [] as unknown[],
   };
   return state;
 });
@@ -68,6 +72,23 @@ vi.mock("./client", () => ({
     }),
     interrupt: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
+    history: vi.fn(async (request: { conversationId: string; repoPath?: string; host?: string; dir?: string }) => {
+      host.historyCalls.push(request);
+      return (
+        host.histories.get(request.conversationId) ?? {
+          lines: [],
+          turns: 0,
+          available: false,
+          truncated: false,
+          reason: "No saved transcript.",
+        }
+      );
+    }),
+    buildContext: vi.fn(async (request: { sessionId?: string; conversationId?: string; repoPath?: string; host?: string; dir?: string; maxChars?: number }) => {
+      host.contextCalls.push(request);
+      const key = request.sessionId ?? request.conversationId ?? "";
+      return host.contextDigests.get(key) ?? { text: "", truncated: false, source: request.sessionId ? "session" : "history" };
+    }),
   },
 }));
 
@@ -141,6 +162,10 @@ beforeEach(() => {
   host.modes.clear();
   host.setModes = [];
   host.setModeError = null;
+  host.histories.clear();
+  host.historyCalls = [];
+  host.contextDigests.clear();
+  host.contextCalls = [];
 });
 
 afterEach(() => {
@@ -614,34 +639,48 @@ describe("maviStore", () => {
     expect(store.record(key)?.mode).toBe("edit");
   });
 
-  it("includes attached filenames in buildClientTranscript for text and attachment-only user turns", async () => {
-    const { buildClientTranscript } = await import("./store.svelte");
-    const { emptyThread } = await import("./reduce");
-    const tl = emptyThread();
-    tl.items.push(
-      {
-        kind: "user",
-        id: "u1",
-        turn: 1,
-        text: "",
-        at: 1,
-        attachments: [{ path: null, name: "clip.png", kind: "image", mimeType: "image/png", sizeBytes: 100 }],
-      },
-      {
-        kind: "user",
-        id: "u2",
-        turn: 2,
-        text: "Check this",
-        at: 2,
-        attachments: [
-          { path: "/repo/a.ts", name: "a.ts", kind: "file", mimeType: "text/typescript", sizeBytes: 20 },
-          { path: "/repo/docs", name: "docs", kind: "directory", mimeType: null, sizeBytes: null },
-        ],
-      },
+  it("loads saved read-only history for stopped threads without starting an agent", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const convId = "0d235a3d-03cf-44a9-ad04-effb59321456";
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "stopped-1",
+          sessionId: null,
+          title: "Stopped thread",
+          target: { kind: "local", root: "/repo" },
+          mode: "ask",
+          model: null,
+          conversationId: convId,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
     );
-    expect(buildClientTranscript(tl)).toBe(
-      "User: [attached: clip.png]\nUser: Check this [attached: a.ts, docs]",
-    );
+    host.histories.set(convId, {
+      lines: [
+        line({ type: "mavi_history", available: true, turns: 1, truncated: false }),
+        line({ type: "mavi_user", text: "Inspect parser", turn: 1, history: true }),
+        line({ type: "assistant", message: { id: "m1", content: [{ type: "text", text: "Parser looks clean." }] } }),
+        line({ type: "result", subtype: "success", mavi_history: true }),
+        line({ type: "mavi_history_end", turns: 1 }),
+      ],
+      turns: 1,
+      available: true,
+      truncated: false,
+    });
+
+    const store = await freshStore();
+    expect(store.timelines["stopped-1"]).toBeUndefined();
+
+    await store.open("stopped-1");
+    expect(host.started).toEqual([]);
+    expect(host.historyCalls).toEqual([{ conversationId: convId, repoPath: "/repo" }]);
+    expect(store.timelines["stopped-1"]?.items.some((i) => i.kind === "user" && i.text === "Inspect parser")).toBe(true);
+    expect(store.timelines["stopped-1"]?.items.some((i) => i.kind === "assistant" && i.text === "Parser looks clean.")).toBe(true);
   });
 });
 
@@ -774,7 +813,7 @@ describe("maviStore panes and shared context", () => {
   it("shares one thread's conversation into another's next message, and drops it once delivered", async () => {
     const store = await freshStore();
     const a = await store.create({ target: local, mode: "ask", firstMessage: "Map the parser" });
-    host.entries!("s1", [{ seq: 1, line: line({ type: "mavi_user", text: "Map the parser", turn: 1 }) }]);
+    host.contextDigests.set("s1", { text: "User: Map the parser", truncated: false, source: "session" });
     const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
 
     expect(await store.shareContext(b, b)).toEqual({ ok: false, reason: "A thread cannot share context with itself." });
@@ -860,19 +899,42 @@ describe("maviStore panes and shared context", () => {
     expect(store.sharedContext[target]).toHaveLength(2);
   });
 
-  it("names shared context in a transcript instead of nesting it", async () => {
-    const { buildClientTranscript } = await import("./store.svelte");
-    const tl = {
-      items: [
+  it("shares context from an unopened stopped thread via cmd_mavi_build_context without hydrating its timeline", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const convId = "1a2b3c4d-5e6f-4789-abcd-ef0123456789";
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
         {
-          kind: "user",
-          id: "u1",
-          turn: 1,
-          text: '<shared-context from="Other" kind="transcript">\nUser: secret plan\n</shared-context>\n\nCarry on',
-          at: null,
+          key: "stopped-src",
+          sessionId: null,
+          title: "Stopped source",
+          target: { kind: "local", root: "/repo" },
+          mode: "ask",
+          model: null,
+          conversationId: convId,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+          movedToTerminalAt: null,
         },
-      ],
-    } as unknown as Parameters<typeof buildClientTranscript>[0];
-    expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+      ]),
+    );
+    host.contextDigests.set(convId, {
+      text: "User: Investigate crash\n\n[context truncated: 10 earlier line(s) omitted; 90 of 500 bytes shown]\n\nAssistant: Fixed null deref.",
+      truncated: true,
+      source: "history",
+    });
+
+    const store = await freshStore();
+    const target = await store.create({ target: local, mode: "ask", firstMessage: "Continue work" });
+    expect(store.timelines["stopped-src"]).toBeUndefined();
+
+    const shared = await store.shareContext("stopped-src", target, "transcript");
+    expect(shared.ok).toBe(true);
+    expect(host.contextCalls).toEqual([{ conversationId: convId, repoPath: "/repo", maxChars: 24_000 }]);
+    expect(host.historyCalls).toEqual([]);
+    expect(store.timelines["stopped-src"]).toBeUndefined();
+    expect(store.sharedContext[target]?.[0]?.text).toContain("Fixed null deref.");
   });
 });

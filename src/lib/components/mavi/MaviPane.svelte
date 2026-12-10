@@ -458,7 +458,8 @@
   let canSummarizeEnded = $derived(
     !!record &&
       !record.workSummary &&
-      ((thread?.turn ?? 0) > 0 ||
+      (Boolean(record.conversationId) ||
+        (thread?.turn ?? 0) > 0 ||
         (thread?.items.length ?? 0) > 0 ||
         hasChanges ||
         (summary?.turns ?? 0) > 0 ||
@@ -611,6 +612,16 @@
               {@const tone = statusTone(status)}
               <span class="gp-chip shrink-0" data-tone={tone === "muted" ? "neutral" : tone}>
                 {STATUS_LABEL[status]}
+              </span>
+            {/if}
+            {#if !running && (thread?.items.length ?? 0) > 0}
+              <span
+                class="gp-chip shrink-0"
+                data-tone="neutral"
+                data-testid="mavi-readonly-badge"
+                title="Viewing saved transcript read-only; resume this thread to send new messages"
+              >
+                Read-only
               </span>
             {/if}
           </div>

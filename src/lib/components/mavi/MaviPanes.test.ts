@@ -109,4 +109,20 @@ describe("MaviView split panes", () => {
     expect(html).toContain("Tokenizer is the hot spot.");
     expect(render(MaviSharedContextBar, { props: { threadKey: "a" } }).body).not.toContain("Goes with your next message");
   });
+
+  it("renders a read-only indicator and timeline find trigger for a stopped thread with loaded history", () => {
+    const stopped = { ...record("s", "Stopped history"), sessionId: null, conversationId: "0d235a3d-03cf-44a9-ad04-effb59321456" };
+    const tl = emptyThread();
+    tl.items.push({ kind: "user", id: "u1", turn: 1, text: "Check logs", at: 1 });
+    maviStore.records = [stopped];
+    maviStore.summaries = {};
+    maviStore.timelines = { s: tl };
+    maviStore.panes = [{ id: "p1", key: "s" }];
+    maviStore.focusedPaneId = "p1";
+
+    const html = render(MaviView).body;
+    expect(html).toContain('data-testid="mavi-readonly-badge"');
+    expect(html).toContain("Read-only");
+    expect(html).toContain('data-testid="mavi-timeline-find-toggle"');
+  });
 });

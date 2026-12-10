@@ -15,13 +15,17 @@
     ArrowDown,
     ArrowRight,
     Brain,
+    ChevronDown,
     ChevronRight,
+    ChevronUp,
     CircleCheck,
     CircleStop,
     CircleX,
     Info,
     LoaderCircle,
+    Search,
     TriangleAlert,
+    X,
   } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
@@ -31,6 +35,7 @@
   import MaviQuestion from "./MaviQuestion.svelte";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
   import { toRows } from "../../mavi/rows";
+  import { findMatchingRowKeys, stepMatchIndex } from "../../mavi/timelineSearch";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
   import {
@@ -94,10 +99,79 @@
 
   let scroller: HTMLDivElement | undefined = $state();
   let lane: HTMLDivElement | undefined = $state();
+  let findInput: HTMLInputElement | undefined = $state();
   let pin = $state(createScrollPinState({ autoScroll: untrack(() => autoScroll) }));
   let openThinking = $state<Record<string, boolean>>({});
+  let findOpen = $state(false);
+  let findQuery = $state("");
+  let activeMatchIndex = $state(0);
 
   let rows = $derived(toRows(thread.items, root));
+  let matchKeys = $derived(findOpen ? findMatchingRowKeys(rows, findQuery, root) : []);
+  let matchKeySet = $derived(new Set(matchKeys));
+  let activeMatchKey = $derived(matchKeys.length > 0 ? (matchKeys[activeMatchIndex] ?? matchKeys[0] ?? null) : null);
+
+  $effect(() => {
+    const count = matchKeys.length;
+    if (count === 0) {
+      activeMatchIndex = 0;
+    } else if (activeMatchIndex >= count) {
+      activeMatchIndex = 0;
+    }
+  });
+
+  $effect(() => {
+    const key = activeMatchKey;
+    if (!key || !lane) return;
+    void tick().then(() => {
+      if (!lane) return;
+      for (const el of lane.querySelectorAll<HTMLElement>("[data-row-key]")) {
+        if (el.dataset.rowKey === key) {
+          el.scrollIntoView({ block: "center", behavior: "smooth" });
+          break;
+        }
+      }
+    });
+  });
+
+  function openFind() {
+    findOpen = true;
+    void tick().then(() => {
+      findInput?.focus();
+      findInput?.select();
+    });
+  }
+
+  function closeFind() {
+    findOpen = false;
+    findQuery = "";
+    activeMatchIndex = 0;
+  }
+
+  function stepFind(delta: 1 | -1) {
+    if (matchKeys.length === 0) return;
+    activeMatchIndex = stepMatchIndex(activeMatchIndex, matchKeys.length, delta);
+  }
+
+  function onTimelineKeydown(event: KeyboardEvent) {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f" && rows.length > 0) {
+      event.preventDefault();
+      openFind();
+    } else if (event.key === "Escape" && findOpen) {
+      event.preventDefault();
+      closeFind();
+    }
+  }
+
+  function onFindInputKeydown(event: KeyboardEvent) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      stepFind(event.shiftKey ? -1 : 1);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closeFind();
+    }
+  }
   /** Every turn's footer totals, in one pass. */
   let totals = $derived(allTurnTotals(thread, root));
   let showLatestPill = $derived(shouldShowLatestPill(pin));
@@ -290,7 +364,81 @@
 
 <svelte:window onpointerup={onPointerRelease} onpointercancel={onPointerRelease} ontouchend={onPointerRelease} />
 
-<div class="mavi-timeline-wrap relative flex-1 min-h-0">
+<!-- Justified: captures Cmd/Ctrl+F and Escape for the in-thread find bar without interfering with timeline reading. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="mavi-timeline-wrap relative flex-1 min-h-0" onkeydown={onTimelineKeydown}>
+  {#if rows.length > 0}
+    <div class="mavi-find-anchor flex items-center gap-1" style:z-index={LAYERS.STICKY}>
+      {#if findOpen}
+        <div
+          class="mavi-find-bar gp-card shadow-float flex items-center gap-1.5"
+          role="search"
+          aria-label="Find in conversation"
+          data-testid="mavi-timeline-find-bar"
+        >
+          <Search size={12} class="text-textMuted shrink-0" aria-hidden="true" />
+          <input
+            bind:this={findInput}
+            type="search"
+            class="mavi-find-input text-xs text-textPrimary bg-transparent outline-none"
+            placeholder="Find in conversation…"
+            aria-label="Find in conversation"
+            data-testid="mavi-timeline-find-input"
+            bind:value={findQuery}
+            onkeydown={onFindInputKeydown}
+          />
+          {#if findQuery.trim()}
+            <span class="text-micro text-textMuted tabular-nums shrink-0" data-testid="mavi-timeline-find-count">
+              {matchKeys.length > 0 ? `${activeMatchIndex + 1} / ${matchKeys.length}` : "0 matches"}
+            </span>
+          {/if}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Previous match"
+            title="Previous match (Shift+Enter)"
+            disabled={matchKeys.length === 0}
+            data-testid="mavi-timeline-find-prev"
+            onclick={() => stepFind(-1)}
+          >
+            <ChevronUp size={13} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Next match"
+            title="Next match (Enter)"
+            disabled={matchKeys.length === 0}
+            data-testid="mavi-timeline-find-next"
+            onclick={() => stepFind(1)}
+          >
+            <ChevronDown size={13} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Close find bar"
+            title="Close (Escape)"
+            data-testid="mavi-timeline-find-close"
+            onclick={closeFind}
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
+        </div>
+      {:else}
+        <button
+          type="button"
+          class="gp-icon-btn mavi-find-toggle shadow-float"
+          aria-label="Find in conversation"
+          title="Find in conversation (Ctrl/Cmd+F)"
+          data-testid="mavi-timeline-find-toggle"
+          onclick={openFind}
+        >
+          <Search size={13} aria-hidden="true" />
+        </button>
+      {/if}
+    </div>
+  {/if}
   <!-- Justified: the wheel, touch, pointer and key listeners only observe the
        reader's intent to scroll up or cancel an active jump; they handle nothing themselves. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -313,6 +461,11 @@
         <p class="text-xs text-textMuted py-8 text-center">The conversation starts with your first message.</p>
       {/if}
       {#each rows as row (row.key)}
+        <div
+          class="mavi-row-wrap"
+          data-row-key={row.key}
+          data-find-match={activeMatchKey === row.key ? "active" : matchKeySet.has(row.key) ? "hit" : undefined}
+        >
         {#if row.kind === "tools"}
           <div class="mavi-row">
             <MaviToolGroup
@@ -456,6 +609,7 @@
             {/if}
           </div>
         {/if}
+        </div>
       {/each}
       {#if working && thread.items[thread.items.length - 1]?.kind !== "tool"}
         <div class="mavi-row">
@@ -578,5 +732,32 @@
     max-height: 14rem;
     overflow-y: auto;
     margin: 4px 0 0;
+  }
+  .mavi-find-anchor {
+    position: absolute;
+    top: 10px;
+    right: 16px;
+  }
+  .mavi-find-toggle {
+    background: rgb(var(--c-surface) / 0.92);
+    border: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-find-bar {
+    padding: 4px 6px 4px 10px;
+    background: rgb(var(--c-surface) / 0.96);
+    border: 1px solid var(--gp-edge);
+  }
+  .mavi-find-input {
+    width: 11rem;
+    min-width: 7rem;
+  }
+  .mavi-row-wrap[data-find-match="hit"] {
+    border-radius: var(--gp-r-md);
+    box-shadow: inset 2px 0 0 rgb(var(--c-accent) / 0.5);
+  }
+  .mavi-row-wrap[data-find-match="active"] {
+    border-radius: var(--gp-r-md);
+    box-shadow: inset 2px 0 0 rgb(var(--c-accent) / 0.95);
+    background: rgb(var(--c-accent) / 0.08);
   }
 </style>

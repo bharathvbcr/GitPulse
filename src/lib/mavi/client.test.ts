@@ -45,6 +45,12 @@ describe("maviClient", () => {
     await maviClient.sshHosts();
     await maviClient.sshProbe("gpu", "~/x");
     await maviClient.conversationCheck("/r", "c");
+    const historyReq = { repoPath: "/r", conversationId: "0d235a3d-03cf-44a9-ad04-effb59321456" };
+    await maviClient.history(historyReq);
+    const ctxReq = { conversationId: "0d235a3d-03cf-44a9-ad04-effb59321456", repoPath: "/r", maxChars: 24_000 };
+    await maviClient.buildContext(ctxReq);
+    const sumReq = { conversationId: "0d235a3d-03cf-44a9-ad04-effb59321456", host: "gpu", dir: "~/x", title: "Stopped" };
+    await maviClient.summarize(sumReq);
     expect(calls.invoke).toEqual([
       ["cmd_mavi_start", { request }],
       ["cmd_mavi_send", { id: "s", text: "hi" }],
@@ -65,6 +71,9 @@ describe("maviClient", () => {
       ["cmd_mavi_ssh_hosts", undefined],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],
       ["cmd_mavi_conversation_check", { repoPath: "/r", conversationId: "c" }],
+      ["cmd_mavi_history", { request: historyReq }],
+      ["cmd_mavi_build_context", { request: ctxReq }],
+      ["cmd_mavi_summarize", { request: sumReq }],
     ]);
   });
 

@@ -5,9 +5,9 @@
 //! `claude -p --model haiku` or GitPulse's configured AI route (`Manvi` / local
 //! model server).
 
-use super::{command_for, resolve, session, MaviState};
+use super::{command_for, load_saved_history, resolve, session, MaviState, SavedHistory};
 use crate::ai::prompt::{
-    budget_text, session_summary_system, session_summary_user, strip_think_tags,
+    budget_text_head_tail, session_summary_system, session_summary_user, strip_think_tags,
 };
 use crate::ipc_error::CommandError;
 use crate::workbench::terminal_command::validate_model_id;
@@ -33,6 +33,8 @@ pub struct SummarizeRequest {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub transcript: Option<String>,
@@ -40,6 +42,10 @@ pub struct SummarizeRequest {
     pub touched: Vec<String>,
     #[serde(default)]
     pub repo_path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
     #[serde(default)]
     pub engine: Option<String>,
     #[serde(default)]
@@ -152,10 +158,49 @@ fn tool_primary_arg(input: Option<&Value>) -> Option<String> {
     None
 }
 
-fn extract_activity_lines(entries: &[session::MaviEntry]) -> Vec<String> {
+/// Strips leading `<shared-context from="..." kind="...">...</shared-context>`
+/// blocks from a user prompt and replaces them with concise attribution notes so
+/// cross-thread sharing never nests one transcript inside another.
+fn collapse_shared_context_blocks(text: &str) -> String {
+    let mut notes: Vec<String> = Vec::new();
+    let mut rest = text;
+    loop {
+        let trimmed = rest.trim_start();
+        let Some(after_open) = trimmed.strip_prefix("<shared-context from=\"") else {
+            break;
+        };
+        let Some(title_end) = after_open.find('"') else {
+            break;
+        };
+        let from_title = &after_open[..title_end];
+        let after_title = &after_open[title_end + 1..];
+        let Some(tag_end) = after_title.find(">\n") else {
+            break;
+        };
+        let body_start = &after_title[tag_end + 2..];
+        let Some(close_idx) = body_start.find("\n</shared-context>") else {
+            break;
+        };
+        notes.push(format!("[shared context from “{from_title}”]"));
+        rest = &body_start[close_idx + "\n</shared-context>".len()..];
+    }
+    if notes.is_empty() {
+        return text.trim().to_owned();
+    }
+    let tail = rest.trim();
+    if tail.is_empty() {
+        notes.join(" ")
+    } else {
+        format!("{} {tail}", notes.join(" "))
+    }
+}
+
+pub(crate) fn extract_activity_lines_from_str<'a>(
+    raw_lines: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
     let mut lines = Vec::new();
-    for entry in entries {
-        let Ok(value) = serde_json::from_str::<Value>(&entry.line) else {
+    for raw in raw_lines {
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
             continue;
         };
         match value.get("type").and_then(Value::as_str) {
@@ -163,16 +208,36 @@ fn extract_activity_lines(entries: &[session::MaviEntry]) -> Vec<String> {
                 if value.get("automatic").and_then(Value::as_bool) == Some(true) {
                     continue;
                 }
-                if let Some(text) = value
+                let text = value
                     .get("text")
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    lines.push(format!(
-                        "User: {}",
-                        truncate_chars(text, MAX_TEXT_FIELD_CHARS)
-                    ));
+                    .map(collapse_shared_context_blocks)
+                    .unwrap_or_default();
+                let att_names: Vec<&str> = value
+                    .get("attachments")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|a| a.get("name").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let att_note = if att_names.is_empty() {
+                    String::new()
+                } else {
+                    format!("[attached: {}]", att_names.join(", "))
+                };
+                if !text.is_empty() {
+                    let clipped = truncate_chars(&text, MAX_TEXT_FIELD_CHARS);
+                    if att_note.is_empty() {
+                        lines.push(format!("User: {clipped}"));
+                    } else {
+                        lines.push(format!("User: {clipped} {att_note}"));
+                    }
+                } else if !att_note.is_empty() {
+                    lines.push(format!("User: {att_note}"));
                 }
             }
             Some("assistant") => {
@@ -282,6 +347,40 @@ fn extract_activity_lines(entries: &[session::MaviEntry]) -> Vec<String> {
     lines
 }
 
+fn extract_activity_lines(entries: &[session::MaviEntry]) -> Vec<String> {
+    extract_activity_lines_from_str(entries.iter().map(|e| e.line.as_str()))
+}
+
+/// Builds a bounded, secret-redacted, tail-preserving context excerpt from
+/// prepared timeline lines (either a live session replay ring or a saved
+/// transcript).
+pub(crate) fn build_context_digest_from_lines<'a>(
+    raw_lines: impl IntoIterator<Item = &'a str>,
+    max_chars: Option<usize>,
+    source: &str,
+) -> super::MaviContextDigest {
+    let activity = extract_activity_lines_from_str(raw_lines);
+    if activity.is_empty() {
+        return super::MaviContextDigest {
+            text: String::new(),
+            truncated: false,
+            source: source.to_owned(),
+        };
+    }
+    let limit = max_chars
+        .unwrap_or(MAX_DIGEST_BYTES)
+        .clamp(256, MAX_DIGEST_BYTES);
+    let raw = activity.join("\n");
+    let redacted = dc_redact::redact_secrets(&raw);
+    let budgeted = budget_text_head_tail(&redacted, limit);
+    let final_text = dc_redact::redact_secrets(&budgeted.text);
+    super::MaviContextDigest {
+        text: final_text,
+        truncated: budgeted.truncated,
+        source: source.to_owned(),
+    }
+}
+
 fn dedupe_touched(session_touched: &[String], request_touched: &[String]) -> (Vec<String>, usize) {
     let mut seen = HashSet::new();
     let mut kept = Vec::new();
@@ -300,17 +399,14 @@ fn dedupe_touched(session_touched: &[String], request_touched: &[String]) -> (Ve
     (kept, omitted)
 }
 
-pub(crate) fn build_session_digest(
+pub(crate) fn build_session_digest_from_activity(
     title: Option<&str>,
-    session_entries: Option<&[session::MaviEntry]>,
+    activity: Vec<String>,
     session_touched: &[String],
     request_touched: &[String],
     fallback_transcript: Option<&str>,
 ) -> Result<SessionDigest, CommandError> {
     let (touched, omitted_touched) = dedupe_touched(session_touched, request_touched);
-    let activity = session_entries
-        .map(extract_activity_lines)
-        .unwrap_or_default();
     let fallback = fallback_transcript.map(str::trim).filter(|s| !s.is_empty());
 
     if activity.is_empty() && fallback.is_none() && touched.is_empty() {
@@ -349,13 +445,30 @@ pub(crate) fn build_session_digest(
             truncated: false,
         });
     }
-    // Leave room for `budget_text`'s truncation banner so the final payload
-    // never exceeds `MAX_DIGEST_BYTES`.
-    let budgeted = budget_text(&redacted, MAX_DIGEST_BYTES.saturating_sub(96));
+    let budgeted = budget_text_head_tail(&redacted, MAX_DIGEST_BYTES);
     Ok(SessionDigest {
         text: budgeted.text,
         truncated: true,
     })
+}
+
+pub(crate) fn build_session_digest(
+    title: Option<&str>,
+    session_entries: Option<&[session::MaviEntry]>,
+    session_touched: &[String],
+    request_touched: &[String],
+    fallback_transcript: Option<&str>,
+) -> Result<SessionDigest, CommandError> {
+    let activity = session_entries
+        .map(extract_activity_lines)
+        .unwrap_or_default();
+    build_session_digest_from_activity(
+        title,
+        activity,
+        session_touched,
+        request_touched,
+        fallback_transcript,
+    )
 }
 
 fn read_capped(mut reader: impl Read, cap: usize) -> (Vec<u8>, bool) {
@@ -517,7 +630,7 @@ pub(crate) fn summarize(
         .filter(|s| !s.is_empty())
         .and_then(|id| state.get(id).ok());
 
-    let (session_entries, session_touched, session_repo_key) = match &session {
+    let (activity, session_touched, session_repo_key) = match &session {
         Some(sess) => {
             let (entries, _) = sess.replay(0);
             let summary = sess.summary();
@@ -525,14 +638,57 @@ pub(crate) fn summarize(
                 session::MaviTarget::Local { root } => Some(root.clone()),
                 session::MaviTarget::Ssh { host, dir } => Some(format!("{host}:{dir}")),
             };
-            (Some(entries), summary.touched, repo_key)
+            (extract_activity_lines(&entries), summary.touched, repo_key)
         }
-        None => (None, Vec::new(), None),
+        None => {
+            let conv_id = request
+                .conversation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(conv_id) = conv_id {
+                let loaded = load_saved_history(
+                    request.repo_path.as_deref(),
+                    request.host.as_deref(),
+                    request.dir.as_deref(),
+                    conv_id,
+                )?;
+                let repo_key = match (&request.repo_path, &request.host) {
+                    (Some(repo), None) if !repo.trim().is_empty() => Some(repo.trim().to_owned()),
+                    (None, Some(host)) if !host.trim().is_empty() => {
+                        let dir = request.dir.as_deref().unwrap_or("~").trim();
+                        Some(format!("{}:{dir}", host.trim()))
+                    }
+                    _ => None,
+                };
+                match loaded {
+                    SavedHistory::Loaded(history) => (
+                        extract_activity_lines_from_str(history.lines.iter().map(String::as_str)),
+                        Vec::new(),
+                        repo_key,
+                    ),
+                    SavedHistory::Unavailable(reason) => {
+                        if request
+                            .transcript
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            (Vec::new(), Vec::new(), repo_key)
+                        } else {
+                            return Err(CommandError::plain(reason));
+                        }
+                    }
+                }
+            } else {
+                (Vec::new(), Vec::new(), None)
+            }
+        }
     };
 
-    let digest = build_session_digest(
+    let digest = build_session_digest_from_activity(
         request.title.as_deref(),
-        session_entries.as_deref(),
+        activity,
         &session_touched,
         &request.touched,
         request.transcript.as_deref(),
@@ -718,5 +874,73 @@ mod tests {
             ]
         );
         assert!(claude_summary_args("--bad", "SYS").is_err());
+    }
+
+    #[test]
+    fn context_digest_preserves_opening_prompt_and_final_conclusion_and_redacts_secrets() {
+        let token = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let mut lines = vec![
+            json!({
+                "type": "mavi_user",
+                "text": format!("<shared-context from=\"Other\" kind=\"transcript\">\nUser: nested secret\n</shared-context>\n\nOpening goal with {token}"),
+                "attachments": [{"name": "spec.md", "kind": "file"}]
+            })
+            .to_string(),
+        ];
+        for i in 0..80 {
+            lines.push(
+                json!({
+                    "type": "assistant",
+                    "message": {"content": [{"type": "text", "text": format!("Middle step {i}: {}", "x".repeat(400))}]}
+                })
+                .to_string(),
+            );
+        }
+        lines.push(
+            json!({
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "Final conclusion: auth race fixed and verified."}]}
+            })
+            .to_string(),
+        );
+
+        let digest =
+            build_context_digest_from_lines(lines.iter().map(String::as_str), None, "history");
+        assert!(digest.truncated);
+        assert_eq!(digest.source, "history");
+        assert!(digest.text.len() <= MAX_DIGEST_BYTES);
+        assert!(digest.text.contains("[shared context from “Other”]"));
+        assert!(!digest.text.contains("nested secret"));
+        assert!(digest.text.contains("[attached: spec.md]"));
+        assert!(!digest.text.contains(&token));
+        assert!(digest.text.contains("[context truncated:"));
+        assert!(digest
+            .text
+            .contains("Final conclusion: auth race fixed and verified."));
+    }
+
+    #[test]
+    fn summarize_request_accepts_legacy_and_saved_transcript_fields() {
+        let legacy: SummarizeRequest =
+            serde_json::from_value(json!({ "sessionId": "mavi-1", "transcript": "User: hi" }))
+                .expect("legacy payload parses");
+        assert_eq!(legacy.session_id.as_deref(), Some("mavi-1"));
+        assert_eq!(legacy.conversation_id, None);
+        assert_eq!(legacy.host, None);
+        assert_eq!(legacy.dir, None);
+
+        let stopped: SummarizeRequest = serde_json::from_value(json!({
+            "conversationId": "0d235a3d-03cf-44a9-ad04-effb59321456",
+            "host": "devbox",
+            "dir": "~/repo",
+            "title": "Stopped SSH thread"
+        }))
+        .expect("saved transcript payload parses");
+        assert_eq!(
+            stopped.conversation_id.as_deref(),
+            Some("0d235a3d-03cf-44a9-ad04-effb59321456")
+        );
+        assert_eq!(stopped.host.as_deref(), Some("devbox"));
+        assert_eq!(stopped.dir.as_deref(), Some("~/repo"));
     }
 }

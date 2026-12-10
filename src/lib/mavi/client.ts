@@ -5,12 +5,16 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type {
+  BuildContextRequest,
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviContextDigest,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
   MaviFileDiff,
+  MaviHistory,
+  MaviHistoryRequest,
   MaviProbe,
   MaviReplay,
   MaviSummary,
@@ -84,6 +88,8 @@ export const maviClient = {
   sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
+  history: (request: MaviHistoryRequest) => invoke<MaviHistory>("cmd_mavi_history", { request }),
+  buildContext: (request: BuildContextRequest) => invoke<MaviContextDigest>("cmd_mavi_build_context", { request }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
 };
 

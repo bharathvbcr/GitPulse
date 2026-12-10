@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { emptyThread } from "./reduce";
 import { readThreadRecords, THREADS_STORAGE_KEY, writeThreadRecords, type ThreadRecord } from "./threads";
 import type { MaviWorkSummary, SummarizeRequest } from "./types";
 
@@ -37,6 +36,8 @@ vi.mock("./client", () => ({
     answer: vi.fn(async () => {}),
     interrupt: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
+    history: vi.fn(async () => ({ lines: [], turns: 0, available: false, truncated: false })),
+    buildContext: vi.fn(async () => ({ text: "", truncated: false, source: "none" })),
     summarize: vi.fn(async (request: SummarizeRequest) => {
       host.summarizeCalls.push(request);
       if (host.summarizeImpl) return host.summarizeImpl(request);
@@ -126,59 +127,6 @@ describe("thread workSummary persistence", () => {
   });
 });
 
-describe("buildClientTranscript", () => {
-  it("extracts user, assistant, tool, turn_end, and error notices while skipping thinking", async () => {
-    const { buildClientTranscript } = await import("./store.svelte");
-    expect(buildClientTranscript(null)).toBe("");
-
-    const timeline = emptyThread();
-    timeline.items.push(
-      { kind: "user", id: "u1", turn: 1, text: "Check tests", at: 1 },
-      { kind: "thinking", id: "h1", turn: 1, messageId: "m1", streaming: false, final: true, text: "secret reasoning" },
-      { kind: "assistant", id: "a1", turn: 1, messageId: "m1", text: "Running vitest.", streaming: false, final: true },
-      {
-        kind: "tool",
-        id: "t1",
-        turn: 1,
-        name: "Bash",
-        input: { command: "bunx vitest run" },
-        partialInput: "",
-        status: "ok",
-        result: "huge output",
-        patch: null,
-        parentId: null,
-        approval: null,
-        background: false,
-        startedAt: null,
-      },
-      {
-        kind: "turn_end",
-        id: "e1",
-        turn: 1,
-        subtype: "success",
-        ok: true,
-        interrupted: false,
-        durationMs: 10,
-        costUsd: 0.01,
-        summary: { category: "completed", detail: "Tests passed.", needsAction: "" },
-        history: false,
-      },
-      { kind: "notice", id: "n1", turn: 1, tone: "info", text: "The agent ended." },
-      { kind: "notice", id: "n2", turn: 1, tone: "error", text: "Exit code 1" },
-    );
-
-    const out = buildClientTranscript(timeline);
-    expect(out).toContain("User: Check tests");
-    expect(out).toContain("Assistant: Running vitest.");
-    expect(out).toContain("Tool Bash (ok): bunx vitest run");
-    expect(out).toContain("Turn summary [completed]: Tests passed.");
-    expect(out).toContain("Notice: Exit code 1");
-    expect(out).not.toContain("secret reasoning");
-    expect(out).not.toContain("huge output");
-    expect(out).not.toContain("The agent ended.");
-  });
-});
-
 describe("maviStore.summarize", () => {
   let storage: MemoryStorage;
 
@@ -245,5 +193,35 @@ describe("maviStore.summarize", () => {
     maviStore.forget(key);
     expect(maviStore.summaryErrors[key]).toBeUndefined();
     expect(maviStore.summarizing[key]).toBeUndefined();
+  });
+
+  it("sends conversationId and target metadata for stopped local and SSH threads without hydrating timelines", async () => {
+    const localConv = "0d235a3d-03cf-44a9-ad04-effb59321456";
+    const sshConv = "1d235a3d-03cf-44a9-ad04-effb59321456";
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        makeRecord("local-stopped", { sessionId: null, conversationId: localConv, title: "Local stopped" }),
+        makeRecord("ssh-stopped", {
+          sessionId: null,
+          conversationId: sshConv,
+          title: "SSH stopped",
+          target: { kind: "ssh", host: "devbox", dir: "~/app" },
+        }),
+      ]),
+    );
+    vi.resetModules();
+    const { maviStore } = await import("./store.svelte");
+    await maviStore.init();
+
+    await maviStore.summarize("local-stopped");
+    await maviStore.summarize("ssh-stopped");
+
+    expect(host.summarizeCalls).toEqual([
+      { title: "Local stopped", conversationId: localConv, repoPath: "/repo" },
+      { title: "SSH stopped", conversationId: sshConv, host: "devbox", dir: "~/app" },
+    ]);
+    expect(maviStore.timelines["local-stopped"]).toBeUndefined();
+    expect(maviStore.timelines["ssh-stopped"]).toBeUndefined();
   });
 });

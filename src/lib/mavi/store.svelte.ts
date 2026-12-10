@@ -13,10 +13,10 @@ import { changedPaths } from "./files";
 import {
   MAX_SHARED_BYTES,
   MAX_SHARED_CONTEXTS,
+  SHARED_CONTEXT_MAX_CHARS,
   clipSharedText,
   composeWithSharedContext,
   sharedContextBytes,
-  splitSharedContext,
   type SharedContext,
   type SharedContextKind,
 } from "./sharedContext";
@@ -39,70 +39,7 @@ import type {
   SummarizeRequest,
   ThreadState,
   ThreadWorkSummary,
-  ToolItem,
 } from "./types";
-
-const MAX_CLIENT_TRANSCRIPT_CHARS = 24_000;
-
-function toolPrimaryArg(tool: ToolItem): string | null {
-  const input = tool.input;
-  for (const key of ["file_path", "notebook_path", "path", "command", "pattern", "description", "url", "query"]) {
-    const value = input[key];
-    if (typeof value === "string" && value.trim()) {
-      const compact = value.trim().replace(/\s+/g, " ");
-      return compact.length > 240 ? `${compact.slice(0, 239)}…` : compact;
-    }
-  }
-  return null;
-}
-
-/** Extracts a concise, bounded transcript from a thread's loaded timeline. */
-export function buildClientTranscript(timeline: ThreadState | null | undefined): string {
-  if (!timeline?.items.length) return "";
-  const lines: string[] = [];
-  let totalChars = 0;
-  for (const item of timeline.items) {
-    let line: string | null = null;
-    if (item.kind === "user") {
-      // Context shared in from another thread is that thread's, not this one's:
-      // naming it keeps a share back from nesting one transcript in another.
-      const { contexts, body } = splitSharedContext(item.text);
-      const sharedNote = contexts.map((c) => `[shared context from “${c.fromTitle}”]`).join(" ");
-      const text = [sharedNote, body.trim()].filter(Boolean).join(" ");
-      const attNames = item.attachments?.map((a) => a.name).filter(Boolean) ?? [];
-      const attNote = attNames.length > 0 ? `[attached: ${attNames.join(", ")}]` : "";
-      if (text) {
-        const clipped = text.length > 2000 ? `${text.slice(0, 1999)}…` : text;
-        line = attNote ? `User: ${clipped} ${attNote}` : `User: ${clipped}`;
-      } else if (attNote) {
-        line = `User: ${attNote}`;
-      }
-    } else if (item.kind === "assistant") {
-      const text = item.text.trim();
-      if (text) line = `Assistant: ${text.length > 2000 ? `${text.slice(0, 1999)}…` : text}`;
-    } else if (item.kind === "tool") {
-      const arg = toolPrimaryArg(item);
-      line = arg ? `Tool ${item.name} (${item.status}): ${arg}` : `Tool ${item.name} (${item.status})`;
-    } else if (item.kind === "turn_end") {
-      if (item.summary?.detail || item.summary?.needsAction) {
-        const parts = [`Turn summary [${item.summary.category || (item.ok ? "ok" : "failed")}]`];
-        if (item.summary.detail) parts.push(item.summary.detail.trim());
-        if (item.summary.needsAction) parts.push(`(needs action: ${item.summary.needsAction.trim()})`);
-        line = parts.join(": ");
-      } else if (!item.ok) {
-        line = `Turn ${item.turn} ended (${item.subtype})`;
-      }
-    } else if (item.kind === "notice" && item.tone === "error") {
-      line = `Notice: ${item.text.trim()}`;
-    }
-    if (!line) continue;
-    const nextLen = totalChars + line.length + (lines.length > 0 ? 1 : 0);
-    if (nextLen > MAX_CLIENT_TRANSCRIPT_CHARS) break;
-    lines.push(line);
-    totalChars = nextLen;
-  }
-  return lines.join("\n");
-}
 
 function storage(): Storage | null {
   try {
@@ -530,11 +467,49 @@ class MaviStore {
   /** Fills a thread's timeline once: live events reach only timelines that exist. */
   async #ensureLoaded(record: ThreadRecord): Promise<void> {
     const key = record.key;
-    if (this.timelines[key] || !record.sessionId) {
-      if (!this.timelines[key]) this.timelines[key] = emptyThread();
+    if (this.timelines[key]) return;
+    if (record.sessionId) {
+      await this.#load(record);
       return;
     }
-    await this.#load(record);
+    if (record.conversationId) {
+      await this.#loadHistory(record);
+      return;
+    }
+    this.timelines[key] = emptyThread();
+  }
+
+  /** Loads saved read-only history for a stopped thread once at a time. */
+  #loadHistory(record: ThreadRecord): Promise<void> {
+    const running = this.#loads.get(record.key);
+    if (running) return running;
+    const load = this.#readHistory(record).finally(() => this.#loads.delete(record.key));
+    this.#loads.set(record.key, load);
+    return load;
+  }
+
+  async #readHistory(record: ThreadRecord): Promise<void> {
+    if (!record.conversationId) return;
+    const timeline = this.timelines[record.key] ?? emptyThread();
+    try {
+      const history = await maviClient.history({
+        conversationId: record.conversationId,
+        ...(record.target.kind === "local"
+          ? { repoPath: record.target.root }
+          : { host: record.target.host, dir: record.target.dir }),
+      });
+      if (!this.record(record.key)) return;
+      this.timelines[record.key] = timeline;
+      const live = this.timelines[record.key]!;
+      for (let i = 0; i < history.lines.length; i += 1) {
+        applyLine(live, history.lines[i]!, i + 1, null);
+      }
+      delete this.errors[record.key];
+    } catch (error) {
+      if (!this.record(record.key)) return;
+      this.timelines[record.key] = timeline;
+      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+    }
   }
 
   /** Replays a thread's session once at a time: a second caller joins the first. */
@@ -792,9 +767,22 @@ class MaviStore {
       text = from.workSummary?.text ?? "";
       if (!text.trim()) return { ok: false, reason: `“${from.title}” has no work summary yet.` };
     } else {
-      // A thread never opened this run has no timeline: replay it first.
-      await this.#ensureLoaded(from);
-      text = buildClientTranscript(this.timelines[fromKey]);
+      if (!from.sessionId && !from.conversationId) {
+        return { ok: false, reason: `“${from.title}” has no conversation to share yet.` };
+      }
+      try {
+        const digest = await maviClient.buildContext({
+          ...(from.sessionId ? { sessionId: from.sessionId } : {}),
+          ...(from.conversationId ? { conversationId: from.conversationId } : {}),
+          ...(from.target.kind === "local"
+            ? { repoPath: from.target.root }
+            : { host: from.target.host, dir: from.target.dir }),
+          maxChars: SHARED_CONTEXT_MAX_CHARS,
+        });
+        text = digest.text;
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+      }
       if (!text.trim()) return { ok: false, reason: `“${from.title}” has no conversation to share yet.` };
     }
     const others = (this.sharedContext[toKey] ?? []).filter((c) => c.fromKey !== fromKey);
@@ -926,13 +914,14 @@ class MaviStore {
           }
         }
       }
-      const transcript = buildClientTranscript(timeline);
       const request: SummarizeRequest = {
         title: record.title,
         ...(record.sessionId ? { sessionId: record.sessionId } : {}),
-        ...(transcript ? { transcript } : {}),
+        ...(record.conversationId ? { conversationId: record.conversationId } : {}),
         ...(touched.size > 0 ? { touched: [...touched] } : {}),
-        ...(record.target.kind === "local" ? { repoPath: record.target.root } : {}),
+        ...(record.target.kind === "local"
+          ? { repoPath: record.target.root }
+          : { host: record.target.host, dir: record.target.dir }),
         ...(options.engine ? { engine: options.engine } : {}),
         ...(options.model ? { model: options.model } : {}),
         ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),

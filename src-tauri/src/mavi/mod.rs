@@ -912,6 +912,200 @@ pub async fn cmd_mavi_conversation_check(
     .await
 }
 
+/// Outcome of loading a saved Claude Code transcript from disk or over SSH.
+pub(crate) enum SavedHistory {
+    Loaded(history::History),
+    Unavailable(String),
+}
+
+/// Validates the conversation id and target, then reads the saved transcript
+/// bounded by `history::MAX_READ_BYTES` and `history::MAX_LINES`.
+pub(crate) fn load_saved_history(
+    repo_path: Option<&str>,
+    host: Option<&str>,
+    dir: Option<&str>,
+    conversation_id: &str,
+) -> Result<SavedHistory, CommandError> {
+    let trimmed_id = conversation_id.trim();
+    if !ssh::is_uuid(trimmed_id) {
+        return Err(CommandError::plain("A conversation id is a UUID."));
+    }
+    let id = trimmed_id.to_ascii_lowercase();
+    let local = repo_path.map(str::trim).filter(|s| !s.is_empty());
+    let remote = host.map(str::trim).filter(|s| !s.is_empty());
+    match (local, remote) {
+        (Some(repo), None) => {
+            let root = worktree_root(repo)?;
+            match history::load(&root, &id) {
+                Ok(h) => Ok(SavedHistory::Loaded(h)),
+                Err(reason) => Ok(SavedHistory::Unavailable(reason)),
+            }
+        }
+        (None, Some(host)) => {
+            let dir = dir.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("~");
+            if !ssh::valid_host(host) {
+                return Err(CommandError::plain(
+                    "That is not a host name ssh accepts here.",
+                ));
+            }
+            if !ssh::valid_remote_dir(dir) {
+                return Err(CommandError::plain(
+                    "Give the remote directory as an absolute or ~/ path.",
+                ));
+            }
+            match history::load_remote(host, dir, &id) {
+                Ok(history::RemoteLoad::Loaded(h)) => Ok(SavedHistory::Loaded(h)),
+                Ok(history::RemoteLoad::Elsewhere) => Ok(SavedHistory::Unavailable(
+                    "Claude Code saved this conversation for another directory on the host; it can only continue there.".into(),
+                )),
+                Err(reason) => Ok(SavedHistory::Unavailable(reason)),
+            }
+        }
+        _ => Err(CommandError::plain(
+            "Choose this computer or an ssh host, not both.",
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistoryRequest {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+    pub conversation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviHistory {
+    pub lines: Vec<String>,
+    pub turns: u32,
+    pub available: bool,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+fn read_history(request: HistoryRequest) -> Result<MaviHistory, CommandError> {
+    match load_saved_history(
+        request.repo_path.as_deref(),
+        request.host.as_deref(),
+        request.dir.as_deref(),
+        &request.conversation_id,
+    )? {
+        SavedHistory::Loaded(h) => Ok(MaviHistory {
+            lines: h.lines,
+            turns: h.turns,
+            available: true,
+            truncated: h.truncated,
+            reason: None,
+        }),
+        SavedHistory::Unavailable(reason) => {
+            let fallback = history::unavailable(&reason);
+            Ok(MaviHistory {
+                lines: fallback.lines,
+                turns: 0,
+                available: false,
+                truncated: false,
+                reason: Some(reason),
+            })
+        }
+    }
+}
+
+/// Loads read-only prepared timeline lines for a stopped local or SSH thread
+/// without starting an agent process.
+#[tauri::command(async)]
+pub async fn cmd_mavi_history(request: HistoryRequest) -> Result<MaviHistory, IpcError> {
+    off_thread(move || read_history(request)).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BuildContextRequest {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviContextDigest {
+    pub text: String,
+    pub truncated: bool,
+    pub source: String,
+}
+
+fn build_context(
+    state: &MaviState,
+    request: BuildContextRequest,
+) -> Result<MaviContextDigest, CommandError> {
+    if let Some(session_id) = request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(session) = state.get(session_id) {
+            let (entries, _) = session.replay(0);
+            return Ok(summary::build_context_digest_from_lines(
+                entries.iter().map(|e| e.line.as_str()),
+                request.max_chars,
+                "session",
+            ));
+        }
+    }
+    let Some(conversation_id) = request
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(MaviContextDigest {
+            text: String::new(),
+            truncated: false,
+            source: "none".into(),
+        });
+    };
+    match load_saved_history(
+        request.repo_path.as_deref(),
+        request.host.as_deref(),
+        request.dir.as_deref(),
+        conversation_id,
+    )? {
+        SavedHistory::Loaded(h) => Ok(summary::build_context_digest_from_lines(
+            h.lines.iter().map(String::as_str),
+            request.max_chars,
+            "history",
+        )),
+        SavedHistory::Unavailable(reason) => Err(CommandError::plain(reason)),
+    }
+}
+
+/// Builds a bounded, secret-redacted, tail-preserving context excerpt from
+/// either a live session's replay ring or a saved `.jsonl` transcript.
+#[tauri::command(async)]
+pub async fn cmd_mavi_build_context(
+    state: State<'_, MaviState>,
+    request: BuildContextRequest,
+) -> Result<MaviContextDigest, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || build_context(&state, request)).await
+}
+
 /// The concrete hosts in `~/.ssh/config`.
 #[tauri::command(async)]
 pub async fn cmd_mavi_ssh_hosts() -> Result<Vec<String>, IpcError> {
@@ -1233,5 +1427,62 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn history_and_build_context_validate_uuid_and_targets() {
+        let state = MaviState::default();
+        let bad_uuid = read_history(HistoryRequest {
+            repo_path: Some("/tmp".into()),
+            host: None,
+            dir: None,
+            conversation_id: "not-a-uuid".into(),
+        })
+        .unwrap_err();
+        assert_eq!(bad_uuid.message(), "A conversation id is a UUID.");
+
+        let both_targets = read_history(HistoryRequest {
+            repo_path: Some("/tmp".into()),
+            host: Some("devbox".into()),
+            dir: Some("~/repo".into()),
+            conversation_id: "0d235a3d-03cf-44a9-ad04-effb59321456".into(),
+        })
+        .unwrap_err();
+        assert_eq!(
+            both_targets.message(),
+            "Choose this computer or an ssh host, not both."
+        );
+
+        let bad_host = build_context(
+            &state,
+            BuildContextRequest {
+                session_id: None,
+                conversation_id: Some("0d235a3d-03cf-44a9-ad04-effb59321456".into()),
+                repo_path: None,
+                host: Some("-oProxyCommand=bad".into()),
+                dir: Some("~/repo".into()),
+                max_chars: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            bad_host.message(),
+            "That is not a host name ssh accepts here."
+        );
+
+        let empty = build_context(
+            &state,
+            BuildContextRequest {
+                session_id: None,
+                conversation_id: None,
+                repo_path: None,
+                host: None,
+                dir: None,
+                max_chars: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(empty.text, "");
+        assert!(!empty.truncated);
     }
 }
