@@ -245,6 +245,7 @@ fn handle_codeintel_search(params: Value, config: &DaemonConfig) -> Result<Value
         kinds: req.kinds,
         verify_freshness: req.verify_freshness,
         neighborhood: false,
+        semantic: false,
     };
     let response = codeintel::search_with(&repo_str, &req.query, req.token_budget, &options);
     serde_json::to_value(response).map_err(|e| RpcError::internal(e.to_string()))

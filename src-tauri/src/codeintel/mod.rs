@@ -1577,6 +1577,215 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
     }
 }
 
+fn source_delta_json(delta: &devmap_store::SourceTreeDelta) -> serde_json::Value {
+    serde_json::json!({
+        "added": delta.added,
+        "changed": delta.changed,
+        "removed": delta.removed,
+        "skipped_over_limit": delta.over_limit,
+        "sample_paths": delta.sample_paths,
+    })
+}
+
+fn combine_degraded_clauses(left: Option<String>, right: Option<String>) -> Option<String> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn analysis_degraded_clause(store: &Store) -> Option<String> {
+    let status = store.latest_analysis_status().ok()??;
+    let value = serde_json::to_value(&status).ok()?;
+    let obj = value.as_object()?;
+    for (variant, label) in [("Partial", "partial"), ("Timeout", "timeout")] {
+        if let Some(inner) = obj.get(variant) {
+            let reason = inner
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            return Some(if reason.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{label}: {}", devmap_query::bounded_reason(reason))
+            });
+        }
+    }
+    None
+}
+
+fn store_degraded_reason(
+    store: &Store,
+    summary: &devmap_store::StoreStatus,
+    freshness: Option<String>,
+) -> Option<String> {
+    let resolver = match &summary.resolver_stamp {
+        Ok(devmap_store::ResolverStamp::Current) => None,
+        Ok(stamp) => {
+            let reason = stamp.reason();
+            freshness
+                .as_deref()
+                .is_none_or(|text| !text.contains(reason))
+                .then(|| reason.to_string())
+        }
+        Err(error) => Some(devmap_query::bounded_reason(&format!(
+            "resolver epoch unverified: {error}"
+        ))),
+    };
+    let budget = store
+        .latest_budget_refusals()
+        .ok()
+        .flatten()
+        .filter(|sample| sample.total > 0)
+        .map(|sample| {
+            format!(
+                "budget-degraded: {} file(s) refused for the parse budget after the serial \
+                 retry (load-dependent, not a grammar fault; rebuild when the machine is idle)",
+                sample.total
+            )
+        });
+    combine_degraded_clauses(
+        combine_degraded_clauses(
+            combine_degraded_clauses(
+                freshness.map(|reason| devmap_query::bounded_reason(&reason)),
+                analysis_degraded_clause(store),
+            ),
+            budget,
+        ),
+        resolver,
+    )
+}
+
+fn status_upstream_unavailable(db_path: String, reason: String) -> serde_json::Value {
+    serde_json::json!({
+        "available": false,
+        "db_path": db_path,
+        "reason": reason,
+        "generation_id": serde_json::Value::Null,
+        "pending_count": 0,
+        "node_count": 0,
+        "edge_count": 0,
+        "is_fresh": false,
+        "source_freshness": serde_json::Value::Null,
+        "analyzer_freshness": serde_json::Value::Null,
+        "degraded_reason": reason,
+        "head_sha": serde_json::Value::Null,
+        "delta": serde_json::Value::Null,
+        "quarantined_count": 0,
+        "coverage_gaps": serde_json::Value::Null,
+        "edge_resolution_source": serde_json::Value::Null,
+        "edge_confidence_mismatches": serde_json::Value::Null,
+        "resolution_rate": serde_json::Value::Null,
+    })
+}
+
+/// Reports repository index health in the 15-field schema emitted by standalone
+/// `devmap-serve` (`devmap_status`), alongside Waylode's `available`,
+/// `db_path`, and `reason` envelope fields.
+///
+/// Desktop UI callers continue to use [`status`] / [`CodeintelStatus`] so
+/// `total_symbols`, `total_edges`, and `freshness_reason` remain untouched.
+pub fn status_upstream(repo_path: &str) -> serde_json::Value {
+    let repo = match resolve_repo(repo_path) {
+        Ok(repo) => repo,
+        Err(e) => return status_upstream_unavailable(String::new(), e.into_message()),
+    };
+    let default_db_str = map_path(&repo).to_string_lossy().into_owned();
+
+    let opened = match open_store_any(&repo) {
+        Ok(s) => s,
+        Err(e) => return status_upstream_unavailable(default_db_str, e),
+    };
+
+    let (store, db_str, summary, is_fresh, source_freshness, degraded_reason) = match opened {
+        OpenedRepoStore::Local(store) => {
+            let summary = match store.status(&default_db_str) {
+                Ok(summary) => summary,
+                Err(e) => {
+                    return status_upstream_unavailable(
+                        default_db_str,
+                        format!("Database error: {e}"),
+                    )
+                }
+            };
+            let is_fresh = summary.is_fresh();
+            let source_freshness = summary.source_freshness;
+            let degraded = store_degraded_reason(&store, &summary, summary.freshness_reason());
+            (
+                store,
+                default_db_str,
+                summary,
+                is_fresh,
+                source_freshness,
+                degraded,
+            )
+        }
+        OpenedRepoStore::Stacked {
+            store,
+            meta,
+            stacked,
+        } => {
+            let db_str = meta.base_db_path;
+            let summary = match store.status(&db_str) {
+                Ok(summary) => summary,
+                Err(e) => {
+                    return status_upstream_unavailable(db_str, format!("Database error: {e}"))
+                }
+            };
+            let (wt_fresh, combined_reason) = evaluate_zero_copy_status(
+                &repo,
+                &meta.anchor_repo_root,
+                &store,
+                &summary,
+                Some(stacked.as_ref()),
+            );
+            let is_fresh = summary.pending_count == 0
+                && summary.analyzer_freshness == Some(true)
+                && wt_fresh == Some(true)
+                && combined_reason.is_none();
+            let degraded = store_degraded_reason(&store, &summary, combined_reason);
+            (store, db_str, summary, is_fresh, wt_fresh, degraded)
+        }
+    };
+
+    let available = summary.latest_generation.is_some();
+    let reason = if available {
+        None
+    } else {
+        Some("No generation indexed in database".to_string())
+    };
+    let edge_resolution_source = store
+        .latest_edge_resolution_source()
+        .ok()
+        .flatten()
+        .map(|source| source.label());
+    let edge_confidence_mismatches = store.edge_confidence_mismatches().ok().flatten();
+    let resolution_rate = store.latest_resolution_rate().ok().flatten();
+
+    serde_json::json!({
+        "available": available,
+        "db_path": db_str,
+        "reason": reason,
+        "generation_id": summary.latest_generation,
+        "pending_count": summary.pending_count,
+        "node_count": summary.node_count,
+        "edge_count": summary.edge_count,
+        "is_fresh": is_fresh,
+        "source_freshness": source_freshness,
+        "analyzer_freshness": summary.analyzer_freshness,
+        "degraded_reason": degraded_reason,
+        "head_sha": summary.head_sha,
+        "delta": summary.source_delta.as_ref().map(source_delta_json),
+        "quarantined_count": summary.quarantined_count,
+        "coverage_gaps": coverage_gaps_json(&summary),
+        "edge_resolution_source": edge_resolution_source,
+        "edge_confidence_mismatches": edge_confidence_mismatches,
+        "resolution_rate": resolution_rate,
+    })
+}
+
 /// Files in generation `gen_id`, without reading the generation's file rows.
 ///
 /// devmap has no `COUNT(*)` over `generation_files` on its public surface, but
@@ -1624,6 +1833,9 @@ pub struct NameQueryOptions {
     /// callees, as the standalone `devmap mcp` tool does. The app's panel
     /// reads the identities alone.
     pub neighborhood: bool,
+    /// `search` only: rank by name similarity (`search_semantic_filtered`)
+    /// instead of FTS prefix matching.
+    pub semantic: bool,
 }
 
 impl NameQueryOptions {
@@ -1885,14 +2097,29 @@ pub fn search_with(
     };
     let hit_ctx = WorktreeHitContext::load(&opened);
     let engine = StoreQueryEngine::new(&opened.store).with_stacked(opened.stacked.as_ref());
-    let req = Request {
-        query: query.to_string(),
-        token_budget: token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET),
-        min_confidence: 0.0,
-        max_depth: 10,
+    let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
+    let result = if options.semantic {
+        let scope = match filter
+            .as_ref()
+            .map(NameQueryFilter::symbol_scope)
+            .transpose()
+        {
+            Ok(scope) => scope.flatten(),
+            Err(e) => return CodeintelResponse::unavailable(e.to_string()),
+        };
+        let kinds = filter.as_ref().map(NameQueryFilter::kinds).unwrap_or(&[]);
+        engine.search_semantic_filtered(query, budget, scope.as_ref(), kinds)
+    } else {
+        let req = Request {
+            query: query.to_string(),
+            token_budget: budget,
+            min_confidence: 0.0,
+            max_depth: 10,
+        };
+        engine.search_filtered(req, filter.as_ref())
     };
 
-    match engine.search_filtered(req, filter.as_ref()) {
+    match result {
         Ok(res) => {
             let mut out = from_engine(res, |hit| {
                 let mut source_span = hit.source_span;
@@ -2308,6 +2535,30 @@ pub fn dead_symbols(
         }),
         Err(e) => CodeintelResponse::unavailable(format!("Dead symbols analysis failed: {e}")),
     }
+}
+
+/// Forward call paths from a symbol, narrowed to a named resolution rung.
+pub fn trace_at_rung(
+    repo_path: &str,
+    from: &str,
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelResponse<CodeintelEdge> {
+    at_rung_query(
+        AtRungQuery {
+            repo_path,
+            label: "from",
+            query: from,
+            token_budget,
+            min_rung,
+            bounds,
+            cancel,
+            failure: "Trace failed",
+        },
+        |engine, req, rung| engine.trace_at_rung(req, rung),
+    )
 }
 
 /// Traces path between two symbols.
@@ -3671,6 +3922,34 @@ pub struct CodeintelClones {
 
 /// Duplicate-code groups with coverage honesty.
 pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
+    clones_with(repo_path, token_budget, None, None, None)
+}
+
+/// Duplicate-code groups narrowed by clone kind, minimum AST node count, and path scope.
+pub fn clones_with(
+    repo_path: &str,
+    token_budget: Option<u32>,
+    kind: Option<&str>,
+    min_nodes: Option<u32>,
+    path: Option<&str>,
+) -> CodeintelClones {
+    let wanted = match kind {
+        None => None,
+        Some(raw) => match devmap_query::parse_clone_kind(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                let reason =
+                    format!("unknown clone kind '{raw}'; expected 'exact' or 'structural'");
+                return CodeintelClones {
+                    available: false,
+                    reason: Some(reason.clone()),
+                    groups: CodeintelResponse::unavailable(reason),
+                    signed_symbols: 0,
+                    unsigned_symbols: 0,
+                };
+            }
+        },
+    };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(s) => s,
         Err(e) => {
@@ -3685,7 +3964,7 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
     };
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
-    match engine.clones(budget, None, 0, None) {
+    match engine.clones(budget, wanted, min_nodes.unwrap_or(0), path) {
         Ok(report) => {
             let groups = from_engine(report.groups, |g| CodeintelCloneGroup {
                 size: g.members.len(),
