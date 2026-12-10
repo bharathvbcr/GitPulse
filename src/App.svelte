@@ -72,9 +72,9 @@
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
-  import CoachMark from "./lib/components/CoachMark.svelte";
-  // The gate loads the tour's component only while the tour is open.
+  // The gate coordinates the 3-step Quick Start drawer and loads the 9-step tour on demand.
   import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
+  import { onboardingCoordinator } from "./lib/tools/onboardingCoordinator";
   // The mods store (and the palette-action table it brings) is not needed for
   // first paint: it loads after mount, and again on demand for the Help menu.
   const loadModsBoot = () => import("./lib/mods/boot");
@@ -95,14 +95,13 @@
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
-    dismissFirstRun,
     onboardingStore,
     openSetupWizard,
     refreshToolConfig,
     refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
 
-  const showFirstRunCard = onboardingStore.showFirstRunCard;
+  const activeOnboardingSurface = onboardingCoordinator.activeSurface;
   const setupWizard = onboardingStore.wizard;
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
@@ -110,7 +109,7 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, warmLazyChunks } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
@@ -1877,7 +1876,9 @@
   <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
   {#if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
-    <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
+    <div
+      class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden {$activeOnboardingSurface === 'quick-start' ? 'lg:pr-[360px]' : ''}"
+    >
       <!-- Ambient brand glow behind the hero card. -->
       <div
         aria-hidden="true"
@@ -1925,6 +1926,20 @@
             </div>
           </div>
         {/if}
+
+        <div class="w-full pt-2">
+          <div class="gp-separator mb-4"></div>
+          <div class="flex items-center justify-between text-xs">
+            <span class="text-textMuted">New to Waylode?</span>
+            <button
+              type="button"
+              onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"))}
+              class="font-medium text-accent hover:underline transition-colors"
+            >
+              Take the guided walkthrough -&gt;
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   {:else}
@@ -2011,58 +2026,15 @@
       <StatusBar onOpenShortcuts={() => (isShortcutsOpen = true)} bind:shown={statusBarShown} />
       </svelte:boundary>
       {/if}
-
-    <!-- First-run coach mark onboarding tip -->
-    <CoachMark
-      id="coach-palette"
-      title="Command palette"
-      description="Press ⌘K anytime to search files, switch branches, run git commands, or jump to commits."
-      shortcut="⌘K"
-      class="bottom-10 right-6"
-    />
-
-    {#if $showFirstRunCard}
-      <div
-        style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
-        role="status"
-      >
-        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
-        <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
-        </p>
-        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
-        <div class="flex items-center gap-2 mt-2">
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "explain")}
-          >
-            Install DevCouncil &amp; Manvi
-          </button>
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "connect")}
-          >
-            Connect agent
-          </button>
-          <button
-            type="button"
-            class="text-meta text-textMuted hover:text-textPrimary"
-            onclick={() => void dismissFirstRun()}
-          >
-            Dismiss
-          </button>
-        </div>
-      </div>
-    {/if}
   {/if}
   </div>
 
-  <!-- The gate reads the saved tour at launch and loads the tour's own chunk
-       (lazyLoaders' loadProductTour) only once it is open. -->
+  <!-- The gate coordinates the 3-step Quick Start drawer at first launch and
+       loads the 9-step tour's chunk (lazyLoaders' loadProductTour) on demand. -->
   <ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}
+    onCloneRepository={openCloneDialog}
     onSettings={() => (isSettingsModalOpen = true)} onTools={() => openSetupWizard("devmap", "explain")}
+    onConnectAgent={() => openSetupWizard("devmap", "connect")}
     onTasks={() => interfaceStore.setTasksOpen(true)}
     onView={(view) => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab(view); }}
     onFleet={() => interfaceStore.setFleetOpen(true)}

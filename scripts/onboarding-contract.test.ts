@@ -26,8 +26,12 @@ describe("onboarding integration and native permission purposes", () => {
     expect(app).not.toContain("load={loadProductTour}");
     const gate = read("src/lib/components/onboarding/ProductTourGate.svelte");
     expect(gate).toContain('import { loadProductTour } from "../lazyLoaders";');
-    expect(gate).toContain("onMount(() => tour.initialize());");
+    expect(gate).toContain('import { loadQuickStartDrawer } from "../lazyLoaders";');
+    expect(gate).toContain("tour.initialize({ autoOpen: false });");
+    expect(gate).toContain("onboardingCoordinator.initialize();");
     expect(gate).toContain('window.addEventListener("waylode:open-walkthrough"');
+    expect(app).not.toContain('id="coach-palette"');
+    expect(app).not.toContain("$showFirstRunCard");
     expect(app).toContain("<ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}");
     expect(app).toContain("onSettings={() => (isSettingsModalOpen = true)}");
     expect(app).toContain('onTools={() => openSetupWizard("devmap", "explain")}');

@@ -9,12 +9,27 @@ repository trust revocation, and capabilities Waylode does not request in one pl
 
 ---
 
+## 3-step Quick Start drawer & onboarding coordinator
+
+On first launch, Waylode keeps the Welcome screen unobstructed and docks a non-blocking 3-step
+**Quick Start** drawer along the right edge above the bottom-right notification area:
+
+1. **Open or clone a repository** — start Git work immediately without extra setup.
+2. **Jump anywhere with Command Palette** (`⌘K` / `Ctrl+K`) — search files, branches, and commands.
+3. **Optional tools when ready** — view DevCouncil & Manvi status and open tool setup or Settings later.
+
+All onboarding surfaces (`QuickStartDrawer`, the 9-step `ProductTour`, `SetupWizard`, and floating
+`CoachMark` hints) are arbitrated by a single `onboardingCoordinator` store so at most one surface
+renders at a time and floating hints stay suppressed while any toast notification is visible. Quick
+Start state persists in `waylode.quick-start.v1` and stays synchronized with `onboardingStore`.
+
+---
+
 ## 9-step interactive walkthrough
 
-The guided walkthrough opens automatically the first time Waylode runs in a webview profile
-(and introduces itself to existing profiles without saved tour progress). You can replay or
-resume it at any time from:
+You can open, replay, or resume the full 9-step guided walkthrough at any time from:
 
+- **Quick Start → Open full 9-step walkthrough** or the Welcome card's **Take the guided walkthrough →** link
 - **Help → Guided Walkthrough…** (native menu bar)
 - **Settings → Appearance → Guided walkthrough → Replay Tour**
 

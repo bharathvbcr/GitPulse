@@ -8,6 +8,9 @@
   // Floats over the shell: it is mounted after the status bar in the shell
   // column, so in flow it would push that bar up while it shows.
   import { LAYERS } from "../ui/layers";
+  import { onboardingCoordinator } from "../tools/onboardingCoordinator";
+
+  const canShowCoachMark = onboardingCoordinator.canShowCoachMark;
 
   let {
     id,
@@ -37,7 +40,7 @@
   }
 </script>
 
-{#if !isSeen}
+{#if !isSeen && $canShowCoachMark}
   <div
     class="gp-pop gp-card fixed rounded-2xl p-3 border border-accent/35 bg-surface shadow-float max-w-xs select-none {extraClass}"
     style="z-index: {LAYERS.TOUR}"

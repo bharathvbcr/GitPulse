@@ -9,6 +9,7 @@ import type { MountLoader } from "./LazyMount.svelte";
  * second, separately cached copy.
  */
 export const loadProductTour: MountLoader = () => import("./onboarding/ProductTour.svelte");
+export const loadQuickStartDrawer: MountLoader = () => import("./onboarding/QuickStartDrawer.svelte");
 export const loadMergeBranchDialog: MountLoader = () => import("./MergeBranchDialog.svelte");
 export const loadNativeNotificationBridge: MountLoader = () => import("./NativeNotificationBridgeView.svelte");
 /**
