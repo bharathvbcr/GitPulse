@@ -45,6 +45,7 @@
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { themeStore } from "../stores/themeStore";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { Filter, Info, Minus, Network, Plus } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
@@ -125,8 +126,7 @@
   let pointerStart = { x: 0, y: 0 };
   let lastPointer = { x: 0, y: 0 };
   let tweenFrame = 0;
-  let themeFor: boolean | null = null;
-  let theme: CodeGraphTheme = DEFAULT_CODE_GRAPH_THEME;
+  let cachedTheme: CodeGraphTheme | null = null;
   const projectionScratch: ProjectedPoint[] = [];
 
   const scheduler = createFrameScheduler();
@@ -185,6 +185,11 @@
   const connectionPages = $derived(Math.max(1, Math.ceil(visibleConnections.length / 20)));
   const currentConnectionPage = $derived(Math.min(connectionPage, connectionPages - 1));
   const light = $derived($themeStore === "light");
+  const graphAccent = $derived($interfaceStore.accent);
+  const graphCustomAccent = $derived($interfaceStore.customAccent);
+  const graphCustomTheme = $derived($interfaceStore.customTheme);
+  const graphCustomThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);
+  const graphFontUi = $derived($interfaceStore.fontUi);
   const languages = $derived(graphLanguageLegend(model.nodes));
   const zoomValue = $derived(globeActive ? globeZoom : scale);
   const zoomMin = $derived(globeActive ? GLOBE_ZOOM_MIN : 0.000001);
@@ -219,13 +224,12 @@
     return { projection: projectOrthographic(unitPoints, view, projectionScratch), cx: view.cx, cy: view.cy, radius: view.radius * view.zoom };
   }
 
-  /** Token colours are read where the DOM is, once per theme flip. */
+  /** Token colours are read where the DOM is, once per theme/appearance flip. */
   function currentTheme(): CodeGraphTheme {
-    if (hostEl && themeFor !== light) {
-      theme = codeGraphThemeFromElement(hostEl);
-      themeFor = light;
+    if (!cachedTheme && hostEl) {
+      cachedTheme = codeGraphThemeFromElement(hostEl);
     }
-    return theme;
+    return cachedTheme ?? DEFAULT_CODE_GRAPH_THEME;
   }
 
   function paint() {
@@ -578,6 +582,17 @@
       if (!visibleIds.has(wanted)) clearFilters();
       focusNode(wanted);
     });
+  });
+
+  $effect(() => {
+    $themeStore;
+    graphAccent;
+    graphCustomAccent;
+    graphCustomTheme;
+    graphCustomThemeByAppearance;
+    graphFontUi;
+    cachedTheme = null;
+    schedulePaint();
   });
 
   $effect(() => {
