@@ -94,4 +94,10 @@ describe("TaskBoard source contracts", () => {
     expect(source).toContain("sameReadiness(readiness, read)");
     expect(source).toContain('data-testid="board-readiness-error"');
   });
+
+  it("folds secondary Manvi toolbar controls into a popover with an active indicator when narrow", () => {
+    expect(source).toContain('data-testid="task-manvi-menu-trigger"');
+    expect(source).toContain('data-testid="task-manvi-menu"');
+    expect(source).toContain('data-testid="task-manvi-menu-active-dot"');
+  });
 });

@@ -22,10 +22,11 @@
   import { createBusyGrace } from "../workbench/busyGrace";
   import { cardFace, dragExceeded, grabPoint, type GrabPoint, insertIndexFromY, insertionNeighbors, insertionPosition, insertionSlot, type InsertionSlot, neighborStatus, parseColumnStatus, shouldCommitMove } from "../workbench/boardDrag";
   import {
-    explainError, getTask, getTaskBrief, getWorkspace, listAttention, listRepositories, listTasks, listWorkspaces, newID, organizeTasks, putTask, registerRepository, restoreDeletedTask, suggestTasks, WorkbenchError,
+    automaticUpdates, explainError, getTask, getTaskBrief, getWorkspace, listAttention, listRepositories, listTasks, listWorkspaces, newID, organizeTasks, putTask, registerRepository, restoreDeletedTask, suggestTasks, wakeAutomatic, watchAutomatic, WorkbenchError,
     NAVIGATOR_PAGE_SIZE, STATUSES, subscribeWorkbenchChanges, STATUS_LABELS, TASK_PAGE_SIZE, taskDraft, taskWrite,
     type Page, type Repository, type Scope, type Task, type TaskCard, type TaskDraft, type TaskListFilter, type TaskOrganization, type TaskStatus, type TaskSuggestions, type Workspace, type WorkspaceCard,
   } from "../workbench/client";
+  import { countActiveManviTools, isRailNarrow, isToolbarCompact } from "../workbench/taskToolbarLayout";
   import { addableOpenTabs, attachRepositories, openAddActionLabel, openMembershipCandidates, pickerSelectionIds } from "../workbench/openMembership";
   import { quickAddRefusal, taskCreation } from "../workbench/taskCreation";
   import { checkoutFlag, defaultRelinkIO, readCheckouts, relinkCheckout, type CheckoutHealth, type RelinkOutcome } from "../workbench/repositoryRelink";
@@ -423,24 +424,68 @@
     onDismiss: (reason: string) => closeAddMenu({ restoreFocus: reason === "escape" }),
   });
   /**
-   * The scope navigator is a rail beside the board only while the board is wide
-   * enough for it AND the reader has not collapsed it. The rail is 188px and a
-   * column is at least 196px, so below this width the board kept a column and a
-   * half behind a horizontal scroller, with the third column cut off at the
-   * window's edge. Collapsed or narrow, the same navigator opens from the
-   * toolbar as an overlay over the board instead.
+   * The scope navigator is a rail beside the board only while the available
+   * board area (workbench width minus any open side docks) is wide enough for
+   * it AND the reader has not collapsed it. Computing rail collapse from
+   * `boardWidth - dockWidth` rather than `.board-main` prevents rail collapse
+   * oscillation when the rail mounts or unmounts.
    */
-  const RAIL_MIN_BOARD_PX = 860;
   /** 0 until the board has been measured; a hidden pane measures 0 and keeps the last real width. */
   let boardWidth = $state(0);
-  const railNarrow = $derived(boardWidth > 0 && boardWidth < RAIL_MIN_BOARD_PX);
+  let dockWidth = $state(0);
+  let boardMainWidth = $state(0);
+  let documentVisible = $state(!readBackgroundDocument());
+  const effectiveDockWidth = $derived(taskTabs.tabs.length > 0 || Boolean(workspaceEditor) ? dockWidth : 0);
+  const railNarrow = $derived(isRailNarrow(boardWidth, effectiveDockWidth));
   const railPinnedAway = $derived($interfaceStore.taskNavigatorCollapsed);
   const railDocked = $derived(!railNarrow && !railPinnedAway);
+  const toolbarCompact = $derived(isToolbarCompact(boardMainWidth));
   let railOpen = $state(false);
   /** Where the overlay starts: under the toolbar, measured when it opens. */
   let railTop = $state(0);
   let railToggleEl: HTMLButtonElement | undefined = $state();
   let railEl: HTMLElement | undefined = $state();
+  let boardMainEl: HTMLElement | undefined = $state();
+  let editorDockEl: HTMLElement | undefined = $state();
+  let manviMenuOpen = $state(false);
+  let manviMenuTriggerEl: HTMLButtonElement | undefined = $state();
+  let manviMenuEl: HTMLElement | undefined = $state();
+  const activeManviToolCount = $derived(
+    countActiveManviTools({
+      showCampaigns,
+      showSuggest,
+      showOrganize,
+      automaticStatus: $automaticUpdates.status,
+    }),
+  );
+  function closeManviMenu(options?: { restoreFocus?: boolean }) {
+    const opener = manviMenuTriggerEl;
+    manviMenuOpen = false;
+    if (options?.restoreFocus) restoreFocusTo(opener);
+  }
+  function toggleManviMenu() {
+    if (manviMenuOpen) {
+      closeManviMenu({ restoreFocus: true });
+      return;
+    }
+    manviMenuOpen = true;
+    void tick().then(() => {
+      manviMenuEl?.querySelector<HTMLElement>("button:not(:disabled)")?.focus();
+    });
+  }
+  const manviMenuDismissal = $derived({
+    anchor: { kind: "element" as const, element: manviMenuTriggerEl, gap: 4, align: "end" as const },
+    estimate: { width: 260, height: 220 },
+    inset: 8,
+    revision: `${showCampaigns}|${showSuggest}|${showOrganize}|${$automaticUpdates.status?.state ?? ""}`,
+    dismiss: {
+      inside: "[data-manvi-menu-trigger], [data-manvi-menu-popup]",
+      scroll: true,
+      resize: true,
+      escape: "capture" as const,
+    },
+    onDismiss: (reason: string) => closeManviMenu({ restoreFocus: reason === "escape" }),
+  });
   $effect(() => {
     const el = boardEl;
     if (!el) return;
@@ -450,7 +495,42 @@
     observation.observe(el);
     return () => observation.disconnect();
   });
+  $effect(() => {
+    const el = boardMainEl;
+    if (!el) return;
+    const read = () => { if (el.clientWidth > 0) boardMainWidth = el.clientWidth; };
+    read();
+    const observation = createResizeObservation(read);
+    observation.observe(el);
+    return () => observation.disconnect();
+  });
+  $effect(() => {
+    const el = boardEl;
+    const editorEl = editorDockEl;
+    const hasWorkspaceEditor = Boolean(workspaceEditor);
+    const wsEl = hasWorkspaceEditor ? el?.querySelector<HTMLElement>(":scope > .workspace-editor") ?? undefined : undefined;
+    if (!editorEl && !wsEl) {
+      dockWidth = 0;
+      return;
+    }
+    const read = () => {
+      if (el && el.clientWidth === 0) return;
+      dockWidth = (editorEl?.offsetWidth ?? 0) + (wsEl?.offsetWidth ?? 0);
+    };
+    read();
+    const observation = createResizeObservation(read);
+    if (editorEl) observation.observe(editorEl);
+    if (wsEl) observation.observe(wsEl);
+    return () => observation.disconnect();
+  });
   $effect(() => { if (railDocked) railOpen = false; });
+  $effect(() => { if (!toolbarCompact) manviMenuOpen = false; });
+  $effect(() => {
+    if (initialized && active && toolbarCompact && !manviMenuOpen) void wakeAutomatic();
+  });
+  $effect(() => {
+    if (initialized && active && documentVisible && toolbarCompact && !manviMenuOpen) return watchAutomatic();
+  });
   function closeRail(options?: { restoreFocus?: boolean }) {
     addMenu = false;
     repoSortMenu = false;
@@ -1256,7 +1336,8 @@
       boardAgents.wake();
       // A checkout is moved in a file manager, not here; coming back to the
       // window is when that can have happened.
-      if (!readBackgroundDocument()) checkoutToken++;
+      documentVisible = !readBackgroundDocument();
+      if (documentVisible) checkoutToken++;
       // Only a hidden window pauses the board: one on screen beside another
       // app is where an agent's new task is meant to show up (`liveOnScreen`).
       const visible = liveOnScreen(), back = returned(visible);
@@ -3053,7 +3134,7 @@
       </div>
     {/if}
   {/if}
-  <main class="board-main">
+  <main bind:this={boardMainEl} class="board-main">
     <PageHeader {title} level={1}>
       {#snippet leading()}
         {#if !repositoryPath}
@@ -3121,11 +3202,105 @@
           <TaskViewMenu disabled={!initialized} board={viewBoard} boardName={title} />
         </div>
         <div class="tool-group tool-group-end" role="group" aria-label="Manvi">
-          <button type="button" class="gp-btn" data-testid="task-import-issues-btn" disabled={!initialized} title="Import Linear or Jira issues onto the Task Board" onclick={() => { forgeImportOpen = true; }}><Import size={12} />Import issues</button>
-          <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
-          <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
-          <button type="button" class="gp-btn" data-testid="task-organize-toggle" aria-pressed={showOrganize} aria-controls="task-organize" disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={toggleOrganize}><ArrowDownWideNarrow size={12} />Organize</button>
-          {#if initialized}<AutomaticEnhancements {active} compact />{/if}
+          {#if toolbarCompact}
+            <button
+              bind:this={manviMenuTriggerEl}
+              type="button"
+              class="gp-btn relative"
+              data-manvi-menu-trigger
+              data-testid="task-manvi-menu-trigger"
+              aria-haspopup="true"
+              aria-expanded={manviMenuOpen}
+              aria-controls="task-manvi-menu"
+              disabled={!initialized}
+              title={activeManviToolCount > 0 ? `More Manvi tools (${activeManviToolCount} active)` : "More Manvi tools"}
+              onclick={toggleManviMenu}
+            >
+              <Ellipsis size={12} aria-hidden="true" />
+              <span>More</span>
+              {#if activeManviToolCount > 0}
+                <span class="gp-attention-badge gp-attention-dot bg-accent" data-testid="task-manvi-menu-active-dot" aria-hidden="true"></span>
+                <span class="sr-only">({activeManviToolCount} active)</span>
+              {/if}
+            </button>
+            {#if manviMenuOpen}
+              <div
+                bind:this={manviMenuEl}
+                use:portal={"body"}
+                use:popover={manviMenuDismissal} out:popoverExit
+                id="task-manvi-menu"
+                data-manvi-menu-popup
+                data-testid="task-manvi-menu"
+                class="manvi-overflow-menu gp-menu gp-pop fixed"
+                role="group"
+                aria-label="Manvi tools"
+                style="z-index: {LAYERS.MENU}"
+              >
+                <button
+                  type="button"
+                  class="gp-menu-item manvi-menu-item"
+                  data-testid="task-import-issues-btn"
+                  disabled={!initialized}
+                  title="Import Linear or Jira issues onto the Task Board"
+                  onclick={() => { closeManviMenu(); forgeImportOpen = true; }}
+                >
+                  <Import size={12} aria-hidden="true" />
+                  <span class="manvi-menu-label">Import issues</span>
+                </button>
+                <button
+                  type="button"
+                  class="gp-menu-item manvi-menu-item"
+                  data-testid="task-campaigns-toggle"
+                  aria-pressed={showCampaigns}
+                  disabled={!initialized}
+                  title="Campaign DAGs and Best-of-N Worktree Races"
+                  onclick={() => { showCampaigns = !showCampaigns; closeManviMenu(); }}
+                >
+                  <span class="manvi-menu-mark" aria-hidden="true">{#if showCampaigns}<Check size={12} />{/if}</span>
+                  <span class="manvi-menu-label">Campaigns &amp; Races</span>
+                  {#if showCampaigns}<span class="manvi-menu-state">On</span>{/if}
+                </button>
+                <button
+                  type="button"
+                  class="gp-menu-item manvi-menu-item"
+                  data-testid="task-suggest-toggle"
+                  aria-pressed={showSuggest}
+                  aria-controls="task-suggest"
+                  disabled={!initialized}
+                  title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers"
+                  onclick={() => { toggleSuggest(); closeManviMenu(); }}
+                >
+                  <Sparkles size={12} aria-hidden="true" />
+                  <span class="manvi-menu-label">Suggest next</span>
+                  {#if showSuggest}<span class="manvi-menu-state">On</span>{/if}
+                </button>
+                <button
+                  type="button"
+                  class="gp-menu-item manvi-menu-item"
+                  data-testid="task-organize-toggle"
+                  aria-pressed={showOrganize}
+                  aria-controls="task-organize"
+                  disabled={!initialized}
+                  title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row."
+                  onclick={() => { toggleOrganize(); closeManviMenu(); }}
+                >
+                  <ArrowDownWideNarrow size={12} aria-hidden="true" />
+                  <span class="manvi-menu-label">Organize</span>
+                  {#if showOrganize}<span class="manvi-menu-state">On</span>{/if}
+                </button>
+                {#if initialized}
+                  <div class="gp-menu-sep" role="separator"></div>
+                  <AutomaticEnhancements {active} compact={false} />
+                {/if}
+              </div>
+            {/if}
+          {:else}
+            <button type="button" class="gp-btn" data-testid="task-import-issues-btn" disabled={!initialized} title="Import Linear or Jira issues onto the Task Board" onclick={() => { forgeImportOpen = true; }}><Import size={12} />Import issues</button>
+            <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
+            <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
+            <button type="button" class="gp-btn" data-testid="task-organize-toggle" aria-pressed={showOrganize} aria-controls="task-organize" disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={toggleOrganize}><ArrowDownWideNarrow size={12} />Organize</button>
+            {#if initialized}<AutomaticEnhancements {active} compact />{/if}
+          {/if}
         </div>
       {/snippet}
     </PageHeader>
@@ -3584,7 +3759,7 @@
     {/key}
   {/if}
   {#if taskTabs.tabs.length}
-    <div class="editor-dock">
+    <div bind:this={editorDockEl} class="editor-dock">
       <div class="task-tabs">
         <div
           bind:this={tabStrip}
@@ -3736,6 +3911,14 @@
      toolbar wraps whole groups, and Manvi's group keeps to the right edge. */
   .tool-group{display:flex;align-items:center;gap:var(--gp-space-1);flex-wrap:nowrap;min-width:0}
   .tool-group-end{margin-left:auto}
+  .manvi-overflow-menu{width:min(20rem,calc(100vw - 16px));max-width:calc(100vw - 16px);max-height:min(32rem,calc(100vh - 16px));overflow:hidden auto;box-sizing:border-box;display:flex;flex-direction:column;gap:2px}
+  .manvi-menu-item{font-size:var(--text-xs)}
+  .manvi-menu-item :global(svg){flex-shrink:0}
+  .manvi-menu-mark{width:12px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;color:rgb(var(--c-accent))}
+  .manvi-menu-label{flex:1;min-width:0}
+  .manvi-menu-state{font-size:var(--text-micro);color:rgb(var(--c-accent));font-weight:500;flex-shrink:0}
+  .manvi-overflow-menu :global(.automation){padding:4px 6px}
+  .manvi-overflow-menu :global(.automation .summary > button:first-child){width:100%;justify-content:space-between}
   .tool-sep{width:1px;height:16px;margin-inline:2px;flex-shrink:0;background:rgb(var(--c-border) / .7)}
   /* The archived total: muted text beside the icon, on the same 24px pill. */
   .tally{margin-left:3px;font-size:var(--text-micro);font-variant-numeric:tabular-nums;line-height:1}
