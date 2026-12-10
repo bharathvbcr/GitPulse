@@ -31,6 +31,133 @@ describe("computeWordDiff", () => {
     expect(diff.original_segments[0].kind).toBe("Removed");
     expect(diff.modified_segments[0].kind).toBe("Added");
   });
+
+  it("handles prefix and suffix trimming without overlap on repeated tokens", () => {
+    // Pure insertion in the middle (midOldLen === 0)
+    const inserted = computeWordDiff("foo bar", "foo baz bar");
+    expect(inserted.original_segments).toEqual([{ kind: "Equal", text: "foo bar" }]);
+    expect(inserted.modified_segments).toEqual([
+      { kind: "Equal", text: "foo " },
+      { kind: "Added", text: "baz " },
+      { kind: "Equal", text: "bar" },
+    ]);
+
+    // Pure deletion in the middle (midNewLen === 0)
+    const deleted = computeWordDiff("foo baz bar", "foo bar");
+    expect(deleted.original_segments).toEqual([
+      { kind: "Equal", text: "foo " },
+      { kind: "Removed", text: "baz " },
+      { kind: "Equal", text: "bar" },
+    ]);
+    expect(deleted.modified_segments).toEqual([{ kind: "Equal", text: "foo bar" }]);
+
+    // Repeated tokens where prefix + suffix must stay bounded by min(oldLen, newLen)
+    const repeated = computeWordDiff("a a a", "a a");
+    expect(repeated.original_segments.map((s) => s.text).join("")).toBe("a a a");
+    expect(repeated.modified_segments.map((s) => s.text).join("")).toBe("a a");
+    expect(repeated.modified_segments).toEqual([{ kind: "Equal", text: "a a" }]);
+    expect(repeated.original_segments.filter((s) => s.kind === "Removed")).toHaveLength(1);
+  });
+
+  it("merges Equal segments cleanly across trimmed prefix/suffix and middle LCS boundaries", () => {
+    // Middle LCS starts with Equal("x") on the original side right after trimmed prefix "a ",
+    // and ends with Equal("y") right before trimmed suffix " end".
+    const diff = computeWordDiff("a x p y end", "a z x q y w end");
+    expect(diff.original_segments.map((s) => s.text).join("")).toBe("a x p y end");
+    expect(diff.modified_segments.map((s) => s.text).join("")).toBe("a z x q y w end");
+    for (const segments of [diff.original_segments, diff.modified_segments]) {
+      for (let i = 1; i < segments.length; i++) {
+        expect(segments[i].kind).not.toBe(segments[i - 1].kind);
+      }
+    }
+  });
+
+  it("handles high-edit-distance 500-token lines without Uint16 overflow or loss", () => {
+    const oldWords = Array.from({ length: 260 }, (_, i) => `old_${i}`);
+    const newWords = Array.from({ length: 260 }, (_, i) => (i % 5 === 0 ? `old_${i}` : `new_${i}`));
+    const oldLine = oldWords.join(" ");
+    const newLine = newWords.join(" ");
+    const diff = computeWordDiff(oldLine, newLine);
+    expect(diff.original_segments.map((s) => s.text).join("")).toBe(oldLine);
+    expect(diff.modified_segments.map((s) => s.text).join("")).toBe(newLine);
+    expect(diff.original_segments.some((s) => s.kind === "Equal")).toBe(true);
+    expect(diff.original_segments.some((s) => s.kind === "Removed")).toBe(true);
+    expect(diff.modified_segments.some((s) => s.kind === "Added")).toBe(true);
+  });
+
+  it("matches reference 2D string LCS segments on diverse inputs", () => {
+    const referenceWordDiff = (oldLine: string, newLine: string) => {
+      const tokenize = (line: string): string[] => {
+        const tokens: string[] = [];
+        let i = 0;
+        while (i < line.length) {
+          if (tokens.length >= 500) {
+            tokens.push(line.slice(i));
+            break;
+          }
+          const start = i;
+          const isAlnum = /[A-Za-z0-9_]/.test(line[i]);
+          i += 1;
+          while (i < line.length && /[A-Za-z0-9_]/.test(line[i]) === isAlnum) i += 1;
+          tokens.push(line.slice(start, i));
+        }
+        return tokens;
+      };
+      const oldTokens = tokenize(oldLine);
+      const newTokens = tokenize(newLine);
+      const m = oldTokens.length;
+      const n = newTokens.length;
+      const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
+      for (let i = 1; i <= m; i++) {
+        for (let j = 1; j <= n; j++) {
+          dp[i][j] =
+            oldTokens[i - 1] === newTokens[j - 1]
+              ? dp[i - 1][j - 1] + 1
+              : Math.max(dp[i - 1][j], dp[i][j - 1]);
+        }
+      }
+      let i = m;
+      let j = n;
+      const origRev: Array<{ kind: "Equal" | "Added" | "Removed"; text: string }> = [];
+      const modRev: Array<{ kind: "Equal" | "Added" | "Removed"; text: string }> = [];
+      while (i > 0 || j > 0) {
+        if (i > 0 && j > 0 && oldTokens[i - 1] === newTokens[j - 1]) {
+          origRev.push({ kind: "Equal", text: oldTokens[i - 1] });
+          modRev.push({ kind: "Equal", text: newTokens[j - 1] });
+          i -= 1;
+          j -= 1;
+        } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
+          modRev.push({ kind: "Added", text: newTokens[j - 1] });
+          j -= 1;
+        } else {
+          origRev.push({ kind: "Removed", text: oldTokens[i - 1] });
+          i -= 1;
+        }
+      }
+      const merge = (segs: Array<{ kind: "Equal" | "Added" | "Removed"; text: string }>) => {
+        const out: Array<{ kind: "Equal" | "Added" | "Removed"; text: string }> = [];
+        for (const s of segs.reverse()) {
+          const last = out[out.length - 1];
+          if (last && last.kind === s.kind) last.text += s.text;
+          else out.push({ ...s });
+        }
+        return out;
+      };
+      return { original_segments: merge(origRev), modified_segments: merge(modRev) };
+    };
+
+    const cases: Array<[string, string]> = [
+      ["const value_1 = compute(foo, bar_2);", "const value_1 = compute(baz, bar_2, 42);"],
+      ["alpha beta gamma delta epsilon", "alpha BETA gamma DELTA zeta"],
+      ["fn parse(a: &str) -> Result<u32, Err>", "fn parse(a: &str, b: usize) -> Result<u64, Err>"],
+      ["fix 🎉 parser_v1 [ok]", "fix 🎊 parser_v2 [ok]!"],
+      ["0123456789_AZaz!@#", "0123456789_AZaz$%^"],
+    ];
+
+    for (const [oldLine, newLine] of cases) {
+      expect(computeWordDiff(oldLine, newLine)).toEqual(referenceWordDiff(oldLine, newLine));
+    }
+  });
 });
 
 describe("annotateUnifiedDiff", () => {
