@@ -413,6 +413,69 @@ pub fn build_bwrap_args(
         bwrap.push(dir.clone());
     }
 
+    // Protect existing Git administrative roots inside writable binds by
+    // overlaying them read-only (`--ro-bind`) immediately after the `--bind`
+    // mounts. Mounting `.git` (and any `git_dir` / resolved `commondir` that
+    // falls inside a writable bind) as a read-only mountpoint blocks both
+    // `mv .git .git.bak` (`EBUSY`) and creating absent `.git/hooks` (`EROFS`).
+    let mut ro_bound: BTreeSet<String> = BTreeSet::new();
+    let is_inside_writable = |candidate: &Path| -> bool {
+        let canon = crate::isolation::os_sandbox::canonicalize_for_sandbox(candidate);
+        writable.iter().any(|w| {
+            let w_path = Path::new(w);
+            let w_canon = crate::isolation::os_sandbox::canonicalize_for_sandbox(w_path);
+            candidate.starts_with(w_path) || canon.starts_with(&w_canon)
+        })
+    };
+    let mut push_ro_bind = |candidate: &Path| -> Result<(), String> {
+        if !candidate.exists() || !is_inside_writable(candidate) {
+            return Ok(());
+        }
+        let s = validate_path_str(candidate)?;
+        if ro_bound.insert(s.clone()) {
+            bwrap.extend(["--ro-bind".to_string(), s.clone(), s]);
+        }
+        Ok(())
+    };
+
+    let dot_git = config.worktree_root.join(".git");
+    if dot_git.exists() {
+        push_ro_bind(&dot_git)?;
+        let (wt_gitdir, detected_common) =
+            crate::isolation::policy::resolve_gitdir_and_common_from_dot_git(&config.worktree_root);
+        if let Some(gd) = wt_gitdir {
+            push_ro_bind(&gd)?;
+        }
+        if let Some(common) = detected_common {
+            push_ro_bind(&common)?;
+        }
+    }
+    if let Some(git_dir) = &config.git_dir {
+        push_ro_bind(git_dir)?;
+    }
+    if let Some(hooks_path) = crate::isolation::policy::resolve_core_hooks_path(
+        &config.worktree_root,
+        config.git_dir.as_deref(),
+    ) {
+        if hooks_path.exists() {
+            push_ro_bind(&hooks_path)?;
+        } else if is_inside_writable(&hooks_path) {
+            let hooks_canon = crate::isolation::os_sandbox::canonicalize_for_sandbox(&hooks_path);
+            let already_protected = ro_bound.iter().any(|ro| {
+                let ro_p = Path::new(ro);
+                let ro_canon = crate::isolation::os_sandbox::canonicalize_for_sandbox(ro_p);
+                hooks_canon == ro_canon || (ro_canon.is_dir() && hooks_canon.starts_with(&ro_canon))
+            });
+            if !already_protected {
+                return Err(format!(
+                    "Fail-closed: configured core.hooksPath '{}' lies inside a writable bind \
+                     but does not exist on disk and cannot be mounted read-only by bwrap",
+                    hooks_path.display()
+                ));
+            }
+        }
+    }
+
     // Sensitive credential dirs are normally outside `writable` and therefore
     // completely unmapped; if any denied path sits inside a bound writable
     // directory, mask it explicitly after the binds.
@@ -624,6 +687,39 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|w| w == ["--tmpfs", "/workspace/repo/.secret-dir"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_mounts_existing_dot_git_and_git_dir_readonly_and_fails_closed_on_absent_hookspath() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/config"), "[core]\n").unwrap();
+
+        let cfg = SandboxConfig::new(&repo);
+        let args = build_bwrap_args(&cfg, "sh", &["-c".into(), "true".into()]).expect("bwrap");
+        let repo_str = repo.to_string_lossy().into_owned();
+        let git_str = repo.join(".git").to_string_lossy().into_owned();
+        let bind_idx = args
+            .windows(3)
+            .position(|w| w == ["--bind", repo_str.as_str(), repo_str.as_str()])
+            .expect("worktree_root must be bound");
+        let ro_git_idx = args
+            .windows(3)
+            .position(|w| w == ["--ro-bind", git_str.as_str(), git_str.as_str()])
+            .expect("existing .git must be ro-bound");
+        assert!(ro_git_idx > bind_idx);
+
+        // Absent core.hooksPath inside writable worktree fails closed.
+        std::fs::write(
+            repo.join(".git/config"),
+            "[core]\n\thooksPath = .githooks\n",
+        )
+        .unwrap();
+        let err = build_bwrap_args(&cfg, "sh", &["-c".into(), "true".into()])
+            .expect_err("absent core.hooksPath must fail closed");
+        assert!(err.contains("Fail-closed"), "unexpected err: {err}");
     }
 
     #[test]

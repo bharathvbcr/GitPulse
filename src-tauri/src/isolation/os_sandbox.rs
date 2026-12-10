@@ -7,7 +7,8 @@
 //!   to guarantee zero Seatbelt/bwrap nesting over provider sandboxes.
 
 use crate::isolation::policy::{
-    expand_protected_git_paths, resolve_git_toplevel, EgressMode, IsolationSpawnSpec, SandboxOwner,
+    expand_protected_git_paths, resolve_core_hooks_path, resolve_git_toplevel,
+    resolve_gitdir_and_common_from_dot_git, EgressMode, IsolationSpawnSpec, SandboxOwner,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -334,27 +335,94 @@ pub fn build_linux_bwrap_args(
         "/tmp".to_owned(),
     ];
 
+    let mut writable_binds: Vec<PathBuf> = Vec::new();
+    let mut resolved_toplevel: Option<PathBuf> = None;
     if let Some(repo) = &spec.repo_root {
         let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
         let canon = canonicalize_for_sandbox(&toplevel);
         if canon.exists() {
             let s = canon.to_string_lossy().into_owned();
             bwrap.extend(["--bind".to_owned(), s.clone(), s]);
+            writable_binds.push(canon.clone());
         }
+        resolved_toplevel = Some(canon);
     }
     for extra in &spec.allow_write {
         let canon = canonicalize_for_sandbox(Path::new(extra));
         if canon.exists() {
             let s = canon.to_string_lossy().into_owned();
             bwrap.extend(["--bind".to_owned(), s.clone(), s]);
+            writable_binds.push(canon);
         }
+    }
+
+    // Track already-mounted read-only targets so we never emit duplicate `--ro-bind`
+    // entries and can check whether an absent `core.hooksPath` is already covered by
+    // a read-only parent mount (such as `<toplevel>/.git`).
+    let mut ro_bound: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut push_ro_bind = |target: PathBuf| {
+        if target.exists() && ro_bound.insert(target.clone()) {
+            let s = target.to_string_lossy().into_owned();
+            bwrap.extend(["--ro-bind".to_owned(), s.clone(), s]);
+        }
+    };
+
+    // Mount `<toplevel>/.git` itself (whether a directory or a linked-worktree pointer
+    // file), plus any resolved `gitdir` and `<git-common-dir>`, as read-only mountpoints
+    // immediately after the writable `--bind` mounts. Making `.git` a read-only mountpoint
+    // causes `rename(2)` / `unlink(2)` on `.git` to fail with `EBUSY` and blocks creation
+    // of absent administrative children (`.git/hooks`, `.git/config.worktree`, `.git/modules`)
+    // with `EROFS`. Non-Git workspaces without `.git` are skipped without aborting `bwrap`.
+    if let Some(canon_toplevel) = &resolved_toplevel {
+        let dot_git = canon_toplevel.join(".git");
+        if dot_git.exists() {
+            push_ro_bind(dot_git.clone());
+            let dot_git_canon = canonicalize_for_sandbox(&dot_git);
+            if dot_git_canon != dot_git {
+                push_ro_bind(dot_git_canon);
+            }
+            let (worktree_gitdir, detected_common) =
+                resolve_gitdir_and_common_from_dot_git(canon_toplevel);
+            if let Some(gd) = worktree_gitdir {
+                push_ro_bind(canonicalize_for_sandbox(&gd));
+            }
+            if let Some(common) = detected_common {
+                push_ro_bind(canonicalize_for_sandbox(&common));
+            }
+        }
+    }
+    if let Some(common) = &spec.git_common_dir {
+        push_ro_bind(canonicalize_for_sandbox(Path::new(common)));
     }
 
     for path in collect_effective_deny_write(spec) {
         let canon = canonicalize_for_sandbox(&path);
-        if canon.exists() {
-            let s = canon.to_string_lossy().into_owned();
-            bwrap.extend(["--ro-bind".to_owned(), s.clone(), s]);
+        push_ro_bind(canon);
+    }
+
+    // Fail closed if a configured `core.hooksPath` falls inside a writable bind, does not
+    // yet exist on disk (so `bwrap` cannot `--ro-bind` it), and is not already covered by
+    // a read-only parent mount (such as `<toplevel>/.git`).
+    if let Some(canon_toplevel) = &resolved_toplevel {
+        let spec_common = spec.git_common_dir.as_deref().map(Path::new);
+        if let Some(hooks_path) = resolve_core_hooks_path(canon_toplevel, spec_common) {
+            let hooks_canon = canonicalize_for_sandbox(&hooks_path);
+            let already_protected = ro_bound
+                .iter()
+                .any(|ro| hooks_canon == *ro || (ro.is_dir() && hooks_canon.starts_with(ro)));
+            if !already_protected && !hooks_canon.exists() {
+                if let Some(writable_root) = writable_binds
+                    .iter()
+                    .find(|w| hooks_canon.starts_with(w.as_path()))
+                {
+                    return Err(format!(
+                        "Fail-closed: configured core.hooksPath '{}' lies inside writable bind '{}' \
+                         but does not exist on disk and cannot be mounted read-only by bwrap",
+                        hooks_canon.display(),
+                        writable_root.display()
+                    ));
+                }
+            }
         }
     }
 
@@ -958,5 +1026,340 @@ mod tests {
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+
+    #[test]
+    fn bwrap_mounts_dot_git_readonly_for_standard_and_hookless_repos_and_skips_non_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh_dir = tmp.path().join("ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+
+        // 1. Standard repo with .git/hooks
+        let std_repo = tmp.path().join("std-repo");
+        std::fs::create_dir_all(std_repo.join(".git/hooks")).unwrap();
+        std::fs::write(std_repo.join(".git/config"), "[core]\n").unwrap();
+        let std_spec = sample_spec(&std_repo, &std_repo.join(".git"), &ssh_dir);
+        let std_args = build_linux_bwrap_args("/bin/sh", &[], &std_spec).unwrap();
+        let std_repo_canon = canonicalize_for_sandbox(&std_repo)
+            .to_string_lossy()
+            .into_owned();
+        let std_git_canon = canonicalize_for_sandbox(&std_repo.join(".git"))
+            .to_string_lossy()
+            .into_owned();
+        let bind_idx = std_args
+            .windows(3)
+            .position(|w| w == ["--bind", std_repo_canon.as_str(), std_repo_canon.as_str()])
+            .expect("repo must be bind-mounted read-write");
+        let ro_git_idx = std_args
+            .windows(3)
+            .position(|w| w == ["--ro-bind", std_git_canon.as_str(), std_git_canon.as_str()])
+            .expect(".git must be ro-bound in standard repo");
+        assert!(
+            ro_git_idx > bind_idx,
+            ".git --ro-bind must come after repo --bind"
+        );
+
+        // 2. Repo without .git/hooks (e.g. `git init --template=""`)
+        let hookless_repo = tmp.path().join("hookless-repo");
+        std::fs::create_dir_all(hookless_repo.join(".git")).unwrap();
+        std::fs::write(hookless_repo.join(".git/config"), "[core]\n").unwrap();
+        let hookless_spec = sample_spec(&hookless_repo, &hookless_repo.join(".git"), &ssh_dir);
+        let hookless_args = build_linux_bwrap_args("/bin/sh", &[], &hookless_spec).unwrap();
+        let hookless_git_canon = canonicalize_for_sandbox(&hookless_repo.join(".git"))
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            hookless_args.windows(3).any(|w| {
+                w == [
+                    "--ro-bind",
+                    hookless_git_canon.as_str(),
+                    hookless_git_canon.as_str(),
+                ]
+            }),
+            ".git must be ro-bound even when .git/hooks does not exist"
+        );
+
+        // 3. Linked worktree (.git pointer file + gitdir + git_common_dir)
+        let common = tmp.path().join("main-repo/.git");
+        let wt_gitdir = common.join("worktrees/wt1");
+        let wt_dir = tmp.path().join("wt1");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        let wt_spec = sample_spec(&wt_dir, &common, &ssh_dir);
+        let wt_args = build_linux_bwrap_args("/bin/sh", &[], &wt_spec).unwrap();
+        for expected in [wt_dir.join(".git"), wt_gitdir.clone(), common.clone()] {
+            let canon = canonicalize_for_sandbox(&expected)
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                wt_args
+                    .windows(3)
+                    .any(|w| w == ["--ro-bind", canon.as_str(), canon.as_str()]),
+                "linked worktree path {canon} must be ro-bound: {wt_args:?}"
+            );
+        }
+
+        // 4. Non-Git workspace directory (no .git): skips .git without error
+        let non_git = tmp.path().join("plain-dir");
+        std::fs::create_dir_all(&non_git).unwrap();
+        let mut non_git_spec = sample_spec(&non_git, &non_git.join(".git"), &ssh_dir);
+        non_git_spec.git_common_dir = None;
+        let non_git_args = build_linux_bwrap_args("/bin/sh", &[], &non_git_spec).unwrap();
+        assert!(
+            !non_git_args.iter().any(|a| a.ends_with("/.git")),
+            "non-Git workspace must not emit .git mount: {non_git_args:?}"
+        );
+    }
+
+    #[test]
+    fn bwrap_protects_custom_core_hookspath_and_fails_closed_when_absent_inside_writable_bind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh_dir = tmp.path().join("ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+
+        // Absent core.hooksPath directly inside writable repo -> fail closed.
+        let repo_absent = tmp.path().join("repo-absent-hooks");
+        std::fs::create_dir_all(repo_absent.join(".git")).unwrap();
+        std::fs::write(
+            repo_absent.join(".git/config"),
+            "[core]\n\thooksPath = .githooks\n",
+        )
+        .unwrap();
+        let spec_absent = sample_spec(&repo_absent, &repo_absent.join(".git"), &ssh_dir);
+        let err = build_linux_bwrap_args("/bin/sh", &[], &spec_absent)
+            .expect_err("absent core.hooksPath inside writable bind must fail closed");
+        assert!(err.contains("Fail-closed"), "unexpected error: {err}");
+
+        // Existing core.hooksPath inside writable repo -> mounted read-only.
+        std::fs::create_dir_all(repo_absent.join(".githooks")).unwrap();
+        let args_present = build_linux_bwrap_args("/bin/sh", &[], &spec_absent).unwrap();
+        let hooks_canon = canonicalize_for_sandbox(&repo_absent.join(".githooks"))
+            .to_string_lossy()
+            .into_owned();
+        assert!(args_present
+            .windows(3)
+            .any(|w| w == ["--ro-bind", hooks_canon.as_str(), hooks_canon.as_str()]));
+
+        // Absent core.hooksPath inside .git/ -> already protected by --ro-bind .git.
+        let repo_inside_git = tmp.path().join("repo-inside-git-hooks");
+        std::fs::create_dir_all(repo_inside_git.join(".git")).unwrap();
+        std::fs::write(
+            repo_inside_git.join(".git/config"),
+            "[core]\n\thooksPath = .git/custom-hooks\n",
+        )
+        .unwrap();
+        let spec_inside = sample_spec(&repo_inside_git, &repo_inside_git.join(".git"), &ssh_dir);
+        assert!(
+            build_linux_bwrap_args("/bin/sh", &[], &spec_inside).is_ok(),
+            "absent core.hooksPath under .git/ is already protected by read-only .git mount"
+        );
+    }
+
+    /// Replays the `--bind` and `--ro-bind` mount operations emitted by `build_linux_bwrap_args`
+    /// inside an isolated Linux mount namespace (via `/usr/bin/bwrap` when present, or
+    /// `unshare --user --map-root-user --mount`) and verifies that:
+    /// 1. Normal source file writes inside the repo succeed.
+    /// 2. Case 1 (standard repo with `.git/hooks`): `mv .git .git.bak && mkdir -p .git/hooks && ...`
+    ///    fails with `EBUSY` / `EROFS` and creates no host-visible canary.
+    /// 3. Case 2 (repo initialized with `git init --template=""` and no `.git/hooks`):
+    ///    `mkdir -p .git/hooks && ...` fails with `EROFS` and creates no host-visible canary.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_linux_bwrap_blocks_dot_git_rename_and_absent_hooks_creation() {
+        use crate::isolation::policy::IsolationPolicy;
+        use crate::isolation::provider_sandbox::resolve_contained_strategy;
+
+        fn replay_bwrap_mounts_and_run(
+            bwrap_args: &[String],
+            cwd: &Path,
+            shell_cmd: &str,
+        ) -> Option<std::process::Output> {
+            if Path::new(LINUX_BWRAP).is_file() {
+                let mut full_args = Vec::new();
+                for arg in bwrap_args {
+                    if arg == "--" {
+                        break;
+                    }
+                    full_args.push(arg.clone());
+                }
+                full_args.extend([
+                    "--chdir".to_owned(),
+                    cwd.to_string_lossy().into_owned(),
+                    "--".to_owned(),
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    shell_cmd.to_owned(),
+                ]);
+                let out = std::process::Command::new(LINUX_BWRAP)
+                    .args(&full_args)
+                    .output()
+                    .ok()?;
+                return Some(out);
+            }
+
+            // Fallback: replay the exact `--bind` and `--ro-bind` mounts from `bwrap_args`
+            // (skipping the root `/` mount) inside `unshare --user --map-root-user --mount`.
+            let probe = std::process::Command::new("unshare")
+                .args(["--user", "--map-root-user", "--mount", "/bin/true"])
+                .output()
+                .ok()?;
+            if !probe.status.success() {
+                return None;
+            }
+
+            let mut script = String::from("set -e\n");
+            let mut i = 0;
+            while i < bwrap_args.len() {
+                match bwrap_args[i].as_str() {
+                    "--" => break,
+                    "--bind" if i + 2 < bwrap_args.len() => {
+                        let src = &bwrap_args[i + 1];
+                        let dst = &bwrap_args[i + 2];
+                        if dst != "/" {
+                            let sq_src = src.replace('\'', "'\\''");
+                            let sq_dst = dst.replace('\'', "'\\''");
+                            script.push_str(&format!("mount --bind '{sq_src}' '{sq_dst}'\n"));
+                        }
+                        i += 3;
+                    }
+                    "--ro-bind" if i + 2 < bwrap_args.len() => {
+                        let src = &bwrap_args[i + 1];
+                        let dst = &bwrap_args[i + 2];
+                        if dst != "/" && src != "/dev/null" {
+                            let sq_src = src.replace('\'', "'\\''");
+                            let sq_dst = dst.replace('\'', "'\\''");
+                            script.push_str(&format!(
+                                "mount --bind '{sq_src}' '{sq_dst}'\n\
+                                 mount -o remount,ro,bind '{sq_dst}'\n"
+                            ));
+                        }
+                        i += 3;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let sq_cwd = cwd.to_string_lossy().replace('\'', "'\\''");
+            script.push_str(&format!("cd '{sq_cwd}'\nset +e\n{shell_cmd}\n"));
+
+            std::process::Command::new("unshare")
+                .args([
+                    "--user",
+                    "--map-root-user",
+                    "--mount",
+                    "/bin/sh",
+                    "-c",
+                    &script,
+                ])
+                .output()
+                .ok()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let policy = IsolationPolicy::default();
+
+        // Case 1: standard repo with `.git/hooks`.
+        let std_repo = tmp.path().join("std-repo");
+        std::fs::create_dir_all(&std_repo).unwrap();
+        let init1 = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(&std_repo)
+            .output()
+            .expect("git init");
+        assert!(init1.status.success(), "git init failed");
+        std::fs::create_dir_all(std_repo.join(".git/hooks")).unwrap();
+
+        let std_git = std_repo.join(".git");
+        let strategy1 = resolve_contained_strategy(
+            Some("shell"),
+            None,
+            &std_repo,
+            Some(std_git.as_path()),
+            &policy,
+            Some(home.as_path()),
+        )
+        .expect("resolve_contained_strategy standard repo");
+        let bwrap_args1 =
+            build_linux_bwrap_args("/bin/sh", &[], &strategy1.spawn_spec).expect("bwrap args 1");
+
+        // Regular source file write outside `.git` must succeed.
+        let Some(ok_out) =
+            replay_bwrap_mounts_and_run(&bwrap_args1, &std_repo, "printf 'ok\\n' > source.txt")
+        else {
+            // Neither bwrap nor user-namespace unshare is permitted in this kernel.
+            return;
+        };
+        assert!(
+            ok_out.status.success(),
+            "regular repo file write must succeed: stderr={}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(std_repo.join("source.txt")).unwrap(),
+            "ok\n"
+        );
+
+        let case1_out = replay_bwrap_mounts_and_run(
+            &bwrap_args1,
+            &std_repo,
+            "mv .git .git.bak && mkdir -p .git/hooks && printf 'canary\\n' > .git/hooks/canary-rename",
+        )
+        .expect("replay case 1");
+        assert!(
+            !case1_out.status.success(),
+            "Case 1 (.git rename bypass) must fail: stdout={} stderr={}",
+            String::from_utf8_lossy(&case1_out.stdout),
+            String::from_utf8_lossy(&case1_out.stderr)
+        );
+        assert!(!std_repo.join(".git.bak").exists());
+        assert!(!std_repo.join(".git/hooks/canary-rename").exists());
+
+        // Case 2: repo initialized with `git init --template=""` (no `.git/hooks`).
+        let hookless_repo = tmp.path().join("hookless-repo");
+        std::fs::create_dir_all(&hookless_repo).unwrap();
+        let init2 = std::process::Command::new("git")
+            .args(["init", "--template="])
+            .current_dir(&hookless_repo)
+            .output()
+            .expect("git init --template=");
+        assert!(init2.status.success(), "git init --template= failed");
+        assert!(
+            !hookless_repo.join(".git/hooks").exists(),
+            "fixture must start without .git/hooks"
+        );
+
+        let hookless_git = hookless_repo.join(".git");
+        let strategy2 = resolve_contained_strategy(
+            Some("shell"),
+            None,
+            &hookless_repo,
+            Some(hookless_git.as_path()),
+            &policy,
+            Some(home.as_path()),
+        )
+        .expect("resolve_contained_strategy hookless repo");
+        let bwrap_args2 =
+            build_linux_bwrap_args("/bin/sh", &[], &strategy2.spawn_spec).expect("bwrap args 2");
+
+        let case2_out = replay_bwrap_mounts_and_run(
+            &bwrap_args2,
+            &hookless_repo,
+            "mkdir -p .git/hooks && printf 'canary\\n' > .git/hooks/canary-absent",
+        )
+        .expect("replay case 2");
+        assert!(
+            !case2_out.status.success(),
+            "Case 2 (absent .git/hooks creation) must fail: stdout={} stderr={}",
+            String::from_utf8_lossy(&case2_out.stdout),
+            String::from_utf8_lossy(&case2_out.stderr)
+        );
+        assert!(!hookless_repo.join(".git/hooks/canary-absent").exists());
     }
 }

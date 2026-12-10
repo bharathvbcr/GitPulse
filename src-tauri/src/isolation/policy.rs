@@ -820,7 +820,9 @@ fn strip_ini_comment_outside_quotes(line: &str) -> &str {
 }
 
 /// Resolves `(gitdir, common_dir)` from `<repo_root>/.git` pointer file without shelling out.
-fn resolve_gitdir_and_common_from_dot_git(repo_root: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+pub(crate) fn resolve_gitdir_and_common_from_dot_git(
+    repo_root: &Path,
+) -> (Option<PathBuf>, Option<PathBuf>) {
     let dot_git = repo_root.join(".git");
     if dot_git.is_dir() {
         return (Some(dot_git.clone()), Some(dot_git));
