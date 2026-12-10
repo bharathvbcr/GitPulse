@@ -119,6 +119,7 @@
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
+  let timelineRef: ReturnType<typeof MaviTimeline> | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
   let composerRef: ReturnType<typeof MaviComposer> | undefined = $state();
   let osDropActive = $state(false);
@@ -472,15 +473,22 @@
   // or repeats a card the reader can already see. Scoped to the pane: another
   // pane's cards are another thread's.
   let onScreen = $state<ReadonlySet<string>>(new Set());
+  let mountedApprovalIds = $state("");
   let requestIds = $derived(approvals.map((a) => a.approval?.requestId ?? "").join(","));
   $effect(() => {
     void requestIds;
+    void mountedApprovalIds;
     if (typeof IntersectionObserver === "undefined") return;
     const seen = new Set<string>();
     let observer: IntersectionObserver | null = null;
     let cancelled = false;
     void tick().then(() => {
       if (cancelled || !paneEl) return;
+      const nodes = paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]");
+      if (nodes.length === 0) {
+        onScreen = new Set();
+        return;
+      }
       observer = new IntersectionObserver((entries) => {
         for (const entry of entries) {
           const id = (entry.target as HTMLElement).dataset.request ?? "";
@@ -489,7 +497,7 @@
         }
         onScreen = new Set(seen);
       });
-      for (const el of paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")) observer.observe(el);
+      for (const el of nodes) observer.observe(el);
     });
     return () => {
       cancelled = true;
@@ -529,11 +537,17 @@
   /** Brings the first request off screen into view. Focus lands on the card, which answers nothing by itself. */
   function reviewApproval() {
     if (!paneEl) return;
+    const firstOffScreen = approvals.find((a) => !onScreen.has(a.approval?.requestId ?? "")) ?? approvals[0];
     const target =
       [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
       paneEl.querySelector<HTMLElement>(".mavi-approval");
-    target?.scrollIntoView({ block: "center", behavior: "smooth" });
-    target?.focus({ preventScroll: true });
+    if (target) {
+      target.scrollIntoView({ block: "center", behavior: "smooth" });
+      target.focus({ preventScroll: true });
+      return;
+    }
+    const requestId = firstOffScreen?.approval?.requestId;
+    if (requestId) void timelineRef?.scrollToApproval(requestId);
   }
 
   async function resume() {
@@ -742,6 +756,7 @@
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
+          bind:this={timelineRef}
           {thread}
           {root}
           {working}
@@ -754,6 +769,7 @@
           workSummary={record.workSummary ?? null}
           summarizing={!!maviStore.summarizing[record.key]}
           summaryError={maviStore.summaryErrors[record.key] ?? null}
+          onMountedApprovalsChange={(ids) => (mountedApprovalIds = ids)}
           onRegenerateSummary={() =>
             void maviStore.summarize(record.key, {
               engine: maviPrefs.summaryEngine,

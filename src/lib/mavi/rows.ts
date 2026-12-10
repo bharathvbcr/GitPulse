@@ -160,14 +160,54 @@ function lastRunning(tools: readonly ToolItem[]): ToolItem | null {
   return null;
 }
 
+interface RowsCache {
+  root: string | null;
+  firstItem: TimelineItem | undefined;
+  prefixLen: number;
+  prefixLastItem: TimelineItem | undefined;
+  anchor: string;
+  nth: number;
+  prefixRows: Row[];
+}
+
+const rowsCache = new WeakMap<readonly TimelineItem[], RowsCache>();
+
+/**
+ * Whether an item is settled so its row grouping cannot change on later events:
+ * finished tools with no open approval, finalized non-streaming prose/thinking,
+ * and immutable user/notice/turn_end items.
+ */
+function isSettledItem(item: TimelineItem): boolean {
+  if (item.kind === "tool") return item.status !== "running" && item.approval?.state !== "open";
+  if (item.kind === "assistant" || item.kind === "thinking") return !item.streaming && item.final;
+  return true;
+}
+
 export function toRows(items: readonly TimelineItem[], root: string | null): Row[] {
-  const rows: Row[] = [];
+  const len = items.length;
+  if (len === 0) return [];
+
+  let cached = rowsCache.get(items);
+  const cacheValid =
+    cached !== undefined &&
+    cached.root === root &&
+    cached.prefixLen > 0 &&
+    cached.prefixLen <= len &&
+    items[0] === cached.firstItem &&
+    items[cached.prefixLen - 1] === cached.prefixLastItem;
+
+  const startIdx = cacheValid ? cached!.prefixLen : 0;
+  let anchor = cacheValid ? cached!.anchor : "start";
+  let nth = cacheValid ? cached!.nth : 0;
+
+  const tailRows: Row[] = [];
   let group: ToolItem[] = [];
-  // A group's key names the message row before it and its place after that
-  // row, not its first tool: an answered request that joins the group must
-  // not rename it (that would collapse a group the reader had opened).
-  let anchor = "start";
-  let nth = 0;
+  let allSettledSoFar = true;
+  let newPrefixLen = startIdx;
+  let newPrefixTailRowsLen = 0;
+  let newPrefixAnchor = anchor;
+  let newPrefixNth = nth;
+
   const close = () => {
     if (!group.length) return;
     const tools = group;
@@ -179,7 +219,7 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
         if (!edited.includes(short)) edited.push(short);
       }
     }
-    rows.push({
+    tailRows.push({
       kind: "tools",
       key: `g:${anchor}:${nth++}`,
       tools,
@@ -190,13 +230,17 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
     });
     group = [];
   };
-  for (const item of items) {
+
+  for (let i = startIdx; i < len; i++) {
+    const item = items[i]!;
+    if (allSettledSoFar && !isSettledItem(item)) allSettledSoFar = false;
+
     if (item.kind === "tool") {
       // An open request is always shown, a subagent's too: hiding it would
       // leave the agent waiting on an answer nobody can give.
       if (item.approval?.state === "open") {
         close();
-        rows.push({ kind: "approval", key: `a:${item.id}`, tool: item });
+        tailRows.push({ kind: "approval", key: `a:${item.id}`, tool: item });
         continue;
       }
       // Other subagent calls belong to their Task row, not the main flow.
@@ -204,21 +248,53 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
       // A question and its answer are the conversation, not tool noise.
       if (isQuestionTool(item)) {
         close();
-        rows.push({ kind: "question", key: `q:${item.id}`, tool: item });
+        tailRows.push({ kind: "question", key: `q:${item.id}`, tool: item });
         continue;
       }
       group.push(item);
       continue;
     }
-    if (item.kind === "thinking" && !item.text.trim() && !item.streaming) {
+    if (item.kind === "thinking" && !item.streaming && !item.text.trim()) {
       // A finished thought with nothing to show: keep the group together.
       continue;
     }
     close();
-    rows.push({ kind: "item", key: item.id, item: item as Exclude<TimelineItem, ToolItem> });
+    tailRows.push({ kind: "item", key: item.id, item: item as Exclude<TimelineItem, ToolItem> });
     anchor = item.id;
     nth = 0;
+
+    // A settled non-tool item closes any preceding tool group and resets `nth`,
+    // making everything up through `i` an immutable prefix boundary.
+    if (allSettledSoFar) {
+      newPrefixLen = i + 1;
+      newPrefixTailRowsLen = tailRows.length;
+      newPrefixAnchor = anchor;
+      newPrefixNth = nth;
+    }
   }
   close();
-  return rows;
+
+  const baseRows = cacheValid ? cached!.prefixRows : [];
+  if (newPrefixLen > startIdx) {
+    const nextPrefixRows =
+      newPrefixTailRowsLen === tailRows.length
+        ? baseRows.length === 0
+          ? tailRows
+          : baseRows.concat(tailRows)
+        : baseRows.concat(tailRows.slice(0, newPrefixTailRowsLen));
+    rowsCache.set(items, {
+      root,
+      firstItem: items[0],
+      prefixLen: newPrefixLen,
+      prefixLastItem: items[newPrefixLen - 1],
+      anchor: newPrefixAnchor,
+      nth: newPrefixNth,
+      prefixRows: nextPrefixRows,
+    });
+    if (newPrefixTailRowsLen === tailRows.length) return nextPrefixRows;
+    return baseRows.length === 0 ? tailRows : baseRows.concat(tailRows);
+  }
+
+  if (!cacheValid && cached) rowsCache.delete(items);
+  return baseRows.length === 0 ? tailRows : baseRows.concat(tailRows);
 }

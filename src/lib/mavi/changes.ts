@@ -231,41 +231,172 @@ export interface TurnTotals {
   removed: number;
 }
 
+interface FinalizedTurnEntry {
+  attrFiles: Set<string>;
+  added: number;
+  removed: number;
+  turnFilesRef: ThreadState["turnFiles"][number] | undefined;
+  cachedTotal: TurnTotals | null;
+}
+
+interface TurnTotalsCache {
+  root: string | null;
+  firstItem: ThreadState["items"][number] | undefined;
+  prefixLen: number;
+  prefixLastItem: ThreadState["items"][number] | undefined;
+  finalizedTurns: Map<number, FinalizedTurnEntry>;
+}
+
+const turnTotalsCache = new WeakMap<readonly ThreadState["items"][number][], TurnTotalsCache>();
+
+function isSettledEditCandidate(item: ThreadState["items"][number]): boolean {
+  if (item.kind !== "tool") return true;
+  if (!isEditTool(item.name)) return true;
+  return item.status !== "running" && item.approval?.state !== "open";
+}
+
+function finalizeTurnTotal(
+  entry: FinalizedTurnEntry,
+  turnFiles: ThreadState["turnFiles"][number] | undefined,
+): TurnTotals | null {
+  if (entry.turnFilesRef === turnFiles && entry.cachedTotal !== null) return entry.cachedTotal;
+  entry.turnFilesRef = turnFiles;
+  const movedCount = turnFiles?.moved.length ?? 0;
+  if (entry.attrFiles.size === 0 && movedCount === 0) {
+    entry.cachedTotal = null;
+    return null;
+  }
+  let fileCount = entry.attrFiles.size;
+  if (movedCount > 0 && turnFiles) {
+    const union = new Set(entry.attrFiles);
+    for (const m of turnFiles.moved) union.add(m.path);
+    fileCount = union.size;
+  }
+  entry.cachedTotal = { files: fileCount, added: entry.added, removed: entry.removed };
+  return entry.cachedTotal;
+}
+
 /**
  * Every turn's footer totals in one pass over the thread, instead of one
  * pass per turn. A file counts once it was written (or moved outside the
  * edit tools); one only proposed, refused or failed does not.
+ *
+ * Finalized turns before the active turn are cached per `state.items` array
+ * so streaming deltas and active-turn edits only scan the active tail.
  */
 export function allTurnTotals(state: ThreadState, root: string | null): Map<number, TurnTotals> {
-  const files = new Map<number, Set<string>>();
+  const items = state.items;
+  const len = items.length;
+
+  let cache = turnTotalsCache.get(items);
+  const valid =
+    cache !== undefined &&
+    cache.root === root &&
+    cache.prefixLen > 0 &&
+    cache.prefixLen <= len &&
+    items[0] === cache.firstItem &&
+    items[cache.prefixLen - 1] === cache.prefixLastItem;
+
+  if (!valid) {
+    cache = {
+      root,
+      firstItem: items[0],
+      prefixLen: 0,
+      prefixLastItem: undefined,
+      finalizedTurns: new Map(),
+    };
+  }
+
+  // Advance the finalized prefix through any newly completed turns strictly
+  // before `state.turn` (so no more items will be appended to those turns).
+  let allSettled = true;
+  let nextPrefixLen = cache!.prefixLen;
+  for (let i = cache!.prefixLen; i < len; i++) {
+    const item = items[i]!;
+    if (!isSettledEditCandidate(item)) {
+      allSettled = false;
+      break;
+    }
+    if (allSettled && item.kind === "turn_end" && item.turn < state.turn) {
+      nextPrefixLen = i + 1;
+    }
+  }
+
+  if (nextPrefixLen > cache!.prefixLen) {
+    for (let i = cache!.prefixLen; i < nextPrefixLen; i++) {
+      const item = items[i]!;
+      if (item.kind !== "tool") continue;
+      const edit = editOf(item);
+      const path = edit && toolPath(item);
+      if (!edit || !path || !counts(edit)) continue;
+      let entry = cache!.finalizedTurns.get(item.turn);
+      if (!entry) {
+        entry = { attrFiles: new Set(), added: 0, removed: 0, turnFilesRef: undefined, cachedTotal: null };
+        cache!.finalizedTurns.set(item.turn, entry);
+      }
+      entry.attrFiles.add(shortPath(path, root));
+      const { added, removed } = countLines(edit.hunks);
+      entry.added += added;
+      entry.removed += removed;
+      entry.cachedTotal = null;
+    }
+    cache!.firstItem = items[0];
+    cache!.prefixLen = nextPrefixLen;
+    cache!.prefixLastItem = items[nextPrefixLen - 1];
+    turnTotalsCache.set(items, cache!);
+  } else if (!valid && len > 0) {
+    turnTotalsCache.delete(items);
+  }
+
   const totals = new Map<number, TurnTotals>();
-  const of = (turn: number) => {
+  const tailFiles = new Map<number, Set<string>>();
+
+  for (const [turn, entry] of cache!.finalizedTurns) {
+    const total = finalizeTurnTotal(entry, state.turnFiles[turn]);
+    if (total) totals.set(turn, total);
+  }
+
+  const ensureTail = (turn: number): TurnTotals => {
     let t = totals.get(turn);
+    let set = tailFiles.get(turn);
+    if (!set) {
+      const finalized = cache!.finalizedTurns.get(turn);
+      set = finalized ? new Set(finalized.attrFiles) : new Set();
+      tailFiles.set(turn, set);
+    }
     if (!t) {
       t = { files: 0, added: 0, removed: 0 };
       totals.set(turn, t);
-      files.set(turn, new Set());
+    } else if (cache!.finalizedTurns.has(turn) && totals.get(turn) === cache!.finalizedTurns.get(turn)?.cachedTotal) {
+      // Clone before mutating if a late tail item touches a cached turn.
+      t = { ...t };
+      totals.set(turn, t);
     }
     return t;
   };
-  for (const item of state.items) {
+
+  for (let i = cache!.prefixLen; i < len; i++) {
+    const item = items[i]!;
     if (item.kind !== "tool") continue;
     const edit = editOf(item);
     const path = edit && toolPath(item);
     if (!edit || !path || !counts(edit)) continue;
-    const t = of(item.turn);
-    files.get(item.turn)!.add(shortPath(path, root));
+    const t = ensureTail(item.turn);
+    tailFiles.get(item.turn)!.add(shortPath(path, root));
     const { added, removed } = countLines(edit.hunks);
     t.added += added;
     t.removed += removed;
   }
+
   for (const [turnText, moved] of Object.entries(state.turnFiles)) {
     const turn = Number(turnText);
     if (!moved.moved.length) continue;
-    of(turn);
-    for (const m of moved.moved) files.get(turn)!.add(m.path);
+    if (cache!.finalizedTurns.has(turn) && !tailFiles.has(turn)) continue;
+    ensureTail(turn);
+    for (const m of moved.moved) tailFiles.get(turn)!.add(m.path);
   }
-  for (const [turn, set] of files) totals.get(turn)!.files = set.size;
+
+  for (const [turn, set] of tailFiles) totals.get(turn)!.files = set.size;
   return totals;
 }
 

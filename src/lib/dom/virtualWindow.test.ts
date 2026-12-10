@@ -1,6 +1,14 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "./virtualWindow";
+import {
+  buildVariableOffsets,
+  clampScrollTop,
+  clampVariableScrollTop,
+  computeVariableWindow,
+  computeWindow,
+  ensureNonEmptyWindow,
+  findOffsetIndex,
+} from "./virtualWindow";
 
 describe("computeWindow", () => {
   it("returns an empty window for an empty list", () => {
@@ -281,5 +289,60 @@ describe("every fixed-row list windows through this owner", () => {
       ).toBe(true);
       expect(fixed && variable, `${name} mixes both windowing owners`).toBe(false);
     }
+  });
+});
+
+describe("variable-height virtual windowing", () => {
+  it("builds prefix-sum offsets and falls back on non-positive or non-finite heights", () => {
+    const heights = [40, Number.NaN, 120, 0, -15, Number.POSITIVE_INFINITY, 80];
+    const offsets = buildVariableOffsets(heights.length, (i) => heights[i]!, 50);
+    expect([...offsets]).toEqual([0, 40, 90, 210, 260, 310, 360, 440]);
+    expect([...buildVariableOffsets(0, () => 20, 50)]).toEqual([0]);
+    expect([...buildVariableOffsets(Number.NaN, () => 20, 50)]).toEqual([0]);
+  });
+
+  it("binary-searches row indices across exact boundaries and mid-row offsets", () => {
+    const offsets = buildVariableOffsets(4, (i) => [30, 100, 50, 20][i]!, 50);
+    // Spans: [0,30), [30,130), [130,180), [180,200)
+    expect(findOffsetIndex(offsets, -10)).toBe(0);
+    expect(findOffsetIndex(offsets, 0)).toBe(0);
+    expect(findOffsetIndex(offsets, 29.9)).toBe(0);
+    expect(findOffsetIndex(offsets, 30)).toBe(1);
+    expect(findOffsetIndex(offsets, 129)).toBe(1);
+    expect(findOffsetIndex(offsets, 130)).toBe(2);
+    expect(findOffsetIndex(offsets, 180)).toBe(3);
+    expect(findOffsetIndex(offsets, 200)).toBe(4);
+    expect(findOffsetIndex(offsets, 999)).toBe(4);
+  });
+
+  it("clamps variable scrollTop with fail-closed semantics", () => {
+    expect(clampVariableScrollTop(500, 1000, 400)).toBe(500);
+    expect(clampVariableScrollTop(900, 1000, 400)).toBe(600);
+    expect(clampVariableScrollTop(-20, 1000, 400)).toBe(0);
+    expect(clampVariableScrollTop(Number.NaN, 1000, 400)).toBe(0);
+    expect(clampVariableScrollTop(200, 0, 400)).toBe(0);
+    expect(clampVariableScrollTop(200, 1000, -10)).toBe(0);
+  });
+
+  it("windows a 4000-row variable-height list to viewport plus overscan with exact padding", () => {
+    const offsets = buildVariableOffsets(4000, (i) => 32 + (i % 7) * 24, 56);
+    const totalHeight = offsets[4000]!;
+    const win = computeVariableWindow(offsets, Math.floor(totalHeight / 2), 600, 8);
+    expect(win.end - win.start).toBeLessThan(40);
+    expect(win.end - win.start).toBeGreaterThan(0);
+    expect(win.totalHeight).toBe(totalHeight);
+    expect(win.topPadding).toBe(offsets[win.start]);
+    expect(win.bottomPadding).toBeCloseTo(totalHeight - offsets[win.end]!, 6);
+    const renderedHeight = offsets[win.end]! - offsets[win.start]!;
+    expect(win.topPadding + renderedHeight + win.bottomPadding).toBeCloseTo(totalHeight, 6);
+  });
+
+  it("handles degenerate inputs and guarantees a non-empty tail past the end", () => {
+    const offsets = buildVariableOffsets(10, () => 50, 50);
+    expect(computeVariableWindow(offsets, Number.NaN, 300, 4)).toMatchObject({ start: 0, end: 0 });
+    expect(computeVariableWindow(new Float64Array(1), 0, 300, 4)).toMatchObject({ start: 0, end: 0, totalHeight: 0 });
+    const tail = computeVariableWindow(offsets, 9_999, 300, 0);
+    expect(tail.start).toBe(9);
+    expect(tail.end).toBe(10);
   });
 });
