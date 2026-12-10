@@ -597,5 +597,18 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     interfaceStore.setAgentsGroupByRepo("invalid" as never);
     expect(get(interfaceStore).agentsGroupByRepo).toBe("auto");
   });
+
+  it("renders a Checkpoints tab alongside Plane and Inbox wired to a split TurnCheckpointsPanel", () => {
+    const html = render(AgentsView).body;
+    expect(html).toContain('data-testid="agents-view-mode-plane"');
+    expect(html).toContain('data-testid="agents-view-mode-inbox"');
+    expect(html).toContain('data-testid="agents-view-mode-checkpoints"');
+    expect(html).toContain(">Checkpoints<");
+
+    expect(source).toContain('let activeView = $state<"plane" | "inbox" | "checkpoints">("plane");');
+    expect(source).toContain('onclick={() => (activeView = "checkpoints")}');
+    expect(source).toContain('{:else if activeView === "checkpoints"}');
+    expect(source).toContain('<TurnCheckpointsPanel repoPath={activeRepoPath || null} layout="split" />');
+  });
 });
 

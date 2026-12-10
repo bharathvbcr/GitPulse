@@ -423,6 +423,8 @@
     "allow-cmd-tuning-apply",
     "allow-cmd-tuning-apply-cancel",
     "allow-cmd-tuning-plan",
+    "allow-cmd-turn-checkpoint-settings",
+    "allow-cmd-turn-checkpoint-settings-save",
     "allow-cmd-unbind-worktree-task",
     "allow-cmd-undo-op-snapshot",
     "allow-cmd-unlock-worktree",

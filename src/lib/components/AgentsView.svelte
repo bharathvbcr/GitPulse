@@ -31,6 +31,7 @@
     FileDiff,
     FolderGit2,
     FolderOpen,
+    History,
     Inbox,
     LayoutList,
     ListChecks,
@@ -48,6 +49,7 @@
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import type { SessionKind, TabKind } from "../terminal/tabs";
   import AgentInbox from "./AgentInbox.svelte";
+  import TurnCheckpointsPanel from "./TurnCheckpointsPanel.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
   import PageHeader from "./PageHeader.svelte";
   import RepoLogo from "./RepoLogo.svelte";
@@ -131,7 +133,7 @@
   const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
   const compact = $derived($interfaceStore.agentsCompact);
   const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
-  let activeView = $state<"plane" | "inbox">("plane");
+  let activeView = $state<"plane" | "inbox" | "checkpoints">("plane");
   let focusedInboxThreadKey = $state<string | null>(null);
   let inboxFocusSeq = $state(0);
   const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
@@ -809,6 +811,17 @@
             </span>
           {/if}
         </button>
+        <button
+          type="button"
+          class="gp-seg-btn inline-flex items-center gap-1.5"
+          data-active={activeView === "checkpoints"}
+          aria-pressed={activeView === "checkpoints"}
+          onclick={() => (activeView = "checkpoints")}
+          data-testid="agents-view-mode-checkpoints"
+        >
+          <History size={12} />
+          <span>Checkpoints</span>
+        </button>
       </div>
         <button
           type="button"
@@ -1042,6 +1055,10 @@
         focusSeq={inboxFocusSeq}
         onopenTask={openInboxTask}
       />
+    </div>
+  {:else if activeView === "checkpoints"}
+    <div class="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col" data-testid="agents-checkpoints-container">
+      <TurnCheckpointsPanel repoPath={activeRepoPath || null} layout="split" />
     </div>
   {:else}
     {#if noteGroups.length > 0}

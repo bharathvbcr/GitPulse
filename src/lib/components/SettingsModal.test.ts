@@ -924,3 +924,44 @@ describe("SettingsModal group pills and rail tooltips", () => {
     expect(manvi).toContain("revealCard(card)");
   });
 });
+
+describe("SettingsModal turn checkpoints setting", () => {
+  const MAC = {
+    os: "macos",
+    dock_hiding: true,
+    browser_sessions: true,
+    native_material: true,
+    liquid_glass: true,
+    high_refresh: true,
+  } as const;
+
+  const LINUX = {
+    os: "linux",
+    dock_hiding: false,
+    browser_sessions: false,
+    native_material: false,
+    liquid_glass: false,
+    high_refresh: false,
+  } as const;
+
+  it("shows Turn checkpoints in Settings -> Agents on macOS and hides it on non-macOS", () => {
+    resetHostPlatformForTests({ ...MAC });
+    const macAgents = panel(open(), "agents");
+    const macRowStart = macAgents.indexOf('data-setting="turn-checkpoints"');
+    expect(macRowStart).toBeGreaterThan(-1);
+    const macRowTag = macAgents.slice(macAgents.lastIndexOf("<", macRowStart), macAgents.indexOf(">", macRowStart) + 1);
+    expect(/\shidden(\s|=|>|$)/.test(macRowTag)).toBe(false);
+    expect(macAgents).toContain('aria-label="Turn checkpoints"');
+
+    resetHostPlatformForTests({ ...LINUX });
+    const linuxAgents = panel(open(), "agents");
+    const linuxRowStart = linuxAgents.indexOf('data-setting="turn-checkpoints"');
+    expect(linuxRowStart).toBeGreaterThan(-1);
+    const linuxRowTag = linuxAgents.slice(
+      linuxAgents.lastIndexOf("<", linuxRowStart),
+      linuxAgents.indexOf(">", linuxRowStart) + 1,
+    );
+    expect(/\shidden(\s|=|>|$)/.test(linuxRowTag)).toBe(true);
+    resetHostPlatformForTests();
+  });
+});

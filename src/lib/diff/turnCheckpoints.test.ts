@@ -6,14 +6,22 @@ const { invoke } = vi.hoisted(() => ({
 
 vi.mock("../ipc/invoke", () => ({ invoke }));
 
+import { get } from "svelte/store";
 import {
   diffTurnCheckpoint,
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyWorktreeError,
   listTurnCheckpoints,
+  loadTurnCheckpointSettings,
+  resetTurnCheckpointSettingsStoreForTests,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
+  setTurnCheckpointEnabled,
   totalOmittedFiles,
+  turnCheckpointSettingsStore,
   type Omissions,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
@@ -132,5 +140,66 @@ describe("turnCheckpoints helpers", () => {
     expect(formatRelativeTurnTime(now - 300, now)).toBe("5m ago");
     expect(formatRelativeTurnTime(now - 7_200, now)).toBe("2h ago");
     expect(formatRelativeTurnTime(now - 172_800, now)).toBe("2d ago");
+  });
+
+  it("detects dirty-worktree restore errors without matching unrelated errors", () => {
+    expect(
+      isDirtyWorktreeError(
+        new Error("working tree has uncommitted changes; pass force=true to overwrite them"),
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeError({
+        message: "working tree became dirty before restore; pass force=true to overwrite",
+      }),
+    ).toBe(true);
+    expect(isDirtyWorktreeError("a rebase is in progress")).toBe(false);
+    expect(isDirtyWorktreeError({ message: "policy guard denied command" })).toBe(false);
+    expect(isDirtyWorktreeError(null)).toBe(false);
+  });
+});
+
+describe("turnCheckpoints settings IPC and store", () => {
+  it("reads and persists turn_checkpoints settings via Tauri IPC", async () => {
+    resetTurnCheckpointSettingsStoreForTests();
+    invoke.mockReset();
+    invoke
+      .mockResolvedValueOnce({ enabled: false })
+      .mockResolvedValueOnce({ enabled: true });
+
+    const initial = await getTurnCheckpointSettings();
+    expect(initial).toEqual({ enabled: false });
+
+    const saved = await saveTurnCheckpointSettings({ enabled: true });
+    expect(saved).toEqual({ enabled: true });
+
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
+    ]);
+  });
+
+  it("syncs loadTurnCheckpointSettings and setTurnCheckpointEnabled into the shared store", async () => {
+    resetTurnCheckpointSettingsStoreForTests();
+    invoke.mockReset();
+    invoke
+      .mockResolvedValueOnce({ enabled: false })
+      .mockResolvedValueOnce({ enabled: true });
+
+    await loadTurnCheckpointSettings(true);
+    expect(get(turnCheckpointSettingsStore)).toEqual({
+      loaded: true,
+      loading: false,
+      enabled: false,
+      error: null,
+    });
+
+    await setTurnCheckpointEnabled(true);
+    expect(get(turnCheckpointSettingsStore)).toEqual({
+      loaded: true,
+      loading: false,
+      enabled: true,
+      error: null,
+    });
   });
 });
