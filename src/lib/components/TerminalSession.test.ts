@@ -278,6 +278,16 @@ describe("TerminalSession PTY contracts", () => {
     expect(flushed, "while the lifecycle can still report a failure").toBeLessThan(
       source.indexOf("lifecycle?.dispose()", cleanupIdx),
     );
+    expect(source.indexOf("acks.drop();", flushed)).toBeGreaterThan(flushed);
+  });
+
+  it("reports exhausted ack errors via non-fatal lifecycle.warn and drops retries on exit", () => {
+    const ackIdx = source.indexOf("const acks = createAckCoalescer(");
+    expect(ackIdx).toBeGreaterThan(-1);
+    const ackBlock = source.slice(ackIdx, source.indexOf("const CAN =", ackIdx));
+    expect(ackBlock).toContain("lifecycle.warn(");
+    expect(ackBlock).not.toContain("lifecycle.fail(");
+    expect(source).toContain("acks.drop(event.id);");
   });
   // Backspace, held Backspace, an ordinary letter, the helper textarea's
   // writing-tool refusal and the keyCode 229 resend are rendered in

@@ -1726,14 +1726,22 @@
 
   /**
    * Released credit is owed here and sent once per frame (or at once past
-   * `ACK_FLUSH_THRESHOLD`), not as one IPC call per 4 KiB chunk. Teardown
-   * flushes it synchronously.
+   * `ACK_FLUSH_THRESHOLD`), not as one IPC call per 4 KiB chunk. Transient IPC
+   * failures re-queue with bounded backoff; exhausted retries surface a
+   * non-fatal warning so keyboard input stays open. Teardown flushes
+   * synchronously then drops any pending retries.
    */
-  const acks = createAckCoalescer((sessionId, bytes) => {
-    void invoke("cmd_terminal_ack", { sessionId, bytes }).catch((err: unknown) => {
-      if (lifecycle?.isCurrent(sessionId)) lifecycle.fail(`Output acknowledgement failed: ${describeError(err, "terminal")}`, true);
-    });
-  });
+  const acks = createAckCoalescer(
+    (sessionId, bytes) => invoke("cmd_terminal_ack", { sessionId, bytes }),
+    undefined,
+    {
+      onError(sessionId, err) {
+        if (lifecycle?.isCurrent(sessionId)) {
+          lifecycle.warn(`Output acknowledgement failed: ${describeError(err, "terminal")}`);
+        }
+      },
+    },
+  );
 
   /** Cancel (0x18): aborts an escape sequence a gap in the output cut short. */
   const CAN = Uint8Array.of(0x18);
@@ -1966,6 +1974,7 @@
    * "Resume N". Absent offers nothing; Unknown says it could not check.
    */
   function settleHosted(end: ExitFacts | "closed", terminalId: string | null) {
+    acks.drop(terminalId ?? undefined);
     const conversation = hostedId;
     hostedLive = false;
     if (!conversation) {
@@ -2267,6 +2276,7 @@
           }
         },
         exit(event) {
+          acks.drop(event.id);
           stopAgentMeta?.();
           stopAgentMeta = null;
           agentEvents.forgetAgentMeta(event.id);
@@ -2283,6 +2293,7 @@
         // The close was acknowledged; its exit event may not come at all.
         closed() { settleHosted("closed", null); },
         reset() {
+          acks.drop();
           return new Promise<void>((resolve) => {
             if (!term || disposed) { resolve(); return; }
             syncFrames.flush();
@@ -3332,8 +3343,9 @@
       rafWrites.discard();
       for (const owed of credit.releaseAll()) acknowledgeOutput(owed.sessionId, owed.bytes);
       // Before `lifecycle` goes: nothing owed waits for a frame this view
-      // will not see, and a failure is still reported against the session.
+      // will not see, and any pending retries are dropped before detaching.
       acks.flush();
+      acks.drop();
       if (nativeSessionId) { terminalAttendance.forget(nativeSessionId); sessionActivity.forget(nativeSessionId); }
       stopAgentMeta?.();
       stopAgentMeta = null;

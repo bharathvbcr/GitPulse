@@ -1,3 +1,5 @@
+import { sessionIsGone } from "./inputQueue";
+
 /**
  * Frontend half of the PTY output window.
  *
@@ -202,6 +204,52 @@ export const frameAckScheduler: AckScheduler = (flush) => {
   };
 };
 
+/** Maximum retry attempts after an initial transient ack failure. */
+export const ACK_RETRY_MAX_ATTEMPTS = 4;
+
+/** Initial backoff delay (ms) before retrying a transiently failed ack. */
+export const ACK_RETRY_BASE_MS = 100;
+
+/** Upper bound (ms) on exponential backoff between ack retry attempts. */
+export const ACK_RETRY_MAX_MS = 1_000;
+
+const INVALID_ACK_MARKER = "Invalid terminal output acknowledgement";
+
+/** Runs `retry` after `delayMs`; returns a cancel. */
+export type AckRetryScheduler = (retry: () => void, delayMs: number) => () => void;
+
+/** Default retry scheduler backed by `setTimeout`. */
+export const timerAckRetryScheduler: AckRetryScheduler = (retry, delayMs) => {
+  const timer = setTimeout(retry, delayMs);
+  return () => clearTimeout(timer);
+};
+
+export interface AckCoalescerOptions {
+  /** Called when an ack fails permanently (non-retryable or retries exhausted). */
+  onError?: (sessionId: string, error: unknown) => void;
+  /** Whether a rejection is transient and worth retrying. */
+  shouldRetry?: (error: unknown) => boolean;
+  /** Maximum retry attempts after the first failure. Defaults to `ACK_RETRY_MAX_ATTEMPTS`. */
+  maxRetries?: number;
+  /** Initial retry backoff in ms. Defaults to `ACK_RETRY_BASE_MS`. */
+  baseRetryDelayMs?: number;
+  /** Maximum retry backoff in ms. Defaults to `ACK_RETRY_MAX_MS`. */
+  maxRetryDelayMs?: number;
+  /** Schedules a delayed retry; returns a cancel function. */
+  scheduleRetry?: AckRetryScheduler;
+}
+
+function defaultShouldRetryAck(error: unknown): boolean {
+  return !String(error).includes(INVALID_ACK_MARKER);
+}
+
+interface SessionRetryState {
+  gen: number;
+  inFlight: number;
+  attempts: number;
+  retryCancel: (() => void) | null;
+}
+
 /**
  * Coalesces `cmd_terminal_ack` calls.
  *
@@ -212,24 +260,166 @@ export const frameAckScheduler: AckScheduler = (flush) => {
  * Owed credit is sent at once when any session reaches
  * `ACK_FLUSH_THRESHOLD`, and `flush()` sends everything synchronously — the
  * view's teardown calls it so no credit is left behind with the view.
+ *
+ * When `send` returns a Promise and rejects transiently, the owed bytes are
+ * re-queued with bounded exponential backoff. `sessionIsGone` errors stay
+ * silent, invalid-credit rejections are reported immediately via `onError`,
+ * and `drop()` cancels pending retries when a session exits or detaches.
  */
 export function createAckCoalescer(
-  send: (sessionId: string, bytes: number) => void,
+  send: (sessionId: string, bytes: number) => void | Promise<unknown>,
   schedule: AckScheduler = frameAckScheduler,
+  options: AckCoalescerOptions = {},
 ) {
+  const maxRetries = Math.max(0, options.maxRetries ?? ACK_RETRY_MAX_ATTEMPTS);
+  const baseRetryDelayMs = Math.max(1, options.baseRetryDelayMs ?? ACK_RETRY_BASE_MS);
+  const maxRetryDelayMs = Math.max(baseRetryDelayMs, options.maxRetryDelayMs ?? ACK_RETRY_MAX_MS);
+  const shouldRetry = options.shouldRetry ?? defaultShouldRetryAck;
+  const scheduleRetry = options.scheduleRetry ?? timerAckRetryScheduler;
+  const onError = options.onError;
+
   const owed = new Map<string, number>();
+  const sessions = new Map<string, SessionRetryState>();
   let cancel: (() => void) | null = null;
 
-  function flush() {
+  function getOrCreateState(sessionId: string): SessionRetryState {
+    let state = sessions.get(sessionId);
+    if (!state) {
+      state = { gen: 0, inFlight: 0, attempts: 0, retryCancel: null };
+      sessions.set(sessionId, state);
+    }
+    return state;
+  }
+
+  function cleanupIfIdle(sessionId: string, state: SessionRetryState) {
+    if (state.inFlight === 0 && !state.retryCancel && state.attempts === 0) {
+      sessions.delete(sessionId);
+    }
+  }
+
+  function cancelFrame() {
     if (cancel) {
       const stop = cancel;
       cancel = null;
       stop();
     }
+  }
+
+  function hasReadyOwed(): boolean {
+    for (const sessionId of owed.keys()) {
+      if (!sessions.get(sessionId)?.retryCancel) return true;
+    }
+    return false;
+  }
+
+  function dispatch(sessionId: string, bytes: number) {
+    const result = send(sessionId, bytes);
+    if (!result || typeof (result as PromiseLike<unknown>).then !== "function") return;
+    const state = getOrCreateState(sessionId);
+    const gen = state.gen;
+    state.inFlight += 1;
+    void Promise.resolve(result).then(
+      () => {
+        state.inFlight -= 1;
+        if (state.gen === gen) state.attempts = 0;
+        cleanupIfIdle(sessionId, state);
+      },
+      (error: unknown) => {
+        state.inFlight -= 1;
+        if (state.gen !== gen) {
+          cleanupIfIdle(sessionId, state);
+          return;
+        }
+        if (sessionIsGone(error)) {
+          drop(sessionId);
+          return;
+        }
+        if (shouldRetry(error) && (state.retryCancel !== null || state.attempts < maxRetries)) {
+          owed.set(sessionId, (owed.get(sessionId) ?? 0) + bytes);
+          if (!state.retryCancel) {
+            state.attempts += 1;
+            const delay = Math.min(maxRetryDelayMs, baseRetryDelayMs * 2 ** (state.attempts - 1));
+            state.retryCancel = scheduleRetry(() => {
+              state.retryCancel = null;
+              flushSession(sessionId);
+            }, delay);
+          }
+          return;
+        }
+        state.attempts = 0;
+        cleanupIfIdle(sessionId, state);
+        onError?.(sessionId, error);
+      },
+    );
+  }
+
+  function flushSession(sessionId: string) {
+    const bytes = owed.get(sessionId);
+    if (bytes === undefined || !(bytes > 0)) {
+      const state = sessions.get(sessionId);
+      if (state) cleanupIfIdle(sessionId, state);
+      return;
+    }
+    owed.delete(sessionId);
+    if (!hasReadyOwed()) cancelFrame();
+    dispatch(sessionId, bytes);
+  }
+
+  function flushReady() {
+    cancelFrame();
+    if (owed.size === 0) return;
+    const rows: Array<[string, number]> = [];
+    for (const [sessionId, bytes] of owed) {
+      if (!sessions.get(sessionId)?.retryCancel) rows.push([sessionId, bytes]);
+    }
+    for (const [sessionId] of rows) owed.delete(sessionId);
+    for (const [sessionId, bytes] of rows) dispatch(sessionId, bytes);
+  }
+
+  function flush() {
+    cancelFrame();
+    for (const state of sessions.values()) {
+      if (state.retryCancel) {
+        const stop = state.retryCancel;
+        state.retryCancel = null;
+        stop();
+      }
+    }
     if (owed.size === 0) return;
     const rows = [...owed];
     owed.clear();
-    for (const [sessionId, bytes] of rows) send(sessionId, bytes);
+    for (const [sessionId, bytes] of rows) dispatch(sessionId, bytes);
+  }
+
+  function drop(sessionId?: string) {
+    if (sessionId !== undefined) {
+      owed.delete(sessionId);
+      const state = sessions.get(sessionId);
+      if (state) {
+        state.gen += 1;
+        state.attempts = 0;
+        if (state.retryCancel) {
+          const stop = state.retryCancel;
+          state.retryCancel = null;
+          stop();
+        }
+        cleanupIfIdle(sessionId, state);
+      }
+      if (!hasReadyOwed()) cancelFrame();
+      return;
+    }
+    cancelFrame();
+    owed.clear();
+    for (const [sid, state] of [...sessions]) {
+      state.gen += 1;
+      state.attempts = 0;
+      if (state.retryCancel) {
+        const stop = state.retryCancel;
+        state.retryCancel = null;
+        stop();
+      }
+      cleanupIfIdle(sid, state);
+    }
   }
 
   return {
@@ -238,11 +428,14 @@ export function createAckCoalescer(
       if (!(bytes > 0)) return;
       const total = (owed.get(sessionId) ?? 0) + bytes;
       owed.set(sessionId, total);
-      if (total >= ACK_FLUSH_THRESHOLD) flush();
-      else if (!cancel) cancel = schedule(flush);
+      if (sessions.get(sessionId)?.retryCancel) return;
+      if (total >= ACK_FLUSH_THRESHOLD) flushReady();
+      else if (!cancel) cancel = schedule(flushReady);
     },
     /** Send everything owed now. */
     flush,
+    /** Drop pending owed bytes and retry timers for `sessionId` (or all sessions). */
+    drop,
     /** Bytes owed and not yet sent. */
     owed(): number {
       let total = 0;

@@ -48,7 +48,7 @@ use executor::Executor;
 use flow::{OutputFlow, Route};
 #[cfg(unix)]
 pub use host::legacy::LegacyHostReport;
-pub use ipc::{control_async, deliver_peer_wake_async, resize_async, write_async};
+pub use ipc::{ack_async, control_async, deliver_peer_wake_async, resize_async, write_async};
 pub use lifecycle::{KillOrigin, KillOutcome};
 pub use ring::RING_BYTES;
 use serde::{Deserialize, Serialize};
@@ -116,10 +116,20 @@ pub const INPUT_QUEUE_CAPACITY: usize = 64;
 pub const GEOMETRY_QUEUE_CAPACITY: usize = 16;
 /// Slow terminal commands (context, close, attach) that may wait for a thread.
 const CONTROL_QUEUE_CAPACITY: usize = 256;
+/// Bounded worker cap for Unix output acknowledgements, isolated from the
+/// control pool so slow control commands cannot delay or reject credit release.
+#[cfg(unix)]
+const ACK_MAX_THREADS: usize = 8;
+/// Output acknowledgements that may wait for an ack-pool worker thread.
+#[cfg(unix)]
+const ACK_QUEUE_CAPACITY: usize = 256;
 /// How long a session's lane thread outlives its last job.
 const LANE_IDLE: Duration = Duration::from_secs(30);
 /// How long a control-pool thread outlives its last job.
 const CONTROL_IDLE: Duration = Duration::from_secs(5);
+/// How long an ack-pool thread outlives its last job.
+#[cfg(unix)]
+const ACK_IDLE: Duration = CONTROL_IDLE;
 /// Words that mark an answer as "there is no session any more". The frontend
 /// ends a tab's input on an answer carrying one (`inputQueue.ts::sessionIsGone`,
 /// matched as whole words, ignoring case) and on nothing else a backend says;
@@ -1209,6 +1219,10 @@ pub struct TerminalSessions {
     /// Where slow terminal commands run, outside Tauri's runtime so a blocking
     /// host call never stalls other IPC commands.
     control: Executor,
+    /// Dedicated pool for output acknowledgements so slow control commands
+    /// (kill, context, attach, transcript) cannot saturate or delay credit
+    /// release.
+    ack: Executor,
     host: host::client::HostClient,
     /// Whether this app's quit leaves the host's sessions running. Starts
     /// `true` for a live host (updated from the quit choice); `false` when the
@@ -1317,6 +1331,7 @@ impl Default for TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: Executor::new("ack", ACK_MAX_THREADS, ACK_QUEUE_CAPACITY, ACK_IDLE),
             host,
             leave_running: Arc::new(AtomicBool::new(true)),
             agent_meta,
@@ -1344,6 +1359,7 @@ struct SessionParts {
     output_stall_ms: Arc<AtomicU64>,
     incidents: Arc<incident::Recorder>,
     control: Executor,
+    ack: Executor,
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     session_ledger: Arc<session_ledger::SessionLedger>,
@@ -1364,6 +1380,7 @@ impl TerminalSessions {
                 output_stall_ms: self.output_stall_ms.clone(),
                 incidents: self.incidents.clone(),
                 control: self.control.clone(),
+                ack: self.ack.clone(),
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
                 session_ledger: self.session_ledger.clone(),
@@ -1386,6 +1403,7 @@ impl WeakTerminalSessions {
             output_stall_ms: rest.output_stall_ms.clone(),
             incidents: rest.incidents.clone(),
             control: rest.control.clone(),
+            ack: rest.ack.clone(),
             host: self.host.upgrade()?,
             leave_running: rest.leave_running.clone(),
             agent_meta: rest.agent_meta.clone(),
@@ -1547,6 +1565,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: Executor::new("ack", ACK_MAX_THREADS, ACK_QUEUE_CAPACITY, ACK_IDLE),
             host: host::client::HostClient::with_shared_state(
                 config,
                 orchestration.clone(),
@@ -1576,6 +1595,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: Executor::new("ack", ACK_MAX_THREADS, ACK_QUEUE_CAPACITY, ACK_IDLE),
             host: host::client::HostClient::unavailable(
                 reason,
                 orchestration.clone(),
@@ -10720,6 +10740,110 @@ mod tests {
         );
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
         assert!(list_sessions(&state).unwrap().is_empty());
+    }
+
+    /// The defect: Unix `cmd_terminal_ack` shared `state.control` with slow
+    /// control commands (`kill`, `context`, `attach`, `transcript`), so
+    /// saturating `CONTROL_QUEUE_CAPACITY` rejected or delayed acks.
+    #[cfg(unix)]
+    #[test]
+    fn saturating_control_pool_does_not_reject_or_delay_acks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_script(&state, dir.path(), "read finish".into());
+
+        // Reserve output credit deterministically on the session's flow so
+        // `ack_async` can repay it over the host Unix socket.
+        let flow = state
+            .test_engine
+            .lock_sessions()
+            .get(&spawned.id)
+            .map(|s| s.flow.clone())
+            .expect("live session flow");
+        assert_eq!(
+            flow.reserve(16, Duration::ZERO).unwrap(),
+            Route::Deliver,
+            "expected output credit reservation to succeed"
+        );
+
+        // Saturate every worker thread AND every queue slot of `state.control`.
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut running = Vec::with_capacity(MAX_PTY_SESSIONS);
+        for _ in 0..MAX_PTY_SESSIONS {
+            let state = state.clone();
+            let release = release.clone();
+            let started = started.clone();
+            let mut fut = Box::pin(async move {
+                control_async(&state, "test_slow_control", move |_| {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (lock, cvar) = &*release;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cvar.wait(done).unwrap();
+                    }
+                    Ok(())
+                })
+                .await
+            });
+            assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+            running.push(fut);
+        }
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                started.load(Ordering::SeqCst) == MAX_PTY_SESSIONS
+            }),
+            "all control workers should be busy"
+        );
+        let mut queued = Vec::with_capacity(CONTROL_QUEUE_CAPACITY);
+        for _ in 0..CONTROL_QUEUE_CAPACITY {
+            let state = state.clone();
+            let mut fut =
+                Box::pin(
+                    async move { control_async(&state, "test_queued_control", |_| Ok(())).await },
+                );
+            assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+            queued.push(fut);
+        }
+
+        // Control pool is now completely saturated and rejects immediately.
+        let saturated =
+            crate::rt::block_on(control_async(&state, "test_overflow", |_| Ok(()))).unwrap_err();
+        assert!(
+            saturated.contains("queue is full"),
+            "expected saturated control pool error, got: {saturated}"
+        );
+
+        // Acknowledgements run on their own isolated pool: neither rejected nor delayed.
+        let ack_started = Instant::now();
+        crate::rt::block_on(ack_async(&state, spawned.id.clone(), 4))
+            .expect("ack_async must succeed while control pool is saturated");
+        assert!(
+            ack_started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
+            "ack_async was delayed by saturated control pool"
+        );
+
+        // Answered wire protocol still reports invalid credit rejections.
+        let invalid = crate::rt::block_on(ack_async(&state, spawned.id.clone(), 0)).unwrap_err();
+        assert!(
+            invalid.contains("Invalid terminal output acknowledgement"),
+            "expected invalid credit rejection, got: {invalid}"
+        );
+
+        // Release all blocked control workers and clean up.
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        for fut in running {
+            crate::rt::block_on(fut).unwrap();
+        }
+        for fut in queued {
+            crate::rt::block_on(fut).unwrap();
+        }
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
     }
 
     /// The defect: shutdown returned on a poisoned map before killing any PTY.

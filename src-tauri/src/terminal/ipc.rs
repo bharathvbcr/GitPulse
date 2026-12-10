@@ -127,3 +127,29 @@ where
     let state = state.clone();
     control.run(operation, move || body(&state)).await
 }
+
+/// Releases rendered output bytes so the PTY reader can continue.
+///
+/// On Unix, runs on the dedicated acknowledgement pool so slow control
+/// commands (`kill`, `context`, `attach`, `transcript`) cannot saturate or
+/// delay credit release, and never on the session's input lane. On non-Unix
+/// in-process targets, runs inline under short locks with no I/O.
+pub async fn ack_async(
+    state: &TerminalSessions,
+    session_id: String,
+    bytes: usize,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let ack = state.ack.clone();
+        let state = state.clone();
+        ack.run("terminal_ack", move || {
+            super::acknowledge_output(&state, &session_id, bytes)
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        super::acknowledge_output(state, &session_id, bytes)
+    }
+}
