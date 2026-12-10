@@ -3,7 +3,8 @@ import { invalidateSharedReads } from "../ipc/invoke";
 import { createForegroundBinding, readHiddenDocument } from "../runtime/foreground";
 import type { InvokeFn } from "../stores/graphStore";
 import type { RepoChange } from "./events";
-import { facetForChange, mergeFacets, repositoryTrustRefused, type HydrationFacet } from "./hydration";
+import { mergeFacets, planRepoChange, type HydrationFacet } from "./changeScope";
+import { repositoryTrustRefused } from "./hydration";
 import { identityKey, sameRepo, type PathIdentityOptions } from "./paths";
 import type { createSessionBook } from "./sessionBook";
 import type { RepoSession } from "./storeTypes";
@@ -227,9 +228,10 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     changedPath?: string | null,
     change?: RepoChange | null,
   ): Promise<void> {
-    invalidateSharedReads();
     if (!changedPath) {
-      if (deps.activeSession()?.trustRequired) return;
+      const active = deps.activeSession();
+      if (!active || active.trustRequired) return;
+      invalidateSharedReads();
       scheduleWatcherRefresh("", () => void deps.refresh(undefined, "all"));
       return;
     }
@@ -237,9 +239,11 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     if (!session || session.trustRequired) return;
     if (isEchoOfOwnWrite(session.path)) return;
 
-    const incomingFacet = facetForChange(change);
+    const plan = planRepoChange(change);
+    invalidateSharedReads(session.path, plan.invalidatedDomains);
+
     const existingFacet = pendingFacets.get(session.path);
-    pendingFacets.set(session.path, mergeFacets(existingFacet, incomingFacet));
+    pendingFacets.set(session.path, mergeFacets(existingFacet, plan.hydrationFacet));
 
     refreshForeground.bind();
     watcherRefreshPolicy.onChange(session.path);

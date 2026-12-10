@@ -62,17 +62,36 @@ export function cancelRead(
   return invoke("cmd_cancel_read", { requestId });
 }
 
-export const SHARED_READ_COMMANDS: ReadonlySet<string> = new Set([
-  "cmd_get_status",
-  "cmd_list_branches",
-  "cmd_list_tags",
-  "cmd_repo_operation",
-  "cmd_stash_list",
-  "cmd_last_fetch_at",
-  "cmd_branch_stats",
-  "cmd_get_commit_graph",
-  "cmd_get_commit_details",
+import { READ_DOMAINS, type ReadDomain } from "./invoke";
+
+export { READ_DOMAINS, type ReadDomain };
+
+/**
+ * Exhaustive mapping from each allowlisted shared read command to the
+ * {@link ReadDomain} that invalidates it. Adding a command here requires
+ * assigning a domain at compile time.
+ */
+export const SHARED_READ_DOMAINS = {
+  cmd_get_status: "status",
+  cmd_list_branches: "branches",
+  cmd_list_tags: "metadata",
+  cmd_repo_operation: "metadata",
+  cmd_stash_list: "metadata",
+  cmd_last_fetch_at: "metadata",
+  cmd_branch_stats: "branches",
+  cmd_get_commit_graph: "graph",
+  cmd_get_commit_details: "graph",
   // The history rail's hover card: `git log --no-walk`, pure reads.
-  "cmd_get_commit_notes",
-  "cmd_get_commit_bodies",
-]);
+  cmd_get_commit_notes: "graph",
+  cmd_get_commit_bodies: "graph",
+} as const satisfies Record<string, ReadDomain>;
+
+export type SharedReadCommand = keyof typeof SHARED_READ_DOMAINS;
+
+export const SHARED_READ_DOMAIN_MAP: ReadonlyMap<string, ReadDomain> = new Map(
+  Object.entries(SHARED_READ_DOMAINS),
+);
+
+export const SHARED_READ_COMMANDS: ReadonlySet<string> = new Set(
+  Object.keys(SHARED_READ_DOMAINS),
+);

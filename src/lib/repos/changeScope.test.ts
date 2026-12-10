@@ -1,7 +1,14 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { ChangeKind, RepoChange } from "./events";
-import { CHANGE_KINDS, readRepoChange, routeRepoChange } from "./changeScope";
+import {
+  CHANGE_KIND_RULES,
+  CHANGE_KINDS,
+  planRepoChange,
+  readRepoChange,
+  routeRepoChange,
+  type RepoChangePlan,
+} from "./changeScope";
 
 const REPO = "/repos/app";
 
@@ -12,7 +19,8 @@ function change(kinds: ChangeKind[], paths: string[] = []): RepoChange {
 function route(touched: RepoChange | null, blocked = false, path: string | null = REPO) {
   const calls: string[] = [];
   routeRepoChange(path ?? undefined, touched, blocked, {
-    repoState: (repo) => calls.push(`state:${repo ?? "current"}`),
+    repoState: (repo, given, plan) =>
+      calls.push(`state:${repo ?? "current"}:${given === touched}:${plan.hydrationFacet}`),
     metrics: (repo, given) => calls.push(`metrics:${repo}:${given === touched}`),
     codeIndex: (repo) => calls.push(`index:${repo}`),
     docs: (repo) => calls.push(`docs:${repo}`),
@@ -22,41 +30,104 @@ function route(touched: RepoChange | null, blocked = false, path: string | null 
 
 describe("routing a repository change to the views that depend on it", () => {
   it("a fetch refreshes repository state but neither the code index nor the documents", () => {
-    expect(route(change(["refs", "objects"]))).toEqual([`state:${REPO}`, `metrics:${REPO}:true`]);
+    expect(route(change(["refs", "objects"]))).toEqual([
+      `state:${REPO}:true:branches`, `metrics:${REPO}:true`,
+    ]);
+  });
+
+  it("a refs-only event refreshes repository state with branches facet and skips file-derived views", () => {
+    expect(route(change(["refs"]))).toEqual([`state:${REPO}:true:branches`]);
   });
 
   it("a source edit reaches the code index but not the document vault", () => {
     expect(route(change(["worktree"], ["src"]))).toEqual([
-      `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`,
+      `state:${REPO}:true:status`, `metrics:${REPO}:true`, `index:${REPO}`,
     ]);
   });
 
   it("a document edit reaches the vault", () => {
     expect(route(change(["worktree", "documents"], ["README.md"]))).toEqual([
-      `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
+      `state:${REPO}:true:status`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
     ]);
   });
 
   it("an index write may have rewritten any tracked file, so it reaches every content view", () => {
     for (const kinds of [["index"], ["ignore"]] as ChangeKind[][]) {
       expect(route(change(kinds))).toEqual([
-        `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
+        `state:${REPO}:true:status`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
       ]);
     }
   });
 
   it("an unknown change, or none, refreshes every view", () => {
-    const all = [`state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`];
+    const all = [`state:${REPO}:true:all`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`];
     expect(route(change(["config", "unknown"]))).toEqual(all);
     expect(route(null)).toEqual(all);
   });
 
   it("a repository awaiting trust refreshes its state and nothing derived from its files", () => {
-    expect(route(change(["worktree", "documents"]), true)).toEqual([`state:${REPO}`]);
+    expect(route(change(["worktree", "documents"]), true)).toEqual([`state:${REPO}:true:status`]);
   });
 
   it("a pathless event still refreshes the current repository's state", () => {
-    expect(route(change(["worktree"]), false, null)).toEqual(["state:current"]);
+    expect(route(change(["worktree"]), false, null)).toEqual(["state:current:true:status"]);
+  });
+});
+
+describe("unified change planner", () => {
+  const ALL_DOMAINS = ["status", "branches", "metadata", "graph"];
+
+  it("maps every ChangeKind explicitly in CHANGE_KIND_RULES", () => {
+    expect(Object.keys(CHANGE_KIND_RULES).sort()).toEqual([...CHANGE_KINDS].sort());
+    for (const kind of CHANGE_KINDS) {
+      const plan = planRepoChange(change([kind]));
+      expect(plan.invalidatedDomains.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("plans individual change kinds with exact facet, domains, and view flags", () => {
+    const cases: Array<[ChangeKind[], RepoChangePlan]> = [
+      [["worktree"], { hydrationFacet: "status", invalidatedDomains: ["status"], codeIndex: true, docs: false, metrics: true }],
+      [["index"], { hydrationFacet: "status", invalidatedDomains: ["status"], codeIndex: true, docs: true, metrics: true }],
+      [["documents"], { hydrationFacet: "status", invalidatedDomains: ["status"], codeIndex: false, docs: true, metrics: false }],
+      [["ignore"], { hydrationFacet: "status", invalidatedDomains: ["status"], codeIndex: true, docs: true, metrics: true }],
+      [["refs"], { hydrationFacet: "branches", invalidatedDomains: ["branches", "graph"], codeIndex: false, docs: false, metrics: false }],
+      [["objects"], { hydrationFacet: "branches", invalidatedDomains: ["branches", "graph"], codeIndex: false, docs: false, metrics: true }],
+      [["git_state"], { hydrationFacet: "branches", invalidatedDomains: ["branches", "metadata", "graph"], codeIndex: false, docs: false, metrics: true }],
+      [["config"], { hydrationFacet: "metadata", invalidatedDomains: ["metadata"], codeIndex: false, docs: false, metrics: false }],
+      [["unknown"], { hydrationFacet: "all", invalidatedDomains: ALL_DOMAINS as RepoChangePlan["invalidatedDomains"], codeIndex: true, docs: true, metrics: true }],
+    ];
+    for (const [kinds, expected] of cases) {
+      expect(planRepoChange(change(kinds)), kinds.join(",")).toEqual(expected);
+    }
+  });
+
+  it("merges multi-kind changes and falls back to full plan for null, empty, or unrecognized kinds", () => {
+    expect(planRepoChange(change(["worktree", "refs"]))).toEqual({
+      hydrationFacet: "all",
+      invalidatedDomains: ["status", "branches", "graph"],
+      codeIndex: true,
+      docs: false,
+      metrics: true,
+    });
+    const full = {
+      hydrationFacet: "all",
+      invalidatedDomains: ALL_DOMAINS,
+      codeIndex: true,
+      docs: true,
+      metrics: true,
+    };
+    expect(planRepoChange(null)).toEqual(full);
+    expect(planRepoChange(undefined)).toEqual(full);
+    expect(planRepoChange({ kinds: [], paths: [], paths_truncated: false })).toEqual(full);
+    expect(
+      planRepoChange({ kinds: ["submodules" as ChangeKind], paths: [], paths_truncated: false }),
+    ).toEqual(full);
+  });
+
+  it("App.svelte forwards RepoChange from routeRepoChange into repoStore.handleRepoChanged", () => {
+    const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
+    expect(app).toMatch(/repoState:\s*\(\s*repo\s*,\s*touched\s*\)\s*=>\s*void\s+repoStore\.handleRepoChanged\(\s*repo\s*,\s*touched\s*\)/);
   });
 });
 

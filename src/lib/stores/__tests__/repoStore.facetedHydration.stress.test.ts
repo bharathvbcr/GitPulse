@@ -16,6 +16,9 @@ import {
   mergeFacets,
   type InvokeFn,
 } from "../repoStore";
+import { configureSharedReads, withDeferralRetry } from "../../ipc/invoke";
+import { SHARED_READ_DOMAIN_MAP } from "../../ipc/sharedReads";
+import { routeRepoChange } from "../../repos/changeScope";
 import type { RepoChange } from "../../repos/events";
 import { memoryStorage } from "../../repos/persist";
 
@@ -390,6 +393,130 @@ describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
       expect(mergeFacets("status", "metadata")).toBe("all");
       expect(mergeFacets("all", "status")).toBe("all");
       expect(mergeFacets("status", "all")).toBe("all");
+    });
+  });
+
+  describe("End-to-End Routing and Intra-Repo Facet Coalescing", () => {
+    it("worktree-only event via routeRepoChange runs only cmd_get_status and keeps in-flight branches/graph reads joinable", async () => {
+      vi.useFakeTimers();
+      configureSharedReads(SHARED_READ_DOMAIN_MAP);
+      try {
+        const calls: Record<string, number> = {};
+        const pendingReads: Array<{ cmd: string; resolve: (value: unknown) => void }> = [];
+        let holdBranchAndGraph = false;
+
+        const rawInvoke = (cmd: string, args?: Record<string, unknown>) => {
+          calls[cmd] = (calls[cmd] ?? 0) + 1;
+          const path = String(args?.repoPath ?? "");
+          if (holdBranchAndGraph && (cmd === "cmd_list_branches" || cmd === "cmd_get_commit_graph")) {
+            return new Promise((resolve) => {
+              pendingReads.push({ cmd, resolve });
+            });
+          }
+          switch (cmd) {
+            case "cmd_resolve_repo":
+              return Promise.resolve({ path, name: "e2e", is_bare: false, common_dir: `${path}/.git` });
+            case "cmd_get_status":
+              return Promise.resolve([]);
+            case "cmd_list_branches":
+              return Promise.resolve([]);
+            case "cmd_list_tags":
+              return Promise.resolve({ tags: [], truncated: false });
+            case "cmd_stash_list":
+              return Promise.resolve({ entries: [], truncated: false });
+            case "cmd_repo_operation":
+              return Promise.resolve(null);
+            case "cmd_last_fetch_at":
+              return Promise.resolve(null);
+            case "cmd_branch_stats":
+              return Promise.resolve({
+                compared_to: "main",
+                updates: [],
+                computed: 0,
+                cached: 0,
+                capped: false,
+                compute_failures: 0,
+              });
+            case "cmd_watch_repo":
+              return Promise.resolve(path);
+            default:
+              return Promise.resolve(undefined);
+          }
+        };
+
+        const invoke = withDeferralRetry(rawInvoke as never, {
+          random: () => 0,
+          whenShown: () => Promise.resolve(),
+        }) as InvokeFn;
+
+        const store = createRepoStore({
+          invoke,
+          storage: memoryStorage(),
+          caseInsensitive: true,
+          graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+          filter: {
+            subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+            setSearch: () => {},
+            selectBranch: () => {},
+            clear: () => {},
+          },
+          terminals: { countFor: () => 0, hostedFor: () => 0 },
+        });
+
+        const repoPath = "/repo/e2e";
+        await store.openRepo(repoPath);
+        await vi.advanceTimersByTimeAsync(300);
+
+        const statusBefore = calls.cmd_get_status ?? 0;
+        const tagsBefore = calls.cmd_list_tags ?? 0;
+        const stashBefore = calls.cmd_stash_list ?? 0;
+        const opsBefore = calls.cmd_repo_operation ?? 0;
+        const fetchBefore = calls.cmd_last_fetch_at ?? 0;
+
+        // Start in-flight branch and commit-graph reads before the worktree edit arrives.
+        holdBranchAndGraph = true;
+        const branchesFirst = invoke("cmd_list_branches", { repoPath });
+        const graphFirst = invoke("cmd_get_commit_graph", { repoPath, maxCommits: 50 });
+        const branchesBefore = calls.cmd_list_branches ?? 0;
+        const graphBefore = calls.cmd_get_commit_graph ?? 0;
+
+        // Route a worktree-only event through routeRepoChange exactly as App.svelte does.
+        const worktreeChange: RepoChange = {
+          kinds: ["worktree"],
+          paths: ["src/App.svelte"],
+          paths_truncated: false,
+        };
+        routeRepoChange(repoPath, worktreeChange, false, {
+          repoState: (repo, touched) => void store.handleRepoChanged(repo, touched),
+          metrics: () => {},
+          codeIndex: () => {},
+          docs: () => {},
+        });
+
+        // Concurrent callers for branches and commit graph must still join the in-flight reads!
+        const branchesSecond = invoke("cmd_list_branches", { repoPath });
+        const graphSecond = invoke("cmd_get_commit_graph", { repoPath, maxCommits: 50 });
+        expect(calls.cmd_list_branches).toBe(branchesBefore);
+        expect(calls.cmd_get_commit_graph).toBe(graphBefore);
+
+        // Advance past watcher debounce: only cmd_get_status should fire.
+        await vi.advanceTimersByTimeAsync(300);
+        expect((calls.cmd_get_status ?? 0) - statusBefore).toBe(1);
+        expect(calls.cmd_list_branches).toBe(branchesBefore);
+        expect(calls.cmd_list_tags ?? 0).toBe(tagsBefore);
+        expect(calls.cmd_stash_list ?? 0).toBe(stashBefore);
+        expect(calls.cmd_repo_operation ?? 0).toBe(opsBefore);
+        expect(calls.cmd_last_fetch_at ?? 0).toBe(fetchBefore);
+
+        // Settle the shared reads and verify both callers receive the same answers.
+        for (const p of pendingReads) {
+          p.resolve(p.cmd === "cmd_list_branches" ? ["b1"] : ["g1"]);
+        }
+        await expect(Promise.all([branchesFirst, branchesSecond])).resolves.toEqual([["b1"], ["b1"]]);
+        await expect(Promise.all([graphFirst, graphSecond])).resolves.toEqual([["g1"], ["g1"]]);
+      } finally {
+        configureSharedReads(new Set());
+      }
     });
   });
 });

@@ -1,7 +1,12 @@
 import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { configureSharedReads, invalidateSharedReads, withDeferralRetry } from "./invoke";
-import { SHARED_READ_COMMANDS } from "./sharedReads";
+import {
+  READ_DOMAINS,
+  SHARED_READ_COMMANDS,
+  SHARED_READ_DOMAIN_MAP,
+  SHARED_READ_DOMAINS,
+} from "./sharedReads";
 import { readCommandsSource } from "../../../scripts/commands-source";
 
 /** A backend that answers each call when the test says so. */
@@ -17,9 +22,9 @@ function backend() {
   return { raw, pending, invoke };
 }
 
-// The window's entry registers the list in production (src/main.ts); these
+// The window's entry registers the map in production (src/main.ts); these
 // tests register it themselves and put the empty default back afterwards.
-beforeAll(() => configureSharedReads(SHARED_READ_COMMANDS));
+beforeAll(() => configureSharedReads(SHARED_READ_DOMAIN_MAP));
 afterAll(() => configureSharedReads(new Set()));
 
 describe("a window that registers no list joins nothing", () => {
@@ -31,7 +36,7 @@ describe("a window that registers no list joins nothing", () => {
       void b.invoke("cmd_get_status", { repoPath: "/r" });
       expect(b.raw).toHaveBeenCalledTimes(2);
     } finally {
-      configureSharedReads(SHARED_READ_COMMANDS);
+      configureSharedReads(SHARED_READ_DOMAIN_MAP);
     }
     // The structure that keeps the status popover's ACL grant exact: the
     // literals live in sharedReads.ts, which only the main window's entry imports.
@@ -187,9 +192,123 @@ describe("a read is joined only within one generation", () => {
     void b.invoke("cmd_get_status", { repoPath: "/r" });
     expect(b.raw).toHaveBeenCalledTimes(2);
   });
+
+  it("domain-scoped invalidation breaks only affected domains in that repository", () => {
+    const b = backend();
+    void b.invoke("cmd_get_status", { repoPath: "/r/a" });
+    void b.invoke("cmd_list_branches", { repoPath: "/r/a" });
+    void b.invoke("cmd_list_tags", { repoPath: "/r/a" });
+    void b.invoke("cmd_get_commit_graph", { repoPath: "/r/a" });
+
+    invalidateSharedReads("/r/a", ["status"]);
+
+    // Status starts a fresh read, while branches/tags/graph still coalesce.
+    void b.invoke("cmd_get_status", { repoPath: "/r/a" });
+    void b.invoke("cmd_list_branches", { repoPath: "/r/a" });
+    void b.invoke("cmd_list_tags", { repoPath: "/r/a" });
+    void b.invoke("cmd_get_commit_graph", { repoPath: "/r/a" });
+    expect(b.raw).toHaveBeenCalledTimes(5);
+    expect(b.raw.mock.calls.map((c) => c[0])).toEqual([
+      "cmd_get_status",
+      "cmd_list_branches",
+      "cmd_list_tags",
+      "cmd_get_commit_graph",
+      "cmd_get_status",
+    ]);
+  });
+
+  it("refs invalidation breaks branches and graph while keeping status joinable", () => {
+    const b = backend();
+    void b.invoke("cmd_get_status", { repoPath: "/r/refs" });
+    void b.invoke("cmd_list_branches", { repoPath: "/r/refs" });
+    void b.invoke("cmd_get_commit_graph", { repoPath: "/r/refs" });
+
+    invalidateSharedReads("/r/refs", ["branches", "graph"]);
+
+    void b.invoke("cmd_get_status", { repoPath: "/r/refs" });
+    void b.invoke("cmd_list_branches", { repoPath: "/r/refs" });
+    void b.invoke("cmd_get_commit_graph", { repoPath: "/r/refs" });
+    expect(b.raw.mock.calls.map((c) => c[0])).toEqual([
+      "cmd_get_status",
+      "cmd_list_branches",
+      "cmd_get_commit_graph",
+      "cmd_list_branches",
+      "cmd_get_commit_graph",
+    ]);
+  });
+
+  it("repo-scoped invalidation and writes leave other repositories joinable", async () => {
+    const b = backend();
+    void b.invoke("cmd_get_status", { repoPath: "/r/a" });
+    void b.invoke("cmd_get_status", { repoPath: "/r/b" });
+
+    invalidateSharedReads("/r/a", ["status"]);
+    void b.invoke("cmd_get_status", { repoPath: "/r/b" });
+    expect(b.raw).toHaveBeenCalledTimes(2);
+
+    const write = b.invoke("cmd_commit", { repoPath: "/r/a", message: "m" });
+    void b.invoke("cmd_get_status", { repoPath: "/r/a" });
+    void b.invoke("cmd_get_status", { repoPath: "/r/b" });
+    expect(b.raw.mock.calls.map((c) => c[0])).toEqual([
+      "cmd_get_status",
+      "cmd_get_status",
+      "cmd_commit",
+      "cmd_get_status",
+    ]);
+    b.pending[2].answer("ok");
+    await write;
+  });
+
+  it("a write without repoPath invalidates all repositories globally", async () => {
+    const b = backend();
+    void b.invoke("cmd_get_status", { repoPath: "/r/a" });
+    void b.invoke("cmd_get_status", { repoPath: "/r/b" });
+
+    const write = b.invoke("cmd_global_write", {});
+    void b.invoke("cmd_get_status", { repoPath: "/r/a" });
+    void b.invoke("cmd_get_status", { repoPath: "/r/b" });
+    expect(b.raw).toHaveBeenCalledTimes(5);
+    b.pending[2].answer("ok");
+    await write;
+  });
+
+  it("normalizes repository paths when matching invalidations to in-flight reads", () => {
+    const b = backend();
+    void b.invoke("cmd_get_status", { repoPath: "/r/a" });
+    invalidateSharedReads("/r/x/../a/", ["status"]);
+    void b.invoke("cmd_get_status", { repoPath: "/r/a" });
+    expect(b.raw).toHaveBeenCalledTimes(2);
+  });
+
+  it("shared reads registered without a domain invalidate on any change to their repository", () => {
+    configureSharedReads(new Set(["cmd_get_status"]));
+    try {
+      const b = backend();
+      void b.invoke("cmd_get_status", { repoPath: "/r/a" });
+      void b.invoke("cmd_get_status", { repoPath: "/r/b" });
+
+      invalidateSharedReads("/r/a", ["graph"]);
+
+      void b.invoke("cmd_get_status", { repoPath: "/r/a" });
+      void b.invoke("cmd_get_status", { repoPath: "/r/b" });
+      expect(b.raw).toHaveBeenCalledTimes(3);
+    } finally {
+      configureSharedReads(SHARED_READ_DOMAIN_MAP);
+    }
+  });
 });
 
 describe("the shared-read allowlist", () => {
+  it("assigns a valid ReadDomain to every command in SHARED_READ_COMMANDS", () => {
+    const validDomains = new Set<string>(READ_DOMAINS);
+    expect([...SHARED_READ_COMMANDS].sort()).toEqual(Object.keys(SHARED_READ_DOMAINS).sort());
+    expect(SHARED_READ_DOMAIN_MAP.size).toBe(SHARED_READ_COMMANDS.size);
+    for (const cmd of SHARED_READ_COMMANDS) {
+      const domain = SHARED_READ_DOMAIN_MAP.get(cmd);
+      expect(domain, `${cmd} is missing a ReadDomain`).toBeDefined();
+      expect(validDomains.has(domain!), `${cmd} has invalid domain ${String(domain)}`).toBe(true);
+    }
+  });
   it("never joins a command that is not named in it", () => {
     const b = backend();
     for (const cmd of ["cmd_commit", "cmd_stage_file", "cmd_push", "cmd_stash_apply", "cmd_delete_branch", "cmd_write_file_content"]) {

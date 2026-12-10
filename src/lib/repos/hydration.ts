@@ -3,6 +3,7 @@ import { ipcErrorKind } from "../ipc/invoke";
 import type { InvokeFn } from "../stores/graphStore";
 import { describeError } from "../ui/copy/describeFailure";
 import type { RepoChange } from "./events";
+import { mergeFacets, planRepoChange, type HydrationFacet } from "./changeScope";
 import type { OperationState, RepoOperation } from "./operation";
 import type { createSessionBook } from "./sessionBook";
 import { parseStashList, type StashEntry } from "./stash";
@@ -55,32 +56,10 @@ export interface MetadataFacetPayload {
   fetchedAt: number | null;
 }
 
-export type HydrationFacet = "status" | "branches" | "metadata" | "all";
+export { mergeFacets, type HydrationFacet };
 
 export function facetForChange(change?: RepoChange | null): HydrationFacet {
-  if (!change || !change.kinds || change.kinds.length === 0) return "all";
-  const kinds = change.kinds;
-  const hasStatus = kinds.some(
-    (k) => k === "worktree" || k === "index" || k === "documents" || k === "ignore",
-  );
-  const hasBranches = kinds.some(
-    (k) => k === "refs" || k === "git_state" || k === "objects",
-  );
-  const hasMeta = kinds.some((k) => k === "config");
-
-  if (hasStatus && !hasBranches && !hasMeta) return "status";
-  if (hasBranches && !hasStatus && !hasMeta) return "branches";
-  if (hasMeta && !hasStatus && !hasBranches) return "metadata";
-  return "all";
-}
-
-export function mergeFacets(
-  existing: HydrationFacet | undefined,
-  incoming: HydrationFacet,
-): HydrationFacet {
-  if (!existing || existing === incoming) return incoming;
-  if (existing === "all" || incoming === "all") return "all";
-  return "all";
+  return planRepoChange(change).hydrationFacet;
 }
 
 /**

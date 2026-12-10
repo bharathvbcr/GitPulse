@@ -15,14 +15,14 @@ import { get } from "svelte/store";
 import { interfaceStore } from "./lib/stores/interfaceStore";
 import { repoStore } from "./lib/stores/repoStore";
 import { configureReadCancellation, configureSharedReads } from "./lib/ipc/invoke";
-import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./lib/ipc/sharedReads";
+import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_DOMAIN_MAP } from "./lib/ipc/sharedReads";
 import { registerBootListenersPromise } from "./lib/runtime/idleShedderWiring";
 
 applyPlatformClass();
 
 // Identical in-flight snapshot reads are joined in this window only; the
 // status popover's bundle never carries the list (see `configureSharedReads`).
-configureSharedReads(SHARED_READ_COMMANDS);
+configureSharedReads(SHARED_READ_DOMAIN_MAP);
 // Likewise the reads the backend can stop once their last caller has gone.
 configureReadCancellation(CANCELLABLE_READ_COMMANDS, cancelRead);
 

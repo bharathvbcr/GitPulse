@@ -7,6 +7,15 @@ import { MAX_DEFERRED_RETRIES, jitteredRetryDelayMs } from "../async/deferral";
 import { withDeadline } from "../async/deadline";
 import { whenDocumentShown } from "../runtime/foreground";
 import { activity, observeSettled } from "../diagnostics/activity";
+import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
+
+/**
+ * Facet domains used to scope shared-read coalescing generations.
+ * Re-exported by `sharedReads.ts`; defined here so `invoke.ts` never imports
+ * `sharedReads.ts` (keeping `cmd_*` literals out of the status popover bundle).
+ */
+export const READ_DOMAINS = ["status", "branches", "metadata", "graph"] as const;
+export type ReadDomain = (typeof READ_DOMAINS)[number];
 
 /**
  * What a command's error is, as far as the frontend acts on it. Mirrors
@@ -160,20 +169,40 @@ export type DeferralRetryOptions = {
 
 /**
  * The commands whose identical in-flight calls are answered with one
- * (`sharedReads.ts`). Empty until a window registers its set.
+ * (`sharedReads.ts`), optionally mapped to their {@link ReadDomain}.
+ * Empty until a window registers its set or map.
  *
  * Injected rather than imported: the list is a set of `cmd_*` literals, and
  * this module is reached by every window's bundle. The status popover's ACL
  * grant is derived from the commands its import graph names, so importing the
  * list here would credit the popover with nine commands it never calls (and
- * would have it grant them). Only the main window's entry registers the set,
+ * would have it grant them). Only the main window's entry registers the map,
  * which is also the only window that does snapshot reads worth joining.
  */
-let sharedReads: ReadonlySet<string> = new Set();
+let sharedReadDomains: ReadonlyMap<string, ReadDomain | undefined> = new Map();
 
-/** Registers the commands whose identical in-flight calls are joined. Replaces any earlier set. */
-export function configureSharedReads(commands: ReadonlySet<string>): void {
-  sharedReads = commands;
+function isReadonlyMap(
+  commands: ReadonlyMap<string, ReadDomain> | ReadonlySet<string>,
+): commands is ReadonlyMap<string, ReadDomain> {
+  return typeof (commands as ReadonlyMap<string, ReadDomain>).get === "function";
+}
+
+/**
+ * Registers the commands whose identical in-flight calls are joined. Replaces
+ * any earlier registration. A `ReadonlyMap` binds each command to its read
+ * domain; a `ReadonlySet` keeps callers compatible and marks each command's
+ * domain ambiguous (invalidating on any change to its repository).
+ */
+export function configureSharedReads(
+  commands: ReadonlyMap<string, ReadDomain> | ReadonlySet<string>,
+): void {
+  if (isReadonlyMap(commands)) {
+    sharedReadDomains = new Map(commands);
+  } else {
+    const next = new Map<string, ReadDomain | undefined>();
+    for (const cmd of commands) next.set(cmd, undefined);
+    sharedReadDomains = next;
+  }
 }
 
 /**
@@ -367,24 +396,80 @@ function carriesNamedArguments(rest: Rest): boolean {
 }
 
 /**
- * The join generation for identical in-flight reads (`sharedReads.ts`). A call
- * joins a running read only if both started in the same generation.
+ * Join generations for identical in-flight reads (`sharedReads.ts`). A call
+ * joins a running read only if both started under the same effective generation
+ * stamp: global, per-repository, and per-(repository, domain).
  *
  * Module-wide, not per `withDeferralRetry` instance: what ends a generation
  * (a write through any entry point, a watcher event) is a fact about the
  * repository, not about one wrapper.
  */
-let readGeneration = 0;
+let globalReadGeneration = 0;
+let anyInvalidationGeneration = 0;
+const repoReadGenerations = new Map<string, number>();
+const repoDomainReadGenerations = new Map<string, number>();
+const repoAnyDomainGenerations = new Map<string, number>();
+
+const pathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() };
+
+function repoPathKey(rawPath: string | undefined | null): string | null {
+  if (typeof rawPath !== "string" || rawPath.length === 0) return null;
+  const key = identityKey(rawPath, pathIdentityOptions);
+  return key.length > 0 ? key : null;
+}
+
+function extractRawRepoPath(args: InvokeArgs | undefined): string | null {
+  if (typeof args !== "object" || args === null || isBinary(args)) return null;
+  const desc = Object.getOwnPropertyDescriptor(args, "repoPath");
+  if (!desc || !("value" in desc)) return null;
+  return typeof desc.value === "string" && desc.value.length > 0 ? desc.value : null;
+}
+
+function readGenerationStamp(repoKey: string | null, domain: ReadDomain | undefined): string {
+  if (repoKey === null) {
+    return `${globalReadGeneration}:${anyInvalidationGeneration}`;
+  }
+  const repoGen = repoReadGenerations.get(repoKey) ?? 0;
+  if (domain === undefined) {
+    // Ambiguous-domain shared read: invalidate on any change to this repository
+    // rather than risking stale data.
+    const anyDomainGen = repoAnyDomainGenerations.get(repoKey) ?? 0;
+    return `${globalReadGeneration}:${repoGen}:${anyDomainGen}`;
+  }
+  const domainGen = repoDomainReadGenerations.get(`${repoKey}\0${domain}`) ?? 0;
+  return `${globalReadGeneration}:${repoGen}:${domainGen}`;
+}
 
 /**
- * Ends the current join generation: reads already running will not be joined
- * by a call made from now on. For the one place that learns the repository
- * changed outside this window's own commands (`repoStore.handleRepoChanged`,
- * where watcher events enter), called BEFORE the refresh is requested, so the
- * refresh reads after the change instead of riding a read that began before it.
+ * Ends the current join generation: reads already running in the affected scope
+ * will not be joined by a call made from now on.
+ *
+ * - Both `repoPath` and `domains`: bumps only those `(repoPath, domain)` counters.
+ * - Only `repoPath`: bumps that repository's generation (all domains for that repo).
+ * - Neither (or unnormalizable `repoPath`): bumps the global generation.
  */
-export function invalidateSharedReads(): void {
-  readGeneration += 1;
+export function invalidateSharedReads(
+  repoPath?: string,
+  domains?: readonly ReadDomain[],
+): void {
+  const repoKey = repoPathKey(repoPath);
+  if (repoKey === null) {
+    globalReadGeneration += 1;
+    anyInvalidationGeneration += 1;
+    return;
+  }
+  if (domains === undefined) {
+    repoReadGenerations.set(repoKey, (repoReadGenerations.get(repoKey) ?? 0) + 1);
+    anyInvalidationGeneration += 1;
+    return;
+  }
+  if (domains.length === 0) return;
+  for (const domain of new Set(domains)) {
+    const key = `${repoKey}\0${domain}`;
+    repoDomainReadGenerations.set(key, (repoDomainReadGenerations.get(key) ?? 0) + 1);
+  }
+  repoAnyDomainGenerations.set(repoKey, (repoAnyDomainGenerations.get(repoKey) ?? 0) + 1);
+  anyInvalidationGeneration += 1;
 }
 
 /**
@@ -461,7 +546,7 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
    */
   const retrying = new Map<string, { chain: Promise<unknown>; interests: Waiters }>();
   /** Allowlisted reads in flight, by command and canonical arguments; see `sharedReads.ts`. */
-  const sharing = new Map<string, { promise: Promise<unknown>; generation: number; interests: Waiters }>();
+  const sharing = new Map<string, { promise: Promise<unknown>; generation: string; interests: Waiters }>();
 
   /**
    * One call to `raw`, always as a promise. Tauri's own `invoke` returns one;
@@ -514,25 +599,28 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
     // promise is shared as it is: each caller's deadline or abort signal wraps
     // it in `bound`, so one caller giving up detaches that caller and leaves
     // the call running for the others.
-    if (sharedReads.has(cmd)) {
+    if (sharedReadDomains.has(cmd)) {
       if (rest.length <= 1 && !isBinary(rest[0])) {
         const key = lazyRetryKey(cmd, rest[0]);
         if (key !== null) {
+          const domain = sharedReadDomains.get(cmd);
+          const repoKey = repoPathKey(extractRawRepoPath(rest[0]));
+          const generation = readGenerationStamp(repoKey, domain);
           const live = sharing.get(key);
           // Only a call that started in the same generation: anything that
-          // may have changed the repository since (a write, an unknown
+          // may have changed this repository/domain since (a write, an unknown
           // command, a watcher event) makes the running read a pre-change
           // answer, which a caller asking now must not be handed.
           //
           // Not one that has been told to stop (`attach` refuses it): its
           // answer will be the cancellation, which a caller still waiting must
           // not receive.
-          if (live && live.generation === readGeneration && live.interests.attach(interest)) {
+          if (live && live.generation === generation && live.interests.attach(interest)) {
             return live.promise as Promise<T>;
           }
           const interests = openWaiters(cmd, rest, interest);
           const shared = dispatchOne<T>(cmd, rest, interests);
-          sharing.set(key, { promise: shared, generation: readGeneration, interests });
+          sharing.set(key, { promise: shared, generation, interests });
           const clear = () => {
             if (sharing.get(key)?.promise === shared) sharing.delete(key);
           };
@@ -543,12 +631,13 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
       return dispatchOne<T>(cmd, rest, openWaiters(cmd, rest, interest));
     }
     // Not a named read: it may change what a read would answer, so it ends
-    // the generation twice, when it is sent and when it settles. A read that
-    // started before either is never joined by one that starts after.
-    readGeneration += 1;
+    // all domains for its repository (or globally when no repoPath is present)
+    // twice, when it is sent and when it settles.
+    const writeRepoPath = extractRawRepoPath(rest[0]);
+    invalidateSharedReads(writeRepoPath ?? undefined);
     const call = dispatchOne<T>(cmd, rest, openWaiters(cmd, rest, interest));
     const settled = () => {
-      readGeneration += 1;
+      invalidateSharedReads(writeRepoPath ?? undefined);
     };
     call.then(settled, settled);
     return call;
