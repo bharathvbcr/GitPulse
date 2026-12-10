@@ -44,6 +44,107 @@
             views += 1;
             if (args.number === 10 && failView10) { failView10 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
             return detail(args.number);
+          case "cmd_github_pr_feedback":
+            return {
+              number: args.number,
+              review_threads: [
+                {
+                  id: "PRRT_1",
+                  path: "src/search.ts",
+                  line: 2,
+                  original_line: 2,
+                  start_line: 2,
+                  original_start_line: 2,
+                  diff_side: "RIGHT",
+                  is_resolved: false,
+                  is_outdated: false,
+                  comments_truncated: false,
+                  comments: [
+                    {
+                      id: "PRRC_1",
+                      author: "grace",
+                      body: "Guard empty query before scanning index.",
+                      diff_hunk: "@@ -1,3 +1,4 @@\n+export function search(q: string) {",
+                      created_at: "2026-12-01T10:00:00Z",
+                      url: `https://github.com/acme/gitpulse/pull/${args.number}#discussion_r1`,
+                    },
+                  ],
+                },
+                {
+                  id: "PRRT_2",
+                  path: "src/search.ts",
+                  line: 1,
+                  original_line: 1,
+                  start_line: 1,
+                  original_start_line: 1,
+                  diff_side: "RIGHT",
+                  is_resolved: true,
+                  is_outdated: false,
+                  comments_truncated: false,
+                  comments: [
+                    {
+                      id: "PRRC_2",
+                      author: "linus",
+                      body: "Resolved naming nit.",
+                      diff_hunk: "@@ -1,3 +1,4 @@\n // search",
+                      created_at: "2026-12-01T09:00:00Z",
+                      url: `https://github.com/acme/gitpulse/pull/${args.number}#discussion_r2`,
+                    },
+                  ],
+                },
+                {
+                  id: "PRRT_3",
+                  path: "src/legacy.ts",
+                  line: null,
+                  original_line: 18,
+                  start_line: null,
+                  original_start_line: null,
+                  diff_side: "LEFT",
+                  is_resolved: false,
+                  is_outdated: true,
+                  comments_truncated: false,
+                  comments: [
+                    {
+                      id: "PRRC_3",
+                      author: "ada",
+                      body: "Outdated thread from an earlier push.",
+                      diff_hunk: "@@ -16,4 +16,1 @@\n-legacySearch();",
+                      created_at: "2026-12-01T08:00:00Z",
+                      url: `https://github.com/acme/gitpulse/pull/${args.number}#discussion_r3`,
+                    },
+                  ],
+                },
+              ],
+              threads_truncated: false,
+              comments: [],
+              comments_truncated: false,
+              reviews: [],
+              reviews_truncated: false,
+              checks: [
+                { name: "cargo test", status: "COMPLETED", conclusion: "SUCCESS", details_url: "https://github.com/acme/gitpulse/runs/1", app_name: "GitHub Actions" },
+                { name: "vitest", status: "COMPLETED", conclusion: "FAILURE", details_url: "https://github.com/acme/gitpulse/runs/2", app_name: "GitHub Actions" },
+              ],
+              checks_truncated: false,
+              redacted_secrets: 0,
+              partial_data_notice: null,
+            };
+          case "cmd_github_pr_diff":
+            return {
+              number: args.number,
+              patch: [
+                "diff --git a/src/search.ts b/src/search.ts",
+                "index 1111111..2222222 100644",
+                "--- a/src/search.ts",
+                "+++ b/src/search.ts",
+                "@@ -1,3 +1,4 @@",
+                " // search",
+                "+export function search(q: string) {",
+                "+  return q.trim();",
+                " }",
+              ].join("\n"),
+              truncated: false,
+              total_bytes: 180,
+            };
           case "cmd_github_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);

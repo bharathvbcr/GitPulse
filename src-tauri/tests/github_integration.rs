@@ -271,3 +271,224 @@ fn a_credential_in_real_remote_output_never_reaches_the_parsed_ref() {
     let picked = pick_github_remote(mixed).expect("a github remote");
     assert!(!picked.html_url().contains("SECRETTOKEN"));
 }
+
+#[test]
+fn pr_feedback_graphql_parses_redacts_and_degrades_for_ghes() {
+    use waylode_lib::github::gh_graphql_args_with_vars;
+    use waylode_lib::github::pr_feedback::{
+        execute_pr_feedback_fetch, MAX_PR_FEEDBACK_THREAD_PAGES,
+    };
+
+    let ghes = GitHubRepoRef {
+        host: "git.corp.example".to_string(),
+        owner: "acme".to_string(),
+        name: "waylode".to_string(),
+    };
+    let args = gh_graphql_args_with_vars(&ghes, "query {}", &[("after", "CUR_1")]);
+    assert!(!args.iter().any(|a| a == "-F"), "must never use -F");
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--hostname", "git.corp.example"]));
+    assert!(args.contains(&"after=CUR_1".to_string()));
+
+    // 1. Full response + secret redaction on remote comment body and diffHunk
+    let fake_token = format!("ghp_{}", "a".repeat(36));
+    let payload = serde_json::json!({
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "reviewThreads": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [
+                            {
+                                "id": "PRRT_1",
+                                "path": "src/auth.ts",
+                                "line": 42,
+                                "originalLine": 42,
+                                "startLine": 40,
+                                "originalStartLine": 40,
+                                "diffSide": "RIGHT",
+                                "isResolved": false,
+                                "isOutdated": false,
+                                "comments": {
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [
+                                        {
+                                            "id": "PRRC_1",
+                                            "body": format!("Remove leaked {fake_token}"),
+                                            "diffHunk": format!("@@ -39,3 +40,3 @@\n+const k = \"{fake_token}\";"),
+                                            "createdAt": "2026-12-01T10:00:00Z",
+                                            "url": "https://github.com/acme/waylode/pull/7#discussion_r1",
+                                            "author": { "login": "alice" }
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                    "reviews": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                    "commits": {
+                        "nodes": [
+                            {
+                                "commit": {
+                                    "statusCheckRollup": {
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [
+                                                {
+                                                    "__typename": "CheckRun",
+                                                    "name": "cargo test",
+                                                    "status": "COMPLETED",
+                                                    "conclusion": "FAILURE",
+                                                    "detailsUrl": "https://github.com/acme/waylode/runs/1",
+                                                    "checkSuite": { "app": { "name": "GitHub Actions" } }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let fb = execute_pr_feedback_fetch(7, |_q, _v| Ok(payload.clone())).unwrap();
+    assert_eq!(fb.review_threads.len(), 1);
+    assert!(fb.redacted_secrets >= 2);
+    assert!(!fb.review_threads[0].comments[0].body.contains(&fake_token));
+    assert!(!fb.review_threads[0].comments[0]
+        .diff_hunk
+        .contains(&fake_token));
+    assert_eq!(fb.checks.len(), 1);
+    assert_eq!(fb.checks[0].name, "cargo test");
+
+    // 2. Older GHES missing-field error degrades gracefully with partial_data_notice
+    let mut calls = 0usize;
+    let degraded = execute_pr_feedback_fetch(12, |query, _vars| {
+        calls += 1;
+        if calls == 1 {
+            return Ok(serde_json::json!({
+                "data": null,
+                "errors": [{ "message": "Field 'isOutdated' doesn't exist on type 'PullRequestReviewThread'" }]
+            })
+            .to_string());
+        }
+        assert!(!query.contains("isOutdated"));
+        Ok(serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": []
+                        },
+                        "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                        "reviews": { "pageInfo": { "hasNextPage": false }, "nodes": [] }
+                    }
+                }
+            }
+        })
+        .to_string())
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert!(degraded
+        .partial_data_notice
+        .as_deref()
+        .unwrap_or("")
+        .contains("isOutdated"));
+
+    // 3. Pagination cap enforces MAX_PR_FEEDBACK_THREAD_PAGES
+    let mut page_calls = 0usize;
+    let capped = execute_pr_feedback_fetch(99, |_q, _v| {
+        page_calls += 1;
+        Ok(serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": format!("C{page_calls}") },
+                            "nodes": []
+                        },
+                        "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                        "reviews": { "pageInfo": { "hasNextPage": false }, "nodes": [] }
+                    }
+                }
+            }
+        })
+        .to_string())
+    })
+    .unwrap();
+    assert_eq!(page_calls, MAX_PR_FEEDBACK_THREAD_PAGES);
+    assert!(capped.threads_truncated);
+}
+
+#[test]
+fn run_diagnostics_argv_jobs_parsing_and_framed_log_redaction() {
+    use waylode_lib::github::actions::{parse_run_jobs, run_failed_log_argv, run_jobs_argv};
+    use waylode_lib::github::ci_watch_playbook::{
+        extract_framed_log_snippet, MAX_CI_LOG_SNIPPET_BYTES, UNTRUSTED_CI_LOG_BEGIN,
+        UNTRUSTED_CI_LOG_END,
+    };
+
+    let r = remote();
+    assert_eq!(
+        run_jobs_argv(&r, 42).unwrap(),
+        vec![
+            "gh",
+            "run",
+            "view",
+            "42",
+            "--json",
+            "jobs",
+            "--repo",
+            "bharathvbcr/GitPulse"
+        ]
+    );
+    assert_eq!(
+        run_failed_log_argv(&r, 42).unwrap(),
+        vec![
+            "gh",
+            "run",
+            "view",
+            "42",
+            "--log-failed",
+            "--repo",
+            "bharathvbcr/GitPulse"
+        ]
+    );
+    assert!(run_jobs_argv(&r, 0).is_err());
+
+    let jobs_json = serde_json::json!({
+        "jobs": [
+            {
+                "name": "test-rust",
+                "status": "completed",
+                "conclusion": "failure",
+                "url": "https://github.com/bharathvbcr/GitPulse/actions/runs/42/job/1",
+                "steps": [
+                    { "name": "cargo test", "conclusion": "failure" }
+                ]
+            }
+        ]
+    });
+    let (jobs, truncated, failed_count) =
+        parse_run_jobs(&serde_json::to_vec(&jobs_json).unwrap()).unwrap();
+    assert!(!truncated);
+    assert_eq!(failed_count, 1);
+    assert_eq!(jobs[0].failed_steps, vec!["cargo test"]);
+
+    let fake_token = format!("ghp_{}", "c".repeat(36));
+    let snippet = extract_framed_log_snippet(
+        &format!("error: failed using {fake_token}\nexit code 1"),
+        MAX_CI_LOG_SNIPPET_BYTES,
+    );
+    assert!(snippet.redacted_secrets >= 1);
+    assert!(!snippet.framed_text.contains(&fake_token));
+    assert!(snippet.framed_text.starts_with(UNTRUSTED_CI_LOG_BEGIN));
+    assert!(snippet.framed_text.ends_with(UNTRUSTED_CI_LOG_END));
+}
