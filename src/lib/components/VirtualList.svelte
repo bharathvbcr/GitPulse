@@ -5,13 +5,6 @@
     computeWindow,
     ensureNonEmptyWindow,
   } from "../dom/virtualWindow";
-  import {
-    buildRowOffsets,
-    clampScrollTopToOffsets,
-    rowTop,
-    totalRowHeight,
-    windowFromOffsets,
-  } from "../sidebar/rowWindow";
   import { observeResize } from "../dom/observeResize";
   import ScrollCue from "./ScrollCue.svelte";
 
@@ -22,11 +15,15 @@
     /** Fixed row height in px; rows must not wrap while virtualizing. */
     rowHeight?: number;
     /**
-     * Optional per-row heights for variable-height lists (e.g. mixed headers
-     * and multi-line branch rows). When provided, windowing uses prefix-sum
-     * offsets instead of `index * rowHeight`.
+     * Optional custom window calculator for callers with variable row heights
+     * (e.g. `AccessibleTree` using `sidebar/rowWindow.ts`). Keeps `VirtualList`
+     * decoupled from variable-height offset math while sharing the scroller.
      */
-    rowHeights?: readonly number[];
+    customWindow?: (
+      scrollTop: number,
+      viewportHeight: number,
+      overscan: number,
+    ) => { start: number; end: number; spacerHeight: number; translateY: number };
     /**
      * Set false to lay every row out in normal flow instead of windowing.
      *
@@ -96,7 +93,7 @@
     items,
     itemCount,
     rowHeight = 24,
-    rowHeights,
+    customWindow,
     virtualize = true,
     overscan = 8,
     contentWidth = false,
@@ -118,7 +115,6 @@
   let viewportHeight = $state(0);
 
   let total = $derived(itemCount ?? items?.length ?? 0);
-  let offsets = $derived(rowHeights ? buildRowOffsets(rowHeights) : null);
   // Render from the clamped anchor: when the list shrinks under a deep
   // scroll (whitespace collapse, file switch), the raw bindable sits past
   // the content for a frame until the browser's async clamp round-trips.
@@ -127,23 +123,19 @@
   // edge where the clamped cap rounds past the last row. The spacer below
   // stays at total * rowHeight, so the scrollbar keeps telling the truth and
   // the 0.5px sync guard lets the bindable converge on its own.
-  let effectiveScrollTop = $derived(
-    offsets
-      ? clampScrollTopToOffsets(scrollTop, offsets, viewportHeight)
-      : clampScrollTop(scrollTop, total, rowHeight, viewportHeight)
-  );
+  let effectiveScrollTop = $derived(clampScrollTop(scrollTop, total, rowHeight, viewportHeight));
+  let custom = $derived(customWindow?.(scrollTop, viewportHeight, overscan) ?? null);
   let win = $derived(
-    offsets
-      ? windowFromOffsets(effectiveScrollTop, viewportHeight, offsets, overscan)
-      : ensureNonEmptyWindow(
-          computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
-          total,
-          rowHeight,
-          viewportHeight
-        )
+    custom ??
+      ensureNonEmptyWindow(
+        computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
+        total,
+        rowHeight,
+        viewportHeight
+      )
   );
-  let spacerHeight = $derived(offsets ? totalRowHeight(offsets) : total * rowHeight);
-  let translateY = $derived(offsets ? rowTop(offsets, win.start) : win.start * rowHeight);
+  let spacerHeight = $derived(custom ? custom.spacerHeight : total * rowHeight);
+  let translateY = $derived(custom ? custom.translateY : win.start * rowHeight);
 
   let keyedRows = $derived(
     key && items
@@ -177,36 +169,6 @@
   });
 </script>
 
-{#snippet body()}
-  {#if virtualize}
-    <div style="height: {spacerHeight}px; position: relative;">
-      <div
-        class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
-        style="transform: translate3d(0, {translateY}px, 0);"
-      >
-        {#if key && keyedRows}
-          {#each keyedRows as r (key(r.item, r.index))}
-            {@render row(r.item, r.index)}
-          {/each}
-        {:else}
-          {#each { length: win.end - win.start } as _, i}
-            {@render row(items?.[win.start + i], win.start + i)}
-          {/each}
-        {/if}
-      </div>
-    </div>
-  {:else}
-    <!-- Normal flow: each row takes the height its content needs, and the
-         browser does the layout. Scroll binding still works, so split panes
-         stay in lockstep. -->
-    <div class={contentWidth ? "w-max min-w-full" : "contents"}>
-      {#each { length: total } as _, i}
-        {@render row(items?.[i], i)}
-      {/each}
-    </div>
-  {/if}
-{/snippet}
-
 {#snippet scrollerBox(extraClass: string)}
   <!-- Justified: when scrollerRole is a composite role (e.g. tree), the scroller
        is focusable and handles keyboard navigation while ScrollCue stays outside it. -->
@@ -222,7 +184,33 @@
     onscroll={handleScroll}
     class="overflow-auto gp-scroll {extraClass} {scrollerClass}"
   >
-    {@render body()}
+    {#if virtualize}
+      <div style="height: {spacerHeight}px; position: relative;">
+        <div
+          class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
+          style="transform: translate3d(0, {translateY}px, 0);"
+        >
+          {#if key && keyedRows}
+            {#each keyedRows as r (key(r.item, r.index))}
+              {@render row(r.item, r.index)}
+            {/each}
+          {:else}
+            {#each { length: win.end - win.start } as _, i}
+              {@render row(items?.[win.start + i], win.start + i)}
+            {/each}
+          {/if}
+        </div>
+      </div>
+    {:else}
+      <!-- Normal flow: each row takes the height its content needs, and the
+           browser does the layout. Scroll binding still works, so split panes
+           stay in lockstep. -->
+      <div class={contentWidth ? "w-max min-w-full" : "contents"}>
+        {#each { length: total } as _, i}
+          {@render row(items?.[i], i)}
+        {/each}
+      </div>
+    {/if}
   </div>
 {/snippet}
 

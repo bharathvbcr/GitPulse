@@ -1267,13 +1267,13 @@
     ) ?? null,
   );
   const activeRepoTab = $derived.by(() => {
-    const active = $repoStore.openTabs.find((tab) => tab.isActive) ?? null;
-    if (!active) return null;
-    if (activeFoldedStack?.current.id === active.id) return active;
-    const isVisible = tabLayout.visibleItems.some(
-      (item) => item.kind === "tab" && item.tab.id === active.id,
+    if (activeFoldedStack && activeFoldedStack.current.isActive) {
+      return activeFoldedStack.current;
+    }
+    const visibleItem = tabLayout.visibleItems.find(
+      (item): item is TabItem => item.kind === "tab" && item.tab.isActive,
     );
-    return isVisible ? active : null;
+    return visibleItem?.tab ?? null;
   });
   const surfaceAction = (id: "fleet" | "agents" | "tasks", label: string, onclose: () => void) => ({
     id,

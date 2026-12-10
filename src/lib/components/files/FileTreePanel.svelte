@@ -1902,6 +1902,9 @@
       {@const status = r.kind === "file" ? statusMap.get(r.path) : null}
       {@const changeKind = classifyFileChange(status)}
       {@const dirtyCount = r.kind === "dir" ? (dirtyDirs.get(r.path) ?? 0) : 0}
+      <!-- Justified: role="treeitem" and keyboard/focus semantics are spread
+           dynamically via treeItemAttrs from AccessibleTree, which Svelte's
+           static a11y analyzer cannot resolve at compile time. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         {...treeItemAttrs}

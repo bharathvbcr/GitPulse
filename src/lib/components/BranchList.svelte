@@ -1252,8 +1252,9 @@
   </button>
 {/snippet}
 
-<!-- Outer panel container: toolbar, merge button, filter input, and quick
-     filter chips sit outside AccessibleTree's tree viewport. -->
+<!-- Justified: outer panel container intercepts Escape to clear search/menu
+     while toolbar, merge button, filter input, and quick filter chips sit
+     outside AccessibleTree's tree viewport. -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="flex flex-col h-full focus:outline-hidden"

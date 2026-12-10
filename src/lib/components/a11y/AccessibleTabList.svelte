@@ -70,8 +70,6 @@
     ...restProps
   }: Props = $props();
 
-  let cueTarget = $derived(scrollCueTarget ?? tablistEl);
-
   function handleKeydown(event: KeyboardEvent) {
     onKeydown?.(event);
     if (event.defaultPrevented || manualRoving) return;
@@ -105,7 +103,7 @@
     {@render tabs()}
   </div>
   {#if scrollCue}
-    <ScrollCue target={cueTarget} axis="x" diffuse={scrollCueDiffuse} />
+    <ScrollCue target={scrollCueTarget ?? tablistEl} axis="x" diffuse={scrollCueDiffuse} />
   {/if}
   {#if actions}
     <div class="flex shrink-0 items-center gap-1 {actionsClass}" data-tablist-actions>

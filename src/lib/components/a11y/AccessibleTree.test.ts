@@ -133,8 +133,48 @@ describe("AccessibleTree", () => {
   it("keeps ScrollCue as a sibling outside VirtualList's scroller role=tree", () => {
     const scrollerRoleIdx = virtualListSource.indexOf("role={scrollerRole}");
     const scrollerCloseIdx = virtualListSource.indexOf("</div>", scrollerRoleIdx);
-    const scrollCueIdx = virtualListSource.indexOf("<ScrollCue target={scroller}");
+    const scrollCueIdx = virtualListSource.indexOf("<ScrollCue target={scrollerEl}");
     expect(scrollerRoleIdx).toBeGreaterThan(-1);
     expect(scrollCueIdx).toBeGreaterThan(scrollerCloseIdx);
+  });
+
+  it("renders variable-height trees with rowHeights and aria-activedescendant", () => {
+    const items: SampleNode[] = [
+      { id: "hdr", label: "Local", level: 1, expanded: true },
+      { id: "br", label: "main", level: 2 },
+    ];
+    const row = createRawSnippet<[SampleNode, number, Record<string, unknown>]>(
+      (getItem, _getIndex, getAttrs) => ({
+        render: () => {
+          const item = getItem();
+          const attrs = getAttrs();
+          return `<div id="${String(attrs.id)}" role="${String(attrs.role)}" aria-level="${String(attrs["aria-level"])}">${item.label}</div>`;
+        },
+      }),
+    );
+
+    const { body } = render(AccessibleTree<SampleNode>, {
+      props: {
+        items,
+        ariaLabel: "Branches",
+        activeItemId: "br",
+        rowHeights: [30, 62],
+        scrollCue: true,
+        itemMeta: (item, index) => ({
+          id: item.id,
+          level: item.level,
+          setSize: items.length,
+          posInSet: index + 1,
+          selected: item.id === "br",
+          expanded: item.expanded,
+        }),
+        row,
+      },
+    });
+
+    expect(body).toContain('role="tree"');
+    expect(body).toContain('aria-label="Branches"');
+    expect(body).toContain('aria-activedescendant="br"');
+    expect(body).toContain("height: 92px;");
   });
 });

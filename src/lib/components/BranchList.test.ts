@@ -317,28 +317,28 @@ describe("BranchList pin persistence via branches/pins", () => {
 });
 
 describe("BranchList virtual window tail guarantee", () => {
-  const virtualListSource = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "VirtualList.svelte"),
+  const accessibleTreeSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "a11y/AccessibleTree.svelte"),
     "utf8",
   );
 
   it("clamps the anchor before computing the window, using live geometry", () => {
-    // BranchList delegates variable-height virtual windowing to AccessibleTree
-    // and VirtualList, passing rowHeights and BRANCH_OVERSCAN.
+    // BranchList delegates variable-height virtual windowing to AccessibleTree,
+    // passing rowHeights and BRANCH_OVERSCAN.
     expect(source).toContain("<AccessibleTree");
     expect(source).toContain("{rowHeights}");
     expect(source).toContain("overscan={BRANCH_OVERSCAN}");
-    expect(virtualListSource).toContain("windowFromOffsets(");
-    expect(virtualListSource).toContain("clampScrollTopToOffsets(scrollTop, offsets, viewportHeight)");
+    expect(accessibleTreeSource).toContain("windowFromOffsets(");
+    expect(accessibleTreeSource).toContain("clampScrollTopToOffsets(scrollTop, offsets, viewportHeight)");
   });
 
   it("answers every scroll-position question from the one offsets array", () => {
     // Rows are no longer all one height, so `index * height` is wrong
     // everywhere. BranchList computes rowOffsets for reveal/center scrolling
-    // and delegates windowing to VirtualList's rowHeights prefix-sum path.
+    // and delegates windowing to AccessibleTree's rowHeights prefix-sum path.
     expect(source).toContain("let rowOffsets = $derived(buildRowOffsets(rowHeights));");
-    expect(virtualListSource).toContain("totalRowHeight(offsets)");
-    expect(virtualListSource).toContain("rowTop(offsets, win.start)");
+    expect(accessibleTreeSource).toContain("totalRowHeight(offsets)");
+    expect(accessibleTreeSource).toContain("rowTop(offsets, win.start)");
     expect(source).toContain("scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX)");
     expect(source).toContain("scrollOffsetToCenter(rowOffsets, idx, containerEl.clientHeight)");
     // No surviving uniform-height arithmetic.

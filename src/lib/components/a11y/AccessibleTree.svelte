@@ -14,6 +14,13 @@
    *   keyboard navigation, and focus.
    */
   import type { Snippet } from "svelte";
+  import {
+    buildRowOffsets,
+    clampScrollTopToOffsets,
+    rowTop,
+    totalRowHeight,
+    windowFromOffsets,
+  } from "../../sidebar/rowWindow";
   import VirtualList from "../VirtualList.svelte";
 
   export interface TreeItemMeta {
@@ -114,6 +121,45 @@
     onkeydown,
     onfocus,
   }: Props = $props();
+
+  let offsets = $derived(rowHeights ? buildRowOffsets(rowHeights) : null);
+  let customWindow = $derived(
+    offsets
+      ? (scrollTop: number, viewportHeight: number, overscan: number) => {
+          const clamped = clampScrollTopToOffsets(scrollTop, offsets, viewportHeight);
+          const win = windowFromOffsets(clamped, viewportHeight, offsets, overscan);
+          return {
+            start: win.start,
+            end: win.end,
+            spacerHeight: totalRowHeight(offsets),
+            translateY: rowTop(offsets, win.start),
+          };
+        }
+      : undefined,
+  );
+  function treeAttrs(item: T, index: number) {
+    const meta = itemMeta(item, index);
+    return {
+      id: meta.id,
+      role: "treeitem" as const,
+      tabindex: -1 as const,
+      "aria-level": meta.level,
+      "aria-setsize": meta.setSize,
+      "aria-posinset": meta.posInSet,
+      "aria-selected": meta.selected,
+      "aria-expanded": meta.expanded,
+    };
+  }
+
+  let stateSlot = $derived(
+    isLoading && loading
+      ? loading
+      : isError && error
+        ? error
+        : items.length === 0 && empty
+          ? empty
+          : null,
+  );
 </script>
 
 <div class="flex flex-col min-h-0 {className}">
@@ -121,23 +167,15 @@
     {@render header()}
   {/if}
 
-  {#if isLoading && loading}
+  {#if stateSlot}
     <div class="min-h-0 flex-1 {viewportClass}">
-      {@render loading()}
-    </div>
-  {:else if isError && error}
-    <div class="min-h-0 flex-1 {viewportClass}">
-      {@render error()}
-    </div>
-  {:else if items.length === 0 && empty}
-    <div class="min-h-0 flex-1 {viewportClass}">
-      {@render empty()}
+      {@render stateSlot()}
     </div>
   {:else}
     <VirtualList
       {items}
       {rowHeight}
-      {rowHeights}
+      {customWindow}
       {overscan}
       {contentWidth}
       {key}
@@ -155,17 +193,7 @@
     >
       {#snippet row(item, index)}
         {#if item !== undefined}
-          {@const meta = itemMeta(item, index)}
-          {@render renderRow(item, index, {
-            id: meta.id,
-            role: "treeitem",
-            tabindex: -1,
-            "aria-level": meta.level,
-            "aria-setsize": meta.setSize,
-            "aria-posinset": meta.posInSet,
-            "aria-selected": meta.selected,
-            "aria-expanded": meta.expanded,
-          })}
+          {@render renderRow(item, index, treeAttrs(item, index))}
         {/if}
       {/snippet}
     </VirtualList>
