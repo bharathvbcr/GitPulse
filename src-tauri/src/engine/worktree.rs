@@ -8,14 +8,14 @@
 //! write.
 
 use crate::engine::git_cli::{
-    git_text, git_text_with_timeout, resolve_git_common_dir, resolve_git_dir, validate_repo,
-    validate_repo_git_safe,
+    git_captured, git_text, git_text_with_timeout, resolve_git_common_dir, resolve_git_dir,
+    validate_repo, validate_repo_git_safe,
 };
 use crate::engine::git_writer::is_full_oid;
 use crate::engine::git_writer::validate_oid_or_revision;
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::git_writer::{GitWriter, MergeMode, SquashFailure};
-use crate::engine::process::plain_path_text;
+use crate::engine::process::{plain_path_text, ProcessObserver};
 use crate::ipc_error::CommandError;
 use crate::lru_map::LruMap;
 use serde::{Deserialize, Serialize};
@@ -8731,6 +8731,31 @@ pub fn check_branch_locked_in(repo: &Path, branch: &str) -> Result<Option<String
     Ok(None)
 }
 
+/// Reserved ref prefix under which safety branch backup refs are persisted.
+pub const BACKUP_REF_PREFIX: &str = "refs/gitpulse/backups/";
+/// Default backup ref retention window: 7 days (168 hours).
+pub const BACKUP_REF_TTL_SECS: u64 = 7 * 24 * 3600;
+/// Default maximum retained backup refs per repository (newest kept).
+pub const BACKUP_REF_MAX_PER_REPO: usize = 50;
+
+/// Summary of a dry-run preview or CAS-safe sweep of `refs/gitpulse/backups/*`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupRefSweepReport {
+    pub deleted_expired: usize,
+    pub deleted_excess: usize,
+    pub kept: usize,
+    pub skipped: usize,
+    pub cas_conflicts: usize,
+    pub already_gone: usize,
+}
+
+impl BackupRefSweepReport {
+    /// Total backup refs reclaimed (or eligible to reclaim in a dry-run preview).
+    pub fn total_reclaimable(&self) -> usize {
+        self.deleted_expired.saturating_add(self.deleted_excess)
+    }
+}
+
 /// Creates a safety backup ref (`refs/gitpulse/backups/<branch>-<ts>`) pointing at
 /// `commit_oid` before a destructive branch deletion (`git branch -D`).
 pub fn create_branch_backup_ref(
@@ -8758,10 +8783,348 @@ pub fn create_branch_backup_ref(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let backup_ref = format!("refs/gitpulse/backups/{label}-{ts}");
+    let backup_ref = format!("{BACKUP_REF_PREFIX}{label}-{ts}");
     validate_ref_name(&backup_ref)?;
     git_text(repo, &["update-ref", &backup_ref, commit_oid])?;
     Ok(backup_ref)
+}
+
+/// Sweeps (or previews when `dry_run` is true) expired and over-cap safety backup
+/// refs strictly under `refs/gitpulse/backups/` using current wall-clock time.
+pub fn prune_branch_backup_refs(
+    repo: &Path,
+    ttl: Duration,
+    max_per_repo: usize,
+    dry_run: bool,
+) -> Result<BackupRefSweepReport, CommandError> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs() as i64;
+    prune_branch_backup_refs_at(repo, ttl, max_per_repo, now_unix, dry_run)
+}
+
+/// Sweeps (or previews when `dry_run` is true) expired and over-cap safety backup
+/// refs strictly under `refs/gitpulse/backups/` at explicit `now_unix`.
+pub fn prune_branch_backup_refs_at(
+    repo: &Path,
+    ttl: Duration,
+    max_per_repo: usize,
+    now_unix: i64,
+    dry_run: bool,
+) -> Result<BackupRefSweepReport, CommandError> {
+    prune_branch_backup_refs_with_hook(
+        repo,
+        ttl,
+        max_per_repo,
+        now_unix,
+        dry_run,
+        None,
+        None,
+        |_, _| {},
+    )
+}
+
+/// Sweeps (or previews when `dry_run` is true) expired and over-cap safety backup
+/// refs strictly under `refs/gitpulse/backups/`, respecting optional cancellation
+/// and wall-clock deadline and invoking `before_delete` right before each CAS delete.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prune_branch_backup_refs_with_hook(
+    repo: &Path,
+    ttl: Duration,
+    max_per_repo: usize,
+    now_unix: i64,
+    dry_run: bool,
+    cancel: Option<&dyn ProcessObserver>,
+    deadline: Option<Instant>,
+    mut before_delete: impl FnMut(&str, &str),
+) -> Result<BackupRefSweepReport, CommandError> {
+    if cancel.is_some_and(ProcessObserver::cancelled) {
+        return Err("Cleanup cancelled".into());
+    }
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Ok(BackupRefSweepReport::default());
+    }
+
+    let raw = git_text(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)%00%(committerdate:unix)",
+            BACKUP_REF_PREFIX,
+        ],
+    )?;
+
+    struct Candidate {
+        ref_name: String,
+        oid: String,
+        created_unix: i64,
+    }
+
+    let mut report = BackupRefSweepReport::default();
+    let mut expired_candidates: Vec<Candidate> = Vec::new();
+    let mut survivors: Vec<Candidate> = Vec::new();
+    let ttl_secs = ttl.as_secs();
+
+    for line in raw.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\0');
+        let ref_name = parts.next().unwrap_or_default();
+        let oid = parts.next().unwrap_or_default().trim();
+        let obj_type = parts.next().unwrap_or_default().trim();
+        let symref = parts.next().unwrap_or_default().trim();
+        let committer_unix = parts.next().unwrap_or_default().trim().parse::<i64>().ok();
+
+        if !symref.is_empty()
+            || obj_type != "commit"
+            || !is_valid_backup_ref(ref_name)
+            || !is_full_oid(oid)
+        {
+            report.skipped += 1;
+            continue;
+        }
+        let Some(created_unix) = backup_ref_timestamp(ref_name, committer_unix) else {
+            report.skipped += 1;
+            continue;
+        };
+
+        let expired = now_unix > created_unix && (now_unix - created_unix) as u64 > ttl_secs;
+        let candidate = Candidate {
+            ref_name: ref_name.to_string(),
+            oid: oid.to_string(),
+            created_unix,
+        };
+        if expired {
+            expired_candidates.push(candidate);
+        } else {
+            survivors.push(candidate);
+        }
+    }
+
+    survivors.sort_by(|a, b| {
+        b.created_unix
+            .cmp(&a.created_unix)
+            .then_with(|| b.oid.cmp(&a.oid))
+            .then_with(|| a.ref_name.cmp(&b.ref_name))
+    });
+    let keep_count = max_per_repo.min(survivors.len());
+    report.kept = keep_count;
+    let excess_candidates: Vec<Candidate> = survivors.into_iter().skip(keep_count).collect();
+
+    if dry_run {
+        report.deleted_expired = expired_candidates.len();
+        report.deleted_excess = excess_candidates.len();
+        return Ok(report);
+    }
+
+    for candidate in expired_candidates {
+        if cancel.is_some_and(ProcessObserver::cancelled) {
+            return Err("Cleanup cancelled".into());
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Ok(report);
+        }
+        before_delete(&candidate.ref_name, &candidate.oid);
+        match cas_delete_backup_ref(repo, &candidate.ref_name, &candidate.oid)? {
+            BackupCasDeleteOutcome::Deleted => report.deleted_expired += 1,
+            BackupCasDeleteOutcome::AlreadyGone => report.already_gone += 1,
+            BackupCasDeleteOutcome::Moved => report.cas_conflicts += 1,
+        }
+    }
+
+    for excess in excess_candidates {
+        if cancel.is_some_and(ProcessObserver::cancelled) {
+            return Err("Cleanup cancelled".into());
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Ok(report);
+        }
+        before_delete(&excess.ref_name, &excess.oid);
+        match cas_delete_backup_ref(repo, &excess.ref_name, &excess.oid)? {
+            BackupCasDeleteOutcome::Deleted => report.deleted_excess += 1,
+            BackupCasDeleteOutcome::AlreadyGone => report.already_gone += 1,
+            BackupCasDeleteOutcome::Moved => report.cas_conflicts += 1,
+        }
+    }
+
+    Ok(report)
+}
+
+fn is_valid_backup_ref(ref_name: &str) -> bool {
+    let Some(suffix) = ref_name.strip_prefix(BACKUP_REF_PREFIX) else {
+        return false;
+    };
+    !suffix.is_empty() && validate_ref_name(ref_name).is_ok()
+}
+
+/// Extracts the creation timestamp from `refs/gitpulse/backups/<label>-<ts>`,
+/// falling back to the commit's committer timestamp when the ref has no numeric suffix.
+fn backup_ref_timestamp(ref_name: &str, committer_unix: Option<i64>) -> Option<i64> {
+    if let Some(suffix) = ref_name.strip_prefix(BACKUP_REF_PREFIX) {
+        if let Some((_, ts_part)) = suffix.rsplit_once('-') {
+            if !ts_part.is_empty() && ts_part.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(ts) = ts_part.parse::<i64>() {
+                    if ts > 0 {
+                        return Some(ts);
+                    }
+                }
+            }
+        }
+    }
+    committer_unix
+}
+
+enum BackupCasDeleteOutcome {
+    Deleted,
+    AlreadyGone,
+    Moved,
+}
+
+/// CAS-safe delete using `git update-ref --no-deref -d <ref> <observed_oid>`.
+/// Leaves any concurrent overwrite intact and classifies already-absent refs cleanly.
+fn cas_delete_backup_ref(
+    repo: &Path,
+    ref_name: &str,
+    observed_oid: &str,
+) -> Result<BackupCasDeleteOutcome, CommandError> {
+    if !is_valid_backup_ref(ref_name) {
+        return Err(format!("Refusing to delete non-backup ref {ref_name:?}").into());
+    }
+    let run = git_captured(
+        repo,
+        &["update-ref", "--no-deref", "-d", ref_name, observed_oid],
+    )?
+    .require_complete("git update-ref --no-deref -d")?;
+    if run.success {
+        return Ok(BackupCasDeleteOutcome::Deleted);
+    }
+    let probe = git_captured(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)%00%(symref)",
+            ref_name,
+        ],
+    )?
+    .require_complete("git for-each-ref")?;
+    let stdout = String::from_utf8_lossy(&probe.stdout);
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(BackupCasDeleteOutcome::AlreadyGone);
+    }
+    let mut parts = trimmed.split('\0');
+    let current_oid = parts.next().unwrap_or_default().trim();
+    let symref = parts.next().unwrap_or_default().trim();
+    if !symref.is_empty() || current_oid != observed_oid {
+        return Ok(BackupCasDeleteOutcome::Moved);
+    }
+    Err(format!(
+        "Failed deleting backup ref {ref_name}: {}",
+        String::from_utf8_lossy(&run.stderr).trim()
+    )
+    .into())
+}
+
+#[cfg(test)]
+mod backup_ref_sweep_tests {
+    use super::*;
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn prune_branch_backup_refs_previews_prunes_and_respects_cas_and_active_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.name", "Test"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("f.txt"), "one\n").unwrap();
+        git(repo, &["add", "f.txt"]);
+        git(repo, &["commit", "-m", "c1"]);
+        let c1 = git(repo, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("f.txt"), "two\n").unwrap();
+        git(repo, &["add", "f.txt"]);
+        git(repo, &["commit", "-m", "c2"]);
+        let c2 = git(repo, &["rev-parse", "HEAD"]);
+
+        let now = 1_750_000_000i64;
+        let exp_1 = format!("{BACKUP_REF_PREFIX}old-a-{}", now - 10 * 86_400);
+        let exp_2 = format!("{BACKUP_REF_PREFIX}old-b-{}", now - 8 * 86_400);
+        let fresh_1 = format!("{BACKUP_REF_PREFIX}feat-1-{}", now - 3_600);
+        let fresh_2 = format!("{BACKUP_REF_PREFIX}feat-2-{}", now - 1_800);
+        let fresh_3 = format!("{BACKUP_REF_PREFIX}feat-3-{}", now - 600);
+
+        for r in [&exp_1, &exp_2, &fresh_1, &fresh_2, &fresh_3] {
+            git(repo, &["update-ref", r, &c1]);
+        }
+        // Active refs and sibling internal namespaces must never be touched.
+        git(repo, &["tag", "v0.1.0"]);
+        git(repo, &["update-ref", "refs/gitpulse/ops/op-1", &c1]);
+        git(repo, &["update-ref", "refs/gitpulse/turns/turn-1", &c1]);
+
+        let ttl = Duration::from_secs(BACKUP_REF_TTL_SECS);
+        let preview = prune_branch_backup_refs_at(repo, ttl, 2, now, true).unwrap();
+        assert_eq!(preview.deleted_expired, 2);
+        assert_eq!(preview.deleted_excess, 1);
+        assert_eq!(preview.kept, 2);
+        assert_eq!(preview.total_reclaimable(), 3);
+        // Dry-run must leave all refs intact.
+        assert_eq!(git(repo, &["rev-parse", &exp_1]), c1);
+
+        // Real sweep with concurrent update on `exp_2` preserves the updated ref.
+        let report = prune_branch_backup_refs_with_hook(
+            repo,
+            ttl,
+            2,
+            now,
+            false,
+            None,
+            None,
+            |ref_name, _| {
+                if ref_name == exp_2 {
+                    git(repo, &["update-ref", &exp_2, &c2]);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(report.deleted_expired, 1);
+        assert_eq!(report.cas_conflicts, 1);
+        assert_eq!(report.deleted_excess, 1);
+        assert_eq!(report.kept, 2);
+
+        let remaining = git(
+            repo,
+            &["for-each-ref", "--format=%(refname)", BACKUP_REF_PREFIX],
+        );
+        let set: std::collections::BTreeSet<&str> = remaining.lines().collect();
+        assert!(!set.contains(exp_1.as_str()));
+        assert!(!set.contains(fresh_1.as_str()));
+        assert!(set.contains(exp_2.as_str()));
+        assert!(set.contains(fresh_2.as_str()));
+        assert!(set.contains(fresh_3.as_str()));
+        assert_eq!(git(repo, &["rev-parse", &exp_2]), c2);
+
+        // Active refs & sibling namespaces remain untouched.
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), c2);
+        assert_eq!(git(repo, &["rev-parse", "refs/tags/v0.1.0"]), c2);
+        assert_eq!(git(repo, &["rev-parse", "refs/gitpulse/ops/op-1"]), c1);
+        assert_eq!(git(repo, &["rev-parse", "refs/gitpulse/turns/turn-1"]), c1);
+    }
 }
 
 fn map_pipeline_integrate_error(
