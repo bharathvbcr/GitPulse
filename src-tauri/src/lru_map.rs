@@ -49,6 +49,10 @@ impl<K: Eq + Hash + Clone, V> LruMap<K, V> {
         self.entries.clear();
     }
 
+    pub fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+    }
+
     /// Whether `key` is held. Does not count as a use.
     pub fn contains_key<Q>(&self, key: &Q) -> bool
     where
@@ -196,5 +200,18 @@ mod tests {
         tiny.insert(1, 1);
         tiny.insert(2, 2);
         assert_eq!(held(&tiny), [2]);
+    }
+
+    #[test]
+    fn clear_and_shrink_to_fit_releases_backing_capacity() {
+        let mut map = LruMap::new(64);
+        for key in 0..64 {
+            map.insert(key, key);
+        }
+        assert!(map.entries.capacity() >= 64);
+        map.clear();
+        map.shrink_to_fit();
+        assert!(map.is_empty());
+        assert_eq!(map.entries.capacity(), 0);
     }
 }

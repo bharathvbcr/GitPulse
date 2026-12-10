@@ -6,13 +6,13 @@ import {
   CodeXml,
   FileDiff,
   FolderTree,
+  Gauge,
   GitCommitHorizontal,
   GitGraph,
   HardDrive,
   HeartPulse,
   LayoutDashboard,
   MessagesSquare,
-  ListChecks,
   Network,
   Search,
   TestTube,
@@ -43,7 +43,6 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
   work: {
     overview: LayoutDashboard,
     remote: Cloud,
-    tasks: ListChecks,
   },
   mavi: {},
   code: {
@@ -59,6 +58,7 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
     coverage: TestTube,
     health: HeartPulse,
     storage: HardDrive,
+    host: Gauge,
   },
 };
 

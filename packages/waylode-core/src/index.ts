@@ -1,4 +1,5 @@
 export * from "./protocol/types";
+export * from "./protocol/workspaceStream";
 export * from "./agents/paths";
 export * from "./agents/vocabulary";
 export * from "./agents/capabilities";

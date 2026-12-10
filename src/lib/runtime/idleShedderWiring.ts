@@ -73,6 +73,9 @@ export interface IdleMemorySettings {
 export interface IdleTrimReport {
   ref_cache_evicted: number;
   docs_vault_evicted: number;
+  coverage_cache_evicted: number;
+  syntax_set_dropped: boolean;
+  worktree_cache_evicted: number;
   sqlite_trimmed: number;
   watchers_retired: number;
   os_allocator_trimmed: boolean;

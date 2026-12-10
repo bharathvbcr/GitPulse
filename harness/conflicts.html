@@ -76,7 +76,7 @@ const fixture={
  cmd_workspace_sync:()=>({repos:[]}),
  // Work → Overview mounts the real WorkView under the editor; its sources are fixtures too.
  cmd_task_view:()=>({available:false,store_path:"",leases:[],error:""}),cmd_list_worktrees:()=>[],
- cmd_github_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],warnings:[],prs_truncated:false,runs_truncated:false,issues:[],releases:[],error:null}),
+ cmd_remote_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],warnings:[],prs_truncated:false,runs_truncated:false,issues:[],releases:[],error:null}),
  // The editor lists refs/gitpulse/proposals/* for its Pure-ODB proposal panel: none in this fixture.
  cmd_non_standard_ref_inventory:()=>({total_refs:0,namespaces:[]}),
  cmd_ledger_tail:()=>[],cmd_grants_view:()=>({available:false,path:"",grants:[],error:""}),

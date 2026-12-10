@@ -65,6 +65,8 @@ pub mod listeners;
 pub mod local_socket;
 pub mod logging;
 pub mod lru_map;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_cf;
 pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;
@@ -92,6 +94,7 @@ pub mod repository_trust;
 pub(crate) mod rt;
 pub mod runner;
 pub(crate) mod secitem;
+pub mod secret_bundles;
 pub mod secrets;
 pub mod singleflight;
 pub mod stack;
@@ -99,7 +102,6 @@ pub mod storage;
 pub mod supervisor;
 pub mod syntax;
 pub mod sysload;
-pub mod task_source;
 pub mod tasks;
 pub mod teardown;
 pub mod terminal;
@@ -992,17 +994,30 @@ pub fn run() {
             cmd_list_submodules,
             cmd_submodule_change,
             cmd_discard_changes,
-            cmd_github_context,
+            cmd_remote_context,
             cmd_github_runs,
+            cmd_github_prs_page,
+            cmd_github_issues_page,
+            cmd_github_releases_page,
+            cmd_github_workflows_page,
+            cmd_github_runs_page,
             cmd_github_dependabot_alerts,
+            cmd_github_dependabot_alerts_page,
             cmd_github_author_avatars,
             cmd_github_code_scanning_alerts,
+            cmd_github_code_scanning_alerts_page,
             cmd_github_create_issue,
             cmd_github_checkout_pr,
             cmd_github_open_pr_worktree,
             cmd_github_pr_view,
             cmd_github_pr_diff,
+            cmd_github_pr_review_threads,
+            cmd_github_pr_thread_action,
+            cmd_github_pr_files,
+            cmd_github_pr_file_patch,
             cmd_github_pr_action,
+            cmd_forge_pr_action,
+            cmd_forge_pr_body,
             cmd_github_workflows,
             cmd_firebase_status,
             cmd_firebase_backends,
@@ -1270,12 +1285,15 @@ pub fn run() {
             cmd_config_import,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
-            // Wave-2 Primary endpoints activated in Wave-3 (22)
-            cmd_forge_discover,
-            cmd_forge_load_context,
-            cmd_forge_post_note,
+            // Multi-forge account & keychain management
+            cmd_forge_accounts_list,
+            cmd_forge_account_save,
+            cmd_forge_account_test,
+            cmd_forge_account_revoke,
+            cmd_forge_account_remove,
             cmd_tracker_import_linear,
             cmd_tracker_import_jira,
+            cmd_tracker_save_token,
             cmd_runner_status,
             cmd_runner_list,
             cmd_runner_add,

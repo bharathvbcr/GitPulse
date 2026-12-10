@@ -51,6 +51,25 @@ describe("HealthPanel rendering", () => {
     expect(source).toContain("onclick={() => scan()}");
   });
 
+  it("narrows HEALTH_SECTIONS to the 11 per-repository audit sections and omits host controls", () => {
+    expect(HEALTH_SECTIONS.map((s) => s.id)).toEqual([
+      "summary",
+      "plan",
+      "vulnerabilities",
+      "dependabot",
+      "code-scanning",
+      "secrets",
+      "issues",
+      "outdated",
+      "packages",
+      "code-graph",
+      "dead-code",
+    ]);
+    expect(source).not.toContain("<TerminalIncidentsSection");
+    expect(source).not.toContain("<HostLoadSection");
+    expect(source).not.toContain("<HostReliefSection");
+  });
+
   it("labels outdated results as npm-only, through the catalog heading", () => {
     expect(HEALTH_SECTIONS.find((s) => s.id === "outdated")?.heading).toBe(
       "Outdated npm packages",
@@ -117,12 +136,13 @@ describe("HealthPanel scan-failure banner", () => {
 });
 
 describe("HealthPanel missing-code-map notice", () => {
-  it("offers Set up / Build index on both cards when the graph is missing", () => {
-    const graphCard = source.slice(source.indexOf('<HealthSection id="code-graph">'), source.indexOf('id="dead-code"'));
+  it("offers Set up / Build index once in code-graph and points to it from dead-code", () => {
+    const graphCard = source.slice(source.indexOf('id="code-graph"'), source.indexOf('id="dead-code"'));
     expect(graphCard).toContain("<MissingToolNotice");
     expect(graphCard).toContain("graph={codegraph}");
-    const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("<TerminalIncidentsSection"));
-    expect(deadCard).toContain("<MissingToolNotice");
+    const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("</PageBody>"));
+    expect(deadCard).not.toContain("<MissingToolNotice");
+    expect(deadCard).toContain('data-testid="dead-code-needs-map"');
     // The raw reason is no longer printed inline.
     expect(graphCard).not.toContain("({codegraph.reason})");
   });
@@ -136,5 +156,44 @@ describe("HealthPanel missing-code-map notice", () => {
 
   it("rebuilds the scan after a successful Build index", () => {
     expect(source).toContain("onBuilt={() => void scan()}");
+  });
+
+  it("keeps the coding-agent prompt behind the Fix popover trigger and includes the Insights tools menu", () => {
+    // #751 replaced #424's header Agent toggle with the anchored Fix popover:
+    // the agent controls still render only after an explicit click.
+    expect(source).toContain("data-health-fix-trigger");
+    expect(source).toContain("let fixMenuOpen = $state(false);");
+    expect(source).toContain("{#if fixMenuOpen && $repoStore.currentPath}");
+    expect(source).toContain("<InsightsToolsMenu />");
+  });
+});
+
+describe("HealthPanel status consolidation", () => {
+  it("keeps only the compact summary tone chip in PageHeader without duplicate GitHub alert counts", () => {
+    const headerStart = source.indexOf('<PageHeader title="Health">');
+    const headerMeta = source
+      .slice(headerStart, source.indexOf("{#snippet actions()}", headerStart))
+      .replace(/<!--[\s\S]*?-->/g, "");
+    expect(headerMeta).toContain("{toneLabel(summary.tone)}");
+    expect(headerMeta).not.toContain("openDependabotCount");
+    expect(headerMeta).not.toContain("openCodeScanningCount");
+    expect(headerMeta).not.toContain("Dependabot");
+    expect(headerMeta).not.toContain("Code scanning");
+  });
+
+  it("consolidates unloaded GitHub alerts into one unknown-tone notice while preserving #dependabot-permission-note", () => {
+    const snippetStart = source.indexOf("{#snippet githubSections()}");
+    const githubSnippet = source.slice(snippetStart, source.indexOf("{#snippet secretsSection()}", snippetStart));
+    expect(githubSnippet).toContain("{#if !dependabot && !codeScanning}");
+    expect(githubSnippet).toContain('data-tone="unknown"');
+    expect(githubSnippet).toContain('data-testid="github-alerts-unchecked"');
+    expect(githubSnippet).toContain("Dependabot and Code Scanning are not checked");
+    expect(source).toContain('aria-describedby="dependabot-permission-note"');
+    expect(source).toContain('id="dependabot-permission-note"');
+  });
+
+  it("passes summaryPresent={hasSummary} to tone-bearing sections", () => {
+    expect(source).toContain("let hasSummary = $derived(Boolean(shownReport && summary));");
+    expect([...source.matchAll(/summaryPresent=\{hasSummary\}/g)].length).toBe(7);
   });
 });

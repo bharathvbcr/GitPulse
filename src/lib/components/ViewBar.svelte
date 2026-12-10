@@ -21,17 +21,14 @@
    */
   import { onMount, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
+  import { FileDiff, Focus, RefreshCw } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { focusModeStore } from "../stores/focusModeStore";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { isCaseInsensitiveFs } from "../repos/paths";
-  import { headerAgentPlane } from "../agents/headerPlane";
-  import { plural } from "../agents/helpers";
-  import { setAgentsRepositoryScope } from "../agents/scope";
-  import { ensurePlaneRead, repoAgentPill } from "../agents/repoAttention";
+  import { ensurePlaneRead } from "../agents/repoAttention";
   import { agentPlaneStore, sweepTargets } from "../agents/store";
   import { LAYERS } from "../ui/layers";
   import { backdropFade, backdropFadeOut } from "../ui/transitions";
@@ -57,15 +54,6 @@
   const surfaceLabel = $derived(surface === "repository" ? "" : SURFACE_LABEL[surface]);
 
   const repoPath = $derived($repoStore.currentPath ?? "");
-  const agents = $derived(
-    repoAgentPill({
-      plane: $headerAgentPlane.plane,
-      probes: $headerAgentPlane.probes,
-      repoPath,
-      paths: pathOpts,
-      scanning: $agentPlaneStore.scanning,
-    }),
-  );
 
   // Row 2 mounting on a repository the Agents read has not covered asks the
   // shared sweep for it (once per repository). Nothing here polls: after this
@@ -79,13 +67,6 @@
     untrack(() => {
       ensurePlaneRead({ store: agentPlaneStore, state, repoPath: path, targets, paths: pathOpts });
     });
-  });
-  const agentsLabel = $derived.by(() => {
-    if (agents.state === "unknown") return `Agents, ${agents.phrase.toLowerCase()}. ${agents.why} Open Agents for this repository`;
-    const live = agents.live > 0 ? `, ${plural(agents.live, "agent running", "agents running")}` : "";
-    return agents.state === "attention"
-      ? `Agents, ${agents.phrase.toLowerCase()}${live}`
-      : `Agents${live}`;
   });
 
   // The repository-only controls (switcher, context slot, glance, pills,
@@ -123,9 +104,8 @@
 
   const dirty = $derived($repoStore.statuses.length);
 
-  function openAgents() {
-    setAgentsRepositoryScope(repoPath || null);
-    interfaceStore.setAgentsOpen(true);
+  function openWorkOverview() {
+    repoStore.setActiveTab("work", "overview");
   }
 
   // The glance is its own chunk, loaded once the row is up: everything it
@@ -230,30 +210,7 @@
     <div bind:this={trailing} class="contents" hidden={concealed} inert={!onRepository} data-viewbar-repo-only>
     <!-- The glance: overlap with other worktrees, the branch's pull request,
          the last fetch, the stash. Absent when there is nothing to say. -->
-    {#if Glance}<Glance onOpenAgents={openAgents} />{/if}
-
-    {#if agents.state !== "none"}
-      <button
-        type="button"
-        class="gp-chip shrink-0 cursor-pointer"
-        data-tone={agents.tone ?? (agents.state === "unknown" ? "unknown" : "accent")}
-        data-testid="viewbar-agents"
-        data-agents-state={agents.state}
-        aria-label={agentsLabel}
-        title={agentsLabel}
-        onclick={openAgents}
-      >
-        <Bot size={12} aria-hidden="true" />
-        <span class="hidden @min-[1100px]:inline">{agents.state === "attention" || agents.state === "unknown" ? agents.phrase : "Agents"}</span>
-        {#if agents.state === "unknown"}
-          <!-- Narrow rows keep the icon: the "?" stands for the word, and the
-               tooltip carries the cause. -->
-          <span class="@min-[1100px]:hidden" aria-hidden="true">?</span>
-        {:else if agents.live > 0}
-          <span class="font-mono tabular-nums" aria-hidden="true">{agents.live}</span>
-        {/if}
-      </button>
-    {/if}
+    {#if Glance}<Glance onOpenAgents={openWorkOverview} />{/if}
 
     <button
       type="button"
@@ -268,11 +225,9 @@
       onclick={() => focusModeStore.toggle()}
     >
       <Focus size={12} aria-hidden="true" />
-      <!-- Worded only from 1600px, with the view's own toolbar: below that the
-           search field needs the width (its copy degrades to "Search" at
-           1400px once a worded chip takes it), and the icon, aria-label and
-           tooltip still name the toggle. -->
-      <span class="hidden @min-[1600px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
+      <!-- Worded from 1200px so standard 1280px laptops read Focus / Exit Focus
+           directly without hover discovery. -->
+      <span class="hidden @min-[1200px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
     </button>
 
     <TerminalPill />

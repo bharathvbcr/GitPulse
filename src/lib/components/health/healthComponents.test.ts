@@ -155,6 +155,145 @@ describe("HealthSection", () => {
     const text = source("HealthSection.svelte");
     expect(text.indexOf("{#if caveat}")).toBeLessThan(text.indexOf("{@render children()}"));
   });
+
+  it("collapses secondary sections by default while keeping count and tone chip visible", () => {
+    // Host load and terminal incidents moved to Insights → Host (#239), so they
+    // are no longer Health sections.
+    const secondary = ["issues", "outdated", "packages", "code-graph", "dead-code"];
+    for (const id of secondary) {
+      const { body } = render(HealthSection, {
+        props: {
+          id,
+          count: { shown: 2, total: 2 },
+          tone: "warn",
+          children: (() => {}) as never,
+        },
+      });
+      expect(body, `${id} should start collapsed`).toContain('data-collapsed="true"');
+      expect(body, `${id} should expose aria-expanded="false"`).toContain('aria-expanded="false"');
+      expect(body, `${id} should show count while collapsed`).toContain("(2)");
+      expect(body, `${id} should show tone chip while collapsed`).toContain('data-tone="warn"');
+    }
+  });
+
+  it("keeps summary, plan, and security findings expanded by default", () => {
+    const primary = ["summary", "plan", "vulnerabilities", "dependabot", "code-scanning", "secrets"];
+    for (const id of primary) {
+      const { body } = render(HealthSection, {
+        props: { id, children: (() => {}) as never },
+      });
+      expect(body, `${id} should not start collapsed`).not.toContain('data-collapsed="true"');
+    }
+  });
+
+  it("shows no Machine-wide scope badge on repository-scoped sections", () => {
+    // The machine-wide sections (terminal incidents, host load) live in
+    // Insights → Host now, so no Health section carries the badge.
+    const { body: repoBody } = render(HealthSection, {
+      props: { id: "vulnerabilities", children: (() => {}) as never },
+    });
+    expect(repoBody).not.toContain("Machine-wide");
+  });
+
+  it("renders expanded collapsible sections with aria-expanded=true and a visible body", () => {
+    const { body } = render(HealthSection, {
+      props: {
+        id: "dead-code",
+        count: { shown: 3, total: 12, atLeast: true },
+        tone: "unknown",
+        caveat: "Query stopped at its token budget.",
+        collapsible: true,
+        open: true,
+        children: (() => {}) as never,
+      },
+    });
+    expect(body).toContain('aria-expanded="true"');
+    expect(body).toContain('aria-controls="health-body-dead-code"');
+    expect(body).toContain('id="health-body-dead-code"');
+    expect(body).not.toContain('data-collapsed="true"');
+    expect(body).not.toContain("data-health-section-caveat-indicator");
+    expect(body).toContain("(at least 12; showing 3)");
+    expect(body).toContain("text-warn");
+    expect(body).toContain("Query stopped at its token budget.");
+  });
+
+  it("renders collapsed sections as compact headers that keep heading, bounded count, tone, and caveat visible", () => {
+    const { body } = render(HealthSection, {
+      props: {
+        id: "dead-code",
+        count: { shown: 3, total: 12, atLeast: true },
+        tone: "unknown",
+        caveat: "Query stopped at its token budget.",
+        collapsible: true,
+        open: false,
+        children: (() => {}) as never,
+      },
+    });
+    expect(body).toContain('data-collapsed="true"');
+    expect(body).toContain('aria-expanded="false"');
+    expect(body).toContain('aria-controls="health-body-dead-code"');
+    expect(body).toContain("Dead-code candidates");
+    expect(body).toContain("(at least 12; showing 3)");
+    expect(body).toContain("text-warn");
+    expect(body).toContain("data-health-section-caveat-indicator");
+    expect(body).toContain("Query stopped at its token budget.");
+    expect(body).toMatch(/id="health-body-dead-code"[^>]*\bhidden\b/);
+  });
+
+  it("tags every catalog section with a valid domain category and filters consistently", () => {
+    const validDomains = new Set(["security", "dependencies", "code-map", null]);
+    for (const spec of HEALTH_SECTIONS) {
+      expect(validDomains.has(spec.domain), `${spec.id} has unexpected domain ${String(spec.domain)}`).toBe(true);
+    }
+    expect(sections.sectionMatchesDomain("summary", "security")).toBe(true);
+    expect(sections.sectionMatchesDomain("plan", "code-map")).toBe(true);
+    expect(sections.sectionMatchesDomain("secrets", "security")).toBe(true);
+    expect(sections.sectionMatchesDomain("secrets", "code-map")).toBe(false);
+    expect(sections.sectionMatchesDomain("dead-code", "code-map")).toBe(true);
+    expect(sections.sectionMatchesDomain("dead-code", "all")).toBe(true);
+    // Host load moved to Insights → Host (#239): no Health domain matches it.
+    expect(sections.sectionMatchesDomain("host-load", "security")).toBe(false);
+  });
+
+  it("hides redundant non-unknown heading tone chips when HealthSummaryCard is present", () => {
+    for (const tone of ["clear", "note", "warn", "critical"] as const) {
+      const { body } = render(HealthSection, {
+        props: {
+          id: "issues",
+          tone,
+          summaryPresent: true,
+          children: (() => {}) as never,
+        },
+      });
+      expect(body, `tone=${tone}`).not.toContain("gp-chip");
+    }
+  });
+
+  it("keeps the unknown heading tone chip even when HealthSummaryCard is present", () => {
+    const { body } = render(HealthSection, {
+      props: {
+        id: "issues",
+        tone: "unknown",
+        summaryPresent: true,
+        children: (() => {}) as never,
+      },
+    });
+    expect(body).toContain("gp-chip");
+    expect(body).toContain('data-tone="unknown"');
+  });
+
+  it("renders any heading tone chip when HealthSummaryCard is absent", () => {
+    const { body } = render(HealthSection, {
+      props: {
+        id: "issues",
+        tone: "warn",
+        summaryPresent: false,
+        children: (() => {}) as never,
+      },
+    });
+    expect(body).toContain("gp-chip");
+    expect(body).toContain('data-tone="warn"');
+  });
 });
 
 describe("HealthTable", () => {
@@ -279,17 +418,21 @@ describe("Health components fill the pane and share one link affordance", () => 
 describe("HealthPanel — verdict first, identifiers truncated", () => {
   const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
 
-  it("puts the verdict ahead of the GitHub freshness line once a report is loaded", () => {
-    // The freshness disclosure used to open the scroll in every state. With a
-    // report it now follows the verdict card; before one exists it still leads.
-    // The branches are gated on `shownReport` (the report of the repository
-    // open now), not on `report`; see its comment in HealthPanel.svelte.
-    const lead = panel.indexOf("{#if !shownReport}\n      {@render githubFreshness()}");
+  it("puts the verdict ahead of the GitHub freshness strip, which leads the GitHub alerts sections", () => {
+    // With a report loaded, the GitHub freshness strip and Check GitHub alerts
+    // button live inside `githubSections()` directly above Dependabot, after
+    // the verdict card; before a report or error exists, the strip still leads.
+    const githubStart = panel.indexOf("{#snippet githubSections()}");
+    const dependabotStart = panel.indexOf('<GithubAlertsSection\n      id="dependabot"', githubStart);
+    const inGithub = panel.indexOf("{@render githubFreshness()}", githubStart);
+    const lead = panel.indexOf("{#if !shownReport && !errorMsg}\n      {@render githubFreshness()}");
     const verdict = panel.indexOf("<HealthSummaryCard");
-    const after = panel.indexOf("{@render githubFreshness()}", verdict);
+    const renderedGithub = panel.indexOf("{@render githubSections()}", verdict);
+    expect(inGithub).toBeGreaterThan(githubStart);
+    expect(inGithub).toBeLessThan(dependabotStart);
     expect(lead).toBeGreaterThan(-1);
     expect(verdict).toBeGreaterThan(lead);
-    expect(after).toBeGreaterThan(verdict);
+    expect(renderedGithub).toBeGreaterThan(verdict);
     expect(panel.match(/\{@render githubFreshness\(\)\}/g)).toHaveLength(2);
   });
 

@@ -33,14 +33,37 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 /// Maximum `GPTF` outer frame ciphertext payload for `pty` frames (16 KiB).
 pub const MAX_PTY_FRAME_BYTES: usize = 16 * 1024;
 
+/// Maximum `GPTF` outer frame ciphertext payload for `workspace` stream frames (64 KiB).
+pub const MAX_WORKSPACE_FRAME_BYTES: usize = 64 * 1024;
+
+/// Maximum raw payload bytes carried in a single [`WorkspaceStreamChunk`] before
+/// base64 encoding and JSON framing, ensuring every serialized chunk stays well
+/// below `MAX_TUNNEL_PLAINTEXT_BYTES` (65,500 B) and `MAX_WORKSPACE_FRAME_BYTES` (64 KiB).
+pub const MAX_WORKSPACE_CHUNK_RAW_BYTES: usize = 36 * 1024;
+
 /// Maximum total size of an encrypted `preview_ct` blob for APNs/FCM NSE wake pushes (2 KiB, Opus R8).
 pub const MAX_PREVIEW_CT_BYTES: usize = 2048;
+
+/// Maximum serialized byte budget for a single session's [`WorkspaceSummary`] (4 KiB).
+pub const MAX_WORKSPACE_SUMMARY_BYTES: usize = 4 * 1024;
+
+/// Maximum number of top modified file summaries carried in a [`WorkspaceSummary`].
+pub const MAX_WORKSPACE_TOP_FILES: usize = 12;
+
+/// Maximum number of impacted files or affected tests carried in a compact [`BlastRadiusSummary`].
+pub const MAX_BLAST_RADIUS_ITEMS: usize = 8;
+
+/// Maximum serialized byte budget for a [`SessionDiffResp`] payload (48 KiB, safely under [`MAX_CONTROL_FRAME_BYTES`]).
+pub const MAX_SESSION_DIFF_RESP_BYTES: usize = 48 * 1024;
+
+/// Maximum plaintext byte budget for an [`ControlPlaneEvent::InboxSnapshot`] frame (60 KiB, leaving headroom for Noise AEAD overhead within [`MAX_CONTROL_FRAME_BYTES`]).
+pub const MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES: usize = 60 * 1024;
 
 /// Traffic class carried by an opaque `GPTF` v1 [`OuterFrame`].
 ///
 /// Visible to `gitpulse-relay` strictly for ring-buffer retention and rate-limiting:
-/// `pty` frames are never buffered; `control` and `approval` frames may be buffered
-/// in memory with bounded TTL.
+/// `pty` frames are never buffered; `control`, `approval`, and `workspace` frames
+/// may be buffered in memory with bounded TTL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FrameClass {
@@ -50,6 +73,8 @@ pub enum FrameClass {
     Approval,
     /// Lossy terminal screen/input frames (never buffered in relay ring).
     Pty,
+    /// Resumable, chunked workspace inspection payloads (large diffs, DevMap impact).
+    Workspace,
 }
 
 /// Zero-knowledge `GPTF` v1 outer routing envelope visible to `gitpulse-relay`.
@@ -168,6 +193,207 @@ pub struct SubagentSummary {
     pub started_at_ms: i64,
     /// Unix epoch milliseconds of the last observed event.
     pub updated_at_ms: i64,
+    /// Whether this sub-agent's attention stream is actively observed by host probes.
+    /// `Some(false)` indicates unobserved sub-agent attention (surfaces in the `"gaps"` filter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_observed: Option<bool>,
+}
+
+/// Compact summary of a single dirty file in a session's working tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFileSummary {
+    /// Repository-relative POSIX path.
+    pub path: String,
+    /// Short Git status code (e.g. `"M"`, `"A"`, `"D"`, `"??"`).
+    pub status_code: String,
+    /// Added line count.
+    #[serde(default)]
+    pub additions: u32,
+    /// Deleted line count.
+    #[serde(default)]
+    pub deletions: u32,
+    /// True when the file has staged changes in the index.
+    #[serde(default)]
+    pub staged: bool,
+}
+
+/// Compact DevMap blast-radius summary carried inside [`WorkspaceSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastRadiusSummary {
+    /// Primary modified symbol or module analyzed for blast radius.
+    pub target_symbol: String,
+    /// Bounded list of impacted repository-relative file paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impacted_files: Vec<String>,
+    /// Number of direct callers referencing `target_symbol`.
+    #[serde(default)]
+    pub direct_callers: u32,
+    /// Bounded list of affected test identifiers or paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_tests: Vec<String>,
+    /// Count of changed lines not attributed to a known symbol.
+    #[serde(default)]
+    pub unattributed_count: u32,
+    /// True when the graph walk did not complete.
+    #[serde(default)]
+    pub walk_incomplete: bool,
+    /// True when results were truncated to stay within budget.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Strictly size-bounded workspace diff & blast-radius summary carried in [`SessionSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSummary {
+    /// Total dirty files measured in the worktree.
+    pub total_dirty_files: u32,
+    /// Number of files with staged changes.
+    #[serde(default)]
+    pub staged_files: u32,
+    /// Number of files with unstaged tracked modifications.
+    #[serde(default)]
+    pub unstaged_files: u32,
+    /// Number of untracked files.
+    #[serde(default)]
+    pub untracked_files: u32,
+    /// Bounded top modified file paths (sorted by churn/priority).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_files: Vec<WorkspaceFileSummary>,
+    /// True when `top_files` or nested fields were trimmed to enforce the per-session byte budget.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Optional compact DevMap blast-radius summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blast_radius: Option<BlastRadiusSummary>,
+}
+
+impl WorkspaceSummary {
+    /// Enforces the strict per-session byte budget (`<= max_bytes`, default [`MAX_WORKSPACE_SUMMARY_BYTES`]).
+    ///
+    /// Progressively trims `top_files`, `blast_radius` lists, and long paths so a single session
+    /// can never bloat [`ControlPlaneEvent::InboxSnapshot`] past [`MAX_CONTROL_FRAME_BYTES`].
+    pub fn enforce_budget(&mut self, max_bytes: usize) {
+        const MAX_PATH_BYTES: usize = 160;
+        const MAX_SYMBOL_BYTES: usize = 128;
+
+        if self.top_files.len() > MAX_WORKSPACE_TOP_FILES {
+            self.top_files.truncate(MAX_WORKSPACE_TOP_FILES);
+            self.truncated = true;
+        }
+        for file in &mut self.top_files {
+            if truncate_utf8_in_place(&mut file.path, MAX_PATH_BYTES) {
+                self.truncated = true;
+            }
+        }
+        if let Some(br) = &mut self.blast_radius {
+            if truncate_utf8_in_place(&mut br.target_symbol, MAX_SYMBOL_BYTES) {
+                br.truncated = true;
+                self.truncated = true;
+            }
+            if br.impacted_files.len() > MAX_BLAST_RADIUS_ITEMS {
+                br.impacted_files.truncate(MAX_BLAST_RADIUS_ITEMS);
+                br.truncated = true;
+                self.truncated = true;
+            }
+            for p in &mut br.impacted_files {
+                if truncate_utf8_in_place(p, MAX_PATH_BYTES) {
+                    br.truncated = true;
+                    self.truncated = true;
+                }
+            }
+            if br.affected_tests.len() > MAX_BLAST_RADIUS_ITEMS {
+                br.affected_tests.truncate(MAX_BLAST_RADIUS_ITEMS);
+                br.truncated = true;
+                self.truncated = true;
+            }
+            for t in &mut br.affected_tests {
+                if truncate_utf8_in_place(t, MAX_PATH_BYTES) {
+                    br.truncated = true;
+                    self.truncated = true;
+                }
+            }
+        }
+
+        // Iteratively shed detail until serialized JSON fits within `max_bytes`.
+        while serde_json::to_vec(self)
+            .map(|b| b.len() > max_bytes)
+            .unwrap_or(true)
+        {
+            if !self.top_files.is_empty() {
+                self.top_files.pop();
+                self.truncated = true;
+                continue;
+            }
+            if let Some(br) = &mut self.blast_radius {
+                if !br.affected_tests.is_empty() {
+                    br.affected_tests.pop();
+                    br.truncated = true;
+                    self.truncated = true;
+                    continue;
+                }
+                if !br.impacted_files.is_empty() {
+                    br.impacted_files.pop();
+                    br.truncated = true;
+                    self.truncated = true;
+                    continue;
+                }
+                self.blast_radius = None;
+                self.truncated = true;
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) -> bool {
+    if s.len() <= max_bytes {
+        return false;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    true
+}
+
+/// Bounds `workspace_summary` payloads across a list of [`SessionSnapshot`]s so that the
+/// resulting [`ControlPlaneEvent::InboxSnapshot`] never exceeds [`MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES`].
+pub fn bound_inbox_snapshot_sessions(sessions: &mut [SessionSnapshot]) {
+    if sessions.is_empty() {
+        return;
+    }
+    let per_session_budget = (MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES / 2 / sessions.len())
+        .clamp(256, MAX_WORKSPACE_SUMMARY_BYTES);
+    for session in sessions.iter_mut() {
+        if let Some(summary) = &mut session.workspace_summary {
+            summary.enforce_budget(per_session_budget);
+        }
+    }
+    // Final pass: if total serialized sessions still exceed the snapshot plaintext budget,
+    // strip `top_files` and `blast_radius` from summaries while keeping counts intact.
+    let exceeds = |items: &[SessionSnapshot]| {
+        serde_json::to_vec(items)
+            .map(|b| b.len() > MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES)
+            .unwrap_or(true)
+    };
+    if exceeds(sessions) {
+        for session in sessions.iter_mut() {
+            if let Some(summary) = &mut session.workspace_summary {
+                if !summary.top_files.is_empty() || summary.blast_radius.is_some() {
+                    summary.top_files.clear();
+                    summary.blast_radius = None;
+                    summary.truncated = true;
+                }
+            }
+        }
+    }
+    if exceeds(sessions) {
+        for session in sessions.iter_mut() {
+            session.workspace_summary = None;
+        }
+    }
 }
 
 /// Wire summary of an agent session in `inbox_snapshot` / `session_delta`.
@@ -213,6 +439,9 @@ pub struct SessionSnapshot {
     /// Dirty file count if measured (`None` = unmeasured, never treated as 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_files: Option<u32>,
+    /// Strictly size-bounded workspace diff & blast-radius summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_summary: Option<WorkspaceSummary>,
     /// Unix epoch milliseconds of the snapshot/update.
     pub updated_at_ms: i64,
 }
@@ -260,6 +489,7 @@ pub struct ApprovalTicket {
 /// STRICTLY `allow_once | deny | deny_and_interrupt` — NEVER `updatedInput` or
 /// `updatedPermissions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionKind {
     /// Allow this exact canonical tool invocation once.
@@ -304,6 +534,9 @@ pub struct SignedApprovalDecision {
     pub expires_at: i64,
     /// Mobile signer device identifier (must match verified `DeviceCertificate`).
     pub device_id: String,
+    /// True when the mobile device performed biometric step-up verification.
+    #[serde(default)]
+    pub step_up_confirmed: bool,
     /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
     pub sig_p256_der_b64: String,
 }
@@ -484,6 +717,178 @@ pub struct SteeringConfirmResp {
     pub reason: Option<String>,
 }
 
+/// Unified diff hunks for a single changed file returned by [`SessionDiffResp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunkFile {
+    /// Repository-relative POSIX path.
+    pub path: String,
+    /// Added line count.
+    #[serde(default)]
+    pub additions: u32,
+    /// Deleted line count.
+    #[serde(default)]
+    pub deletions: u32,
+    /// Unified diff text for this file (may be truncated to respect frame byte budgets).
+    pub unified_diff: String,
+    /// True when this file's diff was truncated to fit within the byte budget.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Read-only on-demand request to fetch unified diff hunks for a session's worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDiffReq {
+    /// Client-generated correlation identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Optional single repository-relative file path to inspect. When `None`, fetches a bounded page of dirty files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// True to inspect staged (`--cached`) diff; false for unstaged worktree diff.
+    #[serde(default)]
+    pub staged: bool,
+    /// True to ignore whitespace changes (`-w`).
+    #[serde(default)]
+    pub ignore_whitespace: bool,
+    /// Zero-based file pagination offset when `file_path` is `None`.
+    #[serde(default)]
+    pub page_offset: u32,
+    /// Optional client-requested maximum byte budget (clamped on host to [`MAX_SESSION_DIFF_RESP_BYTES`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+}
+
+/// Host response to [`SessionDiffReq`] containing bounded read-only unified diff hunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDiffResp {
+    /// Correlation identifier echoing [`SessionDiffReq::request_id`].
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Bounded list of unified diff files for this request/page.
+    #[serde(default)]
+    pub files: Vec<DiffHunkFile>,
+    /// Total dirty files available in the session worktree.
+    #[serde(default)]
+    pub total_files: u32,
+    /// Echoed pagination offset.
+    #[serde(default)]
+    pub page_offset: u32,
+    /// True when additional files remain beyond this page.
+    #[serde(default)]
+    pub has_more: bool,
+    /// True when one or more diffs were truncated to stay under [`MAX_SESSION_DIFF_RESP_BYTES`].
+    #[serde(default)]
+    pub truncated: bool,
+    /// Optional human-readable truncation reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
+    /// Optional error string when the read-only diff could not be produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Standalone remote agent lifecycle action permitted without a pending approval ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLifecycleAction {
+    /// Interrupt the agent's active turn while keeping the session alive.
+    Interrupt,
+    /// Stop/terminate the running agent process or runner session.
+    Stop,
+    /// Resume/wake a paused or idle session when supported by the harness.
+    Resume,
+}
+
+impl AgentLifecycleAction {
+    /// Canonical lowercase snake_case wire representation used in signing bytes.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Interrupt => "interrupt",
+            Self::Stop => "stop",
+            Self::Resume => "resume",
+        }
+    }
+}
+
+/// Hardware P-256 signed standalone agent lifecycle command.
+///
+/// Uses `#[serde(deny_unknown_fields)]` so smuggling extra keys fails closed at deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedAgentLifecycle {
+    /// Target host device identifier.
+    pub host_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Idempotent client request identifier matching [`AgentLifecycleReq::request_id`].
+    pub request_id: String,
+    /// Requested lifecycle action (`interrupt`, `stop`, or `resume`).
+    pub action: AgentLifecycleAction,
+    /// Fresh per-request nonce to prevent replay.
+    pub nonce: String,
+    /// Unix epoch seconds when signed.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which the signed request expires.
+    pub expires_at: i64,
+    /// Mobile signer device identifier (must match verified [`DeviceCertificate`]).
+    pub device_id: String,
+    /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
+    pub sig_p256_der_b64: String,
+}
+
+/// Hardware-signed request to interrupt, stop, or resume a host agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLifecycleReq {
+    /// Idempotent client request identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Requested lifecycle action.
+    pub action: AgentLifecycleAction,
+    /// Mandatory hardware P-256 signature binding `(host_id, session_key, request_id, action)`.
+    pub signed: SignedAgentLifecycle,
+}
+
+/// Result status of an [`AgentLifecycleReq`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLifecycleStatus {
+    /// Lifecycle action was applied on the host.
+    Applied,
+    /// Target session harness does not support this lifecycle action (e.g. idle resume on Antigravity).
+    Unsupported,
+    /// Target session was not found or already exited.
+    NotFound,
+    /// Request failed cryptographic, revocation, replay, or policy verification.
+    Rejected,
+}
+
+/// Host response to [`AgentLifecycleReq`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLifecycleResp {
+    /// Echoed idempotent request identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Echoed lifecycle action.
+    pub action: AgentLifecycleAction,
+    /// Resulting execution status.
+    pub status: AgentLifecycleStatus,
+    /// Updated session presence state after applying the action, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<String>,
+    /// Updated `fully_idle` flag after applying the action, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fully_idle: Option<bool>,
+    /// Human-readable confirmation or error reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Unix epoch milliseconds when the host completed the lifecycle request.
+    pub updated_at_ms: i64,
+}
+
 /// Device category enrolled in a [`DeviceCertificate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -546,9 +951,372 @@ pub struct SignedRevocationList {
     pub identity_sig_b64: String,
 }
 
+// ---------------------------------------------------------------------------
+// Workspace Stream & Transaction Broker wire types (`FrameClass::Workspace`)
+// ---------------------------------------------------------------------------
+
+// `DiffHunkFile` and `BlastRadiusSummary` (defined above for `SessionDiffResp` /
+// `WorkspaceSummary`) are reused by the workspace stream payloads below.
+
+/// Payload category transferred over a resumable [`FrameClass::Workspace`] stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStreamKind {
+    /// Uncommitted unified diffs only.
+    Diff,
+    /// DevMap blast-radius summary only.
+    BlastRadius,
+    /// Combined uncommitted diffs and DevMap blast-radius summary.
+    WorkspaceBundle,
+}
+
+/// Complete JSON payload carried across one or more [`WorkspaceStreamChunk`] frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInspectionPayload {
+    /// Target session key on the host.
+    pub session_key: String,
+    /// Absolute repository path on the host desktop.
+    pub repo_path: String,
+    /// Current branch name, if on a branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Dirty file count measured on the host.
+    pub dirty_files: u32,
+    /// Full list of uncommitted file diffs.
+    #[serde(default)]
+    pub diff_files: Vec<DiffHunkFile>,
+    /// Optional DevMap blast-radius summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blast_radius: Option<BlastRadiusSummary>,
+    /// Unix epoch milliseconds when inspected on the host.
+    pub generated_at_ms: i64,
+}
+
+/// Client request to stream workspace diff / DevMap impact payloads from the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInspectReq {
+    /// Client-generated correlation identifier.
+    pub request_id: String,
+    /// Target session key on the host.
+    pub session_key: String,
+    /// Requested payload kind.
+    pub kind: WorkspaceStreamKind,
+    /// Optional prior stream ID when resuming an interrupted chunked transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_stream_id: Option<String>,
+    /// Optional last successfully received 0-based chunk index to resume after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_after_chunk: Option<u32>,
+}
+
+/// Single chunk of a resumable [`FrameClass::Workspace`] payload transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStreamChunk {
+    /// Unique stream identifier minted by the host for this transfer.
+    pub stream_id: String,
+    /// Correlation identifier echoing [`WorkspaceInspectReq::request_id`].
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Payload kind carried by this stream.
+    pub kind: WorkspaceStreamKind,
+    /// Zero-based chunk index (`0..total_chunks`).
+    pub chunk_index: u32,
+    /// Total number of chunks in this stream (`>= 1`).
+    pub total_chunks: u32,
+    /// Total uncompressed UTF-8 JSON byte length of the full payload.
+    pub total_bytes: u64,
+    /// Lowercase 64-char hex SHA-256 of the full reassembled payload bytes.
+    pub payload_sha256: String,
+    /// Lowercase 64-char hex SHA-256 of this chunk's raw bytes.
+    pub chunk_sha256: String,
+    /// Standard base64-encoded chunk bytes (`<= MAX_WORKSPACE_CHUNK_RAW_BYTES` raw).
+    pub data_b64: String,
+}
+
+/// Client acknowledgement for received [`WorkspaceStreamChunk`] progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStreamAck {
+    /// Stream identifier being acknowledged.
+    pub stream_id: String,
+    /// Correlation identifier.
+    pub request_id: String,
+    /// Highest contiguous 0-based chunk index received and verified.
+    pub last_chunk_index: u32,
+    /// True once all chunks have been reassembled and `payload_sha256` verified.
+    pub complete: bool,
+}
+
+/// Named host workspace recipe combining agent lifecycle and Git mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceRecipeKind {
+    /// Stop the running agent, stash uncommitted edits, and verify clean worktree.
+    SafeStopAndStash,
+    /// Stage all changes, commit with message, and switch to target branch.
+    CommitAndSwitchBranch,
+    /// Stash uncommitted edits and switch to target branch.
+    StashAndSwitchBranch,
+    /// Stop the running agent without modifying Git state.
+    AgentStop,
+    /// Restart the agent session cleanly on the host.
+    AgentRestart,
+}
+
+impl WorkspaceRecipeKind {
+    /// Canonical lowercase snake_case wire representation used in plan hashing.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::SafeStopAndStash => "safe_stop_and_stash",
+            Self::CommitAndSwitchBranch => "commit_and_switch_branch",
+            Self::StashAndSwitchBranch => "stash_and_switch_branch",
+            Self::AgentStop => "agent_stop",
+            Self::AgentRestart => "agent_restart",
+        }
+    }
+}
+
+/// Individual atomic step inside a host workspace transaction plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStepKind {
+    /// Stop active coding-agent / runner session.
+    AgentStop,
+    /// Restart coding-agent / runner session.
+    AgentRestart,
+    /// Stage all tracked and untracked worktree changes.
+    GitStageAll,
+    /// Create a Git commit with the requested message.
+    GitCommit,
+    /// Save worktree changes to the Git stash stack.
+    GitStashSave,
+    /// Switch to (or create and switch to) the target Git branch.
+    GitCheckoutBranch,
+    /// Verify the Git worktree has zero dirty files remaining.
+    GitVerifyClean,
+}
+
+impl WorkspaceStepKind {
+    /// Canonical lowercase snake_case wire representation used in plan hashing.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::AgentStop => "agent_stop",
+            Self::AgentRestart => "agent_restart",
+            Self::GitStageAll => "git_stage_all",
+            Self::GitCommit => "git_commit",
+            Self::GitStashSave => "git_stash_save",
+            Self::GitCheckoutBranch => "git_checkout_branch",
+            Self::GitVerifyClean => "git_verify_clean",
+        }
+    }
+}
+
+/// Single step in a dry-run [`WorkspaceTxPlan`] shown to the user before biometric signing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePlannedStep {
+    /// Zero-based execution order index.
+    pub step_index: u32,
+    /// Step action kind.
+    pub kind: WorkspaceStepKind,
+    /// Short human-readable title.
+    pub label: String,
+    /// Exact host command / action preview.
+    pub command_preview: String,
+    /// Description of automatic rollback or recovery behavior if a later step fails.
+    pub rollback_hint: String,
+}
+
+/// Mobile request for a host-computed dry-run [`WorkspaceTxPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTxPlanReq {
+    /// Client-generated correlation identifier.
+    pub request_id: String,
+    /// Target session key on the host.
+    pub session_key: String,
+    /// Recipe to plan.
+    pub recipe: WorkspaceRecipeKind,
+    /// Commit message (required for `commit_and_switch_branch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_message: Option<String>,
+    /// Target branch name (required for branch-switching recipes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    /// When true, create `target_branch` if it does not yet exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_branch: Option<bool>,
+    /// Optional stash message for stash recipes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stash_message: Option<String>,
+    /// Whether `git stash push` should include untracked files (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_untracked: Option<bool>,
+}
+
+/// Host-computed dry-run transaction plan bound by `plan_sha256` prior to P-256 signing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTxPlan {
+    /// Unique transaction identifier minted by the host broker.
+    pub tx_id: String,
+    /// Correlation identifier echoing [`WorkspaceTxPlanReq::request_id`].
+    pub request_id: String,
+    /// Host device identifier.
+    pub host_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Absolute repository root on the host desktop.
+    pub repo_path: String,
+    /// Active worktree path on the host desktop.
+    pub worktree_path: String,
+    /// Selected recipe kind.
+    pub recipe: WorkspaceRecipeKind,
+    /// Observed branch prior to execution (`None` if detached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_branch: Option<String>,
+    /// Observed `HEAD` commit OID prior to execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_head_oid: Option<String>,
+    /// Observed dirty file count prior to execution.
+    pub pre_dirty_files: u32,
+    /// Ordered steps that will execute atomically on the host.
+    pub steps: Vec<WorkspacePlannedStep>,
+    /// Lowercase 64-char hex SHA-256 of the canonical dry-run plan bytes.
+    pub plan_sha256: String,
+    /// Unix epoch seconds when the plan was minted.
+    pub created_at: i64,
+    /// Unix epoch seconds after which the plan cannot be committed.
+    pub expires_at: i64,
+    /// Human-readable pre-flight warnings (e.g., dirty files or detached HEAD).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Single hardware P-256 signature over a canonical [`WorkspaceTxPlan`].
+///
+/// Uses `#[serde(deny_unknown_fields)]` so extra keys fail closed at deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedWorkspaceTxCommit {
+    /// Target host device identifier.
+    pub host_id: String,
+    /// Transaction identifier matching [`WorkspaceTxPlan::tx_id`].
+    pub tx_id: String,
+    /// Target session key matching [`WorkspaceTxPlan::session_key`].
+    pub session_key: String,
+    /// Lowercase 64-char hex SHA-256 matching [`WorkspaceTxPlan::plan_sha256`].
+    pub plan_sha256: String,
+    /// Fresh per-commit nonce to prevent replay.
+    pub nonce: String,
+    /// Unix epoch seconds when signed.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which the signature expires.
+    pub expires_at: i64,
+    /// Mobile signer device identifier (must match verified [`DeviceCertificate`]).
+    pub device_id: String,
+    /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
+    pub sig_p256_der_b64: String,
+}
+
+/// Execution state of a single step inside a workspace transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStepStatus {
+    /// Step has not yet started.
+    Pending,
+    /// Step is currently running on the host.
+    Running,
+    /// Step completed successfully.
+    Succeeded,
+    /// Step failed on the host.
+    Failed,
+    /// Step was aborted because an earlier step failed.
+    Skipped,
+    /// Step's mutation was safely rolled back after a later step failed.
+    RolledBack,
+    /// Automatic rollback could not safely complete; manual host recovery required.
+    ManualRecoveryRequired,
+}
+
+/// Live per-step execution receipt streamed from the host broker to mobile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStepReceipt {
+    /// Transaction identifier.
+    pub tx_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Zero-based step index matching [`WorkspacePlannedStep::step_index`].
+    pub step_index: u32,
+    /// Step kind.
+    pub kind: WorkspaceStepKind,
+    /// Current step status.
+    pub status: WorkspaceStepStatus,
+    /// Short human-readable summary of what happened.
+    pub summary: String,
+    /// Optional command stdout/result excerpt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Optional exact error reason when `status == Failed` or `ManualRecoveryRequired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Unix epoch milliseconds when recorded on the host.
+    pub recorded_at_ms: i64,
+}
+
+/// Terminal outcome of a host workspace transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTxOutcome {
+    /// Every planned step succeeded.
+    Committed,
+    /// A step failed and prior mutations were safely rolled back.
+    RolledBack,
+    /// A step failed and automatic rollback could not safely restore all state.
+    ManualRecoveryRequired,
+    /// Signature, revocation, nonce, or pre-condition check failed before execution.
+    Rejected,
+    /// Plan expired before a valid commit arrived.
+    Expired,
+}
+
+/// Terminal audit record and result emitted by the host broker when a transaction finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTxResult {
+    /// Transaction identifier.
+    pub tx_id: String,
+    /// Original plan request identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Terminal transaction outcome.
+    pub outcome: WorkspaceTxOutcome,
+    /// Zero-based index of the step that failed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_step_index: Option<u32>,
+    /// Exact host failure reason, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    /// Summary of automatic rollback actions taken, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_summary: Option<String>,
+    /// Explicit host recovery steps when `outcome == ManualRecoveryRequired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_recovery_instructions: Option<String>,
+    /// Complete ordered list of step receipts emitted during execution and rollback.
+    #[serde(default)]
+    pub step_receipts: Vec<WorkspaceStepReceipt>,
+    /// Observed branch after execution/rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_branch: Option<String>,
+    /// Observed dirty file count after execution/rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_dirty_files: Option<u32>,
+    /// Unix epoch milliseconds when completed on the host.
+    pub completed_at_ms: i64,
+}
+
 /// Inner E2EE control-plane event / RPC envelope carried inside Noise `IK` ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ControlPlaneEvent {
     /// Full state snapshot re-announcing every session and open approval ticket (Opus R6).
     InboxSnapshot {
@@ -630,6 +1398,30 @@ pub enum ControlPlaneEvent {
         /// Client-generated correlation identifier.
         request_id: String,
     },
+    /// Subscribe to live PTY output and request bounded initial scrollback (`FrameClass::Pty`).
+    PtySubscribe {
+        /// Target session key.
+        session_key: String,
+        /// Optional upper bound on initial scrollback bytes requested from `waylode-ptyd`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_snapshot_bytes: Option<usize>,
+    },
+    /// Bounded initial PTY scrollback snapshot hydrated before live output chunks (`FrameClass::Pty`).
+    PtySnapshot {
+        /// Target session key.
+        session_key: String,
+        /// Standard base64-encoded UTF-8/VT100 scrollback bytes.
+        data_b64: String,
+        /// True when older transcript bytes were clipped or rotated out.
+        #[serde(default)]
+        truncated: bool,
+        /// Optional terminal column count at snapshot time (0 if unknown).
+        #[serde(default)]
+        cols: u16,
+        /// Optional terminal row count at snapshot time (0 if unknown).
+        #[serde(default)]
+        rows: u16,
+    },
     /// Read-only PTY output chunk (`FrameClass::Pty`, never buffered).
     PtyOutput {
         /// Target session key.
@@ -638,6 +1430,16 @@ pub enum ControlPlaneEvent {
         chunk_seq: u64,
         /// Standard base64-encoded UTF-8/VT100 bytes.
         data_b64: String,
+    },
+    /// Session-scoped hardware P-256 biometric unlock for an active Desktop consent window
+    /// (`FrameClass::Pty`, Opus P0-7 / Review Board #23).
+    PtyUnlockSession {
+        /// Target session key.
+        session_key: String,
+        /// Consent grant identifier issued by Desktop.
+        consent_grant_id: String,
+        /// Hardware P-256 step-up authorization with single-use nonce.
+        step_up: SignedApprovalDecision,
     },
     /// Opt-in PTY keyboard input (Opus P0-7: requires Desktop-granted time-boxed consent + step-up).
     ///
@@ -652,10 +1454,45 @@ pub enum ControlPlaneEvent {
         /// Standard base64-encoded input bytes.
         data_b64: String,
     },
+    /// Opt-in PTY terminal resize request (`FrameClass::Pty`).
+    ///
+    /// Read-only mobile viewers MUST NOT emit `pty_resize` frames that shrink the active
+    /// Desktop terminal dimensions.
+    PtyResize {
+        /// Target session key.
+        session_key: String,
+        /// Consent grant identifier authorizing resize for this unlocked session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consent_grant_id: Option<String>,
+        /// Requested terminal columns.
+        cols: u16,
+        /// Requested terminal rows.
+        rows: u16,
+    },
     /// Updated IdentityKey-signed revocation list pushed over the tunnel.
     RevocationListUpdate {
         /// Signed revocation list.
         list: SignedRevocationList,
+    },
+    /// Read-only on-demand request for unified diff hunks in a session's worktree.
+    SessionDiffReq {
+        /// Diff request parameters.
+        req: SessionDiffReq,
+    },
+    /// Bounded read-only unified diff response for a session's worktree.
+    SessionDiffResp {
+        /// Diff response payload.
+        resp: SessionDiffResp,
+    },
+    /// Hardware-signed standalone agent lifecycle request (`interrupt`, `stop`, `resume`).
+    AgentLifecycleReq {
+        /// Lifecycle request payload.
+        req: AgentLifecycleReq,
+    },
+    /// Host response to a standalone agent lifecycle request.
+    AgentLifecycleResp {
+        /// Lifecycle response payload.
+        resp: AgentLifecycleResp,
     },
     /// Application-level keepalive ping.
     Ping {
@@ -667,4 +1504,155 @@ pub enum ControlPlaneEvent {
         /// Echoed ping timestamp in ms.
         ts_ms: i64,
     },
+    /// Request a resumable chunked workspace inspection stream (diffs + DevMap impact).
+    WorkspaceInspectReq {
+        /// Inspection request parameters.
+        req: WorkspaceInspectReq,
+    },
+    /// Single chunk of a [`FrameClass::Workspace`] inspection stream.
+    WorkspaceStreamChunk {
+        /// Chunk payload and integrity hashes.
+        chunk: WorkspaceStreamChunk,
+    },
+    /// Client acknowledgement for received workspace stream chunks.
+    WorkspaceStreamAck {
+        /// Stream acknowledgement.
+        ack: WorkspaceStreamAck,
+    },
+    /// Request a host dry-run plan for a multi-step workspace recipe.
+    WorkspaceTxPlanReq {
+        /// Plan request parameters.
+        req: WorkspaceTxPlanReq,
+    },
+    /// Host dry-run transaction plan response bound by `plan_sha256`.
+    WorkspaceTxPlanResp {
+        /// Computed dry-run plan.
+        plan: WorkspaceTxPlan,
+    },
+    /// Hardware P-256 signed commitment authorizing host execution of a planned recipe.
+    WorkspaceTxCommitReq {
+        /// Hardware-signed transaction commit envelope.
+        commit: SignedWorkspaceTxCommit,
+    },
+    /// Live per-step execution or rollback receipt streamed from the host broker.
+    WorkspaceTxStepReceipt {
+        /// Step receipt.
+        receipt: WorkspaceStepReceipt,
+    },
+    /// Terminal workspace transaction outcome and rollback/recovery report.
+    WorkspaceTxResult {
+        /// Terminal transaction result.
+        result: WorkspaceTxResult,
+    },
+}
+
+impl ControlPlaneEvent {
+    /// Returns the `GPTF` v1 [`FrameClass`] used for relay routing and buffering.
+    pub fn frame_class(&self) -> FrameClass {
+        match self {
+            ControlPlaneEvent::ApprovalCreated { .. }
+            | ControlPlaneEvent::ApprovalDecide { .. }
+            | ControlPlaneEvent::ApprovalResolved { .. } => FrameClass::Approval,
+            ControlPlaneEvent::PtySubscribe { .. }
+            | ControlPlaneEvent::PtySnapshot { .. }
+            | ControlPlaneEvent::PtyOutput { .. }
+            | ControlPlaneEvent::PtyUnlockSession { .. }
+            | ControlPlaneEvent::PtyInput { .. }
+            | ControlPlaneEvent::PtyResize { .. } => FrameClass::Pty,
+            _ => FrameClass::Control,
+        }
+    }
+}
+
+#[cfg(test)]
+mod pty_wire_tests {
+    use super::*;
+
+    #[test]
+    fn pty_events_serialize_with_canonical_fields_and_pty_frame_class() {
+        let sub = ControlPlaneEvent::PtySubscribe {
+            session_key: "term-1".into(),
+            max_snapshot_bytes: Some(65536),
+        };
+        assert_eq!(sub.frame_class(), FrameClass::Pty);
+        let sub_json = serde_json::to_value(&sub).unwrap();
+        assert_eq!(sub_json["type"], "pty_subscribe");
+        assert_eq!(sub_json["session_key"], "term-1");
+        assert_eq!(sub_json["max_snapshot_bytes"], 65536);
+        assert_eq!(
+            serde_json::from_value::<ControlPlaneEvent>(sub_json).unwrap(),
+            sub
+        );
+
+        let snap = ControlPlaneEvent::PtySnapshot {
+            session_key: "term-1".into(),
+            data_b64: "SGVsbG8=".into(),
+            truncated: true,
+            cols: 80,
+            rows: 24,
+        };
+        assert_eq!(snap.frame_class(), FrameClass::Pty);
+        let snap_json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(snap_json["type"], "pty_snapshot");
+        assert_eq!(snap_json["data_b64"], "SGVsbG8=");
+        assert_eq!(snap_json["truncated"], true);
+        assert_eq!(
+            serde_json::from_value::<ControlPlaneEvent>(snap_json).unwrap(),
+            snap
+        );
+
+        let unlock = ControlPlaneEvent::PtyUnlockSession {
+            session_key: "term-1".into(),
+            consent_grant_id: "ptyc_abc".into(),
+            step_up: SignedApprovalDecision {
+                host_id: "host-1".into(),
+                ticket_id: "ptyc_abc".into(),
+                input_sha256: "a".repeat(64),
+                decision: ApprovalDecisionKind::AllowOnce,
+                nonce: "nonce-1".into(),
+                issued_at: 100,
+                expires_at: 200,
+                device_id: "mob-1".into(),
+                sig_p256_der_b64: "MEUCIQ==".into(),
+            },
+        };
+        assert_eq!(unlock.frame_class(), FrameClass::Pty);
+        let unlock_json = serde_json::to_value(&unlock).unwrap();
+        assert_eq!(unlock_json["type"], "pty_unlock_session");
+        assert_eq!(unlock_json["consent_grant_id"], "ptyc_abc");
+        assert_eq!(
+            serde_json::from_value::<ControlPlaneEvent>(unlock_json).unwrap(),
+            unlock
+        );
+
+        let resize = ControlPlaneEvent::PtyResize {
+            session_key: "term-1".into(),
+            consent_grant_id: Some("ptyc_abc".into()),
+            cols: 120,
+            rows: 40,
+        };
+        assert_eq!(resize.frame_class(), FrameClass::Pty);
+        let resize_json = serde_json::to_value(&resize).unwrap();
+        assert_eq!(resize_json["type"], "pty_resize");
+        assert_eq!(resize_json["cols"], 120);
+        assert_eq!(resize_json["rows"], 40);
+        assert_eq!(
+            serde_json::from_value::<ControlPlaneEvent>(resize_json).unwrap(),
+            resize
+        );
+
+        let out = ControlPlaneEvent::PtyOutput {
+            session_key: "term-1".into(),
+            chunk_seq: 7,
+            data_b64: "bHM=".into(),
+        };
+        assert_eq!(out.frame_class(), FrameClass::Pty);
+
+        let input = ControlPlaneEvent::PtyInput {
+            session_key: "term-1".into(),
+            consent_grant_id: "ptyc_abc".into(),
+            data_b64: "DQ==".into(),
+        };
+        assert_eq!(input.frame_class(), FrameClass::Pty);
+    }
 }

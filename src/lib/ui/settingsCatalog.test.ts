@@ -72,12 +72,36 @@ describe("matchSettings", () => {
   });
 
   it("keeps a whole category when the category's own name matches", () => {
-    // Searching "graph" should hand back the Graph panel intact, not just the
-    // rows that happen to repeat the word.
-    const graph = SETTINGS_CATALOG.filter((entry) => entry.section === "graph");
-    expect(matchSettings("graph").settings).toEqual(
-      expect.arrayContaining(graph.map((entry) => entry.id)),
+    // Searching "git & code" should hand back the Git & Code panel intact, not just the
+    // rows that happen to repeat the words.
+    const gitCode = SETTINGS_CATALOG.filter((entry) => entry.section === "git-code");
+    expect(matchSettings("git & code").settings).toEqual(
+      expect.arrayContaining(gitCode.map((entry) => entry.id)),
     );
+  });
+
+  it("removes duplicated terminal controls from Appearance while keeping terminal search hits", () => {
+    const ids = new Set(SETTINGS_CATALOG.map((entry) => entry.id));
+    for (const removed of [
+      "terminal-screen-reader",
+      "terminal-gpu",
+      "terminal-option-as-meta",
+      "terminal-smooth-wheel",
+      "terminal-copy-on-select",
+      "terminal-agent-composer",
+      "terminal-scrollback",
+    ]) {
+      expect(ids.has(removed), `${removed} should be removed from SETTINGS_CATALOG`).toBe(false);
+    }
+    expect(matchSettings("webgl").settings).toContain("terminal-input");
+    expect(matchSettings("voiceover").settings).toContain("terminal-input");
+    expect(matchSettings("scrollback").settings).toContain("terminal-type");
+  });
+
+  it("surfaces advanced sections when searching pmset, lappi, or mod", () => {
+    expect(matchSettings("pmset").sections).toContain("awake");
+    expect(matchSettings("lappi").sections).toContain("host-load");
+    expect(matchSettings("mod").sections).toContain("mods");
   });
 
   it("returns nothing, and no sections, when nothing matches", () => {
@@ -238,13 +262,13 @@ describe("search on a host missing a capability", () => {
       }),
     );
     expect(result.settings).toContain("hide-dock");
-    expect(result.sections).toContain("layout");
+    expect(result.sections).toContain("workspace");
   });
 
   it("keeps a whole-section match free of unsupported controls", () => {
-    // "layout" matches the section by name, which keeps all of its controls —
+    // "workspace" matches the section by name, which keeps all of its controls —
     // that shortcut must still not resurrect a gated one.
-    const result = matchSettings("layout", WITHOUT_DOCK);
+    const result = matchSettings("workspace", WITHOUT_DOCK);
     expect(result.settings).not.toContain("hide-dock");
   });
 

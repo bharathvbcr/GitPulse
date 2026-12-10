@@ -117,4 +117,12 @@ describe("TaskBoard source contracts", () => {
     expect(listMarkup).toContain('data-testid="board-agents-error"');
     expect(listMarkup, "<li> elements inside ul.read-notes must keep native listitem role").not.toContain('role="status"');
   });
+
+  it("exposes an explicit Current repository / All workspaces scope toggle defaulting to the active repository", () => {
+    expect(source).toContain('data-testid="task-scope-toggle"');
+    expect(source).toContain('data-testid="task-scope-current-repo"');
+    expect(source).toContain('data-testid="task-scope-all-workspaces"');
+    expect(source).toContain("Current repository");
+    expect(source).toContain("All workspaces");
+  });
 });

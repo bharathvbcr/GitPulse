@@ -56,7 +56,7 @@ const DEFERRED_VIEWS = [
   "StoragePanel",
   "TerminalPanel",
   "CodeStackViewer",
-  "GitHubPanel",
+  "RemotePanel",
   "ReflogViewer",
   "ConflictEditor",
   "PulseView",

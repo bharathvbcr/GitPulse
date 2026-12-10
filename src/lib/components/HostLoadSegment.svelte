@@ -49,7 +49,7 @@
   const instanceId = $props.id();
   const summaryId = `${instanceId}-summary`;
   let triggerEl = $state<HTMLButtonElement | null>(null);
-  let openHealthBtnEl = $state<HTMLButtonElement | null>(null);
+  let openHostBtnEl = $state<HTMLButtonElement | null>(null);
 
   let bar = $derived(bottomBarMetrics($hostLoadPulse, detail, reliefChipInput($hostRelief)));
   let panelModel = $derived(
@@ -58,7 +58,7 @@
 
   function openPanel(): void {
     open = true;
-    void tick().then(() => openHealthBtnEl?.focus());
+    void tick().then(() => openHostBtnEl?.focus());
   }
 
   function closePanel(restoreFocus = false): void {
@@ -71,8 +71,8 @@
     else openPanel();
   }
 
-  function openHealthView(): void {
-    repoStore.setActiveTab("insights", "health");
+  function openHostView(): void {
+    repoStore.setActiveTab("insights", "host");
     closePanel(false);
   }
 
@@ -315,14 +315,14 @@
           </div>
         </div>
         <button
-          bind:this={openHealthBtnEl}
+          bind:this={openHostBtnEl}
           type="button"
-          onclick={openHealthView}
+          onclick={openHostView}
           class="gp-btn shrink-0"
           data-size="sm"
-          data-testid="host-load-open-health"
+          data-testid="host-load-open-host"
         >
-          Open Health
+          Open Host
         </button>
       </div>
 

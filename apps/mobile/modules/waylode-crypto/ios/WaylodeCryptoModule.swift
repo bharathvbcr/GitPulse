@@ -91,19 +91,63 @@ public final class WaylodeCryptoModule: Module {
             return parsed
         }
 
+        AsyncFunction("pinHostEd25519PubKey") { (hostId: String, ed25519PubB64: String) throws in
+            let trimmedHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard
+                !trimmedHost.isEmpty,
+                let pubBytes = Data(base64Encoded: ed25519PubB64.trimmingCharacters(in: .whitespacesAndNewlines)),
+                pubBytes.count == 32
+            else {
+                throw NSError(domain: "WaylodeCrypto", code: 1009, userInfo: [
+                    NSLocalizedDescriptionKey: "pinHostEd25519PubKey requires a non-empty hostId and 32-byte Ed25519 public key.",
+                ])
+            }
+            let account = "gitpulse.host.\(trimmedHost).ed25519_pub"
+            let deleteQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.appGroup,
+                kSecAttrAccount as String: account,
+                kSecAttrAccessGroup as String: Self.appGroup,
+            ]
+            SecItemDelete(deleteQuery as CFDictionary)
+
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.appGroup,
+                kSecAttrAccount as String: account,
+                kSecAttrAccessGroup as String: Self.appGroup,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                kSecValueData as String: pubBytes,
+            ]
+            let status = SecItemAdd(addQuery as CFDictionary, nil)
+            guard status == errSecSuccess else {
+                throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to persist pinned host Ed25519 public key in App Group Keychain.",
+                ])
+            }
+        }
+
+        AsyncFunction("getPendingDenials") { () -> [[String: Any]] in
+            return []
+        }
+
+        AsyncFunction("clearPendingDenial") { (_: String) in
+            // iOS foregrounds directly into the notification response listener.
+        }
+
         AsyncFunction("tunnelInitiatorNew") { (params: [String: Any]) throws -> [String: String] in
             guard
                 let remoteCertJson = params["remote_cert_json"] as? String,
-                let revocationsJson = params["revocations_json"] as? String,
-                let minRevVersion = params["min_revocation_version"] as? Int,
-                let nowSec = params["now_sec"] as? Int64,
+                let minRevVersion = (params["min_revocation_version"] as? NSNumber)?.int64Value,
+                let nowSec = (params["now_sec"] as? NSNumber)?.int64Value,
                 let streamId = params["stream_id"] as? String,
-                let hostEpoch = params["host_epoch"] as? Int
+                let hostEpoch = (params["host_epoch"] as? NSNumber)?.int64Value
             else {
                 throw NSError(domain: "WaylodeCrypto", code: 1004, userInfo: [
                     NSLocalizedDescriptionKey: "Malformed tunnelInitiatorNew params",
                 ])
             }
+            let revocationsJson = params["revocations_json"] as? String
 
             var xSecret = try self.loadSharedKeychainSecret(account: Self.x25519KeyAccount)
             defer { xSecret.resetBytes(in: 0..<xSecret.count) }
@@ -205,7 +249,7 @@ public final class WaylodeCryptoModule: Module {
                 let hostId = request["host_id"] as? String,
                 let ticketId = request["ticket_id"] as? String,
                 let inputSha256 = request["input_sha256"] as? String,
-                let expiresAt = request["expires_at"] as? Int64
+                let expiresAt = (request["expires_at"] as? NSNumber)?.int64Value
             else {
                 throw NSError(domain: "WaylodeCrypto", code: 1003, userInfo: [
                     NSLocalizedDescriptionKey: "Opus M1: signDenyDecision accepts ONLY deny or deny_and_interrupt.",
@@ -222,7 +266,8 @@ public final class WaylodeCryptoModule: Module {
                 decision: decision,
                 nonce: nonce,
                 issuedAt: issuedAt,
-                expiresAt: expiresAt
+                expiresAt: expiresAt,
+                stepUpConfirmed: false
             )
             let sigDer = try self.signWithSecureEnclaveP256(signingBytes: signingBytes)
             return [
@@ -234,6 +279,7 @@ public final class WaylodeCryptoModule: Module {
                 "issued_at": issuedAt,
                 "expires_at": expiresAt,
                 "device_id": deviceId,
+                "step_up_confirmed": false,
                 "sig_p256_der_b64": sigDer.base64EncodedString(),
             ]
         }
@@ -246,8 +292,8 @@ public final class WaylodeCryptoModule: Module {
                 let expectedTicketId = params["expected_ticket_id"] as? String,
                 let expectedInputSha256 = params["expected_input_sha256"] as? String,
                 let revocationsJson = params["revocations_json"] as? String,
-                let minRevVersion = params["min_revocation_version"] as? Int,
-                let nowSec = params["now_sec"] as? Int64
+                let minRevVersion = (params["min_revocation_version"] as? NSNumber)?.int64Value,
+                let nowSec = (params["now_sec"] as? NSNumber)?.int64Value
             else {
                 throw NSError(domain: "WaylodeCrypto", code: 1007)
             }
@@ -326,14 +372,17 @@ public final class WaylodeCryptoModule: Module {
         ]
     }
 
-    private func ensureSecureEnclaveP256Key() throws -> SecKey {
+    private func ensureSecureEnclaveP256Key(authContext: LAContext? = nil) throws -> SecKey {
         let tagData = Self.approvalP256Tag.data(using: .utf8)!
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecAttrApplicationTag as String: tagData,
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecReturnRef as String: true,
         ]
+        if let authContext = authContext {
+            query[kSecUseAuthenticationContext as String] = authContext
+        }
         var item: CFTypeRef?
         if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let key = item {
             return (key as! SecKey)
@@ -364,11 +413,24 @@ public final class WaylodeCryptoModule: Module {
         guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &createErr) else {
             throw createErr?.takeRetainedValue() ?? NSError(domain: "WaylodeCrypto", code: 2004)
         }
+        if let authContext = authContext {
+            var fetchQuery = query
+            fetchQuery[kSecUseAuthenticationContext as String] = authContext
+            var ref: CFTypeRef?
+            if SecItemCopyMatching(fetchQuery as CFDictionary, &ref) == errSecSuccess, let loaded = ref {
+                return (loaded as! SecKey)
+            }
+        }
         return privateKey
     }
 
-    private func signWithSecureEnclaveP256(signingBytes: Data) throws -> Data {
-        let key = try ensureSecureEnclaveP256Key()
+    private func signWithSecureEnclaveP256(
+        signingBytes: Data,
+        localizedReason: String = "Authorize hardware-signed Waylode decision"
+    ) throws -> Data {
+        let context = LAContext()
+        context.localizedReason = localizedReason
+        let key = try ensureSecureEnclaveP256Key(authContext: context)
         var signErr: Unmanaged<CFError>?
         guard let signature = SecKeyCreateSignature(
             key,

@@ -24,12 +24,12 @@ import { hostLoadStatusFixture, idleReportFixture, leaseStatusFixture, previousB
 import { refreshHostLoad } from "../src/lib/stores/hostLoadStore";
 import { DEFAULT_MANVI_STEWARD_SETTINGS, refreshManviSteward, resolveEffectiveStewardPolicy } from "../src/lib/stores/stewardStore";
 import { manviFocusRequest, takeManviFocus } from "../src/lib/ui/manviFocus";
-import { formatAuditCoverage, dependabotBadgeClass } from "../src/lib/health/format";
+import { formatAuditCoverage } from "../src/lib/health/format";
 
 const REPO = "/fixture/GitPulse";
 
 export async function runHealthChecks(ctx) {
-  const { check, root, section, has, flat, wait, until, button, header, agentBar, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
+  const { check, root, section, has, flat, wait, until, button, header, agentBar, fixPopover, openFixPopover, closeFixPopover, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
 
   const copied = [];
   const setClipboard = writeText => window.__gpStubs.set("clipboard", { writeText });
@@ -62,13 +62,14 @@ export async function runHealthChecks(ctx) {
     rule_id: "betterleaks.github-pat", rule_name: "github-pat", path: `src/secret-${i}.env`, line: i + 1,
     confidence: "high", location: "tracked", secret_group: i + 1,
   });
-  const runButton = () => agentBar().querySelector('button[aria-label^="Run "]');
+  const runButton = () => agentBar()?.querySelector('button[aria-label^="Run "]') ?? null;
   // Run asks for repository trust (cmd_repository_trust, terminal/launchRequests.ts
   // `ensureTrusted`) before it files its request on the launch channel (d6ee10745),
   // so the request lands after that round trip, not on the click's own tick. Wait
   // for it (bounded); a launch that never arrives leaves the check after it to fail
   // and say so, rather than ending the page.
-  const startLaunch = async () => { runButton().click(); await until(() => get(terminalLaunchRequests) !== null).catch(() => {}); };
+  const startLaunch = async () => { await openFixPopover(); runButton().click(); await until(() => get(terminalLaunchRequests) !== null).catch(() => {}); };
+  const generateManviPlan = async () => { await openFixPopover(); button("Generate Manvi plan").click(); };
 
   try {
     // The page leaves the GitPulse tab active in its last findings state.
@@ -93,7 +94,7 @@ export async function runHealthChecks(ctx) {
 
     // ---- Remediation plan --------------------------------------------------------
     knobs.fixHandler = () => aiResult("1. Audit: `npm audit`\n2. Update: `npm update`");
-    button("Fix with Manvi").click();
+    await generateManviPlan();
     await until(() => !!section("plan") && has(section("plan"), "Run all steps"));
     check("the model is sent exactly the report that Copy report copies", () => aiCalls.length === 1 && aiCalls[0].report === copiedReport && aiCalls[0].repoPath === REPO);
     knobs.runHandler = (argv) => done({
@@ -131,16 +132,18 @@ export async function runHealthChecks(ctx) {
     check("the step that settled after the switch is still journaled", () => journal("remediation-step").length === staleJournal + 1);
     await rescan("findings");
 
-    button("Fix with Manvi").click();
-    await until(() => !!section("plan") && has(section("plan"), "Rescan health"));
+    await generateManviPlan();
+    await until(() => !!section("plan") && has(section("plan"), "Run all steps"));
+    check("the plan card no longer carries a redundant Rescan health button", () =>
+      !has(section("plan"), "Rescan health"));
     repoStore.setTerminalOpen(false);
     button("Terminal").click(); await tick();
     check("the plan opens the terminal beside it, not instead of it", () =>
       get(repoStore).terminalOpen === true && !!section("plan") && has(section("plan"), "Run all steps"));
     const scansBeforeRescan = scanCalls(REPO);
-    button("Rescan health").click();
+    button("Scan local").click();
     await settle();
-    check("the plan's Rescan health rescans", () => scanCalls(REPO) === scansBeforeRescan + 1);
+    check("Scan local rescans after a remediation plan", () => scanCalls(REPO) === scansBeforeRescan + 1);
     check("a rescan supersedes the plan it was written against", () => !section("plan"));
 
     // ---- Coding-agent launch: the shared channel, the dock, and cancellation ---
@@ -170,6 +173,7 @@ export async function runHealthChecks(ctx) {
     await startLaunch();
     check("the channel is free for the next launch after an aborted one", () => get(terminalLaunchRequests) !== null);
     terminalLaunchRequests.take(REPO).complete(); await wait();
+    await openFixPopover();
     button("Copy prompt for health agent").click(); await wait();
     check("Copy prompt copies the prompt for this repository", () => copied.at(-1).includes(REPO));
     await until(() => !!button("Copy prompt for health agent"));
@@ -181,6 +185,7 @@ export async function runHealthChecks(ctx) {
       has(agentBar(), "Couldn't copy the prompt. Open Preview prompt and copy it from there.") && !!agentBar().querySelector('button[aria-expanded="true"]'));
     document.execCommand = execBefore;
     setClipboard(async text => { copied.push(text); });
+    await closeFixPopover();
 
     // ---- Local scans stay local; GitHub checks are the only credentialed path ---
     let mark = ipcLog.length;
@@ -207,8 +212,15 @@ export async function runHealthChecks(ctx) {
     mark = ipcLog.length;
     await switchTo("/fixture/NoAuto");
     await wait(300);
-    check("with the preference off a new repository makes no GitHub request and says nothing was checked", () =>
-      calls(mark, "cmd_github").length === 0 && has(section("dependabot"), "Not checked") && has(section("code-scanning"), "Not checked"));
+    check("with the preference off a new repository makes no GitHub request and shows one consolidated unchecked notice", () => {
+      const notice = root.querySelector('[data-testid="github-alerts-unchecked"]');
+      return calls(mark, "cmd_github").length === 0
+        && !!notice
+        && notice.getAttribute("data-tone") === "unknown"
+        && has(notice, "Dependabot and Code Scanning are not checked")
+        && !section("dependabot")
+        && !section("code-scanning");
+    });
     interfaceStore.setAutoScanGithubAlerts(true);
     mark = ipcLog.length;
     await switchTo("/fixture/Auto");
@@ -294,21 +306,24 @@ export async function runHealthChecks(ctx) {
     button("Scan local").click();
     await settle();
     check("a new scan clears the stale action error", () => !has(root, "Fixture opener refused"));
-    check("Dependabot severities of any casing tint the header badge by the shared normalizer", () => {
-      const badge = [...header().querySelectorAll("span")].find(node => node.textContent.includes("Dependabot"));
-      return !!badge && badge.className.includes(dependabotBadgeClass([{ severity: "high" }]));
+    const dependabotFacetChip = () =>
+      [...section("summary").querySelectorAll('[aria-label="Health summary by area"] .gp-chip')]
+        .find(node => node.textContent.includes("Dependabot"));
+    check("Dependabot severities of any casing tint the summary facet chip", () => {
+      const chip = dependabotFacetChip();
+      return !!chip && chip.getAttribute("data-tone") === "danger" && !has(header(), "Dependabot");
     });
     knobs.severity = "Critical";
     button("Check GitHub alerts").click(); await settle();
     check("a mixed-case critical alert tints like critical", () => {
-      const badge = [...header().querySelectorAll("span")].find(node => node.textContent.includes("Dependabot"));
-      return !!badge && badge.className.includes(dependabotBadgeClass([{ severity: "critical" }]));
+      const chip = dependabotFacetChip();
+      return !!chip && chip.getAttribute("data-tone") === "danger";
     });
     knobs.severity = "MODERATE";
     button("Check GitHub alerts").click(); await settle();
     check("a moderate alert tints differently from a high one", () => {
-      const badge = [...header().querySelectorAll("span")].find(node => node.textContent.includes("Dependabot"));
-      return !!badge && badge.className.includes(dependabotBadgeClass([{ severity: "moderate" }])) && dependabotBadgeClass([{ severity: "moderate" }]) !== dependabotBadgeClass([{ severity: "high" }]);
+      const chip = dependabotFacetChip();
+      return !!chip && chip.getAttribute("data-tone") === "warn";
     });
     knobs.severity = "HIGH";
     button("Check GitHub alerts").click(); await settle();
@@ -399,9 +414,12 @@ export async function runHealthChecks(ctx) {
       section("secrets").querySelectorAll("tbody tr").length === 5 && has(section("secrets"), "Show all 12 findings"));
     section("secrets").querySelector("[data-list-preview-toggle]").click(); await tick();
     check("Show all reveals every finding", () => section("secrets").querySelectorAll("tbody tr").length === 12);
-    button("Fix with agent").click(); await wait();
-    check("Fix with agent selects the secrets task and opens its prompt for review", () =>
-      agentBar().querySelector('select[aria-label="Health agent task"]').value === "secrets"
+    button("Fix with agent").click();
+    await until(() => !!fixPopover());
+    await wait();
+    check("Fix with agent opens the Fix popover on the secrets task with prompt preview visible and focuses Run", () =>
+      !!fixPopover()
+        && agentBar().querySelector('select[aria-label="Health agent task"]').value === "secrets"
         && agentBar().querySelector("textarea").value.includes("SECRETS SCAN")
         && has(agentBar(), "Attaches the secrets scan shown below")
         && document.activeElement === runButton());
@@ -414,6 +432,7 @@ export async function runHealthChecks(ctx) {
         && request.prompt.includes("Never print, echo, log, paste or commit a secret value");
     });
     terminalLaunchRequests.take(REPO).complete(); await wait();
+    await closeFixPopover();
     knobs.secrets = null;
     button("Rescan secrets").click();
     await until(() => !button("Rescan secrets").disabled);

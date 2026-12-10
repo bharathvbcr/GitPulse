@@ -99,6 +99,8 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
  * quietly grow. Stale entries (handler removed from the registry) also fail,
  * keeping the list honest.
  */
+// cmd_github_pr_diff is not listed: PullRequestDetail still invokes it for
+// non-GitHub forges, which have no paginated files endpoint.
 export const ORPHAN_ALLOWLIST = Object.freeze({});
 
 // "coverage" is deliberately absent: src/lib/coverage holds production invoke

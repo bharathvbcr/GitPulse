@@ -74,9 +74,22 @@
     try { return window.localStorage; } catch { return null; }
   }
 
+  const PALETTE_MODE_ORDER: readonly PaletteMode[] = [
+    "commands", "files", "symbols", "workspace",
+    "repositories", "branches", "commits", "help",
+  ];
+  const orderedModes = [
+    ...PALETTE_MODE_ORDER
+      .map(modeId => PALETTE_MODES.find(entry => entry.mode === modeId))
+      .filter((entry): entry is (typeof PALETTE_MODES)[number] => Boolean(entry)),
+    ...PALETTE_MODES.filter(entry => !PALETTE_MODE_ORDER.includes(entry.mode)),
+  ];
+
   let parsed = $derived(parsePaletteQuery(query));
   let mode = $derived.by(() => parsed.mode);
   let effectiveSearchText = $derived(parsed.text);
+  let semanticToggle = $state(false);
+  let semanticActive = $derived(mode === "workspace" && (parsed.semantic || semanticToggle));
   let currentMode = $derived(PALETTE_MODES.find(entry => entry.mode === mode) ?? PALETTE_MODES[0]);
   let repoPath = $derived($currentRepoPath);
   let commands = $derived.by(() => {
@@ -103,7 +116,7 @@
     const path = repoPath;
     const generation = repoGeneration;
     const searchText = searchMode === "files" ? "" : effectiveSearchText;
-    const semantic = searchMode === "workspace" ? parsed.semantic : false;
+    const semantic = searchMode === "workspace" ? semanticActive : false;
     void generation; void retrySignal;
     if (!open || !path || !(searchMode === "files" || searchMode === "symbols" || searchMode === "workspace") || (searchMode !== "files" && !searchText)) {
       searchResult = emptySearch();
@@ -111,6 +124,24 @@
     }
     return scheduleSearch({ mode: searchMode, repoPath: path, text: searchText, semantic }, result => { searchResult = result; });
   });
+
+  $effect(() => {
+    if (mode !== "workspace") {
+      untrack(() => { semanticToggle = false; });
+    }
+  });
+
+  function toggleSemanticRanking() {
+    if (semanticActive) {
+      semanticToggle = false;
+      if (parsed.semantic) {
+        setQuery(query.replace(/~\s*$/, ""));
+      }
+    } else {
+      semanticToggle = true;
+    }
+    focusInput();
+  }
 
   function changeMode(next: PaletteMode) {
     setQuery(PALETTE_MODES.find(entry => entry.mode === next)?.prefix ?? ">");
@@ -334,9 +365,25 @@
   });
 </script>
 
+{#snippet semanticToggleButton()}
+  {#if mode === "workspace"}
+    <button
+      type="button"
+      class="gp-chip shrink-0 cursor-pointer"
+      data-tone={semanticActive ? "accent" : "neutral"}
+      data-testid="palette-semantic-toggle"
+      aria-pressed={semanticActive}
+      title="Rank cross-repository symbol matches by TF-IDF relevance (same as trailing ~)"
+      onclick={toggleSemanticRanking}
+    >
+      Rank by relevance
+    </button>
+  {/if}
+{/snippet}
+
 {#snippet modesNav()}
   <nav class="palette-modes" aria-label="Search mode">
-    {#each PALETTE_MODES as entry}<button type="button" aria-pressed={mode === entry.mode} title={entry.hint} onclick={() => changeMode(entry.mode)}><span>{entry.label}</span><kbd>{entry.prefix}</kbd></button>{/each}
+    {#each orderedModes as entry}<button type="button" aria-pressed={mode === entry.mode} title={entry.hint} onclick={() => changeMode(entry.mode)}><span>{entry.label}</span><kbd>{entry.prefix}</kbd></button>{/each}
   </nav>
 {/snippet}
 
@@ -406,7 +453,10 @@
       onpointerdown={(event) => event.preventDefault()}
       class="palette-card palette-inline gp-card bg-surface text-textPrimary border border-edgeStrong shadow-float"
       style="position: fixed; top: {cardBox.top}px; left: {cardBox.left}px; width: {cardBox.width}px; z-index: {LAYERS.MENU}">
-      <div class="palette-header palette-header-inline">{@render modesNav()}</div>
+      <div class="palette-header palette-header-inline">
+        {@render modesNav()}
+        {#if mode === "workspace"}<div class="palette-inline-tools">{@render semanticToggleButton()}</div>{/if}
+      </div>
       {@render cardBody()}
     </div>
   {/if}
@@ -427,6 +477,7 @@
             placeholder={currentMode.hint} aria-label="Search commands and repositories" role="combobox" aria-expanded="true" aria-autocomplete="list"
             aria-controls={listboxId} aria-describedby="{idp}-status {idp}-detail"
             aria-activedescendant={activeCommand ? `${idp}-option-${highlighted}` : undefined} />
+          {@render semanticToggleButton()}
           {#if query}<button type="button" class="palette-clear" onclick={() => { dialogQuery = ""; inputEl?.focus(); }} aria-label="Clear search"><X size={14} /></button>{/if}
         </div>
         {@render modesNav()}
@@ -451,10 +502,12 @@
   .palette-search { gap:12px; padding:19px 0 17px; }
   input { min-width:0; width:100%; background:transparent; border:0; border-radius: var(--gp-r-xs); font-size: var(--text-lg); color:var(--color-textPrimary); }
   input::placeholder { color:var(--color-textMuted); font-size: var(--text-sm); }
-  .palette-modes { display:flex; gap:3px; overflow-x:auto; padding-bottom:12px; }
-  .palette-modes button { display:flex; align-items:center; gap:5px; padding:5px 7px; font-size:var(--text-micro); white-space:nowrap; border-radius: var(--gp-r-full); color:var(--color-textMuted); }
+  .palette-modes { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:4px; padding-bottom:12px; }
+  .palette-modes button { display:flex; align-items:center; justify-content:space-between; gap:5px; min-width:0; padding:5px 8px; font-size:var(--text-micro); white-space:nowrap; border-radius: var(--gp-r-full); color:var(--color-textMuted); }
+  .palette-modes button span { overflow:hidden; text-overflow:ellipsis; }
   .palette-modes button[aria-pressed="true"] { background:var(--mac-fill-surface-hover, rgb(var(--c-surface-hover))); color:var(--color-accent); }
-  .palette-modes kbd { opacity:.65; font-size:var(--text-micro); }
+  .palette-modes kbd { opacity:.65; font-size:var(--text-micro); flex-shrink:0; }
+  .palette-inline-tools { display:flex; justify-content:flex-end; padding-bottom:10px; }
   .palette-meta { justify-content:space-between; padding:10px 18px 7px; border-top:1px solid var(--color-border); font-size:var(--text-micro); color:var(--color-textMuted); }
   .palette-results { min-height:130px; max-height:390px; overflow-y:auto; overscroll-behavior:contain; padding:0 8px 8px; }
   .palette-option { display:flex; align-items:center; gap:11px; text-align:left; width:100%; padding:10px; border-radius: var(--gp-r-sm); color:var(--color-textPrimary); }

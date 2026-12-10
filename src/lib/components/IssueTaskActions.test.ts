@@ -7,7 +7,7 @@ import IssueTaskActions from "./IssueTaskActions.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "IssueTaskActions.svelte"), "utf8");
-const panel = readFileSync(join(here, "GitHubPanel.svelte"), "utf8");
+const panel = readFileSync(join(here, "RemotePanel.svelte"), "utf8");
 
 const issue = { number: 7, title: "Crash on open", state: "OPEN", url: "https://example.invalid/7", labels: ["bug"], updated_at: "", author: "a" };
 
@@ -80,7 +80,7 @@ describe("IssueTaskActions task integration", () => {
 
   it("navigates to the Tasks board from a row and from the notice", () => {
     expect(source).toContain("function openTasksView()");
-    expect(source).toContain('repoStore.setViewSection("work", "tasks")');
+    expect(source).toContain("interfaceStore.setTasksOpen(true)");
     expect(source).toContain("Open Tasks");
   });
 
@@ -120,5 +120,16 @@ describe("IssueTaskActions task integration", () => {
     expect(source).toContain("onclick={() => loadRepoTasks()}");
     expect(source).toContain("<span>Try again</span>");
     expect(source).toContain("Task import paused");
+  });
+
+  it("links imported issues with outbound_opt_in false and exposes Sync now and pending proposal indicator", () => {
+    expect(source).toContain("linkGitHubIssue({");
+    expect(source).toContain("outbound_opt_in: false");
+    expect(source).toContain("last_seen: issueInfoToSnapshot(issue)");
+    expect(source).toContain("listAllGitHubIssueSync");
+    expect(source).toContain("pollGitHubIssue({");
+    expect(source).toContain('data-testid="issue-sync-pending"');
+    expect(source).toContain('data-testid="issue-sync-now"');
+    expect(source).toContain("<span>Sync now</span>");
   });
 });

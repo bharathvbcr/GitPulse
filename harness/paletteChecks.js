@@ -72,6 +72,34 @@ await open();
 if (params.has("check")) {
  try {
   check("palette opens focused", document.activeElement === input());
+  {
+    const modesNav = root.querySelector(".palette-modes");
+    const chips = [...root.querySelectorAll(".palette-modes button")];
+    const labels = chips.map(b => b.querySelector("span")?.textContent?.trim());
+    const rows = new Set(chips.map(b => Math.round(b.getBoundingClientRect().top)));
+    check("all eight palette mode chips render in two aligned rows with zero horizontal overflow",
+      chips.length === 8 &&
+      labels.join(",") === "Commands,Files,Symbols,Workspace,Repositories,Branches,Commits,Help" &&
+      rows.size === 2 &&
+      modesNav && modesNav.scrollWidth <= modesNav.clientWidth + 1);
+  }
+  await type("::rankcheck");
+  {
+    const toggle = root.querySelector('[data-testid="palette-semantic-toggle"]');
+    const beforeCalls = calls.filter(c => c.cmd === "cmd_workspace_search").length;
+    check("Workspace mode shows an interactive Rank by relevance toggle", Boolean(toggle) && toggle.textContent.includes("Rank by relevance") && toggle.getAttribute("aria-pressed") === "false");
+    toggle?.click();
+    await settle();
+    await waitFor(() => calls.filter(c => c.cmd === "cmd_workspace_search").length > beforeCalls);
+    const lastWs = calls.filter(c => c.cmd === "cmd_workspace_search").at(-1);
+    check("Rank by relevance activates semantic ranking without appending ~",
+      toggle?.getAttribute("aria-pressed") === "true" &&
+      input().value === "::rankcheck" &&
+      !input().value.endsWith("~") &&
+      lastWs?.args?.semantic === true);
+    toggle?.click();
+    await settle();
+  }
   await type("?"); option("Type #").click(); await settle();
   check("help changes mode without closing", Boolean(input()) && input().value === "#");
   await open(); await type(":older"); await waitFor(() => pending.has("older"));

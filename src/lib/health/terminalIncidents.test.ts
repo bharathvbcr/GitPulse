@@ -45,17 +45,18 @@ describe("terminal incidents", () => {
     expect(describeSender(incident("a", 1))).toBe("unknown (no launchd job reported a sender)");
   });
 
-  it("is a catalogued Health section and uses the command and event the backend defines", () => {
+  it("lives in HostPanel and uses the command and event the backend defines", () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const read = (p: string) => readFileSync(join(here, p), "utf8");
-    expect(read("sections.ts")).toContain('id: "terminal-incidents"');
+    expect(read("sections.ts")).not.toContain('id: "terminal-incidents"');
     expect(read("terminalIncidents.ts")).toContain('"cmd_terminal_incidents"');
-    // One owner for the event name: the Health view subscribes through the
+    // One owner for the event name: the Host view subscribes through the
     // shared constant, which names the event the backend emits.
     expect(read("terminalIncidents.ts")).toMatch(/listen<unknown>\(INCIDENT_EVENT,/);
     expect(read("../terminal/incident.ts")).toContain('INCIDENT_EVENT = "terminal-incident"');
     expect(rustEmits(read("../../../src-tauri/src/terminal/incident.rs"))).toBe(true);
-    expect(read("../components/HealthPanel.svelte")).toContain("<TerminalIncidentsSection />");
+    expect(read("../components/HostPanel.svelte")).toContain("<TerminalIncidentsSection");
+    expect(read("../components/HealthPanel.svelte")).not.toContain("<TerminalIncidentsSection");
     const rust = read("../../../src-tauri/src/terminal/incident.rs");
     for (const field of ["id", "signal", "at_ms", "session_ids", "sender", "sender_note"]) {
       expect(rust, field).toMatch(new RegExp(`pub ${field}:`));
@@ -64,7 +65,7 @@ describe("terminal incidents", () => {
 
   it("renders its section shell", () => {
     const { body } = render(TerminalIncidentsSection);
-    expect(body).toContain('data-health-section="terminal-incidents"');
+    expect(body).toContain('data-host-section="terminal-incidents"');
   });
 
   it("renders Reopen N agents ledger offers, not restorable shells, unreadable corrupt rows, and per-row errors in Health (S2-03 & S2-05)", () => {

@@ -237,3 +237,30 @@ describe("CodeStackViewer cascade contracts", () => {
     expect(submitFn).toContain("destructive: true");
   });
 });
+
+describe("CodeStackViewer two-pass stack sync & post-merge sync", () => {
+  it("removes manual gh pr edit copy commands in favor of automated backend retargeting", () => {
+    expect(source).not.toContain("gh pr edit");
+    expect(source).not.toContain("Copy cmd");
+    expect(source).toContain('data-testid="stack-retarget-badge"');
+    expect(source).toContain('data-testid="stack-sync-passes"');
+  });
+
+  it("uses force-with-lease for diverged branches and routes PR mutations through cmd_forge_pr_action", () => {
+    expect(source).toContain('item.pushMode === "force_with_lease"');
+    expect(source).toContain("repoStore.push(undefined, item.branch, force, target)");
+    expect(source).toContain("runForgePrAction(");
+    expect(source).toContain("readForgePrBody(");
+    expect(source).toContain("discoverForgeRemote(");
+    expect(source).toContain("readGitHubContext<GitHubContext>(repoPath)");
+  });
+
+  it("provides a Sync Merged workflow that fetches, restacks, retargets, and confirms before deleting local branches", () => {
+    expect(source).toContain('data-testid="stack-sync-merged-btn"');
+    expect(source).toContain("async function syncMergedStack()");
+    expect(source).toContain("repoStore.fetch(");
+    expect(source).toContain("planPostMergeSync(");
+    expect(source).toContain("Delete merged local branches");
+    expect(source).toContain("repoStore.deleteBranch(");
+  });
+});

@@ -115,4 +115,11 @@ describe("SecretsSection", () => {
     expect(body).toContain("No repository open");
     expect(body).not.toContain("Fix with agent");
   });
+
+  it("uses secrets-verdict as the single clean-state notice without a duplicate EmptyState card", () => {
+    expect(source).toContain('data-testid="secrets-verdict"');
+    expect(source).toContain('data-testid="secrets-scope"');
+    expect(source).not.toContain("Nothing to rotate");
+    expect(source).not.toContain("<EmptyState");
+  });
 });

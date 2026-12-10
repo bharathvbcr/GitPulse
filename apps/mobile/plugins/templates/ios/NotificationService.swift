@@ -65,6 +65,26 @@ final class NotificationService: UNNotificationServiceExtension {
                 mutableContent.userInfo["ticket_id"] = ticketId
                 mutableContent.userInfo["deep_link"] = "gitpulse://approvals/\(ticketId)"
             }
+            if let hostId = preview.hostId {
+                mutableContent.userInfo["host_id"] = hostId
+            }
+            if let inputSha256 = preview.inputSha256 {
+                mutableContent.userInfo["input_sha256"] = inputSha256
+            }
+            if let expiresAt = preview.expiresAt {
+                mutableContent.userInfo["expires_at"] = expiresAt
+            }
+            let hasDenyMetadata =
+                (preview.ticketId?.isEmpty == false) &&
+                (preview.hostId?.isEmpty == false) &&
+                (preview.inputSha256?.isEmpty == false)
+            if hasDenyMetadata {
+                mutableContent.userInfo["preview_authenticated"] = true
+                mutableContent.categoryIdentifier = Self.approvalCategoryIdentifier
+            } else {
+                mutableContent.userInfo.removeValue(forKey: "preview_authenticated")
+                mutableContent.categoryIdentifier = ""
+            }
         } catch {
             applyGenericFallback(to: mutableContent)
         }
@@ -83,18 +103,29 @@ final class NotificationService: UNNotificationServiceExtension {
         content.title = "Waylode Approval Required"
         content.subtitle = ""
         content.body = "Open Waylode to inspect the full command and verify its hash before deciding."
-        content.categoryIdentifier = Self.approvalCategoryIdentifier
+        content.categoryIdentifier = ""
+        content.userInfo.removeValue(forKey: "preview_authenticated")
+        content.userInfo.removeValue(forKey: "ticket_id")
+        content.userInfo.removeValue(forKey: "host_id")
+        content.userInfo.removeValue(forKey: "input_sha256")
+        content.userInfo.removeValue(forKey: "expires_at")
         content.sound = .default
     }
 
     private struct DecryptedPreview: Decodable {
         let ticketId: String?
+        let hostId: String?
+        let inputSha256: String?
+        let expiresAt: Int64?
         let title: String
         let subtitle: String
         let body: String
 
         enum CodingKeys: String, CodingKey {
             case ticketId = "ticket_id"
+            case hostId = "host_id"
+            case inputSha256 = "input_sha256"
+            case expiresAt = "expires_at"
             case title
             case subtitle
             case body

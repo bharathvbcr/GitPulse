@@ -74,7 +74,11 @@
     FolderOpen,
     ShieldCheck,
     Code,
+    ChevronDown,
   } from "@lucide/svelte";
+  import { portal } from "../dom/portal";
+  import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
+  import { LAYERS } from "../ui/layers";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import {
     harnessStore,
@@ -94,11 +98,13 @@
   import { HEALTH_AGENT_ACTIONS, healthAgentPrompt, type HealthAgentAction } from "../health/agentPrompts";
   import {
     parseDepsHealthReport,
+    type CodeScanningAlertsPage,
+    type DependabotAlertsPage,
     type Vulnerability,
   } from "../health/types";
+  import { mergeUniqueByKey } from "../github/pagination";
 
   import {
-    dependabotBadgeClass as badgeClassFor,
     formatAuditCoverage,
     severityLabel,
     toneLabel,
@@ -108,7 +114,14 @@
   import { describeFailure, describeFailureText } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
+  import InsightsToolsMenu from "./insights/InsightsToolsMenu.svelte";
   import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
+  import {
+    HEALTH_DOMAINS,
+    healthSection,
+    sectionMatchesDomain,
+    type HealthDomainFilter,
+  } from "../health/sections";
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
@@ -117,12 +130,9 @@
   import { keyedList } from "../ui/eachKeys";
   import HealthSection from "./health/HealthSection.svelte";
   import HealthTable from "./health/HealthTable.svelte";
-  import HostLoadSection from "./health/HostLoadSection.svelte";
   import HealthSummaryCard from "./health/HealthSummaryCard.svelte";
   import GithubAlertsSection from "./health/GithubAlertsSection.svelte";
   import AlertLinkButton from "./health/AlertLinkButton.svelte";
-  import TerminalIncidentsSection from "./health/TerminalIncidentsSection.svelte";
-  import HostReliefSection from "./health/HostReliefSection.svelte";
   import SecretsSection from "./health/SecretsSection.svelte";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { runManviAction } from "../terminal/manviAction";
@@ -153,9 +163,13 @@
   let dependabot = $state<DependabotReport | null>(null);
   let dependabotCheckedAt = $state<number | null>(null);
   let dependabotRequestFailed = $state(false);
+  let dependabotLoadingMore = $state(false);
+  let dependabotLoadMoreError = $state<string | null>(null);
   let codeScanning = $state<CodeScanningReport | null>(null);
   let codeScanningCheckedAt = $state<number | null>(null);
   let codeScanningRequestFailed = $state(false);
+  let codeScanningLoadingMore = $state(false);
+  let codeScanningLoadMoreError = $state<string | null>(null);
   let deadSymbols = $state<CodeintelDeadSymbol[]>([]);
   let deadSymbolsAvailable = $state(false);
   let deadSymbolsReason = $state<string | null>(null);
@@ -278,22 +292,8 @@
   let auditCensus = $derived(formatAuditCoverage(report?.audit_coverage));
   let auditsRan = $derived((report?.scanners_ran ?? []).length > 0);
 
-  /** Open Dependabot alerts, for the header badge. */
-  let openDependabotCount = $derived(
-    dependabot?.available ? dependabot.alerts.length : 0,
-  );
-  let dependabotBadgeClass = $derived(
-    dependabot?.available ? badgeClassFor(dependabot.alerts) : "",
-  );
   let displayedDependabotFreshness = $derived(
     dependabotCheckedAt === null ? null : dependabotFreshness(dependabotCheckedAt),
-  );
-  /** Open code scanning alerts, for the header badge. */
-  let openCodeScanningCount = $derived(
-    codeScanning?.available ? codeScanning.alerts.length : 0,
-  );
-  let codeScanningBadgeClass = $derived(
-    codeScanning?.available ? badgeClassFor(codeScanning.alerts) : "",
   );
   let displayedCodeScanningFreshness = $derived(
     codeScanningCheckedAt === null ? null : dependabotFreshness(codeScanningCheckedAt),
@@ -393,9 +393,155 @@
     () => new Map((summary?.facets ?? []).map((facet) => [facet.id, facet])),
   );
 
+  /** True while `HealthSummaryCard` is rendered at the top of the scroll. */
+  let hasSummary = $derived(Boolean(shownReport && summary));
+
   /** A section's tone, or null before there is a scan to have an opinion on. */
   function facetTone(id: string): HealthTone | null {
     return facetById.get(id)?.tone ?? null;
+  }
+
+  const COLLAPSIBLE_SECTION_IDS = [
+    "vulnerabilities",
+    "dependabot",
+    "code-scanning",
+    "secrets",
+    "issues",
+    "outdated",
+    "packages",
+    "code-graph",
+    "dead-code",
+  ] as const;
+
+  let domainFilter = $state<HealthDomainFilter>("all");
+  let sectionOverrides = $state<Record<string, boolean>>({});
+  let sectionTones = $derived.by<Record<string, HealthTone | null>>(() => ({
+    vulnerabilities: facetTone("vulnerabilities"),
+    dependabot: facetTone("dependabot"),
+    "code-scanning": facetTone("code-scanning"),
+    secrets: facetTone("secrets"),
+    issues: facetTone("issues"),
+    outdated: facetTone("outdated"),
+    packages: null,
+    "code-graph": codegraph?.available ? "clear" : "unknown",
+    "dead-code": facetTone("dead-code"),
+  }));
+
+  function defaultSectionOpen(id: string): boolean {
+    // Secondary domains start collapsed so the summary and security findings
+    // lead (catalog `defaultCollapsed`); a tone escalation still expands them.
+    if (healthSection(id)?.defaultCollapsed) return false;
+    switch (id) {
+      case "vulnerabilities":
+        return facetTone("vulnerabilities") !== "clear" || vulnerabilitiesTotal > 0;
+      case "dependabot":
+        return facetTone("dependabot") !== "clear" || (dependabot?.alerts.length ?? 0) > 0;
+      case "code-scanning":
+        return facetTone("code-scanning") !== "clear" || (codeScanning?.alerts.length ?? 0) > 0;
+      case "secrets":
+        return facetTone("secrets") !== "clear" || (secretsReport?.findings_total ?? 0) > 0;
+      case "issues":
+        return facetTone("issues") !== "clear" || issuesTotal > 0;
+      case "outdated":
+        return facetTone("outdated") !== "clear" || outdatedTotal > 0;
+      case "packages":
+        return false;
+      case "code-graph":
+        return !codegraph?.available || Boolean(codegraphReadError);
+      case "dead-code":
+        return facetTone("dead-code") !== "clear" || deadSymbols.length > 0 || deadSymbolsTotal > 0;
+      default:
+        return true;
+    }
+  }
+
+  let prevSectionTones: Record<string, HealthTone | null> = {};
+  function isUrgentTone(tone: HealthTone | null | undefined): boolean {
+    return tone === "critical" || tone === "warn" || tone === "unknown";
+  }
+
+  $effect(() => {
+    const current = sectionTones;
+    let nextOverrides: Record<string, boolean> | null = null;
+    for (const id of COLLAPSIBLE_SECTION_IDS) {
+      const prev = prevSectionTones[id];
+      const now = current[id];
+      if (prev !== undefined && !isUrgentTone(prev) && isUrgentTone(now)) {
+        if (sectionOverrides[id] === false) {
+          nextOverrides ??= { ...sectionOverrides };
+          delete nextOverrides[id];
+        }
+        if (!defaultSectionOpen(id)) {
+          nextOverrides ??= { ...sectionOverrides };
+          nextOverrides[id] = true;
+        }
+      }
+    }
+    prevSectionTones = { ...current };
+    if (nextOverrides) {
+      sectionOverrides = nextOverrides;
+    }
+  });
+
+  function sectionVisible(id: string): boolean {
+    return !shownReport || sectionMatchesDomain(id, domainFilter);
+  }
+
+  function isSectionOpen(id: string): boolean {
+    if (id in sectionOverrides) return sectionOverrides[id];
+    if (shownReport && domainFilter !== "all") return true;
+    return defaultSectionOpen(id);
+  }
+
+  function setSectionOpen(id: string, next: boolean) {
+    sectionOverrides = { ...sectionOverrides, [id]: next };
+  }
+
+  function selectDomainFilter(next: HealthDomainFilter) {
+    domainFilter = next;
+    if (next !== "all") {
+      const cleaned = { ...sectionOverrides };
+      for (const id of COLLAPSIBLE_SECTION_IDS) {
+        if (sectionMatchesDomain(id, next) && cleaned[id] === false) {
+          delete cleaned[id];
+        }
+      }
+      sectionOverrides = cleaned;
+    }
+  }
+
+  let visibleCollapsibleIds = $derived(
+    COLLAPSIBLE_SECTION_IDS.filter((id) => sectionVisible(id)),
+  );
+  let anyVisibleCollapsed = $derived(
+    visibleCollapsibleIds.some((id) => !isSectionOpen(id)),
+  );
+  let anyVisibleClearExpanded = $derived(
+    visibleCollapsibleIds.some((id) => !defaultSectionOpen(id) && isSectionOpen(id)),
+  );
+
+  function toggleExpandCollapseAll() {
+    if (anyVisibleCollapsed) {
+      const next = { ...sectionOverrides };
+      for (const id of visibleCollapsibleIds) next[id] = true;
+      sectionOverrides = next;
+    } else {
+      const next = { ...sectionOverrides };
+      for (const id of visibleCollapsibleIds) {
+        if (!defaultSectionOpen(id)) {
+          next[id] = false;
+        }
+      }
+      sectionOverrides = next;
+    }
+  }
+
+  async function handleSummaryJump(id: string) {
+    if (!sectionMatchesDomain(id, domainFilter)) {
+      domainFilter = "all";
+    }
+    sectionOverrides = { ...sectionOverrides, [id]: true };
+    await tick();
   }
 
   /**
@@ -403,10 +549,9 @@
    *
    * The summary card's facet chips double as the page's navigation, and a
    * chip that scrolls nowhere is worse than a chip that does not offer to.
-   * Every catalog section renders whenever there is a report — an explicit
-   * "not checked" beats the blank space that used to make "looked, found
-   * nothing" and "never looked" identical — so this is the report plus the
-   * two conditional sections.
+   * Every catalog section renders whenever there is a report — except the two
+   * GitHub alert sections when neither feed has been checked yet, which
+   * collapse into one shared unchecked notice.
    */
   let renderedSections = $derived.by(() => {
     const ids = new Set<string>();
@@ -415,8 +560,7 @@
     if (plan || fixing) ids.add("plan");
     for (const id of [
       "vulnerabilities",
-      "dependabot",
-      "code-scanning",
+      ...(dependabot || codeScanning ? ["dependabot", "code-scanning"] : []),
       "secrets",
       "issues",
       "outdated",
@@ -459,13 +603,13 @@
   }));
   let dependabotCount = $derived.by<SectionCount>(() => ({
     shown: dependabot?.alerts.length ?? 0,
-    total: dependabot?.alerts.length ?? 0,
-    atLeast: dependabot?.truncated === true,
+    total: dependabot?.total_count ?? dependabot?.alerts.length ?? 0,
+    atLeast: dependabot?.truncated === true && typeof dependabot?.total_count !== "number",
   }));
   let codeScanningCount = $derived.by<SectionCount>(() => ({
     shown: codeScanning?.alerts.length ?? 0,
-    total: codeScanning?.alerts.length ?? 0,
-    atLeast: codeScanning?.truncated === true,
+    total: codeScanning?.total_count ?? codeScanning?.alerts.length ?? 0,
+    atLeast: codeScanning?.truncated === true && typeof codeScanning?.total_count !== "number",
   }));
 
   /**
@@ -741,6 +885,8 @@
     dependabotInflight = guard;
     checkingGithub = true;
     actionError = null;
+    dependabotLoadMoreError = null;
+    codeScanningLoadMoreError = null;
     try {
       const snapshot = await loadGithubAlerts(repoPath, {
         force: options?.force === true,
@@ -762,6 +908,96 @@
       );
     } finally {
       if (guard.isLive()) checkingGithub = false;
+    }
+  }
+
+  async function loadMoreDependabotAlerts() {
+    const repoPath = $repoStore.currentPath;
+    const current = dependabot;
+    if (!repoPath || !current || !current.has_more || !current.next_cursor || dependabotLoadingMore) {
+      return;
+    }
+    dependabotLoadingMore = true;
+    dependabotLoadMoreError = null;
+    try {
+      const page = await invoke<DependabotAlertsPage>("cmd_github_dependabot_alerts_page", {
+        repoPath,
+        cursor: current.next_cursor,
+        pageSize: 50,
+      });
+      if ($repoStore.currentPath !== repoPath || dependabot !== current) return;
+      const mergedAlerts = mergeUniqueByKey(current.alerts, page.items, (a) => a.number);
+      const next: DependabotReport = {
+        ...current,
+        alerts: mergedAlerts,
+        total_count: page.total_count ?? current.total_count ?? null,
+        has_more: page.has_more,
+        truncated: page.has_more,
+        next_cursor: page.next_cursor ?? null,
+      };
+      dependabot = next;
+      if (page.warning) dependabotLoadMoreError = page.warning;
+      if (codeScanning && dependabotCheckedAt !== null) {
+        cacheDependabotResult(
+          repoPath,
+          next,
+          dependabotCheckedAt,
+          dependabotRequestFailed,
+          codeScanning,
+          codeScanningRequestFailed,
+        );
+      }
+    } catch (err) {
+      if ($repoStore.currentPath === repoPath) {
+        dependabotLoadMoreError = formatError(err);
+      }
+    } finally {
+      dependabotLoadingMore = false;
+    }
+  }
+
+  async function loadMoreCodeScanningAlerts() {
+    const repoPath = $repoStore.currentPath;
+    const current = codeScanning;
+    if (!repoPath || !current || !current.has_more || !current.next_cursor || codeScanningLoadingMore) {
+      return;
+    }
+    codeScanningLoadingMore = true;
+    codeScanningLoadMoreError = null;
+    try {
+      const page = await invoke<CodeScanningAlertsPage>("cmd_github_code_scanning_alerts_page", {
+        repoPath,
+        cursor: current.next_cursor,
+        pageSize: 50,
+      });
+      if ($repoStore.currentPath !== repoPath || codeScanning !== current) return;
+      const mergedAlerts = mergeUniqueByKey(current.alerts, page.items, (a) => a.number);
+      const next: CodeScanningReport = {
+        ...current,
+        alerts: mergedAlerts,
+        total_count: page.total_count ?? current.total_count ?? null,
+        has_more: page.has_more,
+        truncated: page.has_more,
+        next_cursor: page.next_cursor ?? null,
+      };
+      codeScanning = next;
+      if (page.warning) codeScanningLoadMoreError = page.warning;
+      if (dependabot && codeScanningCheckedAt !== null) {
+        cacheDependabotResult(
+          repoPath,
+          dependabot,
+          codeScanningCheckedAt,
+          dependabotRequestFailed,
+          next,
+          codeScanningRequestFailed,
+        );
+      }
+    } catch (err) {
+      if ($repoStore.currentPath === repoPath) {
+        codeScanningLoadMoreError = formatError(err);
+      }
+    } finally {
+      codeScanningLoadingMore = false;
     }
   }
 
@@ -929,15 +1165,30 @@
   });
 
   let agentRunButton = $state<HTMLButtonElement | null>(null);
+  let fixMenuOpen = $state(false);
+  let fixTriggerEl = $state<HTMLButtonElement | undefined>(undefined);
+
+  const fixPopoverOptions = $derived({
+    anchor: { kind: "element" as const, element: fixTriggerEl, gap: 4, align: "end" as const },
+    inset: 8,
+    revision: `${agentPreviewOpen}|${agentLaunching}|${Boolean(agentError)}|${Boolean(agentNotice)}|${Boolean(report)}`,
+    dismiss: { inside: "[data-health-fix-popover]", escape: "bubble" as const, scroll: false, resize: true },
+    onDismiss: (reason: string) => {
+      fixMenuOpen = false;
+      if (reason === "escape") restoreFocusTo(fixTriggerEl);
+    },
+  });
 
   /**
    * The Secrets section's "Fix with agent". It selects the secrets task and
-   * opens the prompt in the agent bar rather than launching: the reader sees
-   * what will be sent and chooses the agent before anything starts.
+   * opens the Fix popover with the prompt preview visible rather than
+   * launching: the reader sees what will be sent and chooses the agent before
+   * anything starts.
    */
   async function sendSecretsToAgent() {
     agentAction = "secrets";
     agentPreviewOpen = true;
+    fixMenuOpen = true;
     await tick();
     agentRunButton?.focus();
   }
@@ -1034,6 +1285,7 @@
       stepsInflight?.cancel();
       cancelHealthAgentLaunch();
       untrack(() => {
+        fixMenuOpen = false;
         agentNotice = null;
         scanned.path = "";
         secretsReport = null;
@@ -1063,8 +1315,11 @@
     dependabotInflight?.cancel();
     cancelHealthAgentLaunch();
     untrack(() => {
+      fixMenuOpen = false;
       agentNotice = null;
       expandedLists = { ...COLLAPSED_LISTS };
+      domainFilter = "all";
+      sectionOverrides = {};
     });
     // Hydrate last-known data synchronously so a revisit renders instantly
     // (the placeholder below only fires when there is no cached report).
@@ -1072,6 +1327,10 @@
     const github = githubAlertsCache.get(path);
     untrack(() => {
       checkingGithub = false;
+      dependabotLoadingMore = false;
+      dependabotLoadMoreError = null;
+      codeScanningLoadingMore = false;
+      codeScanningLoadMoreError = null;
       // The cancelled scan's `finally` no longer releases this; the next scan
       // to start sets it again.
       loading = false;
@@ -1250,37 +1509,84 @@
   <!-- Rendered by both the load-error branch and the report branch: a failed
        local scan says nothing about GitHub alerts that were fetched fine. -->
   {#snippet githubSections()}
-    <GithubAlertsSection
-      id="dependabot"
-      report={dependabot}
-      requestFailed={dependabotRequestFailed}
-      count={dependabotCount}
-      tone={facetTone("dependabot")}
-      noun="Dependabot alerts"
-      rowCount={dependabot?.alerts.length ?? 0}
-      bind:expanded={expandedLists.dependabot}
-      columns={DEPENDABOT_COLUMNS}
-      row={dependabotRows}
-    />
-    <GithubAlertsSection
-      id="code-scanning"
-      report={codeScanning}
-      requestFailed={codeScanningRequestFailed}
-      count={codeScanningCount}
-      tone={facetTone("code-scanning")}
-      noun="code scanning alerts"
-      rowCount={codeScanning?.alerts.length ?? 0}
-      bind:expanded={expandedLists["code-scanning"]}
-      columns={CODE_SCANNING_COLUMNS}
-      row={codeScanningRows}
-    />
+    {#if sectionVisible("dependabot") || sectionVisible("code-scanning")}
+      {@render githubFreshness()}
+    {/if}
+    {#if !dependabot && !codeScanning}
+      {#if sectionVisible("dependabot") || sectionVisible("code-scanning")}
+        <div role="status" class="gp-notice" data-tone="unknown" data-testid="github-alerts-unchecked">
+          <div class="min-w-0 flex-1">
+            GitHub Dependabot and Code Scanning are not checked. Use
+            <span class="font-medium">Check GitHub alerts</span> above to fetch them — no result has
+            been loaded for this repository, which is not the same as there being none.
+          </div>
+        </div>
+      {/if}
+    {:else}
+      {#if sectionVisible("dependabot")}
+        <GithubAlertsSection
+          id="dependabot"
+          report={dependabot}
+          requestFailed={dependabotRequestFailed}
+          count={dependabotCount}
+          tone={facetTone("dependabot")}
+          summaryPresent={hasSummary}
+          noun="Dependabot alerts"
+          rowCount={dependabot?.alerts.length ?? 0}
+          bind:expanded={expandedLists.dependabot}
+          hasMore={Boolean(dependabot?.has_more && dependabot?.next_cursor)}
+          loadingMore={dependabotLoadingMore}
+          loadMoreError={dependabotLoadMoreError}
+          onLoadMore={() => void loadMoreDependabotAlerts()}
+          onRefreshFromStart={() => void scanDependabot(undefined, { force: true })}
+          collapsible={Boolean(shownReport)}
+          open={isSectionOpen("dependabot")}
+          ontoggle={(next) => setSectionOpen("dependabot", next)}
+          columns={DEPENDABOT_COLUMNS}
+          row={dependabotRows}
+        />
+      {/if}
+      {#if sectionVisible("code-scanning")}
+        <GithubAlertsSection
+          id="code-scanning"
+          report={codeScanning}
+          requestFailed={codeScanningRequestFailed}
+          count={codeScanningCount}
+          tone={facetTone("code-scanning")}
+          summaryPresent={hasSummary}
+          noun="code scanning alerts"
+          rowCount={codeScanning?.alerts.length ?? 0}
+          bind:expanded={expandedLists["code-scanning"]}
+          hasMore={Boolean(codeScanning?.has_more && codeScanning?.next_cursor)}
+          loadingMore={codeScanningLoadingMore}
+          loadMoreError={codeScanningLoadMoreError}
+          onLoadMore={() => void loadMoreCodeScanningAlerts()}
+          onRefreshFromStart={() => void scanDependabot(undefined, { force: true })}
+          collapsible={Boolean(shownReport)}
+          open={isSectionOpen("code-scanning")}
+          ontoggle={(next) => setSectionOpen("code-scanning", next)}
+          columns={CODE_SCANNING_COLUMNS}
+          row={codeScanningRows}
+        />
+      {/if}
+    {/if}
   {/snippet}
 
   <!-- Its own scan, independent of the dependency scan: rendered whether that
        is loading, failed or loaded. A remount between those states joins the
        Kingfisher scan already running rather than starting another. -->
   {#snippet secretsSection()}
-    <SecretsSection bind:report={secretsReport} tone={facetTone("secrets")} onagent={sendSecretsToAgent} />
+    {#if sectionVisible("secrets")}
+      <SecretsSection
+        bind:report={secretsReport}
+        tone={facetTone("secrets")}
+        summaryPresent={hasSummary}
+        onagent={sendSecretsToAgent}
+        collapsible={Boolean(shownReport)}
+        open={isSectionOpen("secrets")}
+        ontoggle={(next) => setSectionOpen("secrets", next)}
+      />
+    {/if}
   {/snippet}
 
   <PageHeader title="Health">
@@ -1304,48 +1610,88 @@
           title={summary.headline}
         >{toneLabel(summary.tone)}</span>
       {/if}
-      <!-- Open GitHub alerts keep a header badge of their own: it is the one
-           state worth spending header room on, and its tint carries the worst
-           open severity. -->
-      {#if openDependabotCount > 0}
-        <span class={`shrink-0 ${dependabotBadgeClass}`}>
-          · Dependabot {openDependabotCount}{dependabot?.truncated ? "+" : ""}
-        </span>
-      {/if}
-      {#if openCodeScanningCount > 0}
-        <span class={`shrink-0 ${codeScanningBadgeClass}`}>
-          · Code scanning {openCodeScanningCount}{codeScanning?.truncated ? "+" : ""}
-        </span>
-      {/if}
     {/snippet}
     {#snippet actions()}
       <button
         type="button"
-        aria-describedby="dependabot-permission-note"
-        onclick={() => scanDependabot(undefined, { force: true })}
-        disabled={checkingGithub}
-        class="gp-btn" data-size="md"
-        title="Use the GitHub CLI, its credentials, and the network to check Dependabot and code scanning alerts"
+        onclick={() => scan()}
+        disabled={loading}
+        class="gp-btn"
+        data-size="md"
+        title="Rescan local vulnerabilities, updates, and code health"
       >
-        <ShieldAlert size={13} class={checkingGithub ? "animate-pulse" : ""} />
-        {checkingGithub ? "Checking GitHub…" : "Check GitHub alerts"}
+        <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
+        Scan local
       </button>
       {#if report}
         <button
           type="button"
           onclick={copyReport}
-          class="gp-btn"
-          title="Copy the full health report as text"
+          class="gp-icon-btn"
+          data-size="md"
+          aria-label="Copy report"
+          title={copied ? "Copied" : "Copy the full health report as text"}
         >
-          <Clipboard size={13} />
-          {copied ? "Copied" : "Copy report"}
+          {#if copied}
+            <Check size={14} class="text-ok" aria-hidden="true" />
+          {:else}
+            <Clipboard size={14} aria-hidden="true" />
+          {/if}
         </button>
+        {#if copied}<span role="status" class="sr-only">Health report copied</span>{/if}
+      {/if}
+      <div class="relative" data-health-fix-popover>
         <button
           type="button"
-          onclick={fixWithManvi}
-          disabled={fixing}
+          bind:this={fixTriggerEl}
           class="gp-btn"
           data-variant="primary"
+          data-size="md"
+          data-health-fix-trigger
+          aria-haspopup="true"
+          aria-expanded={fixMenuOpen}
+          aria-controls="health-fix-popover"
+          disabled={!$repoStore.currentPath}
+          onclick={() => (fixMenuOpen = !fixMenuOpen)}
+          title="Generate a Manvi remediation plan or send a health task to a coding agent"
+        >
+          {#if fixing}
+            <LoaderCircle size={13} class="animate-spin" />
+          {:else}
+            <Sparkles size={13} />
+          {/if}
+          Fix
+          <ChevronDown size={12} aria-hidden="true" />
+        </button>
+      </div>
+      <InsightsToolsMenu />
+    {/snippet}
+  </PageHeader>
+
+  {#if fixMenuOpen && $repoStore.currentPath}
+    <div
+      id="health-fix-popover"
+      use:portal={"body"}
+      use:popover={fixPopoverOptions}
+      out:popoverExit
+      data-health-fix-popover
+      data-health-fix-popover-panel
+      data-width-cap="anchored popover clamped to the viewport"
+      class="fixed gp-menu gp-pop p-3 w-96 max-w-[calc(100vw-16px)] max-h-[calc(100vh-80px)] overflow-y-auto flex flex-col gap-2.5 text-meta font-sans"
+      style="z-index: {LAYERS.MENU}"
+      role="dialog"
+      aria-label="Fix repository health"
+    >
+      <div class="space-y-1.5">
+        <button
+          type="button"
+          onclick={() => {
+            fixMenuOpen = false;
+            void fixWithManvi();
+          }}
+          disabled={!report || fixing}
+          class="gp-btn w-full justify-start"
+          data-size="md"
           title={aiReady
             ? `Ask ${aiTarget} for a remediation plan`
             : $aiReadiness.target === "cloud" ? $aiReadiness.reason : "Needs a local model server. See Settings → Agents → Local model servers. The exact error is reported if none is running."}
@@ -1355,149 +1701,155 @@
             Planning…
           {:else}
             <Sparkles size={13} />
-            Fix with Manvi
+            Generate Manvi plan
           {/if}
         </button>
-      {/if}
-      <button
-        type="button"
-        onclick={() => scan()}
-        disabled={loading}
-        class="gp-btn" data-size="md"
-        title="Rescan local vulnerabilities, updates, and code health"
-      >
-        <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
-        Scan local
-      </button>
-    {/snippet}
-  </PageHeader>
+        <p class="px-0.5 text-micro text-textMuted">
+          Creates an interactive step-by-step plan from the current health report.
+        </p>
+      </div>
 
-  <!-- A row of its own, allowed to wrap: the header above is checked for
-       clipping at 1280px and has no room for two selects and three buttons.
-       No `<details>` and no `overflow-auto` here — the health harness finds
-       the permission disclosure and the scroller by position. -->
-  {#if $repoStore.currentPath}
-    <div
-      role="group"
-      aria-label="Send a health task to a coding agent"
-      class="px-4 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 shrink-0 text-meta"
-    >
-      <Terminal size={13} class="shrink-0 text-textMuted" />
-      <span class="shrink-0 text-textMuted">Agent</span>
-      <select aria-label="Health coding agent" bind:value={agentLauncher} class="gp-select max-w-40" data-width-cap="a single select, sized to its option labels">
-        {#each PROMPT_LAUNCHERS as kind (kind)}<option value={kind}>{PROVIDER_LABELS[kind]}</option>{/each}
-      </select>
-      <select aria-label="Health agent task" bind:value={agentAction} class="gp-select max-w-44" data-width-cap="a single select, sized to its option labels">
-        {#each HEALTH_AGENT_ACTIONS as action (action.id)}<option value={action.id}>{action.label}</option>{/each}
-      </select>
-      <button
-        type="button"
-        class="gp-btn"
-        data-variant="primary"
-        data-size="sm"
-        bind:this={agentRunButton}
-        aria-label={extendVisibleLabel("Run", `${agentActionLabel} in ${PROVIDER_LABELS[agentLauncher]}`)}
-        title="Runs in Waylode’s terminal with this repository as the working directory"
-        disabled={!agentPrompt || agentLaunching}
-        onclick={() => void runHealthAgent()}
+      <div class="gp-menu-sep" role="separator"></div>
+
+      <div
+        role="group"
+        aria-label="Send a health task to a coding agent"
+        class="space-y-2"
       >
-        {#if agentLaunching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if}
-        Run
-      </button>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        title="Copy the prompt for an agent session you already have open"
-        aria-label={agentCopied ? extendVisibleLabel("Copied", "health agent prompt") : extendVisibleLabel("Copy prompt", "for health agent")}
-        disabled={!agentPrompt}
-        onclick={() => void copyHealthAgentPrompt()}
-      >
-        {#if agentCopied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
-        {agentCopied ? "Copied" : "Copy prompt"}
-      </button>
-      <button
-        type="button"
-        class="gp-btn ml-auto shrink-0"
-        data-size="sm"
-        aria-expanded={agentPreviewOpen}
-        aria-controls={agentPreviewOpen ? "health-agent-prompt-preview" : undefined}
-        onclick={() => (agentPreviewOpen = !agentPreviewOpen)}
-      >
-        Preview prompt
-      </button>
-      {#if agentPreviewOpen}
-        <div id="health-agent-prompt-preview" class="w-full space-y-1.5">
-          <p class="text-textMuted">
-            {#if agentAction === "deps"}
-              {report ? "Attaches the health report shown below." : "No health report is loaded yet; the prompt tells the agent to audit before changing anything."}
-            {:else if agentAction === "secrets"}
-              {secretsReport ? "Attaches the secrets scan shown below: rule, path, line and location, never a value." : "No secrets scan is loaded yet; the prompt tells the agent to scan before changing anything."}
-            {:else}
-              Health attaches no snapshot for this task; the prompt tells the agent to measure first.
-            {/if}
-          </p>
-          <textarea
-            aria-label="Health agent prompt"
-            readonly
-            value={agentPrompt}
-            spellcheck={false}
-            class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"
-          ></textarea>
+        <div class="flex items-center gap-1.5 text-textMuted font-medium">
+          <Terminal size={13} class="shrink-0" aria-hidden="true" />
+          <span>Coding agent</span>
         </div>
-      {/if}
-      {#if agentLaunching}<p role="status" class="w-full text-textMuted">Opening agent terminal…</p>{/if}
-      {#if agentCopied}<p role="status" class="sr-only">Health agent prompt copied</p>{/if}
-      {#if agentError}
-        <div role="alert" class="gp-notice w-full" data-tone="danger">
-          <div class="min-w-0 flex-1">{agentError}</div>
+        <div class="grid grid-cols-2 gap-2">
+          <select aria-label="Health coding agent" bind:value={agentLauncher} class="gp-select w-full min-w-0">
+            {#each PROMPT_LAUNCHERS as kind (kind)}<option value={kind}>{PROVIDER_LABELS[kind]}</option>{/each}
+          </select>
+          <select aria-label="Health agent task" bind:value={agentAction} class="gp-select w-full min-w-0">
+            {#each HEALTH_AGENT_ACTIONS as action (action.id)}<option value={action.id}>{action.label}</option>{/each}
+          </select>
         </div>
-      {/if}
-      {#if agentNotice}<p role="status" class="w-full text-textMuted">{agentNotice}</p>{/if}
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            bind:this={agentRunButton}
+            aria-label={extendVisibleLabel("Run", `${agentActionLabel} in ${PROVIDER_LABELS[agentLauncher]}`)}
+            title="Runs in Waylode’s terminal with this repository as the working directory"
+            disabled={!agentPrompt || agentLaunching}
+            onclick={() => void runHealthAgent()}
+          >
+            {#if agentLaunching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if}
+            Run
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            title="Copy the prompt for an agent session you already have open"
+            aria-label={agentCopied ? extendVisibleLabel("Copied", "health agent prompt") : extendVisibleLabel("Copy prompt", "for health agent")}
+            disabled={!agentPrompt}
+            onclick={() => void copyHealthAgentPrompt()}
+          >
+            {#if agentCopied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
+            {agentCopied ? "Copied" : "Copy prompt"}
+          </button>
+          <button
+            type="button"
+            class="gp-btn ml-auto shrink-0"
+            data-size="sm"
+            aria-expanded={agentPreviewOpen}
+            aria-controls={agentPreviewOpen ? "health-agent-prompt-preview" : undefined}
+            onclick={() => (agentPreviewOpen = !agentPreviewOpen)}
+          >
+            Preview prompt
+          </button>
+        </div>
+        {#if agentPreviewOpen}
+          <div id="health-agent-prompt-preview" class="w-full space-y-1.5">
+            <p class="text-textMuted">
+              {#if agentAction === "deps"}
+                {report ? "Attaches the health report shown below." : "No health report is loaded yet; the prompt tells the agent to audit before changing anything."}
+              {:else if agentAction === "secrets"}
+                {secretsReport ? "Attaches the secrets scan shown below: rule, path, line and location, never a value." : "No secrets scan is loaded yet; the prompt tells the agent to scan before changing anything."}
+              {:else}
+                Health attaches no snapshot for this task; the prompt tells the agent to measure first.
+              {/if}
+            </p>
+            <textarea
+              aria-label="Health agent prompt"
+              readonly
+              value={agentPrompt}
+              spellcheck={false}
+              class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"
+            ></textarea>
+          </div>
+        {/if}
+        {#if agentLaunching}<p role="status" class="w-full text-textMuted">Opening agent terminal…</p>{/if}
+        {#if agentCopied}<p role="status" class="sr-only">Health agent prompt copied</p>{/if}
+        {#if agentError}
+          <div role="alert" class="gp-notice w-full" data-tone="danger">
+            <div class="min-w-0 flex-1">{agentError}</div>
+          </div>
+        {/if}
+        {#if agentNotice}<p role="status" class="w-full text-textMuted">{agentNotice}</p>{/if}
+      </div>
     </div>
   {/if}
 
-  <!-- Four lines of prose about GitHub CLI permissions used to be pinned at
-       the top of this scroll in every state, above every finding, forever.
-       It is the button's explanation, not the page's, so it is the button's
-       `aria-describedby` target and a one-line disclosure: the freshness —
-       the part a reader actually re-reads — stays on the visible summary
-       line, and the permission text is one click away rather than four
-       lines of column height on every visit.
-
-       With a report loaded it sits beneath the verdict, so the first thing in
-       the scroll answers "is this repository OK?"; before one exists (loading,
-       a failed scan) there is no verdict to put first and it leads. -->
+  <!-- Compact GitHub alerts strip combining the freshness/permission disclosure
+       with the Check GitHub alerts trigger. Rendered directly above the
+       GitHub Dependabot and Code Scanning sections whenever they appear, and
+       once in loading/empty states so the permission note and refresh control
+       stay reachable without duplicating #dependabot-permission-note. -->
   {#snippet githubFreshness()}
-    <details
-      data-health-github-freshness
-      class="rounded-xl border border-edge bg-surface px-3 py-1.5 text-meta text-textMuted"
+    <div
+      data-health-github-strip
+      class="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-edge bg-surface px-3 py-1.5 text-meta text-textMuted"
     >
-      <!-- `role="status"` belongs on the text, not on the `<summary>`: a
-           summary is an interactive disclosure control and cannot also be a
-           live region. The freshness is what re-announces after a check. -->
-      <summary class="cursor-pointer select-none">
-        <span role="status">
-          {#if displayedGithubFreshness}
-            GitHub alerts · last checked
-            <time datetime={displayedGithubFreshness.iso}>{displayedGithubFreshness.label}</time>
-            · may be cached
-          {:else}
-            GitHub alerts · no result loaded for this repository
-          {/if}
-        </span>
-      </summary>
-      <p id="dependabot-permission-note" class="pt-2 leading-relaxed">
-        GitHub alerts are checked when Waylode starts and when this repository
-        opens, unless turned off in Settings → Analysis. The check uses the GitHub CLI,
-        its credentials, and the network to fetch Dependabot and code scanning alerts.
-        Critical and high findings raise a warning.
-      </p>
-    </details>
+      <details
+        data-health-github-freshness
+        class="min-w-0 flex-1 py-0.5"
+      >
+        <!-- `role="status"` belongs on the text, not on the `<summary>`: a
+             summary is an interactive disclosure control and cannot also be a
+             live region. The freshness is what re-announces after a check. -->
+        <summary class="cursor-pointer select-none">
+          <span role="status">
+            {#if displayedGithubFreshness}
+              GitHub alerts · last checked
+              <time datetime={displayedGithubFreshness.iso}>{displayedGithubFreshness.label}</time>
+              · may be cached
+            {:else}
+              GitHub alerts · no result loaded for this repository
+            {/if}
+          </span>
+        </summary>
+        <p id="dependabot-permission-note" class="pt-2 leading-relaxed">
+          GitHub alerts are checked when Waylode starts and when this repository
+          opens, unless turned off in Settings → Analysis. The check uses the GitHub CLI,
+          its credentials, and the network to fetch Dependabot and code scanning alerts.
+          Critical and high findings raise a warning.
+        </p>
+      </details>
+      <button
+        type="button"
+        aria-describedby="dependabot-permission-note"
+        onclick={() => scanDependabot(undefined, { force: true })}
+        disabled={checkingGithub}
+        class="gp-btn shrink-0"
+        data-size="sm"
+        title="Use the GitHub CLI, its credentials, and the network to check Dependabot and code scanning alerts"
+      >
+        <ShieldAlert size={13} class={checkingGithub ? "animate-pulse" : ""} />
+        {checkingGithub ? "Checking GitHub…" : "Check GitHub alerts"}
+      </button>
+    </div>
   {/snippet}
 
   <PageBody>
-    {#if !shownReport}
+    {#if !shownReport && !errorMsg}
       {@render githubFreshness()}
     {/if}
     <!-- Non-fatal action failures render ahead of the state chain so they stay
@@ -1528,10 +1880,33 @@
       {/if}
       {#if summary}
         <HealthSection id="summary">
-          <HealthSummaryCard {summary} rendered={renderedSections} />
+          <HealthSummaryCard {summary} rendered={renderedSections} onjump={handleSummaryJump} />
         </HealthSection>
       {/if}
-      {@render githubFreshness()}
+      <div class="flex flex-wrap items-center justify-between gap-2" data-health-filter-bar>
+        <div class="gp-segmented flex-wrap" role="group" aria-label="Filter health sections by domain">
+          {#each HEALTH_DOMAINS as domain (domain.id)}
+            <button
+              type="button"
+              aria-pressed={domainFilter === domain.id}
+              data-active={domainFilter === domain.id ? "true" : "false"}
+              data-health-domain-filter={domain.id}
+              class="gp-seg-btn"
+              onclick={() => selectDomainFilter(domain.id)}
+            >{domain.label}</button>
+          {/each}
+        </div>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          data-health-collapse-toggle
+          disabled={!anyVisibleCollapsed && !anyVisibleClearExpanded}
+          onclick={toggleExpandCollapseAll}
+        >
+          {anyVisibleCollapsed ? "Expand all" : "Collapse clear"}
+        </button>
+      </div>
 
       {#if planError}
         <div role="alert" class="gp-notice" data-tone="danger">
@@ -1667,29 +2042,23 @@
                 <MarkdownBody source={plan.text} class="text-textSecondary select-text" />
               {/if}
 
-              <div class="pt-2 flex items-center justify-between gap-2 text-textMuted text-meta">
-                <p>Review each remediation step. Run commands individually or execute all sequentially.</p>
-                <button
-                  type="button"
-                  onclick={() => void scan()}
-                  disabled={loading}
-                  class="gp-btn shrink-0"
-                  data-size="sm"
-                  title="Rescan repository health"
-                >
-                  <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
-                  <span>Rescan health</span>
-                </button>
-              </div>
+              <p class="pt-2 text-textMuted text-meta">
+                Review each remediation step. Run commands individually or execute all sequentially.
+              </p>
             {/if}
           </div>
         </HealthSection>
       {/if}
 
+      {#if sectionVisible("vulnerabilities")}
       <HealthSection
         id="vulnerabilities"
         count={vulnerabilityCount}
         tone={facetTone("vulnerabilities")}
+        collapsible
+        open={isSectionOpen("vulnerabilities")}
+        ontoggle={(next) => setSectionOpen("vulnerabilities", next)}
+        summaryPresent={hasSummary}
       >
         {#snippet actions()}
           <div class="gp-segmented" role="group" aria-label="Vulnerability scope">
@@ -1765,11 +2134,21 @@
           />
         {/if}
       </HealthSection>
+      {/if}
 
       {@render githubSections()}
       {@render secretsSection()}
 
-      <HealthSection id="issues" count={issuesCount} tone={facetTone("issues")}>
+      {#if sectionVisible("issues")}
+      <HealthSection
+        id="issues"
+        count={issuesCount}
+        tone={facetTone("issues")}
+        summaryPresent={hasSummary}
+        collapsible
+        open={isSectionOpen("issues")}
+        ontoggle={(next) => setSectionOpen("issues", next)}
+      >
         {#if shownReport.issues.length === 0}
           <EmptyState icon={ShieldCheck} title="No repository configuration issues were reported by this scan." compact />
         {:else}
@@ -1793,8 +2172,18 @@
           <ListPreviewToggle total={shownReport.issues.length} noun="issues" bind:expanded={expandedLists.issues} />
         {/if}
       </HealthSection>
+      {/if}
 
-      <HealthSection id="outdated" count={outdatedCount} tone={facetTone("outdated")}>
+      {#if sectionVisible("outdated")}
+      <HealthSection
+        id="outdated"
+        count={outdatedCount}
+        tone={facetTone("outdated")}
+        summaryPresent={hasSummary}
+        collapsible
+        open={isSectionOpen("outdated")}
+        ontoggle={(next) => setSectionOpen("outdated", next)}
+      >
         {#if shownReport.outdated.length === 0}
           {#if shownReport.npm_cli_present}
             <EmptyState icon={Package} title="No outdated npm packages reported." compact />
@@ -1826,8 +2215,15 @@
           />
         {/if}
       </HealthSection>
+      {/if}
 
-      <HealthSection id="packages">
+      {#if sectionVisible("packages")}
+      <HealthSection
+        id="packages"
+        collapsible
+        open={isSectionOpen("packages")}
+        ontoggle={(next) => setSectionOpen("packages", next)}
+      >
         {#snippet actions()}
           <!-- The toolchain the local scan actually used. It sat between the
                header buttons, where it wrapped to a second line and read as a
@@ -1924,12 +2320,20 @@
           />
         {/if}
       </HealthSection>
+      {/if}
 
       <!-- Stated whether or not there is anything to show. Impact edges,
            symbol search and the dead-code table all go quiet without a code
            map, and this is the only thing that says which kind of quiet
            it is. -->
-      <HealthSection id="code-graph">
+      {#if sectionVisible("code-graph")}
+      <HealthSection
+        id="code-graph"
+        tone={codegraph?.available ? "clear" : "unknown"}
+        collapsible
+        open={isSectionOpen("code-graph")}
+        ontoggle={(next) => setSectionOpen("code-graph", next)}
+      >
         {#if codegraph?.available}
           <div class="rounded-2xl border border-edge bg-surface p-3 shadow-card">
             <div class="grid grid-cols-3 gap-2 text-center">
@@ -1974,12 +2378,18 @@
           </div>
         {/if}
       </HealthSection>
+      {/if}
 
+      {#if sectionVisible("dead-code")}
       <HealthSection
         id="dead-code"
         count={deadSymbols.length > 0 ? deadCodeCount : null}
         tone={facetTone("dead-code")}
+        summaryPresent={hasSummary}
         caveat={deadCodeCaveat}
+        collapsible
+        open={isSectionOpen("dead-code")}
+        ontoggle={(next) => setSectionOpen("dead-code", next)}
       >
         {#if codegraph?.available && !deadSymbolsAvailable}
           <div role="status" class="gp-notice" data-tone="unknown">
@@ -2025,31 +2435,16 @@
             bind:expanded={expandedLists["dead-code"]}
           />
         {:else if codegraph && !codegraph.available && !codegraphReadError}
-          <MissingToolNotice
-            repoPath={$currentRepoPath}
-            graph={codegraph}
-            feature="the dead-code table"
-            onBuilt={() => void scan()}
-          />
+          <p class="text-meta text-textMuted" data-testid="dead-code-needs-map">
+            Dead-code detection requires a code map — set up or build the code map above.
+          </p>
         {:else}
           <div role="status" class="gp-notice" data-tone="unknown">
             <div class="min-w-0 flex-1">No dead-code result for this repository yet.</div>
           </div>
         {/if}
       </HealthSection>
-
-      <TerminalIncidentsSection />
-
-      <!-- Machine-wide, not this repository's: the same readings under every
-           repository's Health. Last, because it is context for the findings
-           above rather than one of them. -->
-      <HealthSection id="host-load">
-        <HostLoadSection>
-          {#snippet relief()}
-            <HostReliefSection />
-          {/snippet}
-        </HostLoadSection>
-      </HealthSection>
+      {/if}
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}

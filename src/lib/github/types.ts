@@ -1,4 +1,10 @@
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
+import type {
+  ForgeCapabilities,
+  ForgePipelineRun,
+  ForgeRepoRef,
+  NamedForgeRemote,
+} from "../forge/client";
 
 export type { ReleaseInfo };
 
@@ -70,6 +76,9 @@ export interface GitHubRunsReport {
   repo: string;
   runs: WorkflowRunInfo[];
   truncated: boolean;
+  total_count?: number | null;
+  has_more?: boolean;
+  next_cursor?: string | null;
   error: string | null;
   /**
    * Runs that finished red (`outcome: "failed"`) since the previous look at
@@ -96,7 +105,55 @@ export interface WorkflowsReport {
   cli_present: boolean;
   workflows: WorkflowInfo[];
   truncated: boolean;
+  total_count?: number | null;
+  has_more?: boolean;
+  next_cursor?: string | null;
   error: string | null;
+}
+
+/** One cursor-paginated page of open pull requests (`cmd_github_prs_page`). */
+export interface PullRequestsPage {
+  items: PullRequestInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
+}
+
+/** One cursor-paginated page of open issues (`cmd_github_issues_page`). */
+export interface IssuesPage {
+  items: IssueInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
+}
+
+/** One cursor-paginated page of releases (`cmd_github_releases_page`). */
+export interface ReleasesPage {
+  items: ReleaseInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
+}
+
+/** One cursor-paginated page of GitHub Actions workflows (`cmd_github_workflows_page`). */
+export interface WorkflowsPage {
+  items: WorkflowInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
+}
+
+/** One cursor-paginated page of workflow runs (`cmd_github_runs_page`). */
+export interface WorkflowRunsPage {
+  items: WorkflowRunInfo[];
+  total_count?: number | null;
+  has_more: boolean;
+  next_cursor?: string | null;
+  warning?: string | null;
 }
 
 /** One executed (or skipped) step of a local CI run. */
@@ -169,12 +226,18 @@ export interface GitHubContextBase {
   workflow_runs: WorkflowRunInfo[];
   releases: ReleaseInfo[];
   releases_truncated?: boolean;
+  releases_total_count?: number | null;
+  releases_has_more?: boolean;
+  releases_next_cursor?: string | null;
   releases_error?: string | null;
   error?: string | null;
   /** Set when the workflow-run listing could not run or be parsed. */
   runs_error?: string | null;
   /** True when more workflow runs exist than the display cap kept. */
   runs_truncated?: boolean;
+  runs_total_count?: number | null;
+  runs_has_more?: boolean;
+  runs_next_cursor?: string | null;
   /**
    * Section-level degradations that did not fail the whole context (e.g. a
    * PR-listing parse failure). Empty while everything fetched cleanly.
@@ -235,19 +298,103 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Diff side for an inline GitHub pull request review comment or thread. */
+export type PrReviewCommentSide = "LEFT" | "RIGHT";
+
+/** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewComment {
+  id: string;
+  database_id: number | null;
+  author: string;
+  avatar_url: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  side: PrReviewCommentSide;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PullRequestReviewComment[];
+}
+
+/** Mirrors `PullRequestReviewThreads` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThreads {
+  number: number;
+  threads: PullRequestReviewThread[];
+}
+
+/** Mirrors `PrThreadAction` in src-tauri/src/github/mod.rs. */
+export type PrThreadAction =
+  | { kind: "reply"; thread_id: string; body: string }
+  | { kind: "resolve"; thread_id: string }
+  | { kind: "unresolve"; thread_id: string };
+
+/** Mirrors `PrReviewInlineComment` in src-tauri/src/github/mod.rs. */
+export interface PrReviewInlineComment {
+  path: string;
+  line: number;
+  side: PrReviewCommentSide;
+  start_line?: number;
+  start_side?: PrReviewCommentSide;
+  body: string;
+}
+
+/** Mirrors `PullRequestFileEntry` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileEntry {
+  filename: string;
+  previous_filename: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  changes: number;
+  patch: string | null;
+}
+
+/** Mirrors `PullRequestFilesPage` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFilesPage {
+  number: number;
+  page: number;
+  per_page: number;
+  files: PullRequestFileEntry[];
+  has_next_page: boolean;
+}
+
+/** Mirrors `PullRequestFilePatch` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFilePatch {
+  number: number;
+  filename: string;
+  patch: string;
+  truncated: boolean;
+  total_bytes: number;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
-/** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
+/** Mirrors the `PrAction` enum `cmd_github_pr_action` and `cmd_forge_pr_action` take. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
-  | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
+  | { kind: "edit"; number: number; base?: string | null; body?: string | null }
+  | {
+      kind: "review";
+      number: number;
+      verdict: PrReviewVerdict;
+      body: string;
+      head_oid?: string;
+      comments?: PrReviewInlineComment[];
+    }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
 /**
- * The full context payload. Declared inside GitHubPanel until `check:types`
- * grew `extends` resolution and could read it here, next to the base whose
- * fields it inherits.
+ * The full GitHub context payload. Kept for backward compatibility and
+ * Rust `GitHubContext` wire parity.
  */
 export interface GitHubContext extends GitHubContextBase {
   cli_present: boolean;
@@ -256,10 +403,45 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  prs_total_count?: number | null;
+  prs_has_more?: boolean;
+  prs_next_cursor?: string | null;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
+  issues_total_count?: number | null;
+  issues_has_more?: boolean;
+  issues_next_cursor?: string | null;
   issues_error?: string | null;
+}
+
+/**
+ * Forge-agnostic Remote payload returned by `cmd_remote_context`.
+ * Mirrors `RemoteContext` in `src-tauri/src/github/forge/mod.rs`.
+ */
+export interface RemoteContext extends GitHubContextBase {
+  cli_present: boolean;
+  forge: ForgeRepoRef | null;
+  remote_name: string | null;
+  available_remotes: NamedForgeRemote[];
+  capabilities: ForgeCapabilities;
+  host: string;
+  html_url: string;
+  pull_requests: PullRequestInfo[];
+  prs_truncated?: boolean;
+  prs_total_count?: number | null;
+  prs_has_more?: boolean;
+  prs_next_cursor?: string | null;
+  prs_error?: string | null;
+  issues: IssueInfo[];
+  issues_truncated: boolean;
+  issues_total_count?: number | null;
+  issues_has_more?: boolean;
+  issues_next_cursor?: string | null;
+  issues_error?: string | null;
+  pipelines: ForgePipelineRun[];
+  pipelines_truncated: boolean;
+  pipelines_error: string | null;
 }

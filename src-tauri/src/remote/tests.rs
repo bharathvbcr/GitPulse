@@ -19,11 +19,13 @@ use super::manvi_tickets::{
     ManviTicketError,
 };
 use super::pty_gate::{
-    sha256_hex, LossyPtyStreamBuffer, PtyGateDenial, PtyInputGate, SignedPtyInputRequest,
-    MAX_PTY_CHUNK_BYTES,
+    pty_unlock_challenge_sha256, sha256_hex, LossyPtyStreamBuffer, PtyGateDenial, PtyInputGate,
+    PtyUnlockSessionRequest, SignedPtyInputRequest, UnlockedPtyInputRequest, MAX_PTY_CHUNK_BYTES,
 };
 #[cfg(unix)]
-use super::ptyd_handoff::{connect_desktop_controller, PtydPeerCoordinator};
+use super::ptyd_handoff::{
+    connect_desktop_controller, drain_lossy_pty_output, PtydPeerCoordinator,
+};
 use super::revocations::{
     issue_device_certificate, issue_revocation_list, DeviceCertificate, DeviceKind,
     InMemoryTrustAnchor, PlatformTrustAnchor, RevocationCache, SignedRevocationList,
@@ -834,6 +836,8 @@ async fn tunnel_emits_inbox_snapshot_on_connect_and_releases_state_on_4003() {
         state_dir: state_dir.path().to_path_buf(),
         after_epoch: 7,
         after_seq: 0,
+        heartbeat_interval: None,
+        read_timeout: None,
     };
 
     let end = run_host_tunnel_once(
@@ -879,6 +883,8 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
         state_dir: state_dir.path().to_path_buf(),
         after_epoch: 1,
         after_seq: 0,
+        heartbeat_interval: None,
+        read_timeout: None,
     };
     let end = run_host_tunnel_once(
         &params,
@@ -916,6 +922,8 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
         state_dir: state_dir.path().to_path_buf(),
         after_epoch: 1,
         after_seq: 0,
+        heartbeat_interval: None,
+        read_timeout: None,
     };
     let end2 = run_host_tunnel_once(
         &params2, &unlocked, &rev_arc, &mgr_arc, &snap, None, None, rx2,
@@ -923,6 +931,11 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
     .await;
     srv.await.unwrap();
     assert!(matches!(end2, TunnelSessionEnd::GoingAway(_)));
+    let released_after_going_away = read_remote_approval_state(state_dir.path()).unwrap();
+    assert!(
+        released_after_going_away.is_released(),
+        "GoingAway must release remote approval holds to native: {released_after_going_away:?}"
+    );
 
     let (full, uri) = build_host_tunnel_url("wss://relay.gitpulse.dev/", 9, 42).unwrap();
     assert_eq!(
@@ -933,6 +946,168 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
     let hdrs =
         sign_relay_request("host-1", &host_ed_seed, "GET", &uri, 1700000000000, &[]).unwrap();
     assert_eq!(hdrs.device_id, "host-1");
+}
+
+#[tokio::test]
+async fn tunnel_heartbeat_timeout_exits_with_transport_error_and_releases_to_native() {
+    let now = now_secs();
+    let (_, identity_pub, _, _, _, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x61u8; 32];
+    let host_x_secret = [0x62u8; 32];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let saw_ping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_ping_srv = Arc::clone(&saw_ping);
+    let srv = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // Drop down to the raw TCP stream so tungstenite never auto-replies to Ping with Pong,
+        // accurately simulating a silent half-open network peer.
+        let mut raw = ws.into_inner();
+        let mut buf = [0u8; 256];
+        loop {
+            match raw.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    // RFC 6455: FIN=1 + opcode 0x9 (Ping) => first byte 0x89.
+                    if buf[..n].contains(&0x89) {
+                        saw_ping_srv.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+        }
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-1", 1)));
+    let snap = StaticInboxSnapshotProvider::default();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+        heartbeat_interval: Some(Duration::from_millis(40)),
+        read_timeout: Some(Duration::from_millis(140)),
+    };
+
+    let started = std::time::Instant::now();
+    let end = run_host_tunnel_once(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snap,
+        None,
+        None,
+        shutdown_rx,
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(end, TunnelSessionEnd::TransportError(ref msg) if msg.contains("heartbeat timeout")),
+        "expected heartbeat timeout TransportError, got {end:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "watchdog took too long to exit: {elapsed:?}"
+    );
+    assert!(
+        saw_ping.load(std::sync::atomic::Ordering::Acquire),
+        "host tunnel must send periodic Message::Ping frames"
+    );
+
+    let persisted = read_remote_approval_state(state_dir.path()).unwrap();
+    assert!(
+        persisted.is_released(),
+        "heartbeat timeout must release remote-approval.state to ReleasedToNative: {persisted:?}"
+    );
+    let json = serde_json::to_string(&persisted).unwrap();
+    assert!(json.contains("ws_heartbeat_timeout"), "{json}");
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+}
+
+#[tokio::test]
+async fn tunnel_stays_alive_when_peer_answers_pings_with_pong() {
+    let now = now_secs();
+    let (_, identity_pub, _, _, _, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x63u8; 32];
+    let host_x_secret = [0x64u8; 32];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let pong_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pong_count_srv = Arc::clone(&pong_count);
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            match msg {
+                Message::Ping(payload) => {
+                    pong_count_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let _ = ws.send(Message::Pong(payload)).await;
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-1", 1)));
+    let snap = StaticInboxSnapshotProvider::default();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+        heartbeat_interval: Some(Duration::from_millis(35)),
+        read_timeout: Some(Duration::from_millis(120)),
+    };
+
+    // Keep the tunnel running well past `read_timeout` before triggering graceful shutdown.
+    let shutdown_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let end = run_host_tunnel_once(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snap,
+        None,
+        None,
+        shutdown_rx,
+    )
+    .await;
+
+    shutdown_task.await.unwrap();
+    assert_eq!(end, TunnelSessionEnd::Shutdown);
+    assert!(
+        pong_count.load(std::sync::atomic::Ordering::Acquire) >= 2,
+        "expected multiple ping/pong exchanges keeping tunnel alive past read_timeout"
+    );
+    let persisted = read_remote_approval_state(state_dir.path()).unwrap();
+    assert!(persisted.is_released());
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,6 +1235,7 @@ fn pty_input_is_denied_by_default_and_requires_consent_plus_p256_step_up_plus_au
             nonce,
             now - 5,
             now + 30,
+            true,
         )
         .unwrap();
         if tamper_sig {
@@ -1137,6 +1313,158 @@ fn pty_input_is_denied_by_default_and_requires_consent_plus_p256_step_up_plus_au
     assert_eq!(buf.dropped_chunks(), 1);
     assert_eq!(buf.dropped_bytes(), MAX_PTY_CHUNK_BYTES as u64);
     assert_eq!(buf.pop().unwrap().len(), MAX_PTY_CHUNK_BYTES);
+}
+
+#[test]
+fn two_phase_pty_unlock_authorizes_noise_input_until_expiry_or_revocation_and_audits_sha256() {
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+
+    let gate = PtyInputGate::new("host-1", true, RemoteApprovalPolicy::StepUp);
+    let consent = gate
+        .grant_desktop_consent("sess-live", "mob-iphone-1", 120, now)
+        .expect("desktop consent granted");
+
+    let keystroke_a = b"echo hello\r";
+    let keystroke_a_b64 = base64::engine::general_purpose::STANDARD.encode(keystroke_a);
+    let keystroke_b = b"\x04"; // Ctrl-D
+    let keystroke_b_b64 = base64::engine::general_purpose::STANDARD.encode(keystroke_b);
+
+    // 1. Before Phase 1 P-256 unlock, Noise-authenticated PtyInput and PtyResize MUST be rejected.
+    let pre_unlock_req = UnlockedPtyInputRequest {
+        session_id: "sess-live".into(),
+        consent_token_id: consent.token_id.clone(),
+        mobile_device_id: "mob-iphone-1".into(),
+        payload_b64: keystroke_a_b64.clone(),
+    };
+    assert_eq!(
+        gate.authorize_unlocked_input(&pre_unlock_req, &rev_cache, now),
+        Err(PtyGateDenial::SessionNotUnlocked)
+    );
+    assert_eq!(
+        gate.authorize_resize(
+            "sess-live",
+            &consent.token_id,
+            "mob-iphone-1",
+            &rev_cache,
+            now
+        ),
+        Err(PtyGateDenial::SessionNotUnlocked)
+    );
+
+    // 2. Phase 1: Single hardware P-256 unlock + nonce activates the session window.
+    let challenge = pty_unlock_challenge_sha256("sess-live", &consent.token_id);
+    let step_up = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &consent.token_id,
+        &challenge,
+        ApprovalDecisionKind::AllowOnce,
+        "unlock-nonce-1",
+        now - 5,
+        now + 60,
+    )
+    .unwrap();
+    let unlock_req = PtyUnlockSessionRequest {
+        session_id: "sess-live".into(),
+        consent_token_id: consent.token_id.clone(),
+        step_up,
+    };
+    gate.unlock_session(&unlock_req, &mob_cert, &rev_cache, now)
+        .expect("phase 1 P-256 unlock succeeds");
+    assert!(gate.is_session_unlocked("sess-live", &consent.token_id, "mob-iphone-1", now));
+
+    // Replaying the same unlock nonce is rejected.
+    assert_eq!(
+        gate.unlock_session(&unlock_req, &mob_cert, &rev_cache, now),
+        Err(PtyGateDenial::NonceReplayed)
+    );
+
+    // 3. Phase 2: Subsequent Noise IK PtyInput frames succeed without per-keystroke P-256 signatures.
+    let bytes_a = gate
+        .authorize_unlocked_input(&pre_unlock_req, &rev_cache, now + 1)
+        .expect("first keystroke allowed in unlocked window");
+    assert_eq!(bytes_a, keystroke_a);
+
+    let req_b = UnlockedPtyInputRequest {
+        session_id: "sess-live".into(),
+        consent_token_id: consent.token_id.clone(),
+        mobile_device_id: "mob-iphone-1".into(),
+        payload_b64: keystroke_b_b64,
+    };
+    let bytes_b = gate
+        .authorize_unlocked_input(&req_b, &rev_cache, now + 2)
+        .expect("second keystroke allowed in unlocked window");
+    assert_eq!(bytes_b, keystroke_b);
+
+    // Resize is now permitted for the unlocked session.
+    gate.authorize_resize(
+        "sess-live",
+        &consent.token_id,
+        "mob-iphone-1",
+        &rev_cache,
+        now + 2,
+    )
+    .expect("resize allowed while unlocked");
+
+    // 4. Rejects immediately after consent expiry.
+    assert_eq!(
+        gate.authorize_unlocked_input(&pre_unlock_req, &rev_cache, now + 121),
+        Err(PtyGateDenial::ConsentExpired)
+    );
+
+    // 5. Rejects immediately after Desktop consent revocation.
+    assert!(gate.revoke_consent(&consent.token_id));
+    assert!(!gate.is_session_unlocked("sess-live", &consent.token_id, "mob-iphone-1", now + 3));
+    assert_eq!(
+        gate.authorize_unlocked_input(&pre_unlock_req, &rev_cache, now + 3),
+        Err(PtyGateDenial::ConsentMissing)
+    );
+
+    // 6. Audit log records SHA-256 digests and byte lengths, never raw keystrokes.
+    let audits = gate.audit_entries();
+    let allowed_entries: Vec<_> = audits
+        .iter()
+        .filter(|e| e.allowed && e.payload_bytes > 0)
+        .collect();
+    assert_eq!(allowed_entries.len(), 2);
+    assert_eq!(allowed_entries[0].payload_sha256, sha256_hex(keystroke_a));
+    assert_eq!(allowed_entries[0].payload_bytes, keystroke_a.len());
+    assert_eq!(allowed_entries[1].payload_sha256, sha256_hex(keystroke_b));
+    assert_eq!(allowed_entries[1].payload_bytes, keystroke_b.len());
+    let audit_json = serde_json::to_string(&audits).unwrap();
+    assert!(
+        !audit_json.contains("echo hello"),
+        "raw keystrokes must never appear in audit logs"
+    );
+
+    // 7. LossyPtyStreamBuffer drains cleanly into ControlPlaneEvent::PtyOutput chunks.
+    #[cfg(unix)]
+    {
+        let mut stream_buf = LossyPtyStreamBuffer::new(4);
+        stream_buf.push(b"\x1b[32mhello\x1b[0m");
+        let mut seq = 1u64;
+        let events = drain_lossy_pty_output("sess-live", &mut stream_buf, &mut seq);
+        assert_eq!(events.len(), 1);
+        assert_eq!(seq, 2);
+        match &events[0] {
+            ControlPlaneEvent::PtyOutput {
+                session_key,
+                chunk_seq,
+                data_b64,
+            } => {
+                assert_eq!(session_key, "sess-live");
+                assert_eq!(*chunk_seq, 1);
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(data_b64)
+                    .unwrap();
+                assert_eq!(decoded, b"\x1b[32mhello\x1b[0m");
+            }
+            other => panic!("expected PtyOutput, got {other:?}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1336,12 +1664,13 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
             nonce,
             now,
             now + 60,
+            step_up,
         )
         .unwrap();
         ManviMobileDecision {
             signed,
             cache_requested,
-            step_up_confirmed: step_up,
+            quorum_verdict_jwt: None,
         }
     };
 
@@ -1430,6 +1759,187 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
     assert!(audit.iter().any(|e| e.event == "grant_issued"));
     assert!(audit.iter().any(|e| e.event == "grant_redeemed"));
     assert!(audit.iter().any(|e| e.outcome == "cached_grant_forbidden"));
+}
+
+#[test]
+fn manvi_mutating_step_up_confirmed_after_signing_fails_verification() {
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let bridge = ManviTicketBridge::new("host-1", RemoteApprovalPolicy::StepUp);
+    let ticket = bridge
+        .open_ticket(
+            "/repo",
+            "task-step-up",
+            "scope.unplanned",
+            "src/extra.rs",
+            "needs step-up",
+            120,
+            now,
+        )
+        .expect("soft rule opens ticket");
+
+    let signed = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &ticket.ticket_id,
+        &ticket.action_sha256,
+        ApprovalDecisionKind::AllowOnce,
+        "mn-tamper-step-up",
+        now,
+        now + 60,
+        false,
+    )
+    .unwrap();
+    let mut decision = ManviMobileDecision {
+        signed,
+        cache_requested: false,
+        quorum_verdict_jwt: None,
+    };
+
+    assert_eq!(
+        bridge.apply_mobile_decision(&decision, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::StepUpRequired)
+    );
+
+    // Flipping step_up_confirmed after signing must fail P-256 signature verification.
+    decision.signed.step_up_confirmed = true;
+    assert!(matches!(
+        bridge.apply_mobile_decision(&decision, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::ProtocolVerificationFailed(_))
+    ));
+}
+
+#[test]
+fn manvi_action_hash_and_redeem_grant_reject_newline_shifted_fields() {
+    let h1 = compute_manvi_action_sha256("/repo", "t1\nrule=a", "scope.unplanned", "file.txt");
+    let h2 = compute_manvi_action_sha256("/repo", "t1", "a\nrule=scope.unplanned", "file.txt");
+    assert_ne!(h1, h2);
+
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let bridge = ManviTicketBridge::new("host-1", RemoteApprovalPolicy::StepUp);
+    let ticket = bridge
+        .open_ticket(
+            "/repo",
+            "t1\nrule=a",
+            "scope.unplanned",
+            "file.txt",
+            "newline boundary test",
+            120,
+            now,
+        )
+        .expect("soft rule opens ticket");
+
+    let signed = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &ticket.ticket_id,
+        &ticket.action_sha256,
+        ApprovalDecisionKind::AllowOnce,
+        "mn-newline-1",
+        now,
+        now + 60,
+        true,
+    )
+    .unwrap();
+    let grant = match bridge
+        .apply_mobile_decision(
+            &ManviMobileDecision {
+                signed,
+                cache_requested: false,
+                quorum_verdict_jwt: None,
+            },
+            &mob_cert,
+            &rev_cache,
+            now,
+        )
+        .expect("grant issued")
+    {
+        ManviDecisionOutcome::Granted(g) => g,
+        other => panic!("expected Granted, got {other:?}"),
+    };
+
+    assert_eq!(
+        bridge.redeem_grant(
+            &grant.grant_id,
+            "/repo",
+            "t1",
+            "a\nrule=scope.unplanned",
+            "file.txt",
+            now + 5,
+        ),
+        Err(ManviTicketError::ActionHashMismatch)
+    );
+
+    let redeemed = bridge
+        .redeem_grant(
+            &grant.grant_id,
+            "/repo",
+            "t1\nrule=a",
+            "scope.unplanned",
+            "file.txt",
+            now + 6,
+        )
+        .expect("exact tuple redeems grant");
+    assert!(redeemed.consumed);
+}
+
+#[test]
+fn org_policy_bundle_rejects_newline_shifted_fields_and_control_chars() {
+    let now = now_secs();
+    let org_sk = SigningKey::from_bytes(&[0x77; 32]);
+    let org_vk = org_sk.verifying_key();
+
+    let bundle_a = OrgPolicyBundle::sign(
+        &org_sk,
+        "org1\ntier=enterprise\nrelay_url=https://relay.a",
+        Some("https://relay.b".to_string()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 86_400,
+        "org-key-2026",
+    );
+    let mut bundle_b = bundle_a.clone();
+    bundle_b.org_id = "org1".to_string();
+    bundle_b.relay_url =
+        Some("https://relay.a\ntier=enterprise\nrelay_url=https://relay.b".to_string());
+
+    assert_ne!(
+        bundle_a.signing_bytes(),
+        bundle_b.signing_bytes(),
+        "canonical framing must prevent cross-field newline collisions"
+    );
+    assert!(bundle_b.verify(&org_vk, now).is_err());
+    assert!(bundle_a.verify(&org_vk, now).is_err());
+
+    let bad_key_id = OrgPolicyBundle::sign(
+        &org_sk,
+        "org1",
+        Some("wss://relay.acme.internal".to_string()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 86_400,
+        "key\nid",
+    );
+    assert!(bad_key_id.verify(&org_vk, now).is_err());
+
+    let valid = OrgPolicyBundle::sign(
+        &org_sk,
+        "org1",
+        Some("wss://relay.acme.internal".to_string()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 86_400,
+        "org-key-2026",
+    );
+    assert!(valid.verify(&org_vk, now).is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -1643,6 +2153,7 @@ fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
         issued_at: appr_vec["issued_at"].as_i64().unwrap(),
         expires_at: appr_vec["expires_at"].as_i64().unwrap(),
         device_id: appr_vec["device_id"].as_str().unwrap().to_string(),
+        step_up_confirmed: appr_vec["step_up_confirmed"].as_bool().unwrap_or(false),
         sig_p256_der_b64: appr_vec["sig_p256_der_b64"].as_str().unwrap().to_string(),
     };
     let rev_policy = cache.enforced_policy(valid_at).unwrap();
@@ -1701,6 +2212,7 @@ fn bounded_nonce_set_and_gates_cap_in_memory_collections() {
             &format!("nonce-{idx}"),
             now - 5,
             now + 60,
+            true,
         )
         .unwrap();
         let req = SignedPtyInputRequest {
@@ -1735,16 +2247,66 @@ fn bounded_nonce_set_and_gates_cap_in_memory_collections() {
 fn probe_keychain_status_matches_platform_trust_anchor_availability() {
     use super::config::probe_keychain_status;
     let status = probe_keychain_status("com.gitpulse.remote.signing");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     assert!(
         matches!(status, KeychainStatus::Unavailable { .. }),
-        "non-macOS platforms have no provisioned OS Secret Service trust anchor: {status:?}"
+        "unsupported platforms have no provisioned OS keychain trust anchor: {status:?}"
     );
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     assert!(
         !matches!(status, KeychainStatus::Unavailable { ref reason } if reason.contains("empty")),
         "unexpected empty access group error: {status:?}"
     );
+}
+
+#[test]
+fn platform_trust_anchor_reads_32_byte_keys_from_generic_passwords_and_validates_length() {
+    use crate::remote::revocations::TrustAnchorError;
+    use crate::secitem::MemGenericPasswords;
+    let anchor = PlatformTrustAnchor::new("com.gitpulse.test.group");
+    let store = MemGenericPasswords::default();
+    let scoped = format!(
+        "{}:com.gitpulse.test.group",
+        crate::remote::revocations::TRUST_ANCHOR_SERVICE
+    );
+
+    // Missing anchor fails closed with Unavailable.
+    assert!(matches!(
+        anchor.read_fixed_32_from_store(&store, crate::remote::revocations::IDENTITY_PUB_ACCOUNT),
+        Err(TrustAnchorError::Unavailable(_))
+    ));
+
+    // Wrong length fails closed with InvalidKeyMaterial.
+    store.put_bytes(
+        &scoped,
+        crate::remote::revocations::IDENTITY_PUB_ACCOUNT,
+        &[0xAA; 16],
+    );
+    assert!(matches!(
+        anchor.read_fixed_32_from_store(&store, crate::remote::revocations::IDENTITY_PUB_ACCOUNT),
+        Err(TrustAnchorError::InvalidKeyMaterial(_))
+    ));
+
+    // Exact 32-byte key succeeds.
+    store.put_bytes(
+        &scoped,
+        crate::remote::revocations::IDENTITY_PUB_ACCOUNT,
+        &[0x42; 32],
+    );
+    let key = anchor
+        .read_fixed_32_from_store(&store, crate::remote::revocations::IDENTITY_PUB_ACCOUNT)
+        .unwrap();
+    assert_eq!(*key, [0x42; 32]);
+}
+
+#[test]
+fn crypto_audit_gate_fails_closed_by_default_until_t11() {
+    use super::config::{evaluate_crypto_audit_gate, CRYPTO_AUDIT_APPROVED};
+    assert!(!CRYPTO_AUDIT_APPROVED);
+    let err = evaluate_crypto_audit_gate(false).unwrap_err();
+    assert!(err.message.contains("crypto_audit_gate_active"));
+    assert!(err.message.contains("T-11"));
+    assert!(evaluate_crypto_audit_gate(true).is_ok());
 }
 
 #[test]
@@ -2140,6 +2702,8 @@ async fn supervised_relay_loop_reconnects_and_handles_ptyd_takeover_within_retry
         state_dir: tmp.path().to_path_buf(),
         after_epoch: 1,
         after_seq: 0,
+        heartbeat_interval: None,
+        read_timeout: None,
     };
     let revocations = Arc::new(Mutex::new(rev_cache));
     let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new("host-supervised-test", 1)));
@@ -2212,4 +2776,237 @@ async fn supervised_relay_loop_reconnects_and_handles_ptyd_takeover_within_retry
 
     let persisted = read_remote_approval_state(tmp.path()).unwrap();
     assert!(persisted.is_released());
+}
+
+// ---------------------------------------------------------------------------
+// 8. Noise IK handshake dispatch (`noise_ik_init` -> `noise_ik_resp` +
+//    immediate `inbox_snapshot`) & supervised relay loop
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tunnel_accepts_noise_ik_init_replies_with_noise_ik_resp_and_emits_inbox_snapshot() {
+    use super::tunnel::{NoiseIkInitFrame, RelayWireMessage};
+
+    let now = now_secs();
+    let (_, identity_pub, _, mobile_x_secret, mobile_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x44u8; 32];
+    let host_x_secret = [0x55u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+
+    let host_mgr = HostNoiseManager::new("host-mac-1", 1);
+    let stream_id = host_mgr.stream_id();
+    let mut initiator = NoiseHandshake::new_initiator_pinned(
+        &mobile_x_secret,
+        &host_x_pub,
+        &stream_id,
+        host_mgr.host_epoch(),
+    )
+    .unwrap();
+    let init_bytes = initiator.write_message(&[]).unwrap();
+    let cert_json = serde_json::to_vec(&mobile_cert).unwrap();
+
+    let init_frame = RelayWireMessage::NoiseIkInit(NoiseIkInitFrame {
+        v: 1,
+        stream_id: stream_id.clone(),
+        from_device: mobile_cert.device_id.clone(),
+        to_devices: vec!["host-mac-1".into()],
+        handshake_init_b64: base64::engine::general_purpose::STANDARD.encode(&init_bytes),
+        certificate_b64: base64::engine::general_purpose::STANDARD.encode(&cert_json),
+    });
+
+    let expected_stream_id = stream_id.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut rx) = ws.split();
+
+        // Send noise_ik_init from the mobile companion.
+        sink.send(Message::Text(serde_json::to_string(&init_frame).unwrap()))
+            .await
+            .unwrap();
+
+        // 1. Expect noise_ik_resp back from the host.
+        let resp_msg = rx.next().await.unwrap().unwrap();
+        let resp_text = resp_msg.into_text().unwrap();
+        let resp_wire: RelayWireMessage = serde_json::from_str(&resp_text).unwrap();
+        let resp_bytes = match resp_wire {
+            RelayWireMessage::NoiseIkResp(resp) => {
+                assert_eq!(resp.v, 1);
+                assert_eq!(resp.stream_id, expected_stream_id);
+                assert_eq!(resp.from_device, "host-mac-1");
+                assert_eq!(resp.to_devices, vec!["mob-iphone-1".to_string()]);
+                base64::engine::general_purpose::STANDARD
+                    .decode(&resp.handshake_resp_b64)
+                    .unwrap()
+            }
+            other => panic!("expected noise_ik_resp, got {other:?}"),
+        };
+
+        let _ = initiator.read_message(&resp_bytes).unwrap();
+        let mut mobile_transport = initiator.into_transport().unwrap();
+
+        // 2. Expect immediate encrypted inbox_snapshot OuterFrame.
+        let snap_msg = rx.next().await.unwrap().unwrap();
+        let snap_text = snap_msg.into_text().unwrap();
+        let outer: OuterFrame = serde_json::from_str(&snap_text).unwrap();
+        assert_eq!(outer.stream_id, expected_stream_id);
+        assert_eq!(outer.from_device, "host-mac-1");
+        assert_eq!(outer.to_devices, vec!["mob-iphone-1".to_string()]);
+        let ct = base64::engine::general_purpose::STANDARD
+            .decode(&outer.ciphertext_b64)
+            .unwrap();
+        let pt = mobile_transport.decrypt(&ct).unwrap();
+        let event: ControlPlaneEvent = serde_json::from_slice(&pt).unwrap();
+        match event {
+            ControlPlaneEvent::InboxSnapshot { open_approvals, .. } => {
+                assert_eq!(open_approvals.len(), 1);
+                assert_eq!(open_approvals[0].ticket_id, "tk-noise-1");
+            }
+            other => panic!("expected InboxSnapshot, got {other:?}"),
+        }
+
+        // Cleanly close with 4003 to end the test session.
+        sink.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::from(WS_CLOSE_REVOKED_OR_DOWNGRADED),
+            reason: "done".into(),
+        })))
+        .await
+        .unwrap();
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(host_mgr));
+    let snapshot_provider = StaticInboxSnapshotProvider::new(vec![ApprovalTicket {
+        ticket_id: "tk-noise-1".into(),
+        host_id: "host-mac-1".into(),
+        session_id: "sess-noise-1".into(),
+        dedup_key: "sess-noise-1:1234".into(),
+        harness: "claude".into(),
+        channel: ApprovalChannel::PresenceGatedHook,
+        tool_name: "Bash".into(),
+        tool_input: json!({ "command": "echo ok" }),
+        cwd: "/repo".into(),
+        input_sha256: "0".repeat(64),
+        summary: Some("echo ok".into()),
+        repo_label: Some("gitpulse".into()),
+        issued_at: now,
+        expires_at: now + 1800,
+    }]);
+    let (_tx, rx) = watch::channel(false);
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+        heartbeat_interval: None,
+        read_timeout: None,
+    };
+
+    let end = run_host_tunnel_once(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snapshot_provider,
+        None,
+        None,
+        rx,
+    )
+    .await;
+
+    server_task.await.unwrap();
+    assert!(matches!(end, TunnelSessionEnd::RevokedOrDowngraded(_)));
+}
+
+#[tokio::test]
+async fn relay_supervisor_stops_without_reconnect_on_4003_and_keychain_locked() {
+    use super::tunnel::NoopEnrollmentApprover;
+    use super::{run_relay_supervisor, SupervisorExit};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let now = now_secs();
+    let (_, identity_pub, _, _, _, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x45u8; 32];
+    let host_x_secret = [0x55u8; 32];
+
+    // 1. Locked keychain stops immediately without opening any socket.
+    let state_dir_locked = tempfile::tempdir().unwrap();
+    let locked_trust = InMemoryTrustAnchor::locked("login keychain locked");
+    let rev_arc_locked = Arc::new(Mutex::new(rev_cache.clone()));
+    let mgr_arc_locked = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-1", 1)));
+    let snap = StaticInboxSnapshotProvider::default();
+    let (_tx1, rx1) = watch::channel(false);
+    let exit_locked = run_relay_supervisor(
+        state_dir_locked.path(),
+        "ws://127.0.0.1:9",
+        "host-mac-1",
+        &locked_trust,
+        &rev_arc_locked,
+        &mgr_arc_locked,
+        &snap,
+        &NoopEnrollmentApprover,
+        rx1,
+    )
+    .await;
+    assert!(matches!(exit_locked, SupervisorExit::KeychainLocked(_)));
+
+    // 2. Relay close 4003 stops supervisor after 1 connection (zero reconnects).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_clone = Arc::clone(&accepts);
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        accepts_clone.fetch_add(1, Ordering::SeqCst);
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        ws.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::from(WS_CLOSE_REVOKED_OR_DOWNGRADED),
+            reason: "revoked".into(),
+        })))
+        .await
+        .unwrap();
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let unlocked = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-1", 1)));
+    let (_tx2, rx2) = watch::channel(false);
+    let exit_4003 = run_relay_supervisor(
+        state_dir.path(),
+        &format!("ws://{addr}"),
+        "host-mac-1",
+        &unlocked,
+        &rev_arc,
+        &mgr_arc,
+        &snap,
+        &NoopEnrollmentApprover,
+        rx2,
+    )
+    .await;
+    srv.await.unwrap();
+    assert!(matches!(exit_4003, SupervisorExit::RevokedOrDowngraded(_)));
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn relay_ws_to_http_base_maps_schemes_and_rejects_unknown() {
+    use super::tunnel::relay_ws_to_http_base;
+
+    assert_eq!(
+        relay_ws_to_http_base("wss://relay.gitpulse.dev/").unwrap(),
+        "https://relay.gitpulse.dev"
+    );
+    assert_eq!(
+        relay_ws_to_http_base("ws://127.0.0.1:8787").unwrap(),
+        "http://127.0.0.1:8787"
+    );
+    assert!(relay_ws_to_http_base("ftp://relay.example").is_err());
 }

@@ -114,7 +114,7 @@ describe("what the technique cannot reach", () => {
     // Three store-fed deriveds gated on the `active` prop.
     expect(fleet.match(/recomputeWhileActive\(\s*\(\)\s*=>\s*active\b/g)).toHaveLength(3);
     expect(fleet).toMatch(/let\s*\{\s*active\s*=\s*true\s*\}/);
-    const panel = readFileSync(join(ROOT, "src/lib/components/GitHubPanel.svelte"), "utf8");
+    const panel = readFileSync(join(ROOT, "src/lib/components/RemotePanel.svelte"), "utf8");
     // The mount path is the only reader that may reuse a fresh read.
     expect(panel.match(/loadFor\(\s*repo\s*,\s*false\s*\)/g)).toHaveLength(1);
   });

@@ -27,6 +27,7 @@
     section,
     children,
     class: className = "",
+    keyByRepo = true,
   }: {
     view: ViewTab;
     /**
@@ -37,6 +38,12 @@
     section: string | null;
     children: import("svelte").Snippet;
     class?: string;
+    /**
+     * Key content on the active repository path (default: true). Set to false
+     * for machine-wide sections (such as Insights -> Host) so switching
+     * repositories does not drop in-flight host actions or reset host polling.
+     */
+    keyByRepo?: boolean;
   } = $props();
 </script>
 
@@ -47,7 +54,11 @@
   tabindex="0"
   class="flex-1 flex flex-col min-h-0 focus:outline-hidden {className}"
 >
-  {#key $repoStore.currentPath}
+  {#if keyByRepo}
+    {#key $repoStore.currentPath}
+      {@render children()}
+    {/key}
+  {:else}
     {@render children()}
-  {/key}
+  {/if}
 </div>

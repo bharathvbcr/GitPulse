@@ -117,7 +117,8 @@
         ...(elementHidden("terminal", $featureStore.disabled)
           ? []
           : [{ keys: ["Ctrl", "`"], description: "Toggle the dock" }]),
-        { keys: ["⌥", "⇧", "Z"], description: "Toggle Zen mode" },
+        { keys: ["⌘", "⇧", "Z"], description: "Toggle Agent Focus (keep Work, Mavi, and Terminal dock front and center)" },
+        { keys: ["⌥", "⇧", "Z"], description: "Toggle Zen layout (hide header & chrome for a single-pane layout; separate from Agent Focus and Mute alerts)" },
         { keys: ["⌘", "F"], description: "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff." },
         { keys: ["?"], description: "Show keyboard shortcuts cheat sheet" },
         { keys: ["⌘", "⇧", "T"], description: "Toggle dark / light appearance" },

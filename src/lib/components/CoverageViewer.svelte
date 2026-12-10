@@ -92,6 +92,7 @@
   import VirtualList from "./VirtualList.svelte";
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
+  import InsightsToolsMenu from "./insights/InsightsToolsMenu.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
@@ -1602,6 +1603,7 @@
       >
         <RefreshCw size={13} class={isScanning ? "animate-spin" : ""} />
       </button>
+      <InsightsToolsMenu />
     {/snippet}
   </PageHeader>
   </div>

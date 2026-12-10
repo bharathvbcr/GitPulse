@@ -7,7 +7,7 @@
 //! to a cached `syntect::parsing::SyntaxSet` (pure-Rust `fancy-regex` engine)
 //! mapping TextMate scopes onto the shared frontend token palette.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use markdev_highlight::{
     highlight_checked, supports_checked, HighlightError, HighlightKind, MAX_HIGHLIGHT_CODE_BYTES,
@@ -35,6 +35,9 @@ pub struct SyntaxHighlightSpan {
 }
 
 /// Whether Waylode can highlight `language` (via Tree-sitter or `syntect`).
+///
+/// Uses a static table for the `syntect` fallback so querying support never
+/// deserializes [`SyntaxSet`] when no file actually needs highlighting.
 pub fn supports(language: &str) -> bool {
     let Ok(key) = normalized_language(language) else {
         return false;
@@ -45,7 +48,7 @@ pub fn supports(language: &str) -> bool {
     if supports_checked(key.as_str()).unwrap_or(false) {
         return true;
     }
-    find_syntect_syntax(syntax_set(), key.as_str()).is_some()
+    supports_syntect_key(key.as_str())
 }
 
 /// Highlights `code` as `language`, returning UTF-16 spans.
@@ -89,9 +92,360 @@ fn normalized_language(language: &str) -> Result<String, String> {
     Ok(stripped.to_lowercase())
 }
 
-fn syntax_set() -> &'static SyntaxSet {
-    static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+static SYNTAX_SET: OnceLock<RwLock<Option<Arc<SyntaxSet>>>> = OnceLock::new();
+
+fn syntax_set() -> Arc<SyntaxSet> {
+    let lock = SYNTAX_SET.get_or_init(|| RwLock::new(None));
+    {
+        let guard = lock.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ss) = guard.as_ref() {
+            return Arc::clone(ss);
+        }
+    }
+    let mut guard = lock.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ss) = guard.as_ref() {
+        return Arc::clone(ss);
+    }
+    let ss = Arc::new(SyntaxSet::load_defaults_newlines());
+    *guard = Some(Arc::clone(&ss));
+    ss
+}
+
+/// Drops the cached `syntect` [`SyntaxSet`] when idle so its grammar tables
+/// can be reclaimed by the allocator.
+///
+/// Non-blocking (`OnceLock::get` + `try_write`): never hydrates an unused
+/// `SyntaxSet` and never stalls an active highlighter. In-flight
+/// `highlight_with_syntect` callers hold their own cloned `Arc<SyntaxSet>` and
+/// reload lazily on the next highlight call.
+pub fn trim_idle() -> bool {
+    let Some(lock) = SYNTAX_SET.get() else {
+        return false;
+    };
+    let Ok(mut guard) = lock.try_write() else {
+        return false;
+    };
+    guard.take().is_some()
+}
+
+#[cfg(test)]
+fn is_syntax_set_loaded() -> bool {
+    SYNTAX_SET
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .is_some_and(|guard| guard.is_some())
+}
+
+/// Sorted, lowercased table of default `syntect` syntax names, file
+/// extensions (excluding `"Plain Text"` / `"txt"`), and alias keys handled by
+/// [`find_syntect_syntax`]. Checked by [`supports`] without hydrating
+/// [`SYNTAX_SET`].
+const SYNTECT_SUPPORTED_TOKENS: &[&str] = &[
+    ".bash_aliases",
+    ".bash_completions",
+    ".bash_functions",
+    ".bash_login",
+    ".bash_logout",
+    ".bash_profile",
+    ".bash_variables",
+    ".bashrc",
+    ".profile",
+    ".textmate_init",
+    "actionscript",
+    "adp",
+    "appfile",
+    "applescript",
+    "appraisals",
+    "as",
+    "asa",
+    "asp",
+    "bash",
+    "bat",
+    "batch file",
+    "berksfile",
+    "bib",
+    "bibtex",
+    "bourne again shell (bash)",
+    "brewfile",
+    "bsh",
+    "build",
+    "builder",
+    "c",
+    "c#",
+    "c++",
+    "camlp4",
+    "capfile",
+    "cargo build results",
+    "cc",
+    "cgi",
+    "cheffile",
+    "cjs",
+    "cl",
+    "clisp",
+    "clj",
+    "clojure",
+    "cls",
+    "cmd",
+    "commands-builtin-shell-bash",
+    "conf",
+    "config.ru",
+    "containerfile",
+    "cp",
+    "cpp",
+    "cpy",
+    "cs",
+    "csharp",
+    "css",
+    "css.erb",
+    "css.liquid",
+    "csx",
+    "cts",
+    "cxx",
+    "d",
+    "ddl",
+    "deliverfile",
+    "di",
+    "diff",
+    "dml",
+    "dockerfile",
+    "dot",
+    "dpr",
+    "dtml",
+    "el",
+    "emakefile",
+    "env",
+    "erb",
+    "erbsql",
+    "erl",
+    "erlang",
+    "fasl",
+    "fastfile",
+    "fcgi",
+    "fish",
+    "gemfile",
+    "gemspec",
+    "gnumakefile",
+    "go",
+    "golang",
+    "gradle",
+    "graphviz (dot)",
+    "groovy",
+    "guardfile",
+    "gv",
+    "gvy",
+    "gyp",
+    "gypi",
+    "h",
+    "h++",
+    "haml",
+    "haskell",
+    "hcl",
+    "hh",
+    "hpp",
+    "hrl",
+    "hs",
+    "htc",
+    "htm",
+    "html",
+    "html (asp)",
+    "html (erlang)",
+    "html (rails)",
+    "html (tcl)",
+    "html.erb",
+    "hxx",
+    "inc",
+    "ini",
+    "inl",
+    "ipp",
+    "irbrc",
+    "java",
+    "java properties",
+    "java server page (jsp)",
+    "javadoc",
+    "javascript",
+    "javascript (rails)",
+    "jbuilder",
+    "js",
+    "js.erb",
+    "json",
+    "jsp",
+    "jsx",
+    "justfile",
+    "kotlin",
+    "ksh",
+    "kt",
+    "kts",
+    "l",
+    "latex",
+    "latex log",
+    "less",
+    "lhs",
+    "lisp",
+    "literate haskell",
+    "lsp",
+    "ltx",
+    "lua",
+    "m",
+    "mak",
+    "make",
+    "make output",
+    "makefile",
+    "markdn",
+    "markdown",
+    "matlab",
+    "md",
+    "mdown",
+    "mdx",
+    "mjs",
+    "mk",
+    "ml",
+    "mli",
+    "mll",
+    "mly",
+    "mm",
+    "mts",
+    "mud",
+    "multimarkdown",
+    "mysql",
+    "nant build file",
+    "objective-c",
+    "objective-c++",
+    "ocaml",
+    "ocamllex",
+    "ocamlmakefile",
+    "ocamlyacc",
+    "opml",
+    "p",
+    "pas",
+    "pascal",
+    "patch",
+    "perl",
+    "php",
+    "php source",
+    "php3",
+    "php4",
+    "php5",
+    "php7",
+    "phps",
+    "phpt",
+    "phtml",
+    "pl",
+    "plist",
+    "plsql",
+    "pm",
+    "pod",
+    "podspec",
+    "postgres",
+    "postgresql",
+    "prawn",
+    "properties",
+    "pxd",
+    "pxd.in",
+    "pxi",
+    "pxi.in",
+    "py",
+    "py3",
+    "pyi",
+    "python",
+    "pyw",
+    "pyx",
+    "pyx.in",
+    "r",
+    "r console",
+    "rabl",
+    "rails",
+    "rake",
+    "rakefile",
+    "rantfile",
+    "rb",
+    "rbx",
+    "rd",
+    "rd (r documentation)",
+    "re",
+    "regular expression",
+    "regular expressions (javascript)",
+    "regular expressions (python)",
+    "rest",
+    "restructuredtext",
+    "rhtml",
+    "rjs",
+    "rprofile",
+    "rpy",
+    "rs",
+    "rss",
+    "rst",
+    "ruby",
+    "ruby haml",
+    "ruby on rails",
+    "ruby.rail",
+    "rust",
+    "rxml",
+    "s",
+    "sass",
+    "sbt",
+    "scala",
+    "scanfile",
+    "scm",
+    "sconscript",
+    "sconstruct",
+    "script editor",
+    "scss",
+    "sh",
+    "shell",
+    "shell-unix-generic",
+    "shtml",
+    "simplecov",
+    "snakefile",
+    "snapfile",
+    "sql",
+    "sql (rails)",
+    "sql.erb",
+    "sqlite",
+    "ss",
+    "sty",
+    "sublime-build",
+    "sublime-color-scheme",
+    "sublime-commands",
+    "sublime-completions",
+    "sublime-keymap",
+    "sublime-macro",
+    "sublime-menu",
+    "sublime-mousemap",
+    "sublime-project",
+    "sublime-settings",
+    "sublime-syntax",
+    "sublime-theme",
+    "svelte",
+    "svg",
+    "t",
+    "tcl",
+    "tex",
+    "textile",
+    "tf",
+    "tfvars",
+    "thor",
+    "thorfile",
+    "tld",
+    "tmpl",
+    "toml",
+    "tpl",
+    "ts",
+    "tsx",
+    "typescript",
+    "vagrantfile",
+    "wscript",
+    "xhtml",
+    "xml",
+    "xsd",
+    "xslt",
+    "yaml",
+    "yaws",
+    "yml",
+    "zsh",
+];
+
+fn supports_syntect_key(key: &str) -> bool {
+    SYNTECT_SUPPORTED_TOKENS.binary_search(&key).is_ok()
 }
 
 fn find_syntect_syntax<'a>(ss: &'a SyntaxSet, key: &str) -> Option<&'a SyntaxReference> {
@@ -285,7 +639,7 @@ fn kind_from_scope_stack(stack: &[Scope]) -> Option<&'static str> {
 
 fn highlight_with_syntect(language: &str, code: &str) -> Result<Vec<SyntaxHighlightSpan>, String> {
     let ss = syntax_set();
-    let Some(syntax) = find_syntect_syntax(ss, language) else {
+    let Some(syntax) = find_syntect_syntax(&ss, language) else {
         return Ok(Vec::new());
     };
 
@@ -299,7 +653,7 @@ fn highlight_with_syntect(language: &str, code: &str) -> Result<Vec<SyntaxHighli
         let line_len = line.len();
         if line_len <= MAX_SYNTECT_LINE_BYTES {
             let ops = parse_state
-                .parse_line(line, ss)
+                .parse_line(line, &ss)
                 .map_err(|err| format!("syntect failed to parse line: {err}"))?;
 
             let mut pos = 0usize;
@@ -637,5 +991,139 @@ mod tests {
         assert!(err.contains("size limit"), "{err}");
         let err_go = highlight("go", &huge).expect_err("should refuse syntect too");
         assert!(err_go.contains("size limit"), "{err_go}");
+    }
+
+    static SYNTAX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn supports_does_not_hydrate_syntax_set_and_trim_idle_drops_and_reloads() {
+        let _guard = SYNTAX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = trim_idle();
+        assert!(!is_syntax_set_loaded(), "precondition: SyntaxSet unloaded");
+
+        assert!(supports("go"));
+        assert!(supports(".svelte"));
+        assert!(supports("dockerfile"));
+        assert!(!supports("klingon"));
+        assert!(!supports("plaintext"));
+        assert!(
+            !is_syntax_set_loaded(),
+            "supports() must not hydrate SyntaxSet"
+        );
+
+        let spans = highlight("go", "package main\nfunc main() {}\n").expect("highlight go");
+        assert!(!spans.is_empty());
+        assert!(is_syntax_set_loaded(), "highlight() must hydrate SyntaxSet");
+
+        assert!(trim_idle(), "first trim_idle should drop loaded SyntaxSet");
+        assert!(!is_syntax_set_loaded(), "SyntaxSet should be dropped");
+        assert!(
+            !trim_idle(),
+            "second trim_idle should report nothing to drop"
+        );
+
+        let reloaded = highlight("go", "package main\nfunc main() {}\n").expect("reload go");
+        assert_eq!(
+            reloaded, spans,
+            "reloaded SyntaxSet must produce identical spans"
+        );
+        assert!(is_syntax_set_loaded());
+    }
+
+    #[test]
+    fn static_supported_tokens_match_default_syntax_set_and_aliases() {
+        let _guard = SYNTAX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ss = syntax_set();
+        let mut expected = std::collections::BTreeSet::new();
+        for syntax in ss.syntaxes() {
+            if syntax.name == "Plain Text" {
+                continue;
+            }
+            let name = syntax.name.to_lowercase();
+            if !matches!(name.as_str(), "plaintext" | "text" | "txt") {
+                expected.insert(name);
+            }
+            for ext in &syntax.file_extensions {
+                let lower = ext.to_lowercase();
+                if !matches!(lower.as_str(), "plaintext" | "text" | "txt") {
+                    expected.insert(lower);
+                }
+            }
+        }
+        for alias in [
+            "svelte",
+            "typescript",
+            "ts",
+            "mts",
+            "cts",
+            "tsx",
+            "jsx",
+            "mjs",
+            "cjs",
+            "toml",
+            "ini",
+            "conf",
+            "env",
+            "properties",
+            "kt",
+            "kts",
+            "kotlin",
+            "dockerfile",
+            "containerfile",
+            "makefile",
+            "justfile",
+            "mk",
+            "golang",
+            "cpp",
+            "cxx",
+            "cc",
+            "hpp",
+            "hxx",
+            "c++",
+            "csharp",
+            "c#",
+            "cs",
+            "scss",
+            "sass",
+            "less",
+            "markdown",
+            "mdx",
+            "md",
+            "svg",
+            "xhtml",
+            "plist",
+            "hcl",
+            "tf",
+            "tfvars",
+            "zsh",
+            "fish",
+            "ksh",
+            "shell",
+            "sh",
+            "yml",
+            "yaml",
+            "postgres",
+            "postgresql",
+            "sqlite",
+            "mysql",
+            "plsql",
+        ] {
+            if find_syntect_syntax(&ss, alias).is_some() {
+                expected.insert(alias.to_string());
+            }
+        }
+
+        let actual: std::collections::BTreeSet<String> = SYNTECT_SUPPORTED_TOKENS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "SYNTECT_SUPPORTED_TOKENS drifted from SyntaxSet::load_defaults_newlines()"
+        );
+        assert!(
+            SYNTECT_SUPPORTED_TOKENS.windows(2).all(|w| w[0] < w[1]),
+            "SYNTECT_SUPPORTED_TOKENS must be strictly sorted for binary_search"
+        );
     }
 }

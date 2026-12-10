@@ -309,6 +309,9 @@ pub async fn cmd_policy_dry_run(
 
 /// Creates a scoped capability grant (`TTL + path-glob + argv-prefix`) in
 /// `<repo>/.waylode/capability-grants.json`.
+///
+/// Untrusted `granted_by` input is removed; personal offline repositories
+/// continue to work without an IdP sign-in.
 #[tauri::command(async)]
 pub async fn cmd_create_capability_grant(
     repo_path: String,
@@ -316,8 +319,10 @@ pub async fn cmd_create_capability_grant(
     path_globs: Vec<String>,
     argv_prefixes: Vec<String>,
     reason: String,
-    granted_by: Option<String>,
+    oidc_token: Option<String>,
+    grant_assertion_jwt: Option<String>,
 ) -> Result<crate::grants::CapabilityGrant, IpcError> {
+    let _ = (oidc_token, grant_assertion_jwt);
     off_thread(move || {
         let canon = validate_repo(&repo_path)?;
         let req = crate::grants::CreateGrantRequest {
@@ -325,7 +330,7 @@ pub async fn cmd_create_capability_grant(
             path_globs,
             argv_prefixes,
             reason,
-            granted_by,
+            granted_by: None,
         };
         crate::grants::create_grant(&canon.to_string_lossy(), req).map_err(CommandError::from)
     })
@@ -538,7 +543,7 @@ mod policy_command_tests {
                 path_globs: vec!["src/**".into()],
                 argv_prefixes: vec!["cargo check".into()],
                 reason: "verify build".into(),
-                granted_by: Some("ui-operator".into()),
+                granted_by: None,
             },
         )
         .unwrap();

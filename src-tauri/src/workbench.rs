@@ -40,6 +40,7 @@ pub(crate) mod notifications;
 pub(crate) mod notifications;
 mod organize;
 pub(crate) mod process_birth;
+pub(crate) mod provenance;
 mod queue_driver;
 pub(crate) mod rate_governor;
 mod receipts;
@@ -945,7 +946,31 @@ impl WorkbenchState {
             // here is genuinely destined for the sidecar.
             return self.worker_call(&format!("work.{method}"), params, selection);
         }
-        let result = self.with_store(|store| query(store, method, input));
+        let result = if method == "items.put" {
+            let (stripped, prov) = provenance::extract_and_strip(input)?;
+            self.with_store(|store| {
+                let mut payload = query(store, method, &stripped)?;
+                if let (Some(prov), Some(task_id)) = (&prov, payload["item"]["id"].as_str()) {
+                    provenance::upsert_provenance(store, task_id, prov)?;
+                }
+                provenance::enrich_item_response(store, &mut payload);
+                Ok(payload)
+            })
+        } else if method == "items.get" {
+            self.with_store(|store| {
+                let mut payload = query(store, method, input)?;
+                provenance::enrich_item_response(store, &mut payload);
+                Ok(payload)
+            })
+        } else if method == "items.list" {
+            self.with_store(|store| {
+                let mut payload = query(store, method, input)?;
+                provenance::enrich_list_response(store, &mut payload);
+                Ok(payload)
+            })
+        } else {
+            self.with_store(|store| query(store, method, input))
+        };
         // When `runs.get` or `runs.list` observes a managed run that Manvi has
         // moved to `ready` with a `provider_thread_id`, refresh `peers.json` so
         // A2A callers learn its real `provider_session_id` without waiting.

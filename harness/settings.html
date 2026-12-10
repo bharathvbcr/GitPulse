@@ -547,17 +547,28 @@
           await until(() => document.querySelector('[role="dialog"]'));
           await harnessStore.refresh();
           check("the settings dialog opens", document.querySelector('[role="dialog"]'));
-          // With no filter typed every category is on the rail, in catalog order
-          // (settingsSections.ts owns the list; a literal count went stale twice).
-          const { SETTINGS_SECTION_IDS } = await import("../src/lib/ui/settingsSections");
-          const railIds = [...document.querySelectorAll('[id^="settings-tab-"]')].map((el) => el.id.slice("settings-tab-".length));
-          check("the rail lists every category in catalog order", railIds.join(",") === SETTINGS_SECTION_IDS.join(","));
-          check("Privacy & Permissions tab and panel exist", Boolean(tab("permissions")) && Boolean(panel("permissions")));
+          // With no filter typed the rail shows the 7 primary categories first,
+          // and the 3 Advanced categories expand on demand.
+          const { PRIMARY_SETTINGS_SECTION_IDS, SETTINGS_SECTION_IDS } = await import("../src/lib/ui/settingsSections");
+          const currentRailIds = () => [...document.querySelectorAll('[id^="settings-tab-"]')].map((el) => el.id.slice("settings-tab-".length));
+          const advancedToggle = () => document.querySelector('[data-testid="settings-advanced-toggle"]');
+          const ensureAdvancedOpen = async () => {
+            if (advancedToggle()?.getAttribute("aria-expanded") !== "true") {
+              advancedToggle()?.click();
+              await wait(60);
+            }
+          };
+          check("the rail lists the 7 primary categories in catalog order", currentRailIds().join(",") === PRIMARY_SETTINGS_SECTION_IDS.join(","));
+          check("Advanced starts collapsed with a count of 3", advancedToggle()?.getAttribute("aria-expanded") === "false"
+            && document.querySelector('[data-testid="settings-advanced-count"]')?.textContent.trim() === "3");
+          await ensureAdvancedOpen();
+          check("expanding Advanced reveals all 10 categories in catalog order", currentRailIds().join(",") === SETTINGS_SECTION_IDS.join(","));
+          check("System & Privacy tab and panel exist", Boolean(tab("system-privacy")) && Boolean(panel("system-privacy")));
           check("Appearance is the panel shown first", !panel("appearance").hidden && panel("agents").hidden);
 
-          tab("permissions").click();
+          tab("system-privacy").click();
           await wait(60);
-          check("selecting Privacy & Permissions shows its panel and all four cards", !panel("permissions").hidden
+          check("selecting System & Privacy shows its panel and all four cards", !panel("system-privacy").hidden
             && ["permissions-environment", "permissions-macos", "permissions-repo-trust", "permissions-privacy-label"].every((id) => Boolean(row(id))));
 
           tab("agents").click();
@@ -574,22 +585,6 @@
           check("the policy card lists the operations the gate covers", ["commit", "push", "merge"].every((op) => agents.textContent.includes(op)));
           check("the scoped runner reads as guarded while connected", agents.textContent.includes("Scoped action runner") && agents.textContent.includes("Guarded"));
           check("the interactive shell is marked user only", agents.textContent.includes("Interactive shell") && agents.textContent.includes("User only"));
-          // Choosing a resource profile saves it and then rereads the status, which is
-          // what restarts the profile reread's backoff (`refreshAfterChange`).
-          const profileSelect = agents.querySelector('[data-testid="host-load-profile"]');
-          check("Agents carries the resource profile choice", !!profileSelect);
-          if (profileSelect) {
-            window.__gpHostLoadCalls.length = 0;
-            profileSelect.value = "compact";
-            profileSelect.dispatchEvent(new Event("change", { bubbles: true }));
-            await until(() => window.__gpHostLoadCalls.includes("save:compact") && window.__gpHostLoadCalls.at(-1) === "status");
-            const calls = window.__gpHostLoadCalls;
-            check("choosing a profile saves it, then rereads the status", calls.indexOf("save:compact") >= 0 && calls.lastIndexOf("status") > calls.indexOf("save:compact"));
-            check("the profile save carries the rest of the settings unchanged", window.__gpHost.attempts.length === 1
-              && window.__gpHost.attempts[0].settings.profile === "compact" && window.__gpHost.attempts[0].settings.hook_mode === "enforce");
-            // The host-load card's checks below count saves from their own start.
-            window.__gpHost.attempts.length = 0;
-          }
           const externalHeadings =[...agents.querySelectorAll("h4")].filter((h) => h.textContent.trim() === "External CLIs");
           check("External CLIs renders exactly once", externalHeadings.length === 1);
           check("the model card lists the resolved local endpoint", document.getElementById("manvi-section-model").textContent.includes("llama3.2:3b"));
@@ -691,6 +686,26 @@
           // Driven through the DOM against a backend that keeps what it is sent.
           // `attempts` is every save that reached the seam, so "no save call" is
           // a count that did not move, not an absence of evidence.
+          await ensureAdvancedOpen();
+          tab("host-load").click();
+          await wait(60);
+          const hostLoadPanel = panel("host-load");
+          // Choosing a resource profile saves it and then rereads the status, which is
+          // what restarts the profile reread's backoff (`refreshAfterChange`).
+          const profileSelect = hostLoadPanel.querySelector('[data-testid="host-load-profile"]');
+          check("Host Load & Lappi carries the resource profile choice", !!profileSelect);
+          if (profileSelect) {
+            window.__gpHostLoadCalls.length = 0;
+            profileSelect.value = "compact";
+            profileSelect.dispatchEvent(new Event("change", { bubbles: true }));
+            await until(() => window.__gpHostLoadCalls.includes("save:compact") && window.__gpHostLoadCalls.at(-1) === "status");
+            const calls = window.__gpHostLoadCalls;
+            check("choosing a profile saves it, then rereads the status", calls.indexOf("save:compact") >= 0 && calls.lastIndexOf("status") > calls.indexOf("save:compact"));
+            check("the profile save carries the rest of the settings unchanged", window.__gpHost.attempts.length === 1
+              && window.__gpHost.attempts[0].settings.profile === "compact" && window.__gpHost.attempts[0].settings.hook_mode === "enforce");
+            // The host-load card's checks below count saves from their own start.
+            window.__gpHost.attempts.length = 0;
+          }
           const H = window.__gpHost;
           const hostCard = () => document.querySelector('[data-testid="host-load-settings"]');
           const input = (id) => document.querySelector(`[data-testid="host-load-input-${id}"]`);
@@ -719,7 +734,7 @@
             await wait(100);
           };
 
-          check("Host load is a card on the Agents panel", await until(() => hostCard() && input("swap") && input("disk")));
+          check("Host load is a card on the Host Load & Lappi panel", await until(() => hostCard() && input("swap") && input("disk")));
           // Every input, at its starting value, with the unit and wording a reader sees.
           const EXPECT = [
             ["swap", "Swap used", "refuse", "0.5", "0.75", "x memory", "Slow background work at", "Refuse launches at"],
@@ -839,6 +854,9 @@
           check("choosing Off saves hook_mode off", lastSave().hook_mode === "off" && gateShown() === "Off");
           const readsBefore = H.reads;
           await remountWith({ key_saved: false, account: null, account_error: null });
+          await ensureAdvancedOpen();
+          tab("host-load").click();
+          await wait(60);
           check("after a remount the card was read again", await until(() => H.reads > readsBefore));
           check("after a remount the command gate shows the saved Off", await until(() => gateShown() === "Off"));
           check("after a remount the inputs show their saved values", await until(() => modeSelect("swap")?.value === "shed" && thresholdField("swap", "elevated_at")?.value === "0.4" && thresholdField("disk", "severe_at")?.value === "5" && modeSelect("battery")?.value === "shed"));
@@ -858,7 +876,9 @@
           document.body.appendChild(frame);
           check("the narrow frame boots the settings page", await until(() => frame.contentDocument?.title === "gp-settings ready", 15000));
           const inner = frame.contentDocument;
-          inner.getElementById("settings-tab-agents").click();
+          inner.querySelector('[data-testid="settings-advanced-toggle"]').click();
+          await wait(60);
+          inner.getElementById("settings-tab-host-load").click();
           await until(() => inner.querySelector('[data-testid="host-load-input-disk"]'), 8000);
           await wait(300);
           const hostSection = inner.querySelector('[data-testid="host-load-settings"]').closest("section");
@@ -962,18 +982,18 @@
           body().scrollTop = 0;
           check("at the top of the page the first pill is current", await until(() => currentPill()?.textContent.includes("Agent defaults")), pillState());
           check("the pills read in page order", pills()[0]?.textContent.includes("Agent defaults") && pills().at(-1)?.textContent.includes("DevMap and Manvi"));
-          check("a pill's hover text lists the settings in its group", pill("Host load")?.title.includes("• Host load: swap used"));
-          check("a rail tab's hover text lists the page's groups and settings", tab("graph").title.includes("Authors: Author avatars, GitHub profile pictures"));
+          check("a pill's hover text lists the settings in its group", pill("Sessions and limits")?.title.includes("• Agents running at once"));
+          check("a rail tab's hover text lists the page's groups and settings", tab("git-code").title.includes("Authors: Author avatars, GitHub profile pictures"));
           body().scrollTop = 0;
-          pill("Host load").click();
+          pill("Trust and plugins").click();
           await wait(400);
-          const hostRow = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "host-load");
-          const hostGroupCard = hostRow?.closest(".gp-card");
-          check("a pill lands on its group's card, not on the dialog", Boolean(hostGroupCard) && panel("agents").contains(hostGroupCard));
-          check("a pill scrolls its group's card into view and focuses it", inView(hostGroupCard) && document.activeElement === hostGroupCard);
-          check("a pill flashes the card it lands on, and only that one", hostGroupCard.classList.contains("gp-focus-flash") && document.querySelectorAll(".gp-focus-flash").length === 1);
-          check("a pill's focus target is not a tab stop", hostGroupCard.tabIndex === -1);
-          check("the pill you picked is the current one", currentPill() === pill("Host load"));
+          const trustRow = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "trusted-folders");
+          const trustGroupCard = trustRow?.closest(".gp-card");
+          check("a pill lands on its group's card, not on the dialog", Boolean(trustGroupCard) && panel("agents").contains(trustGroupCard));
+          check("a pill scrolls its group's card into view and focuses it", inView(trustGroupCard) && document.activeElement === trustGroupCard);
+          check("a pill flashes the card it lands on, and only that one", trustGroupCard.classList.contains("gp-focus-flash") && document.querySelectorAll(".gp-focus-flash").length === 1);
+          check("a pill's focus target is not a tab stop", trustGroupCard.tabIndex === -1);
+          check("the pill you picked is the current one", currentPill() === pill("Trust and plugins"));
           check("the bar stays in view after the jump", inView(pillBar()));
           body().dispatchEvent(new WheelEvent("wheel", { deltaY: -1 }));
           body().scrollTop = 0;
@@ -995,10 +1015,13 @@
             && (manviTarget.contains(manviRow) || manviRow.contains(manviTarget)));
           check("the Manvi pill's target is in view and flashing", inView(manviTarget) && manviTarget.classList.contains("gp-focus-flash"));
           await typeSearch("swap");
-          check("a search that leaves one group on a page drops its bar", !panel("agents").hidden && pillBar() === null);
+          check("a search for swap auto-expands Advanced and drops the pill bar on Host Load & Lappi", !panel("host-load").hidden && pillBar() === null);
           await typeSearch("");
+          tab("agents").click();
+          await wait(60);
           check("clearing the search brings the bar back", pills().length >= 5);
-          tab("updates").click();
+          await ensureAdvancedOpen();
+          tab("mods").click();
           await wait(60);
           check("a page that is one group has no bar", !pillBar());
           tab("terminal").click();
@@ -1010,9 +1033,9 @@
           check("a search for one Terminal card shows only that card", !panel("terminal").hidden
             && [...panel("terminal").querySelectorAll("[data-setting]")].filter((el) => !el.hidden).map((el) => el.dataset.setting).join() === "terminal-input");
           await typeSearch("");
-          tab("profiles").click();
+          tab("keybindings-sync").click();
           await wait(400);
-          check("Profiles has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Export & import");
+          check("Keybindings & Sync has a pill per group", pills().map((b) => b.textContent.trim()).join("|") === "Keybindings|Config export & import|Workspace presets|Profile export & import|Releases");
           tab("agents").click();
           await wait(60);
           await wait(1500);

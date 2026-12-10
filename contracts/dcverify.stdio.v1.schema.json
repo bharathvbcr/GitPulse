@@ -1,0 +1,442 @@
+{
+  "$comment": "Generated from Rust wire types in rust/dc-verify by stdio_schema_matches_rust_types; regenerate with DC_UPDATE_SCHEMA=1. Additive-only within v1.",
+  "$defs": {
+    "CheckResponse": {
+      "properties": {
+        "coverage_gaps": {
+          "items": {
+            "$ref": "#/$defs/CoverageGapDto"
+          },
+          "type": "array"
+        },
+        "coverage_skipped_by_type": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "coverage_unmeasured": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "findings": {
+          "items": {
+            "$ref": "#/$defs/FindingDto"
+          },
+          "type": "array"
+        },
+        "in_scope": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "lean_tcb_checked": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "orphans": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "runner_hijack_checked": {
+          "type": "boolean"
+        },
+        "stub_ast_degraded": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stub_ast_parsed_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "substance": {
+          "$ref": "#/$defs/SubstanceDto"
+        },
+        "untouched_planned": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok",
+        "files",
+        "stub_ast_parsed_files",
+        "runner_hijack_checked",
+        "lean_tcb_checked",
+        "in_scope",
+        "orphans",
+        "untouched_planned",
+        "findings",
+        "coverage_unmeasured",
+        "coverage_gaps",
+        "coverage_skipped_by_type",
+        "substance",
+        "stub_ast_degraded"
+      ],
+      "type": "object"
+    },
+    "CoverageGapDto": {
+      "properties": {
+        "added_lines": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "uncovered_lines": {
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "path",
+        "added_lines",
+        "uncovered_lines"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    },
+    "EvidenceCheckResponseDto": {
+      "properties": {
+        "bundle_sha256": {
+          "type": "string"
+        },
+        "contract_sha256": {
+          "type": "string"
+        },
+        "criteria": {
+          "items": {
+            "$ref": "#/$defs/EvidenceCriterionResultDto"
+          },
+          "type": "array"
+        },
+        "evidence_schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "issues": {
+          "items": {
+            "$ref": "#/$defs/EvidenceIssueDto"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/EvidenceVerdictDto"
+        }
+      },
+      "required": [
+        "ok",
+        "evidence_schema_version",
+        "verdict",
+        "contract_sha256",
+        "bundle_sha256",
+        "run_id",
+        "criteria",
+        "issues"
+      ],
+      "type": "object"
+    },
+    "EvidenceCriterionResultDto": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "verdict": {
+          "$ref": "#/$defs/EvidenceVerdictDto"
+        }
+      },
+      "required": [
+        "id",
+        "required",
+        "verdict",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "EvidenceIssueDto": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/EvidenceVerdictDto"
+        }
+      },
+      "required": [
+        "code",
+        "verdict"
+      ],
+      "type": "object"
+    },
+    "EvidenceVerdictDto": {
+      "enum": [
+        "passed",
+        "failed",
+        "incomplete"
+      ],
+      "type": "string"
+    },
+    "FindingDto": {
+      "properties": {
+        "evidence": {
+          "type": "string"
+        },
+        "gate": {
+          "type": "string"
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "message": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string"
+        },
+        "strength": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "gate",
+        "severity",
+        "strength",
+        "path",
+        "line",
+        "evidence",
+        "message"
+      ],
+      "type": "object"
+    },
+    "HealthResponse": {
+      "properties": {
+        "component": {
+          "type": "string"
+        },
+        "evidence_schema_versions": {
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verifier": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "id",
+        "component",
+        "version",
+        "verifier",
+        "schema_version",
+        "evidence_schema_versions"
+      ],
+      "type": "object"
+    },
+    "SubstanceDto": {
+      "properties": {
+        "added_lines": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/SubstanceFileDto"
+          },
+          "type": "array"
+        },
+        "generated": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "judged": {
+          "type": "boolean"
+        },
+        "low": {
+          "type": "boolean"
+        },
+        "moved": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repeated": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "substantive_lines": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "trivial": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "added_lines",
+        "substantive_lines",
+        "trivial",
+        "moved",
+        "repeated",
+        "generated",
+        "judged",
+        "low",
+        "files"
+      ],
+      "type": "object"
+    },
+    "SubstanceFileDto": {
+      "properties": {
+        "added_lines": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "substantive_lines": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "added_lines",
+        "substantive_lines"
+      ],
+      "type": "object"
+    },
+    "VersionResponse": {
+      "properties": {
+        "component": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "id",
+        "component",
+        "version"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://devcouncil.local/protocols/dcverify/stdio.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Canonical Draft 2020-12 schema root covering every `dcverify` stdio\ncommand response envelope.",
+  "properties": {
+    "check": {
+      "$ref": "#/$defs/CheckResponse"
+    },
+    "error_envelope": {
+      "$ref": "#/$defs/ErrorEnvelope"
+    },
+    "evidence_check": {
+      "$ref": "#/$defs/EvidenceCheckResponseDto"
+    },
+    "health": {
+      "$ref": "#/$defs/HealthResponse"
+    },
+    "version": {
+      "$ref": "#/$defs/VersionResponse"
+    }
+  },
+  "required": [
+    "health",
+    "version",
+    "check",
+    "evidence_check",
+    "error_envelope"
+  ],
+  "title": "DevCouncil dcverify stdio v1 contract",
+  "type": "object"
+}

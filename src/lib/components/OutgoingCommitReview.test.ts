@@ -8,7 +8,7 @@ import type { BranchInfo } from "../branches/types";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "OutgoingCommitReview.svelte"), "utf8");
-const panel = readFileSync(join(here, "GitHubPanel.svelte"), "utf8");
+const panel = readFileSync(join(here, "RemotePanel.svelte"), "utf8");
 
 function branch(overrides: Partial<BranchInfo> = {}): BranchInfo {
   return {

@@ -651,6 +651,17 @@ tool_args! {
 }
 
 tool_args! {
+    struct ForgeSnapshotArgs {
+        repo_path: String = repo_spec(),
+        max_age_s: Option<u64> = Spec::int(
+            "Maximum cache age in seconds before stale is true (default 900, range 1..=604800)",
+            1,
+            604_800,
+        ),
+    }
+}
+
+tool_args! {
     struct SessionsArgs {
         repo_path: String = repo_spec(),
         limit: Option<u32> = Spec::int(
@@ -3056,6 +3067,30 @@ fn build_tools() -> Vec<Value> {
             }),
         ),
         tool(
+            "waylode_forge_snapshot",
+            "Cached forge snapshot",
+            "Read the locally cached, secret-redacted forge snapshot (pull requests, issues, CI runs, releases) written by the Waylode desktop app to <git-common-dir>/gitpulse/forge-snapshot.json. Never makes outbound network calls, never spawns gh, and never accesses OS Keychain or API tokens. Always reports explicit freshness metadata (available, as_of, age_s, stale, stale_after_s) and section-level error/truncation flags so absent or stale cache data is never mistaken for zero open pull requests.",
+            ForgeSnapshotArgs::properties(),
+            &ForgeSnapshotArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "available": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "as_of": { "type": ["string", "null"] },
+                    "age_s": { "type": ["integer", "null"], "minimum": 0 },
+                    "stale": { "type": "boolean" },
+                    "stale_after_s": { "type": "integer", "minimum": 1 },
+                    "provider": { "type": "string", "enum": ["git_hub", "git_lab", "bitbucket"] },
+                    "snapshot": { "type": "object" },
+                    "warnings": { "type": "array", "items": { "type": "string" } },
+                    "error": { "type": "string" }
+                },
+                "required": ["ok", "available", "repo_path", "as_of", "age_s", "stale", "stale_after_s", "warnings"]
+            }),
+        ),
+        tool(
             "waylode_sessions",
             "Live agent sessions",
             "List live agent sessions (Claude Code and Codex) running inside this repository's worktrees, without spawning git. Reads the OS process table, Claude Code session registries, CARD 11 file claims / worktree locks, ledger run bindings, and the running GitPulse desktop app's hook-report hub snapshot (`agent-session-state.json`). Marks `is_caller: true` on the nearest agent ancestor of this MCP server (`pid` + `start_us`), carries `run_id`, `tree`, and `task_id` when known, and reports `state` (`working` | `blocked` | `done` | `idle` | `unknown`), `state_source` (`hub` | `registry` | `none` | `unknown`), and `state_age_s`. Codex sessions with no hub entry report `state: \"unknown\"` (never `\"idle\"`); sessions with no registry or hub entry report `state_source: \"none\"`. When the desktop app is not running, `app_state.ok` is `false` with a reason and the tool still answers from the process table and registry. Results are sorted caller-first and bounded by `limit` (`cap`, `total`, `returned`, `truncated`).",
@@ -5434,7 +5469,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (84 canonical tools by default: 72 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Use `devmap_*` for code-graph queries (search, impact, dependencies, trace, dead symbols, neighbors, explore, affected tests, clones, preview, status, ask_evidence) and `waylode_codeintel_suspects` / `waylode_codeintel_blast` for Git-integrated analysis. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_browser_list, waylode_browser_inspect, waylode_browser_snapshot, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (85 canonical tools by default: 73 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Use `devmap_*` for code-graph queries (search, impact, dependencies, trace, dead symbols, neighbors, explore, affected tests, clones, preview, status, ask_evidence) and `waylode_codeintel_suspects` / `waylode_codeintel_blast` for Git-integrated analysis. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_forge_snapshot, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_browser_list, waylode_browser_inspect, waylode_browser_snapshot, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -6147,6 +6182,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             Ok(with_production_retry(|retry| {
                 read_insights(|| resources::insights_document_partial(&a.repo_path), retry)
             }))
+        }
+        "waylode_forge_snapshot" => {
+            let a: ForgeSnapshotArgs = parse(name, arguments)?;
+            resources::forge_snapshot_document(&a.repo_path, a.max_age_s)
         }
         "waylode_sessions" => {
             let a: SessionsArgs = parse(name, arguments)?;
@@ -9140,8 +9179,10 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
                 .map_err(CommandError::into_message)?;
         } else if let Some(ref paths) = a.paths {
             if !paths.is_empty() {
-                crate::harness::guard_command(wt_str, &["git", "add", "--"])?;
-                let outcomes = crate::engine::GitWriter::stage_files_attributed(wt_str, paths);
+                let outcomes =
+                    crate::engine::GitWriter::stage_files_attributed_with(wt_str, paths, |argv| {
+                        crate::harness::guard_command(wt_str, argv).map_err(CommandError::from)
+                    });
                 for (path, outcome) in paths.iter().zip(outcomes) {
                     if let Err(err) = outcome {
                         return Err(format!("failed to stage {path:?}: {}", err.into_message()));
@@ -16263,6 +16304,7 @@ mod tests {
         use devmap_parity as dm;
         rows![
             ("waylode_insights", RepoArgs),
+            ("waylode_forge_snapshot", ForgeSnapshotArgs),
             ("waylode_sessions", SessionsArgs),
             ("waylode_status", RepoArgs),
             ("waylode_active_changes", ActiveChangesArgs),
@@ -16415,6 +16457,7 @@ mod tests {
             use devmap_parity as dm;
             rows![
                 ("waylode_insights", RepoArgs),
+                ("waylode_forge_snapshot", ForgeSnapshotArgs),
                 ("waylode_sessions", SessionsArgs),
                 ("waylode_status", RepoArgs),
                 ("waylode_active_changes", ActiveChangesArgs),
@@ -19486,6 +19529,153 @@ mod deferral_retry_tests {
             after_risk,
             after_radar + 1,
             "stale collision_risk must schedule devmap refresh once for {anchor_str}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_commit_passes_explicit_paths_through_harness_command_gate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::harness::sidecar::test_serial();
+        let gate_dir = tempfile::tempdir().expect("gate tempdir");
+        let log_path = gate_dir.path().join("requests.log");
+        let script_path = gate_dir.path().join("fake-manvi");
+        let script = format!(
+            r#"#!/bin/sh
+reply() {{
+  id=$(printf '%s' "$1" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
+  printf '{{"id":"%s","ok":true,"result":%s}}\n' "$id" "$2"
+}}
+IFS= read -r line || exit 1
+reply "$line" '{{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *restricted.txt*)
+      reply "$line" '{{"action":"deny","rule":"path.restricted","severity":"hard","reason":"restricted.txt is blocked by policy","target":"","task_id":"","demoted":"","degraded":[]}}'
+      ;;
+    *)
+      reply "$line" '{{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}}'
+      ;;
+  esac
+done
+"#,
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("write fake manvi");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake manvi");
+        let _binding = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            script_path.to_string_lossy().into_owned(),
+        );
+
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        std::fs::write(repo.path().join("seed.txt"), "seed\n").unwrap();
+        crate::engine::git_cli::git_text(repo.path(), &["add", "seed.txt"]).expect("add seed");
+        crate::engine::git_cli::git_text(repo.path(), &["commit", "-m", "initial seed"])
+            .expect("commit seed");
+        std::fs::write(repo.path().join("restricted.txt"), "blocked\n").unwrap();
+        std::fs::write(repo.path().join("allowed.txt"), "permitted\n").unwrap();
+
+        let head_before = crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+            .expect("rev-parse HEAD before")
+            .trim()
+            .to_string();
+
+        // 1. Single restricted path must be denied before staging or committing.
+        let err = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["restricted.txt"],
+                "message": "commit restricted marker",
+            }),
+        )
+        .expect_err("policy gate must deny staging restricted.txt");
+        assert!(
+            err.contains("restricted.txt is blocked by policy"),
+            "expected policy denial reason, got: {err}"
+        );
+
+        let log = std::fs::read_to_string(&log_path).expect("read sidecar request log");
+        assert!(
+            log.lines().any(|line| {
+                line.contains("policy.check.command") && line.contains("restricted.txt")
+            }),
+            "expected policy.check.command containing restricted.txt in log:\n{log}"
+        );
+
+        let staged_after_single =
+            crate::engine::git_cli::git_text(repo.path(), &["diff", "--cached", "--name-only"])
+                .expect("diff cached");
+        assert!(
+            staged_after_single.trim().is_empty(),
+            "nothing should be staged after denial: {staged_after_single:?}"
+        );
+        let head_after_single =
+            crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+                .expect("rev-parse HEAD after single")
+                .trim()
+                .to_string();
+        assert_eq!(head_after_single, head_before, "HEAD must not advance");
+
+        // 2. Mixed batch must fail closed without staging or committing allowed.txt.
+        let mixed_err = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["allowed.txt", "restricted.txt"],
+                "message": "commit mixed batch",
+            }),
+        )
+        .expect_err("mixed batch containing restricted.txt must fail closed");
+        assert!(
+            mixed_err.contains("restricted.txt is blocked by policy"),
+            "expected policy denial reason for mixed batch, got: {mixed_err}"
+        );
+
+        let staged_after_mixed =
+            crate::engine::git_cli::git_text(repo.path(), &["diff", "--cached", "--name-only"])
+                .expect("diff cached after mixed");
+        assert!(
+            staged_after_mixed.trim().is_empty(),
+            "mixed batch denial must not stage allowed.txt: {staged_after_mixed:?}"
+        );
+        let head_after_mixed =
+            crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+                .expect("rev-parse HEAD after mixed")
+                .trim()
+                .to_string();
+        assert_eq!(head_after_mixed, head_before, "HEAD must not advance");
+
+        // 3. Allowed path alone still stages and commits cleanly.
+        let ok = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["allowed.txt"],
+                "message": "commit allowed marker",
+            }),
+        )
+        .expect("allowed path should commit");
+        assert_eq!(ok["ok"], true, "{ok}");
+        let committed_files = crate::engine::git_cli::git_text(
+            repo.path(),
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+        )
+        .expect("diff-tree HEAD");
+        assert!(
+            committed_files.lines().any(|l| l.trim() == "allowed.txt"),
+            "expected allowed.txt in HEAD: {committed_files:?}"
+        );
+        assert!(
+            !committed_files
+                .lines()
+                .any(|l| l.trim() == "restricted.txt"),
+            "restricted.txt must not be in HEAD: {committed_files:?}"
         );
     }
 }

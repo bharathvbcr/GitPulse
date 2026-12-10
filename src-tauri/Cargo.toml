@@ -73,6 +73,10 @@ name = "waylode-ptyd"
 path = "src/bin/waylode-ptyd.rs"
 required-features = ["ptyd"]
 
+[[bin]]
+name = "waylode-github-app"
+path = "src/bin/waylode-github-app.rs"
+
 [dependencies]
 # `macos-private-api` is what makes the macOS glass appearance possible at all,
 # and the gate is deeper than the name suggests: it forwards `wry/transparent`,
@@ -242,6 +246,13 @@ gix = { version = "0.91.0", default-features = false, features = ["status", "sha
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Native Linux Secret Service D-Bus client (`src/secitem.rs`) for OS keychain
+# custody across GUI and `--no-default-features` headless binaries. Already
+# resolved in Cargo.lock at 5.19.0, so this adds a direct edge rather than a
+# new crate to the graph.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.19.0", default-features = false, features = ["blocking-api", "tokio"] }
+
 # Quiet hours read the local clock. `localtime_s` is the Windows spelling of
 # the same call, and it lives in this crate. The unix edge above does not
 # apply on Windows, so `alerts::policy::local_minute` did not compile there
@@ -257,19 +268,21 @@ libc = "0.2"
 # no Waylode process is itself put in a job), and direct ConPTY pseudoconsole
 # launch with `CREATE_SUSPENDED`. Already resolved in Cargo.lock at 0.61.2 (the
 # version most of the graph, including rusqlite, uses), so this adds a direct
-# edge and minimal feature flags, not a crate. Features are only what procguard
-# and ConPTY call: Console (the handler, `GetConsoleProcessList`,
-# `CreatePseudoConsole`, `ResizePseudoConsole`, `ClosePseudoConsole`),
-# JobObjects, Pipes (`CreatePipe`), Threading (`ResumeThread`,
-# `CreateProcessW`, `InitializeProcThreadAttributeList`, the creation flags,
-# and `IO_COUNTERS` inside `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`), Foundation
-# (`CloseHandle`, `WAIT_OBJECT_0`), Security (`CreateJobObjectW` and
-# `CreatePipe` take `SECURITY_ATTRIBUTES`), and LibraryLoader
-# (`GetModuleHandleW`: whether user32 or gdi32 is loaded decides which console
-# events arrive).
+# edge and minimal feature flags, not a crate. Features are only what procguard,
+# ConPTY and `src/secitem.rs` call: Console (the handler,
+# `GetConsoleProcessList`, `CreatePseudoConsole`, `ResizePseudoConsole`,
+# `ClosePseudoConsole`), JobObjects, Pipes (`CreatePipe`), Threading
+# (`ResumeThread`, `CreateProcessW`, `InitializeProcThreadAttributeList`, the
+# creation flags, and `IO_COUNTERS` inside `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`),
+# Foundation (`CloseHandle`, `WAIT_OBJECT_0`), Security (`CreateJobObjectW` and
+# `CreatePipe` take `SECURITY_ATTRIBUTES`), Security_Credentials
+# (`CredReadW`/`CredWriteW`/`CredDeleteW`/`CredFree` for `src/secitem.rs`) and
+# LibraryLoader (`GetModuleHandleW`: whether user32 or gdi32 is loaded decides
+# which console events arrive).
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Credentials",
   "Win32_System_Console",
   "Win32_System_JobObjects",
   "Win32_System_LibraryLoader",

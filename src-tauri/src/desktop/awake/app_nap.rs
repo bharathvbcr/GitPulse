@@ -176,67 +176,14 @@ pub fn restore_app_nap_overrides(
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
-    use std::ffi::c_void;
+    use crate::macos_cf::{
+        cf_string_try, kCFBooleanFalse, kCFBooleanTrue, CFBooleanGetTypeID, CFBooleanGetValue,
+        CFGetTypeID, CFPreferencesAppSynchronize, CFPreferencesCopyAppValue,
+        CFPreferencesSetAppValue, OwnedCf,
+    };
 
-    type CFTypeRef = *const c_void;
-    type CFIndex = libc::c_long;
-    type CFTypeID = libc::c_ulong;
-
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        static kCFBooleanTrue: CFTypeRef;
-        static kCFBooleanFalse: CFTypeRef;
-        fn CFRelease(cf: CFTypeRef);
-        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
-        fn CFBooleanGetTypeID() -> CFTypeID;
-        fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
-        fn CFStringCreateWithBytes(
-            alloc: CFTypeRef,
-            bytes: *const u8,
-            num_bytes: CFIndex,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> CFTypeRef;
-        fn CFPreferencesCopyAppValue(key: CFTypeRef, application_id: CFTypeRef) -> CFTypeRef;
-        fn CFPreferencesSetAppValue(key: CFTypeRef, value: CFTypeRef, application_id: CFTypeRef);
-        fn CFPreferencesAppSynchronize(application_id: CFTypeRef) -> u8;
-    }
-
-    struct CfOwned(CFTypeRef);
-
-    impl CfOwned {
-        fn new(ptr: CFTypeRef) -> Result<Self, String> {
-            if ptr.is_null() {
-                Err("CoreFoundation allocation failed".into())
-            } else {
-                Ok(Self(ptr))
-            }
-        }
-    }
-
-    impl Drop for CfOwned {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned CF object.
-                unsafe { CFRelease(self.0) };
-            }
-        }
-    }
-
-    fn cf_str(s: &str) -> Result<CfOwned, String> {
-        // SAFETY: `s` is valid UTF-8.
-        let ptr = unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                s.as_ptr(),
-                s.len() as CFIndex,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        };
-        CfOwned::new(ptr)
+    fn cf_str(s: &str) -> Result<OwnedCf, String> {
+        cf_string_try(s, || "CoreFoundation allocation failed".to_string())
     }
 
     /// Live macOS CFPreferences `NSAppSleepDisabled` controller.
@@ -261,17 +208,17 @@ mod imp {
             let key = cf_str(APP_SLEEP_DISABLED_KEY)?;
             let app = cf_str(bundle_id)?;
             // SAFETY: `key` and `app` are valid CFStringRefs.
-            let val = unsafe { CFPreferencesCopyAppValue(key.0, app.0) };
+            let val = unsafe { CFPreferencesCopyAppValue(key.as_ptr(), app.as_ptr()) };
             if val.is_null() {
                 return Ok(ExistingAppSleepPref::Absent);
             }
-            let owned = CfOwned(val);
-            // SAFETY: `owned.0` is non-null CFPropertyListRef.
-            if unsafe { CFGetTypeID(owned.0) != CFBooleanGetTypeID() } {
+            let owned = OwnedCf::new(val);
+            // SAFETY: `owned.as_ptr()` is non-null CFPropertyListRef.
+            if unsafe { CFGetTypeID(owned.as_ptr()) != CFBooleanGetTypeID() } {
                 return Ok(ExistingAppSleepPref::NonBoolean);
             }
             // SAFETY: type ID verified to be CFBoolean above.
-            let b = unsafe { CFBooleanGetValue(owned.0) };
+            let b = unsafe { CFBooleanGetValue(owned.as_ptr()) };
             Ok(ExistingAppSleepPref::Boolean(b))
         }
 
@@ -296,10 +243,10 @@ mod imp {
             };
             // SAFETY: `key`, `cf_val` (nullable), and `app` are valid CF refs.
             unsafe {
-                CFPreferencesSetAppValue(key.0, cf_val, app.0);
+                CFPreferencesSetAppValue(key.as_ptr(), cf_val, app.as_ptr());
             }
             // SAFETY: `app` is a valid CFStringRef.
-            let synced = unsafe { CFPreferencesAppSynchronize(app.0) };
+            let synced = unsafe { CFPreferencesAppSynchronize(app.as_ptr()) };
             if synced == 0 {
                 return Err(format!(
                     "CFPreferencesAppSynchronize failed for {bundle_id}"

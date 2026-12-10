@@ -1,6 +1,8 @@
 <script lang="ts">
   import { ArrowLeft, Funnel, Maximize2, RotateCcwClock, RefreshCw, RotateCcw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { invoke } from "../ipc/invoke";
+  import { toastStore } from "../stores/toastStore";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
   import { askConfirm } from "../stores/modalStore";
@@ -180,6 +182,23 @@
     void loadDiffForSelected(comparePrev);
   }
 
+  async function loadCheckpointFileLines(filePath: string): Promise<readonly string[] | null> {
+    if (!repoPath || !diffData?.commit) return null;
+    try {
+      const raw = await invoke<string>("cmd_get_file_content", {
+        repoPath,
+        filePath,
+        commitId: diffData.commit,
+      });
+      const split = raw.split(/\r?\n/);
+      if (split.length > 0 && split[split.length - 1] === "") split.pop();
+      return split;
+    } catch (err) {
+      toastStore.error(`Couldn't load context for ${filePath}: ${describeError(err, "diff")}`);
+      return null;
+    }
+  }
+
   $effect(() => {
     void repoPath;
     backToList();
@@ -330,6 +349,7 @@
           redacted={diffData.redacted}
           defaultExpandLimit={4}
           emptyMessage="No textual diff recorded for this turn."
+          loadFileLines={loadCheckpointFileLines}
         />
       {/if}
 

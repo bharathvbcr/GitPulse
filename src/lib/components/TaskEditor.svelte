@@ -9,6 +9,7 @@
   import TaskManviAssist from "./TaskManviAssist.svelte";
   import TaskVerification from "./TaskVerification.svelte";
   import TaskRefine from "./TaskRefine.svelte";
+  import TaskGitHubSync from "./TaskGitHubSync.svelte";
   import { repoStore } from "../stores/repoStore";
   import TaskRepositoryPicker from "./TaskRepositoryPicker.svelte";
   import TaskDuePicker from "./TaskDuePicker.svelte";
@@ -18,7 +19,8 @@
   import { askConfirm } from "../stores/modalStore";
   import { deleteTask, explainError, freshTaskFields, getTask, getTaskBrief, getWorkspace, newID, putTask, registerRepository, STATUSES, STATUS_LABELS, taskDraft, taskWrite, WorkbenchError, type EnhancementField, type Repository, type Task, type TaskDraft, type TaskStatus, type WorkspaceCard } from "../workbench/client";
   import { deleteAttempt, deleteConfirmCopy, isRetryableDelete } from "../workbench/taskDelete";
-  import { addableOpenTabs, attachRepositories, openMembershipCandidates, type OpenTabRef } from "../workbench/openMembership";
+  import { addableOpenTabs, attachRepositories, identityCommonDir, openMembershipCandidates, type OpenTabRef } from "../workbench/openMembership";
+  import { currentLocation } from "../workbench/repositoryRelink";
   import { linkSummary, repositoryRows, shouldOfferFilter, triggerChips } from "../workbench/taskRepositories";
   import { appendCriteria, canAskManvi, composeFromNotes, describeChecklistMove, describeRefusedCriteria, criteriaFromPaste, extractDraftSubtasks, formatDraftAgentCopy, MAX_SUBTASKS, SUBTASK_CAP, wrapSavedBriefForAgent } from "../workbench/taskCompose";
   import { sanitizeLogs } from "../workbench/taskLogs";
@@ -46,10 +48,10 @@
     { value: "critical", label: "Critical" },
   ] as const;
 
-  let { value, seed = null, repositories, workspaces, openTabs = [], primary = "", home = null, active = true, initialStatus = "backlog", onSaved, onClose }: {
+  let { value, seed = null, repositories, workspaces, openTabs = [], primary = "", home = null, active = true, initialStatus = "backlog", onSaved, onClose, onSyncChanged }: {
     value: Task | null; seed?: Partial<TaskDraft> | null; repositories: Repository[]; workspaces: WorkspaceCard[]; openTabs?: OpenTabRef[];
     primary?: string; home?: string | null; active?: boolean; initialStatus?: TaskStatus;
-    onSaved: (task: Task) => void; onClose: () => void;
+    onSaved: (task: Task) => void; onClose: () => void; onSyncChanged?: () => void;
   } = $props();
   // A mounted editor owns one snapshot. Background board updates never replace it.
   const initial = untrack(() => ({ value, seed, primary, home, initialStatus }));
@@ -196,6 +198,13 @@
     const map = new Map(repositories.map((repo) => [repo.id, repo]));
     for (const extra of extras) map.set(extra.id, extra);
     return [...map.values()];
+  });
+  const syncRepoPath = $derived.by(() => {
+    const primaryRepo = known.find((repo) => repo.id === draft.primary_repository_id);
+    if (primaryRepo && identityCommonDir(primaryRepo.identity_key)) {
+      return currentLocation(primaryRepo);
+    }
+    return $repoStore.currentPath ?? "";
   });
   const addable = $derived(addableOpenTabs(openMembershipCandidates(openTabs, known, draft.repository_ids, pathOpts)));
   const homeWorkspaceName = $derived(
@@ -1154,6 +1163,16 @@
                 </fieldset>
               {/if}
             </section>
+            {#if section.id === "title" && current}
+              <TaskGitHubSync
+                task={current}
+                repoPath={syncRepoPath}
+                {dirty}
+                disabled={saving || reloading || pending !== null || pendingDelete !== null || enhancementBusy}
+                onTaskUpdated={applied}
+                {onSyncChanged}
+              />
+            {/if}
           {/each}
         </div>
       </div>

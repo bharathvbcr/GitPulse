@@ -572,6 +572,26 @@ mockIPC(async (cmd, args) => {
         differs: ["severity", "blockers", "age", "verification"],
       });
     }
+    case "github_sync.list": return JSON.stringify(page([]));
+    case "github_sync.get": throw { code: "not_found", message: "Fixture has no GitHub sync link" };
+    case "github_sync.link": return JSON.stringify({
+      ok: true,
+      item: {
+        id: "sync-1",
+        task_id: input.task_id,
+        repo_slug: input.repo_slug,
+        issue_number: input.issue_number,
+        issue_url: input.issue_url ?? null,
+        outbound_opt_in: Boolean(input.outbound_opt_in),
+        last_seen: input.last_seen ?? null,
+        last_polled_at: null,
+        pending_proposal: null,
+        revision: 1,
+        created_at: 1,
+        updated_at: 1,
+      },
+    });
+    case "outbox.list": return JSON.stringify(page([]));
     default: unknown.push(args.method); throw Error(`Unconfigured method: ${args.method}`);
   }
 }, { shouldMockEvents: true });

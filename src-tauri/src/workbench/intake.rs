@@ -936,7 +936,7 @@ fn place_once(
 /// Resolve a repository for an agent. `resolve_repo` already refuses one the
 /// person has not trusted in GitPulse; this names that refusal with its own
 /// code so an agent can tell "ask the person to trust it" from "no such repo".
-fn resolve_for_agent(repo_path: &str) -> Result<LocalRepository, WorkbenchError> {
+pub(super) fn resolve_for_agent(repo_path: &str) -> Result<LocalRepository, WorkbenchError> {
     resolve(repo_path).map_err(|error| {
         if error.message.contains(crate::repository_trust::REQUIRED) {
             WorkbenchError::new("untrusted_repository", error.message)
@@ -1716,16 +1716,31 @@ pub(crate) fn list_tasks(
     let items = page["items"]
         .as_array()
         .ok_or_else(|| WorkbenchError::new("protocol_error", "Invalid task page."))?;
+    let item_ids: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    let provenance_map = super::provenance::read_provenance_batch(store, &item_ids);
+    let issue_sync_map = super::provenance::read_issue_sync_batch(store, &item_ids);
     let tasks: Vec<Value> = items
         .iter()
         .map(|item| {
-            json!({
+            let mut row = json!({
                 "item_id": item["id"], "title": item["title"], "status": item["status"],
                 "priority": item["priority"], "severity": item["severity"], "kind": item["kind"],
                 "owner": item["owner"], "labels": item["labels"], "due_at": item["due_at"],
                 "revision": item["revision"], "updated_at": item["updated_at"],
                 "archived": item["archived"], "completed_at": item["completed_at"],
-            })
+            });
+            if let (Some(id), Some(obj)) = (item["id"].as_str(), row.as_object_mut()) {
+                if let Some(prov) = provenance_map.get(id) {
+                    super::provenance::attach_provenance(obj, prov);
+                }
+                if let Some(sync) = issue_sync_map.get(id) {
+                    obj.insert("issue_sync".to_string(), sync.clone());
+                }
+            }
+            row
         })
         .collect();
     Ok(json!({
@@ -1747,19 +1762,28 @@ pub(crate) fn get_task(
 ) -> Result<Value, WorkbenchError> {
     let repository = board_repository(store, repo_path)?;
     let repository_id = repository["id"].as_str().unwrap_or_default();
-    let (id, item) = find_live_task(store, repository_id, task)?;
+    let (id, mut item) = find_live_task(store, repository_id, task)?;
     let brief = query(
         store,
         "items.brief.get",
         &json!({"id": id, "expected_revision": item["revision"]}).to_string(),
     )?;
-    Ok(json!({
+    let provenance_map = super::provenance::read_provenance_batch(store, &[id.as_str()]);
+    if let (Some(prov), Some(obj)) = (provenance_map.get(&id), item.as_object_mut()) {
+        super::provenance::attach_provenance(obj, prov);
+    }
+    let issue_sync_map = super::provenance::read_issue_sync_batch(store, &[id.as_str()]);
+    let mut response = json!({
         "ok": true,
         "item_id": id,
         "repository": repository_summary(&repository),
         "task": item,
         "brief": brief["item"]["markdown"],
-    }))
+    });
+    if let (Some(sync), Some(obj)) = (issue_sync_map.get(&id), response.as_object_mut()) {
+        obj.insert("issue_sync".to_string(), sync.clone());
+    }
+    Ok(response)
 }
 
 /// A board task linked to `repository_id`, by the key it was filed with or by

@@ -73,7 +73,7 @@ function baseAnswers(over: Record<string, unknown> = {}) {
   return {
     cmd_task_view: OK_TASKS,
     cmd_list_worktrees: OK_WORKTREES,
-    cmd_github_context: OK_GITHUB,
+    cmd_remote_context: OK_GITHUB,
     cmd_ledger_tail: [],
     cmd_grants_view: OK_GRANTS,
     cmd_worktree_task: null,
@@ -131,7 +131,7 @@ describe("loadWork", () => {
   it("degrades rather than blanking when one source fails", async () => {
     // A screen that vanishes on one bad source tells the reader less than one
     // that names the source.
-    const invoke = fakeInvoke(baseAnswers({ cmd_github_context: new Error("gh: not found") }));
+    const invoke = fakeInvoke(baseAnswers({ cmd_remote_context: new Error("gh: not found") }));
     const p = await loadWork("/repo", { invoke: invoke as never });
 
     expect(p.degraded).toBe(true);
@@ -177,7 +177,7 @@ describe("loadWork", () => {
     // being no runs.
     const invoke = fakeInvoke(
       baseAnswers({
-        cmd_github_context: { ...OK_GITHUB, runs_error: "gh run list: HTTP 502" },
+        cmd_remote_context: { ...OK_GITHUB, runs_error: "gh run list: HTTP 502" },
       }),
     );
     const p = await loadWork("/repo", { invoke: invoke as never });
@@ -320,7 +320,7 @@ describe("loadWork", () => {
     const commands = invoke.mock.calls.map((c) => c[0]);
     expect(commands).toContain("cmd_task_view");
     expect(commands).toContain("cmd_list_worktrees");
-    expect(commands).toContain("cmd_github_context");
+    expect(commands).toContain("cmd_remote_context");
     expect(commands).toContain("cmd_ledger_tail");
     expect(commands).toContain("cmd_grants_view");
     expect(commands).toContain("cmd_repo_operation");
@@ -338,7 +338,7 @@ describe("loadWork", () => {
 
 describe("Overview source honesty", () => {
   it("surfaces partial GitHub warnings and both relevant truncation flags", async () => {
-    const invoke = fakeInvoke(baseAnswers({ cmd_github_context: {
+    const invoke = fakeInvoke(baseAnswers({ cmd_remote_context: {
       ...OK_GITHUB, warnings: ["PR response could not be parsed"], prs_truncated: true, runs_truncated: true,
     } }));
     const p = await loadWork("/repo", { invoke: invoke as never });
@@ -350,7 +350,7 @@ describe("Overview source honesty", () => {
 
   it.each([
     ["cmd_task_view", "tasks", OK_TASKS],
-    ["cmd_github_context", "github", OK_GITHUB],
+    ["cmd_remote_context", "github", OK_GITHUB],
     ["cmd_grants_view", "grants", OK_GRANTS],
   ] as const)("keeps %s errors when available is false", async (command, source, value) => {
     const invoke = fakeInvoke(baseAnswers({ [command]: { ...value, available: false, error: "permission denied" } }));
@@ -376,7 +376,7 @@ describe("Overview source honesty", () => {
 it("bounds a hung source while preserving sources that answered", async () => {
   vi.useFakeTimers();
   try {
-    const invoke = fakeInvoke(baseAnswers({ cmd_github_context: () => new Promise(() => {}) }));
+    const invoke = fakeInvoke(baseAnswers({ cmd_remote_context: () => new Promise(() => {}) }));
     const loading = loadWork("/repo", { invoke: invoke as never, timeoutMs: 50 });
     await vi.advanceTimersByTimeAsync(50);
     const result = await loading;

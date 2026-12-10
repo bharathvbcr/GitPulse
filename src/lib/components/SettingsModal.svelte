@@ -15,19 +15,14 @@
     Palette,
     PanelsTopLeft,
     Eye,
-    ToggleRight,
-    GitBranch,
     FileCode,
-    FlaskConical,
     RefreshCw,
     Plug,
-    Lock,
     Copy,
     Check,
     TriangleAlert,
     RotateCcw,
     Search,
-    Keyboard,
     X,
     Puzzle,
     SquareTerminal,
@@ -36,6 +31,10 @@
     ArrowDown,
     EyeOff,
     Moon,
+    ChevronDown,
+    ChevronRight,
+    Cpu,
+    Zap,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
@@ -63,10 +62,13 @@
   import { repoStore } from "../stores/repoStore";
   import { productTour } from "../tools/productTour";
   import {
+    ADVANCED_SETTINGS_SECTIONS,
+    PRIMARY_SETTINGS_SECTIONS,
     SETTINGS_SECTIONS,
-    isSettingsSectionId,
     settingsSectionBadge,
     settingsSectionSummary,
+    isAdvancedSettingsSection,
+    resolveSettingsSection,
     type SettingsSectionId,
   } from "../ui/settingsSections";
   import {
@@ -169,7 +171,7 @@
     onClose,
   }: {
     isOpen?: boolean;
-    requestedSection?: SettingsSectionId | null;
+    requestedSection?: string | null;
     onClose?: () => void;
   } = $props();
 
@@ -193,24 +195,49 @@
   const COMPRESSOR_INPUT = "compressor_segments" as const;
   const CLI_NAMES = { codeMap: "devmap", policy: "manvi" } as const;
 
-  let activeSection = $state<SettingsSectionId>("appearance");
+  let activeSection = $state<SettingsSectionId>(
+    untrack(() => resolveSettingsSection(requestedSection)?.section ?? "appearance"),
+  );
+  let advancedManualExpanded = $state(false);
+
+  async function navigateToSection(raw: unknown) {
+    const resolved = resolveSettingsSection(raw);
+    if (!resolved) return;
+    query = "";
+    activeSection = resolved.section;
+    if (isAdvancedSettingsSection(resolved.section)) {
+      advancedManualExpanded = true;
+    }
+    if (resolved.targetSetting) {
+      await tick();
+      const panelEl = document.getElementById(`settings-panel-${resolved.section}`);
+      const row = panelEl
+        ? Array.from(panelEl.querySelectorAll<HTMLElement>("[data-setting]")).find(
+            (el) => el.dataset.setting === resolved.targetSetting,
+          )
+        : null;
+      if (row) {
+        const card = row.closest<HTMLElement>(".gp-card");
+        const target = card && card !== panelEl && panelEl?.contains(card) ? card : row;
+        if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+        revealCard(target);
+      }
+    }
+  }
 
   $effect(() => {
     const onOpenSettings = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (!isSettingsSectionId(section)) return;
-      query = "";
-      activeSection = section;
+      void navigateToSection(section);
     };
     window.addEventListener("waylode:open-settings", onOpenSettings);
     return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
   });
 
   $effect(() => {
-    if (isOpen && requestedSection && isSettingsSectionId(requestedSection)) {
+    if (isOpen && requestedSection) {
       untrack(() => {
-        query = "";
-        activeSection = requestedSection;
+        void navigateToSection(requestedSection);
       });
     }
   });
@@ -356,13 +383,27 @@
   );
   const filter = $derived(matchSettings(query, unsupported));
   const matchedSettings = $derived(new Set(filter.settings));
-  const railSections = $derived(
-    SETTINGS_SECTIONS.filter(
+  const primaryRailSections = $derived(
+    PRIMARY_SETTINGS_SECTIONS.filter(
       (entry) =>
         filter.sections.includes(entry.id) &&
         (!modifiedOnly || isSectionModified(entry.id, $interfaceStore)),
     ),
   );
+  const advancedRailSections = $derived(
+    ADVANCED_SETTINGS_SECTIONS.filter(
+      (entry) =>
+        filter.sections.includes(entry.id) &&
+        (!modifiedOnly || isSectionModified(entry.id, $interfaceStore)),
+    ),
+  );
+  const railSections = $derived([...primaryRailSections, ...advancedRailSections]);
+  const isAdvancedOpen = $derived(
+    advancedManualExpanded ||
+      isAdvancedSettingsSection(activeSection) ||
+      (!filter.all && advancedRailSections.length > 0),
+  );
+  const visibleRailTabs = $derived(isAdvancedOpen ? railSections : primaryRailSections);
   const noMatches = $derived(!filter.all && railSections.length === 0);
 
   /** Whether one control survives the filter; `data-setting` ids match the catalog. */
@@ -591,10 +632,13 @@
     clearRealign();
   });
 
-  // Closing clears the query, so reopening starts on the whole page rather
-  // than on whatever was being hunted for last time.
+  // Closing clears the query and collapses Advanced, so reopening starts on
+  // the default 7-item rail rather than on whatever was being hunted last time.
   $effect(() => {
-    if (!isOpen) query = "";
+    if (!isOpen) {
+      query = "";
+      advancedManualExpanded = false;
+    }
   });
 
   // The theme preference is a snapshot, and ⌘-shortcuts and the native View
@@ -630,9 +674,9 @@
   function onRailKeydown(event: KeyboardEvent) {
     const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
     if (!keys.includes(event.key)) return;
-    const index = railSections.findIndex((entry) => entry.id === activeSection);
+    const index = visibleRailTabs.findIndex((entry) => entry.id === activeSection);
     if (index < 0) return;
-    const last = railSections.length - 1;
+    const last = visibleRailTabs.length - 1;
     const next =
       event.key === "ArrowDown"
         ? index === last
@@ -646,10 +690,10 @@
             ? 0
             : last;
     event.preventDefault();
-    activeSection = railSections[next].id;
+    activeSection = visibleRailTabs[next].id;
     // Selection follows focus, so the focused tab has to move with it or the
     // next arrow press would jump back to where the DOM focus was left.
-    railEl?.querySelector<HTMLElement>(`#settings-tab-${railSections[next].id}`)?.focus();
+    railEl?.querySelector<HTMLElement>(`#settings-tab-${visibleRailTabs[next].id}`)?.focus();
   }
 
   /** Result of the most recent manual check; null until one is pressed or synced. */
@@ -795,21 +839,15 @@
 
   const SECTION_ICONS: Record<SettingsSectionId, typeof Settings> = {
     appearance: Palette,
-    layout: PanelsTopLeft,
-    views: Eye,
-    features: ToggleRight,
-    mods: Puzzle,
+    workspace: PanelsTopLeft,
+    "git-code": FileCode,
     terminal: SquareTerminal,
-    profiles: SlidersVertical,
-    graph: GitBranch,
-    diff: FileCode,
-    analysis: FlaskConical,
-    keybindings: Keyboard,
-    agents: Plug,
-    permissions: Lock,
-    hygiene: ShieldCheck,
+    agents: Zap,
+    "keybindings-sync": SlidersVertical,
+    "system-privacy": ShieldCheck,
     awake: Moon,
-    updates: RefreshCw,
+    mods: Puzzle,
+    "host-load": Cpu,
   };
 
   const SIDEBAR_SIDE_OPTIONS = [
@@ -1020,7 +1058,7 @@
           aria-orientation="vertical"
           class="w-52 shrink-0 overflow-y-auto bg-surfaceHover/30 px-3 py-3 flex flex-col gap-0.5"
         >
-          {#each railSections as entry (entry.id)}
+          {#each primaryRailSections as entry (entry.id)}
             {@const Icon = SECTION_ICONS[entry.id]}
             {@const active = activeSection === entry.id}
             {@const modified = isSectionModified(entry.id, $interfaceStore)}
@@ -1051,6 +1089,58 @@
               {/if}
             </button>
           {/each}
+          {#if advancedRailSections.length > 0}
+            <div class="my-2 h-px bg-edge/70" aria-hidden="true"></div>
+            <button
+              type="button"
+              data-testid="settings-advanced-toggle"
+              aria-expanded={isAdvancedOpen}
+              aria-controls="settings-advanced-sections"
+              onclick={() => (advancedManualExpanded = !isAdvancedOpen)}
+              class="w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs text-textMuted hover:text-textPrimary hover:bg-surface/60 transition-colors"
+            >
+              <span class="flex items-center gap-2 min-w-0">
+                {#if isAdvancedOpen}
+                  <ChevronDown size={13} class="shrink-0" />
+                {:else}
+                  <ChevronRight size={13} class="shrink-0" />
+                {/if}
+                <span class="truncate font-medium">Advanced</span>
+              </span>
+              <span class="text-micro text-textMuted shrink-0" data-testid="settings-advanced-count">
+                {advancedRailSections.length}
+              </span>
+            </button>
+            {#if isAdvancedOpen}
+              <div id="settings-advanced-sections" class="flex flex-col gap-0.5 pl-2">
+                {#each advancedRailSections as entry (entry.id)}
+                  {@const Icon = SECTION_ICONS[entry.id]}
+                  {@const active = activeSection === entry.id}
+                  {@const modified = isSectionModified(entry.id, $interfaceStore)}
+                  <button
+                    type="button"
+                    role="tab"
+                    id="settings-tab-{entry.id}"
+                    aria-selected={active}
+                    aria-controls="settings-panel-{entry.id}"
+                    tabindex={active ? 0 : -1}
+                    onclick={() => (activeSection = entry.id)}
+                    onkeydown={onRailKeydown}
+                    title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
+                    class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
+                      ? 'bg-surface text-accent font-semibold shadow-xs'
+                      : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
+                  >
+                    <Icon size={14} class="shrink-0" />
+                    <span class="truncate flex-1">{entry.label}</span>
+                    {#if modified}
+                      <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          {/if}
           {#if noMatches}
             <p class="px-3 py-2 text-micro text-textMuted">
               No setting matches that.
@@ -1127,7 +1217,7 @@
                   onResetTips={resetTips}
                   onReplayTour={replayWalkthrough}
                 />
-              {:else if entry.id === "layout"}
+              {:else if entry.id === "workspace"}
                 <div class="flex flex-col gap-4">
                   <section
                     class="gp-card p-4 flex flex-col gap-1"
@@ -1355,108 +1445,118 @@
                       </div>
                     </div>
                   </section>
-                </div>
-              {:else if entry.id === "views"}
-                <div class="flex flex-col gap-4">
-                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility" hidden={!shown("view-visibility")}>
-                  <p class="text-textMuted text-micro leading-relaxed">
-                    Unchecking a view removes it from the header only. It stays reachable from
-                    the command palette ({shortcutTextLabel("⌘K", $hostPlatform.os)}) and the View menu, the view you are currently in
-                    always shows, and Work reappears on its own while conflicts are
-                    unresolved — its Overview leads with the conflict editor until they are.
-                  </p>
 
-                  <!-- One flat list: the header is four tabs, so grouping
-                       them under "header tabs" / "header menu" headings would
-                       be describing a distinction that no longer exists. -->
-                  <div class="grid grid-cols-2 gap-x-6 gap-y-1">
-                    {#each VIEW_NAV as item (item.id)}
-                      {@const isShown = !hiddenViews.includes(item.id)}
-                      {@const displayLabel = item.subtitle ? `${item.label} · ${item.subtitle}` : item.label}
-                      <Checkbox
-                        label={displayLabel}
-                        ariaLabel="Show {item.label} in the header"
-                        checked={isShown}
-                        onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
-                      />
-                    {/each}
-                  </div>
+                  <section
+                    class="gp-card p-4 flex flex-col gap-4"
+                    hidden={!any(["view-visibility", "features-hide"])}
+                  >
+                    <div class="flex flex-col gap-4" data-setting="view-visibility" hidden={!shown("view-visibility")}>
+                      <h3 class="gp-label">Views in the header</h3>
+                      <p class="text-textMuted text-micro leading-relaxed">
+                        Unchecking a view removes it from the header only. It stays reachable from
+                        the command palette ({shortcutTextLabel("⌘K", $hostPlatform.os)}) and the View menu, the view you are currently in
+                        always shows, and Work reappears on its own while conflicts are
+                        unresolved — its Overview leads with the conflict editor until they are.
+                      </p>
 
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-textMuted text-micro">
-                      {hiddenViews.length === 0
-                        ? "Every view is listed in the header."
-                        : `${hiddenViews.length} view${hiddenViews.length === 1 ? "" : "s"} hidden from the header.`}
-                    </span>
-                    <button
-                      type="button"
-                      onclick={() => interfaceStore.showAllViews()}
-                      disabled={hiddenViews.length === 0}
-                      class="gp-btn shrink-0" data-size="sm"
-                    >
-                      Show all
-                    </button>
-                  </div>
-                </div>
-                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-sections" hidden={!shown("view-sections")}>
-                  <div>
-                    <h3 class="gp-label mb-1">Header view order</h3>
-                    <div class="flex flex-col gap-1">
-                      {#each $interfaceStore.viewOrder as tab, idx (tab)}
-                        {@const navItem = VIEW_NAV.find((v) => v.id === tab)}
-                        {@const label = navItem ? (navItem.subtitle ? `${navItem.label} · ${navItem.subtitle}` : navItem.label) : tab}
-                        <div class="flex items-center justify-between py-1 px-2 rounded-lg bg-background/40 border border-edge">
-                          <span class="text-xs text-textPrimary">{label}</span>
-                          <div class="flex items-center gap-1">
-                            <button type="button" class="gp-icon-btn" disabled={idx === 0} onclick={() => moveViewOrder(idx, -1)} aria-label="Move {label} earlier">
-                              <ArrowUp size={12} />
-                            </button>
-                            <button type="button" class="gp-icon-btn" disabled={idx === $interfaceStore.viewOrder.length - 1} onclick={() => moveViewOrder(idx, 1)} aria-label="Move {label} later">
-                              <ArrowDown size={12} />
-                            </button>
-                          </div>
-                        </div>
-                      {/each}
-                    </div>
-                  </div>
-                  <div>
-                    <h3 class="gp-label mb-1">Global surfaces in header</h3>
-                    <div class="grid grid-cols-3 gap-2">
-                      {#each SURFACE_VISIBILITY_OPTIONS as surf (surf.id)}
-                        <Checkbox
-                          label={surf.label}
-                          ariaLabel="Show {surf.label} in header"
-                          checked={!$interfaceStore.hiddenSurfaces.includes(surf.id)}
-                          onchange={(picked) => interfaceStore.setSurfaceHidden(surf.id, !picked)}
-                        />
-                      {/each}
-                    </div>
-                  </div>
-                  <div>
-                    <div class="flex items-center justify-between mb-1">
-                      <h3 class="gp-label">Hidden view sections</h3>
-                      {#if $interfaceStore.hiddenSections.length > 0}
-                        <button type="button" class="gp-btn" data-size="sm" onclick={() => interfaceStore.showAllSections()}>Show all sections</button>
-                      {/if}
-                    </div>
-                    <div class="grid grid-cols-2 gap-x-6 gap-y-1">
-                      {#each Object.values(REGISTERED_VIEWS) as view (view.id)}
-                        {#each view.sections ?? [] as section (section.id)}
-                          {@const key = `${view.id}:${section.id}`}
+                      <!-- One flat list: the header is four tabs, so grouping
+                           them under "header tabs" / "header menu" headings would
+                           be describing a distinction that no longer exists. -->
+                      <div class="grid grid-cols-2 gap-x-6 gap-y-1">
+                        {#each VIEW_NAV as item (item.id)}
+                          {@const isShown = !hiddenViews.includes(item.id)}
+                          {@const displayLabel = item.subtitle ? `${item.label} · ${item.subtitle}` : item.label}
                           <Checkbox
-                            label="{view.label} → {section.label}"
-                            ariaLabel="Show {view.label} {section.label}"
-                            checked={!$interfaceStore.hiddenSections.includes(key)}
-                            onchange={(picked) => interfaceStore.setSectionHidden(view.id, section.id, !picked)}
+                            label={displayLabel}
+                            ariaLabel="Show {item.label} in the header"
+                            checked={isShown}
+                            onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
                           />
                         {/each}
-                      {/each}
+                      </div>
+
+                      <div class="flex items-center justify-between gap-3">
+                        <span class="text-textMuted text-micro">
+                          {hiddenViews.length === 0
+                            ? "Every view is listed in the header."
+                            : `${hiddenViews.length} view${hiddenViews.length === 1 ? "" : "s"} hidden from the header.`}
+                        </span>
+                        <button
+                          type="button"
+                          onclick={() => interfaceStore.showAllViews()}
+                          disabled={hiddenViews.length === 0}
+                          class="gp-btn shrink-0" data-size="sm"
+                        >
+                          Show all
+                        </button>
+                      </div>
+                    </div>
+                    <div
+                      class="flex flex-col gap-3"
+                      data-setting="features-hide"
+                      hidden={!shown("features-hide")}
+                    >
+                      <FeatureSettings group="hide" />
+                    </div>
+                  </section>
+
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-sections" hidden={!shown("view-sections")}>
+                    <div>
+                      <h3 class="gp-label mb-1">Header view order</h3>
+                      <div class="flex flex-col gap-1">
+                        {#each $interfaceStore.viewOrder as tab, idx (tab)}
+                          {@const navItem = VIEW_NAV.find((v) => v.id === tab)}
+                          {@const label = navItem ? (navItem.subtitle ? `${navItem.label} · ${navItem.subtitle}` : navItem.label) : tab}
+                          <div class="flex items-center justify-between py-1 px-2 rounded-lg bg-background/40 border border-edge">
+                            <span class="text-xs text-textPrimary">{label}</span>
+                            <div class="flex items-center gap-1">
+                              <button type="button" class="gp-icon-btn" disabled={idx === 0} onclick={() => moveViewOrder(idx, -1)} aria-label="Move {label} earlier">
+                                <ArrowUp size={12} />
+                              </button>
+                              <button type="button" class="gp-icon-btn" disabled={idx === $interfaceStore.viewOrder.length - 1} onclick={() => moveViewOrder(idx, 1)} aria-label="Move {label} later">
+                                <ArrowDown size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    </div>
+                    <div>
+                      <h3 class="gp-label mb-1">Global surfaces in header</h3>
+                      <div class="grid grid-cols-3 gap-2">
+                        {#each SURFACE_VISIBILITY_OPTIONS as surf (surf.id)}
+                          <Checkbox
+                            label={surf.label}
+                            ariaLabel="Show {surf.label} in header"
+                            checked={!$interfaceStore.hiddenSurfaces.includes(surf.id)}
+                            onchange={(picked) => interfaceStore.setSurfaceHidden(surf.id, !picked)}
+                          />
+                        {/each}
+                      </div>
+                    </div>
+                    <div>
+                      <div class="flex items-center justify-between mb-1">
+                        <h3 class="gp-label">Hidden view sections</h3>
+                        {#if $interfaceStore.hiddenSections.length > 0}
+                          <button type="button" class="gp-btn" data-size="sm" onclick={() => interfaceStore.showAllSections()}>Show all sections</button>
+                        {/if}
+                      </div>
+                      <div class="grid grid-cols-2 gap-x-6 gap-y-1">
+                        {#each Object.values(REGISTERED_VIEWS) as view (view.id)}
+                          {#each view.sections ?? [] as section (section.id)}
+                            {@const key = `${view.id}:${section.id}`}
+                            <Checkbox
+                              label="{view.label} → {section.label}"
+                              ariaLabel="Show {view.label} {section.label}"
+                              checked={!$interfaceStore.hiddenSections.includes(key)}
+                              onchange={(picked) => interfaceStore.setSectionHidden(view.id, section.id, !picked)}
+                            />
+                          {/each}
+                        {/each}
+                      </div>
                     </div>
                   </div>
-                </div>
-                </div>
-              {:else if entry.id === "features"}
-                <div class="flex flex-col gap-4">
+
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
                     <FeatureSettings group="views" />
                   </div>
@@ -1466,58 +1566,11 @@
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-surfaces" hidden={!shown("features-surfaces")}>
                     <FeatureSettings group="surfaces" />
                   </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-hide" hidden={!shown("features-hide")}>
-                    <FeatureSettings group="hide" />
-                  </div>
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-background" hidden={!shown("features-background")}>
                     <FeatureSettings group="background" />
                   </div>
                 </div>
-              {:else if entry.id === "mods"}
-                <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
-                  {#if isOpen && activeSection === "mods"}
-                    <LazyMount load={loadModsSection} name="Mods manager" />
-                  {/if}
-                </div>
-              {:else if entry.id === "terminal"}
-                <!-- One row per card, all from one lazily loaded chunk, so a
-                     search and a pill each land on the card they name. -->
-                <div class="flex flex-col gap-4">
-                  <div data-setting="terminal-dock" hidden={!shown("terminal-dock")}>
-                    {#if isOpen && activeSection === "terminal"}
-                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "dock" }} />
-                    {/if}
-                  </div>
-                  <div data-setting="terminal-display" hidden={!shown("terminal-display")}>
-                    {#if isOpen && activeSection === "terminal"}
-                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "display" }} />
-                    {/if}
-                  </div>
-                  <div data-setting="terminal-type" hidden={!shown("terminal-type")}>
-                    {#if isOpen && activeSection === "terminal"}
-                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "type" }} />
-                    {/if}
-                  </div>
-                  <div data-setting="terminal-input" hidden={!shown("terminal-input")}>
-                    {#if isOpen && activeSection === "terminal"}
-                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "input" }} />
-                    {/if}
-                  </div>
-                </div>
-              {:else if entry.id === "profiles"}
-                <div class="flex flex-col gap-4">
-                  <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
-                    {#if isOpen && activeSection === "profiles"}
-                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
-                    {/if}
-                  </div>
-                  <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>
-                    {#if isOpen && activeSection === "profiles"}
-                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
-                    {/if}
-                  </div>
-                </div>
-              {:else if entry.id === "graph"}
+              {:else if entry.id === "git-code"}
                 <div class="flex flex-col gap-4">
                   <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope"])}>
                     <h3 class="gp-label">Graph</h3>
@@ -1568,9 +1621,6 @@
                     />
                   </div>
                   </section>
-                </div>
-              {:else if entry.id === "diff"}
-                <div class="flex flex-col gap-4">
                   <section
                     class="gp-card p-4 flex flex-col gap-3"
                     hidden={!any(["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"])}
@@ -1678,44 +1728,59 @@
                     </p>
                   </div>
                   </section>
+                  <section
+                    class="gp-card p-4 flex flex-col gap-1"
+                    hidden={!any(["auto-github-alerts", "auto-coverage"])}
+                  >
+                    <h3 class="gp-label mb-1">When a repository opens</h3>
+                    <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
+                      <SettingToggle
+                        label="Check GitHub alerts on launch"
+                        description="Off by default. When on, opening a repository uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
+                        ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
+                        checked={$interfaceStore.autoScanGithubAlerts}
+                        onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
+                      />
+                    </div>
+                    <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
+                      <SettingToggle
+                        label="Generate coverage automatically"
+                        description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
+                        ariaLabel="Automatically generate coverage for repositories that have none"
+                        checked={$interfaceStore.autoRunCoverage}
+                        onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
+                      />
+                    </div>
+                  </section>
+                  <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
+                    {#if isOpen && activeSection === "git-code"}<HygieneDefaultsPanel />{/if}
+                  </div>
+                  <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "git-code"} /></div>
                 </div>
-              {:else if entry.id === "analysis"}
-                <section
-                  class="gp-card p-4 flex flex-col gap-1"
-                  hidden={!any(["auto-github-alerts", "auto-coverage"])}
-                >
-                  <h3 class="gp-label mb-1">When a repository opens</h3>
-                  <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
-                    <SettingToggle
-                      label="Check GitHub alerts on launch"
-                      description="Off by default. When on, opening a repository uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
-                      ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
-                      checked={$interfaceStore.autoScanGithubAlerts}
-                      onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
-                    />
-                  </div>
-                  <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
-                    <SettingToggle
-                      label="Generate coverage automatically"
-                      description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
-                      ariaLabel="Automatically generate coverage for repositories that have none"
-                      checked={$interfaceStore.autoRunCoverage}
-                      onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
-                    />
-                  </div>
-                </section>
-              {:else if entry.id === "keybindings"}
+              {:else if entry.id === "terminal"}
+                <!-- One row per card, all from one lazily loaded chunk, so a
+                     search and a pill each land on the card they name. -->
                 <div class="flex flex-col gap-4">
-                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
-                    <div data-setting="keybindings-editor" hidden={!shown("keybindings-editor")}>
-                      <KeybindingsSettings mode="editor" />
-                    </div>
-                  </section>
-                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
-                    <div data-setting="config-portability" hidden={!shown("config-portability")}>
-                      <KeybindingsSettings mode="portability" />
-                    </div>
-                  </section>
+                  <div data-setting="terminal-dock" hidden={!shown("terminal-dock")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "dock" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="terminal-display" hidden={!shown("terminal-display")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "display" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="terminal-type" hidden={!shown("terminal-type")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "type" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="terminal-input" hidden={!shown("terminal-input")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "input" }} />
+                    {/if}
+                  </div>
                 </div>
               {:else if entry.id === "agents"}
                 <div class="flex flex-col gap-4">
@@ -1811,40 +1876,6 @@
                     <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "audit-export", "crash-reports"])}>
-                  <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
-                    <div>
-                      <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
-                      <p class="text-micro text-textMuted">
-                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      class="gp-btn"
-                      data-size="sm"
-                      onclick={() => (workspaceImporterOpen = true)}
-                      data-testid="open-workspace-importer-btn"
-                    >
-                      Import from Cursor / VS Code / GitKraken…
-                    </button>
-                  </div>
-                  <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
-                    <DiagnosticsBundleCard />
-                  </div>
-                  <div data-setting="audit-export" hidden={!shown("audit-export")}>
-                    <AuditExportCard />
-                  </div>
-                  <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
-                    <SettingToggle
-                      label="Offer to report crashes"
-                      description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
-                      ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
-                      checked={$interfaceStore.offerCrashReports}
-                      onchange={(next) => interfaceStore.setOfferCrashReports(next)}
-                    />
-                  </div>
-                </section>
                 <div data-setting="manvi-policy" hidden={!shown("manvi-policy")}>
                   <ManviConnection onNavigate={() => onClose?.()} />
                 </div>
@@ -1884,53 +1915,6 @@
                     >
                       Refresh
                     </button>
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["lappi"])}>
-                  <div data-setting="lappi" hidden={!shown("lappi")}>
-                    <LappiSettings active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>
-                  <div data-setting="host-load" hidden={!shown("host-load")}>
-                    <HostLoadSetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["idle-memory"])}>
-                  <div data-setting="idle-memory" hidden={!shown("idle-memory")}>
-                    <IdleMemorySetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(HOST_LOAD_INPUT_ROWS)}>
-                  <h3 class="gp-label">Host load inputs</h3>
-                  <div data-setting="host-load-swap" hidden={!shown("host-load-swap")}>
-                    <HostLoadInputSetting input="swap" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-compressor" hidden={!shown("host-load-compressor")}>
-                    <HostLoadInputSetting input={COMPRESSOR_INPUT} active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-cpu" hidden={!shown("host-load-cpu")}>
-                    <HostLoadInputSetting input="load" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-thermal" hidden={!shown("host-load-thermal")}>
-                    <HostLoadInputSetting input="thermal" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-battery" hidden={!shown("host-load-battery")}>
-                    <HostLoadInputSetting input="battery" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk" hidden={!shown("host-load-disk")}>
-                    <HostLoadInputSetting input="disk" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk-fill" hidden={!shown("host-load-disk-fill")}>
-                    <HostLoadDiskGuardSetting guard="fill" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk-coverage" hidden={!shown("host-load-disk-coverage")}>
-                    <HostLoadDiskGuardSetting guard="coverage" active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
-                  <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
-                    <WatchScopeSetting />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
@@ -2127,30 +2111,32 @@
                   </div>
                 </section>
                 </div>
-              {:else if entry.id === "permissions"}
-                <PermissionsSettings
-                  active={isOpen && activeSection === "permissions"}
-                  {shown}
-                  filtering={!filter.all}
-                />
-              {:else if entry.id === "hygiene"}
+              {:else if entry.id === "keybindings-sync"}
                 <div class="flex flex-col gap-4">
-                  <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
-                    {#if isOpen && activeSection === "hygiene"}<HygieneDefaultsPanel />{/if}
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
+                    <div data-setting="keybindings-editor" hidden={!shown("keybindings-editor")}>
+                      <KeybindingsSettings mode="editor" />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
+                    <div data-setting="config-portability" hidden={!shown("config-portability")}>
+                      <KeybindingsSettings mode="portability" />
+                    </div>
+                  </section>
+                  <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
+                    {#if isOpen && activeSection === "keybindings-sync"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
+                    {/if}
                   </div>
-                  <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
-                </div>
-              {:else if entry.id === "awake"}
-                <AwakeSettings
-                  {shown}
-                  filtering={!filter.all}
-                  active={isOpen && activeSection === "awake"}
-                />
-              {:else if entry.id === "updates"}
-                <section
-                  class="gp-card p-4 flex flex-col gap-2"
-                  hidden={!any(["offline-mode", "update-check", "update-betas", "update-now"])}
-                >
+                  <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>
+                    {#if isOpen && activeSection === "keybindings-sync"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
+                    {/if}
+                  </div>
+                  <section
+                    class="gp-card p-4 flex flex-col gap-2"
+                    hidden={!any(["offline-mode", "update-check", "update-betas", "update-now"])}
+                  >
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <h3 class="gp-label">Releases &amp; Network</h3>
                     <div class="flex items-center gap-2 text-micro text-textMuted">
@@ -2296,6 +2282,111 @@
                     </div>
                   {/if}
                 </section>
+                </div>
+              {:else if entry.id === "system-privacy"}
+                <div class="flex flex-col gap-4">
+                  <PermissionsSettings
+                    active={isOpen && activeSection === "system-privacy"}
+                    {shown}
+                    filtering={!filter.all}
+                  />
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "audit-export", "crash-reports"])}>
+                    <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
+                      <div>
+                        <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
+                        <p class="text-micro text-textMuted">
+                          Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        onclick={() => (workspaceImporterOpen = true)}
+                        data-testid="open-workspace-importer-btn"
+                      >
+                        Import from Cursor / VS Code / GitKraken…
+                      </button>
+                    </div>
+                    <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
+                      <DiagnosticsBundleCard />
+                    </div>
+                    <div data-setting="audit-export" hidden={!shown("audit-export")}>
+                      <AuditExportCard />
+                    </div>
+                    <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
+                      <SettingToggle
+                        label="Offer to report crashes"
+                        description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
+                        ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
+                        checked={$interfaceStore.offerCrashReports}
+                        onchange={(next) => interfaceStore.setOfferCrashReports(next)}
+                      />
+                    </div>
+                  </section>
+                </div>
+              {:else if entry.id === "awake"}
+                <AwakeSettings
+                  {shown}
+                  filtering={!filter.all}
+                  active={isOpen && activeSection === "awake"}
+                />
+              {:else if entry.id === "mods"}
+                <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
+                  {#if isOpen && activeSection === "mods"}
+                    <LazyMount load={loadModsSection} name="Mods manager" />
+                  {/if}
+                </div>
+              {:else if entry.id === "host-load"}
+                <div class="flex flex-col gap-4">
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["lappi"])}>
+                    <div data-setting="lappi" hidden={!shown("lappi")}>
+                      <LappiSettings active={isOpen && activeSection === "host-load"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>
+                    <div data-setting="host-load" hidden={!shown("host-load")}>
+                      <HostLoadSetting active={isOpen && activeSection === "host-load"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["idle-memory"])}>
+                    <div data-setting="idle-memory" hidden={!shown("idle-memory")}>
+                      <IdleMemorySetting active={isOpen && activeSection === "host-load"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(HOST_LOAD_INPUT_ROWS)}>
+                    <h3 class="gp-label">Host load inputs</h3>
+                    <div data-setting="host-load-swap" hidden={!shown("host-load-swap")}>
+                      <HostLoadInputSetting input="swap" active={isOpen && activeSection === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-compressor" hidden={!shown("host-load-compressor")}>
+                      <HostLoadInputSetting input={COMPRESSOR_INPUT} active={isOpen && activeSection === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-cpu" hidden={!shown("host-load-cpu")}>
+                      <HostLoadInputSetting input="load" active={isOpen && activeSection === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-thermal" hidden={!shown("host-load-thermal")}>
+                      <HostLoadInputSetting input="thermal" active={isOpen && activeSection === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-battery" hidden={!shown("host-load-battery")}>
+                      <HostLoadInputSetting input="battery" active={isOpen && activeSection === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-disk" hidden={!shown("host-load-disk")}>
+                      <HostLoadInputSetting input="disk" active={isOpen && activeSection === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-disk-fill" hidden={!shown("host-load-disk-fill")}>
+                      <HostLoadDiskGuardSetting guard="fill" active={isOpen && activeSection === "host-load"} />
+                    </div>
+                    <div data-setting="host-load-disk-coverage" hidden={!shown("host-load-disk-coverage")}>
+                      <HostLoadDiskGuardSetting guard="coverage" active={isOpen && activeSection === "host-load"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
+                    <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
+                      <WatchScopeSetting />
+                    </div>
+                  </section>
+                </div>
               {/if}
             </div>
           {/each}

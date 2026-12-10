@@ -3371,6 +3371,7 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_ledger_events", &[Insights]),
     ("waylode_campaign_audit", &[Insights]),
     ("waylode_landed", &[Insights]),
+    ("waylode_forge_snapshot", &[Insights]),
     ("waylode_awake_session", &[Awake]),
 ];
 
@@ -3491,9 +3492,8 @@ pub fn mcp_resource_gate(facet: &str) -> Option<McpGate> {
     const DEVMAP: &[McpFamily] = &[Devmap];
     const WORKTREES: &[McpFamily] = &[Worktrees];
     match facet {
-        "insights" | "collisions" | "elsewhere" | "changes" | "context" | "ledger" | "campaign" => {
-            Some(McpGate::Families(INSIGHTS))
-        }
+        "insights" | "collisions" | "elsewhere" | "changes" | "context" | "ledger" | "campaign"
+        | "forge" => Some(McpGate::Families(INSIGHTS)),
         "tasks" => Some(McpGate::Families(TASKS)),
         "codeintel" | "blast" => Some(McpGate::Families(DEVMAP)),
         "radar" => Some(McpGate::Families(WORKTREES)),

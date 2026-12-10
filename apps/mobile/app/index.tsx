@@ -2,17 +2,26 @@ import { useMemo, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
+import {
+  FreshnessBanner,
+  RelativeUpdateStamp,
+  TicketExpiryBadge,
+} from "@/components/FreshnessBanner";
 import { ProbeGapCard } from "@/components/ProbeGapCard";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
+  filterInboxSessions,
+  formatDirtyFilesBadge,
+  type InboxFilter,
+} from "@/inbox/filterSessions";
+import {
   deriveCapabilityBadges,
-  type HarnessKind,
+  getSessionDirtyFileCount,
   type SessionSnapshot,
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
-
-type InboxFilter = "all" | "approvals" | "attention" | "gaps" | HarnessKind;
+import { Button, Chip, MONO_FONT_FAMILY, MonoText, ScreenLayout } from "@/ui";
 
 const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -27,47 +36,28 @@ const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
 
 export default function UnifiedInboxScreen() {
   const router = useRouter();
-  const { state, dismissBanner, resyncNow } = useControlPlane();
+  const { state, dismissBanner } = useControlPlane();
   const [filter, setFilter] = useState<InboxFilter>("all");
+  const isReadOnly = state.connectionState !== "connected";
 
-  const filteredSessions = useMemo<readonly SessionSnapshot[]>(() => {
-    if (filter === "all" || filter === "gaps") return state.sessions;
-    if (filter === "approvals") {
-      return state.sessions.filter((s) => s.pending_approval_ids.length > 0);
-    }
-    if (filter === "attention") {
-      return state.sessions.filter(
-        (s) => Boolean(s.attention) || s.pending_approval_ids.length > 0,
-      );
-    }
-    return state.sessions.filter((s) => s.harness === filter);
-  }, [state.sessions, filter]);
+  const filteredSessions = useMemo<readonly SessionSnapshot[]>(
+    () => filterInboxSessions(state.sessions, state.probeGaps, filter),
+    [state.sessions, state.probeGaps, filter],
+  );
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      {/* Connection & Header Bar */}
-      <View style={styles.topBar}>
-        <View>
-          <Text style={styles.connStatus}>
-            Relay: {state.connectionState.toUpperCase()}
-            {state.resyncing ? " • RESYNCING" : ""}
-          </Text>
-          <Text style={styles.epochMeta}>
-            epoch {state.hostEpoch} • seq {state.lastSeq}
-          </Text>
-        </View>
-        <View style={styles.topActions}>
-          <Pressable style={styles.smallBtn} onPress={resyncNow}>
-            <Text style={styles.smallBtnText}>Resync</Text>
-          </Pressable>
-          <Pressable
-            style={[styles.smallBtn, styles.accentBtn]}
+    <ScreenLayout keyboardAvoiding={false}>
+      {/* Shared Connection & Snapshot Freshness Banner */}
+      <FreshnessBanner
+        rightAction={
+          <Button
+            size="sm"
+            variant="secondaryAccent"
+            label="Pair / Devices"
             onPress={() => router.push("/pair")}
-          >
-            <Text style={styles.smallBtnText}>Pair / Devices</Text>
-          </Pressable>
-        </View>
-      </View>
+          />
+        }
+      />
 
       {/* Banners (not_applied late decisions, steering_expired, cursor_gap, revoked) */}
       {state.banners.map((banner) => (
@@ -84,9 +74,12 @@ export default function UnifiedInboxScreen() {
         >
           <View style={styles.bannerHeader}>
             <Text style={styles.bannerTitle}>{banner.title}</Text>
-            <Pressable onPress={() => dismissBanner(banner.id)}>
-              <Text style={styles.dismiss}>Dismiss</Text>
-            </Pressable>
+            <Button
+              size="sm"
+              variant="ghost"
+              label="Dismiss"
+              onPress={() => dismissBanner(banner.id)}
+            />
           </View>
           <Text style={styles.bannerMsg}>{banner.message}</Text>
         </View>
@@ -99,34 +92,55 @@ export default function UnifiedInboxScreen() {
             Pending Hardware-Signed Approvals ({state.openTickets.length})
           </Text>
           {state.openTickets.map((ticket) => (
-            <Pressable
+            <View
               key={ticket.ticket_id}
-              style={styles.ticketCard}
-              onPress={() =>
-                router.push({
-                  pathname: "/approvals/[ticketId]",
-                  params: { ticketId: ticket.ticket_id },
-                })
-              }
+              style={[styles.ticketCard, isReadOnly && styles.cachedCard]}
             >
               <View style={styles.rowBetween}>
-                <Text style={styles.ticketTool}>{ticket.tool_name}</Text>
-                <Text style={styles.ticketHarness}>{ticket.harness.toUpperCase()}</Text>
+                <Text style={styles.ticketTool} numberOfLines={1}>
+                  {ticket.tool_name}
+                </Text>
+                <View style={styles.ticketBadges}>
+                  <Text style={styles.ticketHarness}>{ticket.harness.toUpperCase()}</Text>
+                  <TicketExpiryBadge expiresAtSec={ticket.expires_at} />
+                </View>
               </View>
               <Text style={styles.ticketSummary} numberOfLines={2}>
                 {ticket.summary ?? ticket.cwd}
               </Text>
-              <Text style={styles.ticketHash}>
-                sha256: {ticket.input_sha256.slice(0, 16)}… • Tap to inspect full bytes
-              </Text>
-            </Pressable>
+              <MonoText style={styles.ticketHash} numberOfLines={1} ellipsizeMode="middle">
+                sha256: {ticket.input_sha256.slice(0, 16)}…
+              </MonoText>
+              {isReadOnly && (
+                <View style={styles.ticketFooter}>
+                  <Text style={styles.ticketFooterText}>
+                    {state.connectionState === "revoked"
+                      ? "Revoked · Signing disabled"
+                      : "Offline · Signing disabled"}
+                  </Text>
+                </View>
+              )}
+              <Button
+                size="sm"
+                variant="warning"
+                fullWidth
+                style={styles.ticketAction}
+                label="Inspect Full Bytes & Decide"
+                onPress={() =>
+                  router.push({
+                    pathname: "/approvals/[ticketId]",
+                    params: { ticketId: ticket.ticket_id },
+                  })
+                }
+              />
+            </View>
           ))}
         </View>
       )}
 
       {/* ProbeGap Warning Cards — always visible when gaps exist */}
       {state.probeGaps.length > 0 && (
-        <View style={styles.section}>
+        <View style={[styles.section, isReadOnly && styles.cachedSection]}>
           <Text style={styles.sectionTitle}>Probe Gaps ({state.probeGaps.length})</Text>
           {state.probeGaps.map((gap) => (
             <ProbeGapCard key={gap.id} gap={gap} />
@@ -142,15 +156,12 @@ export default function UnifiedInboxScreen() {
         contentContainerStyle={styles.filterRow}
       >
         {FILTERS.map((f) => (
-          <Pressable
+          <Chip
             key={f.id}
-            style={[styles.filterChip, filter === f.id && styles.filterChipActive]}
+            label={f.label}
+            selected={filter === f.id}
             onPress={() => setFilter(f.id)}
-          >
-            <Text style={[styles.filterText, filter === f.id && styles.filterTextActive]}>
-              {f.label}
-            </Text>
-          </Pressable>
+          />
         ))}
       </ScrollView>
 
@@ -170,10 +181,14 @@ export default function UnifiedInboxScreen() {
         ) : (
           filteredSessions.map((session) => {
             const badges = deriveCapabilityBadges(session);
+            const dirtyCount = getSessionDirtyFileCount(session);
+            const dirtyBadge = formatDirtyFilesBadge(dirtyCount);
             return (
               <Pressable
                 key={session.session_key}
-                style={styles.sessionCard}
+                accessibilityRole="button"
+                accessibilityLabel={`Open session ${session.repo_label}: ${session.title}`}
+                style={[styles.sessionCard, isReadOnly && styles.cachedCard]}
                 onPress={() =>
                   router.push({
                     pathname: "/sessions/[key]",
@@ -182,18 +197,45 @@ export default function UnifiedInboxScreen() {
                 }
               >
                 <View style={styles.rowBetween}>
-                  <Text style={styles.repoName}>{session.repo_label}</Text>
-                  <Text style={styles.harnessTag}>
+                  <Text style={styles.repoName} numberOfLines={1}>
+                    {session.repo_label}
+                  </Text>
+                  <Text style={styles.harnessTag} numberOfLines={1}>
                     {session.harness.toUpperCase()} • {session.presence}
                   </Text>
                 </View>
 
                 <Text style={styles.sessionTitle}>{session.title}</Text>
-                <Text style={styles.branchText}>
+                <MonoText
+                  style={styles.branchText}
+                  numberOfLines={1}
+                  ellipsizeMode="middle"
+                >
                   {session.branch ?? "detached"} • {session.worktree_path}
-                </Text>
+                </MonoText>
 
                 <View style={styles.badgesWrap}>
+                  <View
+                    style={[
+                      styles.dirtyBadge,
+                      dirtyBadge.tone === "dirty"
+                        ? styles.dirtyBadgeWarn
+                        : dirtyBadge.tone === "clean"
+                          ? styles.dirtyBadgeClean
+                          : styles.dirtyBadgeUnknown,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.dirtyBadgeText,
+                        dirtyBadge.tone === "dirty"
+                          ? styles.dirtyBadgeTextWarn
+                          : styles.dirtyBadgeTextClean,
+                      ]}
+                    >
+                      {dirtyBadge.label}
+                    </Text>
+                  </View>
                   {badges.map((badge) => (
                     <CapabilityBadge key={badge.label} badge={badge} />
                   ))}
@@ -207,37 +249,32 @@ export default function UnifiedInboxScreen() {
                 )}
 
                 <SubagentTree subagents={session.active_subagents} />
+
+                <RelativeUpdateStamp timestampMs={session.updated_at_ms} cached={isReadOnly} />
               </Pressable>
             );
           })
         )}
       </View>
-    </ScrollView>
+    </ScreenLayout>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.bg },
-  content: { padding: spacing.lg, paddingBottom: 48 },
-  topBar: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: spacing.md,
+  cachedCard: { opacity: 0.72 },
+  cachedSection: { opacity: 0.72 },
+  ticketBadges: { flexDirection: "row", alignItems: "center", gap: spacing.xs, flexShrink: 0 },
+  ticketFooter: {
+    marginTop: spacing.sm,
+    paddingTop: spacing.xs,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
   },
-  connStatus: { fontSize: 12, fontWeight: "800", color: colors.accent },
-  epochMeta: { fontSize: 11, fontFamily: "Courier", color: colors.textDim },
-  topActions: { flexDirection: "row", gap: spacing.sm },
-  smallBtn: {
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.sm,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs + 2,
+  ticketFooterText: {
+    color: colors.textMuted,
+    fontFamily: MONO_FONT_FAMILY,
+    fontSize: 11,
   },
-  accentBtn: { borderColor: colors.accent },
-  smallBtnText: { color: colors.text, fontSize: 12, fontWeight: "700" },
   banner: {
     borderRadius: radii.md,
     borderWidth: 1,
@@ -247,9 +284,14 @@ const styles = StyleSheet.create({
   bannerWarn: { backgroundColor: colors.warningBg, borderColor: colors.warning },
   bannerError: { backgroundColor: colors.dangerBg, borderColor: colors.danger },
   bannerInfo: { backgroundColor: colors.infoBg, borderColor: colors.info },
-  bannerHeader: { flexDirection: "row", justifyContent: "space-between", marginBottom: 4 },
-  bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 13 },
-  dismiss: { color: colors.textMuted, fontSize: 12 },
+  bannerHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginBottom: 4,
+  },
+  bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 13, flex: 1, flexShrink: 1 },
   bannerMsg: { color: colors.text, fontSize: 12, lineHeight: 17 },
   section: { marginTop: spacing.md },
   sectionTitle: {
@@ -268,23 +310,13 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginBottom: spacing.sm,
   },
-  ticketTool: { color: colors.warning, fontWeight: "800", fontSize: 15 },
-  ticketHarness: { color: colors.textMuted, fontWeight: "700", fontSize: 11 },
+  ticketTool: { color: colors.warning, fontWeight: "800", fontSize: 15, flexShrink: 1 },
+  ticketHarness: { color: colors.textMuted, fontWeight: "700", fontSize: 11, flexShrink: 0 },
   ticketSummary: { color: colors.text, fontSize: 13, marginTop: 4 },
-  ticketHash: { color: colors.textMuted, fontFamily: "Courier", fontSize: 11, marginTop: 6 },
+  ticketHash: { color: colors.textMuted, fontSize: 11, marginTop: 6 },
+  ticketAction: { marginTop: spacing.sm },
   filterScroll: { marginTop: spacing.sm },
   filterRow: { gap: spacing.xs },
-  filterChip: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.pill,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 6,
-  },
-  filterChipActive: { backgroundColor: colors.infoBg, borderColor: colors.accent },
-  filterText: { color: colors.textMuted, fontSize: 12, fontWeight: "600" },
-  filterTextActive: { color: colors.text },
   sessionCard: {
     backgroundColor: colors.surface,
     borderWidth: 1,
@@ -293,12 +325,46 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginBottom: spacing.md,
   },
-  rowBetween: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  repoName: { color: colors.text, fontWeight: "800", fontSize: 15 },
-  harnessTag: { color: colors.accent, fontSize: 11, fontWeight: "700" },
+  rowBetween: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  repoName: { color: colors.text, fontWeight: "800", fontSize: 15, flexShrink: 1 },
+  harnessTag: { color: colors.accent, fontSize: 11, fontWeight: "700", flexShrink: 0 },
   sessionTitle: { color: colors.text, fontSize: 13, marginTop: 4 },
-  branchText: { color: colors.textDim, fontFamily: "Courier", fontSize: 11, marginTop: 2 },
+  branchText: { color: colors.textMuted, fontSize: 11, marginTop: 2 },
   badgesWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm },
+  dirtyBadge: {
+    borderWidth: 1,
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+  },
+  dirtyBadgeWarn: {
+    backgroundColor: colors.warningBg,
+    borderColor: colors.warning,
+  },
+  dirtyBadgeClean: {
+    backgroundColor: colors.surfaceElevated,
+    borderColor: colors.border,
+  },
+  dirtyBadgeUnknown: {
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderStyle: "dashed",
+  },
+  dirtyBadgeText: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  dirtyBadgeTextWarn: {
+    color: colors.warning,
+  },
+  dirtyBadgeTextClean: {
+    color: colors.textMuted,
+  },
   attentionLine: { color: colors.warning, fontSize: 12, marginTop: spacing.sm, fontWeight: "600" },
   emptyCard: {
     backgroundColor: colors.surface,

@@ -634,76 +634,15 @@ mod imp {
         fn IOObjectRelease(object: u32) -> libc::kern_return_t;
     }
 
-    type CFTypeRef = *const libc::c_void;
-    type CFIndex = libc::c_long;
-    type CFTypeID = libc::c_ulong;
+    use crate::macos_cf::{
+        cf_dictionary, cf_number_i32, cf_string, cf_string_to_rust_capped, CFArrayGetCount,
+        CFArrayGetTypeID, CFArrayGetValueAtIndex, CFBooleanGetTypeID, CFBooleanGetValue,
+        CFDictionaryGetTypeID, CFDictionaryGetValue, CFGetTypeID, CFNumberGetTypeID,
+        CFNumberGetValue, CFTypeRef, OwnedCf, K_CF_NUMBER_FLOAT64_TYPE, K_CF_NUMBER_SINT64_TYPE,
+    };
 
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_CF_NUMBER_SINT32_TYPE: CFIndex = 3;
-    const K_CF_NUMBER_SINT64_TYPE: CFIndex = 4;
-    const K_CF_NUMBER_FLOAT64_TYPE: CFIndex = 6;
     const K_IOHID_EVENT_TYPE_TEMPERATURE: i64 = 15;
     const K_IOHID_EVENT_FIELD_TEMP_LEVEL: i32 = 15 << 16;
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        static kCFTypeDictionaryKeyCallBacks: u8;
-        static kCFTypeDictionaryValueCallBacks: u8;
-        fn CFRelease(cf: CFTypeRef);
-        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
-        fn CFDictionaryGetTypeID() -> CFTypeID;
-        fn CFDictionaryGetValue(the_dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
-        fn CFDictionaryCreate(
-            allocator: CFTypeRef,
-            keys: *const CFTypeRef,
-            values: *const CFTypeRef,
-            num_values: CFIndex,
-            key_callbacks: *const libc::c_void,
-            value_callbacks: *const libc::c_void,
-        ) -> CFTypeRef;
-        fn CFStringCreateWithBytes(
-            alloc: CFTypeRef,
-            bytes: *const u8,
-            num_bytes: CFIndex,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> CFTypeRef;
-        fn CFStringGetTypeID() -> CFTypeID;
-        fn CFStringGetLength(the_string: CFTypeRef) -> CFIndex;
-        fn CFStringGetCString(
-            the_string: CFTypeRef,
-            buffer: *mut libc::c_char,
-            buffer_size: CFIndex,
-            encoding: u32,
-        ) -> u8;
-        fn CFNumberGetTypeID() -> CFTypeID;
-        fn CFNumberGetValue(
-            number: CFTypeRef,
-            the_type: CFIndex,
-            value_ptr: *mut libc::c_void,
-        ) -> u8;
-        fn CFNumberCreate(
-            allocator: CFTypeRef,
-            the_type: CFIndex,
-            value_ptr: *const libc::c_void,
-        ) -> CFTypeRef;
-        fn CFArrayGetTypeID() -> CFTypeID;
-        fn CFArrayGetCount(the_array: CFTypeRef) -> CFIndex;
-        fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: CFIndex) -> CFTypeRef;
-        fn CFBooleanGetTypeID() -> CFTypeID;
-        fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
-    }
-
-    struct OwnedCf(CFTypeRef);
-
-    impl Drop for OwnedCf {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned CoreFoundation object with +1 retain.
-                unsafe { CFRelease(self.0) };
-            }
-        }
-    }
 
     struct OwnedIo(u32);
 
@@ -716,27 +655,13 @@ mod imp {
         }
     }
 
-    fn cf_str(s: &str) -> OwnedCf {
-        // SAFETY: `s.as_ptr()` is valid for `s.len()` UTF-8 bytes.
-        let ptr = unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                s.as_ptr(),
-                s.len() as CFIndex,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        };
-        OwnedCf(ptr)
-    }
-
     fn cf_dict_f64(dict: CFTypeRef, key: &str) -> Option<f64> {
-        let cf_key = cf_str(key);
-        if cf_key.0.is_null() {
+        let cf_key = cf_string(key);
+        if cf_key.is_null() {
             return None;
         }
-        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key.0` is a CFStringRef.
-        let val = unsafe { CFDictionaryGetValue(dict, cf_key.0) };
+        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key` is a CFStringRef.
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_ptr()) };
         if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
             return None;
         }
@@ -749,12 +674,12 @@ mod imp {
     }
 
     fn cf_dict_u64(dict: CFTypeRef, key: &str) -> Option<u64> {
-        let cf_key = cf_str(key);
-        if cf_key.0.is_null() {
+        let cf_key = cf_string(key);
+        if cf_key.is_null() {
             return None;
         }
-        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key.0` is a CFStringRef.
-        let val = unsafe { CFDictionaryGetValue(dict, cf_key.0) };
+        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key` is a CFStringRef.
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_ptr()) };
         if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
             return None;
         }
@@ -767,37 +692,16 @@ mod imp {
     }
 
     fn cf_string_to_rust(s: CFTypeRef) -> Option<String> {
-        if s.is_null() || unsafe { CFGetTypeID(s) != CFStringGetTypeID() } {
-            return None;
-        }
-        let len = unsafe { CFStringGetLength(s) };
-        if !(0..=1024).contains(&len) {
-            return None;
-        }
-        let mut buf = vec![0u8; (len as usize) * 4 + 1];
-        // SAFETY: `s` is a CFStringRef and `buf` is sized for UTF-8 + NUL.
-        let ok = unsafe {
-            CFStringGetCString(
-                s,
-                buf.as_mut_ptr().cast(),
-                buf.len() as CFIndex,
-                K_CF_STRING_ENCODING_UTF8,
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        let text = CStr::from_bytes_until_nul(&buf).ok()?;
-        Some(text.to_string_lossy().into_owned())
+        cf_string_to_rust_capped(s, 1024)
     }
 
     fn cf_dict_bool(dict: CFTypeRef, key: &str) -> Option<bool> {
-        let cf_key = cf_str(key);
-        if cf_key.0.is_null() {
+        let cf_key = cf_string(key);
+        if cf_key.is_null() {
             return None;
         }
-        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key.0` is a CFStringRef.
-        let val = unsafe { CFDictionaryGetValue(dict, cf_key.0) };
+        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key` is a CFStringRef.
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_ptr()) };
         if val.is_null() || unsafe { CFGetTypeID(val) != CFBooleanGetTypeID() } {
             return None;
         }
@@ -806,12 +710,12 @@ mod imp {
     }
 
     fn cf_dict_i64(dict: CFTypeRef, key: &str) -> Option<i64> {
-        let cf_key = cf_str(key);
-        if cf_key.0.is_null() {
+        let cf_key = cf_string(key);
+        if cf_key.is_null() {
             return None;
         }
-        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key.0` is a CFStringRef.
-        let val = unsafe { CFDictionaryGetValue(dict, cf_key.0) };
+        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key` is a CFStringRef.
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_ptr()) };
         if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
             return None;
         }
@@ -824,12 +728,12 @@ mod imp {
     }
 
     fn cf_dict_string(dict: CFTypeRef, key: &str) -> Option<String> {
-        let cf_key = cf_str(key);
-        if cf_key.0.is_null() {
+        let cf_key = cf_string(key);
+        if cf_key.is_null() {
             return None;
         }
-        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key.0` is a CFStringRef.
-        let val = unsafe { CFDictionaryGetValue(dict, cf_key.0) };
+        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key` is a CFStringRef.
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_ptr()) };
         cf_string_to_rust(val)
     }
 
@@ -846,8 +750,8 @@ mod imp {
             return Reading::Unavailable(Why::Unsupported);
         }
         let iter = OwnedIo(raw_iter);
-        let perf_key = cf_str("PerformanceStatistics");
-        if perf_key.0.is_null() {
+        let perf_key = cf_string("PerformanceStatistics");
+        if perf_key.is_null() {
             return Reading::Unavailable(Why::Failed);
         }
 
@@ -860,10 +764,10 @@ mod imp {
             }
             let entry = OwnedIo(raw_entry);
             // SAFETY: returns a CFTypeRef (+1) owned by `prop`.
-            let prop = OwnedCf(unsafe {
-                IORegistryEntryCreateCFProperty(entry.0, perf_key.0, std::ptr::null(), 0)
+            let prop = OwnedCf::new(unsafe {
+                IORegistryEntryCreateCFProperty(entry.0, perf_key.as_ptr(), std::ptr::null(), 0)
             });
-            if prop.0.is_null() || unsafe { CFGetTypeID(prop.0) != CFDictionaryGetTypeID() } {
+            if prop.is_null() || unsafe { CFGetTypeID(prop.as_ptr()) != CFDictionaryGetTypeID() } {
                 entries.push(GpuEntryReading {
                     utilization_pct: None,
                     renderer_pct: None,
@@ -873,7 +777,7 @@ mod imp {
                 });
                 continue;
             }
-            let dict = prop.0;
+            let dict = prop.as_ptr();
             let utilization_pct = cf_dict_f64(dict, "Device Utilization %")
                 .or_else(|| cf_dict_f64(dict, "GPU Activity(%)"))
                 .or_else(|| {
@@ -964,48 +868,26 @@ mod imp {
 
     fn create_hid_client(syms: &IoHidSyms) -> Result<HidClient, Why> {
         // SAFETY: `IOHIDEventSystemClientCreate(NULL)` returns a +1 CFTypeRef.
-        let client = OwnedCf(unsafe { (syms.create)(std::ptr::null()) });
-        if client.0.is_null() {
+        let client = OwnedCf::new(unsafe { (syms.create)(std::ptr::null()) });
+        if client.is_null() {
             return Err(Why::Unsupported);
         }
-        let k_page = cf_str("PrimaryUsagePage");
-        let k_usage = cf_str("PrimaryUsage");
-        let page_val: i32 = 0xff00;
-        let usage_val: i32 = 5;
-        let v_page = OwnedCf(unsafe {
-            CFNumberCreate(
-                std::ptr::null(),
-                K_CF_NUMBER_SINT32_TYPE,
-                (&raw const page_val).cast(),
-            )
-        });
-        let v_usage = OwnedCf(unsafe {
-            CFNumberCreate(
-                std::ptr::null(),
-                K_CF_NUMBER_SINT32_TYPE,
-                (&raw const usage_val).cast(),
-            )
-        });
-        if k_page.0.is_null() || k_usage.0.is_null() || v_page.0.is_null() || v_usage.0.is_null() {
+        let k_page = cf_string("PrimaryUsagePage");
+        let k_usage = cf_string("PrimaryUsage");
+        let v_page = cf_number_i32(0xff00);
+        let v_usage = cf_number_i32(5);
+        if k_page.is_null() || k_usage.is_null() || v_page.is_null() || v_usage.is_null() {
             return Err(Why::Failed);
         }
-        let keys = [k_page.0, k_usage.0];
-        let vals = [v_page.0, v_usage.0];
-        let match_dict = OwnedCf(unsafe {
-            CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                vals.as_ptr(),
-                2,
-                (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
-                (&raw const kCFTypeDictionaryValueCallBacks).cast(),
-            )
-        });
-        if match_dict.0.is_null() {
+        let match_dict = cf_dictionary(&[
+            (k_page.as_ptr(), v_page.as_ptr()),
+            (k_usage.as_ptr(), v_usage.as_ptr()),
+        ]);
+        if match_dict.is_null() {
             return Err(Why::Failed);
         }
-        // SAFETY: `client.0` and `match_dict.0` are valid CF objects.
-        unsafe { (syms.set_matching)(client.0, match_dict.0) };
+        // SAFETY: `client` and `match_dict` are valid CF objects.
+        unsafe { (syms.set_matching)(client.as_ptr(), match_dict.as_ptr()) };
         Ok(HidClient(client))
     }
 
@@ -1023,25 +905,25 @@ mod imp {
 
     fn read_iops_power_sources() -> (bool, Vec<PowerSourceDesc>) {
         // SAFETY: `IOPSCopyPowerSourcesInfo` returns a +1 CFTypeRef or NULL.
-        let blob = OwnedCf(unsafe { IOPSCopyPowerSourcesInfo() });
-        if blob.0.is_null() {
+        let blob = OwnedCf::new(unsafe { IOPSCopyPowerSourcesInfo() });
+        if blob.is_null() {
             return (false, Vec::new());
         }
-        // SAFETY: `blob.0` is a valid IOPS info blob; returns +1 CFArrayRef or NULL.
-        let list = OwnedCf(unsafe { IOPSCopyPowerSourcesList(blob.0) });
-        if list.0.is_null() || unsafe { CFGetTypeID(list.0) != CFArrayGetTypeID() } {
+        // SAFETY: `blob` is a valid IOPS info blob; returns +1 CFArrayRef or NULL.
+        let list = OwnedCf::new(unsafe { IOPSCopyPowerSourcesList(blob.as_ptr()) });
+        if list.is_null() || unsafe { CFGetTypeID(list.as_ptr()) != CFArrayGetTypeID() } {
             return (false, Vec::new());
         }
-        let count = unsafe { CFArrayGetCount(list.0) };
+        let count = unsafe { CFArrayGetCount(list.as_ptr()) };
         let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
         for i in 0..count {
-            let ps = unsafe { CFArrayGetValueAtIndex(list.0, i) };
+            let ps = unsafe { CFArrayGetValueAtIndex(list.as_ptr(), i) };
             if ps.is_null() {
                 continue;
             }
             // SAFETY: `IOPSGetPowerSourceDescription` follows the Get rule (unowned,
-            // borrowed for the lifetime of `blob.0`).
-            let desc = unsafe { IOPSGetPowerSourceDescription(blob.0, ps) };
+            // borrowed for the lifetime of `blob`).
+            let desc = unsafe { IOPSGetPowerSourceDescription(blob.as_ptr(), ps) };
             if desc.is_null() || unsafe { CFGetTypeID(desc) != CFDictionaryGetTypeID() } {
                 continue;
             }
@@ -1085,14 +967,14 @@ mod imp {
         let kr = unsafe {
             IORegistryEntryCreateCFProperties(entry.0, &mut props_ptr, std::ptr::null(), 0)
         };
-        let props = OwnedCf(props_ptr);
+        let props = OwnedCf::new(props_ptr);
         if kr != libc::KERN_SUCCESS
-            || props.0.is_null()
-            || unsafe { CFGetTypeID(props.0) != CFDictionaryGetTypeID() }
+            || props.is_null()
+            || unsafe { CFGetTypeID(props.as_ptr()) != CFDictionaryGetTypeID() }
         {
             return None;
         }
-        let dict = props.0;
+        let dict = props.as_ptr();
         Some(PowerSourceDesc {
             ps_type: Some("InternalBattery".to_string()),
             transport_type: Some("Internal".to_string()),
@@ -1179,7 +1061,7 @@ mod imp {
         #[cfg(test)]
         pub(super) fn hid_client_state(&self) -> (Option<usize>, bool) {
             (
-                self.hid_client.as_ref().map(|c| c.0 .0 as usize),
+                self.hid_client.as_ref().map(|c| c.0.as_ptr() as usize),
                 self.hid_had_services,
             )
         }
@@ -1227,24 +1109,25 @@ mod imp {
                 return Reading::Unavailable(Why::Unsupported);
             };
             let client_ref = match self.hid_client.as_ref() {
-                Some(client) => client.0 .0,
+                Some(client) => client.0.as_ptr(),
                 None => match create_hid_client(syms) {
-                    Ok(client) => self.hid_client.insert(client).0 .0,
+                    Ok(client) => self.hid_client.insert(client).0.as_ptr(),
                     Err(why) => return Reading::Unavailable(why),
                 },
             };
             // SAFETY: returns a +1 CFArrayRef of HID service clients, or NULL.
-            let services = OwnedCf(unsafe { (syms.copy_services)(client_ref) });
-            if services.0.is_null() || unsafe { CFGetTypeID(services.0) != CFArrayGetTypeID() } {
+            let services = OwnedCf::new(unsafe { (syms.copy_services)(client_ref) });
+            if services.is_null() || unsafe { CFGetTypeID(services.as_ptr()) != CFArrayGetTypeID() }
+            {
                 self.hid_client = None;
                 self.hid_had_services = false;
                 return Reading::Unavailable(Why::Unsupported);
             }
-            let product_key = cf_str("Product");
-            if product_key.0.is_null() {
+            let product_key = cf_string("Product");
+            if product_key.is_null() {
                 return Reading::Unavailable(Why::Failed);
             }
-            let count = unsafe { CFArrayGetCount(services.0) };
+            let count = unsafe { CFArrayGetCount(services.as_ptr()) };
             if count > 0 {
                 self.hid_had_services = true;
             } else if self.hid_had_services {
@@ -1255,21 +1138,23 @@ mod imp {
             }
             let mut max_temp: Option<f64> = None;
             for i in 0..count {
-                let service = unsafe { CFArrayGetValueAtIndex(services.0, i) };
+                let service = unsafe { CFArrayGetValueAtIndex(services.as_ptr(), i) };
                 if service.is_null() {
                     continue;
                 }
-                let prop = OwnedCf(unsafe { (syms.copy_property)(service, product_key.0) });
-                let Some(name) = cf_string_to_rust(prop.0) else {
+                let prop =
+                    OwnedCf::new(unsafe { (syms.copy_property)(service, product_key.as_ptr()) });
+                let Some(name) = cf_string_to_rust(prop.as_ptr()) else {
                     continue;
                 };
-                let event = OwnedCf(unsafe {
+                let event = OwnedCf::new(unsafe {
                     (syms.copy_event)(service, K_IOHID_EVENT_TYPE_TEMPERATURE, std::ptr::null(), 0)
                 });
-                if event.0.is_null() {
+                if event.is_null() {
                     continue;
                 }
-                let temp = unsafe { (syms.get_float)(event.0, K_IOHID_EVENT_FIELD_TEMP_LEVEL) };
+                let temp =
+                    unsafe { (syms.get_float)(event.as_ptr(), K_IOHID_EVENT_FIELD_TEMP_LEVEL) };
                 if is_soc_die_temp_sensor(&name, temp) {
                     max_temp = Some(max_temp.map_or(temp, |prev| prev.max(temp)));
                 }

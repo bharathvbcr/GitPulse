@@ -1444,6 +1444,26 @@ impl DoctorReport {
                 (!text.is_empty()).then(|| format!("{key}: {text}"))
             })
             .collect();
+        if let Some(note) = payload
+            .get("plugin_cleanup_note")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+        {
+            extra_warnings.push(format!("plugin_cleanup_note: {note}"));
+        }
+        if let Some(git) = payload.get("git").and_then(Value::as_object) {
+            for field in ["warning", "error"] {
+                if let Some(message) = git
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty())
+                {
+                    extra_warnings.push(format!("git.{field}: {message}"));
+                }
+            }
+        }
         extra_warnings.sort();
         Self {
             available: true,
@@ -2004,6 +2024,71 @@ mod tests {
             last.contains(&(MAX_WARNINGS - 1).to_string())
                 && last.contains(&(MAX_WARNINGS * 4).to_string()),
             "the cap did not report what it dropped: {last}"
+        );
+    }
+
+    #[test]
+    fn plugin_cleanup_note_and_nested_git_diagnostics_are_collected() {
+        let payload = serde_json::json!({
+            "version": "0.2.2",
+            "plugin_cleanup_note": "removed obsolete plugin cache under ~/.claude/plugins",
+            "git": {
+                "path": "/usr/bin/git",
+                "version": "2.39.0",
+                "raw_version": "git version 2.39.0",
+                "honors_no_lazy_fetch": false,
+                "warning": "git 2.39.0 does not honour GIT_NO_LAZY_FETCH",
+                "error": null
+            }
+        });
+        let report = DoctorReport::from_payload(&payload, "/usr/local/bin/devmap".into());
+        assert_eq!(
+            report.extra_warnings,
+            vec![
+                "git.warning: git 2.39.0 does not honour GIT_NO_LAZY_FETCH".to_string(),
+                "plugin_cleanup_note: removed obsolete plugin cache under ~/.claude/plugins"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(report.warnings(), report.extra_warnings);
+
+        let git_error_payload = serde_json::json!({
+            "version": "0.2.2",
+            "plugin_cleanup_note": null,
+            "git": {
+                "path": null,
+                "version": null,
+                "raw_version": null,
+                "honors_no_lazy_fetch": null,
+                "warning": "   ",
+                "error": "git not found on PATH"
+            }
+        });
+        let error_report =
+            DoctorReport::from_payload(&git_error_payload, "/usr/local/bin/devmap".into());
+        assert_eq!(
+            error_report.extra_warnings,
+            vec!["git.error: git not found on PATH".to_string()]
+        );
+
+        let clean_payload = serde_json::json!({
+            "version": "0.2.2",
+            "plugin_cleanup_note": "",
+            "git": {
+                "path": "/usr/bin/git",
+                "version": "2.46.0",
+                "raw_version": "git version 2.46.0",
+                "honors_no_lazy_fetch": true,
+                "warning": null,
+                "error": null
+            }
+        });
+        let clean_report =
+            DoctorReport::from_payload(&clean_payload, "/usr/local/bin/devmap".into());
+        assert!(
+            clean_report.warnings().is_empty(),
+            "unexpected warnings: {:?}",
+            clean_report.warnings()
         );
     }
 
@@ -3723,5 +3808,89 @@ printf '%s\n' '{"synced_files":2,"deleted_files":0,"cleaned_files":0,"rebased_to
             tokens.starts_with(&["seed", "--sync-delta", "--json"]),
             "unexpected argv: {tokens:?}"
         );
+    }
+
+    #[test]
+    fn vendored_devmap_stdio_schema_matches_gitpulse_decoders() {
+        let contracts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("GitPulse repo root")
+            .join("contracts");
+        let schema_raw = fs::read_to_string(contracts_dir.join("devmap.stdio.v1.schema.json"))
+            .expect("vendored devmap.stdio.v1.schema.json");
+        let schema: Value = serde_json::from_str(&schema_raw).expect("valid JSON schema");
+        assert_eq!(
+            schema.get("$schema").and_then(Value::as_str),
+            Some("https://json-schema.org/draft/2020-12/schema"),
+            "devmap stdio schema must declare Draft 2020-12"
+        );
+
+        let defs = schema
+            .get("$defs")
+            .and_then(Value::as_object)
+            .expect("$defs object");
+        let commands = defs
+            .get("DevmapCommandsSchema")
+            .and_then(|c| c.get("properties"))
+            .and_then(Value::as_object)
+            .expect("DevmapCommandsSchema.properties");
+
+        for cmd in [
+            "status",
+            "build",
+            "build_unchanged",
+            "preview",
+            "seed",
+            "doctor",
+            "paths",
+            "clones",
+            "version",
+            "error_envelope",
+        ] {
+            assert!(
+                commands.contains_key(cmd),
+                "vendored devmap.stdio.v1.schema.json missing command {cmd:?}"
+            );
+        }
+
+        // Verify status DTO exposes fields read by `remember_good_status` / `CliStatus`.
+        let status_props = defs
+            .get("StatusResponseDto")
+            .and_then(|d| d.get("properties"))
+            .and_then(Value::as_object)
+            .expect("StatusResponseDto.properties");
+        for field in [
+            "generation_id",
+            "is_fresh",
+            "query_ready",
+            "reader_ready",
+            "schema_version",
+            "expected_schema_version",
+        ] {
+            assert!(
+                status_props.contains_key(field),
+                "StatusResponseDto missing field {field:?} read by GitPulse"
+            );
+        }
+
+        // Verify preview DTO exposes fields read by GitPulse preview flow.
+        let preview_props = defs
+            .get("PreviewResponseDto")
+            .and_then(|d| d.get("properties"))
+            .and_then(Value::as_object)
+            .expect("PreviewResponseDto.properties");
+        for field in [
+            "file_path",
+            "file_is_indexed",
+            "parse_status",
+            "delta_available",
+            "broken_callers",
+            "symbols",
+        ] {
+            assert!(
+                preview_props.contains_key(field),
+                "PreviewResponseDto missing field {field:?} read by GitPulse"
+            );
+        }
     }
 }

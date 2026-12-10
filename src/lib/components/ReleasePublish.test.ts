@@ -8,7 +8,7 @@ import { asRunOutcome, type WorkflowRunInfo } from "../github/types";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "ReleasePublish.svelte"), "utf8");
-const panel = readFileSync(join(here, "GitHubPanel.svelte"), "utf8");
+const panel = readFileSync(join(here, "RemotePanel.svelte"), "utf8");
 
 const release = {
   tag_name: "v1.2.3",

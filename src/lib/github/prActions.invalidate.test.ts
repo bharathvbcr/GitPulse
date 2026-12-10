@@ -13,7 +13,7 @@ import { invalidateGitHubContext, invalidateOnReturn, readGitHubContext } from "
 import { confirmAndRunPrAction } from "./prActions";
 
 const context = { available: true, owner: "o", repo: "r", workflow_runs: [], releases: [] };
-const contextReads = () => invoke.mock.calls.filter(([command]) => command === "cmd_github_context").length;
+const contextReads = () => invoke.mock.calls.filter(([command]) => command === "cmd_remote_context").length;
 const merge = { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: "c".repeat(40) } as const;
 
 beforeEach(() => {
@@ -21,7 +21,7 @@ beforeEach(() => {
   invalidateGitHubContext();
   confirmed.value = true;
   invoke.mockImplementation(async (command: string) => {
-    if (command === "cmd_github_context") return context;
+    if (command === "cmd_remote_context") return context;
     if (command === "cmd_github_pr_action") return { output: "merged", policy: null };
     throw new Error(`unexpected ${command}`);
   });

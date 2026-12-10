@@ -13,6 +13,7 @@ android/
 # Local native Rust FFI build artifacts
 modules/waylode-crypto/ios/Frameworks/
 modules/waylode-crypto/android/src/main/jniLibs/
+modules/waylode-crypto/android/src/main/generated/
 
 # Logs, caches & OS files
 *.log

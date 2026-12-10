@@ -427,8 +427,19 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 499 after merging the integration lanes: the scanner over the combined
     // crate (both lanes' commands, including ones whose count bumps were not
     // recorded above) reports 499.
+    // lane0's own count bumps, recorded on that lane against 473:
+    // 475 with the six multi-forge account/context commands (cmd_remote_context,
+    // cmd_forge_account_*, cmd_forge_accounts_list) replacing cmd_github_context
+    // and the three cmd_forge_discover/_load_context/_post_note commands.
+    // 477 with the two GitHub PR review thread commands:
+    // cmd_github_pr_review_threads and cmd_github_pr_thread_action.
+    // 479 with cmd_github_pr_files and cmd_github_pr_file_patch.
+    // 480 with cmd_tracker_save_token for storing Linear/Jira API tokens in OS Keychain.
+    // 482 with the forge-agnostic stack sync commands cmd_forge_pr_action and cmd_forge_pr_body.
+    // 515 after merging integration lane0 on top of 499: the scanner over the
+    // combined crate reports 515 (499 + lane0's 16 net new commands).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(499);
+    expect(found.size).toBe(515);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [

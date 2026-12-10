@@ -12,7 +12,9 @@ pub mod pty_gate;
 pub mod pty_stream;
 pub mod ptyd_handoff;
 pub mod revocations;
+pub mod session_ops;
 pub mod tunnel;
+pub mod workspace_broker;
 
 #[cfg(test)]
 mod tests;
@@ -33,11 +35,14 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tunnel::{
-    now_unix_ms, now_unix_secs, run_host_tunnel_once, write_remote_approval_state,
-    ControlPlaneEvent, HostNoiseManager, HostTunnelParams, InboxSnapshotProvider, ReconnectBackoff,
-    RelayWireMessage, RemoteApprovalState, StaticInboxSnapshotProvider, TunnelSessionEnd,
+    approve_relay_enrollment, build_relay_http_client, fetch_pending_enrollments,
+    fetch_signed_revocation_list, now_unix_ms, now_unix_secs, relay_ws_to_http_base,
+    run_host_tunnel_once, write_remote_approval_state, ControlPlaneEvent, EnrollmentApprover,
+    HostNoiseManager, HostTunnelParams, InboxSnapshotProvider, ReconnectBackoff, RelayWireMessage,
+    RemoteApprovalState, StaticInboxSnapshotProvider, TunnelSessionEnd,
 };
 /// Local Unix control socket filename under `<config_dir>/wayloded/` that
 /// accepts `TakeoverPtydRequest` JSON lines from Waylode Desktop.
@@ -169,6 +174,8 @@ pub async fn run_relay_runtime_with_components(
         state_dir: config_dir.to_path_buf(),
         after_epoch: 0,
         after_seq: 0,
+        heartbeat_interval: None,
+        read_timeout: None,
     };
     let mut backoff = ReconnectBackoff::default();
 
@@ -735,4 +742,237 @@ pub fn run_relay_with_trust_anchor(
         signal_task.abort();
         exit_code
     })
+}
+
+/// Terminal outcome of [`run_relay_supervisor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupervisorExit {
+    Shutdown,
+    RevokedOrDowngraded(String),
+    KeychainLocked(String),
+    Fatal(String),
+}
+
+const REVOCATION_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const ENROLLMENT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Refreshes `SignedRevocationList` from the relay, updates `RevocationCache`,
+/// and evicts any newly revoked mobile sessions from `HostNoiseManager`.
+pub async fn sync_revocations_once(
+    http: &reqwest::Client,
+    http_base: &str,
+    host_device_id: &str,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+) -> Result<(), String> {
+    let seed = trust
+        .host_device_ed25519_seed()
+        .map_err(|e| e.to_string())?;
+    let list = fetch_signed_revocation_list(http, http_base, host_device_id, &seed).await?;
+    let now = now_unix_secs();
+    let evicted = {
+        let mut rev = revocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rev.update(list, now).map_err(|e| e.to_string())?;
+        let mut mgr = noise_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mgr.evict_revoked(&rev)
+    };
+    if !evicted.is_empty() {
+        log::info!(
+            target: "wayloded",
+            "evicted {} revoked mobile session(s) after SignedRevocationList refresh",
+            evicted.len()
+        );
+    }
+    Ok(())
+}
+
+/// Polls pending mobile enrollments (`GET /v1/enrolments`) and submits signed
+/// `DeviceCertificate` v2 approvals (`POST /v1/enrolments/{id}/approve`) for
+/// any enrollment authorized by `enrollment_approver`.
+pub async fn process_pending_enrollments_once(
+    http: &reqwest::Client,
+    http_base: &str,
+    host_device_id: &str,
+    trust: &dyn TrustAnchorProvider,
+    enrollment_approver: &dyn EnrollmentApprover,
+) -> Result<usize, String> {
+    let seed = trust
+        .host_device_ed25519_seed()
+        .map_err(|e| e.to_string())?;
+    let pending = fetch_pending_enrollments(http, http_base, host_device_id, &seed).await?;
+    let mut approved_count = 0usize;
+    for entry in &pending {
+        if let Some(approval) = enrollment_approver.approve_pending(entry) {
+            approve_relay_enrollment(
+                http,
+                http_base,
+                host_device_id,
+                &seed,
+                &entry.device_id,
+                &approval,
+            )
+            .await?;
+            approved_count += 1;
+        }
+    }
+    Ok(approved_count)
+}
+
+/// Supervised async relay host loop:
+/// 1. Refreshes `SignedRevocationList` and processes pending enrollments.
+/// 2. Runs [`run_host_tunnel_once`] outbound to `/v1/tunnel/ws`.
+/// 3. Stops immediately without reconnecting on WS close `4003` or locked Keychain.
+/// 4. Reconnects with jittered [`ReconnectBackoff`] on `1001` GoingAway, transient
+///    transport errors, or stale revocation list.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_relay_supervisor(
+    state_dir: &Path,
+    relay_url: &str,
+    host_device_id: &str,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    enrollment_approver: &dyn EnrollmentApprover,
+    mut shutdown: watch::Receiver<bool>,
+) -> SupervisorExit {
+    let http_base = match relay_ws_to_http_base(relay_url) {
+        Ok(base) => base,
+        Err(err) => return SupervisorExit::Fatal(err),
+    };
+    let http = match build_relay_http_client(&http_base) {
+        Ok(client) => client,
+        Err(err) => return SupervisorExit::Fatal(err),
+    };
+
+    let mut backoff = ReconnectBackoff::default();
+    let mut last_rev_refresh: Option<tokio::time::Instant> = None;
+    let mut last_enrol_poll: Option<tokio::time::Instant> = None;
+
+    loop {
+        if *shutdown.borrow() {
+            return SupervisorExit::Shutdown;
+        }
+
+        // Refresh SignedRevocationList before connecting or when due.
+        let rev_due = last_rev_refresh
+            .map(|t| t.elapsed() >= REVOCATION_REFRESH_INTERVAL)
+            .unwrap_or(true)
+            || revocations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_stale(now_unix_secs());
+        if rev_due {
+            match sync_revocations_once(
+                &http,
+                &http_base,
+                host_device_id,
+                trust,
+                revocations,
+                noise_mgr,
+            )
+            .await
+            {
+                Ok(()) => last_rev_refresh = Some(tokio::time::Instant::now()),
+                Err(err) => {
+                    log::warn!(target: "wayloded", "revocation refresh failed: {err}");
+                }
+            }
+        }
+
+        // Poll and process any pending enrollments.
+        let enrol_due = last_enrol_poll
+            .map(|t| t.elapsed() >= ENROLLMENT_POLL_INTERVAL)
+            .unwrap_or(true);
+        if enrol_due {
+            match process_pending_enrollments_once(
+                &http,
+                &http_base,
+                host_device_id,
+                trust,
+                enrollment_approver,
+            )
+            .await
+            {
+                Ok(n) if n > 0 => {
+                    log::info!(target: "wayloded", "approved {n} pending mobile enrollment(s)");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log::debug!(target: "wayloded", "pending enrollment poll skipped/failed: {err}");
+                }
+            }
+            last_enrol_poll = Some(tokio::time::Instant::now());
+        }
+
+        let host_epoch = noise_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .host_epoch();
+        let params = HostTunnelParams {
+            relay_url: relay_url.to_string(),
+            host_device_id: host_device_id.to_string(),
+            state_dir: state_dir.to_path_buf(),
+            after_epoch: host_epoch,
+            after_seq: 0,
+            heartbeat_interval: None,
+            read_timeout: None,
+        };
+
+        let end = run_host_tunnel_once(
+            &params,
+            trust,
+            revocations,
+            noise_mgr,
+            snapshot_provider,
+            None,
+            None,
+            shutdown.clone(),
+        )
+        .await;
+
+        match end {
+            TunnelSessionEnd::Shutdown => return SupervisorExit::Shutdown,
+            TunnelSessionEnd::RevokedOrDowngraded(reason) => {
+                log::error!(
+                    target: "wayloded",
+                    "relay closed tunnel with 4003 ({reason}); stopping without reconnect"
+                );
+                return SupervisorExit::RevokedOrDowngraded(reason);
+            }
+            TunnelSessionEnd::KeychainLocked(reason) => {
+                log::error!(
+                    target: "wayloded",
+                    "keychain locked or trust anchor unavailable ({reason}); stopping without reconnect"
+                );
+                return SupervisorExit::KeychainLocked(reason);
+            }
+            TunnelSessionEnd::GoingAway(reason) => {
+                log::info!(target: "wayloded", "relay going away ({reason}); reconnecting");
+                backoff.reset();
+            }
+            TunnelSessionEnd::RevocationStale => {
+                log::warn!(target: "wayloded", "revocation cache stale; retrying after backoff");
+                last_rev_refresh = None;
+            }
+            TunnelSessionEnd::TransportError(reason) => {
+                log::warn!(target: "wayloded", "relay tunnel disconnected ({reason}); retrying after backoff");
+            }
+        }
+
+        let delay = backoff.next_delay();
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return SupervisorExit::Shutdown;
+                }
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
 }

@@ -243,6 +243,30 @@ describe("liveIndex controller", () => {
     index.reset();
   });
 
+  it("does not bump revision when a successful sync reports retired_stale_lease", async () => {
+    const index = createLiveIndex({
+      debounceMs: 0,
+      maybeRefresh: async () =>
+        outcome("refresh", {
+          build: {
+            ok: true,
+            binary: "/bin/devmap",
+            lookup: "path_search",
+            exit_code: 0,
+            stdout: "{}",
+            stderr: "",
+            timed_out: false,
+            report: { retired_stale_lease: true },
+          },
+        }),
+    });
+    index.onRepoChanged("/repo");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(index.get("/repo").phase).toBe("ready");
+    expect(index.get("/repo").revision).toBe(0);
+    index.reset();
+  });
+
   it("records build stages only while a build is actually running", async () => {
     // The kernel prints `[n/5]`; a cold index of a large repository is minutes
     // of an empty pane without it. But a stray event must not resurrect a row:

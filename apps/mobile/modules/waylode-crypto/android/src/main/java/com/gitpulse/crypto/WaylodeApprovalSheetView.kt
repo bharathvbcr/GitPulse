@@ -16,7 +16,6 @@ import androidx.fragment.app.FragmentActivity
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
-import java.security.Signature
 import java.util.UUID
 
 /**
@@ -25,11 +24,11 @@ import java.util.UUID
  * canonical JSON rendered natively matches the signed `input_sha256`.
  */
 object WaylodeApprovalSheetPresenter {
-    fun present(
+    internal fun present(
         activity: FragmentActivity,
         request: Map<String, Any?>,
         deviceId: String,
-        prepareSignature: () -> Signature,
+        prepareSignature: () -> PreparedP256Signature,
         onOutcome: (Map<String, Any?>) -> Unit,
     ) {
         val hostId = request["host_id"] as? String ?: ""
@@ -79,6 +78,18 @@ object WaylodeApprovalSheetPresenter {
         }
 
         var settled = false
+        var isSigning = false
+        val actionButtons = mutableListOf<Button>()
+
+        fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).toInt()
+
+        fun setButtonsEnabled(enabled: Boolean) {
+            for (button in actionButtons) {
+                button.isEnabled = enabled
+                button.alpha = if (enabled) 1.0f else 0.5f
+            }
+        }
+
         fun finish(outcome: Map<String, Any?>) {
             if (!settled) {
                 settled = true
@@ -88,7 +99,7 @@ object WaylodeApprovalSheetPresenter {
 
         val container = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 32, 40, 32)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             setBackgroundColor(Color.parseColor("#0F172A"))
         }
 
@@ -102,7 +113,7 @@ object WaylodeApprovalSheetPresenter {
 
         val payloadScroll = ScrollView(activity).apply {
             setBackgroundColor(Color.parseColor("#020617"))
-            setPadding(24, 24, 24, 24)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             addView(
                 TextView(activity).apply {
                     text = canonicalRendered
@@ -118,17 +129,26 @@ object WaylodeApprovalSheetPresenter {
             payloadScroll,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                520,
-            ).apply { topMargin = 20; bottomMargin = 20 },
+                dp(200),
+            ).apply {
+                topMargin = dp(12)
+                bottomMargin = dp(12)
+            },
         )
+
+        val rootScroll = ScrollView(activity).apply {
+            isFillViewport = true
+            addView(container)
+        }
 
         val dialog = AlertDialog.Builder(activity)
             .setTitle("Hardware-Signed Approval")
-            .setView(container)
+            .setView(rootScroll)
             .setOnCancelListener { finish(mapOf("status" to "cancelled")) }
             .create()
 
         fun triggerBiometricSign(decision: String) {
+            if (isSigning || settled) return
             if (decision != "allow_once" && decision != "deny" && decision != "deny_and_interrupt") {
                 finish(mapOf("status" to "cancelled", "error_message" to "Forbidden decision"))
                 dialog.dismiss()
@@ -142,31 +162,35 @@ object WaylodeApprovalSheetPresenter {
                 return
             }
 
-            val nonce = UUID.randomUUID().toString()
-            val signingBytes = WaylodeRustBridge.nativeBuildApprovalSigningBytes(
-                hostId = hostId,
-                ticketId = ticketId,
-                inputSha256 = computedSha,
-                decision = decision,
-                nonce = nonce,
-                issuedAt = issuedAt,
-                expiresAt = expiresAtSecs,
-            )
+            isSigning = true
+            setButtonsEnabled(false)
 
-            val signature = prepareSignature()
-            val executor = ContextCompat.getMainExecutor(activity)
-            val prompt = BiometricPrompt(
-                activity,
-                executor,
-                object : BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                        try {
-                            val unlocked = requireNotNull(result.cryptoObject?.signature)
-                            unlocked.update(signingBytes)
-                            val sigDer = unlocked.sign()
-                            dialog.dismiss()
-                            finish(
-                                mapOf(
+            try {
+                val nonce = UUID.randomUUID().toString()
+                val signingBytes = WaylodeRustBridge.nativeBuildApprovalSigningBytes(
+                    hostId = hostId,
+                    ticketId = ticketId,
+                    inputSha256 = computedSha,
+                    decision = decision,
+                    nonce = nonce,
+                    issuedAt = issuedAt,
+                    expiresAt = expiresAtSecs,
+                    stepUpConfirmed = true,
+                )
+
+                val (signature, keyRegenerated) = prepareSignature()
+                val executor = ContextCompat.getMainExecutor(activity)
+                val prompt = BiometricPrompt(
+                    activity,
+                    executor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            try {
+                                val unlocked = requireNotNull(result.cryptoObject?.signature)
+                                unlocked.update(signingBytes)
+                                val sigDer = unlocked.sign()
+                                dialog.dismiss()
+                                val outcome = mutableMapOf<String, Any?>(
                                     "status" to "signed",
                                     "computed_input_sha256" to computedSha,
                                     "signed_decision" to mapOf(
@@ -178,31 +202,51 @@ object WaylodeApprovalSheetPresenter {
                                         "issued_at" to issuedAt,
                                         "expires_at" to expiresAtSecs,
                                         "device_id" to deviceId,
+                                        "step_up_confirmed" to true,
                                         "sig_p256_der_b64" to Base64.encodeToString(sigDer, Base64.NO_WRAP),
                                     ),
-                                ),
-                            )
-                        } catch (e: Throwable) {
-                            dialog.dismiss()
-                            finish(mapOf("status" to "biometric_failed", "error_message" to e.message))
+                                )
+                                if (keyRegenerated) {
+                                    outcome["key_regenerated"] = true
+                                }
+                                finish(outcome)
+                            } catch (e: Throwable) {
+                                dialog.dismiss()
+                                finish(mapOf("status" to "biometric_failed", "error_message" to e.message))
+                            }
                         }
-                    }
 
-                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                        dialog.dismiss()
-                        finish(mapOf("status" to "biometric_failed", "error_message" to errString.toString()))
-                    }
-                },
-            )
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            val status = when (errorCode) {
+                                BiometricPrompt.ERROR_USER_CANCELED,
+                                BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                                BiometricPrompt.ERROR_CANCELED,
+                                -> "cancelled"
+                                else -> "biometric_failed"
+                            }
+                            dialog.dismiss()
+                            finish(mapOf("status" to status, "error_message" to errString.toString()))
+                        }
+                    },
+                )
 
-            val promptInfo = BiometricPrompt.PromptInfo.Builder()
-                .setTitle("Authorize $toolName")
-                .setSubtitle("Sign $decision with StrongBox P-256 key")
-                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                .setNegativeButtonText("Cancel")
-                .build()
+                val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Authorize $toolName")
+                    .setSubtitle("Sign $decision with StrongBox P-256 key")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    .setNegativeButtonText("Cancel")
+                    .build()
 
-            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(signature))
+                prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(signature))
+            } catch (e: Throwable) {
+                dialog.dismiss()
+                finish(
+                    mapOf(
+                        "status" to "biometric_failed",
+                        "error_message" to (e.message ?: "Failed to initiate biometric signing"),
+                    ),
+                )
+            }
         }
 
         fun addActionButton(title: String, colorHex: String, onClick: () -> Unit) {
@@ -212,12 +256,13 @@ object WaylodeApprovalSheetPresenter {
                 setTextColor(Color.WHITE)
                 setOnClickListener { onClick() }
             }
+            actionButtons.add(btn)
             container.addView(
                 btn,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = 12 },
+                ).apply { topMargin = dp(8) },
             )
         }
 
@@ -231,6 +276,7 @@ object WaylodeApprovalSheetPresenter {
             triggerBiometricSign("deny_and_interrupt")
         }
         addActionButton("Cancel", "#334155") {
+            if (isSigning) return@addActionButton
             dialog.dismiss()
             finish(mapOf("status" to "cancelled"))
         }

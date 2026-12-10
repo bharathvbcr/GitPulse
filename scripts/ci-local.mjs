@@ -495,6 +495,13 @@ export const GATES = [
     covers: ["bun run gusset:check"],
   },
   {
+    id: "failset-check",
+    name: "Failset Go vet and test",
+    program: "bun",
+    args: ["run", "check:failset"],
+    covers: ["bun run check:failset"],
+  },
+  {
     id: "coverage-floor",
     name: "Coverage floor",
     program: "bun",

@@ -101,12 +101,6 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
           "Pull requests, issues, Actions runs and releases from GitHub, and the commits about to be pushed.",
         paletteCommand: "Open GitHub — pull requests, issues, runs and releases",
       },
-      {
-        id: "tasks",
-        label: "Tasks",
-        summary: "Track this repository's issues, bugs, features and shared tasks on a Kanban board.",
-        paletteCommand: "Open repository Tasks — issues, bugs and features",
-      },
     ],
   },
   mavi: {
@@ -114,8 +108,8 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
     label: "Mavi",
     subtitle: "Agent threads",
     summary:
-      "Agent threads: coding agents as conversations showing what the agent read, ran and edited, permission requests with the change they propose, and what each turn changed. Runs here or on an SSH host.",
-    paletteCommand: "Open Mavi — agent conversations and their live changes",
+      "Agent threads — Mavi (Repository Agents): coding agents as conversations showing what the agent read, ran and edited, permission requests with the change they propose, and what each turn changed. Runs here or on an SSH host.",
+    paletteCommand: "Open Mavi (Repository Agents) — agent conversations and their live changes",
     // One pane, no sections: the thread rail, the conversation and the
     // changes column are one subject (a thread) read three ways.
   },
@@ -191,11 +185,9 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
     id: "insights",
     label: "Insights",
     summary:
-      "On-demand measurements of this repository: activity, coverage, health (dependencies and secrets) and disk. A scan that couldn't run is never shown as clean.",
-    paletteCommand: "Open Insights — activity, dependencies, coverage, secrets and disk",
-    // Scans of one subject: this repository. They were separate header
-    // entries, each empty until someone ran it. As sections they share one
-    // scan-card shell and one honesty contract about truncation.
+      "On-demand measurements of this repository — activity, coverage, health (dependencies and secrets) and disk — plus machine-wide host load, memory protection, and terminal incidents. A scan that couldn't run is never shown as clean.",
+    paletteCommand: "Open Insights — activity, dependencies, coverage, secrets, disk and host",
+    // Scans of this repository plus the machine-wide Host operations pane.
     sections: [
       {
         id: "pulse",
@@ -228,6 +220,13 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
         label: "Storage",
         summary: "Where disk went: git objects, worktrees, and ignored build artifacts.",
         paletteCommand: "Scan repository disk usage",
+      },
+      {
+        id: "host",
+        label: "Host",
+        summary:
+          "This machine's memory pressure, governor verdicts, memory protection, and terminal incident recovery across every repository.",
+        paletteCommand: "Open Host — load, memory protection and terminal incidents",
       },
     ],
   },
@@ -333,9 +332,10 @@ export function resolveSection(id: ViewTab, candidate: unknown): string | null {
 export const RETIRED_SECTIONS: Readonly<Partial<Record<ViewTab, Readonly<Record<string, string>>>>> = {
   // Resolve leads Overview while a merge or rebase is parked. Policy's cards
   // moved to the surfaces that own their subject; the nearest whole page is
-  // Overview, where cleanup and the policy journal live. Both ids point at the
-  // destination directly, because this lookup does not chain.
-  work: { resolve: "overview", policy: "overview" },
+  // Overview, where cleanup and the policy journal live. Tasks consolidated
+  // into the single workspace Tasks tab with a repository/workspace scope toggle.
+  // All ids point at the destination directly, because this lookup does not chain.
+  work: { resolve: "overview", policy: "overview", tasks: "overview" },
   // Secrets became a section of Health: one verdict, one agent bar.
   insights: { secrets: "health" },
   // Search and Blame became toggles inside Explorer (`files/explorerLens.ts`):

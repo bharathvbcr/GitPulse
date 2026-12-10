@@ -88,13 +88,14 @@ describe("HostLoadSegment", () => {
     expect(alerting).toContain("Memory: critical");
   });
 
-  it("renders live SVG graphs, Activity Monitor breakdown, and Health jump inside the popover", () => {
+  it("renders live SVG graphs, Activity Monitor breakdown, and Host jump inside the popover", () => {
     publishHostLoadPulseForTests(samplePulse({ cpu_pct: 22, gpu_pct: 10, thermal_temp_c: 55 }));
     publishHostLoadPulseForTests(samplePulse({ cpu_pct: 38, gpu_pct: 18, thermal_temp_c: 59 }));
 
     const body = render(HostLoadSegment, { props: { detail: "full", open: true } }).body;
     expect(body).toContain('data-testid="host-load-popover"');
-    expect(body).toContain('data-testid="host-load-open-health"');
+    expect(body).toContain('data-testid="host-load-open-host"');
+    expect(body).toContain("Open Host");
     expect(body).toContain("System load");
     expect(body).toContain("<svg");
     expect(body).toContain("38.0%");
@@ -164,16 +165,16 @@ describe("HostLoadSegment", () => {
     expect(deadBody).toContain("Launches admitted (sensor inactive)");
   });
 
-  it("wires upward popover positioning, revision tracking, pollHostLoad, dialog focus, exit transition, and Health navigation", () => {
+  it("wires upward popover positioning, revision tracking, pollHostLoad, dialog focus, exit transition, and Host navigation", () => {
     expect(source).toContain('use:portal={"body"}');
     expect(source).toContain("use:popover={popoverConfig}");
     expect(source).toContain("revision: panelModel");
     expect(source).toContain("out:popoverExit");
     expect(source).toContain('place: "above" as const');
     expect(source).toContain('align: "end" as const');
-    expect(source).toContain('repoStore.setActiveTab("insights", "health")');
+    expect(source).toContain('repoStore.setActiveTab("insights", "host")');
     expect(source).toContain("pollHostLoad()");
-    expect(source).toContain("openHealthBtnEl?.focus()");
+    expect(source).toContain("openHostBtnEl?.focus()");
     expect(source).toContain("{#if bar.visible && open && panelModel}");
     expect(source).toContain("{#if panelModel.thermal.available && panelModel.thermal.series.some");
   });

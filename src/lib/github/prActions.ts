@@ -1,4 +1,11 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type {
+  PrAction,
+  PrReviewInlineComment,
+  PrThreadAction,
+  PullRequestDetail,
+} from "./types";
+import type { ReviewComment } from "../diff/reviewComments";
+import { forgeKindLabel, forgePrNoun, forgePrPrefix, type ForgeKind } from "../forge/client";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -74,34 +81,89 @@ export async function openPullRequestWorktree(
 export async function checkoutPullRequestInPlace(
   repoPath: string,
   number: number,
+  remoteName?: string | null,
 ): Promise<Guarded<string>> {
-  const result = await invoke<Guarded<string>>("cmd_github_checkout_pr", {
-    repoPath,
-    number,
-  });
+  const result = await invoke<Guarded<string>>(
+    "cmd_github_checkout_pr",
+    remoteName ? { repoPath, number, remoteName } : { repoPath, number },
+  );
   harnessStore.recordVerdict(result.policy, repoPath);
   return result;
 }
 
 export { withVerdict };
 
+/** Maps local anchored draft comments into GitHub inline review comment payloads. */
+export function reviewCommentsToInlinePayload(
+  comments: readonly ReviewComment[],
+): PrReviewInlineComment[] {
+  return comments.map((comment) => {
+    const side = comment.side === "old" ? "LEFT" : "RIGHT";
+    const payload: PrReviewInlineComment = {
+      path: comment.filePath,
+      line: comment.endLine,
+      side,
+      body: comment.note,
+    };
+    if (comment.endLine > comment.startLine) {
+      payload.start_line = comment.startLine;
+      payload.start_side = side;
+    }
+    return payload;
+  });
+}
+
 /**
- * Confirms, sends and journals one pull-request action — the only way the
+ * Replies to, resolves, or unresolves an existing GitHub pull request review
+ * thread through the command gate. Records the policy verdict and action once.
+ */
+export async function runPrThreadAction(
+  repoPath: string,
+  action: PrThreadAction,
+): Promise<Guarded<string>> {
+  const label = `pr thread ${action.kind} ${action.thread_id}`;
+  try {
+    const result = await invoke<Guarded<string>>("cmd_github_pr_thread_action", {
+      repoPath,
+      action,
+    });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: `pr-thread-${action.kind}`, label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: `pr-thread-${action.kind}`, label, ok: false });
+    throw error;
+  }
+}
+
+/**
+ * Confirms, sends and journals one pull/merge-request action — the only way the
  * panel sends one. Resolves `null` when the person cancels; a refusal or a
- * gh failure rejects with gh's own message.
+ * provider failure rejects with its message.
  */
 export async function confirmAndRunPrAction(
   repoPath: string,
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: {
+    pr?: PullRequestDetail | null;
+    headBranch?: string | null;
+    forgeKind?: ForgeKind | null;
+    remoteName?: string | null;
+  },
 ): Promise<Guarded<string> | null> {
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
+  const prefix = context.forgeKind ? forgePrPrefix(context.forgeKind) : "#";
+  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} ${prefix}${action.number}`;
   try {
-    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    const result = await invoke<Guarded<string>>(
+      "cmd_github_pr_action",
+      context.remoteName
+        ? { repoPath, action, remoteName: context.remoteName }
+        : { repoPath, action },
+    );
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
     return result;
@@ -109,8 +171,8 @@ export async function confirmAndRunPrAction(
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
     throw error;
   } finally {
-    // Merged, closed or created: every reader of the shared GitHub context
-    // (Work, the GitHub panel, the MANVI panel) must see it, not a read taken
+    // Merged, closed or created: every reader of the shared Remote context
+    // (Work, the Remote panel, the MANVI panel) must see it, not a read taken
     // before the action.
     invalidateGitHubContext(repoPath);
   }
@@ -147,26 +209,73 @@ const METHOD_LABEL = {
 export function describePrAction(
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: {
+    pr?: PullRequestDetail | null;
+    headBranch?: string | null;
+    forgeKind?: ForgeKind | null;
+    remoteName?: string | null;
+  },
 ): PrActionConfirmation {
-  const published = `This is published on GitHub (${slug}) under your account.`;
+  const kind: ForgeKind = context.forgeKind ?? "git_hub";
+  const forgeName = forgeKindLabel(kind);
+  const prNoun = forgePrNoun(kind);
+  const prefix = forgePrPrefix(kind);
+  const published = `This is published on ${forgeName} (${slug}) under your account.`;
   switch (action.kind) {
     case "create":
       return {
-        title: "Open Pull Request",
+        title: `Open ${prNoun}`,
         message: [
-          `Open ${action.draft ? "a draft" : "a"} pull request from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
+          `Open ${action.draft ? "a draft" : "a"} ${prNoun.toLowerCase()} from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
           `Title: ${action.title.trim()}`,
-          "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
+          kind === "git_hub"
+            ? "Waylode does not push: the branch must already be on GitHub, or gh refuses."
+            : `Waylode does not push: the branch must already exist on ${forgeName}.`,
           published,
         ].join("\n\n"),
-        confirmLabel: "Open Pull Request",
+        confirmLabel: `Open ${prNoun}`,
         destructive: false,
       };
-    case "review": {
+    case "edit": {
       const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const changes: string[] = [];
+      if (action.base) changes.push(`Retarget base branch to ${action.base}.`);
+      if (action.body !== undefined && action.body !== null) changes.push("Update pull request description.");
       return {
-        title: action.verdict === "approve" ? "Approve Pull Request" : "Submit Review",
+        title: "Update Pull Request",
+        message: [
+          `Update ${subject}?`,
+          ...changes,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Update Pull Request",
+        destructive: false,
+      };
+    }
+    case "review": {
+      const subject = context.pr
+        ? `${prefix}${action.number} ${context.pr.title}`
+        : `${prefix}${action.number}`;
+      const inlineCount = action.comments?.length ?? 0;
+      if (inlineCount > 0) {
+        const pinned = shortHash(action.head_oid ?? context.pr?.head_oid);
+        const lines = [
+          `${VERDICT_LABEL[action.verdict]} ${subject}?`,
+          `Includes ${inlineCount} inline comment${inlineCount === 1 ? "" : "s"}${pinned ? ` pinned to ${pinned}` : ""}.`,
+        ];
+        if (action.body.trim()) {
+          lines.push(`Review text:\n${action.body.trim()}`);
+        }
+        lines.push(published);
+        return {
+          title: action.verdict === "approve" ? `Approve ${prNoun}` : "Publish Review",
+          message: lines.join("\n\n"),
+          confirmLabel: `Publish to ${forgeName}`,
+          destructive: false,
+        };
+      }
+      return {
+        title: action.verdict === "approve" ? `Approve ${prNoun}` : "Submit Review",
         message: [
           `${VERDICT_LABEL[action.verdict]} ${subject}?`,
           action.body.trim() ? `Review text:\n${action.body.trim()}` : "No review text.",
@@ -179,17 +288,21 @@ export function describePrAction(
     case "merge": {
       const pr = context.pr;
       const lines = [
-        `Merge #${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
-        `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes gh refuse rather than merge commits not shown here.`,
+        `Merge ${prefix}${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
+        kind === "git_hub"
+          ? `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes gh refuse rather than merge commits not shown here.`
+          : `Head commit: ${shortHash(action.head_oid)}.`,
       ];
       if (action.delete_branch) {
         lines.push(
-          `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`,
+          kind === "git_hub"
+            ? `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`
+            : `The source branch${pr ? ` ${pr.head_ref}` : ""} will be deleted on ${forgeName} after merge.`,
         );
       }
       lines.push(`${published} A merge cannot be undone from here.`);
       return {
-        title: "Merge Pull Request",
+        title: `Merge ${prNoun}`,
         message: lines.join("\n\n"),
         confirmLabel: "Merge",
         destructive: true,

@@ -165,9 +165,10 @@
   const loadCoverageViewer = () => import("./lib/components/CoverageViewer.svelte");
   const loadHealthPanel = () => import("./lib/components/HealthPanel.svelte");
   const loadStoragePanel = () => import("./lib/components/StoragePanel.svelte");
+  const loadHostPanel = () => import("./lib/components/HostPanel.svelte");
   const loadTerminalPanel = () => import("./lib/components/TerminalPanel.svelte");
   const loadCodeStackViewer = () => import("./lib/components/CodeStackViewer.svelte");
-  const loadGitHubPanel = () => import("./lib/components/GitHubPanel.svelte");
+  const loadRemotePanel = () => import("./lib/components/RemotePanel.svelte");
   const loadReflogViewer = () => import("./lib/components/ReflogViewer.svelte");
   const loadSuspectsList = () => import("./lib/components/SuspectsList.svelte");
   const loadRepoMapPanel = () => import("./lib/components/RepoMapPanel.svelte");
@@ -272,7 +273,7 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
-  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import { resolveSettingsSection, type SettingsSectionId } from "./lib/ui/settingsSections";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -280,7 +281,7 @@
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
-  let requestedSettingsSection = $state<SettingsSectionId | null>(null);
+  let requestedSettingsSection = $state<string | null>(null);
   let systemContrastMore = $state(systemPrefersMoreContrast());
   const highContrastActive = $derived(
     resolveContrastMode($interfaceStore.contrastPreference, systemContrastMore) === "more",
@@ -342,7 +343,7 @@
   });
 
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
-  async function openSettingsSection(section: SettingsSectionId) {
+  async function openSettingsSection(section: SettingsSectionId | string) {
     requestedSettingsSection = section;
     isSettingsModalOpen = true;
     await loadSettingsModal();
@@ -890,10 +891,9 @@
         isSettingsModalOpen = true;
         return;
       }
-      const typed = section as SettingsSectionId;
-      requestedSettingsSection = typed;
+      requestedSettingsSection = section;
       if (!isSettingsModalOpen) {
-        void openSettingsSection(typed);
+        void openSettingsSection(section);
       }
     };
     window.addEventListener("waylode:open-settings", openSettings);
@@ -1396,7 +1396,7 @@
         isSettingsModalOpen = false;
         window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"));
       },
-      openPermissions: () => void openSettingsSection("permissions"),
+      openPermissions: () => void openSettingsSection("system-privacy"),
       zoomIn: () => interfaceStore.zoomIn(),
       zoomOut: () => interfaceStore.zoomOut(),
       resetZoom: () => interfaceStore.resetZoom(),
@@ -1522,7 +1522,7 @@
     // section natively; route them through the one section-opening path so an
     // already-open modal switches too.
     const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
-      void openSettingsSection(isSettingsSectionId(event.payload) ? event.payload : "awake");
+      void openSettingsSection(resolveSettingsSection(event.payload)?.section ?? "awake");
     }).then(
       (unlisten) => track(unlisten),
       (err) => diagnostics.warn("boot:awake-open-settings", err),
@@ -2093,7 +2093,7 @@
                 >
                   <WorkspaceView
                     loadConflict={loadConflictEditor}
-                    loadGitHub={loadGitHubPanel}
+                    loadGitHub={loadRemotePanel}
                     loadStack={loadCodeStackViewer}
                   />
                 </div>
@@ -2130,6 +2130,7 @@
                     loadCoverage: loadCoverageViewer,
                     loadHealth: loadHealthPanel,
                     loadStorage: loadStoragePanel,
+                    loadHost: loadHostPanel,
                   }}
                 />
               {/if}
@@ -2172,7 +2173,7 @@
     onToggleTerminal={() => { if ($repoStore.currentPath) repoStore.toggleTerminal(); }}
     onPalette={openCommandPalette}
     onShortcuts={() => (isShortcutsOpen = true)}
-    onPermissions={() => void openSettingsSection("permissions")}
+    onPermissions={() => void openSettingsSection("system-privacy")}
     onAgentSettings={() => void openSettingsSection("agents")}
     repositoryPath={$repoStore.currentPath} activeView={$repoStore.activeTab}
     repositoryVisible={$interfaceStore.globalSurface === "repository"}

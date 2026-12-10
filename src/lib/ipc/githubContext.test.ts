@@ -7,7 +7,7 @@ let answer: () => unknown = () => ({ available: true, owner: "o", repo: "r", wor
 vi.mock("./invoke", () => ({
   invoke: async (command: string) => {
     calls.push(command);
-    if (command === "cmd_github_context") return answer();
+    if (command === "cmd_remote_context") return answer();
     throw new Error(`no ${command} in this test`);
   },
 }));
@@ -103,13 +103,13 @@ describe("shared GitHub context read", () => {
   });
 });
 
-describe("Work and GitHubPanel share one read", () => {
+describe("Work and RemotePanel share one read", () => {
   // The panels cannot be mounted here (no DOM in vitest), so each consumer is
-  // exercised the way it calls the owner: Work through `loadWork`, GitHubPanel
-  // through `readGitHubContext` with the `force` its read sites pass (mount and
+  // exercised the way it calls the owner: Work through `loadWork`, RemotePanel
+  // through `readRemoteContext` with the `force` its read sites pass (mount and
   // the once-a-minute background read: false; Refresh and post-action reloads:
-  // true). GitHubPanel also carries the issue monitor ManviOpsPanel used to be.
-  const githubCalls = () => calls.filter((c) => c === "cmd_github_context").length;
+  // true). RemotePanel also carries the issue monitor ManviOpsPanel used to be.
+  const githubCalls = () => calls.filter((c) => c === "cmd_remote_context").length;
 
   it("all three asking inside the window invoke the command once", async () => {
     await Promise.all([
@@ -169,7 +169,7 @@ describe("Work and GitHubPanel share one read", () => {
 });
 
 describe("Work's Refresh button", () => {
-  const githubCalls = () => calls.filter((c) => c === "cmd_github_context").length;
+  const githubCalls = () => calls.filter((c) => c === "cmd_remote_context").length;
 
   function refresher() {
     const refresh = createWorkRefresh({
@@ -211,22 +211,25 @@ describe("Work's Refresh button", () => {
 });
 
 describe("the panels read through the owner", () => {
-  const panel = readFileSync(new URL("../components/GitHubPanel.svelte", import.meta.url), "utf8");
+  const panel = readFileSync(new URL("../components/RemotePanel.svelte", import.meta.url), "utf8");
   const issues = readFileSync(new URL("../components/IssueTaskActions.svelte", import.meta.url), "utf8");
 
   it("neither asks the backend for the context itself", () => {
+    expect(panel).not.toContain('"cmd_remote_context"');
     expect(panel).not.toContain('"cmd_github_context"');
     // The issue block's task wiring takes the pane's list; it never reads GitHub.
+    expect(issues).not.toContain('"cmd_remote_context"');
     expect(issues).not.toContain('"cmd_github_context"');
     expect(issues).not.toContain("readGitHubContext");
-    expect(panel).toMatch(/readGitHubContext<GitHubContext>\(\s*repo\s*,\s*\{\s*force\s*\}\s*\)/);
+    expect(issues).not.toContain("readRemoteContext");
+    expect(panel).toMatch(/readRemoteContext<RemoteContext>\(\s*repo\s*,\s*\{\s*force,\s*remoteName:\s*remoteToLoad,?\s*\}\s*\)/);
   });
 
   it("only the mount read and the once-a-minute background read may reuse; every refresh forces", () => {
-    expect(panel).toMatch(/async function loadFor\(\s*repo: string,\s*force = true\s*\)/);
+    expect(panel).toMatch(/async function loadFor\(\s*repo: string,\s*force = true/);
     expect(panel.match(/loadFor\(\s*repo\s*,\s*false\s*\)/g)).toHaveLength(1);
     // The background read is the issue monitor ManviOpsPanel used to run, folded into this one path.
-    expect(panel.match(/readGitHubContext<GitHubContext>\(\s*repo\s*,\s*\{\s*force:\s*false\s*\}\s*\)/g)).toHaveLength(1);
+    expect(panel.match(/readRemoteContext<RemoteContext>\(\s*repo\s*,\s*\{\s*force:\s*false,\s*remoteName:\s*selectedRemote,?\s*\}\s*\)/g)).toHaveLength(1);
   });
 });
 
@@ -234,12 +237,12 @@ describe("Work's GitHub read goes through the shared owner", () => {
   it("returning to Work within the window reaches the backend zero more times", async () => {
     await loadWork("/repo");
     await loadWork("/repo");
-    expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(1);
+    expect(calls.filter((c) => c === "cmd_remote_context")).toHaveLength(1);
   });
 
   it("two Work loads at once reach the backend once", async () => {
     await Promise.all([loadWork("/repo"), loadWork("/repo")]);
-    expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(1);
+    expect(calls.filter((c) => c === "cmd_remote_context")).toHaveLength(1);
   });
 
   it("a failed GitHub read still shows as a failed source, never an empty one", async () => {
@@ -252,6 +255,6 @@ describe("Work's GitHub read goes through the shared owner", () => {
       expect(projection.sources.github.ok).toBe(false);
       expect(projection.sources.github.detail).toContain("gh exploded");
     }
-    expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
+    expect(calls.filter((c) => c === "cmd_remote_context")).toHaveLength(2);
   });
 });

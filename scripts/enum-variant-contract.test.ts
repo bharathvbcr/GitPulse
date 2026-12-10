@@ -314,10 +314,6 @@ const NO_TS_MIRROR = new Map<string, string>([
     "declared in runner/types.rs but not carried by any command or event payload, so the frontend cannot see it",
   ],
   [
-    "TaskSourceKind",
-    "lives in the task_source module (NormalizedExternalTask, SourceSyncReport), which nothing outside task_source/ references, so no command or event carries it",
-  ],
-  [
     "Workspace",
     "session identity field (terminal/session_identity.rs), held in the in-memory SessionPosture of a terminal record (terminal/orchestrate.rs `posture`); no command or event serializes it to the frontend; the TS Workspace interface is unrelated",
   ],
@@ -371,6 +367,8 @@ const NO_TS_MIRROR = new Map<string, string>([
 function serializedName(variant: string, rule: string | undefined): string {
   if (rule === "lowercase") return variant.toLowerCase();
   if (rule === "snake_case") return variant.replace(/(?<!^)(?=[A-Z])/g, "_").toLowerCase();
+  // GitHub review comment diff sides use GitHub's SCREAMING_SNAKE_CASE (`LEFT`, `RIGHT`).
+  if (rule === "SCREAMING_SNAKE_CASE") return variant.replace(/(?<!^)(?=[A-Z])/g, "_").toUpperCase();
   // MergeMode spells its variants as git spells the flags (`ff-only`, `no-ff`).
   if (rule === "kebab-case") return variant.replace(/(?<!^)(?=[A-Z])/g, "-").toLowerCase();
   // Used by the hook wire types, whose field and variant names are fixed by the

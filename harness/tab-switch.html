@@ -246,7 +246,7 @@
           ok: true, truncated: false, overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 1, unscanned_worktrees: 0,
           failed_worktrees: 0, shared_worktree_files: 0, sessions_ok: true, sessions_error: "", shared_worktrees: [], items: [], error: "",
         }),
-        cmd_github_context: () => ({
+        cmd_remote_context: () => ({
           available: false, error: "", runs_error: "", warnings: [], pull_requests: [], workflow_runs: [], issues: [], releases: [],
         }),
         // The glance's pull request chip opens Work's Remote section, whose
@@ -278,6 +278,10 @@
         // glance checks answer with a snapshot whose collision scan found overlap.
         cmd_insights_snapshot: (a) => (glanceFacts.on ? glanceSnapshot(a.repoPath) : null),
         cmd_list_repo_files: (a) => (DATA[a.repoPath]?.statuses ?? []).map((entry) => entry.path),
+        cmd_workbench_register_repository: (a) => JSON.stringify({
+          ok: true,
+          repository: { id: `repo:${a.repoPath}`, revision: 1, updated_at: 1, name: a.repoPath.split("/").pop(), identity_key: a.repoPath, remote_url: null },
+        }),
         cmd_workbench_request: (a) => workbenchFixture(a),
       };
       // The workbench answers with a JSON string, and `page()` in
@@ -292,7 +296,7 @@
       // `workspaces.list` were answered with nothing, so the surface showed
       // "Couldn't load tasks. Task storage returned an invalid response."
       const EMPTY_PAGE_METHODS = new Set([
-        "notifications.native.pending", "runs.list", "repositories.list", "workspaces.list", "items.list", "events.list",
+        "notifications.native.pending", "runs.list", "repositories.list", "workspaces.list", "items.list", "events.list", "github_sync.list", "outbox.list",
       ]);
       const workbenchFixture = (a) => (
         a.method === "runs.live_snapshot"
@@ -1169,14 +1173,13 @@
             const controls = () => $("[data-viewbar-controls]", row2);
             check("header: on the repository surface row 2's controls are live", () => !controls().inert);
             const insightsReads = calls.filter((call) => call.cmd === "cmd_insights_snapshot");
-            const agentsPill = $('[data-testid="viewbar-agents"]', row2);
             // A repository no read covered asks the shared sweep once, and a sweep
             // reads every open repository, so a repository opened after the first
-            // read costs one more sweep (alpha twice here), never a poll.
-            check("header: mounting row 2 asked the shared agents sweep for the repository, a bounded number of times, and an unreadable answer is named, not a bare question mark", () =>
+            // read costs one more sweep (alpha twice here), never a poll. Row 2 no
+            // longer carries a duplicate Agents teleport pill.
+            check("header: mounting row 2 asked the shared agents sweep for the repository, a bounded number of times, without a duplicate Agents pill in row 2", () =>
               insightsReads.some((call) => call.repo === ALPHA) && insightsReads.length <= 4 &&
-              !!agentsPill && agentsPill.dataset.agentsState === "unknown" &&
-              /The agents read (failed|has not covered)/.test(agentsPill.getAttribute("title") ?? ""));
+              !$('[data-testid="viewbar-agents"]', row2));
             interfaceStore.setGlobalSurface("fleet");
             await settle();
             // The controls fade out over the 70ms exit before they are hidden.
@@ -1284,10 +1287,10 @@
               row2.style.maxWidth = "";
               repoStore.setActiveTab(viewBefore);
               await settle();
-              check("search: at 1400 and 1280px every view's switcher shows in full beside the field, with the Agents pill and the uncommitted chip in the row", () => {
-                const chips = !!$('[data-testid="viewbar-agents"]', row2) && !!$('[data-testid="viewbar-uncommitted"]', row2);
+              check("search: at 1400 and 1280px every view's switcher shows in full beside the field, with the uncommitted chip in the row and no duplicate Agents pill", () => {
+                const chips = !$('[data-testid="viewbar-agents"]', row2) && !!$('[data-testid="viewbar-uncommitted"]', row2);
                 if (!squeezed.length && chips) return true;
-                throw new Error(`agents+uncommitted present ${chips}; squeezed: ${squeezed.join("; ") || "none"}; all: ${measured.join("; ")}`);
+                throw new Error(`uncommitted without agents pill ${chips}; squeezed: ${squeezed.join("; ") || "none"}; all: ${measured.join("; ")}`);
               });
             }
             // 900px is the window's minimum (tauri.conf.json). Row 2 spans the window,
@@ -1524,10 +1527,10 @@
                     const prefix = shown.every((name, i) => name === GLANCE_ORDER[i]);
                     const row = `${view}@${Math.round(row2.getBoundingClientRect().width)}${pill ? " with Agents pill" : ""}: switcher ${glanceScroller.clientWidth}/${glanceScroller.scrollWidth}, field ${Math.round(field().getBoundingClientRect().width)}, shown ${shown.join("+") || "none"}${torn.length ? ", torn " + torn.join("+") : ""}${quiet ? "" : ", still animating"}`;
                     glanceMeasured.push(row);
-                    // With no pill, Code and History leave room for every chip at 1400px.
+                    // With no duplicate Agents pill, Code and History leave room for every chip at 1400px.
                     const roomy = agentsOk && width === 1400 && view !== "work";
                     if (glanceScroller.scrollWidth > glanceScroller.clientWidth + 1 || row2.scrollWidth > row2.clientWidth + 1 ||
-                      torn.length || !prefix || (roomy && shown.length !== 4) || pill === agentsOk) glanceSqueezed.push(row);
+                      torn.length || !prefix || (roomy && shown.length !== 4) || pill) glanceSqueezed.push(row);
                   }
                 }
               }
@@ -1556,8 +1559,10 @@
               await settle();
               glanceChip("overlap")?.click();
               await settle();
-              check("glance: the overlap chip opens Agents, narrowed to this repository", () =>
-                get(interfaceStore).globalSurface === "agents" && get(agentsRepositoryScope) === glancePath);
+              check("glance: the overlap chip stays on the repository surface and opens Work Overview", () =>
+                get(interfaceStore).globalSurface === "repository" &&
+                get(repoStore).activeTab === "work" &&
+                get(repoStore).viewSections.work === "overview");
               interfaceStore.setGlobalSurface("repository");
               await settle();
               const fetchesBefore = calls.filter((call) => call.cmd === "cmd_fetch").length;

@@ -62,7 +62,8 @@ describe("policySimulator", () => {
       pathGlobs: ["src/**"],
       argvPrefixes: ["git push"],
       reason: "Sync stack",
-      grantedBy: "human",
+      oidcToken: "oidc.jwt.token",
+      grantAssertionJwt: "authority.grant.jwt",
     });
     expect(mocks.invoke).toHaveBeenCalledWith("cmd_create_capability_grant", {
       repoPath: "/repo",
@@ -70,7 +71,8 @@ describe("policySimulator", () => {
       pathGlobs: ["src/**"],
       argvPrefixes: ["git push"],
       reason: "Sync stack",
-      grantedBy: "human",
+      oidcToken: "oidc.jwt.token",
+      grantAssertionJwt: "authority.grant.jwt",
     });
 
     mocks.invoke.mockResolvedValueOnce([]);

@@ -1,7 +1,9 @@
 import {
   assertNoRawKeyMaterial,
+  assertValidSignedAgentLifecycle,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  assertValidSignedWorkspaceTxCommit,
   type ApprovalDecisionKind,
   type BiometricStepUpResult,
   type DecryptedPushPreview,
@@ -9,9 +11,14 @@ import {
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
   type NativeApprovalSheetRequest,
+  type NativeLifecycleSheetOutcome,
+  type NativeLifecycleSheetRequest,
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
+  type PendingDenialEntry,
+  type NativeWorkspaceTxSheetOutcome,
+  type NativeWorkspaceTxSheetRequest,
   type RelayAuthHeaders,
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
@@ -104,6 +111,60 @@ export const WaylodeCrypto = {
     );
     assertNoRawKeyMaterial(preview, "openPreview");
     return preview;
+  },
+
+  /**
+   * Persists a paired host's 32-byte Ed25519 public key into the iOS App Group Keychain
+   * (`gitpulse.host.<id>.ed25519_pub`) or Android `gitpulse_pinned_hosts` SharedPreferences
+   * (`ed25519_pub_<id>`) so push extensions can verify and decrypt previews locally.
+   */
+  async pinHostEd25519PubKey(hostId: string, ed25519PubB64: string): Promise<void> {
+    const trimmedHost = hostId.trim();
+    const trimmedPub = ed25519PubB64.trim();
+    if (!trimmedHost) {
+      throw new Error("pinHostEd25519PubKey requires a non-empty hostId.");
+    }
+    if (!/^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(trimmedPub)) {
+      throw new Error(
+        "pinHostEd25519PubKey requires canonical base64 of a 32-byte Ed25519 public key.",
+      );
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.pinHostEd25519PubKey !== "function") {
+      throw new Error("Fail-closed: Native pinHostEd25519PubKey unavailable in this build.");
+    }
+    await binding.pinHostEd25519PubKey(trimmedHost, trimmedPub);
+  },
+
+  /**
+   * Reads queued Android lock-screen Deny actions from `gitpulse_pending_denials`.
+   * Strictly filters to `deny` and `deny_and_interrupt` (Opus M1).
+   */
+  async getPendingDenials(): Promise<PendingDenialEntry[]> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.getPendingDenials !== "function") {
+      return [];
+    }
+    const entries = await binding.getPendingDenials();
+    assertNoRawKeyMaterial(entries, "getPendingDenials");
+    return entries.filter(
+      (entry) =>
+        (entry.decision === "deny" || entry.decision === "deny_and_interrupt") &&
+        typeof entry.ticket_id === "string" &&
+        entry.ticket_id.length > 0,
+    );
+  },
+
+  /**
+   * Removes a processed entry from `gitpulse_pending_denials` after signing & dispatch.
+   */
+  async clearPendingDenial(ticketId: string): Promise<void> {
+    if (!ticketId.trim()) return;
+    const binding = resolveNativeBinding();
+    if (typeof binding.clearPendingDenial !== "function") {
+      return;
+    }
+    await binding.clearPendingDenial(ticketId);
   },
 
   async tunnelInitiatorNew(
@@ -212,6 +273,98 @@ export const WaylodeCrypto = {
       if (outcome.computed_text_sha256 && sc.text_sha256 !== outcome.computed_text_sha256) {
         throw new Error(
           "SECURITY VIOLATION (Opus #23 P1): SignedSteeringConfirm text_sha256 does not match computed hash.",
+        );
+      }
+    }
+    return outcome;
+  },
+
+  /**
+   * Presents the native biometric confirmation sheet for standalone agent lifecycle
+   * controls (`interrupt`, `stop`, `resume`), signing `gitpulse-lifecycle/v1\n` +
+   * canonical JSON with the hardware P-256 key.
+   */
+  async presentLifecycleConfirmSheet(
+    request: NativeLifecycleSheetRequest,
+  ): Promise<NativeLifecycleSheetOutcome> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.presentLifecycleConfirmSheet !== "function") {
+      return {
+        status: "error",
+        error_message:
+          "Native hardware P-256 lifecycle signing sheet is unavailable in this build.",
+      };
+    }
+    const outcome = await binding.presentLifecycleConfirmSheet(request);
+    assertNoRawKeyMaterial(outcome, "presentLifecycleConfirmSheet");
+    if (outcome.status === "signed") {
+      if (!outcome.signed_lifecycle) {
+        throw new Error(
+          "Native lifecycle sheet returned status='signed' without signed_lifecycle.",
+        );
+      }
+      assertValidSignedAgentLifecycle(outcome.signed_lifecycle);
+      const sl = outcome.signed_lifecycle;
+      if (
+        sl.host_id !== request.host_id ||
+        sl.session_key !== request.session_key ||
+        sl.request_id !== request.request_id ||
+        sl.action !== request.action
+      ) {
+        throw new Error(
+          "SECURITY VIOLATION: SignedAgentLifecycle metadata does not match requested lifecycle envelope.",
+        );
+      }
+    }
+    return outcome;
+  },
+
+  /**
+   * Presents the native/Rust hardware P-256 signing sheet for a planned host workspace transaction.
+   * One biometric signature authorizes the canonical `plan_sha256` (`gitpulse-workspace-tx/v1\n`).
+   */
+  async presentWorkspaceTxSheet(
+    request: NativeWorkspaceTxSheetRequest,
+  ): Promise<NativeWorkspaceTxSheetOutcome> {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (request.expires_at <= nowSec) {
+      return {
+        status: "expired",
+        error_message: "Workspace transaction plan has expired; re-plan on host.",
+      };
+    }
+    if (!/^[0-9a-f]{64}$/.test(request.plan_sha256)) {
+      return {
+        status: "error",
+        error_message: "Invalid workspace transaction plan_sha256.",
+      };
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.presentWorkspaceTxSheet !== "function") {
+      return {
+        status: "error",
+        error_message:
+          "Native presentWorkspaceTxSheet unavailable in this build. Rebuild expo-dev-client with Rust UniFFI.",
+      };
+    }
+    const outcome = await binding.presentWorkspaceTxSheet(request);
+    assertNoRawKeyMaterial(outcome, "presentWorkspaceTxSheet");
+    if (outcome.status === "signed") {
+      if (!outcome.signed_commit) {
+        throw new Error(
+          "Native workspace tx sheet returned status='signed' without signed_commit.",
+        );
+      }
+      assertValidSignedWorkspaceTxCommit(outcome.signed_commit);
+      const sc = outcome.signed_commit;
+      if (
+        sc.host_id !== request.host_id ||
+        sc.tx_id !== request.tx_id ||
+        sc.session_key !== request.session_key ||
+        sc.plan_sha256 !== request.plan_sha256
+      ) {
+        throw new Error(
+          "SECURITY VIOLATION: SignedWorkspaceTxCommit metadata does not match planned workspace transaction.",
         );
       }
     }

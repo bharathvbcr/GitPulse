@@ -4,6 +4,8 @@ import {
   describePrAction,
   describePrWorktree,
   openPullRequestWorktree,
+  reviewCommentsToInlinePayload,
+  runPrThreadAction,
   type PrWorktreeOpened,
 } from "./prActions";
 import type { PullRequestDetail } from "./types";
@@ -74,6 +76,71 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Request changes on #7 Add search?");
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
+  });
+
+  it("includes verdict, inline comment count, and pinned head commit for batched inline reviews", () => {
+    const confirmation = describePrAction(
+      {
+        kind: "review",
+        number: 7,
+        verdict: "request_changes",
+        body: "Please address these notes",
+        head_oid: pr.head_oid,
+        comments: [
+          { path: "src/a.ts", line: 12, side: "RIGHT", body: "Check null case" },
+          { path: "src/b.ts", line: 24, side: "LEFT", body: "Avoid deleting guard" },
+        ],
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(confirmation.title).toBe("Publish Review");
+    expect(confirmation.confirmLabel).toBe("Publish to GitHub");
+    expect(confirmation.destructive).toBe(false);
+    expect(confirmation.message).toContain("Request changes on #7 Add search?");
+    expect(confirmation.message).toContain("Includes 2 inline comments pinned to ccccccc.");
+    expect(confirmation.message).toContain("Please address these notes");
+    expect(confirmation.message).toContain("published on GitHub (acme/gitpulse)");
+  });
+});
+
+describe("reviewCommentsToInlinePayload", () => {
+  it("maps old/new/ctx sides and multi-line ranges into GitHub inline comments", () => {
+    const payload = reviewCommentsToInlinePayload([
+      {
+        id: "1",
+        scopeKey: "pr:/repo:7:abc",
+        filePath: "src/a.ts",
+        startLine: 10,
+        endLine: 10,
+        side: "old",
+        snippet: "- old",
+        note: "Why removed?",
+        createdAt: 1,
+      },
+      {
+        id: "2",
+        scopeKey: "pr:/repo:7:abc",
+        filePath: "src/b.ts",
+        startLine: 20,
+        endLine: 23,
+        side: "new",
+        snippet: "+ new",
+        note: "Extract helper",
+        createdAt: 2,
+      },
+    ]);
+    expect(payload).toEqual([
+      { path: "src/a.ts", line: 10, side: "LEFT", body: "Why removed?" },
+      {
+        path: "src/b.ts",
+        line: 23,
+        side: "RIGHT",
+        start_line: 20,
+        start_side: "RIGHT",
+        body: "Extract helper",
+      },
+    ]);
   });
 });
 
@@ -159,5 +226,20 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+
+  it("routes thread replies and resolve toggles through cmd_github_pr_thread_action", async () => {
+    invoke.mockResolvedValue({ policy: null, output: '{"data":{}}' });
+    await runPrThreadAction("/repo", { kind: "reply", thread_id: "PRRT_1", body: "Fixed" });
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_thread_action", {
+      repoPath: "/repo",
+      action: { kind: "reply", thread_id: "PRRT_1", body: "Fixed" },
+    });
+
+    await runPrThreadAction("/repo", { kind: "resolve", thread_id: "PRRT_1" });
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_thread_action", {
+      repoPath: "/repo",
+      action: { kind: "resolve", thread_id: "PRRT_1" },
+    });
   });
 });

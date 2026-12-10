@@ -68,17 +68,26 @@ export function sharedGitHubContext<T>(
   return entry.promise as Promise<T>;
 }
 
-/** Forget one repository's answer, or all of them (a refresh the person asked for). */
+/** Forget one repository's answer (across all remotes), or all of them. */
 export function invalidateGitHubContext(repoPath?: string): void {
-  if (repoPath === undefined) entries.clear();
-  else entries.delete(repoPath);
+  if (repoPath === undefined) {
+    entries.clear();
+    return;
+  }
+  entries.delete(repoPath);
+  const prefix = `${repoPath}::`;
+  for (const key of entries.keys()) {
+    if (key.startsWith(prefix)) entries.delete(key);
+  }
 }
+
+export const invalidateRemoteContext = invalidateGitHubContext;
 
 /**
  * Sign-in, sign-out and a token change happen outside the app (`gh auth login`
  * in a terminal), so the app is never told. The only signal there is is the
  * person coming back to the window, so a held answer for the previous identity
- * is dropped then, and the next read asks `gh` again.
+ * is dropped then, and the next read asks the forge again.
  */
 export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" | "removeEventListener">): () => void {
   const clear = () => invalidateGitHubContext();
@@ -88,7 +97,19 @@ export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" 
 
 if (typeof window !== "undefined") invalidateOnReturn(window);
 
-/** The GitHub context for a repository, through the shared read. Read-only. */
-export function readGitHubContext<T>(repoPath: string, options: { force?: boolean } = {}): Promise<T> {
-  return sharedGitHubContext(repoPath, () => invoke<T>("cmd_github_context", { repoPath }), options);
+/** The unified remote context for a repository, through the shared read. Read-only. */
+export function readRemoteContext<T>(
+  repoPath: string,
+  options: { force?: boolean; remoteName?: string | null } = {},
+): Promise<T> {
+  const remote = options.remoteName?.trim() || null;
+  const cacheKey = remote ? `${repoPath}::${remote}` : repoPath;
+  return sharedGitHubContext(
+    cacheKey,
+    () => invoke<T>("cmd_remote_context", remote ? { repoPath, remoteName: remote } : { repoPath }),
+    options,
+  );
 }
+
+/** Backward-compatible alias for callers still importing `readGitHubContext`. */
+export const readGitHubContext = readRemoteContext;

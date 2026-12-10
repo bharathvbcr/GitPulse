@@ -131,11 +131,13 @@
         data-size="sm"
         aria-pressed={$notificationRoutingStore.focusDnd}
         data-testid="toast-dnd-toggle"
-        title="Toggle Focus / Do Not Disturb mode for agent notifications"
+        title={$notificationRoutingStore.focusDnd
+          ? "Agent alerts are muted — click to unmute notifications"
+          : "Mute non-blocking agent alerts"}
         onclick={() => notificationRoutingStore.toggleFocusDnd()}
       >
         <BellOff size={11} />
-        <span>{$notificationRoutingStore.focusDnd ? "Focus DND on" : "Focus / DND"}</span>
+        <span>{$notificationRoutingStore.focusDnd ? "Alerts muted" : "Mute alerts"}</span>
       </button>
     </div>
     <!-- Newest toast in front. Lips above it are only edges. Hover or focus

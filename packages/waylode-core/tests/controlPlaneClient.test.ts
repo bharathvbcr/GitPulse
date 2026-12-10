@@ -393,4 +393,118 @@ describe("packages/waylode-core ControlPlaneClient", () => {
       }),
     ).toThrow(/text_sha256/);
   });
+
+  it("dispatches session_diff_req/resp and validates SignedAgentLifecycle before sending", () => {
+    const ws = new FakeSocket();
+    const diffResps: string[] = [];
+    const lifecycleResps: string[] = [];
+
+    const client = new ControlPlaneClient({
+      transport: {
+        async fetchJson() {
+          throw new Error("unused");
+        },
+        openWebSocket: () => ws,
+      },
+      callbacks: {
+        onSessionDiffResp: (resp) => diffResps.push(resp.request_id),
+        onAgentLifecycleResp: (resp) => lifecycleResps.push(resp.request_id),
+      },
+    });
+    client.connect();
+    ws.emitOpen();
+
+    ws.emitEvent({
+      type: "session_delta",
+      host_id: "host-1",
+      session: sampleSession("sess-1"),
+    });
+
+    client.sendSessionDiffReq({
+      request_id: "diff-1",
+      session_key: "sess-1",
+      file_path: "src/app.ts",
+      staged: false,
+    });
+    expect(JSON.parse(ws.sent[0])).toMatchObject({
+      type: "session_diff_req",
+      req: { request_id: "diff-1", session_key: "sess-1", file_path: "src/app.ts" },
+    });
+
+    ws.emitEvent({
+      type: "session_diff_resp",
+      resp: {
+        request_id: "diff-1",
+        session_key: "sess-1",
+        files: [
+          {
+            path: "src/app.ts",
+            additions: 1,
+            deletions: 0,
+            unified_diff: "@@ -1,1 +1,2 @@\n+line\n",
+            truncated: false,
+          },
+        ],
+        total_files: 1,
+        page_offset: 0,
+        has_more: false,
+        truncated: false,
+      },
+    });
+    expect(diffResps).toEqual(["diff-1"]);
+
+    client.sendAgentLifecycle({
+      request_id: "life-1",
+      session_key: "sess-1",
+      action: "stop",
+      signed: {
+        host_id: "host-1",
+        session_key: "sess-1",
+        request_id: "life-1",
+        action: "stop",
+        nonce: "n-stop-1",
+        issued_at: 1000,
+        expires_at: 1120,
+        device_id: "mob-1",
+        sig_p256_der_b64: "AAAA",
+      },
+    });
+    expect(ws.sent).toHaveLength(2);
+
+    ws.emitEvent({
+      type: "agent_lifecycle_resp",
+      resp: {
+        request_id: "life-1",
+        session_key: "sess-1",
+        action: "stop",
+        status: "applied",
+        presence: "exited",
+        fully_idle: true,
+        updated_at_ms: 1_800_000_000_000,
+      },
+    });
+    expect(lifecycleResps).toEqual(["life-1"]);
+    expect(client.getState().sessions.get("sess-1")?.presence).toBe("exited");
+    expect(client.getState().sessions.get("sess-1")?.fully_idle).toBe(true);
+
+    expect(() =>
+      client.sendAgentLifecycle({
+        request_id: "life-bad",
+        session_key: "sess-1",
+        action: "stop",
+        signed: {
+          host_id: "host-1",
+          session_key: "sess-1",
+          request_id: "life-bad",
+          action: "stop",
+          nonce: "n-bad",
+          issued_at: 1000,
+          expires_at: 1120,
+          device_id: "mob-1",
+          sig_p256_der_b64: "AAAA",
+          smuggled: true,
+        } as unknown as never,
+      }),
+    ).toThrow(/Forbidden field/);
+  });
 });

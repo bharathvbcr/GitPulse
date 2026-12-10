@@ -236,9 +236,17 @@ pub async fn cmd_get_file_content(
     repo_path: String,
     file_path: String,
     commit_id: Option<String>,
+    from_index: Option<bool>,
 ) -> Result<String, IpcError> {
-    off_thread(move || GitReader::get_file_content(&repo_path, &file_path, commit_id.as_deref()))
-        .await
+    off_thread(move || {
+        GitReader::get_file_content_with_options(
+            &repo_path,
+            &file_path,
+            commit_id.as_deref(),
+            from_index.unwrap_or(false),
+        )
+    })
+    .await
 }
 
 #[tauri::command(async)]

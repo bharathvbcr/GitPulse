@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { VIEW_TABS, type ViewTab } from "../repos/persist";
-import { REGISTERED_VIEWS, VIEW_REGISTRY, viewTabForMenuId } from "./viewRegistry";
+import { REGISTERED_VIEWS, RETIRED_SECTIONS, VIEW_REGISTRY, viewTabForMenuId } from "./viewRegistry";
 import { MANVI_FOCUS_LIST } from "../ui/manviFocus";
 import { SETTINGS_SECTIONS } from "../ui/settingsSections";
 
@@ -44,7 +44,7 @@ describe("viewRegistry", () => {
     // regression would read as "a card exists but nothing navigates to it":
     // every focus target must land on a live section or the Settings dialog.
     const work = VIEW_REGISTRY.work.sections?.map((section) => section.id) ?? [];
-    expect(work).toEqual(["overview", "remote", "tasks"]);
+    expect(work).toEqual(["overview", "remote"]);
     for (const target of MANVI_FOCUS_LIST) {
       const destination = target.destination;
       if (destination.kind === "view") {
@@ -74,5 +74,15 @@ describe("viewRegistry", () => {
       "history",
       "insights",
     ] satisfies ViewTab[]);
+  });
+
+  it("clarifies Mavi as Mavi (Repository Agents); Work -> Tasks is retired into the workspace Tasks tab", () => {
+    // Work -> Tasks was consolidated into the single workspace Tasks tab
+    // (repository/workspace scope toggle), so there is no per-repository
+    // section left to relabel; a saved selection lands on Overview.
+    expect(VIEW_REGISTRY.work.sections?.some((section) => section.id === "tasks")).toBe(false);
+    expect(RETIRED_SECTIONS.work?.tasks).toBe("overview");
+    expect(VIEW_REGISTRY.mavi.summary).toContain("Mavi (Repository Agents)");
+    expect(VIEW_REGISTRY.mavi.paletteCommand).toContain("Mavi (Repository Agents)");
   });
 });

@@ -1,6 +1,11 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "./virtualWindow";
+import {
+  clampScrollTop,
+  computeWindow,
+  ensureNonEmptyWindow,
+  VariableHeightIndex,
+} from "./virtualWindow";
 
 describe("computeWindow", () => {
   it("returns an empty window for an empty list", () => {
@@ -281,5 +286,57 @@ describe("every fixed-row list windows through this owner", () => {
       ).toBe(true);
       expect(fixed && variable, `${name} mixes both windowing owners`).toBe(false);
     }
+  });
+});
+
+describe("VariableHeightIndex", () => {
+  it("tracks measured row heights, cumulative offsets, and binary-search windowing", () => {
+    const idx = new VariableHeightIndex(10, 20);
+    expect(idx.totalHeight()).toBe(200);
+    expect(idx.offsetOf(0)).toBe(0);
+    expect(idx.offsetOf(5)).toBe(100);
+    expect(idx.findStartIndex(0)).toBe(0);
+    expect(idx.findStartIndex(55)).toBe(2);
+
+    // Expand row 1 from 20px to 60px (+40px) and row 3 from 20px to 80px (+60px).
+    expect(idx.setHeight(1, 60)).toBe(40);
+    expect(idx.setHeight(3, 80)).toBe(60);
+    expect(idx.totalHeight()).toBe(300);
+    expect(idx.offsetOf(0)).toBe(0);
+    expect(idx.offsetOf(1)).toBe(20);
+    expect(idx.offsetOf(2)).toBe(80);
+    expect(idx.offsetOf(3)).toBe(100);
+    expect(idx.offsetOf(4)).toBe(180);
+
+    // Jitter within 0.5px is ignored.
+    expect(idx.setHeight(1, 60.2)).toBe(0);
+
+    // Binary search finds the exact visible row across variable heights.
+    expect(idx.findStartIndex(19)).toBe(0);
+    expect(idx.findStartIndex(20)).toBe(1);
+    expect(idx.findStartIndex(79)).toBe(1);
+    expect(idx.findStartIndex(80)).toBe(2);
+    expect(idx.findStartIndex(150)).toBe(3);
+    expect(idx.findStartIndex(300)).toBe(10);
+
+    const win = idx.computeWindow(80, 100, 1);
+    // Visible rows at [80, 180) are rows 2 (80..100) and 3 (100..180); overscan 1 => [1, 5).
+    expect(win).toEqual({ start: 1, end: 5 });
+  });
+
+  it("handles degenerate inputs and clamps scrollTop safely", () => {
+    const empty = new VariableHeightIndex(0, 20);
+    expect(empty.totalHeight()).toBe(0);
+    expect(empty.computeWindow(0, 600, 5)).toEqual({ start: 0, end: 0 });
+    expect(empty.clampScrollTop(500, 600)).toBe(0);
+
+    const idx = new VariableHeightIndex(5, 20);
+    expect(idx.setHeight(-1, 40)).toBe(0);
+    expect(idx.setHeight(5, 40)).toBe(0);
+    expect(idx.setHeight(2, Number.NaN)).toBe(0);
+    expect(idx.setHeight(2, 0)).toBe(0);
+    expect(idx.clampScrollTop(Number.NaN, 50)).toBe(0);
+    expect(idx.clampScrollTop(500, 40)).toBe(60);
+    expect(idx.computeWindow(Number.NaN, 40, 2)).toEqual({ start: 0, end: 0 });
   });
 });

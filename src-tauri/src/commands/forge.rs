@@ -4,35 +4,26 @@ use super::*;
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
-pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
-    // `load_github_context` shells out to `gh` (up to 45s per call), so it
-    // must not occupy an async worker thread. A pool failure surfaces the
-    // same degraded context a missing CLI would.
-    off_thread(move || Ok::<_, String>(load_github_context(&repo_path)).map_err(CommandError::from))
-        .await
-        .map_err(|e| e.message)
-        .unwrap_or_else(|e| GitHubContext {
-            available: false,
-            cli_present: false,
-            host: String::new(),
-            owner: String::new(),
-            repo: String::new(),
-            html_url: String::new(),
-            pull_requests: Vec::new(),
-            prs_truncated: false,
-            prs_error: None,
-            workflow_runs: Vec::new(),
-            runs_error: None,
-            runs_truncated: false,
-            error: Some(e),
-            issues: Vec::new(),
-            issues_error: None,
-            issues_truncated: false,
-            releases: Vec::new(),
-            releases_error: None,
-            releases_truncated: false,
-            warnings: Vec::new(),
-        })
+pub async fn cmd_remote_context(
+    repo_path: String,
+    remote_name: Option<String>,
+) -> crate::github::forge::RemoteContext {
+    // Loading remote context may shell out to `gh` (GitHub) or perform bounded
+    // HTTPS calls (GitLab, Bitbucket, Gitea, Forgejo), so run off the async worker.
+    let persist_repo = repo_path.clone();
+    let ctx = off_thread(move || {
+        let registry = crate::github::forge::ForgeRegistry::new();
+        Ok::<_, String>(registry.load_remote_context(&repo_path, remote_name.as_deref()))
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| crate::github::forge::RemoteContext::unavailable(Some(e), Vec::new()));
+    // Cache a redacted copy for the offline `waylode-mcp` forge snapshot read.
+    if let Err(err) = crate::github::snapshot::persist_remote_context(&persist_repo, &ctx) {
+        log::debug!(target: "github", "forge snapshot persist skipped: {err}");
+    }
+    ctx
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
@@ -43,7 +34,8 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
 /// false` is what stops a failed poll from rendering as "no runs".
 #[tauri::command(async)]
 pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsReport {
-    off_thread(move || {
+    let persist_repo = repo_path.clone();
+    let report = off_thread(move || {
         Ok::<_, String>(load_workflow_runs_report(&repo_path)).map_err(CommandError::from)
     })
     .await
@@ -56,9 +48,98 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         repo: String::new(),
         runs: Vec::new(),
         truncated: false,
+        total_count: None,
+        has_more: false,
+        next_cursor: None,
         error: Some(e),
         went_red: Vec::new(),
+    });
+    if let Err(err) = crate::github::snapshot::persist_github_runs(&persist_repo, &report) {
+        log::debug!(target: "github", "forge runs snapshot persist skipped: {err}");
+    }
+    report
+}
+
+/// Fetch one page of open GitHub pull requests via GraphQL cursor pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_prs_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::PullRequestsPage, IpcError> {
+    off_thread(move || crate::github::load_prs_page(&repo_path, cursor.as_deref(), page_size)).await
+}
+
+/// Fetch one page of open GitHub issues via GraphQL cursor pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_issues_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::IssuesPage, IpcError> {
+    off_thread(move || crate::github::load_issues_page(&repo_path, cursor.as_deref(), page_size))
+        .await
+}
+
+/// Fetch one page of GitHub releases via GraphQL cursor pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_releases_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::ReleasesPage, IpcError> {
+    off_thread(move || crate::github::load_releases_page(&repo_path, cursor.as_deref(), page_size))
+        .await
+}
+
+/// Fetch one page of GitHub Actions workflows via REST pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_workflows_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::actions::WorkflowsPage, IpcError> {
+    off_thread(move || {
+        crate::github::actions::load_workflows_page(&repo_path, cursor.as_deref(), page_size)
     })
+    .await
+}
+
+/// Fetch one page of GitHub Actions workflow runs via REST pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_runs_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::WorkflowRunsPage, IpcError> {
+    off_thread(move || crate::github::load_runs_page(&repo_path, cursor.as_deref(), page_size))
+        .await
+}
+
+/// Fetch one page of open Dependabot alerts via REST cursor pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_dependabot_alerts_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::DependabotAlertsPage, IpcError> {
+    off_thread(move || {
+        crate::github::load_dependabot_alerts_page(&repo_path, cursor.as_deref(), page_size)
+    })
+    .await
+}
+
+/// Fetch one page of open GitHub code scanning alerts via REST pagination.
+#[tauri::command(async)]
+pub async fn cmd_github_code_scanning_alerts_page(
+    repo_path: String,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::CodeScanningAlertsPage, IpcError> {
+    off_thread(move || {
+        crate::github::load_code_scanning_alerts_page(&repo_path, cursor.as_deref(), page_size)
+    })
+    .await
 }
 
 /// Open Dependabot alerts for the Health view, via `gh api`. Like
@@ -131,12 +212,35 @@ pub async fn cmd_github_create_issue(
 pub async fn cmd_github_checkout_pr(
     repo_path: String,
     number: u64,
+    remote_name: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        // pr_checkout_argv refuses a fabricated number before discovery, so
+        if let Ok(named) =
+            crate::github::forge::resolve_forge_remote(&repo_path, remote_name.as_deref())
+        {
+            if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                let (fetch_argv, local_branch) =
+                    crate::github::forge::ForgeRegistry::non_github_checkout_fetch_argv(
+                        &named.remote_name,
+                        named.repo.kind,
+                        number,
+                    )?;
+                let fetch_refs: Vec<&str> = fetch_argv.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &fetch_refs)?;
+                let checkout_argv = ["git", "checkout", local_branch.as_str()];
+                let _ = guard(&repo_path, &checkout_argv)?;
+                let repo_dir = validate_repo(&repo_path)?;
+                let fetch_git_args: Vec<&str> = fetch_refs[1..].to_vec();
+                crate::engine::git_cli::git_text(&repo_dir, &fetch_git_args)?;
+                let output = crate::engine::git_cli::git_text(
+                    &repo_dir,
+                    &["checkout", local_branch.as_str()],
+                )?;
+                return Ok(Guarded { policy, output });
+            }
+        }
+        // GitHub path: pr_checkout_argv refuses a fabricated number before discovery, so
         // an invalid request never produces a judged-but-unexecutable line.
-        // One remote discovery feeds both the gate and the executor: the
-        // `--repo` the gate approved is exactly the one gh is pinned to.
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let argv_owned = pr_checkout_argv(&remote, number)?;
@@ -180,44 +284,279 @@ pub async fn cmd_github_open_pr_worktree(
     .await
 }
 
-/// One pull request in detail (`gh pr view`). Read-only and ungated, like the
-/// listings in [`cmd_github_context`].
+/// One pull request / merge request in detail. Read-only and ungated, like
+/// [`cmd_remote_context`], dispatched via [`crate::github::forge::ForgeRegistry`].
 #[tauri::command(async)]
 pub async fn cmd_github_pr_view(
     repo_path: String,
     number: u64,
+    remote_name: Option<String>,
 ) -> Result<crate::github::PullRequestDetail, IpcError> {
-    off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
+    off_thread(move || {
+        crate::github::forge::ForgeRegistry::new().view_pull_request(
+            &repo_path,
+            number,
+            remote_name.as_deref(),
+        )
+    })
+    .await
 }
 
 #[tauri::command(async)]
 pub async fn cmd_github_pr_diff(
     repo_path: String,
     number: u64,
+    remote_name: Option<String>,
 ) -> Result<crate::github::PullRequestDiff, IpcError> {
-    off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+    off_thread(move || {
+        crate::github::forge::ForgeRegistry::new().fetch_pull_request_diff(
+            &repo_path,
+            number,
+            remote_name.as_deref(),
+        )
+    })
+    .await
 }
 
-/// Creates, reviews or merges a pull request through gh. Each is published
-/// on GitHub, so the frontend confirms first. The argv is built once, judged,
-/// and that same argv is what runs.
+/// One page of changed files for a pull request via GitHub REST API. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_files(
+    repo_path: String,
+    number: u64,
+    page: u32,
+    per_page: u32,
+) -> Result<crate::github::PullRequestFilesPage, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_files(&repo_path, number, page, per_page))
+        .await
+}
+
+/// On-demand unified patch for a single pull request file when omitted from the paginated list.
+/// Read-only and ungated; bounded to `MAX_PR_FILE_PATCH_BYTES`.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_patch(
+    repo_path: String,
+    number: u64,
+    file_path: String,
+) -> Result<crate::github::PullRequestFilePatch, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_file_patch(&repo_path, number, &file_path))
+        .await
+}
+
+/// Pull request review threads (`gh api graphql`). Read-only and lazily loaded
+/// when the Files tab opens.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_threads(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestReviewThreads, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_review_threads(&repo_path, number)).await
+}
+
+/// Replies to, resolves, or unresolves an existing GitHub pull request review
+/// thread through `gh api graphql --input -`. Judged by the command gate first.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_thread_action(
+    repo_path: String,
+    action: crate::github::PrThreadAction,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let (argv, stdin_json) = crate::github::pr_thread_action_request(&remote, &action)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::run_pr_thread_action(&repo_path, &argv, &stdin_json)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Creates, reviews or merges a pull/merge request across any registered forge.
+/// Every mutation is judged by the command gate (`guard(&repo_path, &refs)`) before
+/// execution, and confirmed in the frontend first.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
     repo_path: String,
     action: crate::github::PrAction,
+    remote_name: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        if let Ok(named) =
+            crate::github::forge::resolve_forge_remote(&repo_path, remote_name.as_deref())
+        {
+            if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
+                let argv = crate::github::forge::ForgeRegistry::non_github_pr_action_gate_argv(
+                    &named.repo,
+                    &action,
+                )?;
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = crate::github::forge::ForgeRegistry::new()
+                    .execute_non_github_pr_action(&named.repo, &action)?;
+                return Ok(Guarded { policy, output });
+            }
+        }
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
         let head = match action {
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
         };
-        let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
+        let (argv, stdin_json) =
+            crate::github::pr_action_request(&remote, &action, head.as_deref())?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        let output = crate::github::run_pr_action_with_stdin(
+            &repo_path,
+            &argv,
+            stdin_json.as_deref().map(str::as_bytes),
+        )?;
         Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Forge-agnostic pull/merge request create and edit command routing across
+/// GitHub, GitLab, and Bitbucket via [`crate::github::forge::ForgeKind`].
+/// Every mutation passes through the harness command gate (`guard`) first.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_action(
+    repo_path: String,
+    repo: Option<crate::github::forge::ForgeRepoRef>,
+    action: crate::github::PrAction,
+    head_branch: Option<String>,
+) -> Result<Guarded<crate::github::forge::ForgePrActionResult>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            discover_forge_remote, forge_pr_action_argv, ForgeKind, ForgePrActionResult,
+            ForgeRegistry,
+        };
+        let target_repo = match repo {
+            Some(r) => r,
+            None => discover_forge_remote(&repo_path)?.ok_or_else(|| {
+                CommandError::plain(
+                    "No supported Git forge remote (GitHub, GitLab, or Bitbucket) configured",
+                )
+            })?,
+        };
+        let resolved_head = match &action {
+            crate::github::PrAction::Create { .. } => match head_branch {
+                Some(h) if !h.trim().is_empty() => Some(h),
+                _ => GitReader::current_branch(&repo_path)?,
+            },
+            _ => None,
+        };
+
+        match target_repo.kind {
+            ForgeKind::GitHub => {
+                let gh_remote = crate::github::GitHubRepoRef {
+                    host: target_repo.host.clone(),
+                    owner: target_repo.owner.clone(),
+                    name: target_repo.name.clone(),
+                };
+                let argv =
+                    crate::github::pr_action_argv(&gh_remote, &action, resolved_head.as_deref())?;
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = crate::github::run_pr_action(&repo_path, &argv)?;
+                let (parsed_number, parsed_url) = crate::github::parse_pr_url_and_number(&output);
+                let number = parsed_number.or(match &action {
+                    crate::github::PrAction::Edit { number, .. }
+                    | crate::github::PrAction::Review { number, .. }
+                    | crate::github::PrAction::Merge { number, .. } => Some(*number),
+                    crate::github::PrAction::Create { .. } => None,
+                });
+                let url = parsed_url
+                    .or_else(|| number.map(|n| format!("{}/pull/{n}", target_repo.html_url())));
+                Ok(Guarded {
+                    policy,
+                    output: ForgePrActionResult {
+                        number,
+                        url,
+                        output,
+                    },
+                })
+            }
+            ForgeKind::GitLab | ForgeKind::Bitbucket | ForgeKind::Gitea | ForgeKind::Forgejo => {
+                let argv = forge_pr_action_argv(&target_repo, &action, resolved_head.as_deref())?;
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let registry = ForgeRegistry::new();
+                let provider = registry.provider(target_repo.kind);
+                let output = match &action {
+                    crate::github::PrAction::Create {
+                        title,
+                        body,
+                        base,
+                        draft,
+                    } => {
+                        let head = resolved_head.as_deref().ok_or_else(|| {
+                            CommandError::plain(
+                                "A pull request is opened from a branch; HEAD is detached",
+                            )
+                        })?;
+                        provider.create_pull_request(
+                            &target_repo,
+                            head,
+                            base,
+                            title,
+                            body,
+                            *draft,
+                        )?
+                    }
+                    crate::github::PrAction::Edit { number, base, body } => provider
+                        .edit_pull_request(
+                            &target_repo,
+                            *number,
+                            base.as_deref(),
+                            body.as_deref(),
+                        )?,
+                    crate::github::PrAction::Review { .. }
+                    | crate::github::PrAction::Merge { .. } => {
+                        return Err(CommandError::plain(format!(
+                            "{} only supports create and edit through forge PR actions.",
+                            target_repo.kind.label()
+                        )));
+                    }
+                };
+                Ok(Guarded { policy, output })
+            }
+        }
+    })
+    .await
+}
+
+/// Reads the current description/body of a pull request or merge request across
+/// GitHub, GitLab, and Bitbucket so Pass 2 stack table updates preserve author text.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_body(
+    repo_path: String,
+    repo: Option<crate::github::forge::ForgeRepoRef>,
+    number: u64,
+) -> Result<String, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{discover_forge_remote, ForgeKind, ForgeRegistry};
+        if number == 0 {
+            return Err(CommandError::plain("Invalid pull request number"));
+        }
+        let target_repo = match repo {
+            Some(r) => r,
+            None => discover_forge_remote(&repo_path)?.ok_or_else(|| {
+                CommandError::plain(
+                    "No supported Git forge remote (GitHub, GitLab, or Bitbucket) configured",
+                )
+            })?,
+        };
+        match target_repo.kind {
+            ForgeKind::GitHub => {
+                crate::github::view_pull_request(&repo_path, number).map(|detail| detail.body)
+            }
+            ForgeKind::GitLab | ForgeKind::Bitbucket | ForgeKind::Gitea | ForgeKind::Forgejo => {
+                ForgeRegistry::new()
+                    .provider(target_repo.kind)
+                    .get_pull_request_body(&target_repo, number)
+            }
+        }
     })
     .await
 }

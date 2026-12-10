@@ -181,6 +181,16 @@
       <rect x="24" y={53 + row * 14} width={80 - row * 10} height="5" rx="2.5" fill="rgb(var(--c-text-muted))" fill-opacity="0.4" />
       <rect x="200" y={53 + row * 14} width="28" height="5" rx="2.5" fill="rgb(var(--c-text))" fill-opacity="0.3" />
     {/each}
+  {:else if view === "insights" && section === "host"}
+    <rect x="12" y="24" width="232" height="28" rx="6" fill="rgb(var(--c-surface))" />
+    <rect x="20" y="31" width="54" height="5" rx="2.5" fill="rgb(var(--c-text-muted))" fill-opacity="0.45" />
+    <rect x="20" y="40" width="140" height="5" rx="2.5" fill="rgb(var(--c-accent))" fill-opacity="0.55" />
+    <rect x="164" y="40" width="38" height="5" rx="2.5" fill="rgb(var(--c-warn))" fill-opacity="0.55" />
+    {#each [0, 1] as row (row)}
+      <rect x="12" y={58 + row * 16} width="232" height="12" rx="4" fill="rgb(var(--c-surface))" />
+      <circle cx="24" cy={64 + row * 16} r="3" fill={row === 0 ? "rgb(var(--c-ok))" : "rgb(var(--c-warn))"} />
+      <rect x="34" y={61 + row * 16} width={96 - row * 18} height="5" rx="2.5" fill="rgb(var(--c-text-muted))" fill-opacity="0.4" />
+    {/each}
   {:else}
     <rect x="12" y="26" width="56" height="28" rx="6" fill="rgb(var(--c-surface))" />
     <rect x="76" y="26" width="56" height="28" rx="6" fill="rgb(var(--c-surface))" />

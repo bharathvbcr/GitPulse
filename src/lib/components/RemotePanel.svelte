@@ -6,15 +6,15 @@
     openHours,
     summarizeVelocity,
   } from "../github/prVelocity";
-  import type { WorkflowsReport, GitHubContext } from "../github/types";
+  import type { WorkflowsReport, RemoteContext } from "../github/types";
   import { notePullRequests } from "../github/pullRequestReads";
 
 
 
-  // Survive the per-tab remount so revisiting the GitHub view renders the
+  // Survive the per-tab remount so revisiting the Remote view renders the
   // last-known context and workflow listing instantly; the fetches then
   // refresh them in place.
-  const ctxCache = createRepoPanelCache<GitHubContext>();
+  const ctxCache = createRepoPanelCache<RemoteContext>();
   const workflowsCache = createRepoPanelCache<WorkflowsReport>();
 </script>
 
@@ -28,7 +28,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
-  import { readGitHubContext } from "../ipc/githubContext";
+  import { invalidateRemoteContext, readRemoteContext } from "../ipc/githubContext";
   import {
     FolderGit2,
     GitPullRequest,
@@ -47,10 +47,12 @@
     Search,
     X,
     ChevronDown,
+    KeyRound,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import ForgeAccountsDrawer from "./forge/ForgeAccountsDrawer.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -65,7 +67,17 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    PullRequestsPage,
+    IssuesPage,
+    ReleasesPage,
+    WorkflowsPage,
+    WorkflowRunsPage,
   } from "../github/types";
+  import {
+    formatLoadedVsTotal,
+    formatLoadMoreLabel,
+    mergeUniqueByKey,
+  } from "../github/pagination";
   import {
     canCancelRun,
     canRerunRun,
@@ -114,34 +126,39 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    EMPTY_FORGE_CAPABILITIES,
+    forgeKindLabel,
+    forgePrNoun,
+    forgePrPrefix,
+    type ForgeCapabilities,
+    type ForgeKind,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
-  let discoveredForge = $state<ForgeRepoRef | null>(null);
+  let accountsDrawerOpen = $state(false);
+  let selectedRemote = $state<string | null>(null);
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
-  });
-  $effect(() => {
-    const repo = $currentRepoPath;
-    if (!repo) {
-      discoveredForge = null;
-      return;
-    }
-    void discoverForgeRemote(repo).then(
-      (ref) => {
-        if ($currentRepoPath === repo) discoveredForge = ref;
-      },
-      () => {},
-    );
   });
 
   const BACKGROUND_REFRESH_MS = 60_000;
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
 
-  let ctx = $state<GitHubContext | null>(null);
+  let ctx = $state<RemoteContext | null>(null);
+
+  const activeForge = $derived(ctx?.forge ?? null);
+  const activeForgeKind = $derived<ForgeKind>(activeForge?.kind ?? "git_hub");
+  const activeForgeLabel = $derived(forgeKindLabel(activeForgeKind));
+  const activePrNoun = $derived(forgePrNoun(activeForgeKind));
+  const activePrNounPlural = $derived(activeForgeKind === "git_lab" ? "Merge requests" : "Pull requests");
+  const activePrPrefix = $derived(forgePrPrefix(activeForgeKind));
+  const activeCapabilities = $derived<ForgeCapabilities>(ctx?.capabilities ?? EMPTY_FORGE_CAPABILITIES);
+  const availableRemotes = $derived(ctx?.available_remotes ?? []);
+  const isGitHubForge = $derived(activeForgeKind === "git_hub");
 
   /**
    * Runs from the live poll, superseding the ones the full context carried.
@@ -188,6 +205,16 @@
   let workflows = $state<WorkflowsReport | null>(null);
   let workflowsLoading = $state(false);
   let workflowsInflight: AsyncGuard | null = null;
+  let prsLoadingMore = $state(false);
+  let prsPageError = $state<string | null>(null);
+  let issuesLoadingMore = $state(false);
+  let issuesPageError = $state<string | null>(null);
+  let releasesLoadingMore = $state(false);
+  let releasesPageError = $state<string | null>(null);
+  let workflowsLoadingMore = $state(false);
+  let workflowsPageError = $state<string | null>(null);
+  let runsLoadingMore = $state(false);
+  let runsPageError = $state<string | null>(null);
   /** Ref a dispatched workflow runs at; prefilled from the current branch. */
   let dispatchRef = $state("");
   /** Selector of the one trigger in flight; non-null disables every action. */
@@ -274,6 +301,15 @@
   const runs = $derived(runsFromPoll ? (liveRuns?.runs ?? []) : (ctx?.workflow_runs ?? []));
   const runsTruncated = $derived(
     runsFromPoll ? (liveRuns?.truncated ?? false) : (ctx?.runs_truncated ?? false),
+  );
+  const runsTotalCount = $derived(
+    runsFromPoll ? (liveRuns?.total_count ?? null) : (ctx?.runs_total_count ?? null),
+  );
+  const runsHasMore = $derived(
+    runsFromPoll ? (liveRuns?.has_more ?? false) : (ctx?.runs_has_more ?? false),
+  );
+  const runsNextCursor = $derived(
+    runsFromPoll ? (liveRuns?.next_cursor ?? null) : (ctx?.runs_next_cursor ?? null),
   );
   /**
    * Whether the source the rows on screen actually came from ran.
@@ -424,7 +460,7 @@
    * about what to monitor.
    */
   $effect(() => {
-    const moving = anyInFlight(runTimelineRows(runs));
+    const moving = isGitHubForge && anyInFlight(runTimelineRows(runs));
     livePoll?.sync(moving);
   });
 
@@ -449,10 +485,14 @@
     prQuery = "";
   }
 
-  function emptyContext(error: string): GitHubContext {
+  function emptyContext(error: string): RemoteContext {
     return {
       available: false,
       cli_present: false,
+      forge: null,
+      remote_name: selectedRemote,
+      available_remotes: [],
+      capabilities: EMPTY_FORGE_CAPABILITIES,
       host: "",
       owner: "",
       repo: "",
@@ -463,6 +503,9 @@
       issues: [],
       issues_truncated: false,
       issues_error: null,
+      pipelines: [],
+      pipelines_truncated: false,
+      pipelines_error: null,
       workflow_runs: [],
       runs_error: null,
       runs_truncated: false,
@@ -475,26 +518,33 @@
   }
 
   /** `force` is every refresh a person or an action asked for; only the mount read may reuse a fresh one. */
-  async function loadFor(repo: string, force = true) {
+  async function loadFor(repo: string, force = true, remoteOverride?: string | null) {
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
     loading = true;
+    const remoteToLoad = remoteOverride !== undefined ? remoteOverride : selectedRemote;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force });
+      const next = await readRemoteContext<RemoteContext>(repo, {
+        force,
+        remoteName: remoteToLoad,
+      });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
       if (!guard.isLive()) return;
-      // gh reports a rate limit or an outage as a context carrying `error`. On
+      // A provider reports a rate limit or an outage as a context carrying `error`. On
       // a panel already showing a good read, that is a failed refresh, not the
       // new truth: the listings stay, the failure is said, and the stamp keeps
       // describing what is on screen. An error never overwrites the cache.
-      if (next.error && ctx && !ctx.error) {
+      if (next.error && ctx && !ctx.error && next.remote_name === ctx.remote_name) {
         reportRefreshFailure(next.error);
         return;
       }
       ctx = next;
+      if (next.remote_name) {
+        selectedRemote = next.remote_name;
+      }
       // The full context is the newer read, so the poll's older snapshot must
       // stop superseding it. Without this, a Refresh after a paused poll shows
       // fresh pull requests beside runs from whenever the poll last managed a
@@ -517,6 +567,18 @@
     }
   }
 
+  function handleSelectRemote(nextRemote: string) {
+    const repo = $repoStore.currentPath;
+    if (!repo || !nextRemote || nextRemote === selectedRemote) return;
+    selectedRemote = nextRemote;
+    expandedPr = null;
+    creatingPr = false;
+    actionNotice = null;
+    actionError = null;
+    resetPaginationState();
+    void loadFor(repo, true, nextRemote);
+  }
+
   /**
    * The once-a-minute read that keeps issues, pull requests and releases from
    * going stale while the pane stays open.
@@ -531,13 +593,16 @@
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
     quietRefreshing = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force: false });
+      const next = await readRemoteContext<RemoteContext>(repo, {
+        force: false,
+        remoteName: selectedRemote,
+      });
       // The glance's pull-request read is per repository, so it is recorded
       // even when the screen has moved on; a failed read is not recorded.
       notePullRequests(repo, next);
       if ($repoStore.currentPath !== repo || loading) return;
       if (next.error) {
-        backgroundError = `Couldn't refresh GitHub in the background. ${next.error}`;
+        backgroundError = `Couldn't refresh ${activeForgeLabel} in the background. ${next.error}`;
         return;
       }
       backgroundError = null;
@@ -548,7 +613,7 @@
       ctxCache.set(repo, next);
     } catch (err) {
       if ($repoStore.currentPath === repo) {
-        backgroundError = `Couldn't refresh GitHub in the background. ${formatError(err)}`;
+        backgroundError = `Couldn't refresh ${activeForgeLabel} in the background. ${formatError(err)}`;
       }
     } finally {
       quietRefreshing = false;
@@ -584,12 +649,209 @@
     }
   }
 
+  function resetPaginationState() {
+    prsLoadingMore = false;
+    prsPageError = null;
+    issuesLoadingMore = false;
+    issuesPageError = null;
+    releasesLoadingMore = false;
+    releasesPageError = null;
+    workflowsLoadingMore = false;
+    workflowsPageError = null;
+    runsLoadingMore = false;
+    runsPageError = null;
+  }
+
   async function loadAll() {
     const repo = $repoStore.currentPath;
     if (!repo) return;
     actionNotice = null;
     actionError = null;
+    resetPaginationState();
     await Promise.all([loadFor(repo), loadWorkflowsFor(repo)]);
+  }
+
+  async function loadMorePrs() {
+    const repo = $repoStore.currentPath;
+    const current = ctx;
+    if (!repo || !current || !current.prs_has_more || !current.prs_next_cursor || prsLoadingMore) {
+      return;
+    }
+    prsLoadingMore = true;
+    prsPageError = null;
+    try {
+      const page = await invoke<PullRequestsPage>("cmd_github_prs_page", {
+        repoPath: repo,
+        cursor: current.prs_next_cursor,
+        pageSize: 50,
+      });
+      if ($repoStore.currentPath !== repo || ctx !== current) return;
+      const merged = mergeUniqueByKey(current.pull_requests, page.items, (pr) => pr.number);
+      const next: RemoteContext = {
+        ...current,
+        pull_requests: merged,
+        prs_total_count: page.total_count ?? current.prs_total_count ?? null,
+        prs_has_more: page.has_more,
+        prs_truncated: page.has_more,
+        prs_next_cursor: page.next_cursor ?? null,
+      };
+      ctx = next;
+      ctxCache.set(repo, next);
+      if (page.warning) prsPageError = page.warning;
+    } catch (err) {
+      if ($repoStore.currentPath === repo) prsPageError = formatError(err);
+    } finally {
+      prsLoadingMore = false;
+    }
+  }
+
+  async function loadMoreIssues() {
+    const repo = $repoStore.currentPath;
+    const current = ctx;
+    if (!repo || !current || !current.issues_has_more || !current.issues_next_cursor || issuesLoadingMore) {
+      return;
+    }
+    issuesLoadingMore = true;
+    issuesPageError = null;
+    try {
+      const page = await invoke<IssuesPage>("cmd_github_issues_page", {
+        repoPath: repo,
+        cursor: current.issues_next_cursor,
+        pageSize: 50,
+      });
+      if ($repoStore.currentPath !== repo || ctx !== current) return;
+      const merged = mergeUniqueByKey(current.issues, page.items, (issue) => issue.number);
+      const next: RemoteContext = {
+        ...current,
+        issues: merged,
+        issues_total_count: page.total_count ?? current.issues_total_count ?? null,
+        issues_has_more: page.has_more,
+        issues_truncated: page.has_more,
+        issues_next_cursor: page.next_cursor ?? null,
+      };
+      ctx = next;
+      ctxCache.set(repo, next);
+      if (page.warning) issuesPageError = page.warning;
+    } catch (err) {
+      if ($repoStore.currentPath === repo) issuesPageError = formatError(err);
+    } finally {
+      issuesLoadingMore = false;
+    }
+  }
+
+  async function loadMoreReleases() {
+    const repo = $repoStore.currentPath;
+    const current = ctx;
+    if (!repo || !current || !current.releases_has_more || !current.releases_next_cursor || releasesLoadingMore) {
+      return;
+    }
+    releasesLoadingMore = true;
+    releasesPageError = null;
+    try {
+      const page = await invoke<ReleasesPage>("cmd_github_releases_page", {
+        repoPath: repo,
+        cursor: current.releases_next_cursor,
+        pageSize: 50,
+      });
+      if ($repoStore.currentPath !== repo || ctx !== current) return;
+      const merged = mergeUniqueByKey(current.releases, page.items, (r) => r.tag_name || r.name);
+      const next: RemoteContext = {
+        ...current,
+        releases: merged,
+        releases_total_count: page.total_count ?? current.releases_total_count ?? null,
+        releases_has_more: page.has_more,
+        releases_truncated: page.has_more,
+        releases_next_cursor: page.next_cursor ?? null,
+      };
+      ctx = next;
+      ctxCache.set(repo, next);
+      if (page.warning) releasesPageError = page.warning;
+    } catch (err) {
+      if ($repoStore.currentPath === repo) releasesPageError = formatError(err);
+    } finally {
+      releasesLoadingMore = false;
+    }
+  }
+
+  async function loadMoreWorkflows() {
+    const repo = $repoStore.currentPath;
+    const current = workflows;
+    if (!repo || !current || !current.has_more || !current.next_cursor || workflowsLoadingMore) {
+      return;
+    }
+    workflowsLoadingMore = true;
+    workflowsPageError = null;
+    try {
+      const page = await invoke<WorkflowsPage>("cmd_github_workflows_page", {
+        repoPath: repo,
+        cursor: current.next_cursor,
+        pageSize: 50,
+      });
+      if ($repoStore.currentPath !== repo || workflows !== current) return;
+      const merged = mergeUniqueByKey(current.workflows, page.items, (wf) => wf.id);
+      const next: WorkflowsReport = {
+        ...current,
+        workflows: merged,
+        total_count: page.total_count ?? current.total_count ?? null,
+        has_more: page.has_more,
+        truncated: page.has_more,
+        next_cursor: page.next_cursor ?? null,
+      };
+      workflows = next;
+      workflowsCache.set(repo, next);
+      if (page.warning) workflowsPageError = page.warning;
+    } catch (err) {
+      if ($repoStore.currentPath === repo) workflowsPageError = formatError(err);
+    } finally {
+      workflowsLoadingMore = false;
+    }
+  }
+
+  async function loadMoreRuns() {
+    const repo = $repoStore.currentPath;
+    const cursor = runsNextCursor;
+    if (!repo || !runsHasMore || !cursor || runsLoadingMore) {
+      return;
+    }
+    runsLoadingMore = true;
+    runsPageError = null;
+    try {
+      const page = await invoke<WorkflowRunsPage>("cmd_github_runs_page", {
+        repoPath: repo,
+        cursor,
+        pageSize: 20,
+      });
+      if ($repoStore.currentPath !== repo) return;
+      if (runsFromPoll && liveRuns) {
+        const merged = mergeUniqueByKey(liveRuns.runs, page.items, (run) => run.id);
+        liveRuns = {
+          ...liveRuns,
+          runs: merged,
+          total_count: page.total_count ?? liveRuns.total_count ?? null,
+          has_more: page.has_more,
+          truncated: page.has_more,
+          next_cursor: page.next_cursor ?? null,
+        };
+      }
+      if (ctx) {
+        const merged = mergeUniqueByKey(ctx.workflow_runs, page.items, (run) => run.id);
+        const next: RemoteContext = {
+          ...ctx,
+          workflow_runs: merged,
+          runs_total_count: page.total_count ?? ctx.runs_total_count ?? null,
+          runs_has_more: page.has_more,
+          runs_truncated: page.has_more,
+          runs_next_cursor: page.next_cursor ?? null,
+        };
+        ctx = next;
+        ctxCache.set(repo, next);
+      }
+      if (page.warning) runsPageError = page.warning;
+    } catch (err) {
+      if ($repoStore.currentPath === repo) runsPageError = formatError(err);
+    } finally {
+      runsLoadingMore = false;
+    }
   }
 
   /**
@@ -691,6 +953,7 @@
       actionNotice = null;
       actionError = null;
       backgroundError = null;
+      resetPaginationState();
       // Dispatch ref is repo-scoped: default to the checked-out branch.
       dispatchRef = branch ?? "";
       if (!repo) {
@@ -786,7 +1049,7 @@
     // spinner state; while any is running every button is disabled.
     checkingOut.add(number);
     try {
-      const result = await checkoutPullRequestInPlace(repo, number);
+      const result = await checkoutPullRequestInPlace(repo, number, selectedRemote);
       if ($repoStore.currentPath !== repo) return;
       await repoStore.refresh(repo);
       if ($repoStore.currentPath !== repo) return;
@@ -795,10 +1058,10 @@
       // still showed the selection. The backend applies every query term,
       // so the reload answers exactly what the scheduler keys on.
       await graphStore.loadGraph(repo, $filterStore.searchQuery, $filterStore.selectedBranch);
-      actionNotice = withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy);
+      actionNotice = withVerdict(result.output || `Checked out ${activePrNoun.toLowerCase()} ${activePrPrefix}${number} in place.`, result.policy);
     } catch (err: unknown) {
       if ($repoStore.currentPath === repo) {
-        repoStore.setError(describeFailureText({ verb: "check out", object: `pull request #${number}` }, err));
+        repoStore.setError(describeFailureText({ verb: "check out", object: `${activePrNoun.toLowerCase()} ${activePrPrefix}${number}` }, err));
       }
     } finally {
       // Clear only this id unconditionally: this component remounts per repo
@@ -942,13 +1205,42 @@
 <div class="flex-1 flex flex-col bg-background h-full text-xs font-sans">
   <PageHeader title="Remote">
     {#snippet meta()}
-      {#if ctx?.owner}
+      {#if availableRemotes.length > 1}
+        <label class="inline-flex items-center gap-1.5" data-testid="remote-forge-switcher">
+          <span class="h-1.5 w-1.5 rounded-full bg-ok shrink-0" aria-hidden="true"></span>
+          <select
+            class="gp-select text-meta font-mono text-textPrimary"
+            aria-label="Switch Git forge remote"
+            value={selectedRemote ?? availableRemotes[0]?.remote_name ?? ""}
+            onchange={(e) => handleSelectRemote((e.currentTarget as HTMLSelectElement).value)}
+          >
+            {#each availableRemotes as item (item.remote_name)}
+              <option value={item.remote_name}>
+                {forgeKindLabel(item.repo.kind)} · {item.repo.host}/{item.repo.full_path} ({item.remote_name})
+              </option>
+            {/each}
+          </select>
+        </label>
+      {:else if activeForge}
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-full border border-edge bg-surface px-2.5 py-0.5 text-meta font-mono text-textPrimary hover:border-accent/65 truncate"
+          onclick={() => ctx?.html_url && openExternal(ctx.html_url)}
+          title="Open {activeForge.full_path} on {activeForgeLabel}"
+          data-testid="remote-forge-pill"
+        >
+          <span class="h-1.5 w-1.5 rounded-full bg-ok shrink-0" aria-hidden="true"></span>
+          <span class="font-sans font-medium">{activeForgeLabel}</span>
+          <span class="text-textMuted">·</span>
+          <span class="truncate text-textMuted">{activeForge.host}/{activeForge.full_path}</span>
+        </button>
+      {:else if ctx?.owner}
         {#if ctx.html_url}
           <button
             type="button"
             class="text-meta text-textMuted font-mono truncate hover:text-accent"
             onclick={() => ctx && openExternal(ctx.html_url)}
-            title="Open {ctx.owner}/{ctx.repo} on GitHub"
+            title="Open {ctx.owner}/{ctx.repo} on {activeForgeLabel}"
           >
             {ctx.owner}/{ctx.repo}
           </button>
@@ -966,20 +1258,32 @@
       {/if}
     {/snippet}
     {#snippet actions()}
-      {#if prCreateUrl}
+      {#if prCreateUrl && isGitHubForge}
         <button
           type="button"
           class="gp-btn"
           onclick={() => prCreateUrl && openExternal(prCreateUrl)}
-          title="Open GitHub's new-pull-request form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
+          title="Open {activeForgeLabel}'s new-{activePrNoun.toLowerCase()} form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
         >
           <span class="inline-flex items-center gap-1.5">
             <Plus size={13} />
-            New pull request
+            New {activePrNoun.toLowerCase()}
+          </span>
+        </button>
+      {:else if ctx?.html_url}
+        <button
+          type="button"
+          class="gp-btn"
+          onclick={() => ctx && openExternal(ctx.html_url)}
+          title="Open {activeForgeLabel} in browser"
+        >
+          <span class="inline-flex items-center gap-1.5">
+            <ExternalLink size={13} />
+            Open on {activeForgeLabel}
           </span>
         </button>
       {/if}
-      {#if ctx?.html_url}
+      {#if ctx?.html_url && isGitHubForge}
         <button type="button" class="gp-btn" onclick={() => ctx && openExternal(`${ctx.html_url}/actions`)}>
           Actions
         </button>
@@ -993,10 +1297,23 @@
       <button
         type="button"
         class="gp-btn"
+        data-active={accountsDrawerOpen ? "true" : "false"}
+        aria-expanded={accountsDrawerOpen}
+        onclick={() => (accountsDrawerOpen = !accountsDrawerOpen)}
+        data-testid="remote-accounts-drawer-btn"
+      >
+        <span class="inline-flex items-center gap-1.5">
+          <KeyRound size={13} />
+          Accounts &amp; Forges
+        </span>
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
         onclick={() => (forgeModalOpen = true)}
         data-testid="remote-forge-modal-btn"
       >
-        <span>Forge &amp; Trackers</span>
+        <span>Trackers</span>
       </button>
       <!-- Busy whenever a read is out, not only on the first one: a refresh over
            data already on screen shows nothing else changing, so without this the
@@ -1014,21 +1331,8 @@
     {/snippet}
   </PageHeader>
   <PageBody>
-  {#if discoveredForge && discoveredForge.kind !== "git_hub"}
-    <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
-      <span class="text-meta">
-        Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
-      </span>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        onclick={() => (forgeModalOpen = true)}
-      >
-        Open {forgeKindLabel(discoveredForge.kind)} MRs
-      </button>
-    </div>
-  {/if}
+  <div class="flex flex-col @4xl:flex-row gap-5 items-start">
+  <div class="min-w-0 flex-1 space-y-5 w-full">
   <!-- The local pipeline's own result. It used to be a full-width banner at
        the top of the page that pushed every listing down and could not be put
        away; it is a card the reader folds up or dismisses when done with it. -->
@@ -1132,7 +1436,7 @@
        with gh missing, signed out or rate limited. -->
   <OutgoingCommitReview />
 
-  {#if (loading && !ctx) || (workflowsLoading && !workflows)}
+  {#if (loading && !ctx) || (isGitHubForge && workflowsLoading && !workflows)}
     <div class="space-y-4">
       <Skeleton variant="card" count={2} />
       <div class="space-y-2 pt-2">
@@ -1150,7 +1454,10 @@
           </div>
         {/if}
       </div>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadAll} disabled={loading || workflowsLoading}>Try again</button>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button type="button" class="gp-btn" data-size="sm" onclick={() => (accountsDrawerOpen = true)}>Accounts &amp; Forges</button>
+        <button type="button" class="gp-btn" data-size="sm" onclick={loadAll} disabled={loading || workflowsLoading}>Try again</button>
+      </div>
     </div>
   {:else if ctx}
     <!-- The snippet below runs after the branch is left behind in the type
@@ -1185,20 +1492,29 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open {activePrNounPlural.toLowerCase()}</h3>
+              {#if ctx.pull_requests.length > 0 || (ctx.prs_total_count ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="github-prs-count">
+                  {formatLoadedVsTotal(ctx.pull_requests.length, ctx.prs_total_count, Boolean(ctx.prs_has_more || ctx.prs_truncated))}
+                </span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
                   {visiblePrs.length} of {ctx.pull_requests.length}
                 </span>
               {/if}
-              <button
-                type="button"
-                class="gp-btn flex items-center gap-1"
-                data-size="sm"
-                aria-expanded={creatingPr}
-                onclick={() => (creatingPr = !creatingPr)}
-              ><Plus size={12} /> New pull request</button>
+              {#if isGitHubForge}
+                <button
+                  type="button"
+                  class="gp-btn flex items-center gap-1"
+                  data-size="sm"
+                  aria-expanded={creatingPr}
+                  onclick={() => (creatingPr = !creatingPr)}
+                ><Plus size={12} /> New {activePrNoun.toLowerCase()}</button>
+              {/if}
             </div>
           </div>
           {#if creatingPr && $repoStore.currentPath}
@@ -1296,7 +1612,7 @@
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
                         <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <span class="truncate">#{pr.number} {pr.title}</span>
+                        <span class="truncate">{activePrPrefix}{pr.number} {pr.title}</span>
                         <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
@@ -1328,32 +1644,36 @@
                       >
                         {#if expandedPr === pr.number}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
                       </button>
-                      <button
-                        type="button"
-                        onclick={() => void openPrWorktree(pr.number)}
-                        disabled={prActionsLocked}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={openingWorktree.has(pr.number) ? "Opening worktree…" : "Open in new worktree"}
-                        aria-label={openingWorktree.has(pr.number) ? `Opening pull request #${pr.number} in a worktree` : `Open pull request #${pr.number} in a new worktree`}
-                      >
-                        <FolderGit2 size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        onclick={() => void checkoutPr(pr.number)}
-                        disabled={prActionsLocked}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={checkingOut.has(pr.number) ? "Checking out…" : "Checkout in place"}
-                        aria-label={checkingOut.has(pr.number) ? `Checking out PR #${pr.number}` : `Checkout pull request #${pr.number} in place`}
-                      >
-                        <GitBranch size={14} />
-                      </button>
+                      {#if isGitHubForge}
+                        <button
+                          type="button"
+                          onclick={() => void openPrWorktree(pr.number)}
+                          disabled={prActionsLocked}
+                          class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={openingWorktree.has(pr.number) ? "Opening worktree…" : "Open in new worktree"}
+                          aria-label={openingWorktree.has(pr.number) ? `Opening ${activePrNoun.toLowerCase()} ${activePrPrefix}${pr.number} in a worktree` : `Open ${activePrNoun.toLowerCase()} ${activePrPrefix}${pr.number} in a new worktree`}
+                        >
+                          <FolderGit2 size={14} />
+                        </button>
+                      {/if}
+                      {#if activeCapabilities.checkout}
+                        <button
+                          type="button"
+                          onclick={() => void checkoutPr(pr.number)}
+                          disabled={prActionsLocked}
+                          class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={checkingOut.has(pr.number) ? "Checking out…" : "Checkout in place"}
+                          aria-label={checkingOut.has(pr.number) ? `Checking out ${activePrPrefix}${pr.number}` : `Checkout ${activePrNoun.toLowerCase()} ${activePrPrefix}${pr.number} in place`}
+                        >
+                          <GitBranch size={14} />
+                        </button>
+                      {/if}
                       <button
                         type="button"
                         onclick={() => openExternal(pr.url)}
                         class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
+                        title="Open on {activeForgeLabel}"
+                        aria-label={`Open ${activePrPrefix}${pr.number} on ${activeForgeLabel}`}
                       >
                         <ExternalLink size={14} />
                       </button>
@@ -1364,6 +1684,9 @@
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      forgeKind={activeForgeKind}
+                      capabilities={activeCapabilities}
+                      remoteName={selectedRemote}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
@@ -1375,7 +1698,34 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
+            {#if prsPageError}
+              <div role="status" class="gp-notice mt-2" data-tone="warn" data-testid="github-prs-page-error">
+                <div class="min-w-0 flex-1">{prsPageError}</div>
+                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadAll()}>
+                  Refresh from page 1
+                </button>
+              </div>
+            {/if}
+            {#if ctx.prs_has_more && ctx.prs_next_cursor}
+              <div class="mt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  disabled={prsLoadingMore}
+                  onclick={() => void loadMorePrs()}
+                  data-testid="github-prs-load-more"
+                >
+                  {#if prsLoadingMore}
+                    <LoaderCircle size={12} class="animate-spin" />
+                    <span>Loading more pull requests…</span>
+                  {:else}
+                    <span>{formatLoadMoreLabel(ctx.pull_requests.length, ctx.prs_total_count, 50)}</span>
+                  {/if}
+                </button>
+              </div>
+            {:else if ctx.prs_truncated}
               <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
             {/if}
           {/if}
@@ -1383,7 +1733,14 @@
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              {#if ctx.issues.length > 0 || (ctx.issues_total_count ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="github-issues-count">
+                  {formatLoadedVsTotal(ctx.issues.length, ctx.issues_total_count, Boolean(ctx.issues_has_more || ctx.issues_truncated))}
+                </span>
+              {/if}
+            </div>
             {#if ctx.issues.length > 3}
               <label class="relative w-48">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
@@ -1450,7 +1807,34 @@
               {/each}
             </div>
           {/if}
-          {#if c.issues_truncated}
+          {#if issuesPageError}
+            <div role="status" class="gp-notice mt-2" data-tone="warn" data-testid="github-issues-page-error">
+              <div class="min-w-0 flex-1">{issuesPageError}</div>
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadAll()}>
+                Refresh from page 1
+              </button>
+            </div>
+          {/if}
+          {#if c.issues_has_more && c.issues_next_cursor}
+            <div class="mt-2 flex items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                disabled={issuesLoadingMore}
+                onclick={() => void loadMoreIssues()}
+                data-testid="github-issues-load-more"
+              >
+                {#if issuesLoadingMore}
+                  <LoaderCircle size={12} class="animate-spin" />
+                  <span>Loading more issues…</span>
+                {:else}
+                  <span>{formatLoadMoreLabel(c.issues.length, c.issues_total_count, 50)}</span>
+                {/if}
+              </button>
+            </div>
+          {:else if c.issues_truncated}
             <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
           {/if}
             {/snippet}
@@ -1462,7 +1846,14 @@
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
         <section>
-          <h3 class="gp-label mb-2">Workflows</h3>
+          <div class="flex items-center gap-2 mb-2">
+            <h3 class="gp-label">Workflows</h3>
+            {#if workflows && (workflows.workflows.length > 0 || (workflows.total_count ?? 0) > 0)}
+              <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="github-workflows-count">
+                {formatLoadedVsTotal(workflows.workflows.length, workflows.total_count, Boolean(workflows.has_more || workflows.truncated))}
+              </span>
+            {/if}
+          </div>
           {#if workflows?.error}
             <div class="gp-notice" data-tone="unknown" role="status">
               Workflow listing unavailable: {workflows.error}
@@ -1527,7 +1918,34 @@
               noun="workflows"
               bind:expanded={workflowsExpanded}
             />
-            {#if workflows.truncated}
+            {#if workflowsPageError}
+              <div role="status" class="gp-notice mt-2" data-tone="warn" data-testid="github-workflows-page-error">
+                <div class="min-w-0 flex-1">{workflowsPageError}</div>
+                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadAll()}>
+                  Refresh from page 1
+                </button>
+              </div>
+            {/if}
+            {#if workflows.has_more && workflows.next_cursor}
+              <div class="mt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  disabled={workflowsLoadingMore}
+                  onclick={() => void loadMoreWorkflows()}
+                  data-testid="github-workflows-load-more"
+                >
+                  {#if workflowsLoadingMore}
+                    <LoaderCircle size={12} class="animate-spin" />
+                    <span>Loading more workflows…</span>
+                  {:else}
+                    <span>{formatLoadMoreLabel(workflows.workflows.length, workflows.total_count, 50)}</span>
+                  {/if}
+                </button>
+              </div>
+            {:else if workflows.truncated}
               <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
             {/if}
           {/if}
@@ -1550,7 +1968,14 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Workflow runs</h3>
+              {#if runs.length > 0 || (runsTotalCount ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="github-runs-count">
+                  {formatLoadedVsTotal(runs.length, runsTotalCount, Boolean(runsHasMore || runsTruncated))}
+                </span>
+              {/if}
+            </div>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1695,7 +2120,34 @@
               bind:expanded={runsExpanded}
             />
           {/if}
-          {#if runsTruncated}
+          {#if runsPageError}
+            <div role="status" class="gp-notice mt-2" data-tone="warn" data-testid="github-runs-page-error">
+              <div class="min-w-0 flex-1">{runsPageError}</div>
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadAll()}>
+                Refresh from page 1
+              </button>
+            </div>
+          {/if}
+          {#if runsHasMore && runsNextCursor}
+            <div class="mt-2 flex items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                disabled={runsLoadingMore}
+                onclick={() => void loadMoreRuns()}
+                data-testid="github-runs-load-more"
+              >
+                {#if runsLoadingMore}
+                  <LoaderCircle size={12} class="animate-spin" />
+                  <span>Loading more runs…</span>
+                {:else}
+                  <span>{formatLoadMoreLabel(runs.length, runsTotalCount, 20)}</span>
+                {/if}
+              </button>
+            </div>
+          {:else if runsTruncated}
             <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
           {/if}
         </section>
@@ -1704,8 +2156,10 @@
           <div class="flex items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
-              {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+              {#if (ctx.releases?.length ?? 0) > 0 || (ctx.releases_total_count ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="github-releases-count">
+                  {formatLoadedVsTotal(ctx.releases.length, ctx.releases_total_count, Boolean(ctx.releases_has_more || ctx.releases_truncated))}
+                </span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1778,7 +2232,34 @@
                 </div>
               {/each}
             </div>
-            {#if ctx.releases_truncated}
+            {#if releasesPageError}
+              <div role="status" class="gp-notice mt-2" data-tone="warn" data-testid="github-releases-page-error">
+                <div class="min-w-0 flex-1">{releasesPageError}</div>
+                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadAll()}>
+                  Refresh from page 1
+                </button>
+              </div>
+            {/if}
+            {#if ctx.releases_has_more && ctx.releases_next_cursor}
+              <div class="mt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  disabled={releasesLoadingMore}
+                  onclick={() => void loadMoreReleases()}
+                  data-testid="github-releases-load-more"
+                >
+                  {#if releasesLoadingMore}
+                    <LoaderCircle size={12} class="animate-spin" />
+                    <span>Loading more releases…</span>
+                  {:else}
+                    <span>{formatLoadMoreLabel(ctx.releases.length, ctx.releases_total_count, 50)}</span>
+                  {/if}
+                </button>
+              </div>
+            {:else if ctx.releases_truncated}
               <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
             {/if}
           {/if}
@@ -1791,14 +2272,23 @@
       </div>
     </div>
   {/if}
+  </div>
+  <ForgeAccountsDrawer
+    open={accountsDrawerOpen}
+    onClose={() => (accountsDrawerOpen = false)}
+    onChanged={() => {
+      invalidateRemoteContext($currentRepoPath ?? undefined);
+      void loadAll();
+    }}
+  />
+  </div>
   </PageBody>
   {#if forgeModalMounted}
     <LazyMount
       load={loadForgeImportModal}
-      name="Forge & Trackers"
+      name="Issue Trackers"
       props={{
         isOpen: forgeModalOpen,
-        initialTab: "forge",
         onClose: () => (forgeModalOpen = false),
       }}
     />

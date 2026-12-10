@@ -216,6 +216,7 @@
           case "cmd_codeintel_dead_symbols": return knobs.dead ? knobs.dead() : deadSymbols();
           case "cmd_codeintel_status": return codeintelStatus();
           case "cmd_scan_secrets": return knobs.secrets ? knobs.secrets() : secretsReport();
+          case "cmd_terminal_incidents": return [];
           // The host-load card reads its own status. Unset, it is unimplemented
           // exactly as before, so no other check reads a verdict it moved; the
           // host-load checks set `knobs.hostLoad` to a typed status fixture.
@@ -290,12 +291,27 @@
         while (!test() && Date.now() < end) await wait(40);
         if (!test()) throw new Error("Fixture condition timed out");
       };
-      const button = name => [...root.querySelectorAll("button")]
+      const button = name => [...root.querySelectorAll("button"), ...(document.querySelector("[data-health-fix-popover-panel]")?.querySelectorAll("button") ?? [])]
         .find(node => (node.getAttribute("aria-label") || node.textContent.trim()).includes(name));
       const section = id => root.querySelector(`[data-health-section="${id}"]`);
       const scroller = () => root.querySelector("[data-page-body]");
       const header = () => root.querySelector(".gp-header");
-      const agentBar = () => root.querySelector('[aria-label="Send a health task to a coding agent"]');
+      const fixTrigger = () => root.querySelector("[data-health-fix-trigger]");
+      const fixPopover = () => document.querySelector("[data-health-fix-popover-panel]");
+      const agentBar = () => fixPopover()?.querySelector('[aria-label="Send a health task to a coding agent"]') ?? null;
+      const openFixPopover = async () => {
+        if (!fixPopover()) {
+          fixTrigger().click();
+          await until(() => !!fixPopover());
+        }
+        return fixPopover();
+      };
+      const closeFixPopover = async () => {
+        if (fixPopover()) {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await until(() => !fixPopover());
+        }
+      };
       const rescan = async next => {
         mode = next;
         button("Scan local").click();
@@ -353,9 +369,105 @@
             return tops.every((top, i) => i === 0 || top >= tops[i - 1]);
           });
 
+          // ---- Collapsible sections and domain filter bar -------------------
+          check("Working-tree secrets starts collapsed as a single-line row", () => {
+            const node = section("secrets");
+            const toggle = node?.querySelector("h3 button[aria-expanded]");
+            return node?.dataset.collapsed === "true"
+              && toggle?.getAttribute("aria-expanded") === "false"
+              && node.getBoundingClientRect().height < 60;
+          });
+          // Terminal incidents and host load live in Insights → Host (#239), not here.
+          check("Packages starts collapsed as a single-line row", () => {
+            const node = section("packages");
+            const toggle = node?.querySelector("h3 button[aria-expanded]");
+            return node?.dataset.collapsed === "true"
+              && toggle?.getAttribute("aria-expanded") === "false"
+              && node.getBoundingClientRect().height < 60;
+          });
+          {
+            const toggle = section("secrets").querySelector("h3 button[aria-expanded]");
+            const collapsedHeight = section("secrets").getBoundingClientRect().height;
+            toggle.click();
+            await tick();
+            const expandedHeight = section("secrets").getBoundingClientRect().height;
+            check("clicking a collapsed section header toggles it open and updates aria-expanded", () =>
+              toggle.getAttribute("aria-expanded") === "true"
+                && section("secrets").dataset.collapsed !== "true"
+                && expandedHeight > collapsedHeight + 20);
+            toggle.click();
+            await tick();
+            check("clicking an expanded section header collapses it again", () =>
+              toggle.getAttribute("aria-expanded") === "false"
+                && section("secrets").dataset.collapsed === "true");
+          }
+          {
+            const filterBtn = id => root.querySelector(`[data-health-domain-filter="${id}"]`);
+            const collapseToggle = () => root.querySelector("[data-health-collapse-toggle]");
+            filterBtn("dependencies").click();
+            await tick();
+            check("selecting a domain filter shows only matching sections while keeping summary visible", () =>
+              !!section("summary")
+                && !!section("packages")
+                && !!section("outdated")
+                && !section("vulnerabilities")
+                && !section("secrets")
+                && !section("dead-code")
+                && section("packages").querySelector("h3 button[aria-expanded]")?.getAttribute("aria-expanded") === "true");
+            // Clicking a facet chip for a filtered-out & collapsed section clears
+            // the conflicting filter, expands the target, and moves keyboard focus.
+            const secretsChip = [...root.querySelectorAll('[aria-label="Health summary by area"] button')]
+              .find(node => has(node, "Secrets"));
+            secretsChip.click();
+            await tick();
+            await wait(80);
+            check("clicking a facet chip clears an excluding filter, expands a collapsed target, and focuses it", () =>
+              filterBtn("all").getAttribute("aria-pressed") === "true"
+                && !!section("secrets")
+                && section("secrets").querySelector("h3 button[aria-expanded]")?.getAttribute("aria-expanded") === "true"
+                && document.activeElement === section("secrets"));
+            // Collapse clear restores clear sections; Expand all opens them.
+            collapseToggle().click();
+            await tick();
+            check("Expand all expands every collapsed section", () =>
+              section("packages").querySelector("h3 button[aria-expanded]")?.getAttribute("aria-expanded") === "true"
+                && has(collapseToggle(), "Collapse clear"));
+            collapseToggle().click();
+            await tick();
+            check("Collapse clear collapses clear sections again", () =>
+              section("secrets").dataset.collapsed === "true"
+                && section("packages").dataset.collapsed === "true"
+                && has(collapseToggle(), "Expand all"));
+            scroller().scrollTop = 0;
+            await tick();
+          }
+
           // ---- The header stopped clipping its own summary -------------------
           check("the header does not clip its contents", () =>
             header().scrollWidth <= header().clientWidth + 1);
+          check("the header renders a single 32px row with Scan local, icon Copy report, and one primary Fix button", () => {
+            // The Insights tools overflow (#424) is the header's only other control.
+            const buttons = [...header().querySelectorAll("button")]
+              .filter(b => !b.hasAttribute("data-insights-tools-trigger"));
+            const labels = buttons.map(b => (b.getAttribute("aria-label") || b.textContent).replace(/\s+/g, " ").trim());
+            const primaries = buttons.filter(b => b.getAttribute("data-variant") === "primary");
+            return header().getBoundingClientRect().height <= 36
+              && buttons.length === 3
+              && labels[0] === "Scan local"
+              && labels[1] === "Copy report"
+              && buttons[1].textContent.trim() === ""
+              && labels[2] === "Fix"
+              && primaries.length === 1
+              && primaries[0] === fixTrigger()
+              && !has(header(), "Check GitHub alerts")
+              && !has(header(), "Fix with Manvi");
+          });
+          check("zero competing primary buttons appear above the fold", () => {
+            const fold = scroller().getBoundingClientRect().bottom;
+            const visiblePrimaries = [...root.querySelectorAll('button[data-variant="primary"]')]
+              .filter(b => b.getBoundingClientRect().height > 0 && b.getBoundingClientRect().top < fold);
+            return visiblePrimaries.length === 1 && visiblePrimaries[0] === fixTrigger();
+          });
           check("the header carries a non-empty verdict", () =>
             has(header(), "action needed") || has(header(), "review"));
           // The card owns the sentence; the header owns the tone word. Printing
@@ -368,7 +480,14 @@
             !has(header(), "node 22") && has(section("packages"), "node 22"));
 
           // ---- The permission wall became a disclosure ----------------------
+          const githubStrip = root.querySelector("[data-health-github-strip]");
           const disclosure = root.querySelector("[data-health-github-freshness]");
+          check("Check GitHub alerts and the freshness disclosure sit directly above GitHub Dependabot", () =>
+            !!githubStrip
+              && !header().contains(githubStrip)
+              && githubStrip.contains(disclosure)
+              && githubStrip.contains(button("Check GitHub alerts"))
+              && githubStrip.getBoundingClientRect().bottom <= section("dependabot").getBoundingClientRect().top + 1);
           check("the permission note is collapsed by default", () => !disclosure.open);
           // The defect was column height, so height is what is measured — not
           // whether a node exists. Four lines of prose at this type size is
@@ -396,28 +515,46 @@
           check("the page does not scroll sideways", () =>
             scroller().scrollWidth <= scroller().clientWidth + 1);
 
-          // ---- Coding-agent prompt bar --------------------------------------
+          // ---- Secondary sections collapsed by default & scope badges --------
+          check("secondary sections start collapsed while security findings stay expanded", () => {
+            // A clear Working-tree secrets section collapses (#730); findings stay open.
+            const expanded = ["summary", "vulnerabilities"];
+            const collapsed = ["issues", "outdated", "packages", "code-graph", "dead-code"];
+            return expanded.every(id => !section(id).hasAttribute("data-collapsed"))
+              && collapsed.every(id => section(id).getAttribute("data-collapsed") === "true");
+          });
+
+          // ---- Anchored Fix popover -----------------------------------------
           // Controls only. Run is not clicked: this page mounts HealthPanel
           // without the terminal dock, so a launch would wait out its timeout.
-          check("the agent prompt bar renders below the header, not inside it", () => {
-            const bar = agentBar();
-            return !!bar && !header().contains(bar)
-              && bar.getBoundingClientRect().top >= header().getBoundingClientRect().bottom - 1;
+          check("no persistent agent bar renders before Fix is opened", () =>
+            !agentBar() && !fixPopover());
+          const pop = await openFixPopover();
+          check("opening Fix anchors the popover inside the viewport without clipping", () => {
+            const rect = pop.getBoundingClientRect();
+            return rect.left >= 0 && rect.top >= 0
+              && rect.right <= window.innerWidth + 1
+              && rect.bottom <= window.innerHeight + 1
+              && pop.scrollWidth <= pop.clientWidth + 1;
           });
-          check("the agent select offers every coding agent", () =>
-            [...agentBar().querySelector('select[aria-label="Health coding agent"]').options]
-              .map(option => option.value).join(",") === "claude,codex,grok,agy");
-          check("the task select offers the four health actions", () =>
-            [...agentBar().querySelector('select[aria-label="Health agent task"]').options]
-              .map(option => option.textContent.trim()).join(",")
-              === "Fix dependencies,Improve coverage,Fix secrets,Optimize storage");
-          check("the bar has Run, Copy and Preview, and Fix with Manvi stays in the header", () =>
-            !!agentBar().querySelector('button[aria-label^="Run "]')
+          check("the Fix popover offers Generate Manvi plan and every coding agent control", () =>
+            has(pop, "Generate Manvi plan")
+              && [...agentBar().querySelector('select[aria-label="Health coding agent"]').options]
+                .map(option => option.value).join(",") === "claude,codex,grok,agy"
+              && [...agentBar().querySelector('select[aria-label="Health agent task"]').options]
+                .map(option => option.textContent.trim()).join(",")
+                === "Fix dependencies,Improve coverage,Fix secrets,Optimize storage"
+              && !!agentBar().querySelector('button[aria-label^="Run "]')
               && !!agentBar().querySelector('button[aria-label="Copy prompt for health agent"]')
-              && !!agentBar().querySelector('button[aria-expanded]')
-              && has(header(), "Fix with Manvi"));
-          check("the agent bar does not clip its controls", () =>
-            agentBar().scrollWidth <= agentBar().clientWidth + 1);
+              && !!agentBar().querySelector('button[aria-expanded]'));
+          check("pressing Escape closes the Fix popover", async () => {
+            await closeFixPopover();
+            return !fixPopover();
+          });
+          await openFixPopover();
+          document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          await until(() => !fixPopover());
+          check("clicking outside closes the Fix popover", () => !fixPopover());
 
           // ---- Honesty ------------------------------------------------------
           check("a capped scan is not presented as complete", () =>
@@ -431,6 +568,8 @@
             has(root, "Vulnerabilities facet"));
           check("a bounded section heading discloses the shortfall", () =>
             has(section("dead-code").querySelector("h3"), "showing"));
+          section("dead-code").querySelector('[data-health-section-toggle="dead-code"]').click();
+          await tick();
           check("the dead-code caveat renders above its table", () => {
             const caveat = [...section("dead-code").querySelectorAll("p")]
               .find(p => has(p, "floor"));
@@ -460,7 +599,8 @@
             // the WKWebView leg only; it waits for movement, bounded.
             const settleBy = Date.now() + 2500;
             while (scroller().scrollTop <= before && Date.now() < settleBy) await wait(40);
-            check("a facet chip scrolls to its section", () => scroller().scrollTop > before);
+            check("a facet chip auto-expands a collapsed section and scrolls to it", () =>
+              !section("outdated").hasAttribute("data-collapsed") && scroller().scrollTop > before);
             check("the jump moves keyboard focus to the section", () =>
               document.activeElement === section("outdated"));
           }
@@ -501,10 +641,10 @@
           githubMode = "alerts";
           button("Check GitHub alerts").click();
           await until(() => !!section("dependabot").querySelector("table"));
-          check("open alerts reach the header badge", () =>
-            has(header(), "Dependabot 1"));
-          check("a truncated alert list is marked as a floor", () =>
-            has(header(), "Dependabot 1+"));
+          check("open alerts reach the summary card without repeating in the header", () =>
+            has(section("summary"), "Dependabot 1+") && !has(header(), "Dependabot 1"));
+          check("a truncated alert list is marked as a floor in the summary card", () =>
+            has(section("summary"), "Dependabot 1+ open"));
 
           // ---- Stress: a large report ----------------------------------------
           await rescan("huge");
@@ -542,8 +682,10 @@
           check("Show fewer collapses it again", () => previewRows("outdated") === 5);
           check("the header still does not clip under a large report", () =>
             header().scrollWidth <= header().clientWidth + 1);
-          check("the agent bar still renders and does not clip under a large report", () =>
-            !!agentBar() && agentBar().scrollWidth <= agentBar().clientWidth + 1);
+          await openFixPopover();
+          check("the Fix popover still renders and does not clip under a large report", () =>
+            !!fixPopover() && fixPopover().scrollWidth <= fixPopover().clientWidth + 1);
+          await closeFixPopover();
 
           // ---- Stress: hostile strings ---------------------------------------
           await rescan("hostile");
@@ -643,8 +785,9 @@
           check("a missing code graph offers Build index or Set up", () =>
             [...section("code-graph").querySelectorAll("button")]
               .some(b => ["Build index", "Set up code map"].includes(b.textContent.trim())));
-          check("a missing code graph's notice is mounted on the dead-code card too", () =>
-            section("dead-code").querySelector('[data-testid="missing-tool-notice"]') !== null);
+          check("dead-code points to the code map setup above instead of duplicating MissingToolNotice", () =>
+            section("dead-code").querySelector('[data-testid="missing-tool-notice"]') === null
+              && section("dead-code").querySelector('[data-testid="dead-code-needs-map"]') !== null);
 
           // ---- Stress: failure and recovery ----------------------------------
           mode = "failed";
@@ -698,12 +841,22 @@
           // (healthChecks.js); it hands the page back on the GitPulse tab.
           const { runHealthChecks } = await import("./healthChecks.js");
           await runHealthChecks({
-            check, root, section, has, flat, wait, until, button, scroller, header, agentBar, rescan,
+            check, root, section, has, flat, wait, until, button, scroller, header, agentBar, fixPopover, openFixPopover, closeFixPopover, rescan,
             ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS,
             setMode: next => { mode = next; }, setGithub: next => { githubMode = next; },
           });
+          const HostPanel = (await import("../src/lib/components/HostPanel.svelte")).default;
+          await detach();
+          panel = mount(HostPanel, { target: root });
+          await tick();
+          const hostSection = id => root.querySelector(`[data-host-section="${id}"]`);
+          const remountHost = async () => {
+            await detach();
+            panel = mount(HostPanel, { target: root });
+            await tick();
+          };
           const { runHostLoadChecks } = await import("./healthChecks.js");
-          await runHostLoadChecks({ check, root, section, has, flat, wait, until, tick, knobs, remount });
+          await runHostLoadChecks({ check, root, section: hostSection, has, flat, wait, until, tick, knobs, remount: remountHost });
           check("no unhandled runtime errors", () => errors.length === 0);
           checksButton.textContent = `${results.length}/${results.length} health checks passed`;
         } catch (error) {

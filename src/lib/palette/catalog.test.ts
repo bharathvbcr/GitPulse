@@ -101,6 +101,14 @@ describe("command catalog and context", () => {
     await sections[0]?.action();
     expect(navigate).toHaveBeenLastCalledWith("insights", "health");
   });
+  it("lists Insights -> Host in the command palette derived from VIEW_REGISTRY", async () => {
+    const navigate = vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
+    const commands = buildCommands(ready(), () => {});
+    const host = commands.find(c => c.id === "insights:host");
+    expect(host?.label).toBe("Open Host — load, memory protection and terminal incidents");
+    await host?.action();
+    expect(navigate).toHaveBeenLastCalledWith("insights", "host");
+  });
   it("keeps a door to the conflicts now that Resolve leads Overview", async () => {
     // Resolve had its own command, then a section of Policy. Folding both
     // into Overview must not leave a reader typing "resolve" or "conflicts"

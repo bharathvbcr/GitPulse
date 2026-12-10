@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Canonical error type returned by every fallible protocol and crypto operation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Error))]
 pub enum ProtocolError {
     /// Input failed boundary, syntax, or invariant validation.
     #[error("invalid input: {0}")]
@@ -77,6 +78,14 @@ pub enum ProtocolError {
     /// Approval decision binding mismatch (host, ticket, or canonical input hash).
     #[error("approval binding mismatch: {0}")]
     BindingMismatch(String),
+
+    /// A network connection could not be made or broke off.
+    #[error("network error: {0}")]
+    Network(String),
+
+    /// The other side understood the request and declined it.
+    #[error("refused: {0}")]
+    Refused(String),
 
     /// JSON serialization or deserialization failed.
     #[error("json error: {0}")]

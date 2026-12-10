@@ -15,7 +15,9 @@
 //!   mobile than the harness executes.
 
 use crate::error::{ProtocolError, Result};
-use crate::wire::ApprovalDecisionKind;
+use crate::wire::{
+    AgentLifecycleAction, ApprovalDecisionKind, WorkspacePlannedStep, WorkspaceRecipeKind,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -26,6 +28,53 @@ pub const APPROVAL_SIGNING_DOMAIN: &[u8] = b"gitpulse-approval/v1\n";
 /// Domain prefix prepended to canonical JSON before P-256 signing/verification of
 /// every `SignedSteeringConfirm` (Opus review #23).
 pub const STEERING_SIGNING_DOMAIN: &[u8] = b"gitpulse-steering/v1\n";
+
+/// Domain prefix used by both desktop and mobile to deterministically derive the
+/// 6-digit pairing safety code (`NNN-NNN`) from `(host_id, host_x25519_pub)`.
+pub const PAIRING_SAFETY_CODE_DOMAIN: &[u8] = b"waylode-pairing-safety-code/v1\n";
+
+/// Deterministically derives a 6-digit pairing safety code (`NNN-NNN`) from
+/// `host_id` and the host's 32-byte static X25519 public key.
+///
+/// Both desktop (`wayloded` / Tauri) and mobile (`apps/mobile`) compute:
+/// `SHA-256("waylode-pairing-safety-code/v1\n" || utf8(host_id) || "\n" || host_x25519_pub)`
+/// and format `u32::from_be_bytes(digest[0..4]) % 1_000_000` as `NNN-NNN`.
+pub fn derive_pairing_safety_code(host_id: &str, host_x25519_pub: &[u8; 32]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(PAIRING_SAFETY_CODE_DOMAIN);
+    hasher.update(host_id.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(host_x25519_pub);
+    let digest = hasher.finalize();
+    let num = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
+    format!("{:03}-{:03}", num / 1000, num % 1000)
+}
+
+/// Decodes a canonical standard-base64 32-byte X25519 public key and derives the
+/// deterministic 6-digit pairing safety code (`NNN-NNN`).
+pub fn derive_pairing_safety_code_b64(host_id: &str, host_x25519_pub_b64: &str) -> Result<String> {
+    use base64::Engine as _;
+    if host_id.trim().is_empty() {
+        return Err(ProtocolError::InvalidInput(
+            "host_id must be non-empty".to_string(),
+        ));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(host_x25519_pub_b64.trim())
+        .map_err(|e| ProtocolError::Malformed(format!("host_x25519_pub_b64: {e}")))?;
+    let key: [u8; 32] = decoded.try_into().map_err(|_| {
+        ProtocolError::Malformed("host_x25519_pub_b64 must decode to exactly 32 bytes".to_string())
+    })?;
+    Ok(derive_pairing_safety_code(host_id, &key))
+}
+
+/// Domain prefix prepended to canonical JSON before P-256 signing/verification of
+/// every `SignedAgentLifecycle`.
+pub const AGENT_LIFECYCLE_SIGNING_DOMAIN: &[u8] = b"gitpulse-lifecycle/v1\n";
+
+/// Domain prefix prepended to canonical JSON before P-256 signing/verification of
+/// every `SignedWorkspaceTxCommit`.
+pub const WORKSPACE_TX_SIGNING_DOMAIN: &[u8] = b"gitpulse-workspace-tx/v1\n";
 
 /// Maximum nesting depth accepted during canonicalization to prevent stack abuse.
 const MAX_JSON_DEPTH: usize = 64;
@@ -318,7 +367,7 @@ pub fn input_sha256_hex(tool_name: &str, tool_input: &Value, cwd: &str) -> Resul
 /// for a [`crate::wire::SignedApprovalDecision`]:
 ///
 /// ```text
-/// gitpulse-approval/v1\n{"decision":...,"expires_at":...,"host_id":...,"input_sha256":...,"issued_at":...,"nonce":...,"ticket_id":...}
+/// gitpulse-approval/v1\n{"decision":...,"expires_at":...,"host_id":...,"input_sha256":...,"issued_at":...,"nonce":...,"step_up_confirmed":...,"ticket_id":...}
 /// ```
 #[allow(clippy::too_many_arguments)]
 pub fn approval_signing_bytes(
@@ -329,6 +378,7 @@ pub fn approval_signing_bytes(
     nonce: &str,
     issued_at: i64,
     expires_at: i64,
+    step_up_confirmed: bool,
 ) -> Result<Vec<u8>> {
     validate_non_empty_id(host_id, "host_id", 128)?;
     validate_non_empty_id(ticket_id, "ticket_id", 128)?;
@@ -340,7 +390,7 @@ pub fn approval_signing_bytes(
         ));
     }
 
-    let mut map = serde_json::Map::with_capacity(7);
+    let mut map = serde_json::Map::with_capacity(8);
     map.insert(
         "decision".to_string(),
         Value::String(decision.as_wire_str().to_string()),
@@ -353,6 +403,10 @@ pub fn approval_signing_bytes(
     );
     map.insert("issued_at".to_string(), Value::from(issued_at));
     map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "step_up_confirmed".to_string(),
+        Value::Bool(step_up_confirmed),
+    );
     map.insert(
         "ticket_id".to_string(),
         Value::String(ticket_id.to_string()),
@@ -429,6 +483,185 @@ pub fn steering_signing_bytes(
     Ok(out)
 }
 
+/// Builds the exact domain-separated bytes signed by the mobile hardware P-256 key
+/// for a [`crate::wire::SignedAgentLifecycle`]:
+///
+/// ```text
+/// gitpulse-lifecycle/v1\n{"action":...,"expires_at":...,"host_id":...,"issued_at":...,"nonce":...,"request_id":...,"session_key":...}
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn lifecycle_signing_bytes(
+    host_id: &str,
+    session_key: &str,
+    request_id: &str,
+    action: AgentLifecycleAction,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(session_key, "session_key", 128)?;
+    validate_non_empty_id(request_id, "request_id", 128)?;
+    validate_non_empty_id(nonce, "nonce", 128)?;
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "expires_at must be strictly greater than issued_at".to_string(),
+        ));
+    }
+
+    let mut map = serde_json::Map::with_capacity(7);
+    map.insert(
+        "action".to_string(),
+        Value::String(action.as_wire_str().to_string()),
+    );
+    map.insert("expires_at".to_string(), Value::from(expires_at));
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert("issued_at".to_string(), Value::from(issued_at));
+    map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "request_id".to_string(),
+        Value::String(request_id.to_string()),
+    );
+    map.insert(
+        "session_key".to_string(),
+        Value::String(session_key.to_string()),
+    );
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    let mut out = Vec::with_capacity(AGENT_LIFECYCLE_SIGNING_DOMAIN.len() + canonical.len());
+    out.extend_from_slice(AGENT_LIFECYCLE_SIGNING_DOMAIN);
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Computes canonical lowercase hex SHA-256 of a dry-run [`crate::wire::WorkspaceTxPlan`],
+/// binding `(host_id, tx_id, session_key, repo_path, worktree_path, recipe, pre_branch,
+/// pre_head_oid, steps)` so any modification invalidates the hardware P-256 signature.
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_tx_plan_sha256_hex(
+    host_id: &str,
+    tx_id: &str,
+    session_key: &str,
+    repo_path: &str,
+    worktree_path: &str,
+    recipe: WorkspaceRecipeKind,
+    pre_branch: Option<&str>,
+    pre_head_oid: Option<&str>,
+    steps: &[WorkspacePlannedStep],
+) -> Result<String> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(tx_id, "tx_id", 128)?;
+    validate_non_empty_id(session_key, "session_key", 128)?;
+    if steps.is_empty() {
+        return Err(ProtocolError::InvalidInput(
+            "workspace transaction plan must contain at least one step".to_string(),
+        ));
+    }
+
+    let step_values: Vec<Value> = steps
+        .iter()
+        .map(|s| {
+            let mut sm = serde_json::Map::with_capacity(5);
+            sm.insert(
+                "command_preview".to_string(),
+                Value::String(s.command_preview.clone()),
+            );
+            sm.insert(
+                "kind".to_string(),
+                Value::String(s.kind.as_wire_str().to_string()),
+            );
+            sm.insert("label".to_string(), Value::String(s.label.clone()));
+            sm.insert(
+                "rollback_hint".to_string(),
+                Value::String(s.rollback_hint.clone()),
+            );
+            sm.insert("step_index".to_string(), Value::from(s.step_index));
+            Value::Object(sm)
+        })
+        .collect();
+
+    let mut map = serde_json::Map::with_capacity(9);
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert(
+        "pre_branch".to_string(),
+        pre_branch.map_or(Value::Null, |v| Value::String(v.to_string())),
+    );
+    map.insert(
+        "pre_head_oid".to_string(),
+        pre_head_oid.map_or(Value::Null, |v| Value::String(v.to_string())),
+    );
+    map.insert(
+        "recipe".to_string(),
+        Value::String(recipe.as_wire_str().to_string()),
+    );
+    map.insert(
+        "repo_path".to_string(),
+        Value::String(repo_path.to_string()),
+    );
+    map.insert(
+        "session_key".to_string(),
+        Value::String(session_key.to_string()),
+    );
+    map.insert("steps".to_string(), Value::Array(step_values));
+    map.insert("tx_id".to_string(), Value::String(tx_id.to_string()));
+    map.insert(
+        "worktree_path".to_string(),
+        Value::String(worktree_path.to_string()),
+    );
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    Ok(hex_encode(&Sha256::digest(&canonical)))
+}
+
+/// Builds the exact domain-separated bytes signed by the mobile hardware P-256 key
+/// for a [`crate::wire::SignedWorkspaceTxCommit`]:
+///
+/// ```text
+/// gitpulse-workspace-tx/v1\n{"expires_at":...,"host_id":...,"issued_at":...,"nonce":...,"plan_sha256":...,"session_key":...,"tx_id":...}
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_tx_signing_bytes(
+    host_id: &str,
+    tx_id: &str,
+    session_key: &str,
+    plan_sha256_hex_str: &str,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(tx_id, "tx_id", 128)?;
+    validate_non_empty_id(session_key, "session_key", 128)?;
+    validate_sha256_hex(plan_sha256_hex_str)?;
+    validate_non_empty_id(nonce, "nonce", 128)?;
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "expires_at must be strictly greater than issued_at".to_string(),
+        ));
+    }
+
+    let mut map = serde_json::Map::with_capacity(7);
+    map.insert("expires_at".to_string(), Value::from(expires_at));
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert("issued_at".to_string(), Value::from(issued_at));
+    map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "plan_sha256".to_string(),
+        Value::String(plan_sha256_hex_str.to_string()),
+    );
+    map.insert(
+        "session_key".to_string(),
+        Value::String(session_key.to_string()),
+    );
+    map.insert("tx_id".to_string(), Value::String(tx_id.to_string()));
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    let mut out = Vec::with_capacity(WORKSPACE_TX_SIGNING_DOMAIN.len() + canonical.len());
+    out.extend_from_slice(WORKSPACE_TX_SIGNING_DOMAIN);
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
 /// Validates a lowercase 64-char hex SHA-256 digest.
 pub(crate) fn validate_sha256_hex(s: &str) -> Result<()> {
     if s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -491,4 +724,31 @@ pub fn hex_decode<const N: usize>(text: &str) -> Result<[u8; N]> {
         *slot = (hi << 4) | lo;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod safety_code_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    #[test]
+    fn pairing_safety_code_is_deterministic_and_formatted() {
+        let pub_bytes = [7u8; 32];
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(pub_bytes);
+        let code1 = derive_pairing_safety_code("mac-1", &pub_bytes);
+        let code2 = derive_pairing_safety_code_b64("mac-1", &pub_b64).unwrap();
+        assert_eq!(code1, code2);
+        assert_eq!(code1.len(), 7);
+        assert_eq!(code1.as_bytes()[3], b'-');
+
+        // Different host_id or different key must derive a different code.
+        let other_host = derive_pairing_safety_code("mac-2", &pub_bytes);
+        let other_key = derive_pairing_safety_code("mac-1", &[8u8; 32]);
+        assert_ne!(code1, other_host);
+        assert_ne!(code1, other_key);
+
+        // Rejects empty host_id or wrong-length base64.
+        assert!(derive_pairing_safety_code_b64("", &pub_b64).is_err());
+        assert!(derive_pairing_safety_code_b64("mac-1", "AAAA").is_err());
+    }
 }

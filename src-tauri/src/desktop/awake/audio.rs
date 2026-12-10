@@ -228,6 +228,7 @@ pub fn dismiss_waiting_device(saved: &mut Vec<SavedAudioOutput>, save_id: u64) -
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
+    use crate::macos_cf::{cf_string_to_rust, cf_string_try, CFTypeRef, OwnedCf};
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -238,8 +239,6 @@ mod imp {
     type AudioObjectPropertyScope = u32;
     type AudioObjectPropertyElement = u32;
     type OSStatus = i32;
-    type CFTypeRef = *const c_void;
-    type CFIndex = libc::c_long;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -271,8 +270,6 @@ mod imp {
         u32::from_be_bytes(*b"vmvc");
     const K_AUDIO_DEVICE_PROPERTY_STREAMS: AudioObjectPropertySelector =
         u32::from_be_bytes(*b"stm#");
-
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
     type AudioObjectPropertyListenerProc = unsafe extern "C" fn(
         in_object_id: AudioObjectID,
@@ -329,69 +326,6 @@ mod imp {
         ) -> OSStatus;
     }
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFRelease(cf: CFTypeRef);
-        fn CFStringCreateWithBytes(
-            alloc: CFTypeRef,
-            bytes: *const u8,
-            num_bytes: CFIndex,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> CFTypeRef;
-        fn CFStringGetLength(the_string: CFTypeRef) -> CFIndex;
-        fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
-        fn CFStringGetCString(
-            the_string: CFTypeRef,
-            buffer: *mut libc::c_char,
-            buffer_size: CFIndex,
-            encoding: u32,
-        ) -> u8;
-    }
-
-    fn cf_string_to_rust(cf: CFTypeRef) -> Option<String> {
-        if cf.is_null() {
-            return None;
-        }
-        // SAFETY: `cf` is a non-null CFStringRef.
-        let len = unsafe { CFStringGetLength(cf) };
-        if len <= 0 {
-            return Some(String::new());
-        }
-        // SAFETY: `CFStringGetMaximumSizeForEncoding` is pure.
-        let max = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) }
-            .max(0) as usize
-            + 1;
-        let mut buf = vec![0u8; max];
-        // SAFETY: `buf` has capacity `max`.
-        let ok = unsafe {
-            CFStringGetCString(
-                cf,
-                buf.as_mut_ptr().cast(),
-                max as CFIndex,
-                K_CF_STRING_ENCODING_UTF8,
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        let nul = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
-    }
-
-    fn rust_to_cf_string(s: &str) -> CFTypeRef {
-        // SAFETY: `s` is valid UTF-8.
-        unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                s.as_ptr(),
-                s.len() as CFIndex,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        }
-    }
-
     fn get_cfstring_prop(
         object_id: AudioObjectID,
         addr: &AudioObjectPropertyAddress,
@@ -412,19 +346,16 @@ mod imp {
         if rc != 0 {
             return Err(format!("CoreAudio get CFString property failed: {rc}"));
         }
-        let out = cf_string_to_rust(cf_str).unwrap_or_default();
-        if !cf_str.is_null() {
-            // SAFETY: CoreAudio transferred ownership of `cf_str`.
-            unsafe { CFRelease(cf_str) };
-        }
-        Ok(out)
+        // CoreAudio transferred ownership of `cf_str` (+1 retain).
+        let cf_str = OwnedCf::new(cf_str);
+        Ok(cf_string_to_rust(cf_str.as_ptr()).unwrap_or_default())
     }
 
     fn translate_uid_to_device(uid: &str) -> Result<Option<AudioObjectID>, String> {
-        let cf_uid = rust_to_cf_string(uid);
-        if cf_uid.is_null() {
-            return Err("Could not allocate CFString for device UID".into());
-        }
+        let cf_uid = cf_string_try(uid, || {
+            "Could not allocate CFString for device UID".to_string()
+        })?;
+        let cf_uid_ptr = cf_uid.as_ptr();
         let addr = AudioObjectPropertyAddress {
             m_selector: K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_UID_TO_DEVICE,
             m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
@@ -432,19 +363,17 @@ mod imp {
         };
         let mut dev_id: AudioObjectID = K_AUDIO_OBJECT_UNKNOWN;
         let mut out_size = std::mem::size_of::<AudioObjectID>() as u32;
-        // SAFETY: qualifier is a CFStringRef (`sizeof(CFStringRef)` bytes).
+        // SAFETY: qualifier is a CFStringRef (`sizeof(CFStringRef)` bytes); `cf_uid` stays live.
         let rc = unsafe {
             AudioObjectGetPropertyData(
                 K_AUDIO_OBJECT_SYSTEM_OBJECT,
                 &addr,
                 std::mem::size_of::<CFTypeRef>() as u32,
-                (&cf_uid as *const CFTypeRef).cast(),
+                (&cf_uid_ptr as *const CFTypeRef).cast(),
                 &mut out_size,
                 (&mut dev_id as *mut AudioObjectID).cast(),
             )
         };
-        // SAFETY: `cf_uid` was created locally.
-        unsafe { CFRelease(cf_uid) };
         if rc != 0 {
             return Err(format!(
                 "kAudioHardwarePropertyTranslateUIDToDevice failed: {rc}"

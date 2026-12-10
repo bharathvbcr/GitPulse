@@ -187,3 +187,38 @@ describe("classification parity with the shared fixture", () => {
     }
   });
 });
+
+describe("vendored stdio JSON schemas", () => {
+  const draft202012 = "https://json-schema.org/draft/2020-12/schema";
+
+  for (const name of [
+    "dcgrep.stdio.v1.schema.json",
+    "dcstore.stdio.v1.schema.json",
+    "dcverify.stdio.v1.schema.json",
+    "devmap.stdio.v1.schema.json",
+  ]) {
+    it(`${name} declares Draft 2020-12`, () => {
+      const doc = JSON.parse(readFileSync(contractsUrl(name), "utf8"));
+      expect(doc.$schema).toBe(draft202012);
+    });
+  }
+
+  it("devmap.stdio.v1.schema.json covers every devmap command GitPulse invokes", () => {
+    const doc = JSON.parse(readFileSync(contractsUrl("devmap.stdio.v1.schema.json"), "utf8"));
+    const cmds = Object.keys(doc.$defs?.DevmapCommandsSchema?.properties ?? {});
+    for (const required of [
+      "build",
+      "build_unchanged",
+      "status",
+      "preview",
+      "seed",
+      "doctor",
+      "paths",
+      "clones",
+      "version",
+      "error_envelope",
+    ]) {
+      expect(cmds, `missing devmap command ${required}`).toContain(required);
+    }
+  });
+});

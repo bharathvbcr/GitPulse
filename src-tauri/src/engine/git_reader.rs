@@ -2072,7 +2072,18 @@ impl GitReader {
         file_path: &str,
         commit_id: Option<&str>,
     ) -> Result<String, CommandError> {
-        let blob = Self::get_file_blob_view(repo_path, file_path, commit_id)?;
+        Self::get_file_content_with_options(repo_path, file_path, commit_id, false)
+    }
+
+    /// Reads UTF-8 file text from a commit, the Git index (`from_index = true`
+    /// when `commit_id` is `None`), or the working tree.
+    pub fn get_file_content_with_options(
+        repo_path: &str,
+        file_path: &str,
+        commit_id: Option<&str>,
+        from_index: bool,
+    ) -> Result<String, CommandError> {
+        let blob = Self::read_file_blob(repo_path, file_path, commit_id, false, from_index)?;
         if let Some(text) = blob.text {
             Ok(text)
         } else {
@@ -2088,7 +2099,7 @@ impl GitReader {
         file_path: &str,
         commit_id: Option<&str>,
     ) -> Result<FileBlob, CommandError> {
-        Self::read_file_blob(repo_path, file_path, commit_id, true)
+        Self::read_file_blob(repo_path, file_path, commit_id, true, false)
     }
 
     /// [`Self::get_file_blob`] for a read that only looks (file text for the
@@ -2099,7 +2110,7 @@ impl GitReader {
         file_path: &str,
         commit_id: Option<&str>,
     ) -> Result<FileBlob, CommandError> {
-        Self::read_file_blob(repo_path, file_path, commit_id, false)
+        Self::read_file_blob(repo_path, file_path, commit_id, false, false)
     }
 
     fn read_file_blob(
@@ -2107,6 +2118,7 @@ impl GitReader {
         file_path: &str,
         commit_id: Option<&str>,
         with_base: bool,
+        from_index: bool,
     ) -> Result<FileBlob, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         sandbox_join(&repo, file_path)?;
@@ -2117,6 +2129,8 @@ impl GitReader {
                 return Err("Invalid revision".into());
             }
             read_commit_blob(&repo, id, file_path)?
+        } else if from_index {
+            read_index_blob(&repo, file_path)?
         } else {
             match sandbox_join_canonical(&repo, file_path) {
                 Ok(dest) if dest.exists() => {
@@ -11463,6 +11477,28 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             "got: {err}",
             err = err.message()
         );
+    }
+
+    #[test]
+    fn get_file_content_from_index_returns_staged_blob_not_working_tree() {
+        let dir = init_git_repo();
+        seed_commit(dir.path());
+        write_and_add_literal(dir.path(), "staged.txt", b"staged-line-1\nstaged-line-2\n");
+        std::fs::write(
+            dir.path().join("staged.txt"),
+            b"working-tree-line-1\nworking-tree-line-2\n",
+        )
+        .unwrap();
+        let repo = dir.path().to_string_lossy();
+
+        let index_text = GitReader::get_file_content_with_options(&repo, "staged.txt", None, true)
+            .expect("staged index content");
+        assert_eq!(index_text, "staged-line-1\nstaged-line-2\n");
+
+        let worktree_text =
+            GitReader::get_file_content_with_options(&repo, "staged.txt", None, false)
+                .expect("working tree content");
+        assert_eq!(worktree_text, "working-tree-line-1\nworking-tree-line-2\n");
     }
 
     #[test]

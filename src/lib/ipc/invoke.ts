@@ -145,9 +145,16 @@ type Given = [args?: InvokeArgs, options?: IpcOptions];
  * WorkspaceView), hence the longer bound. A caller's `deadlineMs` overrides.
  */
 export const COMMAND_DEADLINES_MS: Readonly<Record<string, number>> = {
-  cmd_github_context: 60_000,
+  cmd_remote_context: 60_000,
   cmd_github_runs: 30_000,
   cmd_github_workflows: 30_000,
+  cmd_github_prs_page: 30_000,
+  cmd_github_issues_page: 30_000,
+  cmd_github_releases_page: 30_000,
+  cmd_github_workflows_page: 30_000,
+  cmd_github_runs_page: 30_000,
+  cmd_github_dependabot_alerts_page: 30_000,
+  cmd_github_code_scanning_alerts_page: 30_000,
   cmd_devmap_status: 30_000,
 };
 

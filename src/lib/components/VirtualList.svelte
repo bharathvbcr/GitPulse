@@ -4,6 +4,7 @@
     clampScrollTop,
     computeWindow,
     ensureNonEmptyWindow,
+    VariableHeightIndex,
   } from "../dom/virtualWindow";
   import { observeResize } from "../dom/observeResize";
   import ScrollCue from "./ScrollCue.svelte";
@@ -27,13 +28,16 @@
     /**
      * Set false to lay every row out in normal flow instead of windowing.
      *
-     * Windowing positions row `n` at `n * rowHeight`, so it is only correct
-     * while every row really is that tall. A row that wraps is not: it draws
-     * over its neighbours and its own overflow is clipped away. Callers that
-     * allow wrapping turn this off and accept rendering the whole list, which
-     * is why they also have to bound how much they will render.
+     * When `variableHeight` is false (default), windowing positions row `n` at
+     * `n * rowHeight`. When `variableHeight` is true, windowing stays active
+     * and dynamically measures mounted row heights with `ResizeObserver`.
      */
     virtualize?: boolean;
+    /**
+     * Enable dynamic variable-height virtualization using `rowHeight` as the
+     * initial estimated height and `ResizeObserver` to measure mounted rows.
+     */
+    variableHeight?: boolean;
     overscan?: number;
     /**
      * Size the row container to its widest row instead of to the viewport.
@@ -95,6 +99,7 @@
     rowHeight = 24,
     customWindow,
     virtualize = true,
+    variableHeight = false,
     overscan = 8,
     contentWidth = false,
     scrollTop = $bindable(0),
@@ -113,35 +118,129 @@
   }: Props = $props();
 
   let viewportHeight = $state(0);
+  let measureVersion = $state(0);
 
   let total = $derived(itemCount ?? items?.length ?? 0);
+  let heightIndex = $derived(
+    variableHeight && virtualize ? new VariableHeightIndex(total, rowHeight) : null
+  );
+
   // Render from the clamped anchor: when the list shrinks under a deep
   // scroll (whitespace collapse, file switch), the raw bindable sits past
   // the content for a frame until the browser's async clamp round-trips.
   // Window AND translate both derive from the clamped value so the tail
   // paints immediately, and ensureNonEmptyWindow absorbs the residual float
-  // edge where the clamped cap rounds past the last row. The spacer below
-  // stays at total * rowHeight, so the scrollbar keeps telling the truth and
-  // the 0.5px sync guard lets the bindable converge on its own.
-  let effectiveScrollTop = $derived(clampScrollTop(scrollTop, total, rowHeight, viewportHeight));
+  // edge where the clamped cap rounds past the last row. With fixed rows the
+  // spacer stays at total * rowHeight, so the scrollbar keeps telling the
+  // truth and the 0.5px sync guard lets the bindable converge on its own;
+  // with `variableHeight` it is the measured total from the height index.
+  // A `customWindow` overrides both and supplies its own spacer and offset.
+  let totalHeight = $derived.by(() => {
+    void measureVersion;
+    return heightIndex ? heightIndex.totalHeight() : total * rowHeight;
+  });
+
+  let effectiveScrollTop = $derived.by(() => {
+    void measureVersion;
+    return heightIndex
+      ? heightIndex.clampScrollTop(scrollTop, viewportHeight)
+      : clampScrollTop(scrollTop, total, rowHeight, viewportHeight);
+  });
+
   let custom = $derived(customWindow?.(scrollTop, viewportHeight, overscan) ?? null);
-  let win = $derived(
-    custom ??
-      ensureNonEmptyWindow(
-        computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
-        total,
-        rowHeight,
-        viewportHeight
-      )
-  );
-  let spacerHeight = $derived(custom ? custom.spacerHeight : total * rowHeight);
-  let translateY = $derived(custom ? custom.translateY : win.start * rowHeight);
+
+  let win = $derived.by(() => {
+    void measureVersion;
+    if (custom) return custom;
+    if (heightIndex) {
+      return heightIndex.computeWindow(effectiveScrollTop, viewportHeight, overscan);
+    }
+    return ensureNonEmptyWindow(
+      computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
+      total,
+      rowHeight,
+      viewportHeight
+    );
+  });
+
+  let spacerHeight = $derived(custom ? custom.spacerHeight : totalHeight);
+  let translateY = $derived.by(() => {
+    void measureVersion;
+    if (custom) return custom.translateY;
+    return heightIndex ? heightIndex.offsetOf(win.start) : win.start * rowHeight;
+  });
 
   let keyedRows = $derived(
     key && items
       ? items.slice(win.start, win.end).map((item, i) => ({ item, index: win.start + i }))
       : null
   );
+
+  let rowObserver: ResizeObserver | null = null;
+  const observedRows = new Map<Element, number>();
+
+  function handleRowResize(entries: ResizeObserverEntry[]) {
+    const idx = heightIndex;
+    if (!idx) return;
+    const el = scrollerEl;
+    const anchorTop = el ? el.scrollTop : scrollTop;
+    let changed = false;
+    let scrollDelta = 0;
+
+    for (const entry of entries) {
+      const rowIndex = observedRows.get(entry.target);
+      if (rowIndex === undefined) continue;
+      const boxHeight = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+      if (!Number.isFinite(boxHeight) || boxHeight <= 0) continue;
+      const oldTop = idx.offsetOf(rowIndex);
+      const diff = idx.setHeight(rowIndex, boxHeight);
+      if (diff !== 0) {
+        changed = true;
+        // Adjust scrollTop only when a row strictly above the current scroll anchor changed.
+        if (anchorTop > 0 && oldTop < anchorTop) {
+          scrollDelta += diff;
+        }
+      }
+    }
+
+    if (changed) {
+      if (scrollDelta !== 0 && el) {
+        const nextScroll = Math.max(0, el.scrollTop + scrollDelta);
+        el.scrollTop = nextScroll;
+        scrollTop = nextScroll;
+      }
+      measureVersion += 1;
+    }
+  }
+
+  function measureRow(node: HTMLElement, index: number) {
+    observedRows.set(node, index);
+    if (typeof ResizeObserver !== "undefined") {
+      if (!rowObserver) {
+        rowObserver = new ResizeObserver(handleRowResize);
+      }
+      rowObserver.observe(node);
+    }
+    return {
+      update(nextIndex: number) {
+        observedRows.set(node, nextIndex);
+      },
+      destroy() {
+        observedRows.delete(node);
+        rowObserver?.unobserve(node);
+      },
+    };
+  }
+
+  $effect(() => {
+    const active = variableHeight && virtualize;
+    return () => {
+      if (!active || observedRows.size === 0) {
+        rowObserver?.disconnect();
+        rowObserver = null;
+      }
+    };
+  });
 
   function handleScroll(event: Event) {
     scrollTop = (event.target as HTMLDivElement).scrollTop;
@@ -195,11 +294,23 @@
         >
           {#if key && keyedRows}
             {#each keyedRows as r (key(r.item, r.index))}
-              {@render row(r.item, r.index)}
+              {#if variableHeight}
+                <div use:measureRow={r.index}>
+                  {@render row(r.item, r.index)}
+                </div>
+              {:else}
+                {@render row(r.item, r.index)}
+              {/if}
             {/each}
           {:else}
             {#each { length: win.end - win.start } as _, i}
-              {@render row(items?.[win.start + i], win.start + i)}
+              {#if variableHeight}
+                <div use:measureRow={win.start + i}>
+                  {@render row(items?.[win.start + i], win.start + i)}
+                </div>
+              {:else}
+                {@render row(items?.[win.start + i], win.start + i)}
+              {/if}
             {/each}
           {/if}
         </div>

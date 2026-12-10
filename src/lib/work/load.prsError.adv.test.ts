@@ -39,7 +39,7 @@ function answers(github: unknown) {
   return {
     cmd_task_view: { available: true, store_path: "", error: "", leases: [] },
     cmd_list_worktrees: [],
-    cmd_github_context: github,
+    cmd_remote_context: github,
     cmd_ledger_tail: [],
     cmd_grants_view: { available: true, path: "", grants: [], error: "" },
     cmd_worktree_task: null,

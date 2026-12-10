@@ -9,12 +9,13 @@ const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "InsightsView.svelte"), "utf8");
 
 describe("InsightsView", () => {
-  it("hosts the scans that were separate header entries", () => {
+  it("hosts the scans that were separate header entries plus machine-wide Host operations", () => {
     expect(sectionsFor("insights").map((s) => s.id)).toEqual([
       "pulse",
       "coverage",
       "health",
       "storage",
+      "host",
     ]);
   });
 
@@ -35,10 +36,12 @@ describe("InsightsView", () => {
       "loadCoverage",
       "loadHealth",
       "loadStorage",
+      "loadHost",
     ]) {
       expect(source).toContain(`${loader}: ViewLoader`);
       expect(source).toContain(`load={${loader}}`);
     }
+    expect(source).toContain('keyByRepo={section !== "host"}');
     // Shared section chrome is not a pane: it carries no view content and is
     // imported by every host by design. Matching on the spelling "Panel"
     // alone would forbid the tabpanel wrapper the tablist points at.
@@ -64,5 +67,21 @@ describe("InsightsView", () => {
         section: id,
       });
     }
+  });
+
+  it("removes the permanent Provenance & MCP toolbar and mounts the inspector only on demand", () => {
+    expect(source).not.toContain("Provenance &amp; MCP:");
+    expect(source).not.toContain('data-testid="insights-fts-toggle"');
+    expect(source).not.toContain('data-testid="insights-mcp-toggle"');
+    expect(source).toContain("{#if $insightsInspectorState.open}");
+    expect(source).toContain('data-testid="insights-inspector-drawer"');
+    expect(source).toContain("load={loadSearchInspector}");
+  });
+
+  it("exposes Session Search & MCP Inspector via the command palette", () => {
+    const catalog = readFileSync(join(here, "../palette/catalog.ts"), "utf8");
+    expect(catalog).toContain('id: "insights:search-inspector"');
+    expect(catalog).toContain('label: "Open Session Search & MCP Inspector"');
+    expect(catalog).toContain('openInsightsInspector("fts")');
   });
 });

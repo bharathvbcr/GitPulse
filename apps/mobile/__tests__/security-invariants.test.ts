@@ -563,6 +563,90 @@ describe("Opus M3 & M5: app.config.ts mandates New Architecture & code-signed ex
       validateMobileAppConfig({ ...base, newArchEnabled: false }),
     ).toThrow(/New Architecture/i);
   });
+
+  it("validateMobileAppConfig fails closed on release builds with placeholder URL or missing certificate file", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "waylode-ota-cert-test-"));
+    try {
+      const certDir = path.join(tmpRoot, "certificates");
+      fs.mkdirSync(certDir, { recursive: true });
+      const certFile = path.join(certDir, "code-signing-certificate.pem");
+      fs.writeFileSync(certFile, "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", "utf8");
+
+      const base = buildMobileAppConfig({});
+
+      // Placeholder updates URL fails closed in release mode even when certificate exists
+      expect(() =>
+        validateMobileAppConfig(base, { strictRelease: true, projectRoot: tmpRoot }),
+      ).toThrow(/placeholder UUID/i);
+
+      // Missing certificate file fails closed in release mode even with a real HTTPS updates URL
+      expect(() =>
+        validateMobileAppConfig(
+          {
+            ...base,
+            updates: {
+              ...base.updates,
+              url: "https://u.expo.dev/11111111-2222-3333-4444-555555555555",
+              codeSigningCertificate: "./certificates/does-not-exist.pem",
+            },
+          },
+          { strictRelease: true, projectRoot: tmpRoot },
+        ),
+      ).toThrow(/existing OTA codeSigningCertificate/i);
+
+      // Non-HTTPS updates URL fails closed in release mode
+      expect(() =>
+        validateMobileAppConfig(
+          {
+            ...base,
+            updates: {
+              ...base.updates,
+              url: "http://u.expo.dev/11111111-2222-3333-4444-555555555555",
+            },
+          },
+          { strictRelease: true, projectRoot: tmpRoot },
+        ),
+      ).toThrow(/https:\/\//i);
+
+      // Real HTTPS updates URL + existing certificate passes in release mode
+      expect(() =>
+        validateMobileAppConfig(
+          {
+            ...base,
+            updates: {
+              ...base.updates,
+              url: "https://u.expo.dev/11111111-2222-3333-4444-555555555555",
+            },
+          },
+          { strictRelease: true, projectRoot: tmpRoot },
+        ),
+      ).not.toThrow();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("Android WaylodeRustBridge delegates to UniFFI with zero external fun stubs and fails fast on missing library", () => {
+    const ktBridge = fs.readFileSync(
+      path.join(
+        MOBILE_ROOT,
+        "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeRustBridge.kt",
+      ),
+      "utf8",
+    );
+    expect(ktBridge).not.toMatch(/\bexternal\s+fun\b/);
+    expect(ktBridge).not.toContain("catch (_: UnsatisfiedLinkError)");
+    expect(ktBridge).toContain('System.loadLibrary("waylode_protocol")');
+    expect(ktBridge).toContain("com.gitpulse.protocol.");
+
+    const buildScript = fs.readFileSync(
+      path.join(MOBILE_ROOT, "scripts/build-rust-ffi.sh"),
+      "utf8",
+    );
+    expect(buildScript).toContain("--features uniffi");
+    expect(buildScript).toContain("--bin uniffi-bindgen");
+    expect(buildScript).not.toContain("Placeholder header");
+  });
 });
 
 describe("Opus P0-7: PTY input is read-only by default and requires Desktop consent + biometric step-up", () => {

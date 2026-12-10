@@ -1,8 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import HealthSection from "./HealthSection.svelte";
   import { createListenerTracker } from "../../dom/listenerTracker";
-  import { ShieldCheck, RotateCw } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, ShieldCheck, RotateCw } from "@lucide/svelte";
   import EmptyState from "../EmptyState.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
@@ -27,11 +26,27 @@
   } from "../../health/terminalIncidents";
   import { launcherLabel, type LauncherKind } from "../../terminal/tabs";
   import type { TerminalIncident } from "../../terminal/incident";
+  import { formatSectionCount, type SectionCount } from "../../health/counts";
+  import { toneLabel } from "../../health/format";
+  import { roleTone } from "./tone";
+  import type { HealthTone } from "../../health/summary";
 
   /**
    * Terminal sessions that died together from a signal GitPulse did not send,
    * plus durable recovery offers persisted across quit, crash, or reboot.
    */
+  let {
+    collapsible = false,
+    open = true,
+    ontoggle,
+    ontonechange,
+  }: {
+    collapsible?: boolean;
+    open?: boolean;
+    ontoggle?: (open: boolean) => void;
+    ontonechange?: (tone: HealthTone) => void;
+  } = $props();
+
   let incidents = $state<TerminalIncident[]>([]);
   let loadError = $state<string | null>(null);
   let loaded = $state(false);
@@ -44,6 +59,26 @@
   const ledgerOffers = $derived($sessionLedgerStore.offers);
   const ledgerUnreconciled = $derived($sessionLedgerStore.reconcile_pending === true);
   const ledgerReopenable = $derived(reopenableOffers(topLevelOffers(ledgerOffers)));
+
+  const terminalTone = $derived.by<HealthTone>(() => {
+    if (incidents.length > 0 || ledgerOffers.some((offer) => offer.end_state === "unreadable")) {
+      return "critical";
+    }
+    if (ledgerOffers.length > 0) return "warn";
+    if (loadError || ledgerUnreconciled) return "unknown";
+    return "clear";
+  });
+
+  const terminalCount = $derived.by<SectionCount | null>(() => {
+    const total = incidents.length + ledgerOffers.length;
+    return total > 0 ? { shown: total, total } : null;
+  });
+
+  const isCollapsed = $derived(collapsible && !open);
+
+  $effect(() => {
+    ontonechange?.(terminalTone);
+  });
 
   async function handleReopen(offer: SessionLedgerOffer) {
     reopeningRowId = offer.row_id;
@@ -114,7 +149,45 @@
   });
 </script>
 
-<HealthSection id="terminal-incidents">
+<section
+  id="host-section-terminal-incidents"
+  tabindex="-1"
+  aria-labelledby="host-heading-terminal-incidents"
+  aria-describedby="host-heading-terminal-incidents-desc"
+  data-host-section="terminal-incidents"
+  data-collapsed={isCollapsed ? "true" : undefined}
+  class="scroll-mt-2 focus:outline-hidden {isCollapsed ? '' : 'space-y-2'}"
+>
+  <span id="host-heading-terminal-incidents-desc" class="sr-only">
+    Terminal sessions that were killed together from outside Waylode, and who sent the signal.
+  </span>
+  <div class="flex items-center justify-between gap-3 flex-wrap">
+    <h3 id="host-heading-terminal-incidents" class="gp-label flex items-baseline gap-2">
+      {#if collapsible}
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls="host-body-terminal-incidents"
+          onclick={() => ontoggle?.(!open)}
+          class="inline-flex items-center gap-1.5 text-left cursor-pointer hover:text-textPrimary focus-visible:outline-2 focus-visible:outline-accent rounded-sm min-w-0"
+        >
+          {#if open}
+            <ChevronDown size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
+          {:else}
+            <ChevronRight size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
+          {/if}
+          <span>Terminal incidents</span>
+        </button>
+      {:else}
+        <span>Terminal incidents</span>
+      {/if}
+      {#if terminalCount}
+        <span class="font-mono text-textMuted">({formatSectionCount(terminalCount)})</span>
+      {/if}
+      <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(terminalTone)}>{toneLabel(terminalTone)}</span>
+    </h3>
+  </div>
+  <div id="host-body-terminal-incidents" class="space-y-2" hidden={isCollapsed}>
   {#if loadError}
     <div role="alert" class="gp-notice" data-tone="unknown">
       <div class="min-w-0 flex-1">{loadError}</div>
@@ -237,4 +310,5 @@
       compact
     />
   {/if}
-</HealthSection>
+  </div>
+</section>

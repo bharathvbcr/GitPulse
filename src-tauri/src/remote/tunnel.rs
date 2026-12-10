@@ -5,6 +5,7 @@
 //! steering verification delegate directly to the single audited
 //! `waylode-protocol` crate (Opus R1/R2/R6, #20, #23, #31).
 
+use crate::alerts::approval_broker::ApprovalTicketSummary;
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
 use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorProvider};
@@ -15,21 +16,31 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
-pub use waylode_protocol::canonical::steering_text_sha256_hex;
+pub use waylode_protocol::canonical::{
+    derive_pairing_safety_code, derive_pairing_safety_code_b64, steering_text_sha256_hex,
+};
 pub use waylode_protocol::crypto::{
-    sign_relay_request, verify_approval_decision, verify_steering_confirm,
-    EpochHandshakeReplayGuard, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession,
-    DEVICE_HEADER, NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+    seal_preview, sign_relay_request, verify_agent_lifecycle, verify_approval_decision,
+    verify_steering_confirm, verify_workspace_tx_commit, EpochHandshakeReplayGuard, NoiseHandshake,
+    RelayAuthHeaders, RevocationPolicy, TunnelSession, DEVICE_HEADER, NOISE_PARAMS,
+    REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
 };
 pub use waylode_protocol::wire::{
-    ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
-    CapabilitySet, ControlPlaneEvent, DeviceCertificate, FrameClass, OuterFrame, SessionSnapshot,
-    SignedApprovalDecision, SignedSteeringConfirm, SubagentSummary, WakePushFrame, GPTF_VERSION,
-    MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES,
+    bound_inbox_snapshot_sessions, AgentLifecycleAction, AgentLifecycleReq, AgentLifecycleResp,
+    AgentLifecycleStatus, ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome,
+    ApprovalResolvedEvent, ApprovalTicket, BlastRadiusSummary, CapabilitySet, ControlPlaneEvent,
+    DeviceCertificate, DiffHunkFile, FrameClass, OuterFrame, SessionDiffReq, SessionDiffResp,
+    SessionSnapshot, SignedAgentLifecycle, SignedApprovalDecision, SignedSteeringConfirm,
+    SignedWorkspaceTxCommit, SubagentSummary, WakePushFrame, WakePushKind, WorkspaceFileSummary,
+    WorkspaceInspectReq, WorkspaceInspectionPayload, WorkspacePlannedStep, WorkspaceRecipeKind,
+    WorkspaceStepKind, WorkspaceStepReceipt, WorkspaceStepStatus, WorkspaceStreamAck,
+    WorkspaceStreamChunk, WorkspaceStreamKind, WorkspaceSummary, WorkspaceTxOutcome,
+    WorkspaceTxPlan, WorkspaceTxPlanReq, WorkspaceTxResult, GPTF_VERSION, MAX_CONTROL_FRAME_BYTES,
+    MAX_PREVIEW_CT_BYTES, MAX_PTY_FRAME_BYTES, MAX_WORKSPACE_FRAME_BYTES,
 };
 use waylode_protocol::ProtocolError;
 
@@ -86,10 +97,43 @@ pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
 
+/// Inbound Noise `IK` handshake initiation sent by a paired mobile client on `/v1/tunnel/ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseIkInitFrame {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub stream_id: String,
+    pub from_device: String,
+    #[serde(default)]
+    pub to_devices: Vec<String>,
+    pub handshake_init_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_b64: Option<String>,
+}
+
+/// Outbound Noise `IK` handshake response emitted by the desktop host after
+/// `HostNoiseManager::accept_mobile` verifies the mobile certificate and revocations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseIkRespFrame {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub stream_id: String,
+    pub from_device: String,
+    #[serde(default)]
+    pub to_devices: Vec<String>,
+    pub handshake_resp_b64: String,
+}
+
 /// Wire message multiplexed on `/v1/tunnel/ws` text frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RelayWireMessage {
+    /// Mobile-initiated Noise `IK` handshake frame (`{v: 1, type: "noise_ik_init", ...}`).
+    NoiseIkInit(NoiseIkInitFrame),
+    /// Host Noise `IK` handshake response (`{v: 1, type: "noise_ik_resp", ...}`).
+    NoiseIkResp(NoiseIkRespFrame),
     /// Relay cursor-gap event (`{type: "cursor_gap", current_epoch, oldest_available_seq, latest_seq}`).
     CursorGap(Box<ControlPlaneEvent>),
     /// Metadata-free wake push (`{v: 1, kind, host_device, stream_seq, expires_at, preview_ct_b64?}`).
@@ -319,6 +363,56 @@ pub fn build_host_tunnel_url(
     Ok((full, request_uri))
 }
 
+/// Compact E2EE lock-screen preview payload sealed into `WakePushFrame.preview_ct_b64` (Opus R8).
+///
+/// Security invariant: NEVER includes full command bodies or `canonical_input` arguments.
+/// Only carries the repository label, tool name, and metadata needed for tap deep-linking
+/// and lock-screen Deny signing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalWakePreview {
+    pub ticket_id: String,
+    pub host_id: String,
+    pub input_sha256: String,
+    pub expires_at: i64,
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn repo_label_from_cwd(cwd: &str) -> String {
+    Path::new(cwd)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| truncate_chars(s, 64))
+        .unwrap_or_else(|| "workspace".to_string())
+}
+
+/// Builds a short JSON preview for an opened approval ticket without full command bodies (Opus R8).
+pub fn build_approval_wake_preview(ticket: &ApprovalTicketSummary) -> ApprovalWakePreview {
+    let repo_label = repo_label_from_cwd(&ticket.cwd);
+    let tool_name = truncate_chars(&ticket.tool_name, 64);
+    ApprovalWakePreview {
+        ticket_id: ticket.ticket_id.clone(),
+        host_id: ticket.host_id.clone(),
+        input_sha256: ticket.input_sha256.clone(),
+        expires_at: ticket.expires_at,
+        title: format!("Approval: {tool_name}"),
+        subtitle: repo_label.clone(),
+        body: format!("{tool_name} in {repo_label} — tap to inspect full command"),
+    }
+}
+
 /// Manages per-mobile-device `waylode_protocol::crypto::TunnelSession`s on the
 /// host, tied to a single `host_epoch`, `EpochHandshakeReplayGuard`, and
 /// mandatory [`RevocationCache`].
@@ -326,6 +420,7 @@ pub struct HostNoiseManager {
     host_device_id: String,
     host_epoch: u64,
     sessions: HashMap<String, TunnelSession>,
+    peer_x25519_pubs: HashMap<String, [u8; 32]>,
     msg1_guard: EpochHandshakeReplayGuard,
 }
 
@@ -335,8 +430,57 @@ impl HostNoiseManager {
             host_device_id: host_device_id.into(),
             host_epoch,
             sessions: HashMap::new(),
+            peer_x25519_pubs: HashMap::new(),
             msg1_guard: EpochHandshakeReplayGuard::new(host_epoch, MSG1_REPLAY_GUARD_CAPACITY),
         }
+    }
+
+    /// Registers a paired mobile peer's static X25519 public key for sealed wake push previews.
+    pub fn register_peer_x25519(&mut self, device_id: impl Into<String>, x25519_pub: [u8; 32]) {
+        self.peer_x25519_pubs.insert(device_id.into(), x25519_pub);
+    }
+
+    /// Builds sealed `RelayWireMessage::WakePush` frames for every paired mobile peer (Opus R8).
+    pub fn build_approval_wake_frames(
+        &self,
+        host_ed25519_seed: &[u8; 32],
+        ticket: &ApprovalTicketSummary,
+        stream_seq: u64,
+    ) -> Vec<RelayWireMessage> {
+        let preview = build_approval_wake_preview(ticket);
+        let Ok(plaintext) = serde_json::to_vec(&preview) else {
+            return Vec::new();
+        };
+
+        let mut peer_ids: Vec<&String> = self.peer_x25519_pubs.keys().collect();
+        peer_ids.sort();
+
+        let mut frames = Vec::with_capacity(peer_ids.len());
+        for peer_id in peer_ids {
+            let Some(peer_x25519_pub) = self.peer_x25519_pubs.get(peer_id) else {
+                continue;
+            };
+            let preview_ct_b64 = match seal_preview(
+                &self.host_device_id,
+                host_ed25519_seed,
+                peer_x25519_pub,
+                &plaintext,
+            ) {
+                Ok(sealed) if sealed.len() <= MAX_PREVIEW_CT_BYTES => {
+                    Some(base64::engine::general_purpose::STANDARD.encode(sealed))
+                }
+                _ => None,
+            };
+            frames.push(RelayWireMessage::WakePush(WakePushFrame {
+                v: GPTF_VERSION,
+                kind: WakePushKind::Approval,
+                host_device: self.host_device_id.clone(),
+                stream_seq,
+                expires_at: ticket.expires_at,
+                preview_ct_b64,
+            }));
+        }
+        frames
     }
 
     pub fn host_device_id(&self) -> &str {
@@ -387,6 +531,14 @@ impl HostNoiseManager {
         let _ = hs.read_message_guarded(msg1, &mut self.msg1_guard)?;
         let msg2 = hs.write_message(&[])?;
         let session = hs.into_transport()?;
+        if let Ok(raw_pub) =
+            base64::engine::general_purpose::STANDARD.decode(cert.x25519_pub_b64.trim())
+        {
+            if let Ok(pub_arr) = <[u8; 32]>::try_from(raw_pub.as_slice()) {
+                self.peer_x25519_pubs
+                    .insert(cert.device_id.clone(), pub_arr);
+            }
+        }
         self.sessions.insert(cert.device_id.clone(), session);
         Ok(msg2)
     }
@@ -396,13 +548,59 @@ impl HostNoiseManager {
         let revoked: Vec<String> = self
             .sessions
             .keys()
+            .chain(self.peer_x25519_pubs.keys())
             .filter(|id| revocations.is_revoked(id))
             .cloned()
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
             .collect();
         for id in &revoked {
             self.sessions.remove(id);
+            self.peer_x25519_pubs.remove(id);
         }
         revoked
+    }
+
+    /// Encrypts a [`ControlPlaneEvent`] into a `GPTF` v1 [`OuterFrame`] for a
+    /// single active paired mobile session.
+    pub fn seal_for_mobile(
+        &mut self,
+        peer_id: &str,
+        class: FrameClass,
+        ttl_sec: u32,
+        event: &ControlPlaneEvent,
+    ) -> Result<OuterFrame, ProtocolError> {
+        let plaintext =
+            serde_json::to_vec(event).map_err(|e| ProtocolError::Json(e.to_string()))?;
+        let stream_id = self.stream_id();
+        let session = self
+            .sessions
+            .get_mut(peer_id)
+            .ok_or_else(|| ProtocolError::Noise(format!("no Noise session for '{peer_id}'")))?;
+        let wire_ct = session.encrypt(&plaintext)?;
+        let max_wire = match class {
+            FrameClass::Pty => MAX_PTY_FRAME_BYTES,
+            FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+            FrameClass::Workspace => MAX_WORKSPACE_FRAME_BYTES,
+        };
+        if wire_ct.len() > max_wire {
+            return Err(ProtocolError::TooLarge(format!(
+                "encrypted frame {} bytes exceeds {max_wire}",
+                wire_ct.len()
+            )));
+        }
+        let seq = session.send_seq();
+        Ok(OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{stream_id}:{seq}"),
+            stream_id,
+            seq,
+            from_device: self.host_device_id.clone(),
+            to_devices: vec![peer_id.to_string()],
+            ttl_sec,
+            class,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&wire_ct),
+        })
     }
 
     /// Encrypts a [`ControlPlaneEvent`] into `GPTF` v1 [`OuterFrame`]s for
@@ -422,6 +620,7 @@ impl HostNoiseManager {
             let max_wire = match class {
                 FrameClass::Pty => MAX_PTY_FRAME_BYTES,
                 FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+                FrameClass::Workspace => MAX_WORKSPACE_FRAME_BYTES,
             };
             if wire_ct.len() > max_wire {
                 return Err(ProtocolError::TooLarge(format!(
@@ -445,6 +644,25 @@ impl HostNoiseManager {
         Ok(frames)
     }
 
+    /// Encrypts a sequence of [`WorkspaceStreamChunk`]s as [`FrameClass::Workspace`]
+    /// outer frames for every active paired mobile session, enforcing per-frame
+    /// `MAX_WORKSPACE_FRAME_BYTES` and replay-protected Noise transport sequences.
+    pub fn broadcast_workspace_chunks(
+        &mut self,
+        ttl_sec: u32,
+        chunks: &[WorkspaceStreamChunk],
+    ) -> Result<Vec<OuterFrame>, ProtocolError> {
+        let mut out = Vec::with_capacity(chunks.len() * self.sessions.len());
+        for chunk in chunks {
+            let event = ControlPlaneEvent::WorkspaceStreamChunk {
+                chunk: chunk.clone(),
+            };
+            let frames = self.broadcast_event(FrameClass::Workspace, ttl_sec, &event)?;
+            out.extend(frames);
+        }
+        Ok(out)
+    }
+
     /// Decrypts an inbound `GPTF` v1 [`OuterFrame`] from `frame.from_device`
     /// via `TunnelSession::decrypt` (1024-bit sliding replay window + Poly1305 AEAD).
     pub fn open_from_mobile(
@@ -460,6 +678,7 @@ impl HostNoiseManager {
         }
         if revocations.is_revoked(&frame.from_device) {
             self.sessions.remove(&frame.from_device);
+            self.peer_x25519_pubs.remove(&frame.from_device);
             return Err(ProtocolError::Revoked(frame.from_device.clone()));
         }
         // A stream_id that carries no parseable epoch is refused, not skipped:
@@ -495,6 +714,7 @@ impl HostNoiseManager {
         let max_wire = match frame.class {
             FrameClass::Pty => MAX_PTY_FRAME_BYTES,
             FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+            FrameClass::Workspace => MAX_WORKSPACE_FRAME_BYTES,
         };
         if wire_ct.len() > max_wire {
             return Err(ProtocolError::TooLarge(format!(
@@ -633,6 +853,12 @@ pub enum TunnelSessionEnd {
     TransportError(String),
 }
 
+/// Default interval between outbound WebSocket `Ping` frames on the host tunnel.
+pub const DEFAULT_HOST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+/// Default maximum silence window without any inbound WebSocket frame or `Pong`
+/// before closing a half-open host tunnel and releasing approvals to native prompts.
+pub const DEFAULT_HOST_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Configuration for running an outbound host WSS tunnel connection.
 pub struct HostTunnelParams {
     pub relay_url: String,
@@ -640,6 +866,22 @@ pub struct HostTunnelParams {
     pub state_dir: PathBuf,
     pub after_epoch: u64,
     pub after_seq: u64,
+    /// Optional override for the outbound WebSocket `Ping` interval (defaults to
+    /// [`DEFAULT_HOST_HEARTBEAT_INTERVAL`]).
+    pub heartbeat_interval: Option<Duration>,
+    /// Optional override for the inbound read / `Pong` deadline (defaults to
+    /// [`DEFAULT_HOST_READ_TIMEOUT`]).
+    pub read_timeout: Option<Duration>,
+}
+
+fn release_remote_approvals(state_dir: &Path, reason: impl Into<String>) {
+    let _ = write_remote_approval_state(
+        state_dir,
+        &RemoteApprovalState::ReleasedToNative {
+            reason: reason.into(),
+            updated_at_ms: now_unix_ms(),
+        },
+    );
 }
 
 /// Runs one outbound WSS connection to `gitpulse-relay`:
@@ -659,7 +901,36 @@ pub async fn run_host_tunnel_once(
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    run_host_tunnel_once_with_tickets(
+        params,
+        trust,
+        revocations,
+        noise_mgr,
+        snapshot_provider,
+        inbound_tx,
+        outbound_rx,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs one outbound WSS connection to `gitpulse-relay` and emits sealed
+/// `RelayWireMessage::WakePush` frames whenever `ApprovalBroker` opens a ticket
+/// on `ticket_opened_rx`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_once_with_tickets(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    mut ticket_opened_rx: Option<&mut broadcast::Receiver<ApprovalTicketSummary>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> TunnelSessionEnd {
     match trust.keychain_status() {
@@ -798,23 +1069,46 @@ pub async fn run_host_tunnel_once(
     )
     .await
     {
+        release_remote_approvals(&params.state_dir, format!("ws_snapshot_send_error: {err}"));
         return TunnelSessionEnd::TransportError(err);
     }
+
+    let heartbeat_interval = params
+        .heartbeat_interval
+        .unwrap_or(DEFAULT_HOST_HEARTBEAT_INTERVAL)
+        .max(Duration::from_millis(1));
+    let read_timeout = params
+        .read_timeout
+        .unwrap_or(DEFAULT_HOST_READ_TIMEOUT)
+        .max(Duration::from_millis(1));
+
+    let mut ping_interval = tokio::time::interval(heartbeat_interval);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate tick so the first Ping fires after `heartbeat_interval`.
+    ping_interval.tick().await;
+
+    let read_deadline = tokio::time::sleep(read_timeout);
+    tokio::pin!(read_deadline);
 
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = write_remote_approval_state(
-                        &params.state_dir,
-                        &RemoteApprovalState::ReleasedToNative {
-                            reason: "daemon_shutdown".into(),
-                            updated_at_ms: now_unix_ms(),
-                        },
-                    );
+                    release_remote_approvals(&params.state_dir, "daemon_shutdown");
                     return TunnelSessionEnd::Shutdown;
                 }
+            }
+            _ = ping_interval.tick() => {
+                if let Err(e) = ws_sink.send(Message::Ping(Vec::new().into())).await {
+                    release_remote_approvals(&params.state_dir, format!("ws_ping_error: {e}"));
+                    return TunnelSessionEnd::TransportError(format!("ws ping: {e}"));
+                }
+            }
+            _ = &mut read_deadline => {
+                let _ = ws_sink.send(Message::Close(None)).await;
+                release_remote_approvals(&params.state_dir, "ws_heartbeat_timeout");
+                return TunnelSessionEnd::TransportError("ws heartbeat timeout".into());
             }
             maybe_out = async {
                 match outbound_rx.as_mut() {
@@ -825,100 +1119,363 @@ pub async fn run_host_tunnel_once(
                 if let Some(msg) = maybe_out {
                     if let Ok(json) = serde_json::to_string(&msg) {
                         if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                            release_remote_approvals(
+                                &params.state_dir,
+                                format!("ws_send_error: {e}"),
+                            );
                             return TunnelSessionEnd::TransportError(format!("ws send: {e}"));
                         }
+                    }
+                }
+            }
+            maybe_ticket = async {
+                match ticket_opened_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match maybe_ticket {
+                    Ok(ticket) => {
+                        snapshot_seq = snapshot_seq.saturating_add(1);
+                        let wake_frames = {
+                            let mgr = noise_mgr
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            mgr.build_approval_wake_frames(&seed, &ticket, snapshot_seq)
+                        };
+                        for wake_msg in wake_frames {
+                            if let Ok(json) = serde_json::to_string(&wake_msg) {
+                                if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                                    return TunnelSessionEnd::TransportError(format!("ws send wake_push: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {
+                        ticket_opened_rx = None;
                     }
                 }
             }
             maybe_in = ws_source.next() => {
                 match maybe_in {
                     None => {
+                        release_remote_approvals(&params.state_dir, "ws_stream_closed");
                         return TunnelSessionEnd::TransportError("ws stream closed".into());
                     }
                     Some(Err(e)) => {
+                        release_remote_approvals(&params.state_dir, format!("ws_read_error: {e}"));
                         return TunnelSessionEnd::TransportError(format!("ws read: {e}"));
                     }
-                    Some(Ok(Message::Ping(payload))) => {
-                        if let Err(e) = ws_sink.send(Message::Pong(payload)).await {
-                            return TunnelSessionEnd::TransportError(format!("ws pong: {e}"));
-                        }
-                    }
-                    Some(Ok(Message::Close(frame))) => {
-                        let (code, reason) = frame
-                            .map(|f| (u16::from(f.code), f.reason.to_string()))
-                            .unwrap_or((u16::from(CloseCode::Normal), String::new()));
-                        if code == WS_CLOSE_REVOKED_OR_DOWNGRADED {
-                            let _ = write_remote_approval_state(
-                                &params.state_dir,
-                                &RemoteApprovalState::ReleasedToNative {
-                                    reason: if reason.is_empty() {
-                                        "relay_close_4003".into()
-                                    } else {
-                                        format!("relay_close_4003: {reason}")
-                                    },
-                                    updated_at_ms: now_unix_ms(),
-                                },
-                            );
-                            return TunnelSessionEnd::RevokedOrDowngraded(reason);
-                        }
-                        if code == WS_CLOSE_GOING_AWAY {
-                            return TunnelSessionEnd::GoingAway(reason);
-                        }
-                        return TunnelSessionEnd::TransportError(format!(
-                            "ws closed ({code}): {reason}"
-                        ));
-                    }
-                    Some(Ok(Message::Text(text))) => {
-                        if let Ok(wire) = serde_json::from_str::<RelayWireMessage>(&text) {
-                            match wire {
-                                RelayWireMessage::CursorGap(event)
-                                    if matches!(*event, ControlPlaneEvent::CursorGap { .. }) =>
-                                {
-                                    snapshot_seq += 1;
-                                    if let Err(err) = emit_inbox_snapshot(
-                                        &mut ws_sink,
-                                        &params.host_device_id,
-                                        snapshot_seq,
-                                        noise_mgr,
-                                        snapshot_provider,
-                                    )
-                                    .await
-                                    {
-                                        return TunnelSessionEnd::TransportError(err);
-                                    }
+                    Some(Ok(msg)) => {
+                        read_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + read_timeout);
+                        match msg {
+                            Message::Ping(payload) => {
+                                if let Err(e) = ws_sink.send(Message::Pong(payload)).await {
+                                    release_remote_approvals(
+                                        &params.state_dir,
+                                        format!("ws_pong_error: {e}"),
+                                    );
+                                    return TunnelSessionEnd::TransportError(format!("ws pong: {e}"));
                                 }
-                                RelayWireMessage::Frame(outer) => {
-                                    let opened = {
-                                        let rev = revocations
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        let mut mgr = noise_mgr
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        mgr.open_from_mobile(&outer, &rev)
-                                    };
-                                    if let Ok(event) = opened {
-                                        if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
+                            }
+                            Message::Pong(_) => {}
+                            Message::Close(frame) => {
+                                let (code, reason) = frame
+                                    .map(|f| (u16::from(f.code), f.reason.to_string()))
+                                    .unwrap_or((u16::from(CloseCode::Normal), String::new()));
+                                if code == WS_CLOSE_REVOKED_OR_DOWNGRADED {
+                                    release_remote_approvals(
+                                        &params.state_dir,
+                                        if reason.is_empty() {
+                                            "relay_close_4003".to_string()
+                                        } else {
+                                            format!("relay_close_4003: {reason}")
+                                        },
+                                    );
+                                    return TunnelSessionEnd::RevokedOrDowngraded(reason);
+                                }
+                                if code == WS_CLOSE_GOING_AWAY {
+                                    release_remote_approvals(
+                                        &params.state_dir,
+                                        if reason.is_empty() {
+                                            "relay_going_away".to_string()
+                                        } else {
+                                            format!("relay_going_away: {reason}")
+                                        },
+                                    );
+                                    return TunnelSessionEnd::GoingAway(reason);
+                                }
+                                release_remote_approvals(
+                                    &params.state_dir,
+                                    format!("ws_closed_{code}: {reason}"),
+                                );
+                                return TunnelSessionEnd::TransportError(format!(
+                                    "ws closed ({code}): {reason}"
+                                ));
+                            }
+                            Message::Text(text) => {
+                                if let Ok(wire) = serde_json::from_str::<RelayWireMessage>(&text) {
+                                    match wire {
+                                        RelayWireMessage::NoiseIkInit(init)
+                                            if init.msg_type == "noise_ik_init" =>
+                                        {
+                                            if init.v != GPTF_VERSION {
+                                                log::warn!(
+                                                    target: "wayloded",
+                                                    "rejecting noise_ik_init with unsupported version {}",
+                                                    init.v
+                                                );
+                                                continue;
+                                            }
+                                            let expected_stream_id = noise_mgr
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .stream_id();
+                                            if init.stream_id != expected_stream_id {
+                                                log::warn!(
+                                                    target: "wayloded",
+                                                    "rejecting noise_ik_init stream_id mismatch: expected {expected_stream_id}, got {}",
+                                                    init.stream_id
+                                                );
+                                                continue;
+                                            }
+                                            let Some(cert_b64) = init.certificate_b64.as_deref() else {
+                                                log::warn!(
+                                                    target: "wayloded",
+                                                    "rejecting noise_ik_init from '{}' without DeviceCertificate v2",
+                                                    init.from_device
+                                                );
+                                                continue;
+                                            };
+                                            let cert_bytes = match base64::engine::general_purpose::STANDARD
+                                                .decode(cert_b64.trim())
+                                            {
+                                                Ok(b) => b,
+                                                Err(e) => {
+                                                    log::warn!(
+                                                        target: "wayloded",
+                                                        "rejecting noise_ik_init with invalid certificate_b64: {e}"
+                                                    );
+                                                    continue;
+                                                }
+                                            };
+                                            let cert: DeviceCertificate =
+                                                match serde_json::from_slice(&cert_bytes) {
+                                                    Ok(c) => c,
+                                                    Err(e) => {
+                                                        log::warn!(
+                                                            target: "wayloded",
+                                                            "rejecting noise_ik_init with malformed DeviceCertificate JSON: {e}"
+                                                        );
+                                                        continue;
+                                                    }
+                                                };
+                                            if cert.device_id != init.from_device {
+                                                log::warn!(
+                                                    target: "wayloded",
+                                                    "rejecting noise_ik_init device_id mismatch: frame={}, cert={}",
+                                                    init.from_device,
+                                                    cert.device_id
+                                                );
+                                                continue;
+                                            }
+                                            let msg1 = match base64::engine::general_purpose::STANDARD
+                                                .decode(init.handshake_init_b64.trim())
+                                            {
+                                                Ok(b) => b,
+                                                Err(e) => {
+                                                    log::warn!(
+                                                        target: "wayloded",
+                                                        "rejecting noise_ik_init with invalid handshake_init_b64: {e}"
+                                                    );
+                                                    continue;
+                                                }
+                                            };
+                                            let host_x25519 = match trust.host_noise_static_x25519() {
+                                                Ok(secret) => secret,
+                                                Err(TrustAnchorError::KeychainLocked(reason))
+                                                | Err(TrustAnchorError::Unavailable(reason)) => {
+                                                    let _ = write_remote_approval_state(
+                                                        &params.state_dir,
+                                                        &RemoteApprovalState::ReleasedToNative {
+                                                            reason: format!("keychain_locked: {reason}"),
+                                                            updated_at_ms: now_unix_ms(),
+                                                        },
+                                                    );
+                                                    return TunnelSessionEnd::KeychainLocked(reason);
+                                                }
+                                                Err(err) => {
+                                                    log::warn!(
+                                                        target: "wayloded",
+                                                        "failed to read host Noise X25519 static key: {err}"
+                                                    );
+                                                    continue;
+                                                }
+                                            };
+                                            let accepted = {
+                                                let rev = revocations
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                let mut mgr = noise_mgr
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                mgr.accept_mobile(
+                                                    &host_x25519,
+                                                    &cert,
+                                                    &rev,
+                                                    &msg1,
+                                                    now_unix_secs(),
+                                                )
+                                            };
+                                            match accepted {
+                                                Ok(msg2) => {
+                                                    let resp = NoiseIkRespFrame {
+                                                        v: GPTF_VERSION,
+                                                        msg_type: "noise_ik_resp".into(),
+                                                        stream_id: expected_stream_id,
+                                                        from_device: params.host_device_id.clone(),
+                                                        to_devices: vec![init.from_device],
+                                                        handshake_resp_b64:
+                                                            base64::engine::general_purpose::STANDARD
+                                                                .encode(&msg2),
+                                                    };
+                                                    if let Ok(resp_json) = serde_json::to_string(&resp) {
+                                                        if let Err(e) =
+                                                            ws_sink.send(Message::Text(resp_json.into())).await
+                                                        {
+                                                            release_remote_approvals(
+                                                                &params.state_dir,
+                                                                format!("ws_noise_ik_resp_send_error: {e}"),
+                                                            );
+                                                            return TunnelSessionEnd::TransportError(
+                                                                format!("send noise_ik_resp: {e}"),
+                                                            );
+                                                        }
+                                                    }
+                                                    snapshot_seq += 1;
+                                                    if let Err(err) = emit_inbox_snapshot(
+                                                        &mut ws_sink,
+                                                        &params.host_device_id,
+                                                        snapshot_seq,
+                                                        noise_mgr,
+                                                        snapshot_provider,
+                                                    )
+                                                    .await
+                                                    {
+                                                        release_remote_approvals(
+                                                            &params.state_dir,
+                                                            format!("ws_snapshot_send_error: {err}"),
+                                                        );
+                                                        return TunnelSessionEnd::TransportError(err);
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    log::warn!(
+                                                        target: "wayloded",
+                                                        "HostNoiseManager::accept_mobile rejected '{}': {err}",
+                                                        cert.device_id
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        RelayWireMessage::CursorGap(event)
+                                            if matches!(*event, ControlPlaneEvent::CursorGap { .. }) =>
+                                        {
                                             snapshot_seq += 1;
-                                            let _ = emit_inbox_snapshot(
+                                            if let Err(err) = emit_inbox_snapshot(
                                                 &mut ws_sink,
                                                 &params.host_device_id,
                                                 snapshot_seq,
                                                 noise_mgr,
                                                 snapshot_provider,
                                             )
-                                            .await;
+                                            .await
+                                            {
+                                                release_remote_approvals(
+                                                    &params.state_dir,
+                                                    format!("ws_snapshot_send_error: {err}"),
+                                                );
+                                                return TunnelSessionEnd::TransportError(err);
+                                            }
                                         }
-                                        if let Some(tx) = inbound_tx {
-                                            let _ = tx.send((outer.from_device, event)).await;
+                                        RelayWireMessage::Frame(outer) => {
+                                            let opened = {
+                                                let rev = revocations
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                let mut mgr = noise_mgr
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                mgr.open_from_mobile(&outer, &rev)
+                                            };
+                                            if let Ok(event) = opened {
+                                                if let ControlPlaneEvent::Ping { ts_ms } = &event {
+                                                    let pong_frame = {
+                                                        let mut mgr = noise_mgr
+                                                            .lock()
+                                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                        mgr.seal_for_mobile(
+                                                            &outer.from_device,
+                                                            FrameClass::Control,
+                                                            60,
+                                                            &ControlPlaneEvent::Pong {
+                                                                ts_ms: *ts_ms,
+                                                            },
+                                                        )
+                                                    };
+                                                    if let Ok(frame) = pong_frame {
+                                                        if let Ok(json) = serde_json::to_string(&frame) {
+                                                            if let Err(e) = ws_sink
+                                                                .send(Message::Text(json.into()))
+                                                                .await
+                                                            {
+                                                                release_remote_approvals(
+                                                                    &params.state_dir,
+                                                                    format!("ws_pong_event_error: {e}"),
+                                                                );
+                                                                return TunnelSessionEnd::TransportError(
+                                                                    format!("ws pong event: {e}"),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
+                                                    snapshot_seq += 1;
+                                                    if let Err(err) = emit_inbox_snapshot(
+                                                        &mut ws_sink,
+                                                        &params.host_device_id,
+                                                        snapshot_seq,
+                                                        noise_mgr,
+                                                        snapshot_provider,
+                                                    )
+                                                    .await
+                                                    {
+                                                        release_remote_approvals(
+                                                            &params.state_dir,
+                                                            format!("ws_snapshot_send_error: {err}"),
+                                                        );
+                                                        return TunnelSessionEnd::TransportError(err);
+                                                    }
+                                                }
+                                                if let Some(tx) = inbound_tx {
+                                                    let _ = tx.send((outer.from_device, event)).await;
+                                                }
+                                            }
                                         }
+                                        RelayWireMessage::NoiseIkInit(_)
+                                        | RelayWireMessage::NoiseIkResp(_)
+                                        | RelayWireMessage::CursorGap(_)
+                                        | RelayWireMessage::WakePush(_) => {}
                                     }
                                 }
-                                RelayWireMessage::CursorGap(_) | RelayWireMessage::WakePush(_) => {}
                             }
+                            _ => {}
                         }
                     }
-                    Some(Ok(_)) => {}
                 }
             }
         }
@@ -937,7 +1494,8 @@ where
     E: std::fmt::Display,
 {
     let open_approvals = snapshot_provider.open_approvals();
-    let sessions = snapshot_provider.sessions();
+    let mut sessions = snapshot_provider.sessions();
+    bound_inbox_snapshot_sessions(&mut sessions);
     let frames = {
         let mut mgr = noise_mgr
             .lock()
@@ -976,6 +1534,219 @@ pub(crate) fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Converts a relay WebSocket or HTTP URL into its normalized HTTP(S) origin
+/// for signed REST endpoints (`/v1/identity/revocations`, `/v1/enrolments`, etc.).
+pub fn relay_ws_to_http_base(relay_url: &str) -> Result<String, String> {
+    let trimmed = relay_url.trim().trim_end_matches('/');
+    let stripped = trimmed
+        .strip_suffix("/v1/tunnel/ws")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let converted = if let Some(rest) = stripped.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = stripped.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else if stripped.starts_with("https://") || stripped.starts_with("http://") {
+        stripped.to_string()
+    } else {
+        return Err(format!("unsupported relay URL scheme: {relay_url:?}"));
+    };
+    let parsed = url::Url::parse(&converted).map_err(|e| format!("invalid relay URL: {e}"))?;
+    if parsed.scheme() == "http" {
+        let host = parsed.host_str().unwrap_or_default();
+        if !matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+            return Err(format!(
+                "refusing cleartext HTTP relay URL for non-loopback host {host:?}"
+            ));
+        }
+    }
+    Ok(converted)
+}
+
+/// Builds a fail-closed `reqwest::Client` using the relay's explicit `ring`-backed
+/// rustls config. Enforces `https_only(true)` for all non-loopback URLs.
+pub fn build_relay_http_client(http_base: &str) -> Result<reqwest::Client, String> {
+    let parsed = url::Url::parse(http_base).map_err(|e| format!("invalid http_base: {e}"))?;
+    let is_loopback = matches!(
+        parsed.host_str().unwrap_or_default(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    );
+    let tls = relay_tls_client_config()?;
+    reqwest::Client::builder()
+        .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+        .https_only(!is_loopback)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("build relay http client: {e}"))
+}
+
+/// Pending mobile enrollment returned by `GET /v1/enrolments`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingEnrollment {
+    pub device_id: String,
+    pub x25519_public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_pub_p256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_token: Option<String>,
+}
+
+/// Signed `DeviceCertificate` v2 + payload submitted to `POST /v1/enrolments/{id}/approve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentApprovalPayload {
+    pub certificate_b64: String,
+    pub payload_b64: String,
+}
+
+/// Policy hook invoked by the relay supervisor to decide whether a pending mobile
+/// enrollment should be approved with a signed `DeviceCertificate` v2.
+pub trait EnrollmentApprover: Send + Sync {
+    fn approve_pending(&self, pending: &PendingEnrollment) -> Option<EnrollmentApprovalPayload>;
+}
+
+/// Default no-op enrollment approver when no interactive desktop approval is queued.
+#[derive(Debug, Default)]
+pub struct NoopEnrollmentApprover;
+
+impl EnrollmentApprover for NoopEnrollmentApprover {
+    fn approve_pending(&self, _pending: &PendingEnrollment) -> Option<EnrollmentApprovalPayload> {
+        None
+    }
+}
+
+/// Fetches the Account IdentityKey-signed [`waylode_protocol::wire::SignedRevocationList`]
+/// via Ed25519-signed `GET /v1/identity/revocations`.
+pub async fn fetch_signed_revocation_list(
+    http: &reqwest::Client,
+    http_base: &str,
+    host_device_id: &str,
+    host_ed25519_seed: &[u8; 32],
+) -> Result<waylode_protocol::wire::SignedRevocationList, String> {
+    let path = "/v1/identity/revocations";
+    let headers = sign_relay_request(
+        host_device_id,
+        host_ed25519_seed,
+        "GET",
+        path,
+        now_unix_ms(),
+        &[],
+    )
+    .map_err(|e| format!("sign GET {path}: {e}"))?;
+
+    let mut req = http.get(format!("{http_base}{path}"));
+    for (name, value) in headers.pairs() {
+        req = req.header(name, value);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("GET {path} failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GET {path} returned HTTP {}", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("read GET {path} body: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("parse SignedRevocationList: {e}"))
+}
+
+/// Lists pending mobile enrollments via Ed25519-signed `GET /v1/enrolments`.
+pub async fn fetch_pending_enrollments(
+    http: &reqwest::Client,
+    http_base: &str,
+    host_device_id: &str,
+    host_ed25519_seed: &[u8; 32],
+) -> Result<Vec<PendingEnrollment>, String> {
+    let path = "/v1/enrolments";
+    let headers = sign_relay_request(
+        host_device_id,
+        host_ed25519_seed,
+        "GET",
+        path,
+        now_unix_ms(),
+        &[],
+    )
+    .map_err(|e| format!("sign GET {path}: {e}"))?;
+
+    let mut req = http.get(format!("{http_base}{path}"));
+    for (name, value) in headers.pairs() {
+        req = req.header(name, value);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("GET {path} failed: {e}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("GET {path} returned HTTP {}", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("read GET {path} body: {e}"))?;
+    if let Ok(list) = serde_json::from_slice::<Vec<PendingEnrollment>>(&bytes) {
+        return Ok(list);
+    }
+    #[derive(Deserialize)]
+    struct Wrapped {
+        #[serde(default)]
+        enrolments: Vec<PendingEnrollment>,
+    }
+    serde_json::from_slice::<Wrapped>(&bytes)
+        .map(|w| w.enrolments)
+        .map_err(|e| format!("parse GET {path}: {e}"))
+}
+
+/// Approves a pending mobile enrollment via Ed25519-signed `POST /v1/enrolments/{id}/approve`.
+pub async fn approve_relay_enrollment(
+    http: &reqwest::Client,
+    http_base: &str,
+    host_device_id: &str,
+    host_ed25519_seed: &[u8; 32],
+    target_device_id: &str,
+    approval: &EnrollmentApprovalPayload,
+) -> Result<(), String> {
+    let path = format!("/v1/enrolments/{target_device_id}/approve");
+    let body = serde_json::to_vec(&serde_json::json!({
+        "certificate": approval.certificate_b64,
+        "payload": approval.payload_b64,
+    }))
+    .map_err(|e| format!("serialize approve body: {e}"))?;
+
+    let headers = sign_relay_request(
+        host_device_id,
+        host_ed25519_seed,
+        "POST",
+        &path,
+        now_unix_ms(),
+        &body,
+    )
+    .map_err(|e| format!("sign POST {path}: {e}"))?;
+
+    let mut req = http
+        .post(format!("{http_base}{path}"))
+        .header("Content-Type", "application/json")
+        .body(body);
+    for (name, value) in headers.pairs() {
+        req = req.header(name, value);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("POST {path} failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("POST {path} returned HTTP {}", resp.status()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1074,5 +1845,78 @@ mod tests {
             host_mgr.open_from_mobile(&valid_frame, &rev_cache).unwrap(),
             event
         );
+    }
+
+    #[test]
+    fn approval_wake_frame_seals_short_preview_without_full_command_body() {
+        use waylode_protocol::crypto::open_preview;
+
+        let host_ed_seed = [0x55u8; 32];
+        let host_ed_pub = ed25519_public_from_secret(&host_ed_seed);
+        let mob_x_secret = [0x66u8; 32];
+        let mob_x_pub = x25519_public_from_secret(&mob_x_secret);
+
+        let mut host_mgr = HostNoiseManager::new("host-mac-1", 7);
+        host_mgr.register_peer_x25519("mob-iphone-1", mob_x_pub);
+
+        let sensitive_command_arg =
+            "rm -rf /tmp/waylode-test-fixture --verbose --dry-run --target=staging";
+        let ticket = ApprovalTicketSummary {
+            ticket_id: "host-mac-1:tkt-42".into(),
+            host_id: "host-mac-1".into(),
+            session_id: "sess-1".into(),
+            dedup_key: "dedup-1".into(),
+            tool_name: "Bash".into(),
+            tool_summary: Some(sensitive_command_arg.into()),
+            cwd: "/Users/dev/src/GitPulse".into(),
+            input_sha256: "a".repeat(64),
+            canonical_input: format!("{{\"command\":\"{sensitive_command_arg}\"}}"),
+            waiter_count: 1,
+            issued_at: 1_800_000_000,
+            expires_at: 1_800_000_300,
+        };
+
+        let frames = host_mgr.build_approval_wake_frames(&host_ed_seed, &ticket, 11);
+        assert_eq!(frames.len(), 1);
+        let RelayWireMessage::WakePush(wake) = &frames[0] else {
+            panic!("expected RelayWireMessage::WakePush");
+        };
+        assert_eq!(wake.v, GPTF_VERSION);
+        assert_eq!(wake.kind, WakePushKind::Approval);
+        assert_eq!(wake.host_device, "host-mac-1");
+        assert_eq!(wake.stream_seq, 11);
+        assert_eq!(wake.expires_at, ticket.expires_at);
+
+        let ct_b64 = wake
+            .preview_ct_b64
+            .as_deref()
+            .expect("wake frame must carry sealed preview_ct_b64");
+        let ct_bytes = base64::engine::general_purpose::STANDARD
+            .decode(ct_b64)
+            .expect("valid base64 preview_ct");
+        assert!(
+            ct_bytes.len() <= MAX_PREVIEW_CT_BYTES,
+            "sealed preview {} exceeds {} bytes",
+            ct_bytes.len(),
+            MAX_PREVIEW_CT_BYTES
+        );
+
+        let opened = open_preview(&ct_bytes, &mob_x_secret, &host_ed_pub, "host-mac-1")
+            .expect("mobile device must open sealed preview with pinned host Ed25519 pubkey");
+        let opened_str = String::from_utf8(opened).expect("utf8 preview json");
+        assert!(
+            !opened_str.contains("waylode-test-fixture") && !opened_str.contains("--dry-run"),
+            "Opus R8 violation: preview plaintext must never include full command arguments"
+        );
+
+        let preview: ApprovalWakePreview =
+            serde_json::from_str(&opened_str).expect("valid ApprovalWakePreview JSON");
+        assert_eq!(preview.ticket_id, "host-mac-1:tkt-42");
+        assert_eq!(preview.host_id, "host-mac-1");
+        assert_eq!(preview.input_sha256, "a".repeat(64));
+        assert_eq!(preview.subtitle, "GitPulse");
+        assert!(preview.title.contains("Bash"));
+        assert!(preview.body.contains("Bash"));
+        assert!(preview.body.contains("GitPulse"));
     }
 }

@@ -11,13 +11,15 @@
 //! - Desktop connects directly as [`ClientRole::Controller`] at any time with
 //!   zero takeover handoff or drain wait.
 
+use crate::remote::pty_gate::LossyPtyStreamBuffer;
 #[cfg(unix)]
 use crate::terminal::host::proto::{
     self, ClientRole, Envelope, Hello, HostFrame, Request, TranscriptRangeRead,
     TranscriptSubscriptionAck, PROTOCOL,
 };
 #[cfg(unix)]
-use crate::terminal::TerminalListing;
+use crate::terminal::{TerminalListing, TranscriptRead, MAX_TRANSCRIPT_TAIL_BYTES};
+use base64::Engine as _;
 #[cfg(unix)]
 use std::collections::{BTreeSet, HashMap};
 #[cfg(unix)]
@@ -37,6 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
+use waylode_protocol::wire::ControlPlaneEvent;
 
 /// Coordinates `wayloded --relay`'s concurrent [`ClientRole::Observer`] link to
 /// `waylode-ptyd`. Desktop attaches directly as [`ClientRole::Controller`]
@@ -440,6 +443,156 @@ impl Drop for TranscriptPushObserver {
             let _ = handle.join();
         }
     }
+}
+
+/// Remote PTY bridge for `wayloded --relay` (session-scoped PTY unlock): bounded
+/// snapshots, gate-authorized input and resize, each sent over a short-lived
+/// peer connection so the daemon never competes with Desktop for `waylode-ptyd`.
+impl PtydPeerCoordinator {
+    /// Reads bounded scrollback for `session_key` from `waylode-ptyd` via `Request::Transcript`
+    /// and returns a `ControlPlaneEvent::PtySnapshot` ready for the Noise tunnel.
+    ///
+    /// Reads as a [`ClientRole::Observer`] peer, so `waylode-ptyd` always redacts
+    /// the tail; fails closed when the `waylode-ptyd` socket is not configured.
+    #[cfg(unix)]
+    pub fn fetch_transcript_snapshot(
+        &self,
+        session_key: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<ControlPlaneEvent, String> {
+        self.fetch_transcript_snapshot_for_run(session_key, None, max_bytes, timeout)
+    }
+
+    /// Reads bounded scrollback for `session_key` bound to an optional `expected_run_id`
+    /// so reused terminal IDs cannot serve stale transcript data from a prior run.
+    #[cfg(unix)]
+    pub fn fetch_transcript_snapshot_for_run(
+        &self,
+        session_key: &str,
+        expected_run_id: Option<String>,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<ControlPlaneEvent, String> {
+        let clamped_max = max_bytes.clamp(1, MAX_TRANSCRIPT_TAIL_BYTES);
+        let val = self.send_ptyd_request(
+            ClientRole::Observer,
+            Request::Transcript {
+                session: session_key.to_string(),
+                max_bytes: clamped_max,
+                redact: false,
+                run_id: expected_run_id,
+            },
+            &[],
+            timeout,
+        )?;
+        let read: TranscriptRead =
+            serde_json::from_value(val).map_err(|e| format!("parse TranscriptRead: {e}"))?;
+        match read {
+            TranscriptRead::Found(tail) => Ok(ControlPlaneEvent::PtySnapshot {
+                session_key: session_key.to_string(),
+                data_b64: tail.data_b64,
+                truncated: tail.truncated,
+                cols: 0,
+                rows: 0,
+            }),
+            TranscriptRead::Missing => Ok(ControlPlaneEvent::PtySnapshot {
+                session_key: session_key.to_string(),
+                data_b64: String::new(),
+                truncated: false,
+                cols: 0,
+                rows: 0,
+            }),
+            TranscriptRead::Unreadable { reason }
+            | TranscriptRead::Reused { reason }
+            | TranscriptRead::Unavailable { reason } => Err(reason),
+        }
+    }
+
+    /// Writes already-authorized PTY input bytes (validated by [`PtyInputGate`]) to
+    /// `waylode-ptyd` via `Request::Write` as a [`ClientRole::Controller`] peer.
+    #[cfg(unix)]
+    pub fn write_validated_pty_input(
+        &self,
+        session_key: &str,
+        authorized_bytes: &[u8],
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if authorized_bytes.is_empty() {
+            return Err("refusing empty PTY write".into());
+        }
+        let _ = self.send_ptyd_request(
+            ClientRole::Controller,
+            Request::Write {
+                session: session_key.to_string(),
+            },
+            authorized_bytes,
+            timeout,
+        )?;
+        Ok(())
+    }
+
+    /// Sends an authorized `Request::Resize` to `waylode-ptyd` as a
+    /// [`ClientRole::Controller`] peer. Refuses zero dimensions.
+    #[cfg(unix)]
+    pub fn resize_pty(
+        &self,
+        session_key: &str,
+        cols: u16,
+        rows: u16,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if cols == 0 || rows == 0 {
+            return Err("invalid zero PTY dimensions".into());
+        }
+        let _ = self.send_ptyd_request(
+            ClientRole::Controller,
+            Request::Resize {
+                session: session_key.to_string(),
+                rows,
+                cols,
+            },
+            &[],
+            timeout,
+        )?;
+        Ok(())
+    }
+
+    /// Sends one request to `waylode-ptyd` as a short-lived peer with `role`.
+    /// Observer reads are always host-redacted; writes and resizes need a
+    /// [`ClientRole::Controller`] peer because `ptyd` refuses them from
+    /// observers.
+    #[cfg(unix)]
+    fn send_ptyd_request(
+        &self,
+        role: ClientRole,
+        request: Request,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        let (socket, build) = self.endpoint_info()?;
+        send_one_rpc(&socket, &build, role, request, payload, timeout)
+    }
+}
+
+/// Drains queued `<= 16 KiB` chunks from a [`LossyPtyStreamBuffer`] into outbound
+/// `ControlPlaneEvent::PtyOutput` frames (`FrameClass::Pty`) without stalling `waylode-ptyd`.
+pub fn drain_lossy_pty_output(
+    session_key: &str,
+    buffer: &mut LossyPtyStreamBuffer,
+    next_chunk_seq: &mut u64,
+) -> Vec<ControlPlaneEvent> {
+    let mut events = Vec::with_capacity(buffer.len());
+    while let Some(chunk) = buffer.pop() {
+        let seq = *next_chunk_seq;
+        *next_chunk_seq = next_chunk_seq.saturating_add(1);
+        events.push(ControlPlaneEvent::PtyOutput {
+            session_key: session_key.to_string(),
+            chunk_seq: seq,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&chunk),
+        });
+    }
+    events
 }
 
 /// Opens a short-lived peer connection with `role`, sends one RPC request, and

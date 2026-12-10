@@ -19,6 +19,18 @@
  * fails both, so the declared order cannot quietly stop being the real one.
  */
 
+// Agent & host sections (terminal incidents, host load) live in Insights → Host,
+// so Health's filter bar has no agent-host domain.
+export type HealthDomain = "security" | "dependencies" | "code-map";
+export type HealthDomainFilter = "all" | HealthDomain;
+
+export const HEALTH_DOMAINS: readonly { id: HealthDomainFilter; label: string }[] = Object.freeze([
+  { id: "all", label: "All" },
+  { id: "security", label: "Security" },
+  { id: "dependencies", label: "Dependencies" },
+  { id: "code-map", label: "Code map" },
+]);
+
 export interface HealthSectionSpec {
   /** DOM id of the section, and the jump target of its summary chip. */
   id: string;
@@ -36,6 +48,16 @@ export interface HealthSectionSpec {
    * Short: it is read out before the section's contents.
    */
   summary: string;
+  /** Secondary domains start collapsed so summary and security findings lead. */
+  defaultCollapsed?: boolean;
+  /** Optional scope badge (e.g. "Machine-wide") shown in the section header. */
+  scopeBadge?: string;
+  /**
+   * Domain category for the Health view's filter bar. `null` marks cross-domain
+   * sections (`summary`, `plan`) that stay visible regardless of the active
+   * domain filter.
+   */
+  domain: HealthDomain | null;
 }
 
 // Width: the panel has no content measure of its own. It sits in `PageBody`
@@ -59,30 +81,35 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     label: "Summary",
     heading: "Summary",
     summary: "The verdict for this scan, and what it couldn't establish.",
+    domain: null,
   },
   {
     id: "plan",
     label: "Plan",
     heading: "Manvi remediation plan",
     summary: "The remediation plan generated for this report, and its steps.",
+    domain: null,
   },
   {
     id: "vulnerabilities",
     label: "Vulnerabilities",
     heading: "Vulnerabilities",
     summary: "Known advisories against this repository's dependencies.",
+    domain: "security",
   },
   {
     id: "dependabot",
     label: "Dependabot",
     heading: "GitHub Dependabot",
     summary: "Open Dependabot alerts fetched from GitHub.",
+    domain: "security",
   },
   {
     id: "code-scanning",
     label: "Code scanning",
     heading: "GitHub Code Scanning",
     summary: "Open GitHub code scanning alerts.",
+    domain: "security",
   },
   {
     // Secrets had a page of its own under Insights. It is a finding about
@@ -93,50 +120,49 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     heading: "Working-tree secrets",
     summary:
       "Secrets matched in the working tree, located against Git. No secret values are shown.",
+    domain: "security",
   },
   {
     id: "issues",
     label: "Issues",
     heading: "Issues",
     summary: "Repository configuration findings from the local scan.",
+    defaultCollapsed: true,
+    domain: "dependencies",
   },
   {
     id: "outdated",
     label: "Outdated",
     heading: "Outdated npm packages",
     summary: "npm packages behind their latest published release.",
+    defaultCollapsed: true,
+    domain: "dependencies",
   },
   {
     id: "packages",
     label: "Packages",
     heading: "Packages",
     summary: "Package manifests and the other ecosystems detected here.",
+    defaultCollapsed: true,
+    domain: "dependencies",
   },
   {
     id: "code-graph",
     label: "Code map",
     heading: "Code map",
     summary: "Whether this repository has an indexed code map, and its size.",
+    defaultCollapsed: true,
+    domain: "code-map",
   },
   {
     id: "dead-code",
     label: "Dead code",
     heading: "Dead-code candidates",
     summary: "Symbols the code map found no reference to.",
+    defaultCollapsed: true,
+    domain: "code-map",
   },
-  {
-    id: "terminal-incidents",
-    label: "Terminal incidents",
-    heading: "Terminal incidents",
-    summary: "Terminal sessions that were killed together from outside Waylode, and who sent the signal.",
-  },
-  {
-    id: "host-load",
-    label: "Host load",
-    heading: "Host load",
-    summary:
-      "This machine's memory pressure, the agent sessions running on it, and what is using memory — for every repository, not just this one.",
-  },]);
+]);
 
 /** Section ids in rendered order. */
 export const HEALTH_SECTION_IDS: readonly string[] = Object.freeze(
@@ -153,7 +179,20 @@ export function healthSectionHeadingId(id: string): string {
   return `health-heading-${id}`;
 }
 
+/** DOM id of a section's collapsible body region, for `aria-controls`. */
+export function healthSectionBodyId(id: string): string {
+  return `health-body-${id}`;
+}
+
 /** Catalog lookup. Returns null for an id the catalog does not carry. */
 export function healthSection(id: string): HealthSectionSpec | null {
   return HEALTH_SECTIONS.find((section) => section.id === id) ?? null;
+}
+
+/** Whether a section is visible under the active domain filter. */
+export function sectionMatchesDomain(id: string, filter: HealthDomainFilter): boolean {
+  if (filter === "all") return true;
+  const spec = healthSection(id);
+  if (!spec) return false;
+  return spec.domain === null || spec.domain === filter;
 }

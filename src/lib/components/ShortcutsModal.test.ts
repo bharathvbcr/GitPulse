@@ -112,4 +112,12 @@ describe("ShortcutsModal", () => {
     expect(source).toContain('window.addEventListener("gitpulse:shortcuts", openHandler)');
     expect(source).toContain('window.removeEventListener("gitpulse:shortcuts", openHandler)');
   });
+
+  it("distinguishes Agent Focus, Zen layout, and Mute alerts", () => {
+    const { body } = render(ShortcutsModal, { props: { isOpen: true } });
+    expect(body).toContain("Toggle Agent Focus");
+    expect(body).toContain("Toggle Zen layout");
+    expect(body).toContain("Mute alerts");
+    expect(body).not.toContain("Toggle Zen mode");
+  });
 });
