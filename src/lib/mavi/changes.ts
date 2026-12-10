@@ -298,6 +298,10 @@ export function parsePatch(patch: string): { hunks: MaviHunk[]; binary: boolean 
   let current: { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] } | null = null;
   let binary = false;
   for (const line of patch.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      current = null;
+      continue;
+    }
     const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
     if (header) {
       current = {
