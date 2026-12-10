@@ -538,11 +538,31 @@ const TEST_SUITE_RAN_FAILURE = [
   /Failed Tests/i,
   /\bFAIL\s+\S+\.(t|j)sx?\b/i,
   /Tests:\s+\d+\s+failed/i,
-  /not wrapped in act\s*\(/i,
-  /React does not recognize the `[A-Za-z0-9$_]+` prop on a DOM element/i,
   /^FAILED\s+\S+/m,
   /^--- FAIL:/m,
+  // Rust (cargo test / cargo llvm-cov / cargo nextest)
+  /^test result:\s+FAILED\./m,
+  /^test\s+\S+\s+\.\.\.\s+FAILED$/m,
+  // PHPUnit
+  /^FAILURES!\s*$/m,
+  /Tests:\s+\d+,\s+Assertions:\s+\d+,\s+(?:Errors|Failures):\s+[1-9]\d*/,
+  // RSpec
+  /\b\d+\s+examples?,\s+[1-9]\d*\s+failures?\b/,
+  // .NET (dotnet test)
+  /^Failed!\s+-\s+Failed:\s+[1-9]\d*/m,
+  // Swift (XCTest and Swift Testing)
+  /Test Case\s+'[^']+'\s+failed\b/,
+  /Executed\s+\d+\s+tests?,\s+with\s+[1-9]\d*\s+failures?\b/,
+  /✘\s+Test\s+/u,
+  // Dart / Flutter
+  /^Some tests failed\.$/m,
+  /^\d{2}:\d{2}\s+\+\d+\s+-[1-9]\d*:/m,
 ];
+
+const VITEST_PROVIDER_MISSING_EXPLICIT =
+  /(?:Cannot find (?:dependency|package|module)|MISSING DEPENDENCY|Failed to (?:load|resolve))[^\n]*@vitest\/coverage-(?:v8|istanbul)|@vitest\/coverage-(?:v8|istanbul)[^\n]*(?:is not installed|not found|missing)/i;
+
+const PYTEST_COV_MISSING = /unrecognized arguments:[^\n]*--cov(?:-report)?(?:=|\b)/i;
 
 /**
  * What went wrong, as a fact rather than as a sentence.
@@ -558,6 +578,7 @@ export type CoverageFailureCause =
   | { kind: "not_allowlisted" }
   | { kind: "npx_refused_install" }
   | { kind: "vitest_provider_missing" }
+  | { kind: "pytest_cov_missing" }
   | { kind: "no_gradle_wrapper" }
   /** `module` is `<path>:<line>` of the importing frame, or null if unreadable. */
   | { kind: "pytest_collection_abort"; module: string | null }
@@ -578,6 +599,7 @@ export function classifyCoverageFailure(
 ): CoverageFailureCause | null {
   const output = typeof detail === "string" ? detail : "";
   if (!output.trim()) return null;
+  const cmd = typeof command === "string" ? command : "";
   if (GO_MISSING_MODULE.test(output)) {
     return { kind: "go_missing_module" };
   }
@@ -601,10 +623,15 @@ export function classifyCoverageFailure(
     return { kind: "npx_refused_install" };
   }
   if (
-    /Cannot find dependency '@vitest\/coverage-v8'/i.test(output) ||
-    /MISSING DEPENDENCY/i.test(output)
+    VITEST_PROVIDER_MISSING_EXPLICIT.test(output) ||
+    (/MISSING DEPENDENCY/i.test(output) &&
+      /\bvitest\b/i.test(`${cmd}\n${output}`) &&
+      /\bcoverage\b/i.test(output))
   ) {
     return { kind: "vitest_provider_missing" };
+  }
+  if (PYTEST_COV_MISSING.test(output)) {
+    return { kind: "pytest_cov_missing" };
   }
   if (/wrapper ['`].*['`] is not a repository file/i.test(output)) {
     return { kind: "no_gradle_wrapper" };
@@ -616,8 +643,10 @@ export function classifyCoverageFailure(
     return { kind: "build_failed" };
   }
   if (TEST_SUITE_RAN_FAILURE.some((pattern) => pattern.test(output))) {
-    const cmd = typeof command === "string" ? command : "";
-    return { kind: "tests_failed", generatorRan: /\bvitest\b|\bjest\b|npm run/.test(cmd) };
+    return {
+      kind: "tests_failed",
+      generatorRan: /\bvitest\b|\bjest\b|\bnpm\s+run\b|\b(?:pnpm|yarn|bun)\b/.test(cmd),
+    };
   }
   return null;
 }
@@ -639,7 +668,9 @@ export function coverageFailureHint(
     case "npx_refused_install":
       return "npx --no-install will not download a missing runner. Declare a coverage script or install the package locally.";
     case "vitest_provider_missing":
-      return "Vitest ran without a coverage provider. Add @vitest/coverage-v8 or use the package.json coverage script.";
+      return "Vitest ran without a coverage provider. Add @vitest/coverage-v8 or @vitest/coverage-istanbul, or use the package.json coverage script.";
+    case "pytest_cov_missing":
+      return "pytest ran without pytest-cov installed, so --cov arguments were unrecognized. Install pytest-cov in the repository virtualenv (for example `.venv/bin/python -m pip install pytest-cov`).";
     case "no_gradle_wrapper":
       return "No Gradle wrapper in this repository. Waylode will not invent ./gradlew.";
     case "pytest_collection_abort": {

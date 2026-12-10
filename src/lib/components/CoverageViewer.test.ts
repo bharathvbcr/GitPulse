@@ -113,4 +113,24 @@ describe("CoverageViewer source contracts", () => {
     // this hint needs `!contentError`, and a failed content read always sets it.
     expect(source).toContain("this file's absence may be incomplete rather than a real zero");
   });
+
+  it("guards AI plan step recovery to non-mutating plans under the read-only coverage kind", () => {
+    const runStep = source.slice(
+      source.indexOf("async function runStepOnce("),
+      source.indexOf("async function runAllSteps()"),
+    );
+    expect(runStep).toContain('actionKind: "coverage"');
+    expect(runStep).not.toContain('actionKind: "coverage_generator"');
+    expect(runStep).toContain("if (plan && !plan.mutatesRepo)");
+  });
+
+  it("renders inline failure hints for failed AI plan steps and includes them when copying", () => {
+    expect(source).toContain("data-step-failure-hint");
+    const copyFn = source.slice(
+      source.indexOf("async function copyStepOutput("),
+      source.indexOf("async function runStep("),
+    );
+    expect(copyFn).toContain("coverageFailureHint(");
+    expect(copyFn).toContain("Hint: ${hint}");
+  });
 });

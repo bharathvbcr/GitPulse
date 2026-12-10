@@ -219,6 +219,51 @@ export async function runCoverageChecks(ctx) {
     ok("a step that settles after a repository switch is still journaled", () => journal("coverage-step").length === stepJournalStale + 1);
     await settle();
 
+    // AI plan steps: non-mutating recovery runs under read-only `coverage`,
+    // mutating recovery is skipped with an inline failure hint banner + hint in copyStepOutput.
+    button("Manvi: analyze coverage with the selected model").click(); await tick();
+    knobs.aiHandler = () => aiResult(
+      "1. Run pytest: `pytest --cov=. --cov-report=xml`\n2. Run vitest: `npm run coverage`",
+    );
+    const stepAbort = `INTERNALERROR> Traceback (most recent call last):\nINTERNALERROR>   File "${REPO}/bench/script_test.py", line 12, in <module>\nINTERNALERROR> SystemExit: 0\n\nno tests ran`;
+    const stepIgnore = "--ignore=bench/script_test.py";
+    runs.length = 0;
+    knobs.runHandler = (argv) => {
+      if (argv[0] === "pytest") {
+        if (argv.includes(stepIgnore)) return done({ command: argv.join(" "), stdout_tail: "recovered step ok" });
+        return done({ command: argv.join(" "), exit_code: 2, stdout_tail: stepAbort });
+      }
+      return done({
+        command: argv.join(" "),
+        exit_code: 1,
+        stderr_tail: "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'",
+      });
+    };
+    byText("Generate AI report").click();
+    await until(() => [...region().querySelectorAll('button[title="Execute this command step directly"]')].length === 2);
+    byText("Run all").click();
+    await until(() => region().textContent.includes("Try again") && idle());
+    ok("AI plan step invokes non-mutating recovery under read-only coverage kind",
+      () => runs.length === 3
+        && runs.every(run => run.actionKind === "coverage")
+        && JSON.stringify(runs[1].args) === JSON.stringify(["pytest", "--cov=.", "--cov-report=xml", stepIgnore]),
+      () => runs.map(run => ({ kind: run.actionKind, args: run.args })));
+    ok("AI plan step skips mutating provider-install recovery and displays the inline failure hint banner",
+      () => {
+        const hintEl = document.querySelector("[data-step-failure-hint]");
+        return !!hintEl && hintEl.textContent.includes("@vitest/coverage-v8")
+          && !runs.some(run => run.args.includes("install"));
+      },
+      () => ({ hint: document.querySelector("[data-step-failure-hint]")?.textContent, argvs: argvs() }));
+    const copyBtns = [...region().querySelectorAll('button[title="Copy step diagnostics"]')];
+    copyBtns.at(-1).click(); await wait();
+    ok("copyStepOutput includes the failure hint for failed AI plan steps",
+      () => copied.at(-1).startsWith("$ npm run coverage")
+        && copied.at(-1).includes("Hint: Vitest ran without a coverage provider")
+        && copied.at(-1).includes("@vitest/coverage-v8"),
+      () => copied.at(-1));
+    await settle();
+
     // ---- Generating a missing report: setup, alternatives, verification -----
     const js = family("javascript", "JavaScript", { tool_ready: false, tool_detail: "npm is not installed", setup_commands: ["npm install"], suggested_commands: ["npm run cov-a", "npm run cov-b"] });
     const go = family("go", "Go", { suggested_commands: ["go -C a test ./...", "go -C b test ./..."] });
@@ -417,6 +462,39 @@ export async function runCoverageChecks(ctx) {
     button(`Copy failure diagnostics for ${GO}`).click(); await wait();
     ok("a cumulative recovery that fails midway keeps every module's output",
       () => ["go -C go/a test ./... -coverprofile=coverage.out:\ngo/a-out", "go -C go/b test ./... -coverprofile=coverage.out:\nb broke", "also failed:"].every(part => copied.at(-1).includes(part)), () => copied.at(-1));
+
+    const vitestFam = family("javascript", "JavaScript", { suggested_commands: ["npm run coverage"] });
+    const VITEST_CMD = "npm run coverage";
+    let providerInstalled = false;
+    await enter([vitestFam]);
+    knobs.runHandler = (argv) => {
+      if (argv[1] === "install" && argv.includes("@vitest/coverage-v8")) {
+        providerInstalled = true;
+        return done({ command: argv.join(" "), stdout_tail: "added @vitest/coverage-v8" });
+      }
+      if (providerInstalled) {
+        world.produced.add("javascript");
+        return done({ command: argv.join(" "), stdout_tail: "vitest coverage ok" });
+      }
+      return done({
+        command: argv.join(" "),
+        exit_code: 1,
+        stderr_tail: "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'",
+      });
+    };
+    byText("Run JavaScript coverage").click();
+    await settle();
+    ok("vitest_provider_missing installs the pinned provider and retries once under coverage_generator",
+      () => argvs().join("|") === "npm run coverage|npm install --save-dev @vitest/coverage-v8|npm run coverage"
+        && runs.every(run => run.actionKind === "coverage_generator"),
+      argvs);
+    ok("non-narrowing recovery marks passed (recovered) without reporting false exclusions",
+      () => rowText(VITEST_CMD).includes("passed (recovered)") && rowText(VITEST_CMD).includes("Installed @vitest/coverage-v8"),
+      () => rowText(VITEST_CMD));
+    button("Copy coverage report").click(); await wait();
+    ok("copied coverage report has no exclusion notice after a non-narrowing provider recovery",
+      () => !copied.at(-1).includes("excluded from measurement") && !copied.at(-1).includes("measured only"),
+      () => copied.at(-1));
 
     // ---- Automatic generation (opt-in) --------------------------------------
     const autoRuns = repo => runs.filter(run => run.repoPath === repo).length;

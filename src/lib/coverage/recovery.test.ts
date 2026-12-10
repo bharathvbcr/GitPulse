@@ -301,11 +301,113 @@ describe("recovery command shapes (backend contract)", () => {
       collectionAbort(),
       { repoPath: REPO },
     );
+    expect(plan!.mutatesRepo).toBe(false);
     expect(plan!.steps[0].argv).toEqual([
       "pytest",
       "--cov",
       "--cov-report=xml",
       "--ignore=bench/stress_test.py",
     ]);
+  });
+});
+
+describe("planCoverageRecovery: vitest_provider_missing", () => {
+  const missingV8 = "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'";
+  const missingIstanbul = "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-istanbul'";
+
+  it("plans a two-step install-and-retry sequence using the detected package manager", () => {
+    const cases: [string[], string, string[]][] = [
+      [
+        ["npm", "run", "coverage"],
+        missingV8,
+        ["npm", "install", "--save-dev", "@vitest/coverage-v8"],
+      ],
+      [
+        ["npx", "--no-install", "vitest", "run", "--coverage"],
+        missingV8,
+        ["npm", "install", "--save-dev", "@vitest/coverage-v8"],
+      ],
+      [
+        ["pnpm", "run", "test:coverage"],
+        missingV8,
+        ["pnpm", "add", "-D", "@vitest/coverage-v8"],
+      ],
+      [
+        ["yarn", "coverage"],
+        missingIstanbul,
+        ["yarn", "add", "-D", "@vitest/coverage-istanbul"],
+      ],
+      [
+        ["bun", "run", "coverage"],
+        missingIstanbul,
+        ["bun", "add", "-D", "@vitest/coverage-istanbul"],
+      ],
+    ];
+
+    for (const [argv, detail, expectedInstall] of cases) {
+      const plan = planCoverageRecovery(argv, detail, { repoPath: REPO });
+      expect(plan, argv.join(" ")).not.toBeNull();
+      expect(plan!.mode).toBe("all");
+      expect(plan!.mutatesRepo).toBe(true);
+      expect(plan!.limitation).toBeUndefined();
+      expect(plan!.steps.map((s) => s.argv)).toEqual([expectedInstall, argv]);
+      expect(plan!.note).toContain(expectedInstall.at(-1)!);
+    }
+  });
+
+  it("refuses non-JS commands and already-install commands", () => {
+    expect(planCoverageRecovery(["pytest", "--cov"], missingV8, { repoPath: REPO })).toBeNull();
+    expect(
+      planCoverageRecovery(["npm", "install", "--save-dev", "@vitest/coverage-v8"], missingV8, {
+        repoPath: REPO,
+      }),
+    ).toBeNull();
+    expect(
+      planCoverageRecovery(["pnpm", "add", "-D", "@vitest/coverage-v8"], missingV8, {
+        repoPath: REPO,
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("planCoverageRecovery: pytest_cov_missing", () => {
+  const missingCov =
+    "ERROR: usage: pytest [options]\npytest: error: unrecognized arguments: --cov --cov-report=xml";
+
+  it("plans pip install pytest-cov and retry for repo-local virtualenv interpreters", () => {
+    const interpreters = [
+      ".venv/bin/python",
+      "venv/bin/python",
+      ".venv/Scripts/python.exe",
+      "venv/Scripts/python.exe",
+    ];
+    for (const interpreter of interpreters) {
+      const argv = [interpreter, "-m", "pytest", "--cov", "--cov-report=xml"];
+      const plan = planCoverageRecovery(argv, missingCov, { repoPath: REPO });
+      expect(plan, interpreter).not.toBeNull();
+      expect(plan!.mode).toBe("all");
+      expect(plan!.mutatesRepo).toBe(true);
+      expect(plan!.limitation).toBeUndefined();
+      expect(plan!.steps.map((s) => s.argv)).toEqual([
+        [interpreter, "-m", "pip", "install", "pytest-cov"],
+        argv,
+      ]);
+      expect(plan!.note).toContain("pytest-cov");
+    }
+  });
+
+  it("returns null for host pytest or system Python interpreters", () => {
+    const hostCommands = [
+      ["pytest", "--cov", "--cov-report=xml"],
+      ["python", "-m", "pytest", "--cov", "--cov-report=xml"],
+      ["python3", "-m", "pytest", "--cov", "--cov-report=xml"],
+      ["/usr/bin/python3", "-m", "pytest", "--cov", "--cov-report=xml"],
+      [`${REPO}/.venv/bin/python`, "-m", "pytest", "--cov", "--cov-report=xml"],
+      ["../.venv/bin/python", "-m", "pytest", "--cov", "--cov-report=xml"],
+      ["other-venv/bin/python", "-m", "pytest", "--cov", "--cov-report=xml"],
+    ];
+    for (const argv of hostCommands) {
+      expect(planCoverageRecovery(argv, missingCov, { repoPath: REPO }), argv.join(" ")).toBeNull();
+    }
   });
 });

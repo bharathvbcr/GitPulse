@@ -27,6 +27,28 @@ export interface CoverageRecoveryStep {
 
 export type { CoverageLimitation };
 
+/**
+ * Pinned JavaScript coverage providers accepted by the backend allowlist
+ * (`JS_COVERAGE_PROVIDERS` in `src-tauri/src/coverage_toolchain.rs`).
+ */
+export const JS_COVERAGE_PROVIDERS = [
+  "@vitest/coverage-v8",
+  "@vitest/coverage-istanbul",
+] as const;
+
+export type JsCoverageProvider = (typeof JS_COVERAGE_PROVIDERS)[number];
+
+/**
+ * Exact repository-local virtualenv Python spellings accepted by the backend
+ * gate (`repo_local_program` in `src-tauri/src/coverage_toolchain.rs`).
+ */
+const REPO_LOCAL_VENV_PYTHONS = new Set([
+  ".venv/bin/python",
+  "venv/bin/python",
+  ".venv/scripts/python",
+  "venv/scripts/python",
+]);
+
 export interface CoverageRecovery {
   /** Commands to run, in order. */
   steps: CoverageRecoveryStep[];
@@ -36,7 +58,18 @@ export interface CoverageRecovery {
    * percentage over part of the repository.
    */
   mode: "all" | "first_success";
-  limitation: CoverageLimitation;
+  /**
+   * Set only when the recovery narrows what is measured (excluding a file or
+   * scoping to a subset of modules). Non-narrowing recoveries such as
+   * installing a missing provider omit this so no false exclusions are shown.
+   */
+  limitation?: CoverageLimitation;
+  /**
+   * Whether any step mutates the repository (installing a devDependency or
+   * virtualenv package). Read-only actions (`actionKind: "coverage"`) must
+   * only execute recoveries where `mutatesRepo === false`.
+   */
+  mutatesRepo: boolean;
   /** One sentence stating what was retried and what it cost. */
   note: string;
 }
@@ -110,6 +143,49 @@ function alreadyIgnores(argv: readonly string[], rel: string): boolean {
   );
 }
 
+function normalizeProgramName(program: string): string {
+  return program
+    .trim()
+    .toLowerCase()
+    .replace(/\.(?:exe|cmd|bat)$/i, "");
+}
+
+function isRepoLocalVenvPython(program: string): boolean {
+  return REPO_LOCAL_VENV_PYTHONS.has(normalizeProgramName(program));
+}
+
+function detectVitestProvider(detail: unknown): JsCoverageProvider {
+  if (typeof detail === "string" && /@vitest\/coverage-istanbul\b/i.test(detail)) {
+    return JS_COVERAGE_PROVIDERS[1];
+  }
+  return JS_COVERAGE_PROVIDERS[0];
+}
+
+function jsProviderInstallArgv(
+  argv: readonly string[],
+  provider: JsCoverageProvider,
+): string[] | null {
+  const program = normalizeProgramName(argv[0] ?? "");
+  const subcommand = (argv[1] ?? "").toLowerCase();
+  // Never plan an install recovery for a command that is already installing.
+  if (subcommand === "install" || subcommand === "i" || subcommand === "add") {
+    return null;
+  }
+  switch (program) {
+    case "npm":
+    case "npx":
+      return ["npm", "install", "--save-dev", provider];
+    case "pnpm":
+      return ["pnpm", "add", "-D", provider];
+    case "yarn":
+      return ["yarn", "add", "-D", provider];
+    case "bun":
+      return ["bun", "add", "-D", provider];
+    default:
+      return null;
+  }
+}
+
 /**
  * Plans one retry for a failed coverage command, or null when nothing better
  * is known.
@@ -144,6 +220,7 @@ export function planCoverageRecovery(
       steps: [{ argv: next, command: formatArgv(next) }],
       mode: "all",
       limitation: { kind: "excluded_paths", paths: [rel] },
+      mutatesRepo: false,
       note: `Retried without ${rel}: importing it called sys.exit(), which aborted pytest before any test ran. This coverage excludes that file.`,
     };
   }
@@ -170,7 +247,40 @@ export function planCoverageRecovery(
       steps,
       mode: "all",
       limitation: { kind: "scoped_to_modules", modules, partial },
+      mutatesRepo: false,
       note: `Retried per Go module (${modules.join(", ")}): the repository root is not a module, so \`go test ./...\` couldn't run there. This coverage covers only those modules.${capped}`,
+    };
+  }
+
+  if (cause.kind === "vitest_provider_missing") {
+    const provider = detectVitestProvider(detail);
+    const installArgv = jsProviderInstallArgv(argv, provider);
+    if (!installArgv) return null;
+    const retryArgv = [...argv];
+    return {
+      steps: [
+        { argv: installArgv, command: formatArgv(installArgv) },
+        { argv: retryArgv, command: formatArgv(retryArgv) },
+      ],
+      mode: "all",
+      mutatesRepo: true,
+      note: `Installed ${provider} and retried ${formatArgv(retryArgv)}.`,
+    };
+  }
+
+  if (cause.kind === "pytest_cov_missing") {
+    const interpreter = argv[0] ?? "";
+    if (!runsPytest(argv) || !isRepoLocalVenvPython(interpreter)) return null;
+    const installArgv = [interpreter, "-m", "pip", "install", "pytest-cov"];
+    const retryArgv = [...argv];
+    return {
+      steps: [
+        { argv: installArgv, command: formatArgv(installArgv) },
+        { argv: retryArgv, command: formatArgv(retryArgv) },
+      ],
+      mode: "all",
+      mutatesRepo: true,
+      note: `Installed pytest-cov into ${interpreter} and retried ${formatArgv(retryArgv)}.`,
     };
   }
 

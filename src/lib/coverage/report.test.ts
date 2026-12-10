@@ -1101,3 +1101,146 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+describe("classifyCoverageFailure: tightened providers, pytest-cov, and multi-language test suites", () => {
+  it("matches @vitest/coverage-v8 and @vitest/coverage-istanbul and rejects non-Vitest MISSING DEPENDENCY", () => {
+    expect(
+      classifyCoverageFailure(
+        "npm run coverage",
+        "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'",
+      ),
+    ).toEqual({ kind: "vitest_provider_missing" });
+    expect(
+      classifyCoverageFailure(
+        "pnpm run test:coverage",
+        "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-istanbul'",
+      ),
+    ).toEqual({ kind: "vitest_provider_missing" });
+    expect(
+      classifyCoverageFailure(
+        "npx --no-install vitest run --coverage",
+        "Cannot find package '@vitest/coverage-istanbul' imported from vitest",
+      ),
+    ).toEqual({ kind: "vitest_provider_missing" });
+    expect(
+      classifyCoverageFailure(
+        "npx --no-install vitest run --coverage",
+        "MISSING DEPENDENCY  Vitest coverage provider is not installed",
+      ),
+    ).toEqual({ kind: "vitest_provider_missing" });
+
+    // Non-Vitest or non-coverage MISSING DEPENDENCY text must not false-positive.
+    expect(
+      classifyCoverageFailure(
+        "npx --no-install vitest run --coverage",
+        "MISSING DEPENDENCY  Cannot find dependency 'jsdom'",
+      ),
+    ).toBeNull();
+    expect(
+      classifyCoverageFailure("cargo test", "MISSING DEPENDENCY: openssl-sys"),
+    ).toBeNull();
+    expect(
+      classifyCoverageFailure("npm run coverage", "MISSING DEPENDENCY  Cannot find dependency 'happy-dom'"),
+    ).toBeNull();
+  });
+
+  it("classifies pytest unrecognized --cov / --cov-report arguments as pytest_cov_missing with an actionable hint", () => {
+    const cases = [
+      "ERROR: usage: pytest [options]\npytest: error: unrecognized arguments: --cov --cov-report=xml",
+      "__main__.py: error: unrecognized arguments: --cov=. --cov-report=xml",
+      "pytest: error: unrecognized arguments: --cov-report=xml",
+    ];
+    for (const detail of cases) {
+      expect(classifyCoverageFailure(".venv/bin/python -m pytest --cov --cov-report=xml", detail)).toEqual({
+        kind: "pytest_cov_missing",
+      });
+      const hint = coverageFailureHint(".venv/bin/python -m pytest --cov --cov-report=xml", detail);
+      expect(hint).toContain("pytest-cov");
+      expect(hint).toContain("--cov");
+    }
+    expect(
+      classifyCoverageFailure("pytest --foo", "pytest: error: unrecognized arguments: --foo"),
+    ).toBeNull();
+  });
+
+  it("does not treat React console warnings alone as tests_failed", () => {
+    expect(
+      classifyCoverageFailure(
+        "npm run coverage",
+        "Warning: An update to App inside a test was not wrapped in act(...)",
+      ),
+    ).toBeNull();
+    expect(
+      classifyCoverageFailure(
+        "npm run coverage",
+        "Warning: React does not recognize the `featureKey` prop on a DOM element.",
+      ),
+    ).toBeNull();
+  });
+
+  it("classifies Rust, PHPUnit, RSpec, .NET, Swift, and Dart test failures as tests_failed", () => {
+    const ecosystems: [string, string, string][] = [
+      [
+        "Rust",
+        "cargo llvm-cov --lcov --output-path lcov.info",
+        "test math::tests::adds ... FAILED\ntest result: FAILED. 3 passed; 1 failed; 0 ignored",
+      ],
+      [
+        "PHPUnit",
+        "vendor/bin/phpunit --coverage-clover clover.xml",
+        "FAILURES!\nTests: 12, Assertions: 20, Failures: 1.",
+      ],
+      [
+        "RSpec",
+        "bundle exec rspec",
+        "Finished in 0.14 seconds\n8 examples, 2 failures",
+      ],
+      [
+        ".NET",
+        'dotnet test --collect:"XPlat Code Coverage"',
+        "Failed!  - Failed:     1, Passed:     5, Skipped:     0, Total:     6",
+      ],
+      [
+        "Swift (XCTest)",
+        "swift test --enable-code-coverage",
+        "Test Case '-[AppTests testLogin]' failed (0.012 seconds).\nExecuted 4 tests, with 1 failure (0 unexpected)",
+      ],
+      [
+        "Swift (Testing)",
+        "swift test --enable-code-coverage",
+        '✘ Test "validates token" failed after 0.002 seconds.',
+      ],
+      [
+        "Dart",
+        "dart test --coverage=coverage",
+        "00:02 +4 -1: test/math_test.dart: adds numbers [E]\nSome tests failed.",
+      ],
+    ];
+    for (const [name, command, detail] of ecosystems) {
+      expect(classifyCoverageFailure(command, detail), name).toEqual({
+        kind: "tests_failed",
+        generatorRan: false,
+      });
+    }
+  });
+
+  it("sets generatorRan to true for pnpm, yarn, and bun commands alongside npm run, vitest, and jest", () => {
+    const failure = "Test Files  1 failed | 4 passed (5)";
+    for (const cmd of [
+      "pnpm run coverage",
+      "pnpm test",
+      "yarn coverage",
+      "yarn run test:coverage",
+      "bun test --coverage",
+      "bun run coverage",
+      "npm run test:coverage",
+      "npx --no-install vitest run --coverage",
+      "npx --no-install jest --coverage",
+    ]) {
+      expect(classifyCoverageFailure(cmd, failure), cmd).toEqual({
+        kind: "tests_failed",
+        generatorRan: true,
+      });
+    }
+  });
+});
