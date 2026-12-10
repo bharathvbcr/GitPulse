@@ -61,6 +61,7 @@
   let busy = $state(false);
   let pending = $state(false);
   let queued = $state(false);
+  let waiting = $state(false);
   /**
    * Set once the store has accepted a preparation.
    *
@@ -136,6 +137,7 @@
         onBusy={(next) => { busy = next; }}
         onPending={(next) => { pending = next; }}
         onQueued={(next) => { queued = next; }}
+        onWaiting={(next) => { waiting = next; }}
         onPrepared={() => { prepared = true; }}
       />
     </div>
@@ -147,6 +149,10 @@
       {:else if queued}
         <span class="meta gate" data-testid="handoff-queued-footer">Queued in Host-Load Governor</span>
         <button type="button" class="gp-btn" data-variant="primary" onclick={onClose} data-testid="handoff-queued-done">Done</button>
+      {:else if waiting}
+        <span class="meta gate">Keep this sheet open to auto-launch when pressure clears</span>
+        <button type="button" class="gp-btn" data-variant="secondary" disabled={busy} onclick={onClose}>Cancel</button>
+        <button type="button" class="gp-btn" data-variant="primary" disabled>Waiting…</button>
       {:else}
         <span class="meta gate">{gate.ok ? `${shortcutTextLabel("⌘↩", $hostPlatform.os)} to run` : gate.reason}</span>
         <button type="button" class="gp-btn" data-variant="secondary" disabled={busy} onclick={onClose}>Cancel</button>
