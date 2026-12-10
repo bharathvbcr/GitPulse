@@ -74,7 +74,7 @@
   }
 </script>
 
-<section class="agent-decisions gp-card" aria-label="Agent requests">
+<section class="agent-decisions gp-card" data-waylode-protected="true" aria-label="Agent requests">
   <div class="heading"><h4>Agent requests</h4><button class="gp-btn" data-size="sm" type="button" onclick={() => refresh()} disabled={loading || busy || !!pending}>Refresh requests</button></div>
   <p>Decisions apply to the exact request below. Saving a decision does not prove that the provider received it or accept the task.</p>
   <p>{rows.length} shown / {total} requests</p>

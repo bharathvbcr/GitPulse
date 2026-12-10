@@ -233,7 +233,13 @@
     type="button"
     onclick={togglePanel}
     data-host-load-trigger
+    data-waylode-protected="true"
     data-testid="status-host-load"
+    data-tone={bar.items.length === 0 && bar.alertChip
+      ? bar.alertChip.tone === "muted"
+        ? "neutral"
+        : bar.alertChip.tone
+      : undefined}
     aria-haspopup="dialog"
     aria-expanded={open}
     aria-label={bar.summaryLabel}

@@ -274,6 +274,7 @@
       disabled={!reachableFor("activity")}
       title={verdictTitle}
       role={inline ? undefined : "menuitem"}
+      data-waylode-protected={inline ? "true" : undefined}
       class={inline
         ? "gp-chip shrink-0 gap-1.5 enabled:cursor-pointer disabled:cursor-default"
         : "gp-menu-item disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"}
@@ -302,6 +303,7 @@
     aria-haspopup="menu"
     aria-expanded={open}
     data-manvi-chip
+    data-waylode-protected="true"
     class="gp-chip {variant === "full" ? "min-h-5" : "min-h-6"} shrink-0 cursor-pointer gap-1.5"
     data-tone={harnessTone}
   >

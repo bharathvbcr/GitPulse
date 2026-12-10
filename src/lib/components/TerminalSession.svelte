@@ -4008,6 +4008,7 @@
            started and printed nothing. -->
       <div
         data-terminal-acknowledge
+        data-waylode-protected="true"
         style="z-index: {LAYERS.MODAL}"
         class="absolute inset-2 bg-surface/95 flex flex-col items-center justify-center gap-2 px-6 text-center"
         role="alertdialog"

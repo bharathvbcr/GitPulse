@@ -6,6 +6,17 @@ import type { ModsSnapshot, ModsState } from "./types";
 import type { ModPaletteCommandInput } from "../palette/actionRegistry";
 
 const MOD_STYLE_ELEMENT_ID = "waylode-mod-styles";
+const MOD_STYLE_LAYER = "waylode-mod";
+
+/**
+ * Wraps sanitized mod CSS in a dedicated cascade layer so unlayered app styles
+ * (such as `[data-waylode-protected="true"]` resets and scoped component rules)
+ * always take precedence over mod rules while keeping non-supervision Tailwind
+ * utilities themeable.
+ */
+export function wrapModCssInLayer(css: string): string {
+  return `@layer ${MOD_STYLE_LAYER} {\n${css}\n}`;
+}
 
 const EMPTY_SNAPSHOT: ModsState = {
   safeMode: false,
@@ -61,7 +72,7 @@ function applyInjectedCss(snapshot: ModsSnapshot) {
     styleEl.id = MOD_STYLE_ELEMENT_ID;
     document.head.appendChild(styleEl);
   }
-  styleEl.textContent = chunks.join("\n");
+  styleEl.textContent = wrapModCssInLayer(chunks.join("\n"));
 }
 
 function projectSlots(snapshot: ModsSnapshot): SlotContribution[] {

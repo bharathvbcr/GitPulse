@@ -141,6 +141,17 @@ const PROTECTED_SELECTOR_TOKENS: &[&str] = &[
     "settings",
     "shortcuts",
     "role",
+    "manvi",
+    "host-load",
+    "mavi-approval",
+    "mavi-question",
+    "agent-decisions",
+    "terminal-acknowledge",
+    "bypass-acknowledge",
+    "bypass-decline",
+    "status-unavailable",
+    "data-tone",
+    "data-variant",
 ];
 
 /// Pseudo-classes that can reach outside the scope or make a selector's
@@ -221,7 +232,8 @@ fn selector_refusal(sel: &str) -> Option<String> {
     for token in PROTECTED_SELECTOR_TOKENS {
         if compact.contains(token) {
             return Some(
-                "targets a protected root, dialog, palette, settings or alert surface".into(),
+                "targets a protected root, dialog, palette, settings, alert or supervision surface"
+                    .into(),
             );
         }
     }
@@ -912,9 +924,9 @@ fn line_height_ok(v: &str) -> bool {
         return true;
     }
     split_number(v).is_some_and(|(n, unit)| match unit {
-        "" | "em" | "rem" => (0.8..=3.0).contains(&n),
-        "px" | "pt" => (8.0..=96.0).contains(&n),
-        "%" => (80.0..=300.0).contains(&n),
+        "" | "em" | "rem" => (1.0..=2.0).contains(&n),
+        "px" | "pt" => (10.0..=32.0).contains(&n),
+        "%" => (100.0..=200.0).contains(&n),
         _ => false,
     })
 }
@@ -957,13 +969,13 @@ fn validate_value(prop: &str, v: &str) -> Option<String> {
                 || v.parse::<u16>().is_ok_and(|w| (1..=1000).contains(&w))
         }
         "font-style" => matches!(v.as_str(), "normal" | "italic" | "oblique"),
-        "letter-spacing" => v == "normal" || length_ok(&v, false, 24.0, false),
+        "letter-spacing" => v == "normal" || length_ok(&v, false, 4.0, false),
         "line-height" => line_height_ok(&v),
-        // Absolute units only, at most 24px: a percentage or a huge padding pushes
-        // the content of a pane out of view.
-        "padding" => lengths_ok(&v, 1..=4, false, 24.0, false),
-        "gap" => lengths_ok(&v, 1..=2, false, 24.0, false),
-        other if other.starts_with("padding-") => lengths_ok(&v, 1..=1, false, 24.0, false),
+        // Absolute units only, tightly capped: a percentage or oversized spacing
+        // pushes supervision cards or pane controls out of view.
+        "padding" => lengths_ok(&v, 1..=4, false, 16.0, false),
+        "gap" => lengths_ok(&v, 1..=2, false, 12.0, false),
+        other if other.starts_with("padding-") => lengths_ok(&v, 1..=1, false, 16.0, false),
         other if other.ends_with("-radius") => lengths_ok(&v, 1..=2, false, 64.0, true),
         other if other.ends_with("-color") => valid_color(&v, 0),
         other if other.ends_with("-width") => {
@@ -1033,15 +1045,17 @@ fn sanitize_declarations(body: &str, warnings: &mut Vec<String>) -> Result<Strin
         }
         let decoded = normalized_for_inspection(val_raw.trim());
         let (value, important) = strip_important(&decoded);
+        if important {
+            warnings.push(format!(
+                "Stripped '!important' from '{prop}': mod declarations may not outrank Waylode styles"
+            ));
+        }
         if value.len() > MAX_VALUE_BYTES {
             warnings.push(format!("Removed '{prop}': value is too long"));
             continue;
         }
         match validate_value(&prop, &value) {
-            Some(v) => kept.push(format!(
-                "{prop}: {v}{}",
-                if important { " !important" } else { "" }
-            )),
+            Some(v) => kept.push(format!("{prop}: {v}")),
             None => warnings.push(format!(
                 "Removed '{prop}': value is outside what a mod may set"
             )),
@@ -1631,10 +1645,82 @@ mod tests {
     }
 
     #[test]
-    fn important_survives_only_on_an_allowed_value() {
-        kept("color: red !important", "color: red !important");
-        kept("color: red ! important", "color: red !important");
+    fn important_is_stripped_and_cannot_outrank_native_styles() {
+        for input in [
+            "color: red !important",
+            "color: red ! important",
+            "color: red !\\69mportant",
+            "color: red !IMPORTANT",
+        ] {
+            let res = sanitize_mod_css(&format!(".gp-card {{ {input} }}")).unwrap();
+            assert_eq!(
+                res.css.trim(),
+                format!("{ROOT} .gp-card{GUARD} {{ color: red }}")
+            );
+            assert!(
+                !res.css.contains("!important"),
+                "leaked !important for: {input}"
+            );
+            assert!(
+                res.warnings.iter().any(|w| w.contains("!important")),
+                "missing warning for: {input}"
+            );
+        }
         dropped("display: none !important");
+        dropped("color: red !important !important");
+    }
+
+    #[test]
+    fn supervision_selector_tokens_are_refused() {
+        for sel in [
+            "[data-manvi-chip]",
+            "[data-testid=manvi-status]",
+            "[data-host-load-trigger]",
+            "[data-host-load-panel]",
+            ".mavi-approval",
+            ".mavi-question",
+            ".agent-decisions",
+            "[data-terminal-acknowledge]",
+            "[data-testid=bypass-acknowledge]",
+            "[data-testid=bypass-decline]",
+            "[data-testid=status-unavailable]",
+            ".gp-chip[data-tone=danger]",
+            ".gp-btn[data-variant=primary]",
+        ] {
+            let res = sanitize_mod_css(&format!("{sel} {{ color: red }}")).unwrap();
+            assert!(res.css.is_empty(), "kept supervision selector: {sel}");
+            assert!(!res.warnings.is_empty(), "missing warning for: {sel}");
+        }
+    }
+
+    #[test]
+    fn tightened_spacing_caps_reject_oversized_values() {
+        kept("padding: 16px", "padding: 16px");
+        kept("padding-top: 12px", "padding-top: 12px");
+        kept("gap: 12px", "gap: 12px");
+        kept("letter-spacing: 4px", "letter-spacing: 4px");
+        kept("line-height: 2", "line-height: 2");
+        kept("line-height: 32px", "line-height: 32px");
+        kept("line-height: 200%", "line-height: 200%");
+        for oversized in [
+            "padding: 17px",
+            "padding: 24px",
+            "padding-left: 20px",
+            "gap: 13px",
+            "gap: 24px",
+            "letter-spacing: 5px",
+            "letter-spacing: 24px",
+            "line-height: 0.9",
+            "line-height: 2.1",
+            "line-height: 3",
+            "line-height: 8px",
+            "line-height: 33px",
+            "line-height: 96px",
+            "line-height: 80%",
+            "line-height: 201%",
+        ] {
+            dropped(oversized);
+        }
     }
 
     // ---- depth and robustness --------------------------------------------
