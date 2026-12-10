@@ -2281,40 +2281,6 @@ html.macos .gp-liquid-tabs .gp-seg-btn:focus-visible {
   box-shadow: 0 0 0 2px rgb(var(--c-bg));
 }
 
-.gp-attention-badge.gp-attention-dot {
-  top: -1px;
-  right: -1px;
-  min-width: 8px;
-  width: 8px;
-  height: 8px;
-  padding: 0;
-}
-
-/* A hovered view's sections, opened beside the switcher. Plain buttons, not
-   tabs: their panels do not exist until the view opens. */
-.gp-view-flyout-item {
-  display: flex;
-  width: 100%;
-  align-items: center;
-  gap: 8px;
-  border-radius: var(--gp-r-full);
-  padding: 5px 10px;
-  text-align: left;
-  color: rgb(var(--c-text));
-  transition: background-color var(--gp-dur-fast) var(--gp-ease-effect), color var(--gp-dur-fast) var(--gp-ease-effect);
-}
-
-.gp-view-flyout-item:hover,
-.gp-view-flyout-item:focus-visible {
-  background-color: rgb(var(--c-surface-hover));
-  color: rgb(var(--c-accent));
-  outline: none;
-}
-
-.gp-view-flyout-item[data-remembered="true"] {
-  font-weight: 600;
-}
-
 /* `:not([data-motion="reduced"])` is the in-app preference: the attribute is
    set only to ask for LESS motion, so gating the animated rules on its absence
    makes the setting authoritative without a specificity fight against the
@@ -2658,7 +2624,7 @@ html[data-fullscreen] .gp-traffic-inset {
     animation: none !important;
   }
 
-  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
     transition: none !important;
   }
 
@@ -2671,7 +2637,7 @@ html[data-motion="reduced"] :is(.gp-view, .gp-overlay, .gp-pop, .gp-dock-motion,
   animation: none !important;
 }
 
-html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
   transition: none !important;
 }
 

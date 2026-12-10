@@ -97,13 +97,12 @@ describe("sanitizeHiddenSections & visibleSectionsFor", () => {
 
   it("hides non-active sections while pinning active and work:overview under conflicts", () => {
     const shown = visibleSectionsFor("work", ["work:overview", "work:remote"], {
-      activeSection: "tasks",
+      activeSection: "remote",
       conflictedCount: 2,
     }).map((s) => s.id);
     expect(shown).toContain("overview");
-    expect(shown).toContain("tasks");
-    expect(shown).not.toContain("remote");
-    expect(pinnedSectionReason("work", "overview", { activeSection: "tasks", conflictedCount: 1 })).toBe("conflicts");
+    expect(shown).toContain("remote");
+    expect(pinnedSectionReason("work", "overview", { activeSection: "remote", conflictedCount: 1 })).toBe("conflicts");
   });
 
   it("removes disabled sections even if active", () => {

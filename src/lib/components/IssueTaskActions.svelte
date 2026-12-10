@@ -8,6 +8,7 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import { reportPanelError } from "../diagnostics/report";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { askConfirm } from "../stores/modalStore";
   import { toastStore } from "../stores/toastStore";
   import { verdictLabel } from "../stores/harnessStore";
@@ -84,7 +85,7 @@
   }
 
   function openTasksView() {
-    repoStore.setViewSection("work", "tasks");
+    interfaceStore.setGlobalSurface("tasks");
   }
 
   async function reportIssue() {

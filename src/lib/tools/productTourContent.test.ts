@@ -12,7 +12,7 @@ describe("product tour content", () => {
   it("spells workspace-surface shortcuts for the reader's platform", () => {
     const mac = workspaceSurfaces("macos");
     expect(mac.map((card) => card.id)).toEqual(["fleet", "agents", "dock"]);
-    expect(mac[0].shortcut).toBe("⌘⇧F");
+    expect(mac[0].shortcut).toBe("⌘⇧G");
     const windows = workspaceSurfaces("windows");
     expect(windows.map((card) => card.id)).toEqual(["fleet", "agents", "dock"]);
     for (const card of windows) expect(card.shortcut, card.id).not.toMatch(/[⌘⇧⌥⌃]/);

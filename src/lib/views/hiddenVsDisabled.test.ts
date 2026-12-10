@@ -30,5 +30,7 @@ describe("hidden removes only the tab; disabled closes the doors", () => {
   it("a hidden surface is still reachable from the palette", () => {
     expect(featureReasonForItem("fleet", [])).toBeUndefined();
     expect(featureReasonForItem("fleet", ["surface:fleet"])).toBe(DISABLED_REASON);
+    expect(featureReasonForItem("host-diagnostics", [])).toBeUndefined();
+    expect(featureReasonForItem("host-diagnostics", ["surface:diagnostics"])).toBe(DISABLED_REASON);
   });
 });

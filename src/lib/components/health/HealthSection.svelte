@@ -3,6 +3,7 @@
     healthSection,
     healthSectionDomId,
     healthSectionHeadingId,
+    hostDiagnosticsSection,
   } from "../../health/sections";
   import { formatSectionCount, isBounded, type SectionCount } from "../../health/counts";
   import { toneLabel } from "../../health/format";
@@ -48,7 +49,7 @@
     children: import("svelte").Snippet;
   } = $props();
 
-  const spec = $derived(healthSection(id));
+  const spec = $derived(healthSection(id) ?? hostDiagnosticsSection(id));
   const domId = $derived(healthSectionDomId(id));
   const headingId = $derived(healthSectionHeadingId(id));
   const bounded = $derived(count ? isBounded(count) : false);

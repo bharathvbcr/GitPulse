@@ -117,7 +117,7 @@ export const DEFAULT_KEYS: UserKeysConfig = {
     "CmdOrCtrl+[": "agent.prev",
     "CmdOrCtrl+Shift+U": "agent.next_urgent",
     "CmdOrCtrl+Shift+A": "agents.open",
-    "CmdOrCtrl+Shift+F": "fleet.open",
+    "CmdOrCtrl+Shift+G": "fleet.open",
     "CmdOrCtrl+Shift+Z": "focus.toggle",
     "CmdOrCtrl+Enter": "mavi.approve",
     "CmdOrCtrl+Backspace": "mavi.deny",

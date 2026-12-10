@@ -26,6 +26,8 @@ const SURFACE_ITEMS: Readonly<Record<string, GlobalSurfaceName>> = {
   fleet: "fleet",
   tasks: "tasks",
   agents: "agents",
+  diagnostics: "diagnostics",
+  "host-diagnostics": "diagnostics",
 };
 
 /**

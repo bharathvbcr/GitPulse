@@ -25,7 +25,8 @@ describe("ShortcutsModal", () => {
     expect(body).toContain("Open Repository…");
     expect(body).toContain("Clone repository…");
     expect(body).toContain("Open Work");
-    expect(body).toContain("F10");
+    expect(body).toContain("Open Host Diagnostics");
+    expect(body).not.toContain("F10");
     // Native File menu binds CmdOrCtrl+O and CmdOrCtrl+Shift+O; the sheet
     // used to list only ⌘T, so asking for help hid the chords the menu uses.
     expect(body).toContain("O");

@@ -121,8 +121,11 @@ describe("HealthPanel missing-code-map notice", () => {
     const graphCard = source.slice(source.indexOf('<HealthSection id="code-graph">'), source.indexOf('id="dead-code"'));
     expect(graphCard).toContain("<MissingToolNotice");
     expect(graphCard).toContain("graph={codegraph}");
-    const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("<TerminalIncidentsSection"));
+    const deadCard = source.slice(source.indexOf('id="dead-code"'));
     expect(deadCard).toContain("<MissingToolNotice");
+    expect(source).not.toContain("<TerminalIncidentsSection");
+    expect(source).not.toContain("<HostLoadSection");
+    expect(source).not.toContain("<HostReliefSection");
     // The raw reason is no longer printed inline.
     expect(graphCard).not.toContain("({codegraph.reason})");
   });

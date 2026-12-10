@@ -37,12 +37,14 @@ describe("onboarding integration and native permission purposes", () => {
     expect(app).toContain('settingsOpen={isSettingsModalOpen}');
     const repoTabs = read("src/lib/components/RepoTabBar.svelte");
     expect(repoTabs).toContain('data-tour="repository"');
-    expect(read("src/lib/components/ViewTabBar.svelte")).toContain('data-tour="views"');
-    // The surface tabs name their tour stops as data (`tour: ...`, rendered as data-tour).
-    expect(repoTabs).toContain('tour: "fleet"');
-    expect(repoTabs).toContain('tour: "agents"');
-    expect(repoTabs).toContain('tour: "tasks"');
-    expect(repoTabs).toContain("data-tour={spec.tour}");
+    const navRail = read("src/lib/components/NavRail.svelte");
+    expect(navRail).toContain('data-tour="views"');
+    // The workspace surface items in the left rail name their tour stops as data.
+    expect(navRail).toContain('tour: "fleet"');
+    expect(navRail).toContain('tour: "agents"');
+    expect(navRail).toContain('tour: "tasks"');
+    expect(navRail).toContain('tour: "diagnostics"');
+    expect(navRail).toContain("data-tour={item.tour}");
     expect(read("src/lib/components/StatusBar.svelte")).toContain('data-tour="palette"');
   });
 

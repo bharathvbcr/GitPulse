@@ -72,6 +72,7 @@
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
+  import NavRail from "./lib/components/NavRail.svelte";
   import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
   import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
@@ -151,6 +152,7 @@
   const loadFleetView = () => import("./lib/components/FleetView.svelte");
   const loadAgentsView = () => import("./lib/components/AgentsView.svelte");
   const loadTaskBoard = () => import("./lib/components/TaskBoard.svelte");
+  const loadHostDiagnosticsView = () => import("./lib/components/HostDiagnosticsView.svelte");
   const loadCodeView = () => import("./lib/components/CodeView.svelte");
   const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
   const loadMaviView = () => import("./lib/components/mavi/MaviView.svelte");
@@ -356,9 +358,11 @@
     }
   });
   let agentsMounted = $state(false);
+  let hostDiagnosticsMounted = $state(false);
   let fleetShed = $state(false);
   let tasksShed = $state(false);
   let agentsShed = $state(false);
+  let hostDiagnosticsShed = $state(false);
   // Each surface's mounted/shed flags are its effect's own output, so they are
   // read and written under untrack: the effect re-runs on the surface and the
   // idle stage only, never on a flag it just wrote.
@@ -413,6 +417,24 @@
       if (shedNow && agentsMounted) {
         agentsMounted = false;
         agentsShed = true;
+      }
+    });
+  });
+  $effect(() => {
+    const open = $interfaceStore.globalSurface === "diagnostics";
+    const shedNow = shouldShedInactiveSurfaces;
+    return untrack(() => {
+      if (open) {
+        hostDiagnosticsMounted = true;
+        if (!hostDiagnosticsShed) return;
+        const frame = requestAnimationFrame(() => {
+          hostDiagnosticsShed = false;
+        });
+        return () => cancelAnimationFrame(frame);
+      }
+      if (shedNow && hostDiagnosticsMounted) {
+        hostDiagnosticsMounted = false;
+        hostDiagnosticsShed = true;
       }
     });
   });
@@ -1114,13 +1136,33 @@
             interfaceStore.toggleZenMode();
             return;
           case "surface.fleet":
-            e.preventDefault();
-            interfaceStore.toggleFleet();
-            return;
+            if (!surfaceDisabled("fleet", disabledFeatures)) {
+              e.preventDefault();
+              interfaceStore.toggleFleet();
+              return;
+            }
+            break;
           case "surface.agents":
-            e.preventDefault();
-            interfaceStore.setAgentsOpen(true);
-            return;
+            if (!surfaceDisabled("agents", disabledFeatures)) {
+              e.preventDefault();
+              interfaceStore.setAgentsOpen(true);
+              return;
+            }
+            break;
+          case "surface.tasks":
+            if (!surfaceDisabled("tasks", disabledFeatures)) {
+              e.preventDefault();
+              interfaceStore.setTasksOpen(true);
+              return;
+            }
+            break;
+          case "surface.diagnostics":
+            if (!surfaceDisabled("diagnostics", disabledFeatures)) {
+              e.preventDefault();
+              interfaceStore.setDiagnosticsOpen(true);
+              return;
+            }
+            break;
           case "view.work":
           case "view.code":
           case "view.history":
@@ -1847,7 +1889,7 @@
        mounted, inert, so the workspace never jumps. -->
   {#if !$interfaceStore.zenMode}
     {#if $repoStore.currentPath}
-      <ViewBar {conflictedCount} />
+      <ViewBar />
     {/if}
   {/if}
   {#if $interfaceStore.zenMode}
@@ -1873,7 +1915,15 @@
   <SessionNotificationBridge />
   <MaviBridge />
 
-  <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
+  <!-- Shell body: collapsible left navigation rail beside the exclusive workspace panes. -->
+  <div class="flex-1 flex min-h-0 min-w-0 overflow-hidden" data-shell-body>
+    {#if !$interfaceStore.zenMode && !$focusModeStore.active}
+      <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("nav-rail", error)}>
+        <NavRail {conflictedCount} />
+      </svelte:boundary>
+    {/if}
+    <div class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+  <!-- The repository surface. Hidden, not unmounted, while a global surface is open. -->
   <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
   {#if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
@@ -2119,6 +2169,20 @@
       </div>
     </svelte:boundary>
   {/if}
+
+  {#if hostDiagnosticsMounted && !surfaceDisabled("diagnostics", $featureStore.disabled)}
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("host-diagnostics", error)}>
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "diagnostics"} data-waylode-moddable="true" data-waylode-region="surface-diagnostics">
+        {#if hostDiagnosticsShed}
+          <Skeleton variant="pane-shell" />
+        {:else}
+          <LazyView load={loadHostDiagnosticsView} name="Host Diagnostics" />
+        {/if}
+      </div>
+    </svelte:boundary>
+  {/if}
+    </div>
+  </div>
 
   {#if dropActive}
     <DropOverlay />
