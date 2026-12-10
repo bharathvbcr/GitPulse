@@ -25,7 +25,11 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added multi-client `HelloPeer` / `SetRole` (`ClientRole`), observer
+/// transcript progress subscriptions (`SubscribeTranscript` /
+/// `UnsubscribeTranscript` / `HostFrame::TranscriptAdvanced`), and offset-based
+/// redacted reads (`Request::TranscriptRange`).
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -35,6 +39,22 @@ pub const MAX_HEADER_BYTES: usize = 512 * 1024;
 /// Longest payload: one output message (`OUTPUT_CHUNK_BYTES`), one write's
 /// worth of keystrokes (`MAX_PTY_INPUT_BYTES`), whichever is larger.
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Connection role in multi-client `waylode-ptyd`.
+///
+/// - [`ClientRole::Controller`]: interactive desktop or primary controller; may
+///   resize PTYs, spawn/kill sessions, and type into them.
+/// - [`ClientRole::Observer`]: concurrent observer (e.g. mobile relay daemon or
+///   read-only CLI watcher); subscribes to transcript progress and fetches
+///   host-redacted ranges without stealing PTY dimensions or competing with a
+///   connected desktop controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRole {
+    #[default]
+    Controller,
+    Observer,
+}
 
 /// App → host. Every request gets exactly one reply.
 ///
@@ -46,10 +66,22 @@ pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
-    /// Frozen. Answered with [`Hello`].
+    /// Frozen. Answered with [`Hello`]. Introduces a [`ClientRole::Controller`] peer.
     Hello {
         protocol: u32,
         build: String,
+    },
+    /// Multi-client peer handshake with an explicit [`ClientRole`]. Answered
+    /// with [`Hello`].
+    HelloPeer {
+        protocol: u32,
+        build: String,
+        #[serde(default)]
+        role: ClientRole,
+    },
+    /// Switches the current connection's role (`Controller` <-> `Observer`).
+    SetRole {
+        role: ClientRole,
     },
     /// Frozen. A host with no sessions exits; one with sessions stays and
     /// says how many. Answered with [`Retired`].
@@ -144,6 +176,32 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_id: Option<String>,
     },
+    /// Subscribes this connection to coalesced [`HostFrame::TranscriptAdvanced`]
+    /// push notifications for `session`. Answered with
+    /// [`TranscriptSubscriptionAck`].
+    SubscribeTranscript {
+        session: String,
+    },
+    /// Unsubscribes this connection from [`HostFrame::TranscriptAdvanced`]
+    /// notifications for `session`.
+    UnsubscribeTranscript {
+        session: String,
+    },
+    /// Reads up to `max_bytes` of `session`'s transcript strictly after
+    /// `from_offset` (or the newest `max_bytes` tail when `from_offset` is
+    /// `None`), returning [`TranscriptRangeRead`] with the updated monotonic
+    /// cursor offset. When `redact` is true, secrets are masked in the host
+    /// before bytes leave it.
+    TranscriptRange {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_offset: Option<u64>,
+        max_bytes: usize,
+        #[serde(default)]
+        redact: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
     /// Current OSC 7 / 133 / 7501 + loopback readiness snapshot for `session`.
     Telemetry {
         session: String,
@@ -199,6 +257,65 @@ pub enum HostFrame {
     Exit {
         ended: WireEnded,
     },
+    /// Coalesced push notification that `session`'s saved transcript advanced
+    /// to monotonic byte `offset`. Emitted only to peers subscribed via
+    /// [`Request::SubscribeTranscript`].
+    TranscriptAdvanced {
+        session: String,
+        offset: u64,
+    },
+}
+
+/// Answer to [`Request::SubscribeTranscript`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptSubscriptionAck {
+    pub session: String,
+    /// Current monotonic byte offset already recorded for `session`.
+    pub offset: u64,
+}
+
+/// One offset-indexed slice of a session's transcript, returned inside
+/// [`TranscriptRangeRead::Found`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptRangeChunk {
+    /// Base64-encoded bytes (host-redacted when `redacted` is true).
+    pub data_b64: String,
+    /// Raw byte offset where this slice began (before redaction).
+    pub from_offset: u64,
+    /// Updated monotonic cursor offset to pass on the next
+    /// [`Request::TranscriptRange`] call.
+    pub next_offset: u64,
+    /// Latest total monotonic byte offset currently recorded for this session.
+    pub total_bytes: u64,
+    /// True when the viewer must reset its screen before rendering `data_b64`
+    /// (initial seed, or the requested offset fell behind segment rotation).
+    pub reset: bool,
+    /// True when older bytes before `from_offset` exist or were rotated off
+    /// disk (used to trim a partial leading line on reset).
+    pub truncated: bool,
+    /// True when `data_b64` was host-redacted before leaving `waylode-ptyd`.
+    pub redacted: bool,
+    /// Whether the session is still live and recording.
+    pub live: bool,
+    /// Whether the transcript writer had flushed all queued bytes before reading.
+    pub settled: bool,
+    /// Recording failure reason or unclosed-session warning, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_error: Option<String>,
+    /// Run ID recorded for this session, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+/// Answer to [`Request::TranscriptRange`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TranscriptRangeRead {
+    Found(TranscriptRangeChunk),
+    Missing,
+    Unreadable { reason: String },
+    Reused { reason: String },
+    Unavailable { reason: String },
 }
 
 /// Answer to [`Request::Hello`]. Frozen.
@@ -520,7 +637,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
