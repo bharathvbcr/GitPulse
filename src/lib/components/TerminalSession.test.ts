@@ -956,3 +956,40 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
     ).toBe("/etc/passwd is a protected system path.");
   });
 });
+
+describe("TerminalSession guarded clipboard paste", () => {
+  it("routes handleViewChord paste only inside the terminal container and dispatches pasteFromClipboard", () => {
+    const viewChordStart = source.indexOf("export function handleViewChord(event: KeyboardEvent): boolean");
+    expect(viewChordStart).toBeGreaterThan(-1);
+    const viewChordBody = source.slice(viewChordStart, source.indexOf("export function clearScrollback()", viewChordStart));
+    expect(viewChordBody).toContain('if (chord === "paste")');
+    expect(viewChordBody).toContain("!container || !(event.target instanceof Node) || !container.contains(event.target)");
+    expect(viewChordBody).toContain("void pasteFromClipboard();");
+  });
+
+  it("hoists pastePlainText, guards async clipboard reads against teardown/exit, and routes context-menu paste through it", () => {
+    const mountIdx = source.indexOf("onMount(() => {");
+    const pastePlainIdx = source.indexOf("function pastePlainText(");
+    expect(pastePlainIdx).toBeGreaterThan(-1);
+    expect(pastePlainIdx).toBeLessThan(mountIdx);
+
+    const clipboardStart = source.indexOf("async function pasteFromClipboard(");
+    const contextMenuStart = source.indexOf("async function pasteFromContextMenu()");
+    const exportStart = source.indexOf("export async function exportOutput()");
+    expect(clipboardStart).toBeGreaterThan(-1);
+    expect(contextMenuStart).toBeGreaterThan(clipboardStart);
+    expect(exportStart).toBeGreaterThan(contextMenuStart);
+
+    const clipboardBody = source.slice(clipboardStart, contextMenuStart);
+    expect(clipboardBody).toContain("if (disposed || exited || !current) return;");
+    expect(clipboardBody).toContain("const read = await readClipboardText();");
+    expect(clipboardBody).toContain("if (disposed || exited || term !== current) return;");
+    expect(clipboardBody).toContain("Clipboard paste is unavailable in this environment.");
+    expect(clipboardBody).toContain("Couldn't read clipboard for paste.");
+    expect(clipboardBody).toContain("pastePlainText(read.text, current, options)");
+
+    const contextMenuBody = source.slice(contextMenuStart, exportStart);
+    expect(contextMenuBody).toContain("await pasteFromClipboard({ focus: true });");
+    expect(contextMenuBody).not.toContain("insertText(");
+  });
+});

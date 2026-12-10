@@ -37,6 +37,19 @@ describe("terminal guide shortcuts", () => {
     expect(terminalViewChord({ ...chord, key: "f", ctrlKey: true }, "windows")).toBeNull();
   });
 
+  it("documents copy and paste chords for macOS, Windows, and Linux", () => {
+    expect(terminalGuideShortcuts("macos").find((row) => row.description === "Copy selection")?.keys).toEqual(["⌘", "C"]);
+    expect(terminalGuideShortcuts("macos").find((row) => row.description === "Paste from clipboard")?.keys).toEqual(["⌘", "V"]);
+    for (const os of ["windows", "linux"] as const) {
+      const rows = terminalGuideShortcuts(os);
+      expect(rows.find((row) => row.description === "Copy selection")?.keys).toEqual(["Ctrl", "Shift", "C"]);
+      expect(rows.find((row) => row.description === "Paste from clipboard")?.keys).toEqual(["Ctrl", "Shift", "V"]);
+      expect(terminalViewChord({ ...chord, key: "V", ctrlKey: true, shiftKey: true }, os)).toBe("paste");
+      expect(terminalViewChord({ ...chord, key: "v", ctrlKey: true }, os)).toBeNull();
+    }
+    expect(terminalViewChord({ ...chord, key: "v", metaKey: true }, "macos")).toBeNull();
+  });
+
   it("lists the repository-tab digits as the host's command key, and the terminal claims no such chord", () => {
     const row = (os: "macos" | "windows" | "linux") =>
       terminalGuideShortcuts(os).find((entry) => entry.description.startsWith("Jump to a repository tab"));
