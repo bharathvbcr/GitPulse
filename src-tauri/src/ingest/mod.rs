@@ -2174,6 +2174,19 @@ fn catch_up_with(
                 format!("{}; {}", total.error, pruned.error)
             };
         }
+        let fts_deadline = budget
+            .remaining()
+            .map(|left| std::time::Instant::now() + left);
+        if !fts_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            let fts_report = ledger::transcript_fts::maintain_repo_fts(ledger_repo, fts_deadline);
+            if !fts_report.error.is_empty() {
+                log::warn!(
+                    target: "ingest",
+                    "transcript_fts maintenance failed for {ledger_repo}: {}",
+                    fts_report.error
+                );
+            }
+        }
     }
     persist_pass(ledger_repo, worktree_path, &mut total);
     total

@@ -229,6 +229,51 @@ entries and 30 seconds for the whole report, and cancellation), separate from
 the agent scan's. A walk cut short, or a part it could not read, shows the size
 as "at least"; a path that could not be read at all shows an error, not zero.
 
+### Per-repository SQLite maintenance (`.devcouncil/`)
+
+Waylode maintains two per-repository SQLite databases under `.devcouncil/`
+automatically off interactive UI paths so long-lived workspaces do not grow
+without bound:
+
+- **`.devcouncil/ledger.sqlite`**:
+  - Newly created databases enable `PRAGMA auto_vacuum = INCREMENTAL` before
+    schema creation.
+  - Background catch-up pruning (`ledger::prune_expired`) deletes aged rows in
+    bounded batches within the pass time budget:
+    - `events` older than 365 days, always retaining the newest 10,000 events
+      and never deleting `worktree.bind` or `worktree.unbind` records.
+    - `pulse_snapshots` older than 365 days.
+    - `fleet_history` older than 365 days while preserving at least the 60-day
+      lookback window (`FLEET_HISTORY_LOOKBACK_DAYS`).
+    - `land_identities` with status `confirmed` or `aborted` older than 365
+      days, never deleting pending `intent` rows.
+    - `transcript_cursors`, `reflog_watermarks`, `catch_up_state`, and
+      `transcript_baselines` rows belonging to worktrees that no longer exist
+      in the repository family (skipped whenever the worktree family cannot be
+      resolved).
+  - Idle hibernation (`ledger::trim_idle`) and background catch-up execute a
+    capped `PRAGMA incremental_vacuum` step before `PRAGMA wal_checkpoint(TRUNCATE)`
+    (with `PASSIVE` fallback) so freed pages are returned to the OS incrementally
+    without stalling concurrent writers.
+  - Legacy databases created with `auto_vacuum = NONE` are migrated once in
+    place (`PRAGMA auto_vacuum = INCREMENTAL; VACUUM;`, preserving file
+    handles and inode identity) during background maintenance only when dead
+    freelist pages reach at least 1,024 pages and 30% of `page_count`.
+- **`.devcouncil/transcript_fts.sqlite`**:
+  - Newly created databases enable `PRAGMA auto_vacuum = INCREMENTAL`, and
+    `provenance_fts` uses an FTS5 external-content table backed by `fts_docs`
+    (`content='fts_docs', content_rowid='rowid'`) so each document body is
+    stored once instead of twice. Existing legacy indexes migrate automatically
+    on open.
+  - Background catch-up maintenance (`transcript_fts::maintain_repo_fts`) runs
+    off interactive search IPC paths, removes orphaned `turn:*` entries whose
+    Git refs were pruned by `turn_checkpoint::prune`, removes `ledger:*` entries
+    older than 365 days, migrates bloated legacy `auto_vacuum = NONE` files once
+    in place, and runs bounded `PRAGMA incremental_vacuum` and
+    `PRAGMA wal_checkpoint(TRUNCATE)`. Missing databases are never created by
+    maintenance, and `cmd_transcript_fts_search` never runs `VACUUM`,
+    `incremental_vacuum`, or batch FTS pruning.
+
 ### The in-use check and disk relief
 
 **What the in-use check cannot see.** It reads working directory, executable,

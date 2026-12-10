@@ -1292,8 +1292,9 @@ pub(crate) fn registry() -> &'static Registry {
 }
 
 /// Best-effort bounded idle trim across already-open repository ledger
-/// connections (`PRAGMA shrink_memory` + bounded `TRUNCATE` WAL checkpoint
-/// with `PASSIVE` fallback).
+/// connections (capped `PRAGMA incremental_vacuum` when `auto_vacuum = 2` and
+/// `freelist_count > 0`, followed by `PRAGMA shrink_memory` and bounded
+/// `TRUNCATE` WAL checkpoint with `PASSIVE` fallback).
 pub(crate) fn trim_idle() -> usize {
     let slots: Vec<std::sync::Arc<Slot>> = {
         let Ok(reg) = registry().try_lock() else {
@@ -1309,7 +1310,10 @@ pub(crate) fn trim_idle() -> usize {
         let Some(live) = guard.as_ref() else {
             continue;
         };
-        if crate::idle_trim::trim_sqlite_connection(&live.conn) {
+        if crate::idle_trim::trim_sqlite_connection_with_vacuum(
+            &live.conn,
+            crate::idle_trim::IDLE_INCREMENTAL_VACUUM_PAGES,
+        ) {
             trimmed += 1;
         }
     }
@@ -1760,6 +1764,17 @@ fn open(db_path: &Path) -> Result<Connection, LedgerError> {
     let stamped = stamped_writer_version(&conn)?;
     if stamped > WRITER_VERSION {
         return Err(writer_too_old(db_path, stamped));
+    }
+
+    // Newly created ledgers enable INCREMENTAL auto_vacuum before any tables
+    // or WAL headers are written so freed pages can be reclaimed incrementally
+    // during idle trim and background maintenance without full VACUUM stalls.
+    let page_count: i64 = conn
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .map_err(|e| LedgerError::new("pragma_failed", format!("page_count: {e}")))?;
+    if page_count == 0 {
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            .map_err(|e| LedgerError::new("pragma_failed", format!("auto_vacuum: {e}")))?;
     }
 
     // WAL lets a reader page the history while the writer appends. NORMAL
@@ -4978,6 +4993,178 @@ fn prune_clean_at() -> &'static Mutex<HashMap<PathBuf, std::time::Instant>> {
     CLEAN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Deletes one bounded batch of expired rows from companion tables
+/// (`pulse_snapshots`, `fleet_history`, `land_identities`, and worktree-scoped
+/// tables for departed worktrees).
+///
+/// - `pulse_snapshots`: rows with `day < cutoff_day` (`older_than_days`).
+/// - `fleet_history`: rows with `day < fleet_cutoff_day`, always preserving at
+///   least [`FLEET_HISTORY_LOOKBACK_DAYS`] (60 days).
+/// - `land_identities`: rows with `status IN ('confirmed', 'aborted')` and
+///   `recorded_at < cutoff_ts`; `intent` rows are never deleted.
+/// - `transcript_cursors`, `reflog_watermarks`, `catch_up_state`,
+///   `transcript_baselines`: rows whose `worktree_key` is not in `live_keys`
+///   (only when the worktree family resolved cleanly; `None` skips these tables
+///   so active worktree state is never evicted).
+fn prune_companion_batch(
+    repo_path: &str,
+    older_than_days: u32,
+    live_keys: Option<&std::collections::HashSet<String>>,
+) -> Result<usize, LedgerError> {
+    let now_ms = ids::now_millis();
+    let age_ms = u64::from(older_than_days).saturating_mul(86_400_000);
+    let cutoff_ts = ids::iso8601_utc(now_ms.saturating_sub(age_ms));
+    let cutoff_day = utc_day(&cutoff_ts);
+
+    let fleet_days = older_than_days.max(FLEET_HISTORY_LOOKBACK_DAYS as u32);
+    let fleet_age_ms = u64::from(fleet_days).saturating_mul(86_400_000);
+    let fleet_cutoff_day = utc_day(&ids::iso8601_utc(now_ms.saturating_sub(fleet_age_ms)));
+
+    with_conn(repo_path, |conn| {
+        let failed = |e: rusqlite::Error| LedgerError::new("prune_failed", e.to_string());
+        let tx = write_tx(conn).map_err(failed)?;
+        let mut remaining = PRUNE_BATCH;
+        let mut deleted = 0usize;
+
+        if remaining > 0 && has_table(&tx, "pulse_snapshots")? {
+            let n = tx
+                .execute(
+                    "DELETE FROM pulse_snapshots WHERE id IN (
+                         SELECT id FROM pulse_snapshots WHERE day < ?1 ORDER BY id LIMIT ?2
+                     )",
+                    params![cutoff_day, remaining],
+                )
+                .map_err(failed)?;
+            deleted += n;
+            remaining = remaining.saturating_sub(i64::try_from(n).unwrap_or(i64::MAX));
+        }
+
+        if remaining > 0 && has_table(&tx, "fleet_history")? {
+            let n = tx
+                .execute(
+                    "DELETE FROM fleet_history WHERE rowid IN (
+                         SELECT rowid FROM fleet_history WHERE day < ?1 LIMIT ?2
+                     )",
+                    params![fleet_cutoff_day, remaining],
+                )
+                .map_err(failed)?;
+            deleted += n;
+            remaining = remaining.saturating_sub(i64::try_from(n).unwrap_or(i64::MAX));
+        }
+
+        if remaining > 0 && has_table(&tx, "land_identities")? {
+            let n = tx
+                .execute(
+                    "DELETE FROM land_identities WHERE id IN (
+                         SELECT id FROM land_identities
+                         WHERE status IN ('confirmed', 'aborted')
+                           AND recorded_at < ?1
+                         ORDER BY id LIMIT ?2
+                     )",
+                    params![cutoff_ts, remaining],
+                )
+                .map_err(failed)?;
+            deleted += n;
+            remaining = remaining.saturating_sub(i64::try_from(n).unwrap_or(i64::MAX));
+        }
+
+        if let Some(live) = live_keys {
+            const WORKTREE_TABLES: [&str; 4] = [
+                "transcript_cursors",
+                "reflog_watermarks",
+                "catch_up_state",
+                "transcript_baselines",
+            ];
+            for table in WORKTREE_TABLES {
+                if remaining <= 0 {
+                    break;
+                }
+                if !has_table(&tx, table)? {
+                    continue;
+                }
+                let stale_keys: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare(&format!("SELECT DISTINCT worktree_key FROM {table}"))
+                        .map_err(failed)?;
+                    let rows = stmt
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .map_err(failed)?;
+                    rows.filter_map(Result::ok)
+                        .filter(|k| !live.contains(k))
+                        .collect()
+                };
+                for stale in stale_keys {
+                    if remaining <= 0 {
+                        break;
+                    }
+                    let n = tx
+                        .execute(
+                            &format!(
+                                "DELETE FROM {table} WHERE rowid IN (
+                                     SELECT rowid FROM {table} WHERE worktree_key = ?1 LIMIT ?2
+                                 )"
+                            ),
+                            params![stale, remaining],
+                        )
+                        .map_err(failed)?;
+                    deleted += n;
+                    remaining = remaining.saturating_sub(i64::try_from(n).unwrap_or(i64::MAX));
+                }
+            }
+        }
+
+        tx.commit().map_err(failed)?;
+        Ok(deleted)
+    })
+}
+
+/// Resolves the set of `transcript_key`s for all live worktrees in `repo_path`'s
+/// repository family, or `None` if the family cannot be resolved (fail-safe).
+fn live_worktree_keys(repo_path: &str) -> Option<std::collections::HashSet<String>> {
+    let family = crate::engine::worktree::resolve_worktree_family(repo_path, repo_path).ok()?;
+    if family.members.is_empty() {
+        return None;
+    }
+    let mut keys = std::collections::HashSet::with_capacity(family.members.len() + 2);
+    for member in &family.members {
+        keys.insert(transcript_key(member));
+    }
+    keys.insert(transcript_key(Path::new(repo_path)));
+    if let Ok(canon) = std::fs::canonicalize(repo_path) {
+        keys.insert(transcript_key(&canon));
+    }
+    Some(keys)
+}
+
+/// Runs off-IPC page reclamation on `repo_path`'s ledger connection:
+/// - Legacy `auto_vacuum = NONE` databases exceeding the freelist threshold
+///   (>= 1,024 pages and >= 30% of `page_count`) migrate once to `INCREMENTAL`
+///   via in-place `VACUUM`.
+/// - `auto_vacuum = INCREMENTAL` databases with positive `freelist_count`
+///   reclaim a bounded batch of pages and checkpoint the WAL.
+fn reclaim_ledger_pages(repo_path: &str) {
+    let _ = with_conn(repo_path, |conn| {
+        if crate::idle_trim::migrate_legacy_auto_vacuum_if_bloated(conn) {
+            return Ok(());
+        }
+        let auto_vacuum: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap_or(0);
+        if auto_vacuum == 2 {
+            let free_pages: i64 = conn
+                .pragma_query_value(None, "freelist_count", |r| r.get(0))
+                .unwrap_or(0);
+            if free_pages > 0 {
+                let _ = crate::idle_trim::trim_sqlite_connection_with_vacuum(
+                    conn,
+                    crate::idle_trim::IDLE_INCREMENTAL_VACUUM_PAGES,
+                );
+            }
+        }
+        Ok(())
+    });
+}
+
 fn prune_with_policy(
     repo_path: &str,
     older_than_days: u32,
@@ -4994,19 +5181,15 @@ fn prune_with_policy(
     if clean {
         return report;
     }
+
+    let mut events_clean = false;
     for _ in 0..PRUNE_MAX_BATCHES {
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             break;
         }
         match prune_events(repo_path, older_than_days, keep_newest) {
-            // Only a pass that reached the end is remembered; one cut short by
-            // its deadline, its batch cap or an error leaves the rest to the
-            // next pass.
             Ok(0) => {
-                prune_clean_at()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(db_path, std::time::Instant::now());
+                events_clean = true;
                 break;
             }
             Ok(n) => report.deleted += n,
@@ -5016,6 +5199,45 @@ fn prune_with_policy(
                 break;
             }
         }
+    }
+
+    let mut companions_clean = false;
+    if report.error.is_empty() {
+        let live_keys = live_worktree_keys(repo_path);
+        for _ in 0..PRUNE_MAX_BATCHES {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break;
+            }
+            match prune_companion_batch(repo_path, older_than_days, live_keys.as_ref()) {
+                Ok(0) => {
+                    companions_clean = true;
+                    break;
+                }
+                Ok(n) => report.deleted += n,
+                Err(error) => {
+                    log::error!(
+                        target: "ledger",
+                        "companion table retention failed for {repo_path}: {error}"
+                    );
+                    report.error = format!("ledger companion retention failed: {error}");
+                    break;
+                }
+            }
+        }
+    }
+
+    if report.error.is_empty() && !deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        reclaim_ledger_pages(repo_path);
+    }
+
+    // Only a pass that reached the end of both events and companion tables is
+    // remembered; one cut short by its deadline, its batch cap or an error
+    // leaves the rest to the next pass.
+    if events_clean && companions_clean && report.error.is_empty() {
+        prune_clean_at()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(db_path, std::time::Instant::now());
     }
     report
 }
@@ -8663,6 +8885,326 @@ mod identity_tests {
         assert!(
             !raw.contains("opaque-repo-secret"),
             "secret-shaped repository path reached the snapshot row"
+        );
+    }
+
+    #[test]
+    fn new_ledger_enables_incremental_auto_vacuum() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        append(Draft {
+            repo_path: repo.to_string(),
+            action: "session.start".to_string(),
+            ..Default::default()
+        })
+        .expect("append");
+        let (auto_vacuum, user_version): (i64, i64) = with_conn(repo, |conn| {
+            let av: i64 = conn
+                .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                .map_err(|e| LedgerError::new("pragma", e.to_string()))?;
+            let uv: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .map_err(|e| LedgerError::new("pragma", e.to_string()))?;
+            Ok((av, uv))
+        })
+        .expect("read pragmas");
+        assert_eq!(
+            auto_vacuum, 2,
+            "new ledger.sqlite must have PRAGMA auto_vacuum = 2 (INCREMENTAL)"
+        );
+        assert_eq!(user_version, WRITER_VERSION);
+    }
+
+    #[test]
+    fn prune_expired_and_trim_idle_reclaim_freelist_and_shrink_ledger_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        append(Draft {
+            repo_path: repo.to_string(),
+            action: "init.seed".to_string(),
+            ..Default::default()
+        })
+        .expect("seed");
+
+        // Insert 250 large aged events (> 400 days old), plus an aged worktree.bind
+        // event that must never be deleted, and 5 recent events.
+        let old_ts = ids::iso8601_utc(ids::now_millis().saturating_sub(400 * 86_400_000));
+        let now_ts = ids::iso8601_utc(ids::now_millis());
+        let big_detail = format!("{{\"blob\":\"{}\"}}", "x".repeat(3_500));
+        with_conn(repo, |conn| {
+            let tx = write_tx(conn).map_err(|e| LedgerError::new("tx", e.to_string()))?;
+            for i in 0..250 {
+                tx.execute(
+                    "INSERT INTO events (ulid, schema_version, ts_utc, repo_path, actor_kind, action, outcome, detail_json)
+                     VALUES (?1, 1, ?2, ?3, 'agent', 'file.edit', 'ok', ?4)",
+                    params![format!("OLD{i:023}"), old_ts, repo, big_detail],
+                )
+                .map_err(|e| LedgerError::new("ins", e.to_string()))?;
+            }
+            tx.execute(
+                "INSERT INTO events (ulid, schema_version, ts_utc, repo_path, actor_kind, action, outcome)
+                 VALUES ('OLD_BIND_0000000000000001', 1, ?1, ?2, 'human', 'worktree.bind', 'ok')",
+                params![old_ts, repo],
+            )
+            .map_err(|e| LedgerError::new("ins", e.to_string()))?;
+            for i in 0..5 {
+                tx.execute(
+                    "INSERT INTO events (ulid, schema_version, ts_utc, repo_path, actor_kind, action, outcome)
+                     VALUES (?1, 1, ?2, ?3, 'agent', 'file.edit', 'ok')",
+                    params![format!("NEW{i:023}"), now_ts, repo],
+                )
+                .map_err(|e| LedgerError::new("ins", e.to_string()))?;
+            }
+            tx.commit().map_err(|e| LedgerError::new("commit", e.to_string()))?;
+            let _ = crate::idle_trim::trim_sqlite_connection(conn);
+            Ok(())
+        })
+        .expect("populate aged events");
+
+        let db = ledger_path(repo);
+        let size_before = db.metadata().unwrap().len();
+
+        // Prune via prune_events first (no vacuum) to verify trim_idle itself
+        // reclaims freelist pages and shrinks the file on disk.
+        let deleted = prune_events(repo, RETAIN_EVENT_DAYS, 5).expect("prune_events");
+        assert!(deleted >= 250, "expected aged events pruned, got {deleted}");
+        let free_after_delete: i64 = with_conn(repo, |conn| {
+            let _ = crate::idle_trim::trim_sqlite_connection(conn);
+            conn.pragma_query_value(None, "freelist_count", |r| r.get(0))
+                .map_err(|e| LedgerError::new("pragma", e.to_string()))
+        })
+        .expect("freelist before trim_idle");
+        assert!(
+            free_after_delete > 50,
+            "expected substantial freelist after delete, got {free_after_delete}"
+        );
+
+        let trimmed = trim_idle();
+        assert!(trimmed >= 1, "trim_idle should trim the open ledger");
+
+        let (free_after_trim, bind_count): (i64, i64) = with_conn(repo, |conn| {
+            let free: i64 = conn
+                .pragma_query_value(None, "freelist_count", |r| r.get(0))
+                .map_err(|e| LedgerError::new("pragma", e.to_string()))?;
+            let binds: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE action = 'worktree.bind'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| LedgerError::new("q", e.to_string()))?;
+            Ok((free, binds))
+        })
+        .expect("inspect after trim_idle");
+
+        let size_after = db.metadata().unwrap().len();
+        assert!(
+            free_after_trim < free_after_delete,
+            "trim_idle must reduce freelist_count: before={free_after_delete}, after={free_after_trim}"
+        );
+        assert!(
+            size_after < size_before,
+            "ledger.sqlite must shrink on disk: before={size_before}, after={size_after}"
+        );
+        assert_eq!(bind_count, 1, "worktree.bind events must never be pruned");
+    }
+
+    #[test]
+    fn prune_expired_prunes_companion_tables_while_preserving_active_state_and_intents() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_canon = dir.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo_canon, &["init", "-b", "main"]);
+        let repo = repo_canon.to_str().unwrap();
+        append(Draft {
+            repo_path: repo.to_string(),
+            action: "init.seed".to_string(),
+            ..Default::default()
+        })
+        .expect("seed");
+
+        let now_ms = ids::now_millis();
+        let old_ts = ids::iso8601_utc(now_ms.saturating_sub(400 * 86_400_000));
+        let old_day = utc_day(&old_ts);
+        let mid_45_day = utc_day(&ids::iso8601_utc(now_ms.saturating_sub(45 * 86_400_000)));
+        let recent_ts = ids::iso8601_utc(now_ms);
+        let recent_day = utc_day(&recent_ts);
+
+        let active_key = transcript_key(&repo_canon);
+        let departed_key = transcript_key(Path::new("/nonexistent/departed/worktree"));
+        assert_ne!(active_key, departed_key);
+
+        with_conn(repo, |conn| {
+            let tx = write_tx(conn).map_err(|e| LedgerError::new("tx", e.to_string()))?;
+            // pulse_snapshots: one expired (>365d), one recent
+            tx.execute(
+                "INSERT INTO pulse_snapshots (day, repo_path, total_commits, total_loc, bus_factor, snapshot_json)
+                 VALUES (?1, ?2, 10, 100, 1, '{}'), (?3, ?2, 12, 120, 1, '{}')",
+                params![old_day, repo, recent_day],
+            )
+            .map_err(|e| LedgerError::new("ins", e.to_string()))?;
+            // fleet_history: one expired (>365d), one 45d (within 60d lookback floor), one recent
+            tx.execute(
+                "INSERT INTO fleet_history (repo_path, day, loc)
+                 VALUES (?1, ?2, 100), (?1, ?3, 150), (?1, ?4, 200)",
+                params![repo, old_day, mid_45_day, recent_day],
+            )
+            .map_err(|e| LedgerError::new("ins", e.to_string()))?;
+            // land_identities: aged confirmed, aged aborted, aged intent (must survive), recent confirmed
+            tx.execute(
+                "INSERT INTO land_identities (repo_path, target_ref, source_oid, landed_oid, status, recorded_at)
+                 VALUES (?1, 'refs/heads/main', 'aaa', 'bbb', 'confirmed', ?2),
+                        (?1, 'refs/heads/main', 'ccc', 'ddd', 'aborted', ?2),
+                        (?1, 'refs/heads/main', 'eee', 'fff', 'intent', ?2),
+                        (?1, 'refs/heads/main', 'ggg', 'hhh', 'confirmed', ?3)",
+                params![repo, old_ts, recent_ts],
+            )
+            .map_err(|e| LedgerError::new("ins", e.to_string()))?;
+            // Worktree-scoped tables: one active key, one departed key in each
+            for key in [&active_key, &departed_key] {
+                tx.execute(
+                    "INSERT INTO transcript_cursors (worktree_key, file_key, byte_offset) VALUES (?1, 'f1', 42)",
+                    params![key],
+                )
+                .map_err(|e| LedgerError::new("ins", e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO reflog_watermarks (worktree_key, ref_name, last_entry_unix) VALUES (?1, 'HEAD', 1000)",
+                    params![key],
+                )
+                .map_err(|e| LedgerError::new("ins", e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO catch_up_state (worktree_key, completed_at) VALUES (?1, ?2)",
+                    params![key, recent_ts],
+                )
+                .map_err(|e| LedgerError::new("ins", e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO transcript_baselines (worktree_key, since_utc) VALUES (?1, ?2)",
+                    params![key, recent_ts],
+                )
+                .map_err(|e| LedgerError::new("ins", e.to_string()))?;
+            }
+            tx.commit().map_err(|e| LedgerError::new("commit", e.to_string()))
+        })
+        .expect("seed companion tables");
+
+        // Run prune_with_policy with older_than_days = 30 to also verify the
+        // FLEET_HISTORY_LOOKBACK_DAYS (60d) preservation floor.
+        let report = prune_with_policy(repo, 30, RETAIN_NEWEST_EVENTS, None);
+        assert!(report.error.is_empty(), "prune failed: {}", report.error);
+        assert!(
+            report.deleted >= 8,
+            "expected companion rows pruned, got {}",
+            report.deleted
+        );
+
+        with_conn(repo, |conn| {
+            let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+            assert_eq!(count("SELECT COUNT(*) FROM pulse_snapshots"), 1);
+            // Both mid_45_day (within 60d floor) and recent_day must survive!
+            assert_eq!(count("SELECT COUNT(*) FROM fleet_history"), 2);
+            // Aged confirmed & aborted deleted; aged intent + recent confirmed survive!
+            assert_eq!(count("SELECT COUNT(*) FROM land_identities"), 2);
+            assert_eq!(
+                count("SELECT COUNT(*) FROM land_identities WHERE status = 'intent'"),
+                1
+            );
+            for table in [
+                "transcript_cursors",
+                "reflog_watermarks",
+                "catch_up_state",
+                "transcript_baselines",
+            ] {
+                let remaining: Vec<String> = {
+                    let mut stmt = conn
+                        .prepare(&format!("SELECT worktree_key FROM {table}"))
+                        .unwrap();
+                    stmt.query_map([], |r| r.get(0))
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect()
+                };
+                assert_eq!(
+                    remaining,
+                    vec![active_key.clone()],
+                    "{table} should retain only active worktree key"
+                );
+            }
+            Ok(())
+        })
+        .expect("verify companion tables");
+    }
+
+    #[test]
+    fn prune_expired_migrates_legacy_bloated_auto_vacuum_none_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let db = ledger_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+
+        // Construct a legacy ledger with auto_vacuum = 0 and > 1,024 free pages (> 30%).
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "PRAGMA auto_vacuum = NONE;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;",
+            )
+            .unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.pragma_update(None, "user_version", WRITER_VERSION)
+                .unwrap();
+
+            let payload = format!("{{\"pad\":\"{}\"}}", "z".repeat(4096));
+            let now_ts = ids::iso8601_utc(ids::now_millis());
+            conn.execute_batch("BEGIN;").unwrap();
+            for i in 0..1_400 {
+                conn.execute(
+                    "INSERT INTO events (ulid, schema_version, ts_utc, repo_path, actor_kind, action, outcome, detail_json)
+                     VALUES (?1, 1, ?2, ?3, 'agent', 'file.edit', 'ok', ?4)",
+                    params![format!("LEG{i:023}"), now_ts, repo, payload],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("COMMIT;").unwrap();
+            conn.execute("DELETE FROM events WHERE id > 50", [])
+                .unwrap();
+            let _ = crate::idle_trim::trim_sqlite_connection(&conn);
+        }
+
+        let size_before = db.metadata().unwrap().len();
+        // Open a read-only reader concurrently to verify migration does not
+        // block active readers.
+        let ro = open_readonly(&db).unwrap().expect("readonly conn");
+        let ro_count: i64 = ro
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ro_count, 50);
+
+        let report = prune_expired(repo, None);
+        assert!(
+            report.error.is_empty(),
+            "prune_expired error: {}",
+            report.error
+        );
+
+        let ro_count_after: i64 = ro
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ro_count_after, 50);
+        drop(ro);
+
+        let auto_vacuum: i64 = with_conn(repo, |conn| {
+            conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                .map_err(|e| LedgerError::new("pragma", e.to_string()))
+        })
+        .expect("read auto_vacuum");
+        assert_eq!(
+            auto_vacuum, 2,
+            "legacy bloated ledger must migrate to auto_vacuum = 2 (INCREMENTAL)"
+        );
+        let size_after = db.metadata().unwrap().len();
+        assert!(
+            size_after < size_before,
+            "legacy ledger should shrink after migration: before={size_before}, after={size_after}"
         );
     }
 }
