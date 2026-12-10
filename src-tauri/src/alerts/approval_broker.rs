@@ -547,55 +547,33 @@ impl MacOsPresenceProvider {
     }
 
     fn screen_is_locked() -> Option<bool> {
-        use std::ffi::{c_char, c_void};
+        use crate::macos_cf::{
+            cf_string, CFBooleanGetTypeID, CFBooleanGetValue, CFDictionaryGetValue, CFGetTypeID,
+            CFTypeRef, OwnedCf,
+        };
 
         #[link(name = "CoreGraphics", kind = "framework")]
         extern "C" {
-            fn CGSessionCopyCurrentDictionary() -> *const c_void;
+            fn CGSessionCopyCurrentDictionary() -> CFTypeRef;
         }
-        #[link(name = "CoreFoundation", kind = "framework")]
-        extern "C" {
-            fn CFStringCreateWithCString(
-                alloc: *const c_void,
-                c_str: *const c_char,
-                encoding: u32,
-            ) -> *const c_void;
-            fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
-            fn CFGetTypeID(cf: *const c_void) -> u64;
-            fn CFBooleanGetTypeID() -> u64;
-            fn CFBooleanGetValue(boolean: *const c_void) -> bool;
-            fn CFRelease(cf: *const c_void);
-        }
-
-        const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-        const KEY: &[u8] = b"CGSSessionScreenIsLocked\0";
 
         // SAFETY: CoreGraphics/CoreFoundation C ABI calls with null checks and
-        // matched CFRelease on every retained CF object.
-        unsafe {
-            let dict = CGSessionCopyCurrentDictionary();
-            if dict.is_null() {
-                return None;
-            }
-            let key = CFStringCreateWithCString(
-                std::ptr::null(),
-                KEY.as_ptr().cast(),
-                K_CF_STRING_ENCODING_UTF8,
-            );
-            if key.is_null() {
-                CFRelease(dict);
-                return None;
-            }
-            let val = CFDictionaryGetValue(dict, key);
-            let locked = if !val.is_null() && CFGetTypeID(val) == CFBooleanGetTypeID() {
-                CFBooleanGetValue(val)
-            } else {
-                false
-            };
-            CFRelease(key);
-            CFRelease(dict);
-            Some(locked)
+        // RAII `OwnedCf` guards on every retained CF object.
+        let dict = OwnedCf::new(unsafe { CGSessionCopyCurrentDictionary() });
+        if dict.is_null() {
+            return None;
         }
+        let key = cf_string("CGSSessionScreenIsLocked");
+        if key.is_null() {
+            return None;
+        }
+        let val = unsafe { CFDictionaryGetValue(dict.as_ptr(), key.as_ptr()) };
+        let locked = if !val.is_null() && unsafe { CFGetTypeID(val) == CFBooleanGetTypeID() } {
+            unsafe { CFBooleanGetValue(val) }
+        } else {
+            false
+        };
+        Some(locked)
     }
 
     fn hid_idle_seconds() -> Option<f64> {
