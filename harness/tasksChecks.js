@@ -1163,6 +1163,7 @@ if (params.has("check")) {
     const title = field("Title"); await change(title, "Unsaved task title");
     confirmations = 0;
     confirmAnswer = false;
+    if (!button("New workspace")) { root.querySelector('[data-testid="task-nav-toggle"]').click(); await wait(() => button("New workspace")); }
     await click("New workspace");
     check("opening a workspace cannot silently discard a task draft", Boolean(editor()) && field("Title")?.value === "Unsaved task title" && confirmations === 1);
     confirmAnswer = true;
@@ -1173,8 +1174,8 @@ if (params.has("check")) {
     holdSave = true; await change(field("Title"), "Saved task title");
     await click("Save task");
     check("task close is disabled while its save is in flight", button("Close task details").disabled);
-    holdSave = false; releaseSave(); await wait(() => !button("Save task")?.disabled);
-    await click("Close task details");
+    holdSave = false; releaseSave(); await wait(() => button("Save task") && !button("Save task").disabled);
+    await click("Close task details"); await wait(() => !editor());
     const ready = root.querySelector('[data-task-column="ready"]');
     await wait(() => ready.querySelectorAll("[data-task-card]").length === 32);
     check("the board reads a column past its first page on its own, keeping the cards it had",
@@ -3465,13 +3466,13 @@ if (params.has("check")) {
         ["the sheet's close button", () => button("Close task details").click()],
         ["Escape in the sheet", () => revisedTitle().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))],
         ["New task", () => button("New task").click()],
-        ["New workspace", () => button("New workspace").click()],
+        ["New workspace", async () => { if (!button("New workspace")) { root.querySelector('[data-testid="task-nav-toggle"]').click(); await wait(() => button("New workspace")); } button("New workspace").click(); }],
         ["a terminal's back link to another task", () => requestTaskOpen("task-1")],
       ];
       confirmAnswer = false;
       for (const [name, go] of routes) {
         confirmations = 0;
-        go(); await settle(200);
+        await go(); await settle(200);
         check(`${name} asks before dropping unsaved suggestion edits, and Keep editing keeps them`, confirmations === 1 && stillEditing());
       }
       guardStep = "discard";
@@ -4802,8 +4803,54 @@ if (params.has("check")) {
         button("All", scopesNav()).click(); await wait(() => !scopesNav());
         appBox.style.width = ""; await wait(() => scopesNav());
         check("widening the window docks the rail again", Boolean(scopesNav()) && !scopesNav().classList.contains("is-overlay"));
+
+        step = "editor dock rail collapse and toolbar overflow";
+        appBox.style.width = "1280px";
+        await wait(() => Boolean(scopesNav()) && !scopesNav().classList.contains("is-overlay") && Boolean(root.querySelector('[data-page-header-toolbar] [data-testid="task-organize-toggle"]')));
+        const moreTrigger = () => root.querySelector('[data-testid="task-manvi-menu-trigger"]');
+        const moreMenu = () => document.querySelector('[data-testid="task-manvi-menu"]');
+        const boardMain = () => root.querySelector(".board-main");
+        card("task-1").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await wait(() => Boolean(editor()) && !scopesNav() && Boolean(moreTrigger()));
+        const toolbarGroups = [...root.querySelectorAll('[data-page-header-toolbar] > .tool-group')];
+        const groupTops = toolbarGroups.map(el => Math.round(el.getBoundingClientRect().top));
+        const dockRectW = root.querySelector(".editor-dock")?.getBoundingClientRect().width ?? 0;
+        check("opening TaskEditor at 1280px collapses the scope rail, widens board-main, and folds Manvi tools onto one row",
+          !scopesNav() && dockRectW > 0 && boardMain().getBoundingClientRect().width >= Math.floor(1280 - dockRectW) - 2
+          && groupTops.length === 2 && Math.abs(groupTops[0] - groupTops[1]) <= 8
+          && Boolean(moreTrigger()));
+        moreTrigger().click();
+        await wait(() => Boolean(moreMenu()));
+        const menuRect = moreMenu().getBoundingClientRect();
+        check("clicking the More trigger opens a popover with all five Manvi controls inside the viewport",
+          menuRect.left >= 0 && menuRect.right <= window.innerWidth && menuRect.top >= 0 && menuRect.bottom <= window.innerHeight
+          && Boolean(moreMenu().querySelector('[data-testid="task-import-issues-btn"]'))
+          && Boolean(moreMenu().querySelector('[data-testid="task-campaigns-toggle"]'))
+          && Boolean(moreMenu().querySelector('[data-testid="task-suggest-toggle"]'))
+          && Boolean(moreMenu().querySelector('[data-testid="task-organize-toggle"]'))
+          && Boolean(moreMenu().querySelector(".automation")));
+        press(document.activeElement ?? moreMenu(), "Escape");
+        await untilGone(moreMenu);
+        check("Escape closes the Manvi overflow menu and returns focus to its trigger",
+          !moreMenu() && moreTrigger()?.getAttribute("aria-expanded") === "false"
+          && (await settled(() => document.activeElement === moreTrigger())));
+        moreTrigger().click();
+        await wait(() => Boolean(moreMenu()));
+        moreMenu().querySelector('[data-testid="task-campaigns-toggle"]').click();
+        await wait(() => !moreMenu() && Boolean(root.querySelector('[data-testid="task-manvi-menu-active-dot"]')));
+        check("activating a folded Manvi tool displays an active indicator on the More trigger",
+          Boolean(root.querySelector('[data-testid="task-manvi-menu-active-dot"]')));
+        moreTrigger().click();
+        await wait(() => Boolean(moreMenu()));
+        moreMenu().querySelector('[data-testid="task-campaigns-toggle"]').click();
+        await wait(() => !moreMenu() && !root.querySelector('[data-testid="task-manvi-menu-active-dot"]'));
+        await click("Close task details");
+        await wait(() => !editor() && Boolean(scopesNav()) && !moreTrigger() && Boolean(root.querySelector('[data-page-header-toolbar] [data-testid="task-organize-toggle"]')));
+        check("closing TaskEditor at 1280px restores the docked scope rail and inline Manvi buttons",
+          Boolean(scopesNav()) && !scopesNav().classList.contains("is-overlay") && !moreTrigger()
+          && Boolean(root.querySelector('[data-page-header-toolbar] [data-testid="task-organize-toggle"]')));
       } catch (error) { check(`the navigator rail checks ran to the end (${error.message} at ${step})`, false); }
-      finally { appBox.style.width = ""; interfaceStore.setTaskNavigatorCollapsed(false); await settle(200); }
+      finally { if (editor()) { await click("Close task details").catch(() => {}); } appBox.style.width = ""; interfaceStore.setTaskNavigatorCollapsed(false); await settle(200); }
 
       try {
         step = "sheet controls";
