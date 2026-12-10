@@ -58,7 +58,10 @@ pub(crate) mod webcontent;
 pub(crate) mod winproc;
 
 pub use exec_probe::ExecLatency;
-pub use isolation::container_lane_memory_budget;
+pub use isolation::{
+    container_lane_budget_from_status, container_lane_memory_budget, ContainerAdmissionError,
+    ContainerBudgetDecision,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use probe::boot_session_uuid;
 pub(crate) use thresholds::format_latency;

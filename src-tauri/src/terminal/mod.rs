@@ -696,9 +696,169 @@ impl Drop for ProxyThreadGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ContainerLaneReservationEntry {
+    lane_id: String,
+    limits: crate::isolation::policy::ResourceLimits,
+}
+
+/// In-memory reservation ledger tracking committed memory and CPU budgets across
+/// both active container lanes and in-flight container launches.
+///
+/// Admission checks and reservation inserts execute atomically under one lock so
+/// concurrent launches cannot double-spend the same host pool capacity.
+#[derive(Default)]
+pub(in crate::terminal) struct ContainerReservationLedger {
+    inner: Mutex<HashMap<u64, ContainerLaneReservationEntry>>,
+    next_id: AtomicU64,
+}
+
+impl ContainerReservationLedger {
+    fn snapshot_committed_locked(
+        entries: &HashMap<u64, ContainerLaneReservationEntry>,
+    ) -> (
+        crate::isolation::policy::CommittedContainerResources,
+        Vec<String>,
+    ) {
+        let mut memory_mib = 0u64;
+        let mut cpus = 0u32;
+        let mut active_lane_ids = Vec::with_capacity(entries.len());
+        for entry in entries.values() {
+            memory_mib = memory_mib.saturating_add(entry.limits.memory_mib);
+            cpus = cpus.saturating_add(entry.limits.cpus);
+            active_lane_ids.push(entry.lane_id.clone());
+        }
+        (
+            crate::isolation::policy::CommittedContainerResources {
+                memory_mib,
+                cpus,
+                active_lanes: entries.len(),
+            },
+            active_lane_ids,
+        )
+    }
+
+    pub(in crate::terminal) fn reserve(
+        self: &Arc<Self>,
+        lane_id: &str,
+        requested: &crate::isolation::policy::ResourceLimits,
+    ) -> Result<
+        (
+            ContainerBudgetReservation,
+            crate::sysload::ContainerBudgetDecision,
+        ),
+        String,
+    > {
+        self.reserve_with(lane_id, requested, |req, committed, active_lanes| {
+            crate::sysload::container_lane_memory_budget(req, committed, active_lanes)
+                .map_err(|err| err.to_string())
+        })
+    }
+
+    pub(in crate::terminal) fn reserve_with<F>(
+        self: &Arc<Self>,
+        lane_id: &str,
+        requested: &crate::isolation::policy::ResourceLimits,
+        evaluate: F,
+    ) -> Result<
+        (
+            ContainerBudgetReservation,
+            crate::sysload::ContainerBudgetDecision,
+        ),
+        String,
+    >
+    where
+        F: FnOnce(
+            &crate::isolation::policy::ResourceLimits,
+            &crate::isolation::policy::CommittedContainerResources,
+            &[String],
+        ) -> Result<crate::sysload::ContainerBudgetDecision, String>,
+    {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (committed, active_lane_ids) = Self::snapshot_committed_locked(&guard);
+        let decision = evaluate(requested, &committed, &active_lane_ids)?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        guard.insert(
+            id,
+            ContainerLaneReservationEntry {
+                lane_id: lane_id.to_owned(),
+                limits: decision.limits.clone(),
+            },
+        );
+        Ok((
+            ContainerBudgetReservation {
+                ledger: Arc::clone(self),
+                id,
+                limits: decision.limits.clone(),
+            },
+            decision,
+        ))
+    }
+
+    fn release(&self, id: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    #[cfg(test)]
+    pub(in crate::terminal) fn committed(
+        &self,
+    ) -> crate::isolation::policy::CommittedContainerResources {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::snapshot_committed_locked(&guard).0
+    }
+}
+
+/// RAII guard holding one container lane's committed memory and CPU reservation.
+///
+/// Automatically releases its ledger entry on drop when a launch fails or a
+/// container lane exits.
+pub(in crate::terminal) struct ContainerBudgetReservation {
+    ledger: Arc<ContainerReservationLedger>,
+    id: u64,
+    #[allow(dead_code)]
+    limits: crate::isolation::policy::ResourceLimits,
+}
+
+impl Drop for ContainerBudgetReservation {
+    fn drop(&mut self) {
+        self.ledger.release(self.id);
+    }
+}
+
+/// Builds the [`crate::isolation::policy::EffectiveIsolation`] reported for a container
+/// session from the admitted [`crate::sysload::ContainerBudgetDecision`], preserving any
+/// existing `degraded_reason` and appending clamping details when host headroom reduced
+/// the requested limits.
+fn build_container_effective_isolation(
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+    decision: &crate::sysload::ContainerBudgetDecision,
+) -> crate::isolation::policy::EffectiveIsolation {
+    let mut effective_spec = spec.clone();
+    effective_spec.limits = decision.limits.clone();
+    if let Some(ref clamped) = decision.clamped_reason {
+        effective_spec.degraded_reason = Some(match effective_spec.degraded_reason {
+            Some(ref prior) if !prior.trim().is_empty() => format!("{prior} {clamped}"),
+            _ => clamped.clone(),
+        });
+    }
+    effective_spec.effective()
+}
+
 struct ContainerLaneState {
     runtime: crate::isolation::policy::ContainerRuntimeKind,
     lane_id: String,
+    #[allow(dead_code)]
+    committed_limits: crate::isolation::policy::ResourceLimits,
+    _budget_reservation: Option<ContainerBudgetReservation>,
     isolated_git: crate::isolation::git_boundary::IsolatedGitLane,
     lane_root: std::path::PathBuf,
     proxy_shutdown: Option<std::sync::mpsc::Sender<()>>,
@@ -1098,6 +1258,8 @@ pub(in crate::terminal) struct Engine {
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     /// Orchestration registry observing output and child lifecycle inside this engine.
     pub(in crate::terminal) orchestration: Arc<orchestrate::OrchestrationRegistry>,
+    /// Committed-pool reservation ledger for active and in-flight container lanes.
+    pub(in crate::terminal) container_budget: Arc<ContainerReservationLedger>,
 }
 
 impl Default for Engine {
@@ -1116,6 +1278,7 @@ impl Default for Engine {
             ring_taps: Arc::default(),
             agent_meta: Arc::default(),
             orchestration: Arc::default(),
+            container_budget: Arc::default(),
         }
     }
 }
@@ -5232,13 +5395,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             let backend = crate::isolation::backend::select_backend(spec.runtime)
                 .map_err(CommandError::plain)?;
             let lane_id = spec.lane_id.clone().unwrap_or_else(|| session_id.clone());
-            let active_containers = engine
-                .lock_sessions()
-                .values()
-                .filter(|entry| entry.container_lane.is_some())
-                .count();
-            let limits =
-                crate::sysload::container_lane_memory_budget(&spec.limits, active_containers + 1);
+            let (budget_reservation, budget_decision) = engine
+                .container_budget
+                .reserve(&lane_id, &spec.limits)
+                .map_err(CommandError::plain)?;
+            let limits = budget_decision.limits.clone();
+            effective_isolation = Some(build_container_effective_isolation(spec, &budget_decision));
             let repo_hash = crate::isolation::backend::short_repo_hash(&repo.to_string_lossy());
 
             // Option A container git boundary (#27): validate lane branch BEFORE touching
@@ -5322,7 +5484,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     image,
                     workspace_host_path: isolated_git.clone_dir.clone(),
                     git_common_dir,
-                    limits,
+                    limits: limits.clone(),
                     egress: spec.egress.clone(),
                     egress_proxy_addr,
                     env: container_env,
@@ -5340,6 +5502,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             container_lane = Some(Arc::new(ContainerLaneGuard::new(ContainerLaneState {
                 runtime: backend.kind(),
                 lane_id: lane_id.clone(),
+                committed_limits: limits,
+                _budget_reservation: Some(budget_reservation),
                 isolated_git,
                 lane_root,
                 proxy_shutdown,
@@ -15069,6 +15233,8 @@ mod tests {
         let mut dirty_state = super::ContainerLaneState {
             runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
             lane_id: "test-dirty".into(),
+            committed_limits: crate::isolation::policy::ResourceLimits::default(),
+            _budget_reservation: None,
             isolated_git: dirty_git,
             lane_root: dirty_lane_root.clone(),
             proxy_shutdown: None,
@@ -15092,6 +15258,8 @@ mod tests {
         let mut clean_state = super::ContainerLaneState {
             runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
             lane_id: "test-clean".into(),
+            committed_limits: crate::isolation::policy::ResourceLimits::default(),
+            _budget_reservation: None,
             isolated_git: clean_git,
             lane_root: clean_lane_root.clone(),
             proxy_shutdown: None,
@@ -15101,5 +15269,221 @@ mod tests {
         assert!(!clean_state.preserve_on_drop);
         drop(clean_state);
         assert!(!clean_lane_root.exists());
+    }
+
+    #[test]
+    fn container_reservation_ledger_bounds_sequential_and_concurrent_launches() {
+        let pool = crate::isolation::policy::ContainerPoolCapacity {
+            memory_mib: 12288,
+            cpus: 8,
+        };
+        let requested = crate::isolation::policy::ResourceLimits {
+            memory_mib: 4096,
+            cpus: 4,
+            pids_limit: 512,
+        };
+        let eval_fixed_pool =
+            move |req: &crate::isolation::policy::ResourceLimits,
+                  committed: &crate::isolation::policy::CommittedContainerResources,
+                  active: &[String]| {
+                let limits =
+                    crate::isolation::policy::recommend_container_limits(pool, *committed, req)
+                        .map_err(|err| format!("{err}; active={}", active.join(",")))?;
+                let clamped = limits.memory_mib < req.sanitized().memory_mib
+                    || limits.cpus < req.sanitized().cpus;
+                Ok(crate::sysload::ContainerBudgetDecision {
+                    limits,
+                    pool,
+                    tier: crate::sysload::Tier::Clear,
+                    clamped_reason: clamped.then(|| "clamped by host headroom".to_owned()),
+                })
+            };
+
+        // 1. Four sequential launches never exceed host memory or CPU pool caps.
+        let seq_ledger = Arc::new(super::ContainerReservationLedger::default());
+        let mut seq_guards = Vec::new();
+        for idx in 0..4 {
+            let (guard, decision) = seq_ledger
+                .reserve_with(&format!("seq-{idx}"), &requested, eval_fixed_pool)
+                .unwrap();
+            assert!(decision.limits.memory_mib >= 256);
+            assert!(decision.limits.cpus >= 1);
+            seq_guards.push(guard);
+            let committed = seq_ledger.committed();
+            assert!(committed.memory_mib <= pool.memory_mib);
+            assert!(committed.cpus <= pool.cpus);
+        }
+        assert_eq!(seq_ledger.committed().active_lanes, 4);
+        // Dropping all guards releases all reservations cleanly.
+        drop(seq_guards);
+        assert_eq!(
+            seq_ledger.committed(),
+            crate::isolation::policy::CommittedContainerResources::default()
+        );
+
+        // 2. Four concurrent launches contend on the same ledger and never double-spend.
+        let conc_ledger = Arc::new(super::ContainerReservationLedger::default());
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let ledger = Arc::clone(&conc_ledger);
+            let barrier = Arc::clone(&barrier);
+            let req = requested.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                ledger.reserve_with(&format!("conc-{idx}"), &req, eval_fixed_pool)
+            }));
+        }
+        let mut conc_guards = Vec::new();
+        for h in handles {
+            let (guard, _decision) = h.join().unwrap().unwrap();
+            conc_guards.push(guard);
+        }
+        let committed = conc_ledger.committed();
+        assert_eq!(committed.active_lanes, 4);
+        assert!(committed.memory_mib <= pool.memory_mib);
+        assert!(committed.cpus <= pool.cpus);
+        drop(conc_guards);
+        assert_eq!(conc_ledger.committed().active_lanes, 0);
+    }
+
+    #[test]
+    fn container_reservation_releases_on_failed_start_and_normal_exit_preserving_dirty_git() {
+        let pool = crate::isolation::policy::ContainerPoolCapacity {
+            memory_mib: 8192,
+            cpus: 4,
+        };
+        let requested = crate::isolation::policy::ResourceLimits {
+            memory_mib: 4096,
+            cpus: 2,
+            pids_limit: 512,
+        };
+        let eval_pool = move |req: &crate::isolation::policy::ResourceLimits,
+                              committed: &crate::isolation::policy::CommittedContainerResources,
+                              _active: &[String]| {
+            let limits =
+                crate::isolation::policy::recommend_container_limits(pool, *committed, req)
+                    .map_err(|e| e.to_string())?;
+            Ok(crate::sysload::ContainerBudgetDecision {
+                limits,
+                pool,
+                tier: crate::sysload::Tier::Clear,
+                clamped_reason: None,
+            })
+        };
+
+        let ledger = Arc::new(super::ContainerReservationLedger::default());
+
+        // 1. Simulated failed backend.start_lane drops the RAII guard and frees the ledger.
+        let failed_launch: Result<(), String> = (|| {
+            let (_reservation, _decision) =
+                ledger.reserve_with("lane-fail", &requested, eval_pool)?;
+            assert_eq!(ledger.committed().memory_mib, 4096);
+            assert_eq!(ledger.committed().cpus, 2);
+            Err("simulated start_lane failure".to_owned())
+        })();
+        assert!(failed_launch.is_err());
+        assert_eq!(
+            ledger.committed(),
+            crate::isolation::policy::CommittedContainerResources::default()
+        );
+
+        // 2. Successful launch transfers guard to ContainerLaneState; teardown releases
+        //    the reservation while still preserving a dirty Git clone.
+        let tmp = tempfile::tempdir().unwrap();
+        let host_repo = tmp.path().join("host");
+        std::fs::create_dir_all(&host_repo).unwrap();
+        crate::test_support::git_in(&host_repo, &["init"]);
+        std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+        crate::test_support::git_in(&host_repo, &["add", "README.md"]);
+        crate::test_support::git_in(&host_repo, &["commit", "-m", "initial"]);
+
+        let lane_root = tmp.path().join("lane-active");
+        let clone_dir = lane_root.join("workspace");
+        std::fs::create_dir_all(&lane_root).unwrap();
+        let isolated_git = crate::isolation::git_boundary::prepare_isolated_shallow_clone(
+            &host_repo,
+            &clone_dir,
+            "waylode-lane/lane-active",
+        )
+        .unwrap();
+        std::fs::write(clone_dir.join("dirty.txt"), "keep me\n").unwrap();
+
+        let (reservation, decision) = ledger
+            .reserve_with("lane-active", &requested, eval_pool)
+            .unwrap();
+        assert_eq!(ledger.committed().memory_mib, 4096);
+        assert_eq!(ledger.committed().cpus, 2);
+
+        let guard = super::ContainerLaneGuard::new(super::ContainerLaneState {
+            runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
+            lane_id: "lane-active".into(),
+            committed_limits: decision.limits,
+            _budget_reservation: Some(reservation),
+            isolated_git,
+            lane_root: lane_root.clone(),
+            proxy_shutdown: None,
+            preserve_on_drop: false,
+        });
+        assert_eq!(ledger.committed().active_lanes, 1);
+
+        guard.stop();
+        assert_eq!(
+            ledger.committed(),
+            crate::isolation::policy::CommittedContainerResources::default()
+        );
+        assert!(
+            lane_root.exists(),
+            "dirty container workspace must be preserved even after budget reservation is released"
+        );
+    }
+
+    #[test]
+    fn container_effective_isolation_matches_launch_limits_and_reports_clamping() {
+        let spec = crate::isolation::policy::IsolationSpawnSpec {
+            posture: crate::isolation::policy::IsolationPosture::Container,
+            owner: crate::isolation::policy::SandboxOwner::OciContainer,
+            runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
+            egress: crate::isolation::policy::EgressPolicy::default(),
+            limits: crate::isolation::policy::ResourceLimits {
+                memory_mib: 8192,
+                cpus: 8,
+                pids_limit: 512,
+            },
+            repo_root: None,
+            git_common_dir: None,
+            deny_read: Vec::new(),
+            deny_write: Vec::new(),
+            allow_write: Vec::new(),
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: Some("lane-clamped".into()),
+            provider: Some("claude".into()),
+            egress_proxy_addr: None,
+            degraded_reason: None,
+        };
+        let decision = crate::sysload::ContainerBudgetDecision {
+            limits: crate::isolation::policy::ResourceLimits {
+                memory_mib: 2048,
+                cpus: 2,
+                pids_limit: 512,
+            },
+            pool: crate::isolation::policy::ContainerPoolCapacity {
+                memory_mib: 4096,
+                cpus: 4,
+            },
+            tier: crate::sysload::Tier::Elevated,
+            clamped_reason: Some(
+                "Container limits clamped by host headroom under elevated host memory pressure."
+                    .into(),
+            ),
+        };
+
+        let effective = super::build_container_effective_isolation(&spec, &decision);
+        assert_eq!(effective.limits, decision.limits);
+        assert!(effective
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("clamped by host headroom")));
     }
 }
