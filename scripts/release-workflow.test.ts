@@ -200,8 +200,8 @@ describe("release workflow contracts", () => {
     // The tests run on the commit preflight identified (checked out by tag, then
     // compared), and a failure is named in the verdict, which is written whatever
     // happened.
-    // The macOS jobs run beside the tests too, and take the commit the same way.
-    for (const name of ["tests", "macos-frontend", "macos-arch", "macos-bundle"]) {
+    // The build matrix and macOS jobs run beside the tests too, and take the commit the same way.
+    for (const name of ["tests", "release", "macos-frontend", "macos-arch", "macos-bundle"]) {
       const block = job(name);
       expect(block, name).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
       // The comparison is the step right after the checkout: nothing from the checkout runs before it.
