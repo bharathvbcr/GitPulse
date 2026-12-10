@@ -389,7 +389,7 @@
       // ---- where things are -----------------------------------------------------
       const sidebar = () => $("aside.gp-sidebar");
       const statusBar = () => $('footer[aria-label="Repository status bar"]');
-      const branchList = () => $('[role="tree"][aria-label="Branches"]');
+      const branchList = () => $('[role="region"][aria-label="Branches"]');
       const worktreesPanel = () => {
         const label = $$("span").find((el) => el.children.length === 0 && /^Worktrees \(\d+\)$/.test(text(el)));
         return label?.closest("div.flex")?.parentElement ?? null;
@@ -787,7 +787,7 @@
 
           // Which sections and folders are open is the list's own state, keyed by
           // ids that two repositories share ("local"), so it must not follow.
-          const localHeader = () => $$("button", branchList()).find((b) => !b.closest(".chip-strip") && /^Local\s*\(/.test(text(b)));
+          const localHeader = () => $$('[role="treeitem"]', branchList()).find((b) => /^Local\s*\(/.test(text(b)));
           localHeader()?.click();
           await settle();
           check("branches (alpha): collapsing the Local section hides its rows", () => !text(branchList()).includes("alpha-only"));

@@ -399,7 +399,6 @@ describe("BranchList two-line branch rows", () => {
     // layout, from one snippet.
     expect((source.match(/\{@render branchNumbers\(/g) ?? []).length).toBe(2);
     expect((source.match(/\{@render branchIdentity\(/g) ?? []).length).toBe(2);
-    expect((source.match(/\{@render branchActions\(/g) ?? []).length).toBe(2);
     expect((source.match(/\{#snippet branchNumbers\(/g) ?? []).length).toBe(1);
     expect((source.match(/\{#snippet branchAge\(/g) ?? []).length).toBe(1);
     expect((source.match(/\{@render branchAge\(/g) ?? []).length).toBe(2);
@@ -449,17 +448,12 @@ describe("BranchList two-line branch rows", () => {
     expect(source).toContain("-webkit-mask-image: linear-gradient(to right, black calc(100% - 10px), transparent)");
   });
 
-  it("reserves the hover actions' width on line one only, so line two gets the full row", () => {
-    // The rail is absolutely positioned level with the name; pr-11 on line
-    // one is the space it sits in. Measured: 16px copy + 16px menu + 2px gap
-    // + 4px inset = 38px < 44px (the copy button is p-0.5 in the rail, 16px,
-    // so the rail ends above line two). Line two runs under nothing.
-    expect(source).toContain('<span class="w-full flex items-center gap-1.5 min-w-0 leading-none pr-11">');
+  it("reserves the status indicator width on line one only, so line two gets the full row", () => {
+    // The status dots are absolutely positioned level with the name; pr-7 on
+    // line one is the space they sit in, while line two runs full width.
+    expect(source).toContain('<span class="w-full flex items-center gap-1.5 min-w-0 leading-none pr-7">');
     expect(source).toContain('"flex-1 min-w-0 flex items-center gap-1.5 text-left pr-1"');
-    expect(source).toContain('class="absolute right-1 top-[4px] h-4 flex items-center"');
-    // At rest the status dots hold the row's right edge; they yield to the
-    // actions on hover and focus rather than sitting beside them.
-    expect(source).toContain("group-hover:opacity-0 group-focus-within:opacity-0");
+    expect(source).toContain('data-branch-status class="absolute right-1.5 top-[4px] h-4 flex items-center gap-1"');
   });
 
   it("drops the stale chip only where the tinted age replaces it", () => {
@@ -570,17 +564,57 @@ describe("BranchList menu keyboard accessibility", () => {
     expect(source).not.toContain("function focusAdjacentToMenuOpener");
   });
 
-  it("declares popup semantics on the kebab trigger", () => {
-    expect(source).toContain('aria-haspopup="menu"');
-    expect(source).toMatch(/aria-expanded=\{menu\?\.branch/);
+  it("opens the context menu from keyboard shortcuts on the active tree row", () => {
+    const handler = functionBody(source, "handleKeydown");
+    expect(handler).toContain('"ContextMenu"');
+    expect(handler).toContain('e.shiftKey && e.key === "F10"');
   });
 });
 
 describe("BranchList tree container a11y", () => {
-  it("labels the role=tree region while keeping the deliberate design comment", () => {
-    expect(source).toMatch(/role="tree"\s*aria-label="Branches"/s);
-    // The non-ARIA-tree rationale must survive the change.
-    expect(source).toContain("Deliberately NOT a strict ARIA tree");
+  it("separates the outer role=region landmark from the inner virtualized role=tree", () => {
+    expect(source).toMatch(/role="region"\s+aria-label="Branches"/s);
+    const regionStart = source.indexOf('role="region"');
+    const headerStart = source.indexOf("<!-- Header Bar -->");
+    expect(regionStart).toBeGreaterThan(-1);
+    expect(regionStart).toBeLessThan(headerStart);
+    expect(source.slice(regionStart, headerStart)).not.toContain('tabindex="0"');
+
+    const treeStart = source.indexOf('role="tree"');
+    expect(treeStart).toBeGreaterThan(headerStart);
+    const treeTag = source.slice(treeStart, source.indexOf("<!-- Total Virtual Spacer -->", treeStart));
+    expect(treeTag).toContain('aria-label="Branches"');
+    expect(treeTag).toContain('tabindex="0"');
+    expect(treeTag).toContain("aria-activedescendant={activeDescendantId}");
+    expect(treeTag).toContain("onkeydown={handleKeydown}");
+  });
+
+  it("renders every row snippet as a role=treeitem without nested buttons", () => {
+    for (const [name, next] of [
+      ["{#snippet branchRow(", "{#snippet tagRow("],
+      ["{#snippet tagRow(", "{#snippet folderHeader("],
+      ["{#snippet folderHeader(", "{#snippet sectionHeader("],
+      ["{#snippet sectionHeader(", "<!-- Outer landmark region"],
+    ] as const) {
+      const snippet = source.slice(source.indexOf(name), source.indexOf(next));
+      expect(snippet, name).toContain('role="treeitem"');
+      expect(snippet, name).toContain("id={treeItemId(row)}");
+      expect(snippet, name).toContain("aria-level=");
+      expect(snippet, name).toContain("aria-selected=");
+      expect(snippet, name).not.toContain("<button");
+    }
+    expect(source.slice(source.indexOf("{#snippet sectionHeader("), source.indexOf("<!-- Outer landmark region"))).toContain("aria-expanded={!closed}");
+    expect(source.slice(source.indexOf("{#snippet folderHeader("), source.indexOf("{#snippet sectionHeader("))).toContain("aria-expanded={!closed}");
+  });
+
+  it("supports Home/End in the tree and Escape clearing from the search input", () => {
+    const handler = functionBody(source, "handleKeydown");
+    expect(handler).toContain('"Home"');
+    expect(handler).toContain('"End"');
+    const searchStart = source.indexOf("<!-- Search Box -->");
+    const chipsStart = source.indexOf("<!-- Quick Filter Chips -->");
+    const searchBlock = source.slice(searchStart, chipsStart);
+    expect(searchBlock).toContain('e.key === "Escape"');
   });
 });
 

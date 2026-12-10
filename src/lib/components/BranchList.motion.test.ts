@@ -28,33 +28,21 @@ describe("BranchList hover motion", () => {
   });
 
   it("runs on the house motion tokens, not Tailwind's 150ms slow-start default", () => {
-    for (const name of ["ROW_MOTION", "REVEAL_MOTION"]) {
-      const motion = constant(name);
-      expect(motion, name).toContain("duration-(--gp-dur-instant)");
-      expect(motion, name).toContain("ease-(--gp-ease-effect)");
-      // The bracket form is what app.css's reduced-motion rules match;
-      // `.transition-opacity` is in neither list.
-      expect(motion, name).toMatch(/^transition-\[/);
-    }
+    const motion = constant("ROW_MOTION");
+    expect(motion, "ROW_MOTION").toContain("duration-(--gp-dur-instant)");
+    expect(motion, "ROW_MOTION").toContain("ease-(--gp-ease-effect)");
+    // The bracket form is what app.css's reduced-motion rules match;
+    // `.transition-opacity` is not in the list.
+    expect(motion, "ROW_MOTION").toMatch(/^transition-\[/);
   });
 
-  it("puts every row and every hover reveal on the shared timing", () => {
-    // Branch, tag and folder rows; then the pin star, the status dots and the
-    // two revealed action buttons, which crossfade in one spot.
+  it("puts every row on the shared timing", () => {
     for (const prefix of [
       "gp-cv-row relative w-full",
       "gp-cv-row w-full px-2 rounded-full",
       "gp-cv-row gp-label w-full",
     ]) {
       expect(classOf(prefix), prefix).toContain("{ROW_MOTION}");
-    }
-    for (const prefix of [
-      "p-0.5 rounded-full text-textMuted hover:text-warn",
-      "absolute right-1.5 flex items-center gap-1",
-      "rounded-full text-textMuted hover:text-accent",
-      "p-0.5 rounded-full opacity-0 group-hover:opacity-100",
-    ]) {
-      expect(classOf(prefix), prefix).toContain("{REVEAL_MOTION}");
     }
   });
 
@@ -75,21 +63,15 @@ describe("BranchList hover motion", () => {
     }
     // Branch and tag rows both take their surface from the one owner.
     expect(markup).toContain("{rowSurface(branch.is_current, selected, isRowSelected)}");
-    expect(markup).toContain("{rowSurface(false, $filterStore.selectedBranch === row.tag.name, isRowSelected)}");
+    expect(markup).toContain("{rowSurface(false, selected, isRowSelected)}");
   });
 
-  it("leaves no row or reveal on the bare Tailwind transitions", () => {
-    // Every site above used one of these before; a new one would bring the
-    // snapping ring or the slow start back.
-    const rowsAndReveals = [
+  it("leaves no row on the bare Tailwind transitions", () => {
+    const rows = [
       classOf("gp-cv-row relative w-full"),
       classOf("gp-cv-row w-full px-2 rounded-full"),
       classOf("gp-cv-row gp-label w-full"),
-      classOf("p-0.5 rounded-full text-textMuted hover:text-warn"),
-      classOf("absolute right-1.5 flex items-center gap-1"),
-      classOf("rounded-full text-textMuted hover:text-accent"),
-      classOf("p-0.5 rounded-full opacity-0 group-hover:opacity-100"),
     ].join("\n");
-    expect(rowsAndReveals).not.toMatch(/\btransition-(colors|opacity)\b/);
+    expect(rows).not.toMatch(/\btransition-(colors|opacity)\b/);
   });
 });
