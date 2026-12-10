@@ -205,7 +205,7 @@ describe("Shared combobox ARIA synchronization", () => {
         optionId: ids.optionId,
         commands: [
           { id: "new", command: "/new", label: "New thread", description: "Start fresh", kind: "action" },
-          { id: "diff", command: "/diff", label: "Review diff", description: "Inspect changes", kind: "prompt", prompt: "Review diff" },
+          { id: "diff", command: "/diff", label: "Review diff", description: "Inspect changes", kind: "prompt", insertText: "Review diff" },
         ],
         files: [],
         agentModels: [],
@@ -299,6 +299,7 @@ describe("MaviHunks, MaviChanges, and ManviClaudeModel ARIA semantics", () => {
       cwd: "/repo",
       agentVersion: null,
       activity: null,
+      rateLimit: null,
       costUsd: 0,
       backgroundTasks: [],
       lineAt: null,
@@ -322,7 +323,8 @@ describe("MaviHunks, MaviChanges, and ManviClaudeModel ARIA semantics", () => {
       filename: "ManviClaudeModel.svelte",
     });
     expect(warnings).toEqual([]);
-    expect(manviClaudeSource).toContain('aria-label={keySaved ? "Replace Anthropic API key" : "Anthropic API key"}');
+    // #373 labels the key input through FormField (a visible <label for>), which supersedes #698's aria-label.
+    expect(manviClaudeSource).toContain('<FormField label={keySaved ? "Replace Anthropic API key" : "Anthropic API key"}');
     expect(manviClaudeSource).toContain('<p class="text-danger" role="alert">{error}</p>');
 
     const { body } = render(ManviClaudeModel, { props: {} });

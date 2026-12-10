@@ -260,6 +260,8 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
           label: "OpenCode",
           launcher_id: "opencode",
           installed: true,
+          binary: "opencode",
+          supports_local: true,
           supports_ssh: true,
           supports_resume: true,
           supports_attachments: false,

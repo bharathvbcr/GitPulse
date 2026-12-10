@@ -56,6 +56,7 @@ function live(id: string): MaviSummary {
     exit: null,
     exit_ok: true,
     last_turn: null,
+    reconnecting: false,
   } as MaviSummary;
 }
 

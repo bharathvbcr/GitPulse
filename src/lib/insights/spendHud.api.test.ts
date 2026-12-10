@@ -25,6 +25,7 @@ function mavi(overrides: Partial<MaviSummary>): MaviSummary {
     exit: null,
     exit_ok: false,
     last_turn: null,
+    reconnecting: false,
     ...overrides,
   };
 }

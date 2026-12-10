@@ -74,6 +74,7 @@ function makeSummary(overrides: Partial<MaviSummary> = {}): MaviSummary {
     exit: null,
     exit_ok: true,
     last_turn: "ok",
+    reconnecting: false,
     ...overrides,
   };
 }

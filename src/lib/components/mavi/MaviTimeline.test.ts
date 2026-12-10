@@ -57,7 +57,7 @@ describe("MaviTimeline variable-height virtualization", () => {
     const thread: ThreadState = {
       ...emptyThread(),
       items: [
-        { kind: "thinking", id: "th-1", turn: 1, text: "Secret thought", streaming: false },
+        { kind: "thinking", id: "th-1", turn: 1, messageId: "msg-1", text: "Secret thought", streaming: false, final: true },
         { kind: "user", id: "u-1", turn: 1, text: "Visible user prompt", at: 1 },
       ],
     };
