@@ -76,7 +76,7 @@
     classifyFileChange,
     hasUnstagedChanges,
     isUntrackedStatusCode,
-    dirtyAncestorCounts,
+    dirtyAncestorSummaries,
     mergeListedAndStatusPaths,
     statusBadgeClass,
     statusBadgeLabel,
@@ -328,7 +328,7 @@
     };
   });
 
-  let dirtyDirs = $derived.by(() => dirtyAncestorCounts(effectiveStatuses.map((s) => s.path)));
+  let dirtyDirs = $derived.by(() => dirtyAncestorSummaries(effectiveStatuses));
 
   const pathIntent = $derived(contentMode ? null : classifyExplorerPathInput(query, effectiveRepoPath));
   const externalPathIntent = $derived(pathIntent?.kind === "external" ? pathIntent : null);
@@ -1894,7 +1894,8 @@
               {@const isCursor = rows[selectedIndex]?.key === r.key}
               {@const status = r.kind === "file" ? statusMap.get(r.path) : null}
               {@const changeKind = classifyFileChange(status)}
-              {@const dirtyCount = r.kind === "dir" ? (dirtyDirs.get(r.path) ?? 0) : 0}
+              {@const dirtySummary = r.kind === "dir" ? (dirtyDirs.get(r.path) ?? null) : null}
+              {@const dirtyCount = dirtySummary?.count ?? 0}
               <div
                 id={treeItemId(r)}
                 role="treeitem"
@@ -1976,14 +1977,15 @@
                       <FolderOpen size={13} class="shrink-0 text-warn" />
                     {/if}
                     <span class="whitespace-nowrap text-textPrimary font-medium">{r.name}</span>
-                    {#if dirtyCount > 0}
-                      <!-- A collapsed folder says how much it is hiding, not
-                           merely that it hides something. -->
+                    {#if dirtyCount > 0 && dirtySummary}
+                      <!-- A collapsed folder says how much it is hiding and reflects
+                           the highest severity tone of its descendants. -->
                       <span
                         class="gp-chip shrink-0 font-mono"
-                        data-tone="warn"
+                        data-tone={dirtySummary.tone}
                         data-kind="count"
-                        title="{dirtyCount} changed {dirtyCount === 1 ? 'file' : 'files'} inside"
+                        data-testid="folder-dirty-chip"
+                        title="{dirtyCount} changed {dirtyCount === 1 ? 'file' : 'files'} inside ({statusBadgeLabel(dirtySummary.kind, true)})"
                       >{dirtyCount}</span>
                     {/if}
                   {:else}
@@ -1998,7 +2000,17 @@
                 <!-- Right: Git Status Badge & Churn -->
                 <div class="ml-auto flex items-center gap-1 shrink-0 pl-2">
                   {#if status && changeKind !== "clean"}
-                    <span class="px-1 py-0.5 text-micro font-semibold rounded {statusBadgeClass(changeKind)}">{statusBadgeLabel(changeKind)}</span>
+                    {#if changeKind === "partial"}
+                      <span
+                        class="inline-flex items-center px-1 py-0.5 text-micro font-semibold rounded bg-surface border border-edgeSoft gap-0.5"
+                        data-testid="file-partial-badge"
+                        title="Partially staged (staged & unstaged changes)"
+                      >
+                        <span class="text-ok">S</span><span class="text-faint">·</span><span class="text-warn">M</span>
+                      </span>
+                    {:else}
+                      <span class="px-1 py-0.5 text-micro font-semibold rounded {statusBadgeClass(changeKind)}">{statusBadgeLabel(changeKind)}</span>
+                    {/if}
                     {#if status.additions > 0 || status.deletions > 0}
                       {@const churnWarnings = status.warnings ?? []}
                       <!-- A count the backend flagged as possibly understated

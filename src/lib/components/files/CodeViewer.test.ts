@@ -8,6 +8,11 @@ import CodeViewer from "./CodeViewer.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "CodeViewer.svelte"), "utf8");
+const syntaxExtSource = readFileSync(join(here, "../../editor/syntaxExtension.ts"), "utf8");
+const symbolExtSource = readFileSync(join(here, "../../editor/symbolIntelExtension.ts"), "utf8");
+const diffGutterSource = readFileSync(join(here, "../../editor/gitDiffGutter.ts"), "utf8");
+const blameGutterSource = readFileSync(join(here, "../../editor/blameGutter.ts"), "utf8");
+const cmHostSource = readFileSync(join(here, "../../editor/codemirrorHost.ts"), "utf8");
 
 describe("CodeViewer", () => {
   it("renders immutable previews without an Edit or Save control", () => {
@@ -21,10 +26,10 @@ describe("CodeViewer", () => {
     expect(source).not.toMatch(/treeSitterLines\??\.(?:push|pop|shift|unshift|splice|sort|reverse|fill)\(/);
     expect(source).not.toMatch(/treeSitterLines\??\[[^\]]+\](?:\.\w+|\[[^\]]+\])*\s*=[^=]/);
   });
-  it("integrates syntax tokenizer and language detection", () => {
+  it("integrates syntax tokenizer and language detection across read and edit modes", () => {
     expect(source).toContain("detectLanguageFromPath");
-    expect(source).toContain("tokenizeLine");
-    expect(source).toContain("tokenClass");
+    expect(syntaxExtSource).toContain("tokenizeLineWithCarry");
+    expect(syntaxExtSource).toContain("tokenClass");
   });
 
   it("supports in-file search with regex and match navigation", () => {
@@ -40,7 +45,7 @@ describe("CodeViewer", () => {
     expect(source).toContain("selectedColumn");
     expect(source).toContain("handleLineClick");
     expect(source).toContain("handleGoToLine");
-    expect(source).toContain("sliceTokensWithMatches");
+    expect(syntaxExtSource).toContain("cm-gp-search-match");
     expect(source).toContain("firstMatchFrom");
     expect(source).toContain("buildMatchTicks");
     expect(source).toContain("data-find-overview");
@@ -146,8 +151,10 @@ describe("CodeViewer", () => {
     expect(source).toContain(`repoStore.setError("Couldn't copy file content to clipboard")`);
   });
 
-  it("windows the read-only view and caps oversized files", () => {
-    expect(source).toContain("bind:scrollTop");
+  it("virtualizes viewport rendering in CodeMirror 6 and caps oversized files", () => {
+    expect(source).toContain('import("../../editor/codemirrorHost")');
+    expect(source).not.toContain("<textarea");
+    expect(syntaxExtSource).toContain("view.visibleRanges");
     expect(source).toContain("MAX_RENDER_LINES");
     expect(source).toContain("linesTruncated");
   });
@@ -155,7 +162,7 @@ describe("CodeViewer", () => {
   it("does not request a whole-document highlight for a file past the render cap", () => {
     // ft-0ff882a6: the byte limit lives in highlightDocument (diff/highlight
     // tests); the render cap is this viewer's, so the skip is here.
-    expect(source).toContain("if (!usesTreeSitter(lang) || isEditing || linesTruncated) return;");
+    expect(source).toContain("if (!usesTreeSitter(lang) || linesTruncated) return;");
   });
 
   it("renders non-tree-sitter syntect languages cleanly without forcing plaintext", () => {
@@ -166,10 +173,8 @@ describe("CodeViewer", () => {
   });
 
   it("scrolls long lines and chrome instead of letting them overlap", () => {
-    expect(source).toContain("contentWidth");
     expect(source).toContain("scaledRowHeight");
-    expect(source).toContain("style:height=\"{rowPx}px\"");
-    expect(source).toContain("rowHeight={rowPx}");
+    expect(source).toContain("--gp-cm-line-height: {rowPx}px;");
     expect(source).not.toContain("leading-5");
     expect(source).not.toContain("min-w-0 pr-4");
     expect(source).not.toContain("absolute top-10");
@@ -228,8 +233,24 @@ describe("CodeViewer", () => {
     expect(source).toContain("resolveSymbolDefinition");
     expect(source).toContain('data-testid="code-outline-toggle"');
     expect(source).toContain('data-testid="code-symbol-outline"');
-    expect(source).toContain('data-testid="code-symbol-pills"');
+    expect(symbolExtSource).toContain('wrap.dataset.testid = "code-symbol-pills"');
+    expect(symbolExtSource).toContain("extractIdentifierAt");
     expect(source).toContain('e.key === "F12"');
     expect(source).toContain("pendingGdPrefix");
+  });
+
+  it("lazy-loads CodeMirror 6 with Git diff gutter, in-flow hunk actions, and blame gutter", () => {
+    expect(source).not.toMatch(/^\s*import\s+.*from\s+["']@codemirror\//m);
+    expect(source).toContain('import("../../editor/codemirrorHost")');
+    expect(source).toContain('"cmd_get_file_diff"');
+    expect(source).toContain('"cmd_get_file_blame"');
+    expect(source).toContain("repoStore.stageSelectivePatch(patch, true)");
+    expect(source).toContain("repoStore.stageSelectivePatch(patch, false)");
+    expect(diffGutterSource).toContain("Decoration.widget");
+    expect(diffGutterSource).toContain("Stage hunk");
+    expect(diffGutterSource).toContain("Unstage hunk");
+    expect(diffGutterSource).toContain("Revert hunk");
+    expect(blameGutterSource).toContain("cm-git-blame-gutter");
+    expect(cmHostSource).toContain("blameCompartment.reconfigure");
   });
 });

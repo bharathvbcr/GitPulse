@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
@@ -8,9 +8,6 @@
   import { invoke } from "../../ipc/invoke";
   import {
     detectLanguageFromPath,
-    tokenizeLineWithCarry,
-    createCarryIndex,
-    tokenClass,
     type SupportedLanguage,
     type SyntaxToken,
   } from "../../files/syntaxHighlight";
@@ -18,6 +15,13 @@
     highlightDocument,
     usesTreeSitter,
   } from "../../diff/highlight";
+  import type { FilePatch } from "../../diff/patchBuilder";
+  import type { DiffPayload } from "../../repos/storeTypes";
+  import type {
+    CodeMirrorHostHandle,
+    GitDiffHunk,
+    GitDiffModel,
+  } from "../../editor/codemirrorHost";
   import { copyText } from "../../desktop/clipboard";
   import { describeError } from "../../ui/copy/describeFailure";
   import { askConfirm } from "../../stores/modalStore";
@@ -34,12 +38,9 @@
     ChevronDown,
     ListPlus,
     ListTree,
-    ArrowUpRight,
-    ArrowDownLeft,
     X,
   } from "@lucide/svelte";
   import {
-    extractIdentifierAt,
     loadFileSymbolIntelligence,
     pickIdentifierOnLine,
     resolveSymbolDefinition,
@@ -56,7 +57,6 @@
   import { addToTray, MAX_TRAY_ENTRIES } from "../../terminal/contextTray";
   import { composeSelectionContent, formatSelectionRef } from "../../terminal/selectionContent";
   import { clearActiveSelection, setActiveSelection } from "../../terminal/activeSelection";
-  import VirtualList from "../VirtualList.svelte";
   import ScrollCue from "../ScrollCue.svelte";
   import FindField from "../FindField.svelte";
   import {
@@ -64,18 +64,20 @@
     findMatches,
     firstMatchFrom,
     matchLabel,
-    sliceTokensWithMatches,
     stepMatch,
     type LineMatchRange,
   } from "../../text/lineSearch";
   import { extractSelectionSeed } from "../../files/fileSearchTarget";
   import { debounce } from "../../async/debounce";
   import { SEARCH_DEBOUNCE_MS } from "../../files/searchLimits";
-  import type { LineEnding } from "../../files/types";
+  import type { BlameLine, LineEnding } from "../../files/types";
+
+  type CodeMirrorRuntimeModule = typeof import("../../editor/codemirrorHost");
 
   let {
     filePath,
     content,
+    repoPath = null,
     eol = null,
     invalidUtf8Bytes = 0,
     diskBase = null,
@@ -88,9 +90,13 @@
     revealTarget = null,
     onSendSelectionToAgent,
     agentSend,
+    showBlame = false,
+    showInlineDiff = false,
   }: {
     filePath: string;
     content: string;
+    /** Repository root for Git diff/blame gutters; defaults to the active repository. */
+    repoPath?: string | null;
     /** The file's line endings as read from disk; null when unknown. */
     eol?: LineEnding | null;
     /** Bytes `content` shows as U+FFFD because the file is not valid UTF-8. */
@@ -118,12 +124,15 @@
      * the active repository's.
      */
     agentSend?: { repoPath: string; checkout: string };
+    /** Attaches the inline CodeMirror Git blame gutter without unmounting the editor. */
+    showBlame?: boolean;
+    /** Expands or collapses all inline Git diff hunks inside CodeMirror. */
+    showInlineDiff?: boolean;
   } = $props();
 
   let ROW_HEIGHT = $derived(rowHeight("code", $densityStore));
   let actionBar: HTMLDivElement | undefined = $state();
   let statusBar: HTMLDivElement | undefined = $state();
-  const OVERSCAN = 20;
   const MAX_RENDER_LINES = 80_000;
 
   let isEditing = $state(false);
@@ -138,13 +147,30 @@
   let wordWrap = $state(false);
   let showWhitespace = $state(false);
   let zoomPercent = $state(100);
-  /** One height for the virtual slot and the row box, so they cannot overlap. */
   let rowPx = $derived(scaledRowHeight(ROW_HEIGHT, zoomPercent));
 
   let selectedLine = $state<number | null>(null);
   let selectedLineEnd = $state<number | null>(null);
   let selectedColumn = $state<number>(1);
   let codeViewerRoot: HTMLDivElement | undefined = $state();
+  let cmContainer: HTMLDivElement | undefined = $state();
+  let cmReady = $state(false);
+  let cmHost: CodeMirrorHostHandle | null = null;
+  let cmModule: CodeMirrorRuntimeModule | null = null;
+  let destroyed = false;
+
+  const contentRevisions = repoStore.contentRevisions;
+  let effectiveRepo = $derived(repoPath ?? $currentRepoPath);
+
+  // Git diff gutter state (unstaged + staged from `cmd_get_file_diff`)
+  let unstagedDiffText = $state<string | null>(null);
+  let stagedDiffText = $state<string | null>(null);
+  let diffRefreshNonce = $state(0);
+  let diffGuard: ReturnType<typeof createAsyncGuard> | null = null;
+
+  // Blame gutter state (from `cmd_get_file_blame`)
+  let blameLines = $state.raw<BlameLine[]>([]);
+  let blameGuard: ReturnType<typeof createAsyncGuard> | null = null;
 
   // DevMap inline intelligence: symbol outline rail, caller/callee counts, and Go-to-Definition.
   let outlineOpen = $state(false);
@@ -154,11 +180,12 @@
   let pendingGdTimer: ReturnType<typeof setTimeout> | null = null;
 
   $effect(() => {
-    // The repository key alone: `$repoStore` would re-run this on every publish.
-    const repo = $currentRepoPath;
+    // Keep DevMap symbol intelligence active in both read and edit states so
+    // the outline rail and caller/callee pills never disappear during edits.
+    const repo = effectiveRepo;
     const path = filePath;
     symbolIntelGuard?.cancel();
-    if (!repo || !path || isEditing) {
+    if (!repo || !path) {
       symbolIntel = null;
       return;
     }
@@ -177,11 +204,13 @@
 
   $effect(() => () => {
     symbolIntelGuard?.cancel();
+    diffGuard?.cancel();
+    blameGuard?.cancel();
     if (pendingGdTimer !== null) clearTimeout(pendingGdTimer);
   });
 
   async function jumpToSymbolDefinition(symbolName: string) {
-    const repo = $repoStore.currentPath;
+    const repo = effectiveRepo ?? $repoStore.currentPath;
     if (!repo || !symbolName) return;
     const resolved = await resolveSymbolDefinition(repo, symbolName, filePath);
     if (!resolved) {
@@ -198,24 +227,6 @@
     repoStore.setActiveTab("code");
   }
 
-  function handleTokenClick(event: MouseEvent, lineText: string, clickedText: string, tokenStartOffset: number) {
-    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
-    const direct = extractIdentifierAt(lineText, tokenStartOffset + 1);
-    const symbolName = direct?.name ?? pickIdentifierOnLine(clickedText, 1);
-    if (!symbolName) return;
-    event.preventDefault();
-    event.stopPropagation();
-    void jumpToSymbolDefinition(symbolName);
-  }
-
-  function tokenOffsetInLine(tokens: readonly SyntaxToken[], tokenIndex: number): number {
-    let offset = 0;
-    for (let i = 0; i < tokenIndex; i += 1) {
-      offset += tokens[i]?.text.length ?? 0;
-    }
-    return offset;
-  }
-
   // Unified inline find & go-to-line state
   let isSearchOpen = $state(false);
   let searchMode = $state<"find" | "line">("find");
@@ -225,13 +236,10 @@
   let currentMatchIdx = $state(0);
   let searchInputEl: HTMLInputElement | undefined = $state();
   let findFieldRef: ReturnType<typeof FindField> | undefined = $state();
-  let editorTextareaEl: HTMLTextAreaElement | undefined = $state();
-
-  let scrollTop = $state(0);
 
   let language = $derived<SupportedLanguage>(detectLanguageFromPath(filePath));
   /**
-   * Why this file must not be edited here, or null. The textarea cannot hold
+   * Why this file must not be edited here, or null. The editor cannot hold
    * the bytes a lossy decode replaced, nor keep mixed line endings per line,
    * so saving either would silently rewrite the file. The backend refuses
    * the same writes; this keeps the editor from offering them at all.
@@ -244,72 +252,113 @@
         : null,
   );
   /**
-   * The text as the textarea will hand it back: its value turns CRLF into LF.
-   * Comparing drafts against `content` itself would mark every CRLF file
-   * dirty on the first keystroke; the backend restores CRLF on save.
+   * Normalized LF baseline: CodeMirror normalizes CRLF to LF in its document
+   * buffer, so comparing drafts against `content` directly would mark every
+   * CRLF file dirty on the first keystroke; the backend restores CRLF on save.
    */
   let editBaseline = $derived(content.replace(/\r\n/g, "\n"));
   let eolLabel = $derived(eol === "mixed" ? "Mixed EOL" : eol ? eol.toUpperCase() : null);
   let hasUnsavedChanges = $derived(dirty || (isEditing && editDraft !== editBaseline));
 
-  // One split, not two. `linesTruncated` used to re-split the whole file just
-  // to compare a length and then throw the array away — a second full pass and
-  // a second full allocation, on a string that can be 80,000 lines long, every
-  // time either input changed.
+  let activeText = $derived(isEditing ? editDraft : editBaseline);
+
   let splitFile = $derived.by(() => {
-    const text = isEditing ? editDraft : content;
+    const text = activeText;
     const lines = text.split("\n");
     const truncated = lines.length > MAX_RENDER_LINES;
     return { lines: truncated ? lines.slice(0, MAX_RENDER_LINES) : lines, truncated };
   });
   let rawLines = $derived(splitFile.lines);
   let linesTruncated = $derived(splitFile.truncated);
-
-  /**
-   * Where each line starts: inside a block comment, a template literal, or
-   * ordinary code.
-   *
-   * Rebuilt whenever the text or the language changes, and extended lazily as
-   * the window moves — a virtualized row cannot be coloured correctly from its
-   * own text alone, because the construct that governs it may have opened
-   * thousands of lines earlier.
-   */
-  let carryAt = $derived.by(() => createCarryIndex(splitFile.lines, language));
+  let displayText = $derived(linesTruncated ? rawLines.join("\n") : activeText);
   let byteSize = $derived(content.length);
 
   /**
    * Whole-file tree-sitter tokens when MarkDev has a grammar for this
-   * language. `null` means "use the regex tokenizer" — either no grammar, or
-   * the IPC call failed / is still in flight. Never treat an empty array as
-   * "highlighted": that would paint a tree-sitter language as plain text
-   * while the request is outstanding. Raw: a whole-document token table,
-   * only ever replaced, never edited in place.
+   * language. `null` means "use the carry-aware regex tokenizer". Raw: a
+   * whole-document token table, only ever replaced, never edited in place.
    */
   let treeSitterLines = $state.raw<SyntaxToken[][] | null>(null);
+  let treeSitterText = $state<string | null>(null);
   let treeSitterGuard: ReturnType<typeof createAsyncGuard> | null = null;
 
   $effect(() => {
     const lang = language;
-    const text = isEditing ? editDraft : content;
+    const text = displayText;
     treeSitterGuard?.cancel();
     treeSitterLines = null;
-    // A file past the render cap is drawn only up to the cap, so a
-    // whole-document pass would tokenize lines nobody can scroll to.
-    // `highlightDocument` itself refuses anything over the backend's 1 MiB.
-    if (!usesTreeSitter(lang) || isEditing || linesTruncated) return;
+    treeSitterText = null;
+    if (!usesTreeSitter(lang) || linesTruncated) return;
     const guard = createAsyncGuard();
     treeSitterGuard = guard;
     void highlightDocument(lang, text).then((lines) => {
       if (!guard.isLive()) return;
       treeSitterLines = lines;
+      treeSitterText = lines ? text : null;
     });
   });
 
-  function tokensForLine(line: string, lineIdx: number): SyntaxToken[] {
-    const cached = treeSitterLines?.[lineIdx];
-    if (cached) return cached;
-    return tokenizeLineWithCarry(line ?? "", language, carryAt(lineIdx)).tokens;
-  }
+  // Fetch unstaged and staged diffs for the Git diff gutter
+  $effect(() => {
+    const repo = effectiveRepo;
+    const path = filePath;
+    const _rev = repo ? ($contentRevisions[repo] ?? 0) : 0;
+    const _nonce = diffRefreshNonce;
+    diffGuard?.cancel();
+    if (!repo || !path) {
+      unstagedDiffText = null;
+      stagedDiffText = null;
+      return;
+    }
+    const guard = createAsyncGuard();
+    diffGuard = guard;
+    void Promise.all([
+      invoke<DiffPayload>("cmd_get_file_diff", {
+        repoPath: repo,
+        filePath: path,
+        isStaged: false,
+        ignoreWhitespace: false,
+      }).catch(() => null),
+      invoke<DiffPayload>("cmd_get_file_diff", {
+        repoPath: repo,
+        filePath: path,
+        isStaged: true,
+        ignoreWhitespace: false,
+      }).catch(() => null),
+    ]).then(([unstaged, staged]) => {
+      if (!guard.isLive()) return;
+      unstagedDiffText = unstaged?.text ?? null;
+      stagedDiffText = staged?.text ?? null;
+    });
+  });
+
+  // Fetch Git blame lines when the inline blame gutter is toggled on
+  $effect(() => {
+    const enabled = showBlame;
+    const repo = effectiveRepo;
+    const path = filePath;
+    const _rev = repo ? ($contentRevisions[repo] ?? 0) : 0;
+    blameGuard?.cancel();
+    if (!enabled || !repo || !path) {
+      if (!enabled) blameLines = [];
+      return;
+    }
+    const guard = createAsyncGuard();
+    blameGuard = guard;
+    void invoke<BlameLine[]>("cmd_get_file_blame", {
+      repoPath: repo,
+      filePath: path,
+      revision: null,
+    })
+      .then((lines) => {
+        if (!guard.isLive()) return;
+        blameLines = lines;
+      })
+      .catch(() => {
+        if (!guard.isLive()) return;
+        blameLines = [];
+      });
+  });
 
   /**
    * Debounced copy of the query. `searchQuery` is bound to the input, so the
@@ -319,8 +368,6 @@
   const applySearchQuery = debounce((q: string) => (debouncedQuery = q), SEARCH_DEBOUNCE_MS);
   $effect(() => {
     const next = searchQuery;
-    // An emptied box clears immediately: waiting to REMOVE highlighting reads
-    // as lag, and costs nothing to do now.
     if (next === "") {
       applySearchQuery.cancel();
       debouncedQuery = "";
@@ -329,17 +376,10 @@
     applySearchQuery(next);
   });
 
-  // Search matches across lines. The loop this replaced never advanced past a
-  // zero-length match, so a pattern like `a*` or `\b` — anything a user can
-  // type into a regex box — spun forever. `text/lineSearch` owns it now, and
-  // the diff viewer's find bar runs the same code: it also refuses a pattern
-  // whose nesting can backtrack catastrophically, bounds the scan with a
-  // deadline, and caps the match list while reporting the cap honestly.
   let searchResult = $derived(
     findMatches(rawLines, debouncedQuery, { caseSensitive: isCaseSensitive, regex: isRegex }),
   );
   let searchMatches = $derived(searchResult.matches);
-
   let matchCount = $derived(searchMatches.length);
 
   function nextMatch() {
@@ -369,7 +409,7 @@
     }
     const anchor = firstMatchFrom(
       searchMatches,
-      Math.max(0, Math.floor(untrack(() => scrollTop) / Math.max(1, untrack(() => rowPx)))),
+      Math.max(0, (untrack(() => selectedLine) ?? 1) - 1),
     );
     const nextIdx = anchor < 0 ? 0 : anchor;
     untrack(() => {
@@ -398,7 +438,7 @@
   });
 
   let matchTicks = $derived(
-    isSearchOpen && !isEditing && searchMatches.length > 0
+    isSearchOpen && searchMatches.length > 0
       ? buildMatchTicks(searchMatches, rawLines.length, currentMatchIdx)
       : [],
   );
@@ -411,32 +451,13 @@
     return Math.min(column, lineLen + 1);
   }
 
-  function focusEditorAt(lineNum: number, column: number, length = 0, shouldFocus = false) {
-    if (!isEditing || !editorTextareaEl) return;
-    let offset = Math.max(0, column - 1);
-    for (let i = 0; i < lineNum - 1; i += 1) {
-      offset += (rawLines[i]?.length ?? 0) + 1;
-    }
-    if (shouldFocus) editorTextareaEl.focus();
-    editorTextareaEl.setSelectionRange(offset, offset + Math.max(0, length));
-    editorTextareaEl.scrollTop = Math.max(0, (lineNum - 1) * Math.max(1, rowPx) - 80);
-  }
-
   function scrollToMatch(idx: number) {
     const match = searchMatches[idx];
     if (!match) return;
     selectedLine = match.lineIndex + 1;
     selectedLineEnd = null;
     selectedColumn = match.colStart + 1;
-    if (isEditing && editorTextareaEl) {
-      focusEditorAt(match.lineIndex + 1, match.colStart + 1, match.length, false);
-    } else {
-      scrollToLine(match.lineIndex);
-    }
-  }
-
-  function scrollToLine(lineIdx: number) {
-    scrollTop = Math.max(0, lineIdx * rowPx - 80);
+    cmHost?.goToLine(match.lineIndex + 1, match.colStart + 1, match.length, false);
   }
 
   function handleGoToLine(targetInput: unknown, column?: number | null) {
@@ -446,15 +467,11 @@
     selectedLine = num;
     selectedLineEnd = null;
     selectedColumn = col;
-    if (isEditing && editorTextareaEl) {
-      focusEditorAt(num, col, 0, true);
-    } else {
-      scrollToLine(num - 1);
-    }
+    cmHost?.goToLine(num, col, 0, true);
   }
 
-  function handleLineClick(lineNum: number, event: MouseEvent) {
-    if (event.shiftKey && selectedLine !== null) {
+  function handleLineClick(lineNum: number, shiftKey: boolean) {
+    if (shiftKey && selectedLine !== null) {
       selectedLineEnd = lineNum;
     } else {
       selectedLine = lineNum;
@@ -464,8 +481,8 @@
   }
 
   function handleFindClose() {
-    if (isEditing && editorTextareaEl) {
-      editorTextareaEl.focus({ preventScroll: true });
+    if (cmHost) {
+      cmHost.focus();
     } else if (codeViewerRoot) {
       codeViewerRoot.focus({ preventScroll: true });
     }
@@ -475,6 +492,7 @@
     if (readOnly || editBlockedReason) return;
     editDraft = draftContent ?? editBaseline;
     isEditing = true;
+    cmHost?.focus();
   }
 
   async function cancelEdit() {
@@ -493,10 +511,10 @@
     }
     isEditing = false;
     editDraft = editBaseline;
+    cmHost?.replaceDocument(editBaseline, false);
   }
 
-  function onEditInput(event: Event) {
-    const value = (event.currentTarget as HTMLTextAreaElement).value;
+  function onEditInput(value: string) {
     editDraft = value;
     onDraftChange?.(value, editBaseline);
   }
@@ -515,10 +533,8 @@
       if (onSave) {
         await onSave(contentToSave);
       } else {
-        const repo = $repoStore.currentPath;
+        const repo = effectiveRepo ?? $repoStore.currentPath;
         if (!repo) throw new Error("No active repository");
-        // Standalone use has no draft owner to remember the base, so the
-        // file is saved against the version this viewer was handed.
         await invoke("cmd_write_file_content", {
           repoPath: repo,
           filePath: path,
@@ -528,16 +544,72 @@
         await repoStore.refresh();
       }
       if (filePath !== path || editorGeneration !== generation) return;
-      // A newer input should remain visibly dirty even if an older write just
-      // completed. The parent applies the same saved-content comparison.
       if (editDraft !== contentToSave) return;
       isEditing = false;
       saveSuccess = true;
+      diffRefreshNonce += 1;
       setTimeout(() => (saveSuccess = false), 2000);
     } catch (err: unknown) {
       repoStore.setError(describeError(err, "repo"));
     } finally {
       if (filePath === path && editorGeneration === generation) isSaving = false;
+    }
+  }
+
+  async function handleStageHunk(_hunk: GitDiffHunk, patch: FilePatch) {
+    const res = await repoStore.stageSelectivePatch(patch, true);
+    if (!res.ok) {
+      toastStore.error(res.error ?? "Failed to stage hunk.");
+      return;
+    }
+    diffRefreshNonce += 1;
+    toastStore.info("Staged hunk.");
+  }
+
+  async function handleUnstageHunk(_hunk: GitDiffHunk, patch: FilePatch) {
+    const res = await repoStore.stageSelectivePatch(patch, false);
+    if (!res.ok) {
+      toastStore.error(res.error ?? "Failed to unstage hunk.");
+      return;
+    }
+    diffRefreshNonce += 1;
+    toastStore.info("Unstaged hunk.");
+  }
+
+  async function handleRevertHunk(hunk: GitDiffHunk) {
+    if (readOnly || editBlockedReason || !cmModule) return;
+    const currentText = isEditing ? editDraft : editBaseline;
+    const reverted = cmModule.applyRevertHunkToText(currentText, hunk);
+    if (reverted === null || reverted === currentText) {
+      toastStore.error("Could not revert this hunk cleanly.");
+      return;
+    }
+    if (isEditing || hasUnsavedChanges) {
+      editDraft = reverted;
+      cmHost?.replaceDocument(reverted, false);
+      onDraftChange?.(reverted, editBaseline);
+      toastStore.info("Reverted hunk in draft.");
+      return;
+    }
+    try {
+      if (onSave) {
+        await onSave(reverted);
+      } else {
+        const repo = effectiveRepo ?? $repoStore.currentPath;
+        if (!repo) throw new Error("No active repository");
+        await invoke("cmd_write_file_content", {
+          repoPath: repo,
+          filePath,
+          content: reverted,
+          expectedBase: diskBase,
+        });
+        await repoStore.refresh();
+      }
+      cmHost?.replaceDocument(reverted, false);
+      diffRefreshNonce += 1;
+      toastStore.info("Reverted hunk.");
+    } catch (err: unknown) {
+      repoStore.setError(describeError(err, "repo"));
     }
   }
 
@@ -580,7 +652,6 @@
     onDismiss: () => (pickerOpen = false),
   });
 
-  /** The reference for what is selected, or for the whole file with no line selected. */
   function formatAgentSelectionRef(): string {
     return formatSelectionRef(filePath, selectionRange?.lo ?? null, selectionRange?.hi ?? null);
   }
@@ -590,7 +661,6 @@
     onSendSelectionToAgent(formatAgentSelectionRef(), sendCheckout || undefined);
   }
 
-  /** Sends the selected lines themselves: a fenced block, cut at the bound with the cut stated. */
   function sendSelectionContent() {
     if (!onSendSelectionToAgent || !filePath) return;
     if (!selectionRange) {
@@ -602,9 +672,6 @@
       checkoutName: displayName(sendCheckout || filePath),
       startLine: selectionRange.lo,
       lines: rawLines.slice(selectionRange.lo - 1, selectionRange.hi),
-      // The lines are a draft, not the file, only while it differs from what was read. The draft
-      // is the shared one when the host supplies it: another view of this file may be the one
-      // typing, and this viewer's own buffer only follows it.
       unsaved: draftContent !== null ? draftContent !== editBaseline : isEditing && editDraft !== editBaseline,
     });
     if (!composed.text) {
@@ -634,7 +701,6 @@
     else toastStore.info("That range is already in the context tray.");
   }
 
-  // The palette's way to this selection; see `activeSelection.ts`.
   const selectionOwner = {};
   $effect(() => {
     const range = selectionRange;
@@ -673,8 +739,12 @@
 
   function handleKeydown(e: KeyboardEvent) {
     const macos = $hostPlatform.os === "macos";
-    const targetTag = (e.target as HTMLElement | null)?.tagName;
-    const inTextInput = targetTag === "INPUT" || targetTag === "TEXTAREA";
+    const target = e.target as HTMLElement | null;
+    const targetTag = target?.tagName;
+    const inTextInput =
+      targetTag === "INPUT" ||
+      targetTag === "TEXTAREA" ||
+      (isEditing && Boolean(target?.closest(".cm-content")));
     if (keymapStore.getState().leaderActive) {
       return;
     }
@@ -682,8 +752,6 @@
       return;
     }
     const sendChord = (e.metaKey || e.ctrlKey) && onSendSelectionToAgent;
-    // ⌥ changes `key` on macOS, so the chord with it is matched by the physical key.
-    // Ctrl+Alt is AltGr on some Windows layouts, where it types a character instead.
     if (sendChord && e.altKey && !e.shiftKey && e.code === "KeyL" && !e.getModifierState("AltGraph")) {
       e.preventDefault();
       e.stopPropagation();
@@ -705,7 +773,9 @@
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
       e.preventDefault();
       e.stopPropagation();
-      void findFieldRef?.openFind(extractSelectionSeed(editorTextareaEl, codeViewerRoot));
+      const cmSel = cmHost?.getSelectedText() ?? "";
+      const seed = cmSel.trim() ? cmSel.split("\n")[0] : extractSelectionSeed(undefined, codeViewerRoot);
+      void findFieldRef?.openFind(seed);
       return;
     }
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "g") {
@@ -815,6 +885,51 @@
     }
   }
 
+  // Lazy-load and mount CodeMirror 6 on client mount so startup & non-code tabs pay zero cost.
+  onMount(() => {
+    if (!cmContainer) return;
+    void import("../../editor/codemirrorHost").then((mod) => {
+      if (destroyed || !cmContainer) return;
+      cmModule = mod;
+      cmHost = mod.mountCodeMirrorHost({
+        parent: cmContainer,
+        initialDoc: displayText,
+        editable: isEditing && !readOnly && !editBlockedReason && !isSaving,
+        wordWrap,
+        showBlame,
+        getFilePath: () => filePath,
+        getReadOnly: () => readOnly || editBlockedReason !== null,
+        onDocChange: (nextText) => {
+          onEditInput(nextText);
+        },
+        onSelectionChange: (sel) => {
+          selectedLine = sel.line;
+          selectedLineEnd = sel.lineEnd;
+          selectedColumn = sel.column;
+        },
+        onLineNumberClick: (lineNum, shiftKey) => {
+          handleLineClick(lineNum, shiftKey);
+        },
+        onJumpToSymbol: (symbolName) => {
+          void jumpToSymbolDefinition(symbolName);
+        },
+        diffCallbacks: {
+          onStageHunk: handleStageHunk,
+          onUnstageHunk: handleUnstageHunk,
+          onRevertHunk: handleRevertHunk,
+        },
+      });
+      cmReady = true;
+    });
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    cmHost?.destroy();
+    cmHost = null;
+  });
+
+  // File identity & shared draft synchronization
   $effect(() => {
     const path = filePath;
     const restored = draftContent;
@@ -831,6 +946,7 @@
         selectedLine = null;
         selectedLineEnd = null;
         selectedColumn = 1;
+        cmHost?.replaceDocument(restored ?? source, true);
       });
       return;
     }
@@ -840,67 +956,109 @@
       untrack(() => {
         editDraft = restored;
         isEditing = true;
+        cmHost?.replaceDocument(restored, false);
       });
     } else if (restored === null && !isEditing) {
       untrack(() => {
         editDraft = source;
+        cmHost?.replaceDocument(source, false);
       });
     } else if (restored !== null) {
-      // The draft is shared with another view of this file (the Code page and
-      // a terminal split hold one): follow its typing instead of keeping a
-      // textarea that could save over it. Our own input already equals it.
       untrack(() => {
-        if (editDraft !== restored) editDraft = restored;
+        if (editDraft !== restored) {
+          editDraft = restored;
+          cmHost?.replaceDocument(restored, false);
+        }
       });
     } else if (droppedDraft) {
-      // Saved or discarded in the other view. A buffer that now equals the
-      // file stays open, as after an Overwrite from the banner; one that does
-      // not (a discard) has nothing left to keep and goes back to the file.
       untrack(() => {
         if (editDraft === source) return;
         editDraft = source;
         isEditing = false;
+        cmHost?.replaceDocument(source, false);
       });
     }
   });
 
-  /**
-   * Lands on a line someone else named — today, a `path:line:col` reference
-   * clicked in the terminal.
-   *
-   * Gated on the line count rather than on the path alone: the request is
-   * recorded before the file is read, so acting on arrival would scroll a
-   * viewer that has no rows yet and land at zero. `rawLines.length` becoming
-   * non-zero is the earliest moment the destination exists.
-   *
-   * `consumeReveal` is keyed on this viewer's own path, so a request meant for
-   * another file is left in place rather than eaten here, and it clears on
-   * collection — which is what keeps this effect from re-firing every time the
-   * draft changes a keystroke at a time.
-   */
+  // Sync CodeMirror compartments and decorations when reactive inputs change
+  $effect(() => {
+    if (!cmReady || !cmHost) return;
+    cmHost.setEditable(isEditing && !readOnly && !editBlockedReason && !isSaving);
+  });
+
+  $effect(() => {
+    if (!cmReady || !cmHost) return;
+    cmHost.setWordWrap(wordWrap);
+  });
+
+  $effect(() => {
+    if (!cmReady || !cmHost) return;
+    cmHost.setBlameVisible(showBlame);
+  });
+
+  $effect(() => {
+    if (!cmReady || !cmHost) return;
+    cmHost.setBlameLines(blameLines);
+  });
+
+  $effect(() => {
+    if (!cmReady || !cmHost) return;
+    cmHost.setSyntax({
+      language,
+      treeSitterLines,
+      treeSitterText,
+      showWhitespace,
+      matchesByLine,
+    });
+  });
+
+  $effect(() => {
+    if (!cmReady || !cmHost) return;
+    cmHost.setSymbolIntel(symbolIntel);
+  });
+
+  $effect(() => {
+    if (!cmReady || !cmHost) return;
+    cmHost.setSelectedLines(
+      selectionRange?.lo ?? null,
+      selectionRange?.hi ?? null,
+    );
+  });
+
+  $effect(() => {
+    if (!cmReady || !cmHost || !cmModule) return;
+    const liveHunks =
+      isEditing && editDraft !== editBaseline
+        ? cmModule.computeLiveDraftHunks(editBaseline, editDraft)
+        : [];
+    const model: GitDiffModel = cmModule.buildGitDiffModel(
+      unstagedDiffText,
+      stagedDiffText,
+      liveHunks,
+    );
+    cmHost.setDiffModel(model);
+  });
+
+  $effect(() => {
+    if (!cmReady || !cmHost) return;
+    cmHost.setAllHunksExpanded(showInlineDiff);
+  });
+
+  // Global reveal requests (e.g., terminal path:line:col clicks, DevMap jumps)
   $effect(() => {
     const path = filePath;
     const lineCount = rawLines.length;
-    // Read through the store so a request made while this file is already
-    // open (a hit in the palette or Search for the shown file) re-runs the
-    // effect; `consumeReveal` alone reads the slot untracked.
     const pending = $revealRequest;
     if (!path || lineCount === 0 || !pending || pending.path !== path) return;
     const target = consumeReveal(path);
     if (!target) return;
-    // A reference can name a line past the end of the file it was written
-    // about; clamp rather than refuse, so the file still opens near the mark.
     const line = Math.min(target.line, lineCount);
     const col = clampColumnForLine(line, target.column);
     untrack(() => {
       selectedLine = line;
       selectedLineEnd = null;
       selectedColumn = col;
-      if (isEditing && editorTextareaEl) {
-        focusEditorAt(line, col, 0, false);
-      } else {
-        scrollToLine(line - 1);
-      }
+      cmHost?.goToLine(line, col, 0, false);
     });
   });
 
@@ -917,11 +1075,7 @@
       selectedLine = line;
       selectedLineEnd = null;
       selectedColumn = col;
-      if (isEditing && editorTextareaEl) {
-        focusEditorAt(line, col, 0, false);
-      } else {
-        scrollToLine(line - 1);
-      }
+      cmHost?.goToLine(line, col, 0, false);
     });
   });
 
@@ -951,12 +1105,6 @@
   aria-readonly={isEditing ? "false" : "true"}
   aria-label="Code viewer"
 >
-  <!--
-    Editor chrome. The two clusters used to share one justify-between row and
-    painted over each other, and over the first source line, once the editor
-    was narrower than their content. The row now scrolls, and tips from it
-    open above the bar so they do not cover the file.
-  -->
   <div
     class="relative shrink-0 gp-section-edge select-none"
     data-tip-place="above"
@@ -1106,7 +1254,7 @@
         type="button"
         onclick={() => (wordWrap = !wordWrap)}
         class="gp-icon-btn {wordWrap ? 'text-accent bg-accent/15' : 'text-textMuted hover:text-textPrimary'}"
-        title="Word wrap (edit mode)"
+        title="Toggle word wrap"
       >
         <WrapText size={13} />
       </button>
@@ -1195,138 +1343,27 @@
     <ScrollCue target={actionBar} axis="x" />
   </div>
 
-  <!-- Main Code Surface -->
+  <!-- Unified CodeMirror 6 Surface (shared across read, edit, diff, and blame) -->
   <div class="flex-1 min-h-0 relative overflow-hidden bg-background flex flex-col">
-    {#if linesTruncated && !isEditing}
+    {#if linesTruncated}
       <div class="shrink-0 px-3 py-1.5 text-meta text-warn bg-warn/10">
         Showing the first {MAX_RENDER_LINES.toLocaleString()} lines. Open the file externally to view the rest.
       </div>
     {/if}
-    {#if isEditing}
-      <!-- Inline Code Editor Mode -->
-      <textarea
-        bind:this={editorTextareaEl}
-        value={editDraft}
-        oninput={onEditInput}
-        disabled={isSaving}
-        spellcheck="false"
-        class="flex-1 w-full h-full p-4 bg-background font-mono text-xs text-textPrimary leading-relaxed focus:outline-hidden resize-none border-none {wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre overflow-x-auto'}"
-        style="font-size: {0.75 * (zoomPercent / 100)}rem;"
-      ></textarea>
-    {:else}
-      <!-- Read-Only Syntax Highlighted View -->
-      <div class="relative flex-1 w-full min-h-0 flex">
-        <div class="relative flex-1 min-w-0 min-h-0">
+    <div class="relative flex-1 w-full min-h-0 flex">
+      <div class="relative flex-1 min-w-0 min-h-0">
         <div
-          class="font-mono text-xs min-w-full h-full"
-          style="font-size: {0.75 * (zoomPercent / 100)}rem;"
-        >
-          <VirtualList
-            items={rawLines}
-            rowHeight={rowPx}
-            overscan={OVERSCAN}
-            contentWidth
-            bind:scrollTop
-            class="h-full"
-          >
-            {#snippet row(line, lineIdx)}
-              {@const lineNum = lineIdx + 1}
-              {@const isHighlighted = selectedLine !== null &&
-                (selectedLineEnd === null
-                  ? selectedLine === lineNum
-                  : lineNum >= Math.min(selectedLine, selectedLineEnd) && lineNum <= Math.max(selectedLine, selectedLineEnd))}
-              {@const lineText = line ?? ""}
-              {@const tokens = tokensForLine(lineText, lineIdx)}
-              {@const lineMatches = matchesByLine.get(lineIdx) ?? []}
-              {@const spans = lineMatches.length > 0
-                ? sliceTokensWithMatches(lineText, tokens, lineMatches, (text) => ({ text, type: "text" as const }))
-                : null}
-              {@const symEntry = symbolIntel?.byStartLine.get(lineNum) ?? null}
-              <div
-                class="relative flex items-center w-max min-w-full overflow-hidden {isHighlighted
-                  ? 'bg-accent/15'
-                  : 'hover:bg-surface/50'}"
-                style:height="{rowPx}px"
-                style:line-height="{rowPx}px"
-              >
-                {#if isHighlighted}
-                  <span class="absolute inset-y-0 left-0 w-[2px] bg-accent" aria-hidden="true"></span>
-                {/if}
-                <button
-                  type="button"
-                  onclick={(e) => handleLineClick(lineNum, e)}
-                  class="w-12 shrink-0 self-stretch text-right pr-3 pl-1 select-none text-meta font-mono text-faint hover:text-textPrimary transition-colors cursor-pointer"
-                >
-                  {lineNum}
-                </button>
-
-                <div class="pr-4 whitespace-pre flex items-center">
-                  {#if tokens.length === 0}
-                    <span>&nbsp;</span>
-                  {:else if spans}
-                    {#each spans as span}
-                      <span
-                        class="{tokenClass(span.type)} {span.match === 'active'
-                          ? 'rounded-sm bg-warn text-onWarn'
-                          : span.match === 'match'
-                            ? 'rounded-sm bg-warn/30'
-                            : ''}"
-                      >
-                        {#if showWhitespace}
-                          {span.text.replace(/ /g, '·').replace(/\t/g, '→   ')}
-                        {:else}
-                          {span.text}
-                        {/if}
-                      </span>
-                    {/each}
-                  {:else}
-                    {#each tokens as token, tokIdx}
-                      <!-- Justified: Cmd/Ctrl+click navigates to symbol definition without altering keyboard tab order on thousands of inline tokens. -->
-                      <!-- svelte-ignore a11y_no_static_element_interactions -->
-                      <!-- svelte-ignore a11y_click_events_have_key_events -->
-                      <span
-                        class="{tokenClass(token.type)} {token.type === 'variable' || token.type === 'property' || token.type === 'type' || token.type === 'function' ? 'hover:underline decoration-accent/50' : ''}"
-                        title={token.type === 'variable' || token.type === 'property' || token.type === 'type' || token.type === 'function' ? `${shortcutTextLabel('⌘', $hostPlatform.os)}-click or F12 / gd for definition` : undefined}
-                        onclick={(e) => handleTokenClick(e, lineText, token.text, tokenOffsetInLine(tokens, tokIdx))}
-                      >
-                        {#if showWhitespace}
-                          {token.text.replace(/ /g, '·').replace(/\t/g, '→   ')}
-                        {:else}
-                          {token.text}
-                        {/if}
-                      </span>
-                    {/each}
-                  {/if}
-                  {#if symEntry}
-                    <span
-                      class="ml-3 inline-flex items-center gap-1 select-none font-sans text-micro"
-                      data-testid="code-symbol-pills"
-                    >
-                      <span
-                        class="gp-chip px-1.5! py-0! text-micro!"
-                        data-tone={symEntry.callerCount > 0 ? "accent" : "neutral"}
-                        title={symEntry.sampleCallers.length > 0
-                          ? `Callers:\n${symEntry.sampleCallers.map((c) => `• ${c.source_symbol} (${c.source_file})`).join("\n")}`
-                          : "No known callers"}
-                      >
-                        <ArrowDownLeft size={9} />{symEntry.callerCount}{symEntry.callersWalkIncomplete ? "+" : ""}
-                      </span>
-                      <span
-                        class="gp-chip px-1.5! py-0! text-micro!"
-                        data-tone="neutral"
-                        title={symEntry.sampleCallees.length > 0
-                          ? `Callees:\n${symEntry.sampleCallees.map((c) => `• ${c.target_symbol} (${c.target_file})`).join("\n")}`
-                          : "No known callees"}
-                      >
-                        <ArrowUpRight size={9} />{symEntry.calleeCount}{symEntry.calleesWalkIncomplete ? "+" : ""}
-                      </span>
-                    </span>
-                  {/if}
-                </div>
-              </div>
-            {/snippet}
-          </VirtualList>
-        </div>
+          bind:this={cmContainer}
+          data-testid="codemirror-surface"
+          class="h-full w-full font-mono text-xs overflow-hidden"
+          style="font-size: {0.75 * (zoomPercent / 100)}rem; --gp-cm-line-height: {rowPx}px;"
+        ></div>
+        {#if !cmReady}
+          <pre
+            class="pointer-events-none absolute inset-0 m-0 p-3 font-mono text-xs text-textPrimary whitespace-pre overflow-hidden bg-background"
+            style="font-size: {0.75 * (zoomPercent / 100)}rem; line-height: {rowPx}px;"
+          >{displayText.slice(0, 8192)}</pre>
+        {/if}
         {#if matchTicks.length > 0}
           <div class="pointer-events-none absolute inset-y-1 right-0.5 w-1.5" aria-hidden="true" data-find-overview>
             {#each matchTicks as tick}
@@ -1337,54 +1374,53 @@
             {/each}
           </div>
         {/if}
-        </div>
-        {#if outlineOpen}
-          <aside
-            data-testid="code-symbol-outline"
-            aria-label="Symbol outline"
-            class="w-60 shrink-0 bg-surface/60 flex flex-col min-h-0 overflow-hidden select-none"
-          >
-            <div class="px-2.5 py-1.5 flex items-center justify-between gap-2 bg-surface/80">
-              <span class="gp-label">Symbols ({symbolIntel?.entries.length ?? 0})</span>
-              <button
-                type="button"
-                class="gp-icon-btn"
-                data-size="sm"
-                aria-label="Close symbol outline"
-                onclick={() => (outlineOpen = false)}
-              >
-                <X size={12} />
-              </button>
-            </div>
-            <div class="flex-1 overflow-y-auto p-1.5 space-y-0.5">
-              {#if !symbolIntel || !symbolIntel.available}
-                <p class="px-2 py-2 text-micro text-textMuted">
-                  {symbolIntel?.reason ?? "No DevMap symbols indexed for this file yet."}
-                </p>
-              {:else if symbolIntel.entries.length === 0}
-                <p class="px-2 py-2 text-micro text-textMuted">No top-level symbols in this file.</p>
-              {:else}
-                {#each symbolIntel.entries as entry (`${entry.symbol.qualified_name}:${entry.symbol.span_start_line}`)}
-                  <button
-                    type="button"
-                    class="w-full text-left px-2 py-1 rounded-lg hover:bg-surfaceHover flex items-center gap-1.5 text-meta {selectedLine === entry.symbol.span_start_line ? 'bg-accent/15 text-accent' : 'text-textPrimary'}"
-                    onclick={() => handleGoToLine(entry.symbol.span_start_line, 1)}
-                    title={`${entry.symbol.qualified_name} · line ${entry.symbol.span_start_line} (${entry.callerCount} callers, ${entry.calleeCount} callees)`}
-                  >
-                    <span class="font-mono text-micro text-textMuted shrink-0 w-7 truncate">{entry.symbol.kind.slice(0, 3)}</span>
-                    <span class="truncate font-mono text-micro flex-1">{entry.symbol.symbol_name}</span>
-                    <span class="font-mono text-micro text-textMuted shrink-0">:{entry.symbol.span_start_line}</span>
-                    {#if entry.callerCount > 0 || entry.calleeCount > 0}
-                      <span class="font-mono text-micro text-accent shrink-0">↓{entry.callerCount}↑{entry.calleeCount}</span>
-                    {/if}
-                  </button>
-                {/each}
-              {/if}
-            </div>
-          </aside>
-        {/if}
       </div>
-    {/if}
+      {#if outlineOpen}
+        <aside
+          data-testid="code-symbol-outline"
+          aria-label="Symbol outline"
+          class="w-60 shrink-0 bg-surface/60 flex flex-col min-h-0 overflow-hidden select-none"
+        >
+          <div class="px-2.5 py-1.5 flex items-center justify-between gap-2 bg-surface/80">
+            <span class="gp-label">Symbols ({symbolIntel?.entries.length ?? 0})</span>
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              aria-label="Close symbol outline"
+              onclick={() => (outlineOpen = false)}
+            >
+              <X size={12} />
+            </button>
+          </div>
+          <div class="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+            {#if !symbolIntel || !symbolIntel.available}
+              <p class="px-2 py-2 text-micro text-textMuted">
+                {symbolIntel?.reason ?? "No DevMap symbols indexed for this file yet."}
+              </p>
+            {:else if symbolIntel.entries.length === 0}
+              <p class="px-2 py-2 text-micro text-textMuted">No top-level symbols in this file.</p>
+            {:else}
+              {#each symbolIntel.entries as entry (`${entry.symbol.qualified_name}:${entry.symbol.span_start_line}`)}
+                <button
+                  type="button"
+                  class="w-full text-left px-2 py-1 rounded-lg hover:bg-surfaceHover flex items-center gap-1.5 text-meta {selectedLine === entry.symbol.span_start_line ? 'bg-accent/15 text-accent' : 'text-textPrimary'}"
+                  onclick={() => handleGoToLine(entry.symbol.span_start_line, 1)}
+                  title={`${entry.symbol.qualified_name} · line ${entry.symbol.span_start_line} (${entry.callerCount} callers, ${entry.calleeCount} callees)`}
+                >
+                  <span class="font-mono text-micro text-textMuted shrink-0 w-7 truncate">{entry.symbol.kind.slice(0, 3)}</span>
+                  <span class="truncate font-mono text-micro flex-1">{entry.symbol.symbol_name}</span>
+                  <span class="font-mono text-micro text-textMuted shrink-0">:{entry.symbol.span_start_line}</span>
+                  {#if entry.callerCount > 0 || entry.calleeCount > 0}
+                    <span class="font-mono text-micro text-accent shrink-0">↓{entry.callerCount}↑{entry.calleeCount}</span>
+                  {/if}
+                </button>
+              {/each}
+            {/if}
+          </div>
+        </aside>
+      {/if}
+    </div>
   </div>
 
   <!-- Bottom Status Bar -->

@@ -62,6 +62,12 @@ export function gitpulseManualChunk(id: string): string | undefined {
   if (!normalized.includes("/node_modules/")) return undefined;
   if (normalized.includes("/node_modules/@xterm/addon-")) return "vendor-xterm-addons";
   if (normalized.includes("/node_modules/@xterm/")) return "vendor-xterm";
+  if (
+    normalized.includes("/node_modules/@codemirror/") ||
+    normalized.includes("/node_modules/@lezer/")
+  ) {
+    return "vendor-codemirror";
+  }
   if (normalized.includes("/node_modules/@lucide/svelte/")) return undefined;
   if (normalized.includes("/node_modules/svelte/")) return "vendor-svelte";
   if (normalized.includes("/node_modules/@tauri-apps/")) return "vendor-tauri";

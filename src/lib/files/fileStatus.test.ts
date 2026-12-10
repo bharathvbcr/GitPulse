@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyFileChange,
   dirtyAncestorCounts,
+  dirtyAncestorSummaries,
   isUntrackedStatusCode,
   mergeListedAndStatusPaths,
   statusMatchesScope,
@@ -150,10 +151,30 @@ describe("statusBadgeClass and statusBadgeLabel", () => {
 
 it("partial staging remains visible in both status scopes and counts the file once", () => {
   const mixed = status({ path: "mixed.txt", status_code: "MM", is_staged: true, additions: 3, deletions: 2 });
+  expect(classifyFileChange(mixed)).toBe("partial");
+  expect(statusBadgeLabel("partial")).toBe("S·M");
+  expect(statusBadgeLabel("partial", true)).toBe("Staged · Modified");
   expect(statusMatchesScope(mixed, "staged")).toBe(true);
   expect(statusMatchesScope(mixed, "unstaged")).toBe(true);
   expect(statusMatchesScope(mixed, "modified")).toBe(true);
   expect(summarizeStatuses([mixed])).toMatchObject({ staged: 1, unstaged: 1, dirty: 1, additions: 3, deletions: 2 });
+});
+
+describe("dirtyAncestorSummaries", () => {
+  it("tracks descendant counts and propagates highest severity tone (conflict > warn > staged > untracked)", () => {
+    const summaries = dirtyAncestorSummaries([
+      status({ path: "src/staged/a.ts", is_staged: true, status_code: "M " }),
+      status({ path: "src/untracked/b.ts", status_code: "??" }),
+      status({ path: "src/conflict/c.ts", is_conflicted: true, status_code: "UU" }),
+      status({ path: "docs/partial/d.md", is_staged: true, status_code: "MM" }),
+    ]);
+    expect(summaries.get("src/staged")).toEqual({ count: 1, kind: "staged", tone: "ok" });
+    expect(summaries.get("src/untracked")).toEqual({ count: 1, kind: "untracked", tone: "info" });
+    expect(summaries.get("src/conflict")).toEqual({ count: 1, kind: "conflict", tone: "danger" });
+    expect(summaries.get("src")).toEqual({ count: 3, kind: "conflict", tone: "danger" });
+    expect(summaries.get("docs/partial")).toEqual({ count: 1, kind: "partial", tone: "warn" });
+    expect(summaries.get("docs")).toEqual({ count: 1, kind: "partial", tone: "warn" });
+  });
 });
 
 describe("uniqueRowKeys", () => {

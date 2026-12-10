@@ -138,6 +138,7 @@
   let fileViewWidth = $state(0);
   let preferredSidePane = $state<FileSidePane>("explorer");
   let compactPane = $state<FileSidePane | null>(null);
+  let inlineDiffOpen = $state(false);
 
   /** How this page names itself to the open-file store, which owns every file's text, draft and save. */
   const HOLDER = "code-page";
@@ -494,6 +495,16 @@
     if (!activeTabPath) return;
     repoStore.selectFilePath(activeTabPath);
     repoStore.setActiveTab("history", "diff");
+  }
+
+  function handleDiffToggle(event: MouseEvent) {
+    if (!activeTabPath) return;
+    const isText = Boolean(activeBlob && !activeBlob.is_binary && !activeBlob.is_image);
+    if (!isText || event.shiftKey) {
+      inspectInDiff();
+      return;
+    }
+    inlineDiffOpen = !inlineDiffOpen;
   }
 
   // A request to search made from elsewhere (the command palette) must be
@@ -1061,9 +1072,19 @@
         {/each}
 
         {#if activeKind !== "clean"}
-          <span class="ml-1.5 shrink-0 px-1.5 py-0.2 text-micro font-semibold rounded {statusBadgeClass(activeKind)}">
-            {statusBadgeLabel(activeKind, true)}
-          </span>
+          {#if activeKind === "partial"}
+            <span
+              class="ml-1.5 shrink-0 inline-flex items-center px-1.5 py-0.2 text-micro font-semibold rounded bg-surface border border-edgeSoft gap-0.5"
+              data-testid="breadcrumb-partial-badge"
+              title="Partially staged (staged & unstaged changes)"
+            >
+              <span class="text-ok">S</span><span class="text-faint">·</span><span class="text-warn">M</span>
+            </span>
+          {:else}
+            <span class="ml-1.5 shrink-0 px-1.5 py-0.2 text-micro font-semibold rounded {statusBadgeClass(activeKind)}">
+              {statusBadgeLabel(activeKind, true)}
+            </span>
+          {/if}
         {/if}
         {#if activeTabDirty}
           <span class="ml-1.5 shrink-0 text-micro font-semibold text-warn">Unsaved</span>
@@ -1112,9 +1133,11 @@
 
         <button
           type="button"
-          onclick={inspectInDiff}
-          class="gp-btn px-1.5! text-micro flex items-center gap-1 text-info" data-size="sm"
-          title="View in Diff Tab"
+          onclick={handleDiffToggle}
+          aria-pressed={inlineDiffOpen}
+          data-inline-diff-toggle
+          class="gp-btn px-1.5! text-micro flex items-center gap-1 {inlineDiffOpen ? 'text-info bg-info/15 border-info!' : 'text-info'}" data-size="sm"
+          title={inlineDiffOpen ? "Collapse inline diff hunks (Shift+click for Diff tab)" : "Toggle inline diff hunks (Shift+click for Diff tab)"}
         >
           <Layers size={11} />
           <span>Diff</span>
@@ -1178,9 +1201,8 @@
         role="tabpanel"
         class="flex-1 flex flex-col min-w-0 h-full bg-background overflow-hidden relative"
       >
-        {#if $explorerLens.lens === "blame" && activeTabPath}
-          <!-- Blame reads the same selection the tabs drive, so it follows
-               the active tab. It does not wait for the editor's read. -->
+        {#if $explorerLens.lens === "blame" && activeTabPath && (!activeBlob || activeBlob.is_binary || activeBlob.is_image)}
+          <!-- Fallback full-pane Blame view when no text blob is mounted. -->
           <LazyView load={loadBlame} name="Blame" />
         {:else if isLoadingFile && !activeBlob}
           <div class="flex-1 flex flex-col items-center justify-center text-textMuted text-xs gap-2">
@@ -1211,6 +1233,8 @@
             readOnly={isBrowseFolder}
             draftContent={activeDraft?.content ?? null}
             dirty={activeTabDirty}
+            showBlame={!isBrowseFolder && $explorerLens.lens === "blame"}
+            showInlineDiff={!isBrowseFolder && inlineDiffOpen}
             onSave={(newContent) => saveDraft(activeTabPath, newContent)}
             onDraftChange={(newContent, sourceContent) =>
               handleDraftChange(activeTabPath, newContent, sourceContent)}
