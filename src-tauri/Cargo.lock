@@ -3750,6 +3750,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
+name = "mach2"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76f73e6a42c27a75b23b28b48d624c604198b62333d1c88b9939fed29fc63cb3"
+
+[[package]]
 name = "markdev-highlight"
 version = "0.1.0"
 dependencies = [
@@ -6943,6 +6949,7 @@ dependencies = [
  "http",
  "libc",
  "log",
+ "mach2",
  "markdev-highlight",
  "markdev-html",
  "markdev-vault",
