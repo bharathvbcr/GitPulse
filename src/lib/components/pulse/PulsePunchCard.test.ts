@@ -10,7 +10,21 @@ describe("PulsePunchCard component", () => {
   });
 
   it("exposes the matrix to assistive tech as a grid", () => {
+    expect(source).toContain('role="grid"');
+    expect(source).toContain('role="row"');
+    expect(source).toContain('role="columnheader"');
+    expect(source).toContain('role="rowheader"');
     expect(source).toContain('role="gridcell"');
+    expect(source).toContain("gridProps(");
+    expect(source).toContain("gridRowProps(");
+    expect(source).toContain("gridCellProps(");
+    expect(source).toContain("nextGridCell(");
+    expect(source).toContain("focusGridCell(");
+    expect(source).toContain("cellAriaLabel(");
+    expect(source).toContain("onfocus={");
+    expect(source).toContain("onblur={");
+    // Roving tabindex via gridCellProps — never 168 static tabindex="0" stops.
+    expect(source).not.toContain('tabindex="0"');
   });
 
   it("renders an empty hour slot instead of collapsing it", () => {

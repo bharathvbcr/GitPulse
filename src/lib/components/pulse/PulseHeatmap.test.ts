@@ -23,4 +23,23 @@ describe("PulseHeatmap", () => {
   it("keeps empty days visible on the opaque card by stepping up a tone", () => {
     expect(source).toContain('"bg-surfaceHover hover:bg-border/60"');
   });
+
+  it("renders a full ARIA grid with header row, 7 day rows, roving tabindex, and cell labels", () => {
+    expect(source).toContain('role="grid"');
+    expect(source).toContain('role="row"');
+    expect(source).toContain('role="columnheader"');
+    expect(source).toContain('role="rowheader"');
+    expect(source).toContain('role="gridcell"');
+    expect(source).toContain("gridProps(");
+    expect(source).toContain("gridRowProps(");
+    expect(source).toContain("gridCellProps(");
+    expect(source).toContain("clampGridCell(");
+    expect(source).toContain("nextGridCell(");
+    expect(source).toContain("focusGridCell(");
+    expect(source).toContain("dayAriaLabel(");
+    expect(source).toContain("onfocus={");
+    expect(source).toContain("onblur={");
+    // Every cell must not carry a static tabindex="0".
+    expect(source).not.toContain('tabindex="0"');
+  });
 });

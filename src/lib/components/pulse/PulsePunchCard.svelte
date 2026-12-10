@@ -1,6 +1,17 @@
 <script lang="ts">
   import { computePunchCard } from "../../pulse/metrics";
   import type { PulseCommitSummary, PunchCardCell } from "../../pulse/types";
+  import {
+    clampGridCell,
+    focusGridCell,
+    gridCellProps,
+    gridColumnHeaderProps,
+    gridProps,
+    gridRowHeaderProps,
+    gridRowProps,
+    nextGridCell,
+    type GridCoord,
+  } from "../../dom/dataGrid";
   import { Clock, Moon, ShieldCheck } from "@lucide/svelte";
 
   let {
@@ -13,14 +24,37 @@
 
   const punch = $derived(computePunchCard(commits));
   let hoveredCell = $state<PunchCardCell | null>(null);
+  let gridEl = $state<HTMLDivElement | null>(null);
+  let activeCell = $state<GridCoord>({ row: 0, col: 0 });
 
-  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
   const hourLabels = [0, 3, 6, 9, 12, 15, 18, 21];
+
+  const resolvedActive = $derived(clampGridCell(activeCell, dayNames.length, 24));
 
   function formatHour(h: number): string {
     if (h === 0) return "12am";
     if (h === 12) return "12pm";
     return h < 12 ? `${h}am` : `${h - 12}pm`;
+  }
+
+  function cellAriaLabel(dayIdx: number, hour: number, cell: PunchCardCell | undefined): string {
+    const count = cell?.count ?? 0;
+    const churn = cell?.churn ?? 0;
+    const base = `${dayNames[dayIdx]} at ${formatHour(hour)}: ${count} commit${count === 1 ? "" : "s"}`;
+    return churn > 0 ? `${base}, ${churn.toLocaleString()} lines churned` : base;
+  }
+
+  function handleCellKey(row: number, col: number, event: KeyboardEvent) {
+    const next = nextGridCell({ row, col }, dayNames.length, 24, event.key, {
+      ctrlKey: event.ctrlKey,
+      altKey: event.altKey,
+      metaKey: event.metaKey,
+    });
+    if (!next) return;
+    event.preventDefault();
+    activeCell = next;
+    focusGridCell(gridEl, next.row, next.col);
   }
 </script>
 
@@ -48,54 +82,90 @@
 
   <!-- 24-hour grid -->
   <div class="overflow-x-auto pb-1 select-none">
-    <div class="inline-flex flex-col gap-1 min-w-[620px]">
-      <!-- Hour header labels -->
-      <div class="flex text-micro text-textMuted h-4">
-        <div class="w-8 shrink-0"></div>
-        <div class="flex-1 grid grid-cols-24 text-center">
-          {#each Array(24) as _, h}
-            <span class="truncate {hourLabels.includes(h) ? 'font-medium text-textPrimary' : 'text-transparent'}">
-              {formatHour(h)}
-            </span>
-          {/each}
+    <div
+      bind:this={gridEl}
+      {...gridProps("Commit punch card", dayNames.length + 1, 25)}
+      role="grid"
+      class="inline-flex flex-col gap-1.5 min-w-[620px] w-full"
+    >
+      <!-- Hour header row -->
+      <div
+        {...gridRowProps(1)}
+        role="row"
+        class="grid items-center gap-x-1 text-micro text-textMuted h-4"
+        style="grid-template-columns: 2.25rem repeat(24, minmax(0, 1fr));"
+      >
+        <div {...gridColumnHeaderProps(1)} role="columnheader">
+          <span class="sr-only">Day</span>
         </div>
-      </div>
-
-      <!-- 7 day rows -->
-      <div class="flex flex-col gap-1.5">
-        {#each dayNames as dayName, dayIdx}
-          <div class="flex items-center gap-2">
-            <span class="w-8 text-micro font-medium text-textMuted text-right shrink-0">{dayName}</span>
-            <div class="flex-1 grid grid-cols-24 gap-1 items-center h-5">
-              {#each Array(24) as _, h}
-                {@const cell = punch.cells.find((c) => c.dayOfWeek === dayIdx && c.hour === h)}
-                {@const count = cell?.count ?? 0}
-                {@const radius = punch.maxCount > 0 ? Math.max(3, Math.round((count / punch.maxCount) * 14)) : 3}
-                {@const isStandard = dayIdx >= 1 && dayIdx <= 5 && h >= 9 && h < 18}
-
-                <div
-                  role="gridcell"
-                  tabindex="0"
-                  onmouseenter={() => (hoveredCell = cell ?? null)}
-                  onmouseleave={() => (hoveredCell = null)}
-                  class="flex items-center justify-center h-5 w-full cursor-pointer group"
-                >
-                  {#if count > 0}
-                    <div
-                      class="rounded-full bg-accent transition-transform group-hover:scale-125 group-hover:ring-2 group-hover:ring-accent/40"
-                      style="width: {radius}px; height: {radius}px; opacity: {0.3 + 0.7 * (count / punch.maxCount)};"
-                    ></div>
-                  {:else}
-                    <div
-                      class="w-1 h-1 rounded-full {isStandard ? 'bg-border/60' : 'bg-border/30'}"
-                    ></div>
-                  {/if}
-                </div>
-              {/each}
-            </div>
+        {#each Array(24) as _, h (h)}
+          <div
+            {...gridColumnHeaderProps(h + 2)}
+            role="columnheader"
+            class="text-center truncate {hourLabels.includes(h) ? 'font-medium text-textPrimary' : 'text-transparent'}"
+          >
+            {formatHour(h)}
           </div>
         {/each}
       </div>
+
+      <!-- 7 day rows -->
+      {#each dayNames as dayName, dayIdx (dayIdx)}
+        <div
+          {...gridRowProps(dayIdx + 2)}
+          role="row"
+          class="grid items-center gap-x-1 h-5"
+          style="grid-template-columns: 2.25rem repeat(24, minmax(0, 1fr));"
+        >
+          <div
+            {...gridRowHeaderProps(1)}
+            role="rowheader"
+            class="pr-1 text-micro font-medium text-textMuted text-right"
+          >
+            {dayName}
+          </div>
+          {#each Array(24) as _, h (h)}
+            {@const cell =
+              punch.cells[dayIdx * 24 + h] ??
+              punch.cells.find((c) => c.dayOfWeek === dayIdx && c.hour === h)}
+            {@const count = cell?.count ?? 0}
+            {@const radius = punch.maxCount > 0 ? Math.max(3, Math.round((count / punch.maxCount) * 14)) : 3}
+            {@const isStandard = dayIdx >= 1 && dayIdx <= 5 && h >= 9 && h < 18}
+            {@const isActive = resolvedActive?.row === dayIdx && resolvedActive?.col === h}
+
+            <div
+              {...gridCellProps(dayIdx, h, isActive, cellAriaLabel(dayIdx, h, cell))}
+              role="gridcell"
+              onkeydown={(e) => handleCellKey(dayIdx, h, e)}
+              onfocus={() => {
+                activeCell = { row: dayIdx, col: h };
+                hoveredCell = cell ?? null;
+              }}
+              onblur={() => {
+                if (hoveredCell?.dayOfWeek === dayIdx && hoveredCell?.hour === h) {
+                  hoveredCell = null;
+                }
+              }}
+              onmouseenter={() => (hoveredCell = cell ?? null)}
+              onmouseleave={() => (hoveredCell = null)}
+              class="flex items-center justify-center h-5 w-full rounded-xs cursor-pointer group focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+            >
+              {#if count > 0}
+                <div
+                  aria-hidden="true"
+                  class="rounded-full bg-accent transition-transform group-hover:scale-125 group-hover:ring-2 group-hover:ring-accent/40 group-focus-visible:scale-125 group-focus-visible:ring-2 group-focus-visible:ring-accent/40"
+                  style="width: {radius}px; height: {radius}px; opacity: {0.3 + 0.7 * (count / punch.maxCount)};"
+                ></div>
+              {:else}
+                <div
+                  aria-hidden="true"
+                  class="w-1 h-1 rounded-full {isStandard ? 'bg-border/60' : 'bg-border/30'}"
+                ></div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/each}
     </div>
   </div>
 
@@ -103,7 +173,7 @@
   <div class="gp-separator" aria-hidden="true"></div>
   <div class="flex items-center justify-between text-meta text-textMuted">
     <div>
-      {#if hoveredCell && hoveredCell.count > 0}
+      {#if hoveredCell}
         <span class="font-medium text-textPrimary">{dayNames[hoveredCell.dayOfWeek]} at {formatHour(hoveredCell.hour)}</span>:
         <span class="text-accent font-medium">{hoveredCell.count} commit{hoveredCell.count === 1 ? '' : 's'}</span>
         {#if hoveredCell.churn > 0}

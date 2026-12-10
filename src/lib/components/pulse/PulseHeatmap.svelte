@@ -1,8 +1,19 @@
 <script lang="ts">
   import { computeHeatmap } from "../../pulse/metrics";
-  import type { HeatmapDay, PulseCommitSummary } from "../../pulse/types";
+  import type { HeatmapDay, HeatmapWeek, PulseCommitSummary } from "../../pulse/types";
   import { repoStore } from "../../stores/repoStore";
   import { filterStore } from "../../stores/filterStore";
+  import {
+    clampGridCell,
+    focusGridCell,
+    gridCellProps,
+    gridColumnHeaderProps,
+    gridProps,
+    gridRowHeaderProps,
+    gridRowProps,
+    nextGridCell,
+    type GridCoord,
+  } from "../../dom/dataGrid";
   import SettingSegment from "../SettingSegment.svelte";
   import { Activity } from "@lucide/svelte";
 
@@ -14,14 +25,19 @@
     now?: number;
   } = $props();
 
+  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+  const visibleDayRows = new Set([0, 2, 4, 6]);
+
   let mode = $state<"count" | "churn">("count");
   let hoveredDay = $state<HeatmapDay | null>(null);
+  let gridEl = $state<HTMLDivElement | null>(null);
+  let activeCell = $state<GridCoord>({ row: 0, col: 0 });
 
   const weeks = $derived(computeHeatmap(commits, 53, now, mode));
 
-  // Determine month labels across the top
-  const monthLabels = $derived.by(() => {
-    const labels: { name: string; weekIndex: number }[] = [];
+  // Determine month labels across the top, keyed by weekIndex
+  const monthByWeek = $derived.by(() => {
+    const labels = new Map<number, string>();
     let lastMonth = -1;
 
     for (const week of weeks) {
@@ -31,16 +47,33 @@
         const d = new Date(day.timestamp);
         const m = d.getMonth();
         if (m !== lastMonth) {
-          labels.push({
-            name: d.toLocaleString("default", { month: "short" }),
-            weekIndex: week.weekIndex,
-          });
+          labels.set(week.weekIndex, d.toLocaleString("default", { month: "short" }));
           lastMonth = m;
         }
       }
     }
     return labels;
   });
+
+  function isDayAvailable(row: number, col: number): boolean {
+    return Boolean(weeks[col]?.days[row]);
+  }
+
+  const resolvedActive = $derived(
+    clampGridCell(activeCell, dayNames.length, weeks.length, isDayAvailable),
+  );
+
+  function weekHeaderLabel(week: HeatmapWeek): string {
+    const firstDay = week.days.find((d) => d !== null);
+    return firstDay ? `Week of ${firstDay.date}` : `Week ${week.weekIndex + 1}`;
+  }
+
+  function dayAriaLabel(day: HeatmapDay): string {
+    const commitsText = `${day.count} commit${day.count === 1 ? "" : "s"}`;
+    return day.churn > 0
+      ? `${day.date}: ${commitsText} (+${day.additions} / -${day.deletions})`
+      : `${day.date}: ${commitsText}`;
+  }
 
   function cellColor(level: number): string {
     switch (level) {
@@ -64,11 +97,22 @@
     repoStore.setActiveTab("history");
   }
 
-  function handleDayKey(day: HeatmapDay, event: KeyboardEvent) {
+  function handleDayKey(day: HeatmapDay, row: number, col: number, event: KeyboardEvent) {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       handleDayClick(day);
+      return;
     }
+    const next = nextGridCell({ row, col }, dayNames.length, weeks.length, event.key, {
+      ctrlKey: event.ctrlKey,
+      altKey: event.altKey,
+      metaKey: event.metaKey,
+      isAvailable: isDayAvailable,
+    });
+    if (!next) return;
+    event.preventDefault();
+    activeCell = next;
+    focusGridCell(gridEl, next.row, next.col);
   }
 </script>
 
@@ -93,58 +137,93 @@
 
   <!-- Heatmap Calendar Grid -->
   <div class="overflow-x-auto pb-1 select-none">
-    <div class="inline-flex flex-col gap-1 min-w-[720px]">
-      <!-- Month headers -->
-      <div class="flex text-micro text-textMuted h-4 relative">
-        <div class="w-6 shrink-0"></div>
-        <div class="flex-1 flex relative">
-          {#each monthLabels as month}
-            <span
-              class="absolute truncate"
-              style="left: {month.weekIndex * 13.5}px;"
-            >
-              {month.name}
-            </span>
-          {/each}
+    <div
+      bind:this={gridEl}
+      {...gridProps("Contribution calendar", dayNames.length + 1, weeks.length + 1)}
+      role="grid"
+      class="inline-flex flex-col gap-[3px] min-w-[720px]"
+    >
+      <!-- Month headers row -->
+      <div
+        {...gridRowProps(1)}
+        role="row"
+        class="flex items-center gap-[3px] text-micro text-textMuted h-4 mb-[1px]"
+      >
+        <div
+          {...gridColumnHeaderProps(1)}
+          role="columnheader"
+          class="w-6 mr-[1px] shrink-0"
+        >
+          <span class="sr-only">Day</span>
         </div>
+        {#each weeks as week, wIdx (week.weekIndex)}
+          {@const monthName = monthByWeek.get(week.weekIndex)}
+          <div
+            {...gridColumnHeaderProps(wIdx + 2)}
+            role="columnheader"
+            class="w-[10.5px] h-4 shrink-0 relative"
+          >
+            <span class="sr-only">{weekHeaderLabel(week)}</span>
+            {#if monthName}
+              <span
+                aria-hidden="true"
+                class="absolute left-0 top-0 whitespace-nowrap leading-4 pointer-events-none"
+              >
+                {monthName}
+              </span>
+            {/if}
+          </div>
+        {/each}
       </div>
 
-      <!-- 7 rows x 53 columns -->
-      <div class="flex gap-1">
-        <!-- Day labels column -->
-        <div class="flex flex-col justify-between text-micro text-textMuted w-6 pt-0.5 pb-0.5 shrink-0">
-          <span class="h-2.5">Sun</span>
-          <span class="h-2.5">Tue</span>
-          <span class="h-2.5">Thu</span>
-          <span class="h-2.5">Sat</span>
-        </div>
+      <!-- 7 day-of-week rows x 53 week columns -->
+      {#each dayNames as dayName, dayIdx (dayIdx)}
+        <div
+          {...gridRowProps(dayIdx + 2)}
+          role="row"
+          class="flex items-center gap-[3px]"
+        >
+          <div
+            {...gridRowHeaderProps(1)}
+            role="rowheader"
+            class="w-6 mr-[1px] h-[10.5px] leading-[10.5px] text-micro text-textMuted shrink-0"
+          >
+            {#if visibleDayRows.has(dayIdx)}
+              {dayName}
+            {:else}
+              <span class="sr-only">{dayName}</span>
+            {/if}
+          </div>
 
-        <!-- Weeks -->
-        <div class="flex gap-[3px] flex-1">
-          {#each weeks as week (week.weekIndex)}
-            <div class="flex flex-col gap-[3px]">
-              {#each week.days as day, dIdx (dIdx)}
-                {#if day}
-                  <!-- Justified: interactive calendar cell navigates to history on click -->
-                  <!-- svelte-ignore a11y_click_events_have_key_events -->
-                  <div
-                    role="gridcell"
-                    tabindex="0"
-                    onclick={() => handleDayClick(day)}
-                    onkeydown={(e) => handleDayKey(day, e)}
-                    onmouseenter={() => (hoveredDay = day)}
-                    onmouseleave={() => (hoveredDay = null)}
-                    class="w-[10.5px] h-[10.5px] rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer {cellColor(day.level)}"
-                    title="{day.date}: {day.count} commit{day.count === 1 ? '' : 's'} (+{day.additions} / -{day.deletions})"
-                  ></div>
-                {:else}
-                  <div class="w-[10.5px] h-[10.5px]"></div>
-                {/if}
-              {/each}
-            </div>
+          {#each weeks as week, wIdx (week.weekIndex)}
+            {@const day = week.days[dayIdx]}
+            {#if day}
+              {@const isActive = resolvedActive?.row === dayIdx && resolvedActive?.col === wIdx}
+              <!-- Justified: interactive calendar cell navigates to history on click -->
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <div
+                {...gridCellProps(dayIdx, wIdx, isActive, dayAriaLabel(day))}
+                role="gridcell"
+                onclick={() => handleDayClick(day)}
+                onkeydown={(e) => handleDayKey(day, dayIdx, wIdx, e)}
+                onfocus={() => {
+                  activeCell = { row: dayIdx, col: wIdx };
+                  hoveredDay = day;
+                }}
+                onblur={() => {
+                  if (hoveredDay?.date === day.date) hoveredDay = null;
+                }}
+                onmouseenter={() => (hoveredDay = day)}
+                onmouseleave={() => (hoveredDay = null)}
+                class="w-[10.5px] h-[10.5px] shrink-0 rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent {cellColor(day.level)}"
+                title="{day.date}: {day.count} commit{day.count === 1 ? '' : 's'} (+{day.additions} / -{day.deletions})"
+              ></div>
+            {:else}
+              <div class="w-[10.5px] h-[10.5px] shrink-0" aria-hidden="true"></div>
+            {/if}
           {/each}
         </div>
-      </div>
+      {/each}
     </div>
   </div>
 
