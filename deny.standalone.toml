@@ -1,0 +1,60 @@
+# Strict cargo-deny policy for standalone non-Tauri crates (waylode-vt,
+# waylode-protocol, waylode-gate-proxy). CI runs it from
+# .github/workflows/bun-audit.yml on push, pull request and the weekly cron;
+# locally:
+#   cargo deny --manifest-path <crate>/Cargo.toml --all-features check --config deny.standalone.toml
+#
+# Unlike src-tauri/deny.toml, standalone crates must not inherit Tauri advisory
+# ignores or git-source exceptions: advisories.ignore and sources.allow-git stay
+# empty, while [graph].targets and [licenses] stay in lockstep with
+# src-tauri/deny.toml (enforced by scripts/advisory-lockfile-contract.test.ts).
+
+[graph]
+# Every platform the release ships, so a crate pulled in only on Windows or
+# Linux is still audited from any host.
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+# Strict fail-closed policy: vulnerabilities, unsound and unmaintained crates,
+# and yanked versions all fail. Standalone crates carry zero advisory ignores.
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Kept in parity with src-tauri/deny.toml so license policy cannot drift across
+# crate graphs.
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
