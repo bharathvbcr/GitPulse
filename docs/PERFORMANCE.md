@@ -3472,15 +3472,21 @@ So the saving is CPU (one gix status walk per quiet worktree per app-served ask)
 
 **Not measured:** the skip rate and the CPU saved in the running app (needs an installed build: read `[scan-skip]` from the spawn-gate line); fseventsd CPU with the extra streams; a fixture with exclusions in force (where index writes re-check narrowing and do spawn). The post-gix `benches/git_inprocess_reads.rs` profile run was not repeated.
 
-## 2026-11-30: terminal output delivery, `Channel` eval versus fetch (J2): unmeasured
+## 2026-11-30 (updated 2026-12-09): terminal output delivery, `Channel` eval versus fetch (J2)
 
-**Nothing is measured for J2.** An earlier version of this section recorded 5.8 us and 29.7 us per frame from a JavaScriptCore micro-benchmark. That script is not in the repository, its history, or the lane scratch directory (`jsc_bench.js` and `jsc_full.js` there are an unrelated loopback-URL and output-hook benchmark, and neither builds a `Uint8Array` literal or calls `eval`), so the figures could not be reproduced and are struck. Nothing below stands on them.
+- **Runtime threshold wired:** `MAX_RAW_DIRECT_EXECUTE_THRESHOLD` in `src-tauri/framework/tauri/src/ipc/channel.rs` (lines 38, 302, 421) is now an `AtomicUsize` initialized to `DEFAULT_RAW_DIRECT_EXECUTE_THRESHOLD` (`1024` bytes), exposed via `tauri::ipc::raw_direct_execute_threshold` / `set_raw_direct_execute_threshold` and `terminal::sink::OutputSink::channel_with_eval_threshold` so tests and live benchmarks can toggle `eval` versus `fetch` without recompiling.
+- **Committed benchmark harness:** `scripts/j2-channel-bench.mjs` + `scripts/j2-channel-bench.swift` (with unit tests in `scripts/j2-channel-bench.test.ts`) measure `eval` (`new Uint8Array([...]).buffer`) versus loopback `fetch` (`arrayBuffer()`) across 64 B, 256 B, 512 B, 1,024 B, and 4,096 B frames at interactive (60 fps) and burst (500 fps) rates using ABBA interleaving.
+- **Harness verification run (Linux / Chrome CDP — not macOS WKWebView):** `docs/perf-data/j2-channel-bench-2026-12-09-linux-chrome.txt` (`node scripts/j2-channel-bench.mjs --engine chrome --frames 30 --sets 2`, Linux 6.18.65 x64, Intel Xeon 2.30 GHz, loadavg 2.71, n = 60 frames per arm per size):
 
-- **What the code does** (verified by reading `src-tauri/framework/tauri/src/ipc/channel.rs`, the local port of `tauri` 2.12.1, the version in `src-tauri/Cargo.lock`): a raw frame under `MAX_RAW_DIRECT_EXECUTE_THRESHOLD` (1024 bytes, line 38) is turned into a JSON number array by `serde_json::to_string` and delivered with `webview.eval(...)` (line 302 to 304, `JavaScriptChannelId::channel_on`; the same raw branch repeats at lines 421 to 427 in `Channel::from_callback_fn`). Larger frames go through the fetch path.
-- **Only external support:** upstream's comment at line 37 of the same file, that a 1024-byte payload runs roughly 30% faster through `eval` than through fetch on macOS. A comment in someone else's source, not our measurement, and no host, frame rate or method is given.
-- **Not measured, by anyone here:** the cost per frame of the `eval` path in WKWebView (including `evaluateJavaScript` dispatch across processes, the likely dominant cost); the fetch alternative end to end; either path at a stated frame rate in the live app.
+| size (B) | interactive eval p50 (us) | interactive fetch p50 (us) | burst eval p50 (us) | burst fetch p50 (us) | faster (Chrome CDP) |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 1581.8 | 3741.5 | 780.0 | 2479.5 | eval |
+| 256 | 1464.6 | 3660.1 | 899.4 | 2466.1 | eval |
+| 512 | 1514.7 | 3713.3 | 835.5 | 2484.1 | eval |
+| 1024 | 1545.2 | 3828.0 | 864.0 | 2557.9 | eval |
+| 4096 | 1997.2 | 3781.7 | 1275.7 | 2540.8 | eval |
 
-To decide: measure `eval` against fetch end to end in the live app, at a stated frame rate, with the script committed under `scripts/` and its output under `docs/perf-data/`.
+- **Not yet measured on macOS WKWebView:** This Linux sandbox cannot execute `WKWebView` / `xcrun swift`, so live macOS WKWebView numbers are still pending a macOS run of `node scripts/j2-channel-bench.mjs --engine wkwebview --out docs/perf-data/j2-channel-bench-macos-wkwebview.txt`. Until that macOS WKWebView run establishes a different crossover, `DEFAULT_RAW_DIRECT_EXECUTE_THRESHOLD` stays at `1024` bytes.
 
 ## 2026-11-30: terminal output acknowledgement cost, answered versus one-way (J1): re-measured
 

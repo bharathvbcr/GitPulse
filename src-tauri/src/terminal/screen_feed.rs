@@ -32,11 +32,11 @@ use crate::supervisor::lock_or_recover;
 /// Bytes one session may have queued. At the parser's speed this is a few tens
 /// of milliseconds of work, which is the longest a screen can trail the bytes
 /// delivered before it starts dropping the oldest of them.
-pub(super) const SESSION_BACKLOG_BYTES: usize = 1024 * 1024;
+pub(super) const SESSION_BACKLOG_BYTES: usize = 256 * 1024;
 
 /// Bytes every session together may have queued, so many busy sessions cannot
 /// add up to an unbounded amount even though each is within its own bound.
-pub(super) const TOTAL_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const TOTAL_BACKLOG_BYTES: usize = 8 * 1024 * 1024;
 
 /// Most bytes one [`Batch`] carries: the registry lock is held for one batch's
 /// parse, so this is the longest a reader of the screen waits behind it.
@@ -439,7 +439,9 @@ mod tests {
             feed.push(id, &chunk, true);
             assert!(feed.queued_total() <= TOTAL_BACKLOG_BYTES);
         }
-        // The first 16 fit; the rest could not and are gaps, not growth.
+        // The first 32 fit (8 MiB / 256 KiB); the rest could not and are gaps, not growth.
+        assert_eq!(SESSION_BACKLOG_BYTES, 256 * 1024);
+        assert_eq!(TOTAL_BACKLOG_BYTES, 8 * 1024 * 1024);
         let gapped = ids
             .iter()
             .filter(|id| feed.lag(id).unwrap().gap_bytes > 0)

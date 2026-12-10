@@ -1,0 +1,32 @@
+date: 2026-12-10T06:26:47.781Z
+engine: chrome-cdp
+platform: linux 6.18.65 (x64)
+cpu: Intel(R) Xeon(R) CPU @ 2.30GHz
+loadavg: 2.71 1.79 1.31
+command: node scripts/j2-channel-bench.mjs --engine chrome --frames 30 --sets 2
+frames_per_block: 30, abba_sets: 2
+
+## Rate: interactive (60 fps)
+
+| size (B) | eval p50 (us) | eval p99 (us) | fetch p50 (us) | fetch p99 (us) | faster |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 1581.8 | 42913.0 | 3741.5 | 7009.7 | eval |
+| 256 | 1464.6 | 2453.9 | 3660.1 | 5521.5 | eval |
+| 512 | 1514.7 | 8742.1 | 3713.3 | 14151.5 | eval |
+| 1024 | 1545.2 | 3327.2 | 3828.0 | 5222.3 | eval |
+| 4096 | 1997.2 | 3814.8 | 3781.7 | 5061.0 | eval |
+
+recommended_crossover_interactive_bytes: 4096
+
+## Rate: burst (500 fps)
+
+| size (B) | eval p50 (us) | eval p99 (us) | fetch p50 (us) | fetch p99 (us) | faster |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 780.0 | 1162.5 | 2479.5 | 3594.1 | eval |
+| 256 | 899.4 | 1272.7 | 2466.1 | 6439.6 | eval |
+| 512 | 835.5 | 1344.6 | 2484.1 | 3715.0 | eval |
+| 1024 | 864.0 | 1420.5 | 2557.9 | 4192.9 | eval |
+| 4096 | 1275.7 | 1693.7 | 2540.8 | 3300.5 | eval |
+
+recommended_crossover_burst_bytes: 4096
+
