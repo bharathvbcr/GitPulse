@@ -204,4 +204,12 @@ describe("StatusBar", () => {
       interfaceStore.setGlobalSurface("repository");
     }
   });
+
+  it("applies gp-hit-target to compact status bar buttons while keeping the 24px bar height", () => {
+    const body = bar();
+    expect(body).toMatch(/data-testid="statusbar-dnd-toggle"[^>]*class="[^"]*gp-hit-target|class="[^"]*gp-hit-target[^"]*"[^>]*data-testid="statusbar-dnd-toggle"/);
+    expect(body).toMatch(/data-tour="palette"[^>]*class="[^"]*gp-chip gp-hit-target|class="[^"]*gp-chip gp-hit-target[^"]*"[^>]*data-tour="palette"/);
+    expect(source).toContain("gp-hit-target");
+    expect(source).toContain("h-6");
+  });
 });

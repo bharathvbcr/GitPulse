@@ -1,6 +1,13 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { DENSITY_SURFACES, rowHeight, type DensitySurface } from "./density";
+import {
+  DENSITY_SURFACES,
+  INTERACTIVE_ROW_MIN_STRIDE,
+  rowHeight,
+  rowSlotStride,
+  rowSlotStrideFor,
+  type DensitySurface,
+} from "./density";
 import { branchRowHeight } from "../sidebar/metrics";
 
 const read = (path: string) =>
@@ -70,4 +77,24 @@ describe("the density setting reaches every fixed-row surface", () => {
     // commit list ended up tighter per step than the branch list.
     expect(branchRowHeight("compact")).toBeLessThan(branchRowHeight("spacious"));
   });
+});
+
+describe("rowSlotStride", () => {
+  it.each(["fileTree", "coverageFile"] as const)(
+    "keeps %s visual height at 22px in compact mode while enforcing a 24px slot stride",
+    (surface) => {
+      expect(rowHeight(surface, "compact")).toBe(22);
+      expect(rowSlotStride(surface, "compact")).toBe(INTERACTIVE_ROW_MIN_STRIDE);
+      expect(rowSlotStrideFor(surface, "compact")).toBe(INTERACTIVE_ROW_MIN_STRIDE);
+      expect(rowSlotStride(surface, "spacious")).toBe(rowHeight(surface, "spacious"));
+    },
+  );
+
+  it.each(["diff", "code", "blame", "coverageSource"] as const)(
+    "keeps %s slot stride equal to its visual row height",
+    (surface) => {
+      expect(rowSlotStride(surface, "compact")).toBe(rowHeight(surface, "compact"));
+      expect(rowSlotStride(surface, "spacious")).toBe(rowHeight(surface, "spacious"));
+    },
+  );
 });

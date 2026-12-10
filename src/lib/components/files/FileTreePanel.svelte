@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick, untrack, type Snippet } from "svelte";
   import { densityStore } from "../../stores/densityStore";
-  import { rowHeight } from "../../ui/density";
+  import { rowHeight, rowSlotStride } from "../../ui/density";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
   import { listFolderFiles, listRepoFiles, peekRepoListing } from "../../files/repoListing";
@@ -156,6 +156,7 @@
   const effectiveRepoPath = $derived(activeBrowseFolder?.folderPath ?? baseRepoPath);
 
   let ROW_HEIGHT = $derived(rowHeight("fileTree", $densityStore));
+  let ROW_SLOT_STRIDE = $derived(rowSlotStride("fileTree", $densityStore));
   const OVERSCAN = 12;
   /**
    * Row height tracks the app-wide density switch instead of a private
@@ -1376,8 +1377,8 @@
     // VirtualList owns the actual scroll container, while this same-height
     // wrapper gives us its viewport. Update the binding minimally so routine
     // arrow navigation does not pin every selected row to the top.
-    const itemTop = index * ROW_HEIGHT;
-    const itemBottom = itemTop + ROW_HEIGHT;
+    const itemTop = index * ROW_SLOT_STRIDE;
+    const itemBottom = itemTop + ROW_SLOT_STRIDE;
     const viewportHeight = containerEl?.clientHeight ?? 0;
     if (viewportHeight <= 0 || itemTop < scrollTop) {
       scrollTop = itemTop;
@@ -1881,7 +1882,7 @@
       <div bind:this={containerEl} class="h-full">
         <VirtualList
           items={rows}
-          rowHeight={ROW_HEIGHT}
+          rowHeight={ROW_SLOT_STRIDE}
           overscan={OVERSCAN}
           contentWidth
           bind:scrollTop
@@ -1895,6 +1896,7 @@
               {@const status = r.kind === "file" ? statusMap.get(r.path) : null}
               {@const changeKind = classifyFileChange(status)}
               {@const dirtyCount = r.kind === "dir" ? (dirtyDirs.get(r.path) ?? 0) : 0}
+              <div class="flex items-center w-max min-w-full" style="height: {ROW_SLOT_STRIDE}px;">
               <div
                 id={treeItemId(r)}
                 role="treeitem"
@@ -2029,6 +2031,7 @@
                     <MoreVertical size={11} />
                   </button>
                 </div>
+              </div>
               </div>
             {/if}
           {/snippet}
