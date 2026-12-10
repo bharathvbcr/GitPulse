@@ -252,6 +252,7 @@
   // The mode picker offers only the remote modes while `where` is ssh, so the
   // one way to hold a refused mode over ssh is this move.
   function chooseSsh() {
+    if (sshBlockedByFloor) return;
     where = "ssh";
     if (!MAVI_SSH_MODES.includes(mode)) {
       mode = "ask";
