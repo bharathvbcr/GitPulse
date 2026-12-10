@@ -947,7 +947,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
 
     // Closing the Code page's tab while the split shows the file: the draft is
     // the split's now, so nothing is asked and nothing is lost.
-    splitTab().querySelector('button[aria-label^="Close"]').click();
+    host.querySelector('button[aria-label="Close split.ts"]').click();
     await settle();
     check("closing the Code tab asks nothing while a split shows the file", () => get(promptState) === null && !splitTab());
     if (get(promptState)) completePrompt(false);
@@ -1058,6 +1058,84 @@ const type = async value => { const area = textarea(); area.value = value; area.
     await unmount(rasterApp);
     rasterHost.remove();
     await tick();
+  }
+
+  // --- Semantic tab buttons, external close control, Delete/Backspace & middle-click ---
+  {
+    const other = "src/other.ts";
+    listing = [file, other];
+    (await import("../src/lib/files/repoListing.ts")).invalidateRepoListing(root);
+    repoStore.selectFilePath(file); await tick();
+    await until(() => Boolean(host.querySelector('[role="tab"]')), "at least one file tab is open");
+    const tablist = () => host.querySelector('[role="tablist"]');
+    const tabs = () => [...(tablist()?.querySelectorAll('[role="tab"]') ?? [])];
+    const closeActiveBtn = () => host.querySelector('button[aria-label^="Close "]:not([aria-label="Close other tabs"]):not([aria-label="Close all tabs"])');
+    check("editor tabs render as native button[role=tab] with zero nested interactive controls", () =>
+      tabs().length > 0 &&
+      tabs().every(tab => tab.tagName === "BUTTON" && tab.getAttribute("type") === "button" && !tab.querySelector("button, a[href], input, select, textarea")));
+    check("the single-tab close button sits outside role=tablist", () =>
+      Boolean(closeActiveBtn()) && !tablist().contains(closeActiveBtn()));
+    check("role=tablist contains only role=tab elements as interactive children", () =>
+      [...tablist().children].every(child => child.getAttribute("role") === "tab"));
+
+    // Open a second tab via repoStore and close it with Delete; focus moves to the remaining tab.
+    // First pin the current tab so opening `other` creates a second tab.
+    tabs()[0].dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); await tick();
+    repoStore.selectFilePath(other); await tick();
+    await until(() => tabs().length >= 2, "two tabs are open");
+    const otherTab = () => host.querySelector(`[data-editor-tab="${other}"]`);
+    otherTab().focus();
+    otherTab().dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true }));
+    await until(() => !otherTab(), "Delete closes the focused tab");
+    await tick();
+    check("pressing Delete on a tab closes it and restores focus to the next active tab", () =>
+      !otherTab() && document.activeElement === host.querySelector('[role="tab"][aria-selected="true"]'));
+
+    // Open `other` again and close it with middle-click (auxclick button === 1).
+    repoStore.selectFilePath(other); await tick();
+    await until(() => Boolean(otherTab()), "second tab re-opened for middle-click");
+    otherTab().dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }));
+    await until(() => !otherTab(), "middle-click closes the tab");
+    check("middle-clicking a tab closes it", () => !otherTab());
+
+    // Close all remaining tabs via Backspace on the last tab; focus lands on the Explorer toggle.
+    // Note: `src/app.ts` still holds an unsaved draft from earlier checks, so closing it
+    // also verifies dirty-draft cancellation and confirmation.
+    const explorerBtn = () => host.querySelector('button[aria-label$=" Explorer"]');
+    while (tabs().length > 1) {
+      const current = host.querySelector('[role="tab"][aria-selected="true"]');
+      const path = current.getAttribute("data-editor-tab");
+      current.focus();
+      current.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+      await tick(); await wait(40);
+      if (get(promptState)) { completePrompt(true); await tick(); }
+      await until(() => !host.querySelector(`[data-editor-tab="${path}"]`), `tab ${path} closed`);
+    }
+    const lastTab = host.querySelector('[role="tab"]');
+    const lastPath = lastTab.getAttribute("data-editor-tab");
+    const lastWasDirty = Boolean(lastTab.getAttribute("title")?.includes("Unsaved"));
+    lastTab.focus();
+    lastTab.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+    if (lastWasDirty) {
+      await until(() => Boolean(get(promptState)), "dirty tab close asks for confirmation");
+      completePrompt(false);
+      await tick(); await wait(40);
+      check("cancelling confirmation on Backspace leaves a dirty tab open", () =>
+        Boolean(host.querySelector(`[data-editor-tab="${lastPath}"]`)));
+      host.querySelector(`[data-editor-tab="${lastPath}"]`).focus();
+      host.querySelector(`[data-editor-tab="${lastPath}"]`).dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+      await until(() => Boolean(get(promptState)), "dirty tab close asks again");
+      completePrompt(true);
+    }
+    await until(() => tabs().length === 0, "Backspace closes the last tab");
+    await tick();
+    check("closing the last tab via Backspace moves focus to the Explorer toggle", () =>
+      tabs().length === 0 && document.activeElement === explorerBtn());
+
+    // Re-open `file` so the final page state has an open tab for inspection/screenshots.
+    listing = [file];
+    repoStore.selectFilePath(file); await tick();
+    await until(() => Boolean(host.querySelector('[role="tab"]')), "file tab restored");
   }
 
   check("No unexpected commands", () => unexpected.length === 0);

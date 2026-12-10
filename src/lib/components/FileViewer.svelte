@@ -142,6 +142,7 @@
   /** Id of the editor region the open-file tabs control. */
   const EDITOR_PANE_ID = "gitpulse-editor-pane";
   let tabStrip: HTMLDivElement | undefined = $state();
+  let explorerToggle: HTMLButtonElement | undefined = $state();
   let livePulseToggle: HTMLButtonElement | undefined = $state();
   let pathStrip: HTMLElement | undefined = $state();
 
@@ -166,6 +167,7 @@
 
   let openTabs = $derived(tabState.tabs);
   let activeTabPath = $derived(tabState.active);
+  let activeTab = $derived(openTabs.find((tab) => tab.path === activeTabPath) ?? null);
   const browseFolderPath = $derived($explorerBrowseFolder?.folderPath ?? null);
   const isBrowseFolder = $derived(browseFolderPath !== null);
   const activeRoot = $derived(browseFolderPath ?? $currentRepoPath);
@@ -377,14 +379,24 @@
     if (!tabState.active) prevLoadKey = "";
   }
 
-  async function closeTab(path: string, event?: MouseEvent) {
-    event?.stopPropagation();
+  async function closeTab(path: string, options?: { restoreFocus?: boolean }) {
     const repo = hydratedRepo;
     if (!repo) return;
     if (!(await closeTabsAfterConfirm([path]))) return;
     syncSelectedFilePath();
     persistTabs(repo, true);
     if (!tabState.active) prevLoadKey = "";
+    if (options?.restoreFocus || !tabState.active) {
+      await tick();
+      const nextIndex = tabState.active
+        ? tabState.tabs.findIndex((tab) => tab.path === tabState.active)
+        : -1;
+      if (nextIndex >= 0) {
+        focusTabAt(tabStrip, nextIndex);
+      } else {
+        explorerToggle?.focus();
+      }
+    }
   }
 
   async function closeAllTabs() {
@@ -1122,6 +1134,7 @@
   <div class="flex items-center px-1.5 shrink-0 h-9 gap-1.5" data-file-view-bar>
     <button
       type="button"
+      bind:this={explorerToggle}
       onclick={() => toggleSidePane("explorer")}
       aria-label="{paneLayout.explorerVisible ? 'Hide' : 'Show'} Explorer"
       aria-pressed={paneLayout.explorerVisible}
@@ -1155,7 +1168,8 @@
           {@const isActive = tab.path === activeTabPath}
           {@const tabDirty = isTabDirty(tab.path)}
           {@const tabKind = isBrowseFolder ? "clean" : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
-          <div
+          <button
+            type="button"
             role="tab"
             data-editor-tab={tab.path}
             tabindex={isActive ? 0 : -1}
@@ -1163,13 +1177,19 @@
             aria-controls={EDITOR_PANE_ID}
             onclick={() => activateTab(tab.path)}
             ondblclick={() => pinFile(tab.path)}
-            onkeydown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
+            onauxclick={(e) => {
+              if (e.button === 1) {
                 e.preventDefault();
-                activateTab(tab.path);
+                void closeTab(tab.path);
               }
             }}
-            class="px-2 flex items-center gap-1.5 rounded-lg text-xs transition-colors shrink-0 max-w-[190px] group cursor-pointer {isActive
+            onkeydown={(e) => {
+              if ((e.key === "Delete" || e.key === "Backspace") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+                e.preventDefault();
+                void closeTab(tab.path, { restoreFocus: true });
+              }
+            }}
+            class="px-2 flex items-center gap-1.5 rounded-lg text-xs transition-colors shrink-0 max-w-[190px] cursor-pointer {isActive
               ? 'bg-background text-textPrimary font-semibold shadow-card'
               : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'} {tab.preview ? 'italic' : ''}"
             title={tabDirty
@@ -1191,17 +1211,7 @@
                 aria-label={statusBadgeLabel(tabKind, true)}
               ></span>
             {/if}
-            <button
-              type="button"
-              tabindex="-1"
-              onclick={(e) => closeTab(tab.path, e)}
-              class="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-surfaceHover text-textMuted hover:text-danger transition-opacity shrink-0"
-              aria-label={`Close ${tab.name}`}
-              title="Close tab"
-            >
-              <X size={11} />
-            </button>
-          </div>
+          </button>
         {/each}
       </div>
       <ScrollCue target={tabStrip} axis="x" />
@@ -1209,27 +1219,40 @@
     {/if}
 
     <div class="flex items-center gap-1 shrink-0">
-      {#if openTabs.length > 1}
-        <!-- Two word-buttons used to sit here eating roughly 130px of the tab
-             strip on every repository with more than one file open. -->
-        <button
-          type="button"
-          onclick={closeOtherTabs}
-          aria-label="Close other tabs"
-          title="Close other tabs"
-          class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
-        >
-          <Columns2 size={13} />
-        </button>
-        <button
-          type="button"
-          onclick={closeAllTabs}
-          aria-label="Close all tabs"
-          title="Close all tabs"
-          class="gp-icon-btn text-textMuted hover:text-danger" data-size="sm"
-        >
-          <CircleX size={13} />
-        </button>
+      {#if openTabs.length > 0}
+        {#if activeTab}
+          <button
+            type="button"
+            onclick={() => void closeTab(activeTab.path)}
+            aria-label={`Close ${activeTab.name}`}
+            title={`Close ${activeTab.name}`}
+            class="gp-icon-btn text-textMuted hover:text-danger" data-size="sm"
+          >
+            <X size={13} />
+          </button>
+        {/if}
+        {#if openTabs.length > 1}
+          <!-- Two word-buttons used to sit here eating roughly 130px of the tab
+               strip on every repository with more than one file open. -->
+          <button
+            type="button"
+            onclick={closeOtherTabs}
+            aria-label="Close other tabs"
+            title="Close other tabs"
+            class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
+          >
+            <Columns2 size={13} />
+          </button>
+          <button
+            type="button"
+            onclick={closeAllTabs}
+            aria-label="Close all tabs"
+            title="Close all tabs"
+            class="gp-icon-btn text-textMuted hover:text-danger" data-size="sm"
+          >
+            <CircleX size={13} />
+          </button>
+        {/if}
         <div class="h-3.5 w-1 rounded-full bg-border/50 shrink-0" aria-hidden="true"></div>
       {/if}
 
