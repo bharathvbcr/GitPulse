@@ -106,7 +106,6 @@ fn saved(state: &WorkbenchState, id: &str) -> Result<Value, WorkbenchError> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Prepared {
     protocol_version: u32,
     id: String,
@@ -114,6 +113,12 @@ struct Prepared {
     session_id: String,
     process_id: u32,
     phase: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    harness_digest: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    harness_recovery: Option<String>,
 }
 
 pub(super) fn launch(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
@@ -2071,5 +2076,76 @@ rl.on("line", (line) => {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn prepared_decodes_harness_recovery_digest_and_unknown_additive_fields() {
+        let payload = json!({
+            "protocol_version": 2,
+            "id": "run-1",
+            "owner_id": "owner-1",
+            "session_id": "session-1",
+            "process_id": 4242,
+            "phase": "awaiting_activation",
+            "harness_digest": "sha256:abcdef",
+            "harness_recovery": "removed stale harness block from CLAUDE.md",
+            "future_additive_field": {"nested": true}
+        });
+        let parsed: Prepared = serde_json::from_value(payload)
+            .expect("Prepared must ignore unknown additive fields and decode harness fields");
+        assert_eq!(parsed.protocol_version, 2);
+        assert_eq!(parsed.id, "run-1");
+        assert_eq!(parsed.harness_digest.as_deref(), Some("sha256:abcdef"));
+        assert_eq!(
+            parsed.harness_recovery.as_deref(),
+            Some("removed stale harness block from CLAUDE.md")
+        );
+    }
+
+    #[test]
+    fn launch_completes_when_prepare_returns_harness_recovery_and_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = prepared_attempt(dir.path(), "claude");
+        let launched = launch_with(
+            &state,
+            r#"{"id":"run"}"#,
+            |op, _params| match op {
+                "work.runs.managed.prepare" => {
+                    state.with_store(|store| {
+                        query(
+                            store,
+                            "runs.claim",
+                            &json!({
+                                "id": "run",
+                                "request_id": "managed_launch_run",
+                                "expected_revision": 1,
+                                "kind": "managed",
+                                "owner_id": "owner-1",
+                                "session_id": "session-1"
+                            })
+                            .to_string(),
+                        )
+                    })?;
+                    Ok(json!({
+                        "protocol_version": 2,
+                        "id": "run",
+                        "owner_id": "owner-1",
+                        "session_id": "session-1",
+                        "process_id": 4242,
+                        "phase": "awaiting_activation",
+                        "harness_digest": "sha256:deadbeef",
+                        "harness_recovery": "recovered pending harness block after crashed run",
+                        "future_wire_field": 123
+                    }))
+                }
+                "work.runs.managed.activate" => Ok(json!({"ok": true})),
+                other => panic!("unexpected op {other}"),
+            },
+            |_pid| Ok("birth-stamp-4242".to_string()),
+        )
+        .expect(
+            "launch_with must succeed when prepare includes harness_recovery and additive fields",
+        );
+        assert_eq!(launched["item"]["id"], "run");
     }
 }

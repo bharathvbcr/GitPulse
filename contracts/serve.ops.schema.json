@@ -328,6 +328,24 @@
         }
       }
     },
+    "EnhancementGenerateParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "expected_revision": {
+          "type": "integer",
+          "required": true
+        },
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "request_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
     "FileCheckParams": {
       "type": "object",
       "required": false,
@@ -386,6 +404,16 @@
               "required": false
             }
           }
+        }
+      }
+    },
+    "ForgetParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "session_id": {
+          "type": "string",
+          "required": true
         }
       }
     },
@@ -571,6 +599,14 @@
           "type": "string",
           "required": false
         },
+        "max_protocol": {
+          "type": "integer",
+          "required": false
+        },
+        "min_protocol": {
+          "type": "integer",
+          "required": false
+        },
         "protocol": {
           "type": "integer",
           "required": true
@@ -588,6 +624,14 @@
             "type": "string",
             "required": false
           }
+        },
+        "max_protocol": {
+          "type": "integer",
+          "required": false
+        },
+        "min_protocol": {
+          "type": "integer",
+          "required": false
         },
         "op_limits": {
           "type": "map",
@@ -672,6 +716,54 @@
         "worktree": {
           "type": "string",
           "required": false
+        }
+      }
+    },
+    "LocalScanParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "capabilities": {
+          "type": "boolean",
+          "required": false
+        },
+        "endpoints": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "required": false
+        }
+      }
+    },
+    "ManagedActivateParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "owner_id": {
+          "type": "string",
+          "required": true
+        },
+        "process_id": {
+          "type": "integer",
+          "required": true
+        },
+        "process_start": {
+          "type": "string",
+          "required": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
         }
       }
     },
@@ -871,6 +963,16 @@
           "required": true
         },
         "state": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "ManagedStopParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
           "type": "string",
           "required": true
         }
@@ -1227,6 +1329,40 @@
         "threshold_tokens": {
           "type": "integer",
           "required": true
+        }
+      }
+    },
+    "ProbeParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "assume_model_served": {
+          "type": "boolean",
+          "required": false
+        },
+        "base_url": {
+          "type": "string",
+          "required": false
+        },
+        "declared_context_window": {
+          "type": "integer",
+          "required": false
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "required": false
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "required": false
+        },
+        "trust_declared": {
+          "type": "boolean",
+          "required": false
         }
       }
     },
@@ -1611,6 +1747,62 @@
         "took_over": {
           "type": "boolean",
           "required": true
+        }
+      }
+    },
+    "SettleParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "assume_prefill": {
+          "type": "boolean",
+          "required": false
+        },
+        "content": {
+          "type": "string",
+          "required": true
+        },
+        "finish_reason": {
+          "type": "string",
+          "required": false
+        },
+        "max_tokens_applied": {
+          "type": "integer",
+          "required": false
+        },
+        "output_tokens": {
+          "type": "integer",
+          "required": false
+        },
+        "reasoning_out_of_band": {
+          "type": "boolean",
+          "required": false
+        },
+        "server_parsed_calls": {
+          "type": "boolean",
+          "required": false
+        },
+        "tools": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "description": {
+                "type": "string",
+                "required": false
+              },
+              "input_schema": {
+                "type": "any",
+                "required": false
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              }
+            }
+          }
         }
       }
     },
