@@ -466,6 +466,7 @@
     "allow-cmd-spend-summary",
     "allow-cmd-spend-breakers-save",
     "allow-cmd-policy-dry-run",
+    "allow-cmd-active-policy-bundle",
     "allow-cmd-create-capability-grant",
     "allow-cmd-revoke-capability-grant",
     "allow-cmd-list-capability-grants",

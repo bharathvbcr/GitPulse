@@ -9,6 +9,7 @@
       "chat.settle",
       "hello",
       "local.scan",
+      "policy.bundle.verify_and_apply",
       "policy.check.command",
       "policy.check.file"
     ],
@@ -1189,6 +1190,90 @@
         "request_id": {
           "type": "string",
           "required": false
+        }
+      }
+    },
+    "PolicyBundleApplyResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allowed_commands_count": {
+          "type": "integer",
+          "required": true
+        },
+        "applied": {
+          "type": "boolean",
+          "required": true
+        },
+        "bundle_id": {
+          "type": "string",
+          "required": true
+        },
+        "bundle_name": {
+          "type": "string",
+          "required": true
+        },
+        "bundle_version": {
+          "type": "string",
+          "required": true
+        },
+        "forbidden_changes_count": {
+          "type": "integer",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": true
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "PolicyBundleVerifyAndApplyParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "bundle_json": {
+          "type": "string",
+          "required": true
+        },
+        "pinned_public_key_b64": {
+          "type": "string",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": false
+        },
+        "signature_b64": {
+          "type": "string",
+          "required": true
+        },
+        "signed_payload": {
+          "type": "string",
+          "required": false
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
         }
       }
     },

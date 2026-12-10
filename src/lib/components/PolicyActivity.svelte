@@ -24,10 +24,12 @@
   import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
   import {
     createCapabilityGrant,
+    getActivePolicyBundle,
     listCapabilityGrants,
     parseScopeList,
     revokeCapabilityGrant,
     simulatePolicyCommand,
+    type ActivePolicyBundleInspector,
     type CapabilityGrant,
     type PolicyDryRunResult,
   } from "../harness/policySimulator";
@@ -181,6 +183,21 @@
   let simResult = $state<PolicyDryRunResult | null>(null);
   let simError = $state<string | null>(null);
 
+  let activeBundleInspector = $state<ActivePolicyBundleInspector | null>(null);
+  let bundleDrawerOpen = $state(false);
+  let bundleInspectorLoading = $state(false);
+
+  async function refreshActiveBundleInspector() {
+    bundleInspectorLoading = true;
+    try {
+      activeBundleInspector = await getActivePolicyBundle();
+    } catch {
+      activeBundleInspector = null;
+    } finally {
+      bundleInspectorLoading = false;
+    }
+  }
+
   let capabilityGrants = $state<CapabilityGrant[]>([]);
   let grantModalOpen = $state(false);
   let grantTtlSecs = $state(900);
@@ -204,6 +221,7 @@
     if (!repo || !showing) return;
     untrack(() => {
       void refreshCapabilityGrants(repo);
+      void refreshActiveBundleInspector();
     });
   });
 
@@ -357,17 +375,41 @@
             <Shield size={11} class="text-accent" />
             <span>Policy dry-run simulator &amp; scoped grants</span>
           </h3>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="policy-open-grant-modal"
-            disabled={!$currentRepoPath}
-            onclick={() => openGrantModal(simCommand)}
-          >
-            <Plus size={11} />
-            <span>Grant scoped capability</span>
-          </button>
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-variant={bundleDrawerOpen ? "primary" : undefined}
+              data-testid="policy-bundle-inspector-toggle"
+              aria-expanded={bundleDrawerOpen}
+              onclick={() => {
+                bundleDrawerOpen = !bundleDrawerOpen;
+                if (bundleDrawerOpen) void refreshActiveBundleInspector();
+              }}
+            >
+              <ShieldCheck size={11} />
+              <span>
+                {bundleDrawerOpen ? "Hide active bundle" : "Inspect active bundle"}
+              </span>
+              {#if activeBundleInspector?.bundle}
+                <span class="gp-chip font-mono" data-kind="label" data-tone="ok">
+                  {activeBundleInspector.bundle.id}
+                </span>
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="policy-open-grant-modal"
+              disabled={!$currentRepoPath}
+              onclick={() => openGrantModal(simCommand)}
+            >
+              <Plus size={11} />
+              <span>Grant scoped capability</span>
+            </button>
+          </div>
         </div>
 
         <form class="flex flex-wrap items-center gap-2" onsubmit={runDryRunSimulation} data-testid="policy-dry-run-form">
@@ -398,50 +440,174 @@
           </button>
         </form>
 
-        {#if simError}
-          <div class="gp-notice" data-tone="danger" role="alert" data-testid="policy-dry-run-error">{simError}</div>
-        {/if}
+        <div class="grid grid-cols-1 {bundleDrawerOpen ? 'lg:grid-cols-2' : ''} gap-3 items-start">
+          <div class="space-y-3 min-w-0">
+            {#if simError}
+              <div class="gp-notice" data-tone="danger" role="alert" data-testid="policy-dry-run-error">{simError}</div>
+            {/if}
 
-        {#if simResult}
-          <div class="rounded-xl bg-background p-3 space-y-1.5 text-meta" data-testid="policy-dry-run-result">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span class="gp-chip font-mono" data-kind="label" data-tone={verdictTone(simResult.status)}>
-                {simResult.status}
-              </span>
-              {#if simResult.matched_rule}
-                <span class="font-mono text-micro text-textMuted">rule: {simResult.matched_rule}</span>
-              {/if}
-              <span class="gp-chip ml-auto font-mono" data-tone={simResult.sandbox_eligible ? "ok" : "neutral"}>
-                sandbox: {simResult.sandbox_backend}
-              </span>
-            </div>
-            {#if simResult.reason}
-              <p class="text-textPrimary">{simResult.reason}</p>
-            {/if}
-            {#if simResult.active_grant}
-              <p class="text-micro text-accent font-mono">
-                Matched grant {simResult.active_grant.grant_id} (expires {simResult.active_grant.expires_at})
-              </p>
-            {/if}
-            {#if simResult.sandbox_detail}
-              <p class="text-micro text-textMuted">{simResult.sandbox_detail}</p>
-            {/if}
-            {#if simResult.status === "blocked" || simResult.status === "warned"}
-              <div class="pt-1">
-                <button
-                  type="button"
-                  class="gp-btn"
-                  data-size="sm"
-                  data-testid="policy-grant-for-simulated"
-                  onclick={() => openGrantModal(simResult?.command)}
-                >
-                  <Plus size={11} />
-                  <span>Grant scoped exception for this command</span>
-                </button>
+            {#if simResult}
+              <div class="rounded-xl bg-background p-3 space-y-1.5 text-meta" data-testid="policy-dry-run-result">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="gp-chip font-mono" data-kind="label" data-tone={verdictTone(simResult.status)}>
+                    {simResult.status}
+                  </span>
+                  {#if simResult.matched_rule}
+                    <span class="font-mono text-micro text-textMuted">rule: {simResult.matched_rule}</span>
+                  {/if}
+                  <span class="gp-chip ml-auto font-mono" data-tone={simResult.sandbox_eligible ? "ok" : "neutral"}>
+                    sandbox: {simResult.sandbox_backend}
+                  </span>
+                </div>
+                {#if simResult.reason}
+                  <p class="text-textPrimary">{simResult.reason}</p>
+                {/if}
+                {#if simResult.active_grant}
+                  <p class="text-micro text-accent font-mono">
+                    Matched grant {simResult.active_grant.grant_id} (expires {simResult.active_grant.expires_at})
+                  </p>
+                {/if}
+                {#if simResult.sandbox_detail}
+                  <p class="text-micro text-textMuted">{simResult.sandbox_detail}</p>
+                {/if}
+                {#if simResult.status === "blocked" || simResult.status === "warned"}
+                  <div class="pt-1">
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="policy-grant-for-simulated"
+                      onclick={() => openGrantModal(simResult?.command)}
+                    >
+                      <Plus size={11} />
+                      <span>Grant scoped exception for this command</span>
+                    </button>
+                  </div>
+                {/if}
               </div>
             {/if}
           </div>
-        {/if}
+
+          {#if bundleDrawerOpen}
+            <aside
+              class="rounded-xl border border-edge bg-background p-3 space-y-2.5 text-micro"
+              aria-label="Active policy bundle rule inspector"
+              data-testid="policy-bundle-inspector-drawer"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 font-medium text-textPrimary">
+                  <ShieldCheck size={12} class="text-accent shrink-0" />
+                  <span>Active bundle rule inspector</span>
+                </div>
+                <button
+                  type="button"
+                  class="gp-icon-btn"
+                  data-size="sm"
+                  aria-label="Close active bundle inspector"
+                  onclick={() => (bundleDrawerOpen = false)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+
+              {#if bundleInspectorLoading}
+                <div class="text-textMuted">Loading active bundle…</div>
+              {:else if !activeBundleInspector?.active}
+                <div class="text-textMuted" data-testid="policy-bundle-inspector-empty">
+                  No active org or local policy bundle is loaded. Hard rules from Manvi still apply.
+                </div>
+              {:else}
+                {#if activeBundleInspector.bundle}
+                  {@const bundle = activeBundleInspector.bundle}
+                  <div class="space-y-1 rounded-lg bg-surface/50 p-2">
+                    <div class="flex items-center justify-between gap-2 flex-wrap">
+                      <span class="font-semibold text-textPrimary">{bundle.name}</span>
+                      <span class="gp-chip font-mono" data-kind="label" data-tone="info">
+                        {bundle.id} · v{bundle.version}
+                      </span>
+                    </div>
+                    {#if activeBundleInspector.sha256}
+                      <div class="font-mono text-textMuted truncate" data-testid="policy-bundle-inspector-sha">
+                        sha256: {activeBundleInspector.sha256.slice(0, 16)}…
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if activeBundleInspector.signer}
+                  {@const signer = activeBundleInspector.signer}
+                  <div class="space-y-0.5 rounded-lg bg-surface/50 p-2 font-mono text-textMuted" data-testid="policy-bundle-inspector-signer">
+                    <div class="font-sans font-medium text-textPrimary">Signer metadata</div>
+                    {#if signer.org_id}
+                      <div>Org: {signer.org_id}</div>
+                    {/if}
+                    {#if signer.key_id}
+                      <div>Signing key: {signer.key_id}</div>
+                    {/if}
+                    {#if signer.space_id}
+                      <div>Space: {signer.space_id}{signer.bundle_version ? ` (v${signer.bundle_version})` : ""}</div>
+                    {/if}
+                    {#if signer.remote_approval}
+                      <div>Remote approval: {signer.remote_approval}</div>
+                    {/if}
+                    {#if signer.expires_at}
+                      <div>Expires: {new Date(signer.expires_at * 1000).toISOString()}</div>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if activeBundleInspector.bundle}
+                  {@const bundle = activeBundleInspector.bundle}
+                  <div class="space-y-1.5" data-testid="policy-bundle-inspector-rules">
+                    <div>
+                      <div class="font-medium text-textPrimary mb-1">
+                        Allowed commands ({bundle.allowed_commands.length})
+                      </div>
+                      {#if bundle.allowed_commands.length === 0}
+                        <div class="text-textMuted">None specified.</div>
+                      {:else}
+                        <div class="flex flex-wrap gap-1">
+                          {#each bundle.allowed_commands as cmd (cmd)}
+                            <button
+                              type="button"
+                              class="gp-chip font-mono hover:border-accent"
+                              data-kind="label"
+                              data-tone="ok"
+                              title="Simulate this command"
+                              onclick={() => {
+                                simCommand = cmd.replace(/\*+$/, "").trim();
+                                void runDryRunSimulation();
+                              }}
+                            >
+                              {cmd}
+                            </button>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+
+                    <div>
+                      <div class="font-medium text-textPrimary mb-1">
+                        Forbidden changes ({bundle.forbidden_changes.length})
+                      </div>
+                      {#if bundle.forbidden_changes.length === 0}
+                        <div class="text-textMuted">None specified.</div>
+                      {:else}
+                        <div class="flex flex-wrap gap-1">
+                          {#each bundle.forbidden_changes as pattern (pattern)}
+                            <span class="gp-chip font-mono" data-kind="label" data-tone="danger">
+                              {pattern}
+                            </span>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+                  </div>
+                {/if}
+              {/if}
+            </aside>
+          {/if}
+        </div>
 
         {#if capabilityGrants.length > 0}
           <div class="space-y-1" data-testid="policy-capability-grants-list">
