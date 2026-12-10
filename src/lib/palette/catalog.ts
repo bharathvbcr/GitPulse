@@ -12,7 +12,6 @@ import { openSuspectsFor } from "../codeintel/openSuspects";
 import { setEditorLens, showExplorerRail } from "../files/explorerLens";
 import { requestTreeReveal } from "../files/revealRequests";
 import { displayName, isCaseInsensitiveFs, isPathAmong, sameRepo } from "../repos/paths";
-import { openSetupWizard } from "../tools/onboardingStore";
 import { SESSION_TYPES } from "../terminal/tabs";
 import { hostPlatform } from "../stores/platformStore";
 import { terminalLaunchRequests } from "../terminal/launchRequests";
@@ -418,13 +417,13 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "shortcuts", label: "Keyboard shortcuts cheat sheet", category: "Help", icon: Keyboard, shortcut: "⌘/", closeBefore: true, action: () => dispatch("gitpulse:shortcuts") },
     { id: "terminal_flicker", label: "Mark terminal flicker", description: "Stamp this moment and copy the last minute of terminal resizes, renderer swaps and context losses", keywords: "terminal flicker resize repaint renderer webgl glitch", category: "Help", icon: Bug, closeBefore: true, action: () => import("../terminal/resizeLogDiagnostics").then(({ markTerminalFlicker }) => markTerminalFlicker()).then(({ copied }) => { toastStore.add(copied ? { kind: "success", message: "Terminal flicker marked; the last minute of resizes is on the clipboard." } : { kind: "warning", message: "Terminal flicker marked, but the clipboard refused the report. In the desktop app the resize lines are in the app log." }); }).catch((error: unknown) => { toastStore.add({ kind: "error", message: `Terminal flicker was not marked: ${error instanceof Error ? error.message : String(error)}` }); }) },
     { id: "diagnostics", label: "Open diagnostics", category: "Help", icon: Bug, closeBefore: true, action: () => dispatch("gitpulse:diagnostics") },
-    { id: "walkthrough", label: "Open Guided Walkthrough", description: "Replay the interactive walkthrough", keywords: "tour onboarding guide tutorial walkthrough replay", category: "Help", icon: Compass, closeBefore: true, action: () => dispatch("waylode:open-walkthrough") },
+    { id: "walkthrough", label: "Keyboard shortcuts & guide", description: "Open the quick guide and keyboard shortcuts", keywords: "tour onboarding guide tutorial walkthrough help shortcuts", category: "Help", icon: Compass, closeBefore: true, action: () => dispatch("waylode:open-walkthrough") },
     { id: "settings", label: "Open Settings", category: "Settings", icon: Settings, shortcut: "⌘,", closeBefore: true, action: () => dispatch("gitpulse:settings") },
     { id: "updates_check", label: "Check for Waylode updates", description: "Compare the installed build against published Waylode releases", keywords: "update upgrade version release check beta", category: "Settings", icon: RefreshCw, closeBefore: true, action: () => checkUpdatesFromMenu() },
     { id: "updates_settings", label: "Open Updates settings", description: "Configure automatic update checks, beta channel, and install guidance", keywords: "update upgrade version release channel beta settings", category: "Settings", icon: Download, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "updates" } })); } },
     { id: "permissions", label: "Open Privacy & Permissions", description: "Inspect system privacy access, signing identity, and trusted repositories", keywords: "privacy permissions macos signing translocation trusted repositories settings", category: "Settings", icon: Lock, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "permissions" } })); } },
     { id: "mcp_setup", label: "Connect an agent (MCP 2.0 / Agent Plugins)", category: "Settings", icon: Plug, closeBefore: true, action: () => dispatch("gitpulse:settings") },
-    { id: "optional_tools_setup", label: "Set up optional tools (code map and Manvi)", category: "Settings", icon: Wrench, closeBefore: true, action: () => openSetupWizard("devmap", "explain") },
+    { id: "optional_tools_setup", label: "Set up optional tools (code map and Manvi)", category: "Settings", icon: Wrench, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "agents" } })); } },
   ]);
 }
 

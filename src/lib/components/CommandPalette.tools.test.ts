@@ -27,6 +27,6 @@ describe("CommandPalette optional-tools entry points", () => {
 
   it("offers optional tools setup from the palette", () => {
     expect(source).toContain("optional_tools_setup");
-    expect(source).toContain("openSetupWizard");
+    expect(source).toContain('waylode:open-settings');
   });
 });

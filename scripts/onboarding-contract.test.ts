@@ -16,56 +16,38 @@ describe("onboarding integration and native permission purposes", () => {
     expect(capability.windows).toEqual(["main"]);
     expect(capability.remote).toBeUndefined();
   });
-  it("mounts the production tour with existing actions", () => {
+  it("replaces upfront tour and setup modals with contextual inline onboarding", () => {
     const app = read("src/App.svelte");
-    // The tour rides its own chunk (19 KB the entry chunk was over budget for):
-    // App mounts the gate, which reads the saved tour at launch and loads the
-    // tour through the shared loader only once it is open.
-    expect(app).toContain('import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";');
-    expect(app).not.toContain('import ProductTour from "./lib/components/onboarding/ProductTour.svelte"');
-    expect(app).not.toContain("load={loadProductTour}");
-    const gate = read("src/lib/components/onboarding/ProductTourGate.svelte");
-    expect(gate).toContain('import { loadProductTour } from "../lazyLoaders";');
-    expect(gate).toContain("onMount(() => tour.initialize());");
-    expect(gate).toContain('window.addEventListener("waylode:open-walkthrough"');
-    expect(app).toContain("<ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}");
-    expect(app).toContain("onSettings={() => (isSettingsModalOpen = true)}");
-    expect(app).toContain('onTools={() => openSetupWizard("devmap", "explain")}');
-    expect(app).toContain("onTasks={() => interfaceStore.setTasksOpen(true)}");
-    expect(app).toContain('repoStore.setActiveTab(view)');
-    expect(app).toContain('repositoryPath={$repoStore.currentPath}');
-    expect(app).toContain('settingsOpen={isSettingsModalOpen}');
-    const repoTabs = read("src/lib/components/RepoTabBar.svelte");
-    expect(repoTabs).toContain('data-tour="repository"');
-    expect(read("src/lib/components/ViewTabBar.svelte")).toContain('data-tour="views"');
-    // The surface tabs name their tour stops as data (`tour: ...`, rendered as data-tour).
-    expect(repoTabs).toContain('tour: "fleet"');
-    expect(repoTabs).toContain('tour: "agents"');
-    expect(repoTabs).toContain('tour: "tasks"');
-    expect(repoTabs).toContain("data-tour={spec.tour}");
-    expect(read("src/lib/components/StatusBar.svelte")).toContain('data-tour="palette"');
+    expect(app).not.toContain("ProductTourGate");
+    expect(app).not.toContain("ProductTour");
+    expect(app).not.toContain("SetupWizard");
+    expect(app).not.toContain("<CoachMark");
+    expect(app).not.toContain("$showFirstRunCard");
+    expect(app).toContain("loadWorkspacePresetPicker");
+    expect(app).toContain('window.addEventListener("waylode:open-walkthrough", openShortcuts)');
+    const shortcuts = read("src/lib/components/ShortcutsModal.svelte");
+    expect(shortcuts).toContain("Keyboard shortcuts &amp; guide");
+    expect(shortcuts).toContain('window.addEventListener("waylode:open-walkthrough"');
+    const mapPanel = read("src/lib/components/RepoMapPanel.svelte");
+    expect(mapPanel).toContain("InlineToolSetupPanel");
+    const agentsView = read("src/lib/components/AgentsView.svelte");
+    expect(agentsView).toContain("InlineToolSetupPanel");
   });
 
-  it("keeps the title bar clear of the walkthrough pill and replays from Settings", () => {
-    // These two halves are one fact. The pill was the only production caller
-    // of productTour.open(), so dropping it without rehoming replay strands
-    // the tour the first time anyone defers it.
+  it("keeps the title bar clear of the walkthrough pill and opens the guide sheet from Settings", () => {
     const app = read("src/App.svelte");
     expect(app).not.toContain('data-tour="replay"');
     expect(app).not.toContain("productTour.open()");
     expect(app).not.toContain('from "./lib/tools/productTour"');
 
     const settings = read("src/lib/components/SettingsModal.svelte");
-    expect(settings).toContain('import { productTour } from "../tools/productTour";');
-    // The row moved into AppearanceSettings; the modal still owns replayWalkthrough and hands it down.
+    expect(settings).not.toContain('from "../tools/productTour"');
     const appearance = read("src/lib/components/AppearanceSettings.svelte");
     expect(appearance).toContain('data-setting="walkthrough-replay"');
     expect(appearance).toContain("onclick={onReplayTour}");
     expect(settings).toContain("onReplayTour={replayWalkthrough}");
-    // Settings has to close before the guide opens: the tour renders below
-    // this dialog by design, and its live steps point at controls it covers.
     expect(settings).toMatch(
-      /function replayWalkthrough\(\) \{\s*onClose\?\.\(\);\s*productTour\.open\(\);\s*\}/,
+      /function replayWalkthrough\(\) \{\s*onClose\?\.\(\);\s*window\.dispatchEvent\(new CustomEvent\("waylode:open-walkthrough"\)\);\s*\}/,
     );
   });
 });

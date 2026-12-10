@@ -68,7 +68,6 @@
   import { formatError } from "../ui/formatError";
   import { askConfirm } from "../stores/modalStore";
   import { repoStore } from "../stores/repoStore";
-  import { productTour } from "../tools/productTour";
   import {
     SETTINGS_SECTIONS,
     isSettingsSectionId,
@@ -229,7 +228,7 @@
    */
   function replayWalkthrough() {
     onClose?.();
-    productTour.open();
+    window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"));
   }
 
   /**

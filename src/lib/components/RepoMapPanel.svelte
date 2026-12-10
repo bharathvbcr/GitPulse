@@ -143,12 +143,11 @@
     docsStatusHonesty,
   } from "../docs/docsHonesty";
   import CodeGraphCanvas from "./CodeGraphCanvas.svelte";
-  import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
+  import InlineToolSetupPanel from "./onboarding/InlineToolSetupPanel.svelte";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import PageBody from "./PageBody.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { openSetupWizard } from "../tools/onboardingStore";
   import {
     classifyMapFailure,
     mapFailureMessage,
@@ -1085,18 +1084,10 @@
   {/if}
 
   {#if cliKnownAbsent}
-    <div class="gp-notice gp-notice-warn shrink-0 space-y-2">
-      <p class="text-xs text-textPrimary">{mapFailureMessage("no_cli")}</p>
-      <button
-        type="button"
-        class="gp-btn text-meta px-2 py-0.5"
-        onclick={() => openSetupWizard("devmap", "explain")}
-      >
-        Set up code map
-      </button>
-      <ExternalToolsPanel
-        only={SETUP_TOOL}
-        compact
+    <div class="shrink-0 px-3 py-2 space-y-2">
+      <p class="text-xs text-textMuted">{mapFailureMessage("no_cli")}</p>
+      <InlineToolSetupPanel
+        tool={SETUP_TOOL}
         onInstalled={() => {
           void reload();
         }}

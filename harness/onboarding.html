@@ -1,5 +1,5 @@
 <!doctype html>
-<html><head><meta charset="utf-8"><title>Waylode interactive walkthrough checks</title></head>
+<html><head><meta charset="utf-8"><title>Waylode contextual onboarding checks</title></head>
 <body><div id="app"></div><pre id="result"></pre>
 <script type="module">
   import "../src/app.css";
@@ -7,276 +7,287 @@
   import { get, writable } from "svelte/store";
   import OnboardingHost from "./OnboardingHost.svelte";
   import { createChecks } from "./checks.ts";
-  import { createProductTour, TOUR_STEPS } from "../src/lib/tools/productTour";
-  import { AGENT_TOOL_HIGHLIGHTS } from "../src/lib/tools/productTourContent";
-  import { loadProductTour } from "../src/lib/components/lazyLoaders";
+  import { loadWorkspacePresetPicker } from "../src/lib/components/lazyLoaders";
+  import { interfaceStore } from "../src/lib/stores/interfaceStore";
+  import { featureStore } from "../src/lib/features/featureStore";
+  import { onboardingStore, resetEnsureToolsStatus } from "../src/lib/tools/onboardingStore";
   import { resetHostPlatformForTests } from "../src/lib/stores/platformStore";
+
   const params = new URLSearchParams(location.search);
   const { results, check, stopped } = createChecks();
   const errors = [];
   addEventListener("error", e => errors.push(e.message));
   addEventListener("unhandledrejection", e => errors.push(String(e.reason)));
-  let saved = null, fail = false, opened = 0, settings = 0, tools = 0, palette = 0, shortcuts = 0, permissions = 0, agentSettings = 0, picker = "cancel";
-  let releasePicker;
-  const workspace = writable({ path: null, view: "work", tasks: false, settings: false, fleet: false, agents: false, terminal: false, hideTargets: false });
-  const patch = value => workspace.update(s => ({ ...s, ...value }));
-  const storage = { getItem: () => saved, setItem: (_key, value) => { if (fail) throw Error("quota"); saved = value; } };
-  let tour = createProductTour(() => storage);
-  let app;
-  const settle = async () => { await tick(); await new Promise(r => setTimeout(r, 60)); await tick(); };
-  const mountTour = async () => {
-    app = mount(OnboardingHost, { target: document.getElementById("app"), props: {
-      tour, workspace,
-      openRepository: async () => {
-        opened++;
-        if (picker === "wait") await new Promise(resolve => { releasePicker = resolve; });
-        if (picker === "fail") throw Error("picker unavailable");
-        if (picker === "open") patch({ path: "/test/repository" });
-      },
-      openSettings: () => { settings++; patch({ settings: true }); },
-      openTools: () => tools++,
-      openPalette: () => palette++,
-      openShortcuts: () => shortcuts++,
-      openPermissions: () => { permissions++; patch({ settings: true }); },
-      openAgentSettings: () => { agentSettings++; patch({ settings: true }); },
-    }});
-    // The tour is its own chunk, mounted by LazyMount. This loader resolves after
-    // LazyMount's own continuation, so it waits for the real path, not a sleep.
-    await loadProductTour();
-    await settle();
-    // The gate loads the tour's component as its own chunk once the store says
-    // open; the first fetch can outlast `settle`. Wait for the dialog while the
-    // store says it is open (a gate that never mounts it still fails, by deadline).
-    const deadline = Date.now() + 8000;
-    while (get(tour).open && !document.querySelector('[aria-labelledby="product-tour-title"]') && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 40));
-    }
-    await tick();
-  };
-  resetHostPlatformForTests({ os: "macos", dock_hiding: true });
-  if (params.get("theme") === "light") document.documentElement.classList.add("light");
-  await mountTour();
-  if (!params.has("check")) {
-    picker = "open";
-  } else {
-    const body = () => document.querySelector('[aria-labelledby="product-tour-title"]');
-    const text = () => body()?.textContent ?? "";
-    const click = async label => {
-      const button = [...(body() ?? document).querySelectorAll("button")].find(b => b.textContent.trim() === label)
-        ?? [...document.querySelectorAll("button")].find(b => b.textContent.trim() === label);
-      if (!button || button.disabled) throw Error(`Unavailable button ${label}`);
-      button.click(); await settle();
-    };
-    // The step's own forward button lives in the tour's footer; a step body can hold primary
-    // buttons of its own (the Tools step's "Install DevCouncil & Manvi").
-    const next = () => click(get(tour).step === 0 ? "Start tour" : body().querySelector("footer .gp-btn-primary").textContent.trim());
-    const spot = () => document.querySelector('.tour-spotlight');
-    try {
-      check("first launch opens", () => body());
-      check("accessible welcome modal", () => body().getAttribute("aria-modal") === "true");
-      check("initial heading focus", () => document.activeElement.id === "product-tour-title");
-      check("progress visible for 9 steps", () => text().includes("1 of 9"));
-      check("9 clickable chapter pills rendered", () => body().querySelectorAll('nav[aria-label="Walkthrough steps"] button').length === 9);
-      check("active pill carries aria-current", () => body().querySelector('nav[aria-label="Walkthrough steps"] button[aria-current="step"]')?.getAttribute("aria-label")?.startsWith("Step 1 of 9:"));
-      check("back disabled at start", () => [...body().querySelectorAll("button")].find(b => b.textContent.trim() === "Back").disabled);
-      await next();
-      check("repository step", () => text().includes("Start with a repository"));
-      check("repository step lets users interact with the app", () => body().getAttribute("aria-modal") === "false");
-      check("focus follows step", () => document.activeElement.id === "product-tour-title");
-      check("Open button highlighted", () => spot() && Math.abs(spot().getBoundingClientRect().left - document.querySelector('[data-tour="repository"]').getBoundingClientRect().left + 4) < 1);
-      check("spotlight does not intercept clicks", () => getComputedStyle(spot()).pointerEvents === "none");
-      const anchor = document.querySelector('[data-tour="repository"]');
-      const box = anchor.getBoundingClientRect();
-      check("Open button remains hit-testable", () => anchor.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)));
-      await click("Focus highlighted control");
-      check("keyboard can reach the actual control", () => document.activeElement === anchor);
-      anchor.click(); await settle();
-      check("the highlighted Open button delivers the picker callback", () => opened === 1);
-      check("canceled picker keeps tour active", () => body() && JSON.parse(saved).status === "active");
-      for (let i = 0; i < 30; i++) { try { if (!body().querySelector('[role="status"]')) break; } catch {} await settle(); } // exits are <=70 ms transitions
-      check("canceled picker does not report success", () => !body().querySelector('[role="status"]'));
-      picker = "wait"; await click("Choose a repository");
-      check("pending picker disables repeat action", () => [...body().querySelectorAll("button")].find(b => b.textContent.trim() === "Opening…")?.disabled);
-      releasePicker(); await settle();
-      check("settled picker can be retried", () => text().includes("Choose a repository"));
-      picker = "fail"; await click("Choose a repository");
-      check("picker error visible", () => body().querySelector('[role="alert"]')?.textContent.includes("couldn't be opened"));
-      picker = "cancel"; await click("Choose a repository");
-      for (let i = 0; i < 30; i++) { try { if (!body().querySelector('[role="alert"]')) break; } catch {} await settle(); } // exits are <=70 ms transitions
-      check("retry clears action error", () => !body().querySelector('[role="alert"]'));
-      await next();
-      check("views require an actual open repository", () => [...body().querySelectorAll('[aria-pressed]')].every(b => b.disabled));
-      check("missing views explain how to proceed", () => text().includes("Open a repository to try"));
-      for (let i = 0; i < 20 && spot(); i++) await settle(); // the spotlight fades out (<=70 ms)
-      check("missing target removes old spotlight", () => !spot());
-      await click("Back"); picker = "open"; await click("Choose a repository");
-      check("repository state confirms success", () => text().includes("Repository open."));
-      check("picker leaves current step active", () => get(tour).step === 1 && JSON.parse(saved).status === "active");
-      await next();
-      check("five live view controls", () => body().querySelectorAll('[aria-pressed]').length === 5);
-      check("mac shortcut", () => text().includes("⌘K"));
-      resetHostPlatformForTests({ os: "windows", dock_hiding: false }); await settle();
-      check("Windows shortcut", () => text().includes("Ctrl+K"));
-      for (const [label, id] of [["Mavi", "mavi"], ["Code", "code"], ["History", "history"], ["Insights", "insights"], ["Work", "work"]]) {
-        await click(label);
-        check(`${label} changes the host view`, () => get(workspace).view === id);
-        check(`${label} reports the actual selection`, () => body().querySelector('[aria-pressed="true"]')?.textContent.trim() === label);
+
+  let savedFeatures = null;
+  let installedTools = { devmap: false, manvi: false };
+  let verifyCalls = [];
+
+  const mockToolsStatus = () => ({
+    devmap: {
+      tool: "devmap",
+      installed: installedTools.devmap,
+      binary: installedTools.devmap ? "/usr/local/bin/devmap" : null,
+      version: installedTools.devmap ? "0.4.0" : null,
+      source_checkout: null,
+      install_ready: true,
+      install_block: null,
+      install_command: "cargo install devmap-cli",
+      disabled: false,
+    },
+    manvi: {
+      tool: "manvi",
+      installed: installedTools.manvi,
+      binary: installedTools.manvi ? "/usr/local/bin/manvi" : null,
+      version: installedTools.manvi ? "0.2.0" : null,
+      source_checkout: null,
+      install_ready: true,
+      install_block: null,
+      install_command: "go install manvi",
+      disabled: false,
+    },
+  });
+
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  window.__TAURI_INTERNALS__ = {
+    transformCallback: cb => cb,
+    invoke: async (cmd, args) => {
+      if (cmd.startsWith("plugin:event|")) return 1;
+      if (cmd === "cmd_features_save") {
+        savedFeatures = args?.disabled ?? [];
+        return { disabled: savedFeatures, unreadable: false, error: null, knownBackground: [] };
       }
-      await click("Insights");
-      check("active view shows its section lenses", () => text().includes("Pulse") && text().includes("Coverage") && text().includes("Health") && text().includes("Storage"));
-      await click("Work");
-      check("Work view shows its section lenses", () => text().includes("Overview") && text().includes("Remote") && text().includes("Tasks"));
-      const rect = spot().getBoundingClientRect();
-      const views = document.querySelector('[data-tour="views"]');
-      views.style.marginLeft = "45px"; window.dispatchEvent(new Event("resize")); await settle();
-      check("spotlight follows changed layout", () => spot().getBoundingClientRect().left > rect.left + 40);
-      patch({ hideTargets: true }); await settle();
-      for (let i = 0; i < 20 && spot(); i++) await settle();
-      check("removed target clears spotlight", () => !spot());
-      const card = body().getBoundingClientRect();
-      check("missing target keeps guide within viewport", () => card.left >= 0 && card.top >= 0 && card.right <= innerWidth && card.bottom <= innerHeight);
-      patch({ hideTargets: false }); await settle();
-      check("remounted target is discovered", () => spot());
+      if (cmd === "cmd_features") {
+        return { disabled: savedFeatures ?? [], unreadable: false, error: null, knownBackground: [] };
+      }
+      if (cmd === "cmd_tool_capability_refresh") return null;
+      if (cmd === "cmd_external_tools_status") return mockToolsStatus();
+      if (cmd === "cmd_tool_config_get") return { config: { tools: {} }, path: "/tmp/tools.json" };
+      if (cmd === "cmd_devcouncil_suite_status" || cmd === "cmd_get_devcouncil_suite") {
+        return {
+          suite: {
+            complete: installedTools.devmap,
+            components: [
+              { id: "devmap", installed: installedTools.devmap, version: installedTools.devmap ? "0.4.0" : null, binary: null },
+              { id: "dcstore", installed: installedTools.devmap, version: null, binary: null },
+              { id: "dcverify", installed: installedTools.devmap, version: null, binary: null },
+              { id: "dcgrep", installed: installedTools.devmap, version: null, binary: null },
+            ],
+          },
+          doctor: null,
+        };
+      }
+      if (cmd === "cmd_tool_ladder") {
+        return { tool: args?.tool ?? "devmap", rungs: [{ rung: "cargo", available: true, label: "Cargo", reason: null }] };
+      }
+      if (cmd === "cmd_tool_preflight") {
+        return {
+          tool: args?.tool ?? "devmap",
+          checks: [
+            { name: "git", present: true, version: "2.45.0" },
+            { name: "cargo", present: true, version: "1.100.0" },
+          ],
+        };
+      }
+      if (cmd === "cmd_external_tool_install") {
+        const tool = args?.tool ?? "devmap";
+        installedTools = { ...installedTools, [tool]: true };
+        return {
+          tool,
+          ok: true,
+          binary: `/usr/local/bin/${tool}`,
+          lookup: "PATH",
+          version: "0.4.0",
+          source_used: "cargo",
+          command: `install ${tool}`,
+          exit_code: 0,
+          stdout: "installed",
+          stderr: "",
+          timed_out: false,
+          cancelled: false,
+          reason: null,
+        };
+      }
+      if (cmd === "cmd_tool_verify") {
+        const tool = args?.tool ?? "devmap";
+        verifyCalls.push(tool);
+        return {
+          tool,
+          ok: installedTools[tool],
+          binary: installedTools[tool] ? `/usr/local/bin/${tool}` : null,
+          checks: [{ name: "version", ok: installedTools[tool], detail: installedTools[tool] ? "ok" : "missing" }],
+        };
+      }
+      throw Error(`Unconfigured command: ${cmd}`);
+    },
+  };
 
-      await next();
-      check("workspace step", () => text().includes("Fleet, Agents, and the Dock"));
-      check("Fleet highlighted initially on workspace step", () => spot() && Math.abs(spot().getBoundingClientRect().left - document.querySelector('[data-tour="fleet"]').getBoundingClientRect().left + 4) < 1);
-      await click("Open Fleet");
-      check("Fleet opens without dismissing tour", () => get(workspace).fleet && body());
-      await click("Open Agents");
-      check("Agents opens and moves spotlight to Agents", () => get(workspace).agents && spot() && Math.abs(spot().getBoundingClientRect().left - document.querySelector('[data-tour="agents"]').getBoundingClientRect().left + 4) < 1);
-      await click("Toggle Terminal");
-      check("Toggle Terminal updates host dock state", () => get(workspace).terminal);
+  resetHostPlatformForTests({ os: "macos", dock_hiding: true });
+  resetEnsureToolsStatus();
+  await featureStore.load();
+  if (params.get("theme") === "light") document.documentElement.classList.add("light");
 
-      await next();
-      check("task step", () => text().includes("Turn an idea into a task"));
-      check("quick add syntax chip visible", () => text().includes("Fix parser #bug :: Add edge-case tests"));
-      await click("Open Tasks");
-      check("Tasks opens without dismissing tour", () => get(workspace).tasks && body());
-      check("Tasks success uses host state", () => text().includes("Tasks is open."));
-      // Mid-tour, tool setup opens beside the tour like Open Tasks does, and the
-      // tour refreshes tool status when the wizard closes (af5b42313). Only the
-      // final step's button leaves the tour; that is checked on the final step.
-      await click("Set up optional tools");
-      check("tool setup callback keeps the tour open on its step", () => tools === 1 && body() && get(tour).step === 4 && JSON.parse(saved).status !== "deferred");
-      body().querySelector('[aria-label="Close walkthrough and resume later"]').click(); await settle();
-      for (let i = 0; i < 20 && body(); i++) await settle(); // the tour fades out (<=70 ms)
-      check("closing mid-tour defers it", () => !body() && JSON.parse(saved).status === "deferred");
-      check("focus restored", () => document.activeElement.id === "replay");
-      for (let i = 0; i < 30; i++) { try { if (!spot()) break; } catch {} await settle(); } // exits are <=70 ms transitions
-      check("dismiss removes spotlight", () => !spot());
-      await click("Walkthrough");
-      check("reopen resumes", () => text().includes("Turn an idea into a task"));
+  const workspace = writable({
+    path: null,
+    view: "work",
+    tasks: false,
+    settings: false,
+    fleet: false,
+    agents: false,
+    recentRepos: [
+      { name: "waylode-core", path: "~/dev/waylode-core", branch: "main" },
+      { name: "acme-web", path: "~/projects/acme-web", branch: "feat/onboarding" },
+    ],
+  });
+  const patch = value => workspace.update(s => ({ ...s, ...value }));
+  const settle = async () => { await tick(); await new Promise(r => setTimeout(r, 60)); await tick(); };
 
-      await next();
-      // The tool count is the content module's to state (it changes with the MCP catalog); the
-      // step must show the bundled server with it, not a number pinned here.
-      const mcpCount = AGENT_TOOL_HIGHLIGHTS.find((tool) => tool.id === "mcp")?.summary.match(/waylode-mcp \(\d+ tools\)/)?.[0];
-      check("agents-setup step", () => text().includes("Connect agents and tools") && !!mcpCount && text().includes(mcpCount));
-      await click("Open Agent Settings");
-      check("Open Agent Settings callback fires", () => agentSettings === 1 && get(workspace).settings);
-      await click("Close Settings");
+  const app = mount(OnboardingHost, {
+    target: document.getElementById("app"),
+    props: {
+      workspace,
+      openRepository: async (path = "/test/repository") => { patch({ path }); },
+      openSettings: () => { patch({ settings: true }); },
+    },
+  });
+  await loadWorkspacePresetPicker();
+  await settle();
 
-      await next();
-      check("Windows permission guidance", () => text().includes("Windows Security"));
-      resetHostPlatformForTests({ os: "linux", dock_hiding: false }); await settle();
-      check("Linux permission guidance", () => text().includes("folder ownership"));
-      resetHostPlatformForTests({ os: "unknown", dock_hiding: false }); await settle();
-      check("unknown host remains unknown", () => text().includes("permission controls are unknown"));
-      resetHostPlatformForTests({ os: "macos", dock_hiding: true }); await settle();
-      check("mac permission recovery", () => text().includes("Files and Folders"));
-      check("trust distinct from OS access", () => text().includes("does not override denied folder access"));
-      check("live signing and notification status shown", () => {
-        const livePerms = body().querySelector('[data-testid="tour-live-permissions"]')?.textContent ?? "";
-        return livePerms.includes("Notifications") && livePerms.includes("Not asked yet");
-      });
-      check("3-layer privacy highlights visible", () => text().includes("Never Requested") && text().includes("No Camera"));
-      await click("Open Settings");
-      check("Settings callback retains active tour", () => settings === 1 && body() && get(tour).step === 6);
-      check("Settings gets focus above tour", () => document.querySelector('[aria-label="Settings fixture"]').contains(document.activeElement));
-      await click("Close Settings");
-      check("Settings return acknowledged without a grant claim", () => text().includes("Settings opened. No permission grant"));
-      await click("Open Privacy & Permissions");
-      check("Open Privacy & Permissions callback fires", () => permissions === 1 && get(workspace).settings);
-      await click("Close Settings");
+  const viewParam = params.get("view");
+  if (viewParam === "guide") {
+    window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"));
+    await settle();
+  } else if (viewParam === "code") {
+    patch({ path: "/test/repository", view: "code" });
+    await settle();
+  } else if (viewParam === "agents") {
+    patch({ agents: true });
+    await settle();
+  }
 
-      await next();
-      check("tips step", () => text().includes("Shortcuts and power tips") && text().includes("Command Palette (8 modes)"));
-      await click("Open Command Palette");
-      check("Open Command Palette callback fires", () => palette === 1);
-      await click("Keyboard Shortcuts");
-      check("Keyboard Shortcuts callback fires", () => shortcuts === 1);
+  if (params.has("check")) {
+    const dialog = () => document.querySelector('[role="dialog"]');
+    try {
+      check("first launch renders Welcome to Waylode with zero modals", () =>
+        document.getElementById("welcome-heading")?.textContent?.includes("Welcome to Waylode") && !dialog()
+      );
+      check("inline WorkspacePresetPicker renders on the start surface", () =>
+        Boolean(document.querySelector('[data-testid="workspace-preset-picker"]'))
+      );
+      check("start screen fits 1280x800 without vertical overflow", () =>
+        document.documentElement.scrollHeight <= Math.max(window.innerHeight, 800)
+      );
 
-      await next();
-      check("final step", () => text().includes("Ready when you are"));
-      check("setup checklist visible on ready step", () => text().includes("Your Setup Checklist") && text().includes("Permissions"));
-      for (let i = 0; i < 30; i++) { try { if (!spot() && body().getAttribute("aria-modal") === "true") break; } catch {} await settle(); } // exits are <=70 ms transitions
-      check("final modal has no stale spotlight", () => !spot() && body().getAttribute("aria-modal") === "true");
-      const buttons = [...body().querySelectorAll("button")].filter(b => !b.disabled);
-      buttons.at(-1).focus();
-      buttons.at(-1).dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
-      check("Tab wraps inside final dialog", () => document.activeElement === buttons[0]);
-      buttons[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
-      check("Shift Tab wraps inside final dialog", () => document.activeElement === buttons.at(-1));
-      fail = true; await click("Finish");
-      check("save failure stays open", () => body());
-      check("save failure announced", () => body().querySelector('[role="alert"]')?.textContent.includes("couldn't be saved"));
-      check("failed finish not persisted", () => JSON.parse(saved).status !== "completed");
-      fail = false; await click("Finish");
-      for (let i = 0; i < 30; i++) { try { if (!body()) break; } catch {} await settle(); } // exits are <=70 ms transitions
-      check("finish closes", () => !body());
-      check("completion saved", () => JSON.parse(saved).status === "completed");
-      await unmount(app); tour = createProductTour(() => storage); await mountTour();
-      for (let i = 0; i < 30; i++) { try { if (!body()) break; } catch {} await settle(); } // exits are <=70 ms transitions
-      check("completed relaunch stays closed", () => !body());
-      await click("Walkthrough");
-      check("replay starts at beginning", () => text().includes("Your work, in one place"));
+      check("start screen renders Open repository, Clone repository, and Recent repositories", () =>
+        document.body.textContent.includes("Open repository") &&
+        document.body.textContent.includes("Clone repository") &&
+        document.body.textContent.includes("Recent repositories") &&
+        document.body.textContent.includes("waylode-core")
+      );
+      check("WorkspacePresetPicker renders all workspace mode radio options", () =>
+        document.querySelectorAll('[data-testid="workspace-preset-picker"] [role="radio"]').length >= 3
+      );
 
-      const pills = [...body().querySelectorAll('nav[aria-label="Walkthrough steps"] button')];
-      pills[4].click(); await settle();
-      check("clicking chapter pill jumps directly to Tasks step", () => text().includes("Turn an idea into a task") && get(tour).step === 4);
-      pills[0].click(); await settle();
-      check("clicking first pill jumps back to Welcome", () => text().includes("Your work, in one place") && get(tour).step === 0);
+      const pureGit = document.querySelector('[data-preset-id="pure-git"]');
+      check("Pure Git preset radio option is rendered", () => Boolean(pureGit));
+      pureGit.click();
+      await settle();
+      check("selecting a preset saves feature toggles inline without opening a dialog", () =>
+        !dialog() &&
+        Array.isArray(savedFeatures) &&
+        savedFeatures.includes("view:mavi") &&
+        savedFeatures.includes("surface:agents") &&
+        get(interfaceStore).activeProfileId === "pure-git" &&
+        pureGit.getAttribute("aria-checked") === "true"
+      );
+      const fullAgentic = document.querySelector('[data-preset-id="full-agentic"]');
+      if (fullAgentic) {
+        fullAgentic.click();
+        await settle();
+      }
+      check("switching to Full Agentic preset clears hidden surfaces and updates aria-checked", () =>
+        Boolean(fullAgentic) &&
+        fullAgentic.getAttribute("aria-checked") === "true" &&
+        Array.isArray(savedFeatures) &&
+        !savedFeatures.includes("surface:agents")
+      );
 
-      window.dispatchEvent(new CustomEvent("waylode:open-walkthrough")); await settle();
-      check("waylode:open-walkthrough event opens tour", () => body());
+      // Opening a repository shows zero floating corner cards or coach marks.
+      document.querySelector('[data-tour="repository"]').click();
+      await settle();
+      check("opening a repository renders zero modals, coach marks, or floating setup cards", () =>
+        !dialog() &&
+        !document.querySelector('[data-coach-mark]') &&
+        !document.body.textContent.includes("DevCouncil & Manvi setup")
+      );
 
-      body().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true, cancelable: true })); await settle();
-      check("IME Escape does not exit", () => body());
-      body().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await settle();
-      for (let i = 0; i < 30; i++) { try { if (!body() && JSON.parse(saved).status === "deferred") break; } catch {} await settle(); } // exits are <=70 ms transitions
-      check("Escape defers", () => !body() && JSON.parse(saved).status === "deferred");
-      await click("Walkthrough"); await next(); await click("Back");
-      check("Back returns to previous step", () => text().includes("Your work, in one place"));
-      fail = true; await click("Later"); await click("Close without saving");
-      for (let i = 0; i < 30; i++) { try { if (!body()) break; } catch {} await settle(); } // exits are <=70 ms transitions
-      check("explicit session exit", () => !body());
-      fail = false; await click("Walkthrough");
-      for (let i = get(tour).step; i < TOUR_STEPS.length - 1; i++) await next();
-      const toolsBefore = tools;
-      await click("Set up optional tools");
-      for (let i = 0; i < 30 && body(); i++) await settle(); // the tour fades out (<=70 ms)
-      check("the final step's tool setup leaves the tour deferred", () => tools === toolsBefore + 1 && !body() && JSON.parse(saved).status === "deferred");
-      await click("Walkthrough");
-      check("reopening after tool setup resumes on the final step", () => text().includes("Ready when you are"));
-      const before = opened;
-      await click("Finish and open a repository");
-      for (let i = 0; i < 30; i++) { try { if (opened === before + 1 && !body()) break; } catch {} await settle(); } // exits are <=70 ms transitions
-      check("final repository callback", () => opened === before + 1 && !body());
-      check("final action records tour completion", () => JSON.parse(saved).status === "completed");
-      await unmount(app); window.dispatchEvent(new Event("resize")); await settle();
-      for (let i = 0; i < 30; i++) { try { if (!spot() && !body()) break; } catch {} await settle(); } // exits are <=70 ms transitions
-      check("unmount removes guide and observers safely", () => !spot() && !body());
-      // A desktop banner clicked before the notification bridge's chunk has loaded.
-      // The backend wrote the activation to the store (`notifications.activate`), and
-      // the `workbench-notification-open` wake it emitted found no listener. Nothing
-      // is emitted here: the lazily mounted bridge has to find the activation by
-      // reading it, on mount, or the click did nothing.
+      // Help / waylode:open-walkthrough opens the lightweight Keyboard shortcuts & guide sheet.
+      window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"));
+      await settle();
+      check("waylode:open-walkthrough opens Keyboard shortcuts & guide sheet", () =>
+        Boolean(dialog()) && dialog().textContent.includes("Keyboard shortcuts & guide")
+      );
+      check("quick guide section is visible inside the help sheet", () =>
+        Boolean(document.querySelector('[data-testid="shortcuts-quick-guide"]'))
+      );
+      resetHostPlatformForTests({ os: "windows", dock_hiding: false });
+      await settle();
+      check("guide sheet renders Ctrl shortcuts without macOS glyphs on Windows", () =>
+        Boolean(dialog()) &&
+        dialog().textContent.includes("Ctrl+K") &&
+        !/[⌘⌥⌃]/.test(dialog().textContent ?? "")
+      );
+      resetHostPlatformForTests({ os: "macos", dock_hiding: true });
+      await settle();
+      dialog().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true, cancelable: true }));
+      await settle();
+      check("IME Escape keeps guide sheet open", () => Boolean(dialog()));
+      dialog().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      for (let i = 0; i < 20 && dialog(); i++) await settle();
+      check("Escape closes guide sheet", () => !dialog());
+
+      // Code -> Map without devmap shows inline setup panel with prereqs, install, and verify.
+      patch({ view: "code", agents: false });
+      await settle();
+      const devmapPanel = () => document.querySelector('[data-testid="inline-tool-setup"][data-tool="devmap"]');
+      check("Code view mounts inline DevMap setup panel when missing", () => Boolean(devmapPanel()));
+      devmapPanel().querySelector('[data-testid="inline-setup-prereqs-toggle"]').click();
+      await settle();
+      check("prerequisite check loads inline inside DevMap panel", () =>
+        devmapPanel().querySelector('[data-testid="inline-setup-prereqs"]')?.textContent?.includes("cargo")
+      );
+      devmapPanel().querySelector('[data-testid="inline-setup-install"]').click();
+      await settle();
+      check("inline DevMap install completes and verifies", () =>
+        installedTools.devmap &&
+        verifyCalls.includes("devmap") &&
+        Boolean(devmapPanel().querySelector('[data-testid="inline-setup-verified"]'))
+      );
+      check("verified DevMap panel displays the detected binary path", () =>
+        devmapPanel().querySelector('[data-testid="inline-setup-verified"]')?.textContent?.includes("/usr/local/bin/devmap")
+      );
+
+      // Agents view without manvi shows inline Manvi setup panel.
+      patch({ agents: true });
+      await settle();
+      const manviPanel = () => document.querySelector('[data-testid="inline-tool-setup"][data-tool="manvi"]');
+      check("Agents view mounts inline Manvi setup panel when missing", () => Boolean(manviPanel()));
+      manviPanel().querySelector('[data-testid="inline-setup-install"]').click();
+      await settle();
+      check("inline Manvi install completes and verifies", () =>
+        installedTools.manvi &&
+        verifyCalls.includes("manvi") &&
+        Boolean(manviPanel().querySelector('[data-testid="inline-setup-verified"]'))
+      );
+
+      await unmount(app);
+      await settle();
+
+      // Queued native notification activation check (preserved from original onboarding harness).
       const delivery = { id: "event-7", revision: 2, updated_at: 1001, created_at: 1000, native_id: `gitpulse.${"a".repeat(32)}.event-7`, task_id: "task-1", state: "submitted", activated_at: 1001, acknowledged_at: null };
       const notice = { id: "event-7", revision: 1, updated_at: 1000, source_sequence: 7, task_id: "task-1", task_revision: 1, target_type: "run", target_id: "run-1", target_revision: 1, target_status: "task_deleted", kind: "run_exited", title: "Coding agent exited", created_at: 1000, read_at: null, dismissed_at: null, snoozed_until: null };
       let queued = true, acknowledged = 0, pendingReads = 0;
       const emptyPage = { ok: true, items: [], shown: 0, total: 0, has_more: false, next_cursor: null };
-      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
       window.__TAURI_INTERNALS__ = {
         transformCallback: cb => cb,
         invoke: async (cmd, args) => {

@@ -29,7 +29,9 @@
     readGraphReadingShared,
     type GraphReading,
   } from "../tools/graphGap";
-  import { ensureToolsStatus, onboardingStore, openSetupWizard } from "../tools/onboardingStore";
+  import { ensureToolsStatus, onboardingStore } from "../tools/onboardingStore";
+  import { repoStore } from "../stores/repoStore";
+  import { interfaceStore } from "../stores/interfaceStore";
 
   let {
     repoPath,
@@ -107,7 +109,12 @@
 
   async function setup() {
     await onBeforeSetup?.();
-    openSetupWizard("devmap", "explain");
+    if (repoPath) {
+      interfaceStore.setGlobalSurface("repository");
+      repoStore.setActiveTab("code", "map");
+    } else {
+      window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "agents" } }));
+    }
   }
 
   async function build() {

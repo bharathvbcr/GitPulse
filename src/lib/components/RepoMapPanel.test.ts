@@ -81,7 +81,7 @@ describe("RepoMapPanel", () => {
     expect(source).toContain("cliKnownAbsent");
     // The reason text is owned by buildBlock.ts (asserted in buildBlock.test.ts).
     expect(source).toContain("buildBlockReason(cliKnownAbsent, indexPhase)");
-    expect(source).toContain("openSetupWizard");
+    expect(source).toContain("InlineToolSetupPanel");
     expect(source).toContain("classifyMapFailure");
     expect(source).toContain("mapFailureMessage");
     expect(source).toContain('mapFailureMessage("no_cli")');

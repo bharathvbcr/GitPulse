@@ -69,28 +69,23 @@ describe("Settings and Shortcuts Escape handling (SO-8)", () => {
   });
 });
 
-describe("Setup wizard surfaces failures (SO-2)", () => {
-  const wizard = read("onboarding/SetupWizard.svelte");
+describe("Inline tool setup surfaces failures (SO-2)", () => {
+  const panel = read("onboarding/InlineToolSetupPanel.svelte");
 
-  it("renders a failed read with Retry in both the Check and Install steps", () => {
-    expect(wizard).toContain("retryWizardLoad($wizard.tool)");
-    expect(wizard.match(/@render readFailure\(\)/g)).toHaveLength(2);
+  it("renders a failed read with Retry", () => {
+    expect(panel).toContain("retryWizardLoad(tool)");
+    expect(panel).toContain('data-testid="setup-read-error"');
   });
 
   it("disables Install while any tool is installing, and Verify while it runs", () => {
-    expect(wizard).toContain("disabled={$installing !== null ||");
-    expect(wizard).toContain("disabled={$verifying}");
+    expect(panel).toContain("disabled={$installing !== null ||");
+    expect(panel).toContain("disabled={$verifying}");
   });
 
-  it("closes through finishSetup, which keeps the wizard open on failure", () => {
-    expect(wizard).toContain("void finishSetup()");
-    expect(wizard).not.toContain("markOnboardingComplete");
-    expect(wizard).toContain("$actionError");
-  });
-
-  it("only says 'complete' for a passing verify", () => {
-    expect(wizard).toContain('outcome === "passed"');
-    expect(wizard).toContain("verify did not pass");
+  it("surfaces action errors and only says verified for a passing verify", () => {
+    expect(panel).toContain("$actionError");
+    expect(panel).toContain('outcome === "passed"');
+    expect(panel).toContain("verify did not pass");
   });
 });
 
@@ -150,9 +145,8 @@ describe("Launch at login row (SO-5)", () => {
 
 describe("Run setup from Settings (SO-3)", () => {
   const settings = read("SettingsModal.svelte");
-  const wizard = read("onboarding/SetupWizard.svelte");
 
-  it("closes Settings before it asks for the wizard", () => {
+  it("closes Settings before it dispatches setup-tools", () => {
     const body = /function runToolsSetup\(\) \{([\s\S]*?)\n  \}/.exec(settings)?.[1] ?? "";
     expect(body.indexOf("onClose?.()")).toBeGreaterThanOrEqual(0);
     expect(body.indexOf("onClose?.()")).toBeLessThan(body.indexOf("gitpulse:setup-tools"));
@@ -161,10 +155,5 @@ describe("Run setup from Settings (SO-3)", () => {
   it("points the Run setup button at that function, not a bare dispatch", () => {
     expect(settings).toContain("onclick={runToolsSetup}");
     expect(settings).not.toMatch(/onclick=\{\(\) => window\.dispatchEvent\(new CustomEvent\("gitpulse:setup-tools"\)\)\}/);
-  });
-
-  it("stacks the wizard on the PROMPT layer, above the MODAL layer Settings uses", () => {
-    expect(wizard).toContain("style=\"z-index: {LAYERS.PROMPT}\"");
-    expect(wizard).not.toMatch(/\bz-50\b/);
   });
 });

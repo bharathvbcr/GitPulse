@@ -239,6 +239,21 @@
     })).filter((cat) => cat.shortcuts.length > 0);
   });
 
+  let quickGuideItems = $derived([
+    {
+      title: "Start with a repository",
+      detail: shortcutTextLabel("Open or clone any local repository. Core Git, diffs, and history work with zero extra setup.", $hostPlatform.os),
+    },
+    {
+      title: "Navigate fast",
+      detail: shortcutTextLabel("Press ⌘K for the Command Palette (files, symbols, branches, and actions) or Ctrl+` for the Terminal Dock.", $hostPlatform.os),
+    },
+    {
+      title: "Optional tools on demand",
+      detail: "Install DevMap inside Code → Map or Manvi inside Agents whenever you need code graphs or policy gates.",
+    },
+  ]);
+
   function close() {
     isOpen = false;
     filterQuery = "";
@@ -266,10 +281,12 @@
       isOpen = true;
     };
     window.addEventListener("gitpulse:shortcuts", openHandler);
+    window.addEventListener("waylode:open-walkthrough", openHandler);
 
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("gitpulse:shortcuts", openHandler);
+      window.removeEventListener("waylode:open-walkthrough", openHandler);
     };
   });
 </script>
@@ -301,8 +318,8 @@
             <Keyboard size={18} />
           </div>
           <div>
-            <h2 class="text-sm font-semibold text-textPrimary">Keyboard shortcuts</h2>
-            <p class="text-meta text-textMuted">Waylode navigation and workflow accelerators</p>
+            <h2 class="text-sm font-semibold text-textPrimary">Keyboard shortcuts &amp; guide</h2>
+            <p class="text-meta text-textMuted">Quick workspace guide, navigation, and keyboard accelerators</p>
           </div>
         </div>
 
@@ -329,6 +346,17 @@
 
       <!-- Content -->
       <div class="p-5 overflow-y-auto max-h-[60vh] space-y-6 scroll-py-8" data-dialog-body use:scrollEdgeFade>
+        {#if !filterQuery.trim()}
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2" data-testid="shortcuts-quick-guide">
+            {#each quickGuideItems as item (item.title)}
+              <div class="rounded-xl border border-edge bg-background/50 p-3 space-y-1">
+                <div class="text-xs font-semibold text-textPrimary">{item.title}</div>
+                <p class="text-micro text-textMuted leading-relaxed">{item.detail}</p>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
         {#each filteredCategories as category (category.title)}
           {@const CatIcon = category.icon}
           <div>

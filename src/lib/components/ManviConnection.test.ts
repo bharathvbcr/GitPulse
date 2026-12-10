@@ -84,7 +84,7 @@ describe("ManviConnection capability truth", () => {
     // Rendering the install panel here as well would put two copies of the same
     // buttons on one Settings page.
     expect(source).not.toContain("ExternalToolsPanel");
-    expect(source).toContain('openSetupWizard("manvi", "explain")');
+    expect(source).toContain('runInstall("manvi")');
   });
 
   it("reports a failed status read and a blocked gate as failures, not as no news", () => {
