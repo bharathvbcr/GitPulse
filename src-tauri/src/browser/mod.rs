@@ -67,7 +67,7 @@ mod pane;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
-    close, close_all, inspect_point, is_open, open, open_count, open_with_content_rules,
+    close, close_all, inspect_point, is_open, open, open_count, open_with_malformed_content_rules,
     set_bounds, set_visible, snapshot_png, with_webview, EventSink,
 };
 

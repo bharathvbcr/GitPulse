@@ -139,63 +139,6 @@ mod mac {
         0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
 
-    /// Minimal RFC 3174 SHA-1 for the RFC 6455 `Sec-WebSocket-Accept` handshake.
-    fn sha1_digest(data: &[u8]) -> [u8; 20] {
-        let mut h: [u32; 5] = [
-            0x6745_2301,
-            0xEFCD_AB89,
-            0x98BA_DCFE,
-            0x1032_5476,
-            0xC3D2_E1F0,
-        ];
-        let bit_len = (data.len() as u64) * 8;
-        let mut msg = data.to_vec();
-        msg.push(0x80);
-        while (msg.len() % 64) != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.chunks_exact(64) {
-            let mut w = [0u32; 80];
-            for (i, word) in chunk.chunks_exact(4).enumerate() {
-                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-            }
-            for i in 16..80 {
-                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e] = h;
-            for (i, &wi) in w.iter().enumerate() {
-                let (f, k) = match i {
-                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
-                    _ => (b ^ c ^ d, 0xCA62_C1D6u32),
-                };
-                let temp = a
-                    .rotate_left(5)
-                    .wrapping_add(f)
-                    .wrapping_add(e)
-                    .wrapping_add(k)
-                    .wrapping_add(wi);
-                e = d;
-                d = c;
-                c = b.rotate_left(30);
-                b = a;
-                a = temp;
-            }
-            h[0] = h[0].wrapping_add(a);
-            h[1] = h[1].wrapping_add(b);
-            h[2] = h[2].wrapping_add(c);
-            h[3] = h[3].wrapping_add(d);
-            h[4] = h[4].wrapping_add(e);
-        }
-        let mut out = [0u8; 20];
-        for (i, word) in h.iter().enumerate() {
-            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
     fn subresource_probe_page(port: u16, v6_port: u16) -> String {
         format!(
             r#"<!doctype html><html data-who=subresources><meta charset=utf-8><title>subresources</title><body><script>
@@ -351,8 +294,9 @@ mod mac {
             }) {
                 use base64::Engine as _;
                 let magic = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-                let accept =
-                    base64::engine::general_purpose::STANDARD.encode(sha1_digest(magic.as_bytes()));
+                let mut sha1 = devmap_query::digest::Sha1::new();
+                sha1.update(magic.as_bytes());
+                let accept = base64::engine::general_purpose::STANDARD.encode(sha1.finish());
                 let _ = write!(
                     stream,
                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -1177,13 +1121,11 @@ mod mac {
         let bad_rules = on_main(app, |app| {
             let main = app.get_webview_window("main").expect("main window");
             let before_views = subview_count(content_view(&main));
-            let res = browser::open_with_content_rules(
+            let res = browser::open_with_malformed_content_rules(
                 &main,
                 "bad-rules",
                 "about:blank",
                 SMALL,
-                "com.gitpulse.tests.browser-pane.bad-rules",
-                "not-valid-content-rule-json",
             );
             let after_views = subview_count(content_view(&main));
             let is_native_err = matches!(res, Err(browser::BrowserError::Native(_)));

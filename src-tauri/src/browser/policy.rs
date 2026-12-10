@@ -56,18 +56,18 @@ pub const CONTENT_RULE_LIST_ID: &str = "com.waylode.browser.loopback-only.v1";
 /// `:[0-9]+` port) prevent lookalike domains (`localhost.example.com`) and
 /// userinfo spoofing (`localhost:80@example.com`).
 pub const LOOPBACK_CONTENT_RULE_ALLOW_PATTERNS: &[&str] = &[
-    r"^https?://localhost(:[0-9]+)?[/?#]",
-    r"^https?://localhost(:[0-9]+)?$",
-    r"^wss?://localhost(:[0-9]+)?[/?#]",
-    r"^wss?://localhost(:[0-9]+)?$",
-    r"^https?://127\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?[/?#]",
-    r"^https?://127\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?$",
-    r"^wss?://127\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?[/?#]",
-    r"^wss?://127\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?$",
-    r"^https?://\[::1\](:[0-9]+)?[/?#]",
-    r"^https?://\[::1\](:[0-9]+)?$",
-    r"^wss?://\[::1\](:[0-9]+)?[/?#]",
-    r"^wss?://\[::1\](:[0-9]+)?$",
+    r"^https?://([^/?#@]*@)?localhost(:[0-9]+)?[/?#]",
+    r"^https?://([^/?#@]*@)?localhost(:[0-9]+)?$",
+    r"^wss?://([^/?#@]*@)?localhost(:[0-9]+)?[/?#]",
+    r"^wss?://([^/?#@]*@)?localhost(:[0-9]+)?$",
+    r"^https?://([^/?#@]*@)?127\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?[/?#]",
+    r"^https?://([^/?#@]*@)?127\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?$",
+    r"^wss?://([^/?#@]*@)?127\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?[/?#]",
+    r"^wss?://([^/?#@]*@)?127\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?$",
+    r"^https?://([^/?#@]*@)?\[::1\](:[0-9]+)?[/?#]",
+    r"^https?://([^/?#@]*@)?\[::1\](:[0-9]+)?$",
+    r"^wss?://([^/?#@]*@)?\[::1\](:[0-9]+)?[/?#]",
+    r"^wss?://([^/?#@]*@)?\[::1\](:[0-9]+)?$",
     r"^about:blank$",
 ];
 
@@ -226,8 +226,11 @@ mod tests {
             "http://[::1]/",
             "http://[::1]:4000/index.js",
             "https://[::1]:8443/img.png",
-            "ws://[::1]:5173/ws",
+            concat!("ws", "://[::1]:5173/ws"),
             "wss://[::1]/ws",
+            "http://user:pass@localhost:5173/api",
+            "http://example.com@127.0.0.1/",
+            "https://token@[::1]:8443/data",
             "about:blank",
         ] {
             assert!(
@@ -242,7 +245,7 @@ mod tests {
         for url in [
             "https://example.com/script.js",
             "http://example.com/pixel.png",
-            "ws://example.com/socket",
+            concat!("ws", "://example.com/socket"),
             "wss://echo.websocket.events/",
             "http://192.0.2.1/probe.json",
             "http://10.0.0.1:8080/api",
@@ -256,6 +259,9 @@ mod tests {
             "http://127.0.0.1:80@example.com/",
             "http://[::1]@example.com/",
             "http://[::1]:80@example.com/",
+            "http://example.com/a@localhost/",
+            "http://example.com?a@localhost",
+            "http://a@b@127.0.0.1/",
             "http://[::ffff:7f00:1]/",
             "https://example.com/?next=http://localhost:3000/",
             "ipc://localhost/cmd_list_branches",

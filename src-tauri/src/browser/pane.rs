@@ -10,7 +10,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
 use objc2_foundation::NSString;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,7 +26,10 @@ extern "C" {
 }
 
 /// Bounded wait for `WKContentRuleListStore` compilation on the main run loop.
-const CONTENT_RULE_COMPILE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Kept well below `desktop::MAIN_THREAD_WAIT` (10 s) so a slow cold compile
+/// leaves ample headroom for webview creation, rule attachment, and initial
+/// navigation without outliving the IPC caller's timeout.
+const CONTENT_RULE_COMPILE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where a pane reports what its page did.
 pub type EventSink = Arc<dyn Fn(PaneEvent) + Send + Sync>;
@@ -41,6 +44,14 @@ thread_local! {
     // zero compilation overhead. Failures are never cached.
     static LOOPBACK_CONTENT_RULE_LIST: RefCell<Option<Retained<AnyObject>>> =
         const { RefCell::new(None) };
+    // Monotonic counter incremented by `close_all()` so any in-flight `open()`
+    // that was pumping the main run loop during compilation aborts instead of
+    // inserting a pane after session teardown.
+    static CLOSE_ALL_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static NEXT_OPEN_TOKEN: Cell<u64> = const { Cell::new(1) };
+    // In-flight pane opens currently compiling content rules on the main run
+    // loop, keyed by pane id -> open token.
+    static PENDING_OPENS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
 }
 
 fn main_thread() -> Result<MainThreadMarker, BrowserError> {
@@ -286,6 +297,52 @@ fn builder(id: &str, bounds: Bounds, sink: Option<EventSink>) -> WebViewBuilder<
     // when none is installed (`wkwebview/navigation.rs`).
 }
 
+struct PendingOpenGuard {
+    id: String,
+    token: u64,
+}
+
+impl Drop for PendingOpenGuard {
+    fn drop(&mut self) {
+        PENDING_OPENS.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            if pending.get(&self.id).copied() == Some(self.token) {
+                pending.remove(&self.id);
+            }
+        });
+    }
+}
+
+fn reserve_pending_open(id: &str) -> Result<(PendingOpenGuard, u64), BrowserError> {
+    let start_gen = CLOSE_ALL_GENERATION.with(Cell::get);
+    let token = NEXT_OPEN_TOKEN.with(|next| {
+        let current = next.get();
+        next.set(current.wrapping_add(1).max(1));
+        current
+    });
+    PANES.with(|panes| {
+        let panes = panes.borrow();
+        PENDING_OPENS.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            if panes.contains_key(id) || pending.contains_key(id) {
+                return Err(BrowserError::AlreadyOpen);
+            }
+            if panes.len() + pending.len() >= MAX_PANES {
+                return Err(BrowserError::TooMany);
+            }
+            pending.insert(id.to_owned(), token);
+            Ok(())
+        })
+    })?;
+    Ok((
+        PendingOpenGuard {
+            id: id.to_owned(),
+            token,
+        },
+        start_gen,
+    ))
+}
+
 fn check_open_capacity(id: &str) -> Result<(), BrowserError> {
     PANES.with(|panes| {
         let panes = panes.borrow();
@@ -309,12 +366,25 @@ fn open_with_compiled_rules(
 ) -> Result<(), BrowserError> {
     main_thread()?;
     let url = policy::check_loopback(url).map_err(BrowserError::Refused)?;
-    check_open_capacity(id)?;
+    let (pending_guard, start_gen) = reserve_pending_open(id)?;
 
     // Compile the `WKContentRuleList` before building the webview (without
     // holding `PANES` borrowed while pumping the main run loop). Fails closed
     // with `BrowserError::Native` if compilation fails.
     let rule_list = compile_rules()?;
+
+    // Abort if `close_all()` or `close(id)` ran while the main run loop was
+    // pumping during compilation so a pane never survives session teardown.
+    let still_pending = CLOSE_ALL_GENERATION.with(Cell::get) == start_gen
+        && PENDING_OPENS.with(|pending| {
+            pending.borrow().get(&pending_guard.id).copied() == Some(pending_guard.token)
+        });
+    if !still_pending {
+        return Err(BrowserError::Native(
+            "pane open cancelled because the session was closed during content rule compilation"
+                .into(),
+        ));
+    }
 
     // Re-check capacity after run-loop pumping in case another main-thread
     // open raced while compiling.
@@ -344,6 +414,7 @@ fn open_with_compiled_rules(
     PANES.with(|panes| {
         panes.borrow_mut().insert(id.to_owned(), webview);
     });
+    drop(pending_guard);
     Ok(())
 }
 
@@ -359,20 +430,25 @@ pub fn open(
     open_with_compiled_rules(window, id, url, bounds, sink, loopback_content_rule_list)
 }
 
-/// Integration-test helper that compiles `encoded_rules` under `identifier`
-/// instead of the default loopback ruleset, verifying fail-closed behavior when
-/// `WKContentRuleListStore` rejects malformed rules. Main thread only.
+/// Integration-test helper that attempts to compile a hardcoded malformed
+/// `WKContentRuleList` payload, verifying fail-closed `BrowserError::Native`
+/// behavior without allowing callers to supply arbitrary permissive rules.
+/// Main thread only.
 #[doc(hidden)]
-pub fn open_with_content_rules(
+pub fn open_with_malformed_content_rules(
     window: &tauri::WebviewWindow,
     id: &str,
     url: &str,
     bounds: Bounds,
-    identifier: &str,
-    encoded_rules: &str,
 ) -> Result<(), BrowserError> {
     open_with_compiled_rules(window, id, url, bounds, None, || {
-        compile_content_rule_list(identifier, encoded_rules)
+        let _ = compile_content_rule_list(
+            "com.waylode.browser.malformed-rules-probe",
+            "not-valid-content-rule-json",
+        )?;
+        Err(BrowserError::Native(
+            "malformed content rule list unexpectedly compiled".into(),
+        ))
     })
 }
 
@@ -409,6 +485,9 @@ pub fn set_visible(id: &str, visible: bool) -> Result<(), BrowserError> {
 /// Removes pane `id` from the window. Main thread only.
 pub fn close(id: &str) -> Result<(), BrowserError> {
     main_thread()?;
+    PENDING_OPENS.with(|pending| {
+        pending.borrow_mut().remove(id);
+    });
     // Taken out of the map before it is dropped, so nothing the drop runs can
     // find the map borrowed.
     let webview = PANES.with(|panes| panes.borrow_mut().remove(id));
@@ -424,6 +503,8 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
 /// Removes every pane; returns how many there were. Main thread only.
 pub fn close_all() -> Result<usize, BrowserError> {
     main_thread()?;
+    CLOSE_ALL_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+    PENDING_OPENS.with(|pending| pending.borrow_mut().clear());
     let panes: Vec<WebView> =
         PANES.with(|panes| panes.borrow_mut().drain().map(|(_, w)| w).collect());
     let count = panes.len();
