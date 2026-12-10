@@ -290,12 +290,27 @@
         while (!test() && Date.now() < end) await wait(40);
         if (!test()) throw new Error("Fixture condition timed out");
       };
-      const button = name => [...root.querySelectorAll("button")]
+      const button = name => [...root.querySelectorAll("button"), ...(document.querySelector("[data-health-fix-popover-panel]")?.querySelectorAll("button") ?? [])]
         .find(node => (node.getAttribute("aria-label") || node.textContent.trim()).includes(name));
       const section = id => root.querySelector(`[data-health-section="${id}"]`);
       const scroller = () => root.querySelector("[data-page-body]");
       const header = () => root.querySelector(".gp-header");
-      const agentBar = () => root.querySelector('[aria-label="Send a health task to a coding agent"]');
+      const fixTrigger = () => root.querySelector("[data-health-fix-trigger]");
+      const fixPopover = () => document.querySelector("[data-health-fix-popover-panel]");
+      const agentBar = () => fixPopover()?.querySelector('[aria-label="Send a health task to a coding agent"]') ?? null;
+      const openFixPopover = async () => {
+        if (!fixPopover()) {
+          fixTrigger().click();
+          await until(() => !!fixPopover());
+        }
+        return fixPopover();
+      };
+      const closeFixPopover = async () => {
+        if (fixPopover()) {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await until(() => !fixPopover());
+        }
+      };
       const rescan = async next => {
         mode = next;
         button("Scan local").click();
@@ -356,6 +371,27 @@
           // ---- The header stopped clipping its own summary -------------------
           check("the header does not clip its contents", () =>
             header().scrollWidth <= header().clientWidth + 1);
+          check("the header renders a single 32px row with Scan local, icon Copy report, and one primary Fix button", () => {
+            const buttons = [...header().querySelectorAll("button")];
+            const labels = buttons.map(b => (b.getAttribute("aria-label") || b.textContent).replace(/\s+/g, " ").trim());
+            const primaries = buttons.filter(b => b.getAttribute("data-variant") === "primary");
+            return header().getBoundingClientRect().height <= 36
+              && buttons.length === 3
+              && labels[0] === "Scan local"
+              && labels[1] === "Copy report"
+              && buttons[1].textContent.trim() === ""
+              && labels[2] === "Fix"
+              && primaries.length === 1
+              && primaries[0] === fixTrigger()
+              && !has(header(), "Check GitHub alerts")
+              && !has(header(), "Fix with Manvi");
+          });
+          check("zero competing primary buttons appear above the fold", () => {
+            const fold = scroller().getBoundingClientRect().bottom;
+            const visiblePrimaries = [...root.querySelectorAll('button[data-variant="primary"]')]
+              .filter(b => b.getBoundingClientRect().height > 0 && b.getBoundingClientRect().top < fold);
+            return visiblePrimaries.length === 1 && visiblePrimaries[0] === fixTrigger();
+          });
           check("the header carries a non-empty verdict", () =>
             has(header(), "action needed") || has(header(), "review"));
           // The card owns the sentence; the header owns the tone word. Printing
@@ -368,7 +404,14 @@
             !has(header(), "node 22") && has(section("packages"), "node 22"));
 
           // ---- The permission wall became a disclosure ----------------------
+          const githubStrip = root.querySelector("[data-health-github-strip]");
           const disclosure = root.querySelector("[data-health-github-freshness]");
+          check("Check GitHub alerts and the freshness disclosure sit directly above GitHub Dependabot", () =>
+            !!githubStrip
+              && !header().contains(githubStrip)
+              && githubStrip.contains(disclosure)
+              && githubStrip.contains(button("Check GitHub alerts"))
+              && githubStrip.getBoundingClientRect().bottom <= section("dependabot").getBoundingClientRect().top + 1);
           check("the permission note is collapsed by default", () => !disclosure.open);
           // The defect was column height, so height is what is measured — not
           // whether a node exists. Four lines of prose at this type size is
@@ -396,28 +439,37 @@
           check("the page does not scroll sideways", () =>
             scroller().scrollWidth <= scroller().clientWidth + 1);
 
-          // ---- Coding-agent prompt bar --------------------------------------
+          // ---- Anchored Fix popover -----------------------------------------
           // Controls only. Run is not clicked: this page mounts HealthPanel
           // without the terminal dock, so a launch would wait out its timeout.
-          check("the agent prompt bar renders below the header, not inside it", () => {
-            const bar = agentBar();
-            return !!bar && !header().contains(bar)
-              && bar.getBoundingClientRect().top >= header().getBoundingClientRect().bottom - 1;
+          check("no persistent agent bar renders before Fix is opened", () =>
+            !agentBar() && !fixPopover());
+          const pop = await openFixPopover();
+          check("opening Fix anchors the popover inside the viewport without clipping", () => {
+            const rect = pop.getBoundingClientRect();
+            return rect.left >= 0 && rect.top >= 0
+              && rect.right <= window.innerWidth + 1
+              && rect.bottom <= window.innerHeight + 1
+              && pop.scrollWidth <= pop.clientWidth + 1;
           });
-          check("the agent select offers every coding agent", () =>
-            [...agentBar().querySelector('select[aria-label="Health coding agent"]').options]
-              .map(option => option.value).join(",") === "claude,codex,grok,agy");
-          check("the task select offers the four health actions", () =>
-            [...agentBar().querySelector('select[aria-label="Health agent task"]').options]
-              .map(option => option.textContent.trim()).join(",")
-              === "Fix dependencies,Improve coverage,Fix secrets,Optimize storage");
-          check("the bar has Run, Copy and Preview, and Fix with Manvi stays in the header", () =>
-            !!agentBar().querySelector('button[aria-label^="Run "]')
+          check("the Fix popover offers Generate Manvi plan and every coding agent control", () =>
+            has(pop, "Generate Manvi plan")
+              && [...agentBar().querySelector('select[aria-label="Health coding agent"]').options]
+                .map(option => option.value).join(",") === "claude,codex,grok,agy"
+              && [...agentBar().querySelector('select[aria-label="Health agent task"]').options]
+                .map(option => option.textContent.trim()).join(",")
+                === "Fix dependencies,Improve coverage,Fix secrets,Optimize storage"
+              && !!agentBar().querySelector('button[aria-label^="Run "]')
               && !!agentBar().querySelector('button[aria-label="Copy health agent prompt"]')
-              && !!agentBar().querySelector('button[aria-expanded]')
-              && has(header(), "Fix with Manvi"));
-          check("the agent bar does not clip its controls", () =>
-            agentBar().scrollWidth <= agentBar().clientWidth + 1);
+              && !!agentBar().querySelector('button[aria-expanded]'));
+          check("pressing Escape closes the Fix popover", async () => {
+            await closeFixPopover();
+            return !fixPopover();
+          });
+          await openFixPopover();
+          document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          await until(() => !fixPopover());
+          check("clicking outside closes the Fix popover", () => !fixPopover());
 
           // ---- Honesty ------------------------------------------------------
           check("a capped scan is not presented as complete", () =>
@@ -542,8 +594,10 @@
           check("Show fewer collapses it again", () => previewRows("outdated") === 5);
           check("the header still does not clip under a large report", () =>
             header().scrollWidth <= header().clientWidth + 1);
-          check("the agent bar still renders and does not clip under a large report", () =>
-            !!agentBar() && agentBar().scrollWidth <= agentBar().clientWidth + 1);
+          await openFixPopover();
+          check("the Fix popover still renders and does not clip under a large report", () =>
+            !!fixPopover() && fixPopover().scrollWidth <= fixPopover().clientWidth + 1);
+          await closeFixPopover();
 
           // ---- Stress: hostile strings ---------------------------------------
           await rescan("hostile");
@@ -698,7 +752,7 @@
           // (healthChecks.js); it hands the page back on the GitPulse tab.
           const { runHealthChecks } = await import("./healthChecks.js");
           await runHealthChecks({
-            check, root, section, has, flat, wait, until, button, scroller, header, agentBar, rescan,
+            check, root, section, has, flat, wait, until, button, scroller, header, agentBar, fixPopover, openFixPopover, closeFixPopover, rescan,
             ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS,
             setMode: next => { mode = next; }, setGithub: next => { githubMode = next; },
           });

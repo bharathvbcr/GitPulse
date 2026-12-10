@@ -386,7 +386,7 @@
           type="button"
           class="gp-btn"
           data-size="sm"
-          title="Choose a coding agent for these findings in the agent bar above"
+          title="Open Fix to choose a coding agent for these findings"
           onclick={() => onagent?.()}
         >
           <Terminal size={13} />

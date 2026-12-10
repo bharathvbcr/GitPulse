@@ -72,7 +72,11 @@
     FolderOpen,
     ShieldCheck,
     Code,
+    ChevronDown,
   } from "@lucide/svelte";
+  import { portal } from "../dom/portal";
+  import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
+  import { LAYERS } from "../ui/layers";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import {
     harnessStore,
@@ -927,15 +931,30 @@
   });
 
   let agentRunButton = $state<HTMLButtonElement | null>(null);
+  let fixMenuOpen = $state(false);
+  let fixTriggerEl = $state<HTMLButtonElement | undefined>(undefined);
+
+  const fixPopoverOptions = $derived({
+    anchor: { kind: "element" as const, element: fixTriggerEl, gap: 4, align: "end" as const },
+    inset: 8,
+    revision: `${agentPreviewOpen}|${agentLaunching}|${Boolean(agentError)}|${Boolean(agentNotice)}|${Boolean(report)}`,
+    dismiss: { inside: "[data-health-fix-popover]", escape: "bubble" as const, scroll: false, resize: true },
+    onDismiss: (reason: string) => {
+      fixMenuOpen = false;
+      if (reason === "escape") restoreFocusTo(fixTriggerEl);
+    },
+  });
 
   /**
    * The Secrets section's "Fix with agent". It selects the secrets task and
-   * opens the prompt in the agent bar rather than launching: the reader sees
-   * what will be sent and chooses the agent before anything starts.
+   * opens the Fix popover with the prompt preview visible rather than
+   * launching: the reader sees what will be sent and chooses the agent before
+   * anything starts.
    */
   async function sendSecretsToAgent() {
     agentAction = "secrets";
     agentPreviewOpen = true;
+    fixMenuOpen = true;
     await tick();
     agentRunButton?.focus();
   }
@@ -1033,6 +1052,7 @@
       stepsInflight?.cancel();
       cancelHealthAgentLaunch();
       untrack(() => {
+        fixMenuOpen = false;
         agentNotice = null;
         scanned.path = "";
         secretsReport = null;
@@ -1062,6 +1082,7 @@
     dependabotInflight?.cancel();
     cancelHealthAgentLaunch();
     untrack(() => {
+      fixMenuOpen = false;
       agentNotice = null;
       expandedLists = { ...COLLAPSED_LISTS };
     });
@@ -1249,6 +1270,7 @@
   <!-- Rendered by both the load-error branch and the report branch: a failed
        local scan says nothing about GitHub alerts that were fetched fine. -->
   {#snippet githubSections()}
+    {@render githubFreshness()}
     <GithubAlertsSection
       id="dependabot"
       report={dependabot}
@@ -1320,31 +1342,83 @@
     {#snippet actions()}
       <button
         type="button"
-        aria-describedby="dependabot-permission-note"
-        onclick={() => scanDependabot(undefined, { force: true })}
-        disabled={checkingGithub}
-        class="gp-btn" data-size="md"
-        title="Use the GitHub CLI, its credentials, and the network to check Dependabot and code scanning alerts"
+        onclick={() => scan()}
+        disabled={loading}
+        class="gp-btn"
+        data-size="md"
+        title="Rescan local vulnerabilities, updates, and code health"
       >
-        <ShieldAlert size={13} class={checkingGithub ? "animate-pulse" : ""} />
-        {checkingGithub ? "Checking GitHub…" : "Check GitHub alerts"}
+        <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
+        Scan local
       </button>
       {#if report}
         <button
           type="button"
           onclick={copyReport}
-          class="gp-btn"
-          title="Copy the full health report as text"
+          class="gp-icon-btn"
+          data-size="md"
+          aria-label="Copy report"
+          title={copied ? "Copied" : "Copy the full health report as text"}
         >
-          <Clipboard size={13} />
-          {copied ? "Copied" : "Copy report"}
+          {#if copied}
+            <Check size={14} class="text-ok" aria-hidden="true" />
+          {:else}
+            <Clipboard size={14} aria-hidden="true" />
+          {/if}
         </button>
+        {#if copied}<span role="status" class="sr-only">Health report copied</span>{/if}
+      {/if}
+      <div class="relative" data-health-fix-popover>
         <button
           type="button"
-          onclick={fixWithManvi}
-          disabled={fixing}
+          bind:this={fixTriggerEl}
           class="gp-btn"
           data-variant="primary"
+          data-size="md"
+          data-health-fix-trigger
+          aria-haspopup="true"
+          aria-expanded={fixMenuOpen}
+          aria-controls="health-fix-popover"
+          disabled={!$repoStore.currentPath}
+          onclick={() => (fixMenuOpen = !fixMenuOpen)}
+          title="Generate a Manvi remediation plan or send a health task to a coding agent"
+        >
+          {#if fixing}
+            <LoaderCircle size={13} class="animate-spin" />
+          {:else}
+            <Sparkles size={13} />
+          {/if}
+          Fix
+          <ChevronDown size={12} aria-hidden="true" />
+        </button>
+      </div>
+    {/snippet}
+  </PageHeader>
+
+  {#if fixMenuOpen && $repoStore.currentPath}
+    <div
+      id="health-fix-popover"
+      use:portal={"body"}
+      use:popover={fixPopoverOptions}
+      out:popoverExit
+      data-health-fix-popover
+      data-health-fix-popover-panel
+      data-width-cap="anchored popover clamped to the viewport"
+      class="fixed gp-menu gp-pop p-3 w-96 max-w-[calc(100vw-16px)] max-h-[calc(100vh-80px)] overflow-y-auto flex flex-col gap-2.5 text-meta font-sans"
+      style="z-index: {LAYERS.MENU}"
+      role="dialog"
+      aria-label="Fix repository health"
+    >
+      <div class="space-y-1.5">
+        <button
+          type="button"
+          onclick={() => {
+            fixMenuOpen = false;
+            void fixWithManvi();
+          }}
+          disabled={!report || fixing}
+          class="gp-btn w-full justify-start"
+          data-size="md"
           title={aiReady
             ? `Ask ${aiTarget} for a remediation plan`
             : $aiReadiness.target === "cloud" ? $aiReadiness.reason : "Needs a local model server. See Settings → Agents → Local model servers. The exact error is reported if none is running."}
@@ -1354,149 +1428,155 @@
             Planning…
           {:else}
             <Sparkles size={13} />
-            Fix with Manvi
+            Generate Manvi plan
           {/if}
         </button>
-      {/if}
-      <button
-        type="button"
-        onclick={() => scan()}
-        disabled={loading}
-        class="gp-btn" data-size="md"
-        title="Rescan local vulnerabilities, updates, and code health"
-      >
-        <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
-        Scan local
-      </button>
-    {/snippet}
-  </PageHeader>
+        <p class="px-0.5 text-micro text-textMuted">
+          Creates an interactive step-by-step plan from the current health report.
+        </p>
+      </div>
 
-  <!-- A row of its own, allowed to wrap: the header above is checked for
-       clipping at 1280px and has no room for two selects and three buttons.
-       No `<details>` and no `overflow-auto` here — the health harness finds
-       the permission disclosure and the scroller by position. -->
-  {#if $repoStore.currentPath}
-    <div
-      role="group"
-      aria-label="Send a health task to a coding agent"
-      class="px-4 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 shrink-0 text-meta"
-    >
-      <Terminal size={13} class="shrink-0 text-textMuted" />
-      <span class="shrink-0 text-textMuted">Agent</span>
-      <select aria-label="Health coding agent" bind:value={agentLauncher} class="gp-select max-w-40" data-width-cap="a single select, sized to its option labels">
-        {#each PROMPT_LAUNCHERS as kind (kind)}<option value={kind}>{PROVIDER_LABELS[kind]}</option>{/each}
-      </select>
-      <select aria-label="Health agent task" bind:value={agentAction} class="gp-select max-w-44" data-width-cap="a single select, sized to its option labels">
-        {#each HEALTH_AGENT_ACTIONS as action (action.id)}<option value={action.id}>{action.label}</option>{/each}
-      </select>
-      <button
-        type="button"
-        class="gp-btn"
-        data-variant="primary"
-        data-size="sm"
-        bind:this={agentRunButton}
-        aria-label={`Run ${agentActionLabel} in ${PROVIDER_LABELS[agentLauncher]}`}
-        title="Runs in Waylode’s terminal with this repository as the working directory"
-        disabled={!agentPrompt || agentLaunching}
-        onclick={() => void runHealthAgent()}
+      <div class="gp-menu-sep" role="separator"></div>
+
+      <div
+        role="group"
+        aria-label="Send a health task to a coding agent"
+        class="space-y-2"
       >
-        {#if agentLaunching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if}
-        Run
-      </button>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        title="Copy the prompt for an agent session you already have open"
-        aria-label={agentCopied ? "Health agent prompt copied" : "Copy health agent prompt"}
-        disabled={!agentPrompt}
-        onclick={() => void copyHealthAgentPrompt()}
-      >
-        {#if agentCopied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
-        {agentCopied ? "Copied" : "Copy prompt"}
-      </button>
-      <button
-        type="button"
-        class="gp-btn ml-auto shrink-0"
-        data-size="sm"
-        aria-expanded={agentPreviewOpen}
-        aria-controls="health-agent-prompt-preview"
-        onclick={() => (agentPreviewOpen = !agentPreviewOpen)}
-      >
-        Preview prompt
-      </button>
-      {#if agentPreviewOpen}
-        <div id="health-agent-prompt-preview" class="w-full space-y-1.5">
-          <p class="text-textMuted">
-            {#if agentAction === "deps"}
-              {report ? "Attaches the health report shown below." : "No health report is loaded yet; the prompt tells the agent to audit before changing anything."}
-            {:else if agentAction === "secrets"}
-              {secretsReport ? "Attaches the secrets scan shown below: rule, path, line and location, never a value." : "No secrets scan is loaded yet; the prompt tells the agent to scan before changing anything."}
-            {:else}
-              Health attaches no snapshot for this task; the prompt tells the agent to measure first.
-            {/if}
-          </p>
-          <textarea
-            aria-label="Health agent prompt"
-            readonly
-            value={agentPrompt}
-            spellcheck={false}
-            class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"
-          ></textarea>
+        <div class="flex items-center gap-1.5 text-textMuted font-medium">
+          <Terminal size={13} class="shrink-0" aria-hidden="true" />
+          <span>Coding agent</span>
         </div>
-      {/if}
-      {#if agentLaunching}<p role="status" class="w-full text-textMuted">Opening agent terminal…</p>{/if}
-      {#if agentCopied}<p role="status" class="sr-only">Health agent prompt copied</p>{/if}
-      {#if agentError}
-        <div role="alert" class="gp-notice w-full" data-tone="danger">
-          <div class="min-w-0 flex-1">{agentError}</div>
+        <div class="grid grid-cols-2 gap-2">
+          <select aria-label="Health coding agent" bind:value={agentLauncher} class="gp-select w-full min-w-0">
+            {#each PROMPT_LAUNCHERS as kind (kind)}<option value={kind}>{PROVIDER_LABELS[kind]}</option>{/each}
+          </select>
+          <select aria-label="Health agent task" bind:value={agentAction} class="gp-select w-full min-w-0">
+            {#each HEALTH_AGENT_ACTIONS as action (action.id)}<option value={action.id}>{action.label}</option>{/each}
+          </select>
         </div>
-      {/if}
-      {#if agentNotice}<p role="status" class="w-full text-textMuted">{agentNotice}</p>{/if}
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            bind:this={agentRunButton}
+            aria-label={`Run ${agentActionLabel} in ${PROVIDER_LABELS[agentLauncher]}`}
+            title="Runs in Waylode’s terminal with this repository as the working directory"
+            disabled={!agentPrompt || agentLaunching}
+            onclick={() => void runHealthAgent()}
+          >
+            {#if agentLaunching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if}
+            Run
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            title="Copy the prompt for an agent session you already have open"
+            aria-label={agentCopied ? "Health agent prompt copied" : "Copy health agent prompt"}
+            disabled={!agentPrompt}
+            onclick={() => void copyHealthAgentPrompt()}
+          >
+            {#if agentCopied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
+            {agentCopied ? "Copied" : "Copy prompt"}
+          </button>
+          <button
+            type="button"
+            class="gp-btn ml-auto shrink-0"
+            data-size="sm"
+            aria-expanded={agentPreviewOpen}
+            aria-controls="health-agent-prompt-preview"
+            onclick={() => (agentPreviewOpen = !agentPreviewOpen)}
+          >
+            Preview prompt
+          </button>
+        </div>
+        {#if agentPreviewOpen}
+          <div id="health-agent-prompt-preview" class="w-full space-y-1.5">
+            <p class="text-textMuted">
+              {#if agentAction === "deps"}
+                {report ? "Attaches the health report shown below." : "No health report is loaded yet; the prompt tells the agent to audit before changing anything."}
+              {:else if agentAction === "secrets"}
+                {secretsReport ? "Attaches the secrets scan shown below: rule, path, line and location, never a value." : "No secrets scan is loaded yet; the prompt tells the agent to scan before changing anything."}
+              {:else}
+                Health attaches no snapshot for this task; the prompt tells the agent to measure first.
+              {/if}
+            </p>
+            <textarea
+              aria-label="Health agent prompt"
+              readonly
+              value={agentPrompt}
+              spellcheck={false}
+              class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"
+            ></textarea>
+          </div>
+        {/if}
+        {#if agentLaunching}<p role="status" class="w-full text-textMuted">Opening agent terminal…</p>{/if}
+        {#if agentCopied}<p role="status" class="sr-only">Health agent prompt copied</p>{/if}
+        {#if agentError}
+          <div role="alert" class="gp-notice w-full" data-tone="danger">
+            <div class="min-w-0 flex-1">{agentError}</div>
+          </div>
+        {/if}
+        {#if agentNotice}<p role="status" class="w-full text-textMuted">{agentNotice}</p>{/if}
+      </div>
     </div>
   {/if}
 
-  <!-- Four lines of prose about GitHub CLI permissions used to be pinned at
-       the top of this scroll in every state, above every finding, forever.
-       It is the button's explanation, not the page's, so it is the button's
-       `aria-describedby` target and a one-line disclosure: the freshness —
-       the part a reader actually re-reads — stays on the visible summary
-       line, and the permission text is one click away rather than four
-       lines of column height on every visit.
-
-       With a report loaded it sits beneath the verdict, so the first thing in
-       the scroll answers "is this repository OK?"; before one exists (loading,
-       a failed scan) there is no verdict to put first and it leads. -->
+  <!-- Compact GitHub alerts strip combining the freshness/permission disclosure
+       with the Check GitHub alerts trigger. Rendered directly above the
+       GitHub Dependabot and Code Scanning sections whenever they appear, and
+       once in loading/empty states so the permission note and refresh control
+       stay reachable without duplicating #dependabot-permission-note. -->
   {#snippet githubFreshness()}
-    <details
-      data-health-github-freshness
-      class="rounded-xl border border-edge bg-surface px-3 py-1.5 text-meta text-textMuted"
+    <div
+      data-health-github-strip
+      class="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-edge bg-surface px-3 py-1.5 text-meta text-textMuted"
     >
-      <!-- `role="status"` belongs on the text, not on the `<summary>`: a
-           summary is an interactive disclosure control and cannot also be a
-           live region. The freshness is what re-announces after a check. -->
-      <summary class="cursor-pointer select-none">
-        <span role="status">
-          {#if displayedGithubFreshness}
-            GitHub alerts · last checked
-            <time datetime={displayedGithubFreshness.iso}>{displayedGithubFreshness.label}</time>
-            · may be cached
-          {:else}
-            GitHub alerts · no result loaded for this repository
-          {/if}
-        </span>
-      </summary>
-      <p id="dependabot-permission-note" class="pt-2 leading-relaxed">
-        GitHub alerts are checked when Waylode starts and when this repository
-        opens, unless turned off in Settings → Analysis. The check uses the GitHub CLI,
-        its credentials, and the network to fetch Dependabot and code scanning alerts.
-        Critical and high findings raise a warning.
-      </p>
-    </details>
+      <details
+        data-health-github-freshness
+        class="min-w-0 flex-1 py-0.5"
+      >
+        <!-- `role="status"` belongs on the text, not on the `<summary>`: a
+             summary is an interactive disclosure control and cannot also be a
+             live region. The freshness is what re-announces after a check. -->
+        <summary class="cursor-pointer select-none">
+          <span role="status">
+            {#if displayedGithubFreshness}
+              GitHub alerts · last checked
+              <time datetime={displayedGithubFreshness.iso}>{displayedGithubFreshness.label}</time>
+              · may be cached
+            {:else}
+              GitHub alerts · no result loaded for this repository
+            {/if}
+          </span>
+        </summary>
+        <p id="dependabot-permission-note" class="pt-2 leading-relaxed">
+          GitHub alerts are checked when Waylode starts and when this repository
+          opens, unless turned off in Settings → Analysis. The check uses the GitHub CLI,
+          its credentials, and the network to fetch Dependabot and code scanning alerts.
+          Critical and high findings raise a warning.
+        </p>
+      </details>
+      <button
+        type="button"
+        aria-describedby="dependabot-permission-note"
+        onclick={() => scanDependabot(undefined, { force: true })}
+        disabled={checkingGithub}
+        class="gp-btn shrink-0"
+        data-size="sm"
+        title="Use the GitHub CLI, its credentials, and the network to check Dependabot and code scanning alerts"
+      >
+        <ShieldAlert size={13} class={checkingGithub ? "animate-pulse" : ""} />
+        {checkingGithub ? "Checking GitHub…" : "Check GitHub alerts"}
+      </button>
+    </div>
   {/snippet}
 
   <PageBody>
-    {#if !shownReport}
+    {#if !shownReport && !errorMsg}
       {@render githubFreshness()}
     {/if}
     <!-- Non-fatal action failures render ahead of the state chain so they stay
@@ -1530,7 +1610,6 @@
           <HealthSummaryCard {summary} rendered={renderedSections} />
         </HealthSection>
       {/if}
-      {@render githubFreshness()}
 
       {#if planError}
         <div role="alert" class="gp-notice" data-tone="danger">
@@ -1666,20 +1745,9 @@
                 <div class="whitespace-pre-wrap leading-relaxed text-textSecondary">{plan.text}</div>
               {/if}
 
-              <div class="pt-2 flex items-center justify-between gap-2 text-textMuted text-meta">
-                <p>Review each remediation step. Run commands individually or execute all sequentially.</p>
-                <button
-                  type="button"
-                  onclick={() => void scan()}
-                  disabled={loading}
-                  class="gp-btn shrink-0"
-                  data-size="sm"
-                  title="Rescan repository health"
-                >
-                  <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
-                  <span>Rescan health</span>
-                </button>
-              </div>
+              <p class="pt-2 text-textMuted text-meta">
+                Review each remediation step. Run commands individually or execute all sequentially.
+              </p>
             {/if}
           </div>
         </HealthSection>
