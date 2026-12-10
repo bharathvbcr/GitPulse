@@ -1168,6 +1168,171 @@ tool_args! {
 }
 
 tool_args! {
+    struct BrowserSessionListArgs {
+        repo_path: String = repo_spec(),
+        caller_session_id: Option<String> = Spec::bytes(
+            "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted",
+            1,
+            64,
+        ),
+        caller_token: Option<String> = Spec::bytes(
+            "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted",
+            1,
+            128,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserSessionInspectArgs {
+        repo_path: String = repo_spec(),
+        session_id: String = Spec::bytes(
+            "Browser session id returned by waylode_browser_open",
+            1,
+            64,
+        ),
+        selector: Option<String> = Spec::bytes(
+            "Optional CSS selector of the element to inspect",
+            1,
+            512,
+        ),
+        query: Option<String> = Spec::bytes(
+            "Optional text or selector search query",
+            1,
+            256,
+        ),
+        x: Option<u32> = Spec::int(
+            "Optional CSS pixel X coordinate inside the viewport for hit-testing",
+            0,
+            10_000,
+        ),
+        y: Option<u32> = Spec::int(
+            "Optional CSS pixel Y coordinate inside the viewport for hit-testing",
+            0,
+            10_000,
+        ),
+        stack_index: Option<u32> = Spec::int(
+            "Optional hit-test layer stack index (0..=32)",
+            0,
+            32,
+        ),
+        ancestor_depth: Option<u32> = Spec::int(
+            "Optional ancestor walk depth (0..=32)",
+            0,
+            32,
+        ),
+        caller_session_id: Option<String> = Spec::bytes(
+            "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted",
+            1,
+            64,
+        ),
+        caller_token: Option<String> = Spec::bytes(
+            "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted",
+            1,
+            128,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserSessionSnapshotArgs {
+        repo_path: String = repo_spec(),
+        session_id: String = Spec::bytes(
+            "Browser session id returned by waylode_browser_open",
+            1,
+            64,
+        ),
+        caller_session_id: Option<String> = Spec::bytes(
+            "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted",
+            1,
+            64,
+        ),
+        caller_token: Option<String> = Spec::bytes(
+            "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted",
+            1,
+            128,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserPatchArgs {
+        repo_path: String = repo_spec(),
+        session_id: String = Spec::bytes(
+            "Browser session id returned by waylode_browser_open",
+            1,
+            64,
+        ),
+        selector: String = Spec::bytes(
+            "CSS selector of the target element to patch",
+            1,
+            512,
+        ),
+        styles: Option<Vec<String>> = Spec::bytes_array(
+            "Declarative CSS declarations formatted as 'property: value' (no remote url(), expression(), or @import)",
+            crate::browser::patch::MAX_PATCH_STYLES,
+            320,
+        ),
+        add_classes: Option<Vec<String>> = Spec::bytes_array(
+            "CSS class tokens to add to the element",
+            crate::browser::patch::MAX_PATCH_CLASSES,
+            crate::browser::patch::MAX_CLASS_LEN,
+        ),
+        remove_classes: Option<Vec<String>> = Spec::bytes_array(
+            "CSS class tokens to remove from the element",
+            crate::browser::patch::MAX_PATCH_CLASSES,
+            crate::browser::patch::MAX_CLASS_LEN,
+        ),
+        text: Option<String> = Spec::bytes(
+            "Plain-text replacement for the element's text content (HTML is escaped, never executed)",
+            0,
+            crate::browser::patch::MAX_PATCH_TEXT_BYTES,
+        ),
+        set_attributes: Option<Vec<String>> = Spec::bytes_array(
+            "Safe allowlisted HTML attributes formatted as 'name=value' (aria-*, data-*, role, title, alt, placeholder, loopback href/src; no on* or style)",
+            crate::browser::patch::MAX_PATCH_ATTRS,
+            580,
+        ),
+        remove_attributes: Option<Vec<String>> = Spec::bytes_array(
+            "Safe allowlisted HTML attribute names to remove",
+            crate::browser::patch::MAX_PATCH_ATTRS,
+            crate::browser::patch::MAX_ATTR_NAME_LEN,
+        ),
+        caller_session_id: Option<String> = Spec::bytes(
+            "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted",
+            1,
+            64,
+        ),
+        caller_token: Option<String> = Spec::bytes(
+            "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted",
+            1,
+            128,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserCloseArgs {
+        repo_path: String = repo_spec(),
+        session_id: String = Spec::bytes(
+            "Browser session id returned by waylode_browser_open",
+            1,
+            64,
+        ),
+        caller_session_id: Option<String> = Spec::bytes(
+            "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted",
+            1,
+            64,
+        ),
+        caller_token: Option<String> = Spec::bytes(
+            "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted",
+            1,
+            128,
+        ),
+    }
+}
+
+tool_args! {
     struct TerminalSpawnArgs {
         repo_path: String = repo_spec(),
         launcher: Option<String> = Spec::one_of(
@@ -3954,7 +4119,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_browser_open",
             "Open a browser session on a local dev server",
-            "Ask the running GitPulse (macOS) to open a Browser session on a loopback URL (localhost, 127.0.0.0/8, [::1]) in this repository's terminal dock, for the person to see the page; a session already on that URL is brought forward instead of opened again. GitPulse and the repository come to the front. Opens only: it cannot read, drive or close the page. Refused when GitPulse is not running, the repository is not trusted, or the URL is not loopback",
+            "Open a loopback URL (localhost, 127.0.0.0/8, [::1]) in a worktree-scoped browser session. Routes to the running macOS Waylode desktop window when available, or falls back headlessly to waylode-browserd over the profile Unix socket with isolated CDP contexts. Enforces repository trust and strict loopback-only navigation",
             BrowserOpenArgs::properties(),
             &BrowserOpenArgs::required(),
             json!({
@@ -3963,7 +4128,12 @@ fn build_tools() -> Vec<Value> {
                     "ok": { "type": "boolean" },
                     "requested": { "type": "boolean" },
                     "repo_path": { "type": "string" },
-                    "url": { "type": "string" }
+                    "url": { "type": "string" },
+                    "backend": { "type": "string" },
+                    "session_id": { "type": ["string", "null"] },
+                    "title": { "type": ["string", "null"] },
+                    "viewport_width": { "type": ["integer", "null"], "minimum": 1 },
+                    "viewport_height": { "type": ["integer", "null"], "minimum": 1 }
                 },
                 "required": ["ok", "requested", "repo_path", "url"]
             }),
@@ -4086,6 +4256,139 @@ fn build_tools() -> Vec<Value> {
                 },
                 "required": ["ok", "repo_path", "pane_id", "path"]
             }),
+        ),
+        tool(
+            "waylode_browser_session_list",
+            "List active headless browser sessions for this worktree",
+            "List active worktree-scoped headless browser sessions (session_id from waylode_browser_open when it answered with backend daemon) owned by this caller in waylode-browserd. Desktop panes are listed by waylode_browser_list. Enforces repository trust and session-ownership isolation",
+            BrowserSessionListArgs::properties(),
+            &BrowserSessionListArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "count": { "type": "integer", "minimum": 0 },
+                    "sessions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "session_id": { "type": "string" },
+                                "repo_path": { "type": "string" },
+                                "url": { "type": "string" },
+                                "title": { "type": "string" },
+                                "viewport_width": { "type": "integer", "minimum": 1 },
+                                "viewport_height": { "type": "integer", "minimum": 1 },
+                                "created_at_ms": { "type": "integer", "minimum": 0 }
+                            },
+                            "required": [
+                                "session_id", "repo_path", "url", "title",
+                                "viewport_width", "viewport_height", "created_at_ms"
+                            ]
+                        }
+                    }
+                },
+                "required": ["ok", "repo_path", "count", "sessions"]
+            }),
+        ),
+        tool(
+            "waylode_browser_session_inspect",
+            "Inspect a DOM element in a headless browser session",
+            "Inspect an element in a headless waylode-browserd session (session_id) by CSS selector, viewport coordinates (x, y), or search query via structured CDP DOM, CSS, and Accessibility queries in waylode-browserd. Returns redacted canonical BrowserElementPick metadata (never executes arbitrary JS)",
+            BrowserSessionInspectArgs::properties(),
+            &BrowserSessionInspectArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "session_id": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "pick": {
+                        "type": "object",
+                        "properties": {
+                            "selector": { "type": "string" },
+                            "short_selector": { "type": "string" },
+                            "tag": { "type": "string" },
+                            "id": { "type": "string" },
+                            "classes": { "type": "array", "items": { "type": "string" } },
+                            "test_id": { "type": "string" },
+                            "role": { "type": "string" },
+                            "accessible_name": { "type": "string" },
+                            "text": { "type": "string" },
+                            "url": { "type": "string" },
+                            "html_snippet": { "type": "string" }
+                        },
+                        "required": ["selector", "tag", "classes", "text", "url"]
+                    }
+                },
+                "required": ["ok", "session_id", "repo_path", "pick"]
+            }),
+        ),
+        tool(
+            "waylode_browser_session_snapshot",
+            "Capture a 0600 PNG viewport screenshot of a browser session",
+            "Capture a PNG screenshot of an owned headless waylode-browserd session (session_id) via CDP Page.captureScreenshot and write it to an owner-only 0600 scratch file",
+            BrowserSessionSnapshotArgs::properties(),
+            &BrowserSessionSnapshotArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "session_id": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "url": { "type": "string" },
+                    "path": { "type": "string" },
+                    "bytes": { "type": "integer", "minimum": 1 },
+                    "viewport_width": { "type": "integer", "minimum": 1 },
+                    "viewport_height": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["ok", "session_id", "repo_path", "url", "path", "bytes", "viewport_width", "viewport_height"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_browser_patch",
+            "Apply declarative CSS, class, text, and safe attribute patches to a DOM element",
+            "Declaratively patch inline CSS styles, CSS classes, plain-text content, and safe allowlisted HTML attributes on an element in an owned loopback browser session via CDP DOM commands. Refuses arbitrary JS, event handlers (on*), remote URLs, and unsafe attributes",
+            BrowserPatchArgs::properties(),
+            &BrowserPatchArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "session_id": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "applied_count": { "type": "integer", "minimum": 0 },
+                    "styles_updated": { "type": "integer", "minimum": 0 },
+                    "classes_updated": { "type": "boolean" },
+                    "text_updated": { "type": "boolean" },
+                    "attributes_updated": { "type": "integer", "minimum": 0 }
+                },
+                "required": [
+                    "ok", "session_id", "repo_path", "selector", "applied_count",
+                    "styles_updated", "classes_updated", "text_updated", "attributes_updated"
+                ]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_browser_close",
+            "Close an owned headless browser session",
+            "Close and dispose an owned isolated browser context in waylode-browserd for this worktree",
+            BrowserCloseArgs::properties(),
+            &BrowserCloseArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "closed": { "type": "boolean" },
+                    "session_id": { "type": "string" },
+                    "repo_path": { "type": "string" }
+                },
+                "required": ["ok", "closed", "session_id", "repo_path"]
+            }),
+            true,
         ),
         open_world(mutating_tool(
             "waylode_terminal_spawn",
@@ -5631,7 +5934,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (87 canonical tools by default: 75 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Use `devmap_*` for code-graph queries (search, impact, dependencies, trace, dead symbols, neighbors, explore, affected tests, clones, preview, status, ask_evidence) and `waylode_codeintel_suspects` / `waylode_codeintel_blast` for Git-integrated analysis. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_forge_snapshot, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_browser_list, waylode_browser_inspect, waylode_browser_snapshot, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_list_refs, waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_cache_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (92 canonical tools by default: 80 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Use `devmap_*` for code-graph queries (search, impact, dependencies, trace, dead symbols, neighbors, explore, affected tests, clones, preview, status, ask_evidence) and `waylode_codeintel_suspects` / `waylode_codeintel_blast` for Git-integrated analysis. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_forge_snapshot, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_browser_list, waylode_browser_inspect, waylode_browser_snapshot, waylode_browser_session_list, waylode_browser_session_inspect, waylode_browser_session_snapshot, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_list_refs, waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_cache_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_browser_patch, waylode_browser_close, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -6031,6 +6334,26 @@ fn resolve_orchestrate_context_by(
             crate::alerts::bridge::SESSION_ENV
         )),
     }
+}
+
+fn resolve_browser_context(
+    repo_path: &str,
+    caller_session_id: Option<String>,
+    caller_token: Option<String>,
+) -> Result<(String, String), String> {
+    let (repo, sid, tok, external) =
+        resolve_orchestrate_context(repo_path, caller_session_id, caller_token)?;
+    let owner_key = match (sid, tok, external) {
+        (Some(sid), Some(tok), _) => {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(tok.as_bytes());
+            let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+            format!("term:{sid}:{hex}")
+        }
+        (_, _, Some(ext)) => ext,
+        _ => format!("mcp-{}", std::process::id()),
+    };
+    Ok((repo, owner_key))
 }
 
 fn ask_app_to_orchestrate(
@@ -7210,29 +7533,143 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_browser_open" => {
             let a: BrowserOpenArgs = parse(name, arguments)?;
             // Trust first, as every repository-scoped tool does: an untrusted
-            // repository is refused as untrusted on every platform, never
-            // answered with what this platform lacks.
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+            // repository is refused as untrusted on every platform before
+            // contacting the desktop owner or spawning any browser context.
+            let (repo, owner_key) = resolve_browser_context(&a.repo_path, None, None)?;
+            // Both routes (desktop pane and waylode-browserd session) bind to a
+            // registered non-bare worktree with a non-symlink git dir.
+            let auth = crate::repository_trust::authorize_registered_worktree(&repo)
                 .map_err(CommandError::into_message)?;
-            if !crate::browser::SUPPORTED {
-                return Err(crate::browser::UNSUPPORTED.to_string());
-            }
-            let root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
-                .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
-            let auth =
-                crate::repository_trust::authorize_registered_worktree(&root.to_string_lossy())
-                    .map_err(CommandError::into_message)?;
             let repo = auth.worktree_root.to_string_lossy().into_owned();
             let url = crate::browser::policy::check_loopback(a.url.trim())?.to_string();
             let profile = crate::browser::profile_dir()
-                .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
-            crate::browser::ask_app_to_browse(&profile, &repo, &url)?;
-            Ok(json!({
-                "ok": true,
-                "requested": true,
-                "repo_path": repo,
-                "url": url
-            }))
+                .ok_or("Waylode's profile directory is unknown (no HOME)")?;
+            // On macOS, route to the running desktop owner when available so
+            // the developer sees the pane in the GUI; otherwise fall back
+            // headlessly to `waylode-browserd` on all Unix hosts.
+            #[cfg(target_os = "macos")]
+            if crate::desktop::instance::reach_owner(&profile, std::time::Duration::from_secs(2))
+                .is_some()
+            {
+                crate::browser::ask_app_to_browse(&profile, &repo, &url)?;
+                return Ok(json!({
+                    "ok": true,
+                    "requested": true,
+                    "backend": "desktop",
+                    "repo_path": repo,
+                    "url": url,
+                    "session_id": Value::Null,
+                    "title": Value::Null,
+                    "viewport_width": Value::Null,
+                    "viewport_height": Value::Null
+                }));
+            }
+            crate::browser::daemon::client::request(
+                &profile,
+                &crate::browser::daemon::proto::DaemonRequest::Open {
+                    repo_path: repo,
+                    owner_key,
+                    url,
+                    viewport_width: None,
+                    viewport_height: None,
+                },
+            )
+        }
+        "waylode_browser_session_list" => {
+            let a: BrowserSessionListArgs = parse(name, arguments)?;
+            let (repo, owner_key) =
+                resolve_browser_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            let profile = crate::browser::profile_dir()
+                .ok_or("Waylode's profile directory is unknown (no HOME)")?;
+            crate::browser::daemon::client::request(
+                &profile,
+                &crate::browser::daemon::proto::DaemonRequest::List {
+                    repo_path: repo,
+                    owner_key,
+                },
+            )
+        }
+        "waylode_browser_session_inspect" => {
+            let a: BrowserSessionInspectArgs = parse(name, arguments)?;
+            let (repo, owner_key) =
+                resolve_browser_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            crate::browser::validate_id(&a.session_id)?;
+            let profile = crate::browser::profile_dir()
+                .ok_or("Waylode's profile directory is unknown (no HOME)")?;
+            crate::browser::daemon::client::request(
+                &profile,
+                &crate::browser::daemon::proto::DaemonRequest::Inspect {
+                    repo_path: repo,
+                    owner_key,
+                    session_id: a.session_id,
+                    params: crate::browser::daemon::proto::InspectParams {
+                        selector: a.selector,
+                        query: a.query,
+                        x: a.x.map(f64::from),
+                        y: a.y.map(f64::from),
+                        stack_index: a.stack_index.unwrap_or(0),
+                        ancestor_depth: a.ancestor_depth.unwrap_or(0),
+                    },
+                },
+            )
+        }
+        "waylode_browser_session_snapshot" => {
+            let a: BrowserSessionSnapshotArgs = parse(name, arguments)?;
+            let (repo, owner_key) =
+                resolve_browser_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            crate::browser::validate_id(&a.session_id)?;
+            let profile = crate::browser::profile_dir()
+                .ok_or("Waylode's profile directory is unknown (no HOME)")?;
+            crate::browser::daemon::client::request(
+                &profile,
+                &crate::browser::daemon::proto::DaemonRequest::Snapshot {
+                    repo_path: repo,
+                    owner_key,
+                    session_id: a.session_id,
+                },
+            )
+        }
+        "waylode_browser_patch" => {
+            let a: BrowserPatchArgs = parse(name, arguments)?;
+            let (repo, owner_key) =
+                resolve_browser_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            crate::browser::validate_id(&a.session_id)?;
+            let ops = crate::browser::patch::build_patch_ops(
+                a.styles.as_deref(),
+                a.add_classes.as_deref(),
+                a.remove_classes.as_deref(),
+                a.text.as_deref(),
+                a.set_attributes.as_deref(),
+                a.remove_attributes.as_deref(),
+            )?;
+            let profile = crate::browser::profile_dir()
+                .ok_or("Waylode's profile directory is unknown (no HOME)")?;
+            crate::browser::daemon::client::request(
+                &profile,
+                &crate::browser::daemon::proto::DaemonRequest::Patch {
+                    repo_path: repo,
+                    owner_key,
+                    session_id: a.session_id,
+                    selector: a.selector,
+                    ops,
+                },
+            )
+        }
+        "waylode_browser_close" => {
+            let a: BrowserCloseArgs = parse(name, arguments)?;
+            let (repo, owner_key) =
+                resolve_browser_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            crate::browser::validate_id(&a.session_id)?;
+            let profile = crate::browser::profile_dir()
+                .ok_or("Waylode's profile directory is unknown (no HOME)")?;
+            crate::browser::daemon::client::request(
+                &profile,
+                &crate::browser::daemon::proto::DaemonRequest::Close {
+                    repo_path: repo,
+                    owner_key,
+                    session_id: a.session_id,
+                },
+            )
         }
         "waylode_browser_list" => {
             let a: BrowserListArgs = parse(name, arguments)?;
@@ -10573,6 +11010,8 @@ mod tests {
                             | "waylode_worktree_release"
                             | "waylode_worktree_send_message"
                             | "waylode_browser_open"
+                            | "waylode_browser_patch"
+                            | "waylode_browser_close"
                             | "waylode_terminal_spawn"
                             | "waylode_terminal_exec"
                             | "waylode_terminal_open_file"
@@ -11429,6 +11868,18 @@ mod tests {
             "one scratch PNG path receipt, no list",
         ),
         (
+            "waylode_browser_session_snapshot",
+            "one screenshot file receipt, no list",
+        ),
+        (
+            "waylode_browser_patch",
+            "one declarative patch receipt, no list",
+        ),
+        (
+            "waylode_browser_close",
+            "one session close receipt, no list",
+        ),
+        (
             "waylode_terminal_spawn",
             "one child session spawn receipt, no list",
         ),
@@ -11521,12 +11972,8 @@ mod tests {
     /// validate. On macOS they are validated like any other; off it the test
     /// calls each with arguments that parse and a trusted repository, and checks
     /// it refuses for want of the platform and for nothing else.
-    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 14] {
+    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 13] {
         [
-            (
-                "waylode_browser_open",
-                json!({ "repo_path": repo, "url": "http://localhost:5173/" }),
-            ),
             ("waylode_browser_list", json!({ "repo_path": repo })),
             (
                 "waylode_browser_inspect",
@@ -12037,6 +12484,87 @@ mod tests {
             }),
             &mut validated,
         );
+        // Exercise the 6 waylode-browserd tools (`waylode_browser_open`, `_session_list`, `_session_inspect`, `_session_snapshot`, `_patch`, `_close`) against an in-process
+        // `waylode-browserd` (MockBackend) on a hermetic profile Unix socket
+        // so both read-only and mutating browser tools are schema-validated
+        // and budget-probed on Linux and macOS without a desktop GUI.
+        #[cfg(unix)]
+        {
+            let brw_profile = tempfile::Builder::new()
+                .prefix("wbd")
+                .tempdir()
+                .expect("a browser daemon profile directory");
+            crate::browser::TEST_PROFILE
+                .with(|slot| *slot.borrow_mut() = Some(brw_profile.path().to_path_buf()));
+            let brw_cfg = crate::browser::daemon::server::ServeConfig::with_dir(
+                brw_profile.path().to_path_buf(),
+            );
+            let brw_server = crate::browser::daemon::server::start_in_process(
+                brw_cfg,
+                std::sync::Arc::new(crate::browser::daemon::cdp::MockBackend::default()),
+            )
+            .expect("start in-process browser daemon");
+
+            let opened = call_writer(
+                "waylode_browser_open",
+                json!({ "repo_path": wt_repo, "url": "http://127.0.0.1:5173/app" }),
+                &mut validated,
+            );
+            let sid = opened
+                .as_ref()
+                .and_then(|v| v["session_id"].as_str())
+                .expect("waylode_browser_open returns session_id")
+                .to_string();
+
+            call_writer(
+                "waylode_browser_session_list",
+                json!({ "repo_path": wt_repo }),
+                &mut validated,
+            );
+            call_writer(
+                "waylode_browser_session_inspect",
+                json!({ "repo_path": wt_repo, "session_id": sid, "selector": "h1" }),
+                &mut validated,
+            );
+            if let Some(snap) = call_writer(
+                "waylode_browser_session_snapshot",
+                json!({ "repo_path": wt_repo, "session_id": sid }),
+                &mut validated,
+            ) {
+                if let Some(p) = snap["path"].as_str() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            call_writer(
+                "waylode_browser_patch",
+                json!({
+                    "repo_path": wt_repo,
+                    "session_id": sid,
+                    "selector": "h1",
+                    "styles": ["color: rgb(0, 128, 0)"],
+                    "add_classes": ["patched"],
+                    "text": "Updated",
+                    "set_attributes": ["aria-label=Updated"]
+                }),
+                &mut validated,
+            );
+            call_writer(
+                "waylode_browser_close",
+                json!({ "repo_path": wt_repo, "session_id": sid }),
+                &mut validated,
+            );
+            let remote = handle_tool_call(
+                "waylode_browser_open",
+                &json!({ "repo_path": wt_repo, "url": "https://example.com/" }),
+            );
+            assert!(
+                remote.as_ref().is_err_and(|e| e.contains("loopback")),
+                "a remote URL is refused: {remote:?}"
+            );
+            brw_server.stop();
+            crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+        }
+
         // The app `waylode_browser_open` asks is a mailbox this test claims in
         // its hermetic profile (HOME is rewritten per process, never the
         // developer's), so the tool's success result is validated too, and
@@ -15409,6 +15937,23 @@ mod tests {
                 "waylode_browser_snapshot",
                 json!({ "repo_path": repo, "pane_id": "pane-1" }),
             ),
+            ("waylode_browser_session_list", json!({ "repo_path": repo })),
+            (
+                "waylode_browser_session_inspect",
+                json!({ "repo_path": repo, "session_id": "brw-1-1" }),
+            ),
+            (
+                "waylode_browser_session_snapshot",
+                json!({ "repo_path": repo, "session_id": "brw-1-1" }),
+            ),
+            (
+                "waylode_browser_patch",
+                json!({ "repo_path": repo, "session_id": "brw-1-1", "selector": "h1", "text": "x" }),
+            ),
+            (
+                "waylode_browser_close",
+                json!({ "repo_path": repo, "session_id": "brw-1-1" }),
+            ),
             (
                 "waylode_terminal_spawn",
                 json!({ "repo_path": repo, "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
@@ -16724,6 +17269,14 @@ mod tests {
             ("waylode_browser_list", BrowserListArgs),
             ("waylode_browser_inspect", BrowserInspectArgs),
             ("waylode_browser_snapshot", BrowserSnapshotArgs),
+            ("waylode_browser_session_list", BrowserSessionListArgs),
+            ("waylode_browser_session_inspect", BrowserSessionInspectArgs),
+            (
+                "waylode_browser_session_snapshot",
+                BrowserSessionSnapshotArgs
+            ),
+            ("waylode_browser_patch", BrowserPatchArgs),
+            ("waylode_browser_close", BrowserCloseArgs),
             ("waylode_terminal_spawn", TerminalSpawnArgs),
             ("waylode_terminal_exec", TerminalExecArgs),
             ("waylode_terminal_open_file", TerminalOpenFileArgs),
@@ -16879,6 +17432,14 @@ mod tests {
                 ("waylode_browser_list", BrowserListArgs),
                 ("waylode_browser_inspect", BrowserInspectArgs),
                 ("waylode_browser_snapshot", BrowserSnapshotArgs),
+                ("waylode_browser_session_list", BrowserSessionListArgs),
+                ("waylode_browser_session_inspect", BrowserSessionInspectArgs),
+                (
+                    "waylode_browser_session_snapshot",
+                    BrowserSessionSnapshotArgs
+                ),
+                ("waylode_browser_patch", BrowserPatchArgs),
+                ("waylode_browser_close", BrowserCloseArgs),
                 ("waylode_terminal_spawn", TerminalSpawnArgs),
                 ("waylode_terminal_exec", TerminalExecArgs),
                 ("waylode_terminal_open_file", TerminalOpenFileArgs),
@@ -20096,7 +20657,7 @@ done
         let discover = discover_result(true);
         let instructions = discover["instructions"].as_str().unwrap();
         assert!(
-            instructions.contains("87 canonical tools by default: 75 waylode_* + 12 devmap_*"),
+            instructions.contains("92 canonical tools by default: 80 waylode_* + 12 devmap_*"),
             "{instructions}"
         );
         assert!(instructions.contains("waylode_list_refs"), "{instructions}");

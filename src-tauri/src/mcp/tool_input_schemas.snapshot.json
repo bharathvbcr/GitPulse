@@ -1590,6 +1590,40 @@
     "required": [],
     "type": "object"
   },
+  "waylode_browser_close": {
+    "additionalProperties": false,
+    "properties": {
+      "caller_session_id": {
+        "description": "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "caller_token": {
+        "description": "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "session_id": {
+        "description": "Browser session id returned by waylode_browser_open (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "session_id"
+    ],
+    "type": "object"
+  },
   "waylode_browser_inspect": {
     "additionalProperties": false,
     "properties": {
@@ -1706,6 +1740,228 @@
     "required": [
       "repo_path",
       "url"
+    ],
+    "type": "object"
+  },
+  "waylode_browser_patch": {
+    "additionalProperties": false,
+    "properties": {
+      "add_classes": {
+        "description": "CSS class tokens to add to the element (each item at most 64 bytes, UTF-8)",
+        "items": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "caller_session_id": {
+        "description": "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "caller_token": {
+        "description": "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "remove_attributes": {
+        "description": "Safe allowlisted HTML attribute names to remove (each item at most 64 bytes, UTF-8)",
+        "items": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxItems": 24,
+        "type": "array"
+      },
+      "remove_classes": {
+        "description": "CSS class tokens to remove from the element (each item at most 64 bytes, UTF-8)",
+        "items": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "selector": {
+        "description": "CSS selector of the target element to patch (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "session_id": {
+        "description": "Browser session id returned by waylode_browser_open (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "set_attributes": {
+        "description": "Safe allowlisted HTML attributes formatted as 'name=value' (aria-*, data-*, role, title, alt, placeholder, loopback href/src; no on* or style) (each item at most 580 bytes, UTF-8)",
+        "items": {
+          "maxLength": 580,
+          "type": "string"
+        },
+        "maxItems": 24,
+        "type": "array"
+      },
+      "styles": {
+        "description": "Declarative CSS declarations formatted as 'property: value' (no remote url(), expression(), or @import) (each item at most 320 bytes, UTF-8)",
+        "items": {
+          "maxLength": 320,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "text": {
+        "description": "Plain-text replacement for the element's text content (HTML is escaped, never executed) (at most 4096 bytes, UTF-8)",
+        "maxLength": 4096,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "session_id",
+      "selector"
+    ],
+    "type": "object"
+  },
+  "waylode_browser_session_inspect": {
+    "additionalProperties": false,
+    "properties": {
+      "ancestor_depth": {
+        "description": "Optional ancestor walk depth (0..=32)",
+        "maximum": 32,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "caller_session_id": {
+        "description": "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "caller_token": {
+        "description": "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "query": {
+        "description": "Optional text or selector search query (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "selector": {
+        "description": "Optional CSS selector of the element to inspect (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "session_id": {
+        "description": "Browser session id returned by waylode_browser_open (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "stack_index": {
+        "description": "Optional hit-test layer stack index (0..=32)",
+        "maximum": 32,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "x": {
+        "description": "Optional CSS pixel X coordinate inside the viewport for hit-testing",
+        "maximum": 10000,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "y": {
+        "description": "Optional CSS pixel Y coordinate inside the viewport for hit-testing",
+        "maximum": 10000,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "repo_path",
+      "session_id"
+    ],
+    "type": "object"
+  },
+  "waylode_browser_session_list": {
+    "additionalProperties": false,
+    "properties": {
+      "caller_session_id": {
+        "description": "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "caller_token": {
+        "description": "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_browser_session_snapshot": {
+    "additionalProperties": false,
+    "properties": {
+      "caller_session_id": {
+        "description": "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "caller_token": {
+        "description": "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "session_id": {
+        "description": "Browser session id returned by waylode_browser_open (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "session_id"
     ],
     "type": "object"
   },

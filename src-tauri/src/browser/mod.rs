@@ -55,9 +55,12 @@
 
 #[cfg(feature = "gui")]
 pub mod commands;
+pub mod daemon;
 pub mod edits;
 pub mod local_servers;
+pub mod patch;
 pub mod policy;
+pub mod redact;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 mod pane;
