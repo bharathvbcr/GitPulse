@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { parseWorkflowYaml } from "./check-workflows.mjs";
 
 /**
  * The unic-* crates (RUSTSEC-2025-0075/0080/0081/0098/0100) arrived through
@@ -408,5 +409,119 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
       const pkg = IGNORED_ADVISORY_PACKAGE[id];
       expect(pkg !== undefined && lockHasPackage(lockText, lockPath, pkg), `${config} ignores ${id}, but ${pkg} left ${lockPath}`).toBe(true);
     }
+  });
+});
+
+// Intentionally isolated from cargo-deny and Dependabot: .github/workflows/fuzz.yml
+// keeps libfuzzer-sys in its own workspace so it never enters the shipped graph.
+const DOCUMENTED_EXCLUDED_LOCKFILES = new Set(["src-tauri/crates/waylode-protocol/fuzz/Cargo.lock"]);
+
+type YamlNode =
+  | { kind: "scalar"; value: string; quoted: boolean }
+  | { kind: "flow"; text: string; items: string[] | null }
+  | Map<string, YamlNode>
+  | YamlNode[];
+
+function asMap(node: YamlNode | undefined): Map<string, YamlNode> | undefined {
+  return node instanceof Map ? node : undefined;
+}
+
+function asArray(node: YamlNode | undefined): YamlNode[] {
+  return Array.isArray(node) ? node : [];
+}
+
+function scalarValue(node: YamlNode | undefined): string | undefined {
+  return node && typeof node === "object" && "kind" in node && node.kind === "scalar" ? node.value : undefined;
+}
+
+function scalarList(node: YamlNode | undefined): string[] {
+  return asArray(node)
+    .map((item) => scalarValue(item))
+    .filter((value): value is string => value !== undefined);
+}
+
+/**
+ * Returns a list of coverage gaps for every tracked `bun.lock` and `Cargo.lock`
+ * outside `DOCUMENTED_EXCLUDED_LOCKFILES`, verifying both `.github/workflows/bun-audit.yml`
+ * (push/pull_request paths and matrix targets) and `.github/dependabot.yml`.
+ */
+export function uncoveredLockfiles(lockfiles: string[], workflowYaml: string, dependabotYaml: string): string[] {
+  const workflow = asMap(parseWorkflowYaml(workflowYaml) as YamlNode);
+  const onMap = asMap(workflow?.get("on"));
+  const pushPaths = new Set(scalarList(asMap(onMap?.get("push"))?.get("paths")));
+  const prPaths = new Set(scalarList(asMap(onMap?.get("pull_request"))?.get("paths")));
+
+  const jobs = asMap(workflow?.get("jobs"));
+  const bunMatrixDirs = new Set(
+    asArray(asMap(asMap(asMap(jobs?.get("audit"))?.get("strategy"))?.get("matrix"))?.get("include"))
+      .map((entry) => scalarValue(asMap(entry)?.get("working-directory")))
+      .filter((dir): dir is string => dir !== undefined),
+  );
+  const cargoMatrixManifests = new Set(
+    asArray(asMap(asMap(asMap(jobs?.get("cargo-deny"))?.get("strategy"))?.get("matrix"))?.get("include"))
+      .map((entry) => scalarValue(asMap(entry)?.get("manifest-path")))
+      .filter((manifest): manifest is string => manifest !== undefined),
+  );
+
+  const dependabot = asMap(parseWorkflowYaml(dependabotYaml) as YamlNode);
+  const dependabotTargets = new Set(
+    asArray(dependabot?.get("updates"))
+      .map((entry) => {
+        const map = asMap(entry);
+        const eco = scalarValue(map?.get("package-ecosystem"));
+        const dir = scalarValue(map?.get("directory"));
+        return eco && dir ? `${eco}:${dir}` : undefined;
+      })
+      .filter((key): key is string => key !== undefined),
+  );
+
+  const problems: string[] = [];
+  for (const lockPath of lockfiles) {
+    if (DOCUMENTED_EXCLUDED_LOCKFILES.has(lockPath)) continue;
+    if (!pushPaths.has(lockPath)) problems.push(`${lockPath}: missing from bun-audit.yml on.push.paths`);
+    if (!prPaths.has(lockPath)) problems.push(`${lockPath}: missing from bun-audit.yml on.pull_request.paths`);
+
+    const dir = posix.dirname(lockPath);
+    const depDir = dir === "." ? "/" : `/${dir}`;
+    if (lockPath.endsWith("bun.lock")) {
+      if (!bunMatrixDirs.has(dir)) problems.push(`${lockPath}: missing working-directory "${dir}" from bun-audit.yml audit matrix`);
+      if (!dependabotTargets.has(`bun:${depDir}`)) problems.push(`${lockPath}: missing bun:${depDir} entry in dependabot.yml`);
+    } else if (lockPath.endsWith("Cargo.lock")) {
+      const manifest = posix.join(dir, "Cargo.toml");
+      if (!cargoMatrixManifests.has(manifest)) {
+        problems.push(`${lockPath}: missing manifest-path "${manifest}" from bun-audit.yml cargo-deny matrix`);
+      }
+      if (!dependabotTargets.has(`cargo:${depDir}`)) problems.push(`${lockPath}: missing cargo:${depDir} entry in dependabot.yml`);
+    }
+  }
+  return problems;
+}
+
+describe("every tracked lockfile is covered by bun-audit.yml and dependabot.yml", () => {
+  const lockfiles = repoFiles("*Cargo.lock", "*bun.lock").filter((p) => !p.includes("node_modules/"));
+  const workflowYaml = readFileSync(join(REPO, ".github", "workflows", "bun-audit.yml"), "utf8");
+  const dependabotYaml = readFileSync(join(REPO, ".github", "dependabot.yml"), "utf8");
+
+  it("covers every non-fuzz bun.lock and Cargo.lock in both bun-audit.yml and dependabot.yml", () => {
+    expect(lockfiles.length).toBeGreaterThanOrEqual(8);
+    expect(uncoveredLockfiles(lockfiles, workflowYaml, dependabotYaml)).toEqual([]);
+  });
+
+  it("keeps the fuzz Cargo.lock excluded from bun-audit.yml and dependabot.yml", () => {
+    expect(lockfiles).toContain("src-tauri/crates/waylode-protocol/fuzz/Cargo.lock");
+    expect(workflowYaml).not.toContain("waylode-protocol/fuzz");
+    expect(dependabotYaml).not.toContain("waylode-protocol/fuzz");
+  });
+
+  it("fails when an uncovered bun.lock or Cargo.lock is added", () => {
+    const bunGaps = uncoveredLockfiles([...lockfiles, "packages/new-pkg/bun.lock"], workflowYaml, dependabotYaml);
+    expect(bunGaps.join("\n")).toContain("packages/new-pkg/bun.lock: missing from bun-audit.yml on.push.paths");
+    expect(bunGaps.join("\n")).toContain("packages/new-pkg/bun.lock: missing working-directory \"packages/new-pkg\"");
+    expect(bunGaps.join("\n")).toContain("packages/new-pkg/bun.lock: missing bun:/packages/new-pkg entry in dependabot.yml");
+
+    const cargoGaps = uncoveredLockfiles([...lockfiles, "crates/new-crate/Cargo.lock"], workflowYaml, dependabotYaml);
+    expect(cargoGaps.join("\n")).toContain("crates/new-crate/Cargo.lock: missing from bun-audit.yml on.push.paths");
+    expect(cargoGaps.join("\n")).toContain("crates/new-crate/Cargo.lock: missing manifest-path \"crates/new-crate/Cargo.toml\"");
+    expect(cargoGaps.join("\n")).toContain("crates/new-crate/Cargo.lock: missing cargo:/crates/new-crate entry in dependabot.yml");
   });
 });

@@ -1,6 +1,11 @@
-# cargo-deny policy for the src-tauri graph. CI runs it from
-# .github/workflows/bun-audit.yml on push, pull request and the weekly cron;
-# locally: `cargo deny --manifest-path src-tauri/Cargo.toml check`.
+# Shared cargo-deny policy for all five primary Cargo graphs (src-tauri,
+# crates/waylode-worktree, src-tauri/crates/waylode-vt,
+# src-tauri/crates/waylode-protocol, crates/waylode-gate-proxy). CI runs it
+# from .github/workflows/bun-audit.yml on push, pull request and the weekly
+# cron; locally:
+#   cargo deny --manifest-path <Cargo.toml> --all-features check --config src-tauri/deny.toml
+# Smaller crates emit non-fatal `warning[advisory-not-detected]` messages for
+# the four src-tauri-only ignores below.
 #
 # The local framework ports (framework/*) are path dependencies, so the
 # RustSec database is never matched against them: an advisory against notify,
