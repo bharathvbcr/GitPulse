@@ -35,10 +35,11 @@ pub use policy::{
     can_execute_host_mutation, can_spawn_child, default_protected_home_rel_paths,
     enforce_posture_floor, expand_protected_git_paths, expand_protected_home_paths, load_policy,
     protected_git_admin_rel_paths, recommend_container_limits, resolve_core_hooks_path,
-    resolve_git_toplevel, save_policy, ContainerRuntimeKind, CredentialBinding, EffectiveIsolation,
-    EgressMode, EgressPolicy, EnterprisePostureFloor, FloorViolation, IsolationPolicy,
-    IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner,
-    SignedEnterpriseFloorBundle,
+    resolve_git_toplevel, save_policy, CommittedContainerResources, ContainerCapacityError,
+    ContainerPoolCapacity, ContainerRuntimeKind, CredentialBinding, EffectiveIsolation, EgressMode,
+    EgressPolicy, EnterprisePostureFloor, FloorViolation, IsolationPolicy, IsolationPosture,
+    IsolationSpawnSpec, ResourceLimits, SandboxOwner, SignedEnterpriseFloorBundle,
+    MIN_CONTAINER_CPUS, MIN_CONTAINER_MEMORY_MIB,
 };
 pub use provider_sandbox::{
     build_claude_permissions_value, build_claude_sandbox_settings, build_claude_sandbox_value,
