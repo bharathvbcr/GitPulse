@@ -88,6 +88,11 @@ interface Scratch {
    * turns from 1 again; this keeps them after the ones already shown.
    */
   turnBase: number;
+  /**
+   * Active streaming blocks and in-flight tools keyed by `${kind}:${id}`, so
+   * `content_block_delta` and tool updates avoid O(N) backward scans.
+   */
+  activeItems: Map<string, TimelineItem>;
 }
 
 interface Stream {
@@ -112,7 +117,14 @@ function streamOf(s: Scratch, parent: string | null): Stream {
 function scratchOf(state: ThreadState): Scratch {
   let s = scratch.get(state);
   if (!s) {
-    s = { streams: new Map(), summary: null, costBefore: state.costUsd, nextId: state.items.length, turnBase: 0 };
+    s = {
+      streams: new Map(),
+      summary: null,
+      costBefore: state.costUsd,
+      nextId: state.items.length,
+      turnBase: 0,
+      activeItems: new Map(),
+    };
     scratch.set(state, s);
   }
   return s;
@@ -121,9 +133,19 @@ function scratchOf(state: ThreadState): Scratch {
 /** Items dropped at once past the cap, so a long thread does not reindex per line. */
 const TRIM_CHUNK = 200;
 
-function push(state: ThreadState, item: TimelineItem): void {
+function push<T extends TimelineItem>(state: ThreadState, item: T): T {
   state.items.push(item);
-  if (state.items.length > MAX_ITEMS) state.items.splice(0, state.items.length - MAX_ITEMS + TRIM_CHUNK);
+  if (state.items.length > MAX_ITEMS) {
+    state.items.splice(0, state.items.length - MAX_ITEMS + TRIM_CHUNK);
+    scratch.get(state)?.activeItems.clear();
+  }
+  // Read back from `state.items` so callers receive the reactive `$state` proxy
+  // when `state` is proxied, rather than the raw unproxied object literal.
+  return state.items[state.items.length - 1] as T;
+}
+
+function activeKey(kind: TimelineItem["kind"], id: string): string {
+  return `${kind}:${id}`;
 }
 
 /** A number for an item id that is unique within the thread. */
@@ -143,6 +165,7 @@ export function continueInNewSession(state: ThreadState): void {
   s.turnBase = state.turn;
   s.costBefore = 0;
   s.streams.clear();
+  s.activeItems.clear();
   s.summary = null;
   state.lastSeq = 0;
   state.ended = null;
@@ -155,6 +178,10 @@ function find<T extends TimelineItem["kind"]>(
   kind: T,
   id: string,
 ): Extract<TimelineItem, { kind: T }> | undefined {
+  const cached = scratch.get(state)?.activeItems.get(activeKey(kind, id));
+  if (cached && cached.kind === kind && cached.id === id) {
+    return cached as Extract<TimelineItem, { kind: T }>;
+  }
   for (let i = state.items.length - 1; i >= 0; i--) {
     const item = state.items[i]!;
     if (item.kind === kind && item.id === id) return item as Extract<TimelineItem, { kind: T }>;
@@ -167,7 +194,7 @@ function toolById(state: ThreadState, id: string): ToolItem | undefined {
 }
 
 function newTool(state: ThreadState, id: string, name: string, input: Json, parentId: string | null): ToolItem {
-  const tool: ToolItem = {
+  const tool = push<ToolItem>(state, {
     kind: "tool",
     id,
     turn: state.turn,
@@ -181,8 +208,8 @@ function newTool(state: ThreadState, id: string, name: string, input: Json, pare
     approval: null,
     background: false,
     startedAt: state.lineAt,
-  };
-  push(state, tool);
+  });
+  scratchOf(state).activeItems.set(activeKey("tool", id), tool);
   return tool;
 }
 
@@ -269,14 +296,17 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
       // reports what it found; only its tool calls are tracked here.
       if (parent && block.type !== "tool_use") break;
       if (block.type === "text") {
-        push(state, { kind: "assistant", id, turn: state.turn, messageId, text: str(block.text) ?? "", streaming: true, final: false });
+        const pushed = push(state, { kind: "assistant", id, turn: state.turn, messageId, text: str(block.text) ?? "", streaming: true, final: false });
+        s.activeItems.set(activeKey("assistant", id), pushed);
         stream.blocks.set(index, id);
       } else if (block.type === "thinking") {
-        push(state, { kind: "thinking", id, turn: state.turn, messageId, text: "", streaming: true, final: false });
+        const pushed = push(state, { kind: "thinking", id, turn: state.turn, messageId, text: "", streaming: true, final: false });
+        s.activeItems.set(activeKey("thinking", id), pushed);
         stream.blocks.set(index, id);
       } else if (block.type === "tool_use") {
         const toolId = str(block.id) ?? id;
-        if (!toolById(state, toolId)) newTool(state, toolId, str(block.name) ?? "tool", {}, parent);
+        const tool = toolById(state, toolId) ?? newTool(state, toolId, str(block.name) ?? "tool", {}, parent);
+        s.activeItems.set(activeKey("tool", toolId), tool);
         stream.blocks.set(index, toolId);
       }
       break;
@@ -301,7 +331,10 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
       const id = stream.blocks.get(num(event.index) ?? -1);
       if (!id) break;
       const item = find(state, "assistant", id) ?? find(state, "thinking", id);
-      if (item) item.streaming = false;
+      if (item) {
+        item.streaming = false;
+        s.activeItems.delete(activeKey(item.kind, id));
+      }
       break;
     }
     default:
@@ -326,6 +359,7 @@ function onAssistant(state: ThreadState, line: Json): void {
         open.text = text;
         open.streaming = false;
         open.final = true;
+        scratch.get(state)?.activeItems.delete(activeKey("assistant", open.id));
       } else if (text.trim()) {
         push(state, { kind: "assistant", id: `${messageId}:t${uid(state)}`, turn: state.turn, messageId, text, streaming: false, final: true });
       }
@@ -336,6 +370,7 @@ function onAssistant(state: ThreadState, line: Json): void {
         if (text) open.text = text;
         open.streaming = false;
         open.final = true;
+        scratch.get(state)?.activeItems.delete(activeKey("thinking", open.id));
       } else {
         push(state, { kind: "thinking", id: `${messageId}:h${uid(state)}`, turn: state.turn, messageId, text, streaming: false, final: true });
       }
@@ -375,6 +410,7 @@ function onUser(state: ThreadState, line: Json): void {
         if (patch) tool.patch = patch;
         if (str(meta.backgroundTaskId)) tool.background = true;
       }
+      scratch.get(state)?.activeItems.delete(activeKey("tool", id));
     } else if (block.type === "text") {
       const text = str(block.text) ?? "";
       if (/^\[Request interrupted/.test(text)) {
@@ -447,6 +483,7 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     history: line.mavi_history === true,
   };
   s.summary = null;
+  s.activeItems.clear();
   state.activity = null;
   push(state, end);
 }
@@ -610,6 +647,7 @@ function onMavi(state: ThreadState, line: Json): void {
         if (item.kind === "tool" && item.status === "running" && !item.background) item.status = "interrupted";
         if (item.kind === "assistant" || item.kind === "thinking") item.streaming = false;
       }
+      scratch.get(state)?.activeItems.clear();
       const clean = line.ok === true;
       const tail = arr(line.stderr).filter((l): l is string => typeof l === "string").join("\n");
       push(state, {
