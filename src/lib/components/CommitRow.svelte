@@ -89,6 +89,9 @@
   let isMenuOpen = $state(false);
   let menuAnchor = $state<{ x: number; y: number }>({ x: 0, y: 0 });
   let menuEl = $state<HTMLDivElement | undefined>();
+  let rowEl = $state<HTMLDivElement | undefined>();
+  let selectButtonEl = $state<HTMLButtonElement | undefined>();
+  let menuReturnFocusEl = $state<HTMLElement | undefined>();
 
   /**
    * Placement and dismissal, from the shared popover owner.
@@ -192,14 +195,20 @@
     if (e.key === "Escape") {
       e.preventDefault();
       closeMenu();
+      (menuReturnFocusEl ?? selectButtonEl)?.focus();
+      menuReturnFocusEl = undefined;
     }
   }
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
       e.preventDefault();
-      const target = e.currentTarget;
-      if (target instanceof HTMLElement) {
+      menuReturnFocusEl =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : selectButtonEl;
+      const target = rowEl ?? (e.currentTarget instanceof HTMLElement ? e.currentTarget : null);
+      if (target) {
         const bounds = target.getBoundingClientRect();
         openContextMenu(bounds.left + Math.min(bounds.width, 32), bounds.bottom);
       }
@@ -208,17 +217,13 @@
     if (e.key === "Escape") {
       closeMenu();
       onBlurRow?.();
-      return;
     }
-    if (e.key !== "Enter" && e.key !== " ") return;
-    e.preventDefault();
-    onSelect?.();
   }
 
   function handleFocus(e: FocusEvent) {
     const el = e.currentTarget;
     if (!(el instanceof HTMLElement)) return;
-    onFocusRow?.(el, isKeyboardFocus(el));
+    onFocusRow?.(rowEl ?? el, isKeyboardFocus(el));
   }
 
   $effect(() => {
@@ -249,24 +254,19 @@
   const hiddenRefs = $derived(wrappedRefs > 0 ? refs.slice(Math.max(0, refs.length - wrappedRefs)) : []);
 </script>
 
+<!-- Justified: handles bubbled Shift+F10 / ContextMenu / Escape keys and right-click context menu for the row's two sibling native buttons; the wrapper itself is not a focus stop and carries no interactive role. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  role="button"
-  tabindex="0"
-  onclick={onSelect}
+  bind:this={rowEl}
   onkeydown={handleKeydown}
-  onfocus={handleFocus}
-  onblur={() => onBlurRow?.()}
   oncontextmenu={handleContextMenu}
-  aria-pressed={isSelected}
-  aria-haspopup="menu"
-  aria-expanded={isMenuOpen}
-  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
+  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
 >
   <!-- Short SHA with interactive Copy Button -->
   <button
     type="button"
     onclick={handleCopySha}
-    class="font-mono text-accent hover:underline focus-visible:underline shrink-0 tracking-tight flex items-center gap-1 group/sha {isCompact ? 'text-micro w-16' : 'text-meta w-20'}"
+    class="font-mono text-accent hover:underline focus-visible:underline shrink-0 tracking-tight flex items-center gap-1 group/sha cursor-pointer {isCompact ? 'text-micro w-16' : 'text-meta w-20'}"
     title="Click to copy full SHA ({row.id})"
     aria-label="Copy full SHA {row.id}"
   >
@@ -278,14 +278,25 @@
     {/if}
   </button>
 
-  <!-- Commit Summary, Badges & Ref Pills.
-       The chips hold their width and the summary takes what is left: the
-       summary's basis is 0, so a long message ellipsizes instead of
-       squeezing every chip to a sliver ("fea", "mai"). Chips shrink only when
-       they overflow the row's other three quarters (the summary keeps a
-       quarter): a long ref name ellipsizes (see refChipFit), and a chip that
-       still does not fit leaves the row whole (see data-row-refs). -->
-  <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+  <!-- Commit Summary, Badges, Ref Pills, Author & Timestamp -->
+  <button
+    bind:this={selectButtonEl}
+    type="button"
+    onclick={onSelect}
+    onfocus={handleFocus}
+    onblur={() => onBlurRow?.()}
+    aria-pressed={isSelected}
+    aria-haspopup="menu"
+    aria-expanded={isMenuOpen}
+    class="flex min-w-0 flex-1 h-full items-center {isCompact ? 'gap-2' : 'gap-3'} text-left cursor-pointer rounded-md"
+  >
+    <!-- The chips hold their width and the summary takes what is left: the
+         summary's basis is 0, so a long message ellipsizes instead of
+         squeezing every chip to a sliver ("fea", "mai"). Chips shrink only when
+         they overflow the row's other three quarters (the summary keeps a
+         quarter): a long ref name ellipsizes (see refChipFit), and a chip that
+         still does not fit leaves the row whole (see data-row-refs). -->
+    <span class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
     {#if conventional}
       <span class="gp-chip shrink-0 font-semibold" data-tone={conventional.tone}>
         {conventional.type}
@@ -395,35 +406,36 @@
         Merges into {mergeTarget.id.slice(0, 7)} — {mergeTarget.summary || "no commit message"}
       </span>
     {/if}
-  </div>
+    </span>
 
-  <!-- Author Name & Relative Date -->
-  <span class="{isCompact ? 'text-micro w-24' : 'text-meta w-28'} text-textMuted shrink-0 truncate text-right font-medium select-text">
-    {row.author_name}
-  </span>
-  <!-- Widened for the absolute style: "2026-09-06" does not fit the column a
-       relative "3d ago" needs, and a truncated date is a wrong date. The
-       title carries whichever form is not on screen. -->
-  <span
-    class="{isCompact
-      ? isAbsoluteTime
-        ? 'text-micro w-[4.6rem]'
-        : 'text-micro w-14'
-      : isAbsoluteTime
-        ? 'text-meta w-[5.2rem]'
-        : 'text-meta w-16'} text-textMuted shrink-0 text-right"
-    title={timestampTitle(row.timestamp, timestampStyle)}
-  >
-    {formatTimestamp(row.timestamp, timestampStyle)}
-  </span>
+    <!-- Author Name & Relative Date -->
+    <span class="{isCompact ? 'text-micro w-24' : 'text-meta w-28'} text-textMuted shrink-0 truncate text-right font-medium select-text">
+      {row.author_name}
+    </span>
+    <!-- Widened for the absolute style: "2026-09-06" does not fit the column a
+         relative "3d ago" needs, and a truncated date is a wrong date. The
+         title carries whichever form is not on screen. -->
+    <span
+      class="{isCompact
+        ? isAbsoluteTime
+          ? 'text-micro w-[4.6rem]'
+          : 'text-micro w-14'
+        : isAbsoluteTime
+          ? 'text-meta w-[5.2rem]'
+          : 'text-meta w-16'} text-textMuted shrink-0 text-right"
+      title={timestampTitle(row.timestamp, timestampStyle)}
+    >
+      {formatTimestamp(row.timestamp, timestampStyle)}
+    </span>
 
-  <!-- Author Initials Avatar -->
-  <AuthorAvatar
-    name={row.author_name}
-    email={row.author_email}
-    class="{isCompact ? 'w-4 h-4' : 'w-5 h-5'} text-micro rounded-full flex items-center justify-center text-white font-semibold shrink-0 ring-1 ring-background"
-    title="{row.author_name || 'Unknown'}{row.author_email ? ` <${row.author_email}>` : ''}"
-  />
+    <!-- Author Initials Avatar -->
+    <AuthorAvatar
+      name={row.author_name}
+      email={row.author_email}
+      class="{isCompact ? 'w-4 h-4' : 'w-5 h-5'} text-micro rounded-full flex items-center justify-center text-white font-semibold shrink-0 ring-1 ring-background"
+      title="{row.author_name || 'Unknown'}{row.author_email ? ` <${row.author_email}>` : ''}"
+    />
+  </button>
 </div>
 
 <!-- Context Menu -->

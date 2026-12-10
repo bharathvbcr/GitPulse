@@ -57,10 +57,27 @@ describe("CommitRow accessible graph context", () => {
     expect(body).not.toContain("Merges into");
   });
 
-  it("stays a keyboard-operable button", () => {
+  it("renders sibling native buttons with no nested interactive controls", () => {
     const { body } = render(CommitRow, { props: { row } });
-    expect(body).toContain('role="button"');
-    expect(body).toContain('tabindex="0"');
+    expect(body).not.toContain('role="button"');
+    const buttons = [...body.matchAll(/<button\b[\s\S]*?<\/button>/g)].map((m) => m[0]);
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) {
+      expect(button).toContain('type="button"');
+      // No interactive <button> nested inside another <button>.
+      expect(button.match(/<button\b/g)).toHaveLength(1);
+    }
+    expect(buttons[0]).toContain(`aria-label="Copy full SHA ${row.id}"`);
+    expect(buttons[1]).toContain('aria-pressed="false"');
+    expect(buttons[1]).toContain('aria-haspopup="menu"');
+    expect(buttons[1]).toContain('aria-expanded="false"');
+    expect(buttons[1]).toContain(row.summary);
+  });
+
+  it("lets native button activation handle Enter and Space", () => {
+    const keydown = functionBody(source, "handleKeydown");
+    expect(keydown).not.toContain('"Enter"');
+    expect(keydown).not.toContain('" "');
   });
 
   it("has no accessibility compiler warnings", () => {
