@@ -7,6 +7,7 @@ import { WorkbenchError, newID } from "./client";
 import { hostRequest } from "./hostRequest";
 
 export type SyncField = "title" | "body" | "state" | "labels";
+export type SyncTrackerKind = "github" | "linear" | "jira";
 
 export interface IssueSnapshot {
   title: string;
@@ -31,6 +32,11 @@ export interface IssueSyncLink {
   id: string;
   revision: number;
   task_id: string;
+  tracker_kind?: SyncTrackerKind;
+  external_key?: string | null;
+  external_id?: string | null;
+  site_base_url?: string | null;
+  outbox_seed?: Record<string, unknown> | null;
   repo_slug: string;
   issue_number: number;
   issue_url: string | null;
@@ -81,6 +87,10 @@ export interface OutboxPayload {
 
 export interface OutboxPreview {
   sync_id: string | null;
+  tracker_kind?: SyncTrackerKind;
+  external_key?: string | null;
+  external_id?: string | null;
+  site_base_url?: string | null;
   op: OutboxOp;
   repo_slug: string;
   issue_number: number | null;
@@ -96,6 +106,10 @@ export interface OutboxEntry {
   revision: number;
   sync_id: string | null;
   task_id: string;
+  tracker_kind?: SyncTrackerKind;
+  external_key?: string | null;
+  external_id?: string | null;
+  site_base_url?: string | null;
   op: OutboxOp;
   repo_slug: string;
   issue_number: number | null;
@@ -135,8 +149,13 @@ export async function linkGitHubIssue(input: {
   request_id?: string;
   expected_revision?: number;
   task_id: string;
-  repo_slug: string;
-  issue_number: number;
+  tracker_kind?: SyncTrackerKind;
+  external_key?: string;
+  external_id?: string;
+  site_base_url?: string | null;
+  outbox_seed?: Record<string, unknown> | null;
+  repo_slug?: string;
+  issue_number?: number;
   issue_url?: string;
   outbound_opt_in?: boolean;
   last_seen?: IssueSnapshot;
@@ -146,9 +165,14 @@ export async function linkGitHubIssue(input: {
     request_id: input.request_id ?? newID(),
     expected_revision: input.expected_revision ?? 0,
     task_id: input.task_id,
-    repo_slug: input.repo_slug,
-    issue_number: input.issue_number,
   };
+  if (input.tracker_kind !== undefined) payload.tracker_kind = input.tracker_kind;
+  if (input.external_key !== undefined) payload.external_key = input.external_key;
+  if (input.external_id !== undefined) payload.external_id = input.external_id;
+  if (input.site_base_url !== undefined) payload.site_base_url = input.site_base_url;
+  if (input.outbox_seed !== undefined) payload.outbox_seed = input.outbox_seed;
+  if (input.repo_slug !== undefined) payload.repo_slug = input.repo_slug;
+  if (input.issue_number !== undefined) payload.issue_number = input.issue_number;
   if (input.issue_url !== undefined) payload.issue_url = input.issue_url;
   if (input.outbound_opt_in !== undefined) payload.outbound_opt_in = input.outbound_opt_in;
   if (input.last_seen !== undefined) payload.last_seen = input.last_seen;
@@ -168,12 +192,14 @@ export async function listGitHubIssueSync(filter: {
   cursor?: string | null;
   only_pending?: boolean;
   task_id?: string;
+  tracker_kind?: SyncTrackerKind;
 } = {}): Promise<IssueSyncPage> {
   const payload: Record<string, unknown> = {};
   if (filter.limit !== undefined) payload.limit = filter.limit;
   if (filter.cursor !== undefined && filter.cursor !== null) payload.cursor = filter.cursor;
   if (filter.only_pending !== undefined) payload.only_pending = filter.only_pending;
   if (filter.task_id !== undefined) payload.task_id = filter.task_id;
+  if (filter.tracker_kind !== undefined) payload.tracker_kind = filter.tracker_kind;
   const response = await hostRequest("github_sync.list", payload);
   if (!Array.isArray(response.items)) {
     throw new WorkbenchError("protocol_error", "The GitHub sync list reply omitted the items array.");
@@ -188,14 +214,18 @@ export async function listGitHubIssueSync(filter: {
 
 export async function pollGitHubIssue(
   input: ({ id: string } | { task_id: string } | { repo_slug: string; issue_number: number }) & {
-    repo_path: string;
+    repo_path?: string;
     request_id?: string;
   },
 ): Promise<IssueSyncLink> {
-  const response = await hostRequest("github_sync.poll", {
+  const payload: Record<string, unknown> = {
     ...input,
     request_id: input.request_id ?? newID(),
-  });
+  };
+  if (!input.repo_path) {
+    delete payload.repo_path;
+  }
+  const response = await hostRequest("github_sync.poll", payload);
   return expectObject<IssueSyncLink>(response.item, "github_sync.poll");
 }
 
@@ -296,14 +326,17 @@ export async function enqueueOutboxWrite(input: {
 
 export async function deliverOutboxEntry(input: {
   id: string;
-  repo_path: string;
+  repo_path?: string;
   request_id?: string;
 }): Promise<OutboxEntry> {
-  const response = await hostRequest("outbox.deliver", {
+  const payload: Record<string, unknown> = {
     id: input.id,
-    repo_path: input.repo_path,
     request_id: input.request_id ?? newID(),
-  });
+  };
+  if (input.repo_path) {
+    payload.repo_path = input.repo_path;
+  }
+  const response = await hostRequest("outbox.deliver", payload);
   return expectObject<OutboxEntry>(response.item, "outbox.deliver");
 }
 
@@ -318,6 +351,7 @@ export async function listOutboxEntries(filter: {
   state?: OutboxState;
   task_id?: string;
   due_only?: boolean;
+  tracker_kind?: SyncTrackerKind;
 } = {}): Promise<OutboxPage> {
   const payload: Record<string, unknown> = {};
   if (filter.limit !== undefined) payload.limit = filter.limit;
@@ -325,6 +359,7 @@ export async function listOutboxEntries(filter: {
   if (filter.state !== undefined) payload.state = filter.state;
   if (filter.task_id !== undefined) payload.task_id = filter.task_id;
   if (filter.due_only !== undefined) payload.due_only = filter.due_only;
+  if (filter.tracker_kind !== undefined) payload.tracker_kind = filter.tracker_kind;
   const response = await hostRequest("outbox.list", payload);
   if (!Array.isArray(response.items)) {
     throw new WorkbenchError("protocol_error", "outbox.list omitted the items array.");
