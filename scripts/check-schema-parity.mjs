@@ -475,8 +475,9 @@ export function pinReading(reader, devcouncil, head, checkout, file, parse) {
   }
 }
 
-/** The contract Manvi owns and GitPulse copies, relative to either checkout. */
+/** The contracts Manvi owns and GitPulse copies, relative to either checkout. */
 export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
+export const APPROVAL_SAFETY_CONTRACT = path.join("contracts", "approval.safety.schema.json");
 
 /**
  * A copied contract against its owner's file, byte for byte. Unlike a schema
@@ -486,16 +487,17 @@ export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
  * @param {string} reader
  * @param {string} copy GitPulse's file
  * @param {string | null} ownerCheckout the owning app's checkout, or null when not found
+ * @param {string} [relPath] contract path relative to the owner checkout
  * @returns {Row}
  */
-export function contractRow(reader, copy, ownerCheckout) {
+export function contractRow(reader, copy, ownerCheckout, relPath = SERVE_CONTRACT) {
   if (ownerCheckout === null) return { reader, verdict: "absent", detail: "no owner checkout found" };
-  const owned = path.join(ownerCheckout, SERVE_CONTRACT);
+  const owned = path.join(ownerCheckout, relPath);
   if (!existsSync(owned)) return { reader, verdict: "unverifiable", detail: `${owned} is missing` };
   if (!existsSync(copy)) return { reader, verdict: "unverifiable", detail: `${copy} is missing` };
   return readFileSync(copy, "utf8") === readFileSync(owned, "utf8")
     ? { reader, verdict: "match", detail: `identical to ${owned}` }
-    : { reader, verdict: "stale", detail: `differs from ${owned}; copy Manvi's file over GitPulse's and update the Rust side to it` };
+    : { reader, verdict: "stale", detail: `differs from ${owned}; copy Manvi's file over GitPulse's and update to match` };
 }
 
 /**
@@ -717,7 +719,8 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   readings.push(pinReading("Jarvis pin (upstream.lock.json)", devcouncil, head, checkout("Jarvis", env.WAYLODE_JARVIS_ROOT ?? env.GITPULSE_JARVIS_ROOT), "upstream.lock.json", jarvisPin));
 
   const rows = readings.map((reading) => judge(owner, reading));
-  rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
+  rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi, SERVE_CONTRACT));
+  rows.push(contractRow("Waylode copy of Manvi's approval safety contract", path.join(REPO_ROOT, APPROVAL_SAFETY_CONTRACT), manvi, APPROVAL_SAFETY_CONTRACT));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
   return { owner, ownerError: null, devcouncil, rows };
 }

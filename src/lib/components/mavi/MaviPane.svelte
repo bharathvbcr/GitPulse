@@ -60,6 +60,7 @@
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
+  import MaviReviewDrawer from "./MaviReviewDrawer.svelte";
   import MaviChildTabs from "./MaviChildTabs.svelte";
   import MaviProgress from "./MaviProgress.svelte";
   import MaviNewThread from "./MaviNewThread.svelte";
@@ -72,6 +73,7 @@
     paneId,
     threadKey,
     focused,
+    viewInert = false,
     paneCount,
     showRailToggle = false,
     railOpen = true,
@@ -92,6 +94,8 @@
     paneId: string;
     threadKey: string | null;
     focused: boolean;
+    /** True when the enclosing MaviView sits under an `[inert]` ancestor (e.g. expanded terminal dock). */
+    viewInert?: boolean;
     paneCount: number;
     showRailToggle?: boolean;
     railOpen?: boolean;
@@ -467,37 +471,21 @@
   let showNew = $derived(composing || maviStore.records.length === 0 || !record);
   $effect(() => onComposing?.(showNew));
 
-  // Which open requests are on screen in this pane. The composer's "waiting
-  // for your answer" bar points only at those that are not, so it never covers
-  // or repeats a card the reader can already see. Scoped to the pane: another
-  // pane's cards are another thread's.
-  let onScreen = $state<ReadonlySet<string>>(new Set());
-  let requestIds = $derived(approvals.map((a) => a.approval?.requestId ?? "").join(","));
+  let reviewDrawerRef: ReturnType<typeof MaviReviewDrawer> | undefined = $state();
+  let selectedRequestId = $state<string | null>(null);
+
+  // Clear stale selection if the request was resolved or disappeared from the FIFO queue.
   $effect(() => {
-    void requestIds;
-    if (typeof IntersectionObserver === "undefined") return;
-    const seen = new Set<string>();
-    let observer: IntersectionObserver | null = null;
-    let cancelled = false;
-    void tick().then(() => {
-      if (cancelled || !paneEl) return;
-      observer = new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-          const id = (entry.target as HTMLElement).dataset.request ?? "";
-          if (entry.isIntersecting) seen.add(id);
-          else seen.delete(id);
-        }
-        onScreen = new Set(seen);
-      });
-      for (const el of paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")) observer.observe(el);
-    });
-    return () => {
-      cancelled = true;
-      observer?.disconnect();
-      onScreen = new Set();
-    };
+    if (selectedRequestId && !approvals.some((a) => a.approval?.requestId === selectedRequestId)) {
+      selectedRequestId = null;
+    }
   });
-  let offScreenApprovals = $derived(approvals.filter((a) => !onScreen.has(a.approval?.requestId ?? "")).length);
+
+  function focusInQueue(requestId: string) {
+    onFocus();
+    selectedRequestId = requestId;
+    void tick().then(() => reviewDrawerRef?.focus());
+  }
 
   async function open(key: string) {
     resetView();
@@ -526,14 +514,10 @@
     onShowTurn(turn);
   }
 
-  /** Brings the first request off screen into view. Focus lands on the card, which answers nothing by itself. */
+  /** Moves focus to the docked review drawer for the active pending request. */
   function reviewApproval() {
-    if (!paneEl) return;
-    const target =
-      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
-      paneEl.querySelector<HTMLElement>(".mavi-approval");
-    target?.scrollIntoView({ block: "center", behavior: "smooth" });
-    target?.focus({ preventScroll: true });
+    onFocus();
+    reviewDrawerRef?.focus();
   }
 
   async function resume() {
@@ -761,6 +745,7 @@
             })}
           onDismissSummary={() => maviStore.clearSummary(record.key)}
           onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
+          onFocusQueue={focusInQueue}
           onShowTurn={showTurn}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
@@ -774,6 +759,18 @@
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
       {#if running}
+        {#if approvals.length > 0}
+          <MaviReviewDrawer
+            bind:this={reviewDrawerRef}
+            {approvals}
+            {root}
+            active={focused && !viewInert}
+            bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
+            {selectedRequestId}
+            onSelectRequest={(nextId) => (selectedRequestId = nextId)}
+            onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
+          />
+        {/if}
         <MaviSharedContextBar threadKey={record.key} />
         {#key record.key}
           <MaviComposer
@@ -781,7 +778,7 @@
             {working}
             queue={maviStore.queues[record.key] ?? []}
             queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}
-            pendingApprovals={offScreenApprovals}
+            pendingApprovals={0}
             draft={maviStore.drafts[record.key] ?? ""}
             attachments={maviStore.draftAttachments[record.key] ?? []}
             dropActive={osDropActive || inAppDropActive}

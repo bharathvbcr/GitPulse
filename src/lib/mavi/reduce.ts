@@ -384,7 +384,7 @@ function onUser(state: ThreadState, line: Json): void {
   }
 }
 
-function onControlRequest(state: ThreadState, line: Json): void {
+function onControlRequest(state: ThreadState, line: Json, atMs: number | null = null): void {
   const request = obj(line.request);
   const requestId = str(line.request_id);
   if (!request || request.subtype !== "can_use_tool" || !requestId) return;
@@ -396,10 +396,18 @@ function onControlRequest(state: ThreadState, line: Json): void {
   const input = hidden ? {} : sent;
   const tool = toolById(state, toolId) ?? newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
   if (Object.keys(tool.input).length === 0) tool.input = input;
+  const rule = str(request.rule) ?? str(request.rule_id);
+  const severity = str(request.severity);
+  const grantable = typeof request.grantable === "boolean" ? request.grantable : undefined;
+  const arrivedAt = atMs ?? tool.startedAt ?? null;
   tool.approval = {
     requestId,
     state: "open",
     reason: str(request.description) ?? str(request.decision_reason),
+    ...(rule !== null ? { rule } : {}),
+    ...(severity !== null ? { severity } : {}),
+    ...(grantable !== undefined ? { grantable } : {}),
+    ...(arrivedAt !== null ? { arrivedAt } : {}),
     ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
   };
 }
@@ -693,7 +701,7 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "user":
       return onUser(state, json);
     case "control_request":
-      return onControlRequest(state, json);
+      return onControlRequest(state, json, atMs);
     case "control_cancel_request":
       return onControlCancel(state, json);
     case "result":

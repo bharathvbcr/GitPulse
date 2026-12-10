@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en" class="macos dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mavi review drawer & policy safety harness</title>
+  <style>
+    body { margin: 0; background: rgb(11 14 23); }
+    #result { position: fixed; right: 8px; bottom: 8px; font: 11px ui-monospace, monospace; color: #aab; z-index: 9999; }
+  </style>
+</head>
+<body>
+<div id="app"></div>
+<pre id="result">Running…</pre>
+<script type="module">
+  import "../src/app.css";
+  import { mount, tick } from "svelte";
+  import { createChecks } from "./checks.ts";
+  import Host from "./MaviReviewDrawerHost.svelte";
+  import { KEYMAP_ACTION_EVENT } from "../src/lib/stores/keymapStore.ts";
+
+  const errors = [];
+  addEventListener("error", (event) => errors.push(event.message));
+  addEventListener("unhandledrejection", (event) => errors.push(String(event.reason)));
+
+  const root = "/workspace/alpha";
+  const createdGrants = [];
+  const fixtures = {
+    cmd_resolve_repo: (a) => ({ path: a.repoPath, name: "alpha", is_bare: false, common_dir: `${a.repoPath}/.git` }),
+    cmd_list_branches: () => [],
+    cmd_get_status: () => [],
+    cmd_last_fetch_at: () => null,
+    cmd_note_tab_activated: () => null,
+    cmd_task_view: () => ({ available: false, store_path: "", leases: [], error: "" }),
+    cmd_list_worktrees: () => [{ path: root, name: "alpha", branch: "main", head: "a".repeat(40), is_main: true, is_bare: false, is_detached: false, is_locked: false, is_prunable: false, dirty_files: 0 }],
+    cmd_repository_trust: () => ({ path: root, git_dir: `${root}/.git`, common_dir: `${root}/.git`, identity: "fixture", scope: "repository", worktrees: 1 }),
+    cmd_worktree_task: () => null,
+    cmd_ledger_tail: () => [],
+    cmd_grants_view: () => ({ available: true, path: `${root}/.waylode/grants.json`, grants: [], error: "" }),
+    cmd_list_capability_grants: () => createdGrants,
+    cmd_create_capability_grant: (args) => {
+      const grant = {
+        id: `cap-${createdGrants.length + 1}`,
+        repo_path: args.repoPath,
+        granted_by: args.grantedBy ?? "human",
+        reason: args.reason,
+        path_globs: args.pathGlobs,
+        argv_prefixes: args.argvPrefixes,
+        created_at_epoch_secs: 1700000000,
+        expires_at_epoch_secs: 1700000000 + args.ttlSecs,
+      };
+      createdGrants.push(grant);
+      return grant;
+    },
+    cmd_revoke_capability_grant: () => true,
+    cmd_devcouncil_init: () => ({ repo: root, state_dir: `${root}/.devmap`, exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false }),
+    cmd_devmap_maybe_refresh: () => ({ decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null }),
+    cmd_get_language_stats: () => ({ stats: [], truncated: false }),
+    cmd_collision_risk: () => ({ ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 1, unscanned_worktrees: 0, failed_worktrees: 0, truncated: false, items: [], shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "" }),
+  };
+
+  window.__TAURI_INTERNALS__ = {
+    invoke: async (cmd, args) => {
+      if (cmd.startsWith("plugin:event|")) return 1;
+      if (fixtures[cmd]) return fixtures[cmd](args);
+      return null;
+    },
+    transformCallback: (cb) => cb,
+  };
+
+  const { repoStore } = await import("../src/lib/stores/repoStore.ts");
+  await repoStore.openRepo(root);
+
+  const { results, check, stopped } = createChecks();
+  const $ = (sel, scope = document) => scope.querySelector(sel);
+  const frame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  const settle = async () => { await tick(); await frame(); await tick(); };
+  const press = (key, target = window) => {
+    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  };
+
+  const longLines = Array.from({ length: 18 }, (_, i) => `echo "step ${i + 1}"`).join("\n");
+  const editOld = Array.from({ length: 14 }, (_, i) => `const line${i + 1} = ${i};`).join("\n");
+  const editNew = Array.from({ length: 14 }, (_, i) => `const line${i + 1} = ${i + 100};`).join("\n");
+
+  const toolLongBash = {
+    kind: "tool",
+    id: "t-bash",
+    turn: 1,
+    name: "Bash",
+    input: { command: longLines, description: "Multi-step command" },
+    partialInput: "",
+    status: "running",
+    result: "",
+    patch: null,
+    parentId: null,
+    approval: {
+      requestId: "req-a1",
+      state: "open",
+      reason: "Shell command requires approval",
+      rule: "shell.exec",
+      severity: "high",
+      grantable: true,
+      arrivedAt: 5_000,
+    },
+    background: false,
+    startedAt: 5_000,
+  };
+
+  const toolEditDiff = {
+    kind: "tool",
+    id: "t-edit",
+    turn: 1,
+    name: "Edit",
+    input: { file_path: `${root}/src/app.ts`, old_string: editOld, new_string: editNew },
+    partialInput: "",
+    status: "running",
+    result: "",
+    patch: null,
+    parentId: null,
+    approval: {
+      requestId: "req-a2",
+      state: "open",
+      reason: "Edit src/app.ts",
+      rule: "fs.write",
+      severity: "medium",
+      grantable: true,
+      arrivedAt: 6_000,
+    },
+    background: false,
+    startedAt: 6_000,
+  };
+
+  const toolHidden = {
+    kind: "tool",
+    id: "t-hidden",
+    turn: 1,
+    name: "Bash",
+    input: {},
+    partialInput: "",
+    status: "running",
+    result: "",
+    patch: null,
+    parentId: null,
+    approval: {
+      requestId: "req-a3",
+      state: "open",
+      reason: "Large payload withheld",
+      rule: "shell.exec",
+      severity: "high",
+      grantable: true,
+      hiddenBytes: 131072,
+      arrivedAt: 7_000,
+    },
+    background: false,
+    startedAt: 7_000,
+  };
+
+  const toolMultiQuestion = {
+    kind: "tool",
+    id: "t-q-multi",
+    turn: 1,
+    name: "AskUserQuestion",
+    input: {
+      questions: [
+        {
+          header: "Targets",
+          question: "Which suites should run?",
+          options: [
+            { label: "Unit", description: "Fast Vitest suite" },
+            { label: "Browser", description: "Headless Chrome regressions" },
+          ],
+          multiSelect: true,
+        },
+      ],
+    },
+    partialInput: "",
+    status: "running",
+    result: "",
+    patch: null,
+    parentId: null,
+    approval: {
+      requestId: "req-a4",
+      state: "open",
+      reason: null,
+      arrivedAt: 8_000,
+    },
+    background: false,
+    startedAt: 8_000,
+  };
+
+  const toolPaneB = {
+    kind: "tool",
+    id: "t-pane-b",
+    turn: 1,
+    name: "Bash",
+    input: { command: "rm -rf /tmp/scratch" },
+    partialInput: "",
+    status: "running",
+    result: "",
+    patch: null,
+    parentId: null,
+    approval: {
+      requestId: "req-b1",
+      state: "open",
+      reason: "Pane B pending request",
+      rule: "shell.rm",
+      severity: "high",
+      grantable: true,
+      arrivedAt: 9_000,
+    },
+    background: false,
+    startedAt: 9_000,
+  };
+
+  const params = new URLSearchParams(location.search);
+
+  try {
+    const host = mount(Host, { target: document.getElementById("app") });
+    host.setNow(10_000);
+    host.setPaneAApprovals([toolLongBash, toolEditDiff, toolHidden, toolMultiQuestion]);
+    host.setPaneBApprovals([toolPaneB]);
+    await settle();
+
+    if (params.has("shot")) {
+      document.getElementById("result").style.display = "none";
+      document.documentElement.setAttribute("data-gp-shot", "ready");
+    } else {
+
+    const paneA = () => $('[data-testid="harness-pane-a"]');
+    const paneB = () => $('[data-testid="harness-pane-b"]');
+    const drawerA = () => $('[data-testid="mavi-review-drawer"]', paneA());
+    const drawerB = () => $('[data-testid="mavi-review-drawer"]', paneB());
+
+    check("1. Only focused pane A has active drawer", () =>
+      drawerA()?.dataset.active === "true" && drawerB()?.dataset.active === "false");
+    check("2. Drawer A renders FIFO position 1 of 4, rule, severity, and wait time", () => {
+      const text = drawerA()?.textContent ?? "";
+      return text.includes("1 of 4") && text.includes("shell.exec") && text.includes("high") && text.includes("5s");
+    });
+    check("3. Inline status cards render read-only with Focus in queue button", () =>
+      $('[data-testid="mavi-inline-approval-status"]', paneA())?.dataset.readonly === "true" &&
+      !!$('[data-testid="mavi-focus-in-queue"]', paneA()));
+
+    // 400 ms quiet gate check: press Esc at +150 ms -> must be dropped.
+    host.advanceNow(150);
+    press("Escape");
+    await settle();
+    check("4. Quiet gate drops Escape before 400 ms", () =>
+      host.getAnswersLog().length === 0 && !!$('[data-testid="mavi-review-quiet-notice"]', paneA()));
+
+    // Still within 400 ms of refused input -> press at +200 ms still dropped.
+    host.advanceNow(200);
+    press("Escape");
+    await settle();
+    check("5. Refused input restarts quiet gate window", () => host.getAnswersLog().length === 0);
+
+    // Advance 450 ms -> gate opens. Test unread subject scroll lock.
+    host.advanceNow(450);
+    press("2"); // Allow once while subject is unread
+    await settle();
+    check("6. Long unread subject disarms Allow until scrolled to end", () =>
+      drawerA()?.dataset.stage === "choose" &&
+      ($('[data-testid="mavi-review-error"]', paneA())?.textContent ?? "").includes("PgDn"));
+
+    // Scroll to end with PgDn twice (18 lines, 8 rows per page).
+    press("PageDown");
+    await settle();
+    press("PageDown");
+    await settle();
+    check("7. PgDn scrolls subject to end and unlocks Allow", () =>
+      $('[data-testid="mavi-review-subject"]', paneA())?.dataset.unread === "false");
+
+    // Now press 2 -> enters reason stage.
+    press("2");
+    await settle();
+    check("8. Pressing 2 after reading end enters mandatory reason stage", () =>
+      drawerA()?.dataset.stage === "reason");
+
+    // Blank reason rejected.
+    const reasonInput = $('[data-testid="mavi-review-reason-input"]', paneA());
+    reasonInput.value = "   ";
+    reasonInput.dispatchEvent(new Event("input", { bubbles: true }));
+    press("Enter", reasonInput);
+    await settle();
+    check("9. Empty/whitespace Allow reason is rejected", () =>
+      host.getAnswersLog().length === 0 && !!$('[data-testid="mavi-review-error"]', paneA()));
+
+    // Valid reason submits allow and advances FIFO to req-a2 (Edit diff).
+    reasonInput.value = "Verified all 18 echo steps";
+    reasonInput.dispatchEvent(new Event("input", { bubbles: true }));
+    press("Enter", reasonInput);
+    await settle();
+    check("10. Non-empty Allow reason submits and advances FIFO to 1 of 3 (req-a2)", () => {
+      const log = host.getAnswersLog();
+      return log.length === 1 &&
+        log[0].pane === "a" &&
+        log[0].requestId === "req-a1" &&
+        log[0].decision === "allow" &&
+        log[0].message === "Verified all 18 echo steps" &&
+        drawerA()?.dataset.request === "req-a2" &&
+        (drawerA()?.textContent ?? "").includes("1 of 3");
+    });
+
+    // Newly promoted card req-a2 has a fresh 400 ms quiet gate.
+    host.advanceNow(450);
+    press("v");
+    await settle();
+    check("11. Pressing v expands diff preview on Edit approval", () =>
+      $('.mavi-review-diff', paneA())?.dataset.expanded === "true");
+    press("v");
+    await settle();
+    check("12. Pressing v again collapses diff preview", () =>
+      $('.mavi-review-diff', paneA())?.dataset.expanded === "false");
+
+    // Test [inert] ancestor suppression (expanded terminal dock).
+    host.setViewInert(true);
+    await settle();
+    check("13. Inert ancestor deactivates drawer A", () => drawerA()?.dataset.active === "false");
+    press("Escape");
+    window.dispatchEvent(new CustomEvent(KEYMAP_ACTION_EVENT, { detail: { action: "mavi.deny" }, cancelable: true }));
+    await settle();
+    check("14. Inert ancestor suppresses Escape and KEYMAP_ACTION_EVENT", () =>
+      host.getAnswersLog().length === 1 && drawerA()?.dataset.request === "req-a2");
+
+    // Remove [inert] -> leave() marked returned, so first input after 450 ms is dropped.
+    host.setViewInert(false);
+    await settle();
+    host.advanceNow(450);
+    press("Escape");
+    await settle();
+    check("15. Returning from inert drops first input and restarts quiet gate", () =>
+      host.getAnswersLog().length === 1 && drawerA()?.dataset.request === "req-a2");
+
+    // After another 450 ms, Escape denies req-a2 and advances to req-a3 (hiddenBytes).
+    host.advanceNow(450);
+    press("Escape");
+    await settle();
+    check("16. Escape after re-arm denies req-a2 and advances to req-a3 (hiddenBytes)", () => {
+      const log = host.getAnswersLog();
+      return log.length === 2 && log[1].requestId === "req-a2" && log[1].decision === "deny" && drawerA()?.dataset.request === "req-a3";
+    });
+
+    // req-a3 has hiddenBytes -> Allow is disarmed.
+    host.advanceNow(450);
+    press("2");
+    await settle();
+    check("17. hiddenBytes disarms Allow and keeps drawer on choose stage", () =>
+      drawerA()?.dataset.stage === "choose" && !!$('[data-testid="mavi-review-hidden-warning"]', paneA()));
+    press("Escape");
+    await settle();
+    check("18. Escape denies hiddenBytes request and advances to req-a4 (AskUserQuestion)", () =>
+      drawerA()?.dataset.request === "req-a4" && (drawerA()?.textContent ?? "").includes("1 of 1"));
+
+    // Multi-select AskUserQuestion: Enter with nothing ticked fails; Space + 2 + Enter submits both!
+    host.advanceNow(450);
+    press("Enter");
+    await settle();
+    check("19. Multi-select rejects Enter with nothing ticked", () =>
+      host.getAnswersLog().length === 3 && !!$('[data-testid="mavi-review-error"]', paneA()));
+
+    press(" "); // tick option 1 ("Unit")
+    await settle();
+    press("2"); // tick option 2 ("Browser")
+    await settle();
+    press("Enter");
+    await settle();
+    check("20. Multi-select Space + 2 + Enter submits both ticked options", () => {
+      const log = host.getAnswersLog();
+      return log.length === 4 &&
+        log[3].requestId === "req-a4" &&
+        log[3].decision === "allow" &&
+        (log[3].message ?? "").includes("Unit, Browser");
+    });
+
+    // Pane B was completely untouched during all pane A shortcuts!
+    check("21. Unfocused pane B remained untouched throughout pane A triage", () =>
+      drawerB()?.dataset.request === "req-b1" &&
+      host.getAnswersLog().every((entry) => entry.pane === "a"));
+
+    // Switch focus to pane B -> after quiet gate, Escape denies req-b1.
+    host.setFocusedPane("b");
+    await settle();
+    check("22. Focusing pane B activates drawer B", () => drawerB()?.dataset.active === "true");
+    host.advanceNow(450);
+    press("Escape");
+    await settle();
+    check("23. Focused pane B handles Escape and denies req-b1", () => {
+      const log = host.getAnswersLog();
+      return log.length === 5 && log[4].pane === "b" && log[4].requestId === "req-b1" && log[4].decision === "deny";
+    });
+
+    // PolicyActivity empty-reason rejection check.
+    const openModalBtn = $('[data-testid="policy-open-grant-modal"]');
+    openModalBtn?.click();
+    await settle();
+    const submitBtn = $('[data-testid="policy-grant-submit"]');
+    submitBtn?.click();
+    await settle();
+    const modalAlert = $('[data-testid="policy-grant-modal"] [role="alert"]');
+    check("24. PolicyActivity rejects empty capability grant reason without fabricating default text", () =>
+      createdGrants.length === 0 && (modalAlert?.textContent ?? "").includes("reason"));
+
+    const grantReasonInput = $('[data-testid="policy-grant-reason"]');
+    grantReasonInput.value = "release verification build";
+    grantReasonInput.dispatchEvent(new Event("input", { bubbles: true }));
+    submitBtn?.click();
+    await settle();
+    check("25. PolicyActivity submits capability grant with non-empty reason", () =>
+      createdGrants.length === 1 && createdGrants[0].reason === "release verification build");
+
+    check("26. No uncaught page errors", () => errors.length === 0);
+    }
+  } catch (err) {
+    stopped(err);
+  }
+
+  const payload = { results, errors };
+  document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify(payload)));
+  const passed = results.filter((r) => r.pass).length;
+  document.getElementById("result").textContent = `${passed}/${results.length} passed${errors.length ? ` · ${errors.length} errors` : ""}`;
+  if (!params.has("shot") && params.has("report")) {
+    await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+  }
+</script>
+</body>
+</html>

@@ -520,6 +520,10 @@ pub(crate) fn create_grant_at(
     if normalized_globs.is_empty() && normalized_prefixes.is_empty() {
         return Err("capability grant must specify at least one path_glob or argv_prefix".into());
     }
+    let reason = request.reason.trim();
+    if reason.is_empty() {
+        return Err("capability grant must specify a non-empty reason".into());
+    }
 
     let repo_root = validate_repo_root(repo_path)?;
     let _guard = GRANTS_IO_LOCK
@@ -544,7 +548,7 @@ pub(crate) fn create_grant_at(
         id,
         repo_path: repo_root.to_string_lossy().into_owned(),
         granted_by,
-        reason: request.reason.trim().to_string(),
+        reason: reason.to_string(),
         path_globs: normalized_globs,
         argv_prefixes: normalized_prefixes,
         created_at_epoch_secs: now_secs,
@@ -973,5 +977,28 @@ mod tests {
             1_700_000_000,
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn rejects_empty_and_whitespace_reasons() {
+        let repo = temp_repo();
+        let repo_str = repo.path().to_str().unwrap();
+        for bad_reason in ["", "   ", "\t\n"] {
+            let err = create_grant_at(
+                repo_str,
+                CreateGrantRequest {
+                    ttl_secs: 300,
+                    path_globs: vec!["src/**".into()],
+                    argv_prefixes: vec!["cargo test".into()],
+                    reason: bad_reason.into(),
+                    granted_by: Some("human".into()),
+                },
+                1_700_000_000,
+            );
+            assert!(
+                err.is_err(),
+                "expected empty/whitespace reason {bad_reason:?} to be rejected"
+            );
+        }
     }
 }
