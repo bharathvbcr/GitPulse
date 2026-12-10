@@ -38,6 +38,8 @@ pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
 
 use crate::commands::off_thread;
 use crate::ipc_error::{CommandError, IpcError};
+use crate::isolation::effective::EnforcedIsolationPolicy;
+use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
 use serde::{Deserialize, Serialize};
 pub use session::MaviBackend;
 use session::{MaviSummary, MaviTarget, Session};
@@ -214,6 +216,145 @@ fn check_mode_for(target: &MaviTarget, mode: &str) -> Result<(), String> {
     }
 }
 
+fn active_non_native_floor(enforced: &EnforcedIsolationPolicy) -> Option<IsolationPosture> {
+    enforced
+        .floor
+        .as_ref()
+        .map(|floor| floor.min_posture)
+        .filter(|posture| *posture != IsolationPosture::Native)
+}
+
+/// Fail-closed isolation gate evaluated before any Mavi process is spawned.
+fn check_start_isolation(
+    request: &StartRequest,
+    enforced: &EnforcedIsolationPolicy,
+) -> Result<(), String> {
+    if request.host.is_some() {
+        if let Some(floor_posture) = active_non_native_floor(enforced) {
+            return Err(format!(
+                "Remote SSH Mavi threads cannot enforce the active '{}' enterprise isolation floor and require Native posture or a future supervised backend.",
+                floor_posture.as_str()
+            ));
+        }
+        return Ok(());
+    }
+
+    if request.backend == MaviBackend::Acp && enforced.policy.posture != IsolationPosture::Native {
+        return Err(format!(
+            "Custom ACP Mavi threads run unsandboxed host binaries and cannot start under '{}' runtime isolation posture. Switch runtime isolation posture to Native or use a local Claude or Codex thread.",
+            enforced.policy.posture.as_str()
+        ));
+    }
+
+    if enforced.policy.posture == IsolationPosture::Container {
+        return Err(
+            "Local Mavi threads execute on the host and do not enforce 'container' runtime isolation; use a containerized terminal or switch runtime isolation posture to Contained or Native."
+                .into(),
+        );
+    }
+
+    if enforced.policy.posture != IsolationPosture::Native && request.mode.trim() == "bypass" {
+        return Err(format!(
+            "Permission mode 'bypass' cannot be combined with '{}' runtime isolation posture.",
+            enforced.policy.posture.as_str()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Fail-closed isolation gate for live mode switches (`cmd_mavi_set_mode`).
+fn check_mode_for_isolation(
+    target: &MaviTarget,
+    mode: &str,
+    enforced: &EnforcedIsolationPolicy,
+) -> Result<(), String> {
+    match target {
+        MaviTarget::Ssh { .. } => {
+            if let Some(floor_posture) = active_non_native_floor(enforced) {
+                return Err(format!(
+                    "Remote SSH Mavi threads cannot run under the active '{}' enterprise isolation floor.",
+                    floor_posture.as_str()
+                ));
+            }
+            refuse_unattended_remote(mode)
+        }
+        MaviTarget::Local { .. } => {
+            if enforced.policy.posture != IsolationPosture::Native && mode.trim() == "bypass" {
+                return Err(format!(
+                    "Permission mode 'bypass' cannot be combined with '{}' runtime isolation posture.",
+                    enforced.policy.posture.as_str()
+                ));
+            }
+            check_mode_for(target, mode)
+        }
+    }
+}
+
+fn validate_mode_switch_with_isolation(
+    target: &MaviTarget,
+    mode: &str,
+    acknowledged: bool,
+    enforced: &EnforcedIsolationPolicy,
+) -> Result<&'static str, String> {
+    let trimmed = mode.trim();
+    check_mode_for_isolation(target, trimmed, enforced)?;
+    crate::workbench::terminal_command::claude_control_permission_mode(trimmed, acknowledged)
+}
+
+#[cfg(not(windows))]
+fn merge_claude_settings_object(
+    args: &mut Vec<String>,
+    settings: serde_json::Value,
+) -> Result<(), String> {
+    let incoming = settings
+        .as_object()
+        .ok_or_else(|| "Claude sandbox settings must be a JSON object.".to_owned())?;
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let head = &args[..end];
+    if head.iter().any(|arg| arg.starts_with("--settings=")) {
+        return Err(
+            "cannot apply Contained Claude Code sandbox: --settings=<value> form is unsupported"
+                .to_owned(),
+        );
+    }
+    let settings_indices: Vec<usize> = head
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, arg)| (arg == "--settings").then_some(idx))
+        .collect();
+    if settings_indices.len() > 1 {
+        return Err(
+            "cannot apply Contained Claude Code sandbox: multiple --settings flags are not permitted"
+                .to_owned(),
+        );
+    }
+    if let Some(&at) = settings_indices.first() {
+        let Some(raw) = args.get(at + 1) else {
+            return Err(
+                "cannot apply Contained Claude Code sandbox: --settings flag is missing a value"
+                    .to_owned(),
+            );
+        };
+        let mut obj = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
+            .map_err(|_| {
+                "cannot apply Contained Claude Code sandbox: --settings must be a JSON object"
+                    .to_owned()
+            })?;
+        for (key, value) in incoming {
+            obj.insert(key.clone(), value.clone());
+        }
+        args[at + 1] = serde_json::Value::Object(obj).to_string();
+        return Ok(());
+    }
+    args.push("--settings".to_owned());
+    args.push(serde_json::Value::Object(incoming.clone()).to_string());
+    Ok(())
+}
+
 /// The agent's arguments for re-establishing a dropped ssh thread. The mode is
 /// the one the thread is in now, not the one it started in: a live
 /// `set_mode` may have tightened it (edit to inspect, say), and a transport
@@ -235,9 +376,24 @@ fn reconnect_args(
 }
 
 fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
+    claude_args_with_isolation(request, None, &IsolationPolicy::default())
+}
+
+fn claude_args_with_isolation(
+    request: &StartRequest,
+    repo_root: Option<&Path>,
+    policy: &IsolationPolicy,
+) -> Result<Vec<String>, String> {
     let mode = request.mode.trim();
     if mode.is_empty() {
         return Err("Unsupported provider permission mode.".into());
+    }
+    let remote = request.host.is_some();
+    if !remote && policy.posture != IsolationPosture::Native && mode == "bypass" {
+        return Err(format!(
+            "Permission mode 'bypass' cannot be combined with '{}' runtime isolation posture.",
+            policy.posture.as_str()
+        ));
     }
     // An unanswered question is not consent, and a terminal agent waiting on
     // the person must be named to them: said to the agent up front.
@@ -245,14 +401,14 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         "--append-system-prompt".to_owned(),
         wire::AGENT_GUIDANCE.to_owned(),
     ];
-    // A remote agent never gets the switch that lets a live control request
-    // move it into bypass: the mode refusal is Waylode's, this is the agent's
-    // own second wall (spec 004 [T-06]).
-    let remote = request.host.is_some();
+    // A remote agent or an isolated local agent never gets the switch that lets
+    // a live control request move it into bypass: the mode refusal is Waylode's,
+    // this is the agent's own second wall (spec 004 [T-06]).
+    let disallow_bypass_switch = remote || policy.posture != IsolationPosture::Native;
     args.extend(
         CLAUDE_STRUCTURED
             .iter()
-            .filter(|flag| !(remote && **flag == ALLOW_BYPASS_SWITCH))
+            .filter(|flag| !(disallow_bypass_switch && **flag == ALLOW_BYPASS_SWITCH))
             .map(|s| (*s).to_owned()),
     );
     if let Some(id) = request
@@ -278,13 +434,46 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         args.push("--model".into());
         args.push(model.to_owned());
     }
-    let expanded = crate::workbench::terminal_command::apply_permission_mode(
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
         Some(mode),
         request.acknowledged,
         Some(args),
-    )?;
-    Ok(expanded.unwrap_or_default())
+    )?
+    .unwrap_or_default();
+
+    #[cfg(windows)]
+    {
+        let _ = repo_root;
+        if !remote && policy.posture == IsolationPosture::Contained {
+            return Err(
+                crate::isolation::provider_sandbox::NATIVE_WINDOWS_CLAUDE_REFUSAL.to_owned(),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    if !remote && policy.posture == IsolationPosture::Contained {
+        let root = repo_root.ok_or_else(|| {
+            "Local Claude Mavi thread requires a repository root for Contained isolation."
+                .to_owned()
+        })?;
+        let git_common_dir =
+            crate::isolation::provider_sandbox::detect_git_common_dir_best_effort(root);
+        let home_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let sandbox_settings = crate::isolation::provider_sandbox::build_claude_sandbox_settings(
+            root,
+            git_common_dir.as_deref(),
+            policy,
+            home_dir.as_deref(),
+        )?;
+        merge_claude_settings_object(&mut expanded, sandbox_settings)?;
+        crate::isolation::provider_sandbox::reject_bypass_args(&expanded)?;
+    }
+
+    Ok(expanded)
 }
 
 /// `program` resolved on the PATH a GUI launch can see, as an absolute path.
@@ -364,20 +553,27 @@ fn start(
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
+    let enforced = crate::isolation::effective::effective_isolation_policy_with_floor()
+        .map_err(CommandError::plain)?;
+    start_with_isolation(state, request, emit, &enforced)
+}
+
+fn start_with_isolation(
+    state: &MaviState,
+    request: StartRequest,
+    emit: session::Emit,
+    enforced: &EnforcedIsolationPolicy,
+) -> Result<MaviSummary, CommandError> {
     if request.backend != MaviBackend::Claude && request.host.is_some() {
         return Err(CommandError::plain(
             "Codex and ACP Mavi threads currently run only in a local worktree.",
         ));
     }
+    check_start_isolation(&request, enforced).map_err(CommandError::plain)?;
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
     }
-    let claude_command_args = if request.backend == MaviBackend::Claude {
-        Some(claude_args(&request)?)
-    } else {
-        None
-    };
-    let (target, claude_command) = match (&request.repo_path, &request.host) {
+    let (target, claude_command_args, claude_command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
             crate::repository_trust::require(&root)?;
@@ -385,23 +581,27 @@ fn start(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
-            let cmd = if let Some(args) = &claude_command_args {
+            let (args_opt, cmd) = if request.backend == MaviBackend::Claude {
+                let args = claude_args_with_isolation(&request, Some(&root), &enforced.policy)?;
                 let (program, path) = resolve("claude")?;
                 let mut command = command_for(&program, path);
-                command.args(args).current_dir(&root_text);
+                command.args(&args).current_dir(&root_text);
                 if let Some(owner) = owner_key_for(&request) {
                     command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
                 }
-                Some(command)
+                (Some(args), Some(command))
             } else {
-                None
+                (None, None)
             };
-            (MaviTarget::Local { root: root_text }, cmd)
+            (MaviTarget::Local { root: root_text }, args_opt, cmd)
         }
         (None, Some(host)) => {
-            let args = claude_command_args.as_ref().ok_or_else(|| {
-                CommandError::plain("SSH is supported only for Claude Mavi threads.")
-            })?;
+            if request.backend != MaviBackend::Claude {
+                return Err(CommandError::plain(
+                    "SSH is supported only for Claude Mavi threads.",
+                ));
+            }
+            let args = claude_args(&request)?;
             let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
             if !ssh::valid_host(host) {
                 return Err(CommandError::plain(
@@ -417,13 +617,14 @@ fn start(
             let mut command = ssh_command(&program, path);
             command.args(ssh::ssh_args(
                 host,
-                &ssh::remote_command(&dir, "claude", args),
+                &ssh::remote_command(&dir, "claude", &args),
             ));
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
                     dir,
                 },
+                Some(args),
                 Some(command),
             )
         }
@@ -523,8 +724,18 @@ fn start(
                     let dir = dir.clone();
                     let base_request = request.clone();
                     let _ = args;
-                    let factory: session::ReconnectFactory =
-                        Arc::new(move |observed_conv_id, current_mode| {
+                    let factory: session::ReconnectFactory = Arc::new(
+                        move |observed_conv_id, current_mode| {
+                            let current_enforced =
+                                crate::isolation::effective::effective_isolation_policy_with_floor(
+                                )?;
+                            if let Some(floor_posture) = active_non_native_floor(&current_enforced)
+                            {
+                                return Err(format!(
+                                    "Remote SSH Mavi threads cannot reconnect under the active '{}' enterprise isolation floor.",
+                                    floor_posture.as_str()
+                                ));
+                            }
                             let args =
                                 reconnect_args(&base_request, observed_conv_id, current_mode)?;
                             let (program, path) = resolve("ssh")?;
@@ -534,7 +745,8 @@ fn start(
                                 &ssh::remote_command(&dir, "claude", &args),
                             ));
                             Ok(command)
-                        });
+                        },
+                    );
                     Some(session::ReconnectPolicy {
                         delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
                         factory,
@@ -553,8 +765,11 @@ fn start(
             )?
         }
         MaviBackend::Codex => {
-            let (approval_policy, sandbox_mode) =
-                codex::codex_policy_for_mode(&mode, request.acknowledged)?;
+            let (approval_policy, sandbox_mode) = codex::codex_policy_for_mode_with_posture(
+                &mode,
+                request.acknowledged,
+                enforced.policy.posture,
+            )?;
             let (program, _) = resolve("codex")?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
@@ -769,12 +984,15 @@ pub async fn cmd_mavi_set_mode(
 ) -> Result<MaviSummary, IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
+        let enforced = crate::isolation::effective::effective_isolation_policy_with_floor()
+            .map_err(CommandError::plain)?;
         let trimmed = mode.trim().to_owned();
         let session = state.get(&id)?;
-        check_mode_for(&session.target, &trimmed)?;
-        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
+        let wire_mode = validate_mode_switch_with_isolation(
+            &session.target,
             &trimmed,
             acknowledged.unwrap_or(false),
+            &enforced,
         )?;
         Ok(session.set_mode(trimmed, wire_mode)?)
     })
@@ -1233,5 +1451,184 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    fn enforced_policy(
+        posture: IsolationPosture,
+        floor_min_posture: Option<IsolationPosture>,
+    ) -> EnforcedIsolationPolicy {
+        use crate::isolation::effective::FloorTrustLevel;
+        use crate::isolation::policy::EnterprisePostureFloor;
+        let policy = IsolationPolicy {
+            posture,
+            ..Default::default()
+        };
+        let floor = floor_min_posture.map(|min_posture| EnterprisePostureFloor {
+            min_posture,
+            mandatory_deny_read: Vec::new(),
+            allowed_domains_cap: Vec::new(),
+            allow_break_glass_devcontainer: false,
+        });
+        let trust_level = if floor.is_some() {
+            FloorTrustLevel::EnterpriseEnforced
+        } else {
+            FloorTrustLevel::None
+        };
+        EnforcedIsolationPolicy {
+            saved_policy: policy.clone(),
+            policy,
+            violations: Vec::new(),
+            floor,
+            trust_level,
+            org_id: floor_min_posture.map(|_| "acme-corp".to_owned()),
+        }
+    }
+
+    #[test]
+    fn contained_local_claude_blocks_bypass_omits_switch_and_injects_sandbox_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let enforced = enforced_policy(
+            IsolationPosture::Contained,
+            Some(IsolationPosture::Contained),
+        );
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+
+        // start_with_isolation rejects bypass even with acknowledged=true
+        for ack in [false, true] {
+            let mut bypass_req = request("bypass", ack);
+            bypass_req.repo_path = Some(dir.path().to_string_lossy().into_owned());
+            let err = start_with_isolation(&state, bypass_req, emit.clone(), &enforced)
+                .expect_err("bypass must be refused under Contained posture");
+            assert!(
+                err.message().contains("bypass") && err.message().contains("contained"),
+                "unexpected error: {}",
+                err.message()
+            );
+        }
+
+        // claude_args_with_isolation rejects bypass
+        assert!(
+            claude_args_with_isolation(&request("bypass", true), Some(dir.path()), &policy)
+                .is_err()
+        );
+
+        // Non-bypass local Claude omits --allow-dangerously-skip-permissions and merges --settings
+        #[cfg(not(windows))]
+        {
+            let args =
+                claude_args_with_isolation(&request("ask", false), Some(dir.path()), &policy)
+                    .expect("contained local Claude args build");
+            assert!(
+                !args.iter().any(|a| a == ALLOW_BYPASS_SWITCH),
+                "must omit {ALLOW_BYPASS_SWITCH} under Contained posture: {args:?}"
+            );
+            let settings_idx = args
+                .iter()
+                .position(|a| a == "--settings")
+                .expect("must inject --settings under Contained posture");
+            let settings_json: serde_json::Value =
+                serde_json::from_str(&args[settings_idx + 1]).expect("valid settings JSON");
+            assert_eq!(settings_json["sandbox"]["enabled"], true);
+            assert_eq!(settings_json["sandbox"]["failIfUnavailable"], true);
+            assert_eq!(
+                settings_json["permissions"]["disableBypassPermissionsMode"],
+                "disable"
+            );
+        }
+    }
+
+    #[test]
+    fn mode_switch_rejects_bypass_under_contained_and_container_postures() {
+        let local = MaviTarget::Local { root: "/r".into() };
+        let ssh = MaviTarget::Ssh {
+            host: "devbox".into(),
+            dir: "~/repo".into(),
+        };
+        let native = enforced_policy(IsolationPosture::Native, None);
+        let contained = enforced_policy(IsolationPosture::Contained, None);
+        let contained_floor = enforced_policy(
+            IsolationPosture::Contained,
+            Some(IsolationPosture::Contained),
+        );
+        let container = enforced_policy(IsolationPosture::Container, None);
+
+        // Native local still permits bypass with acknowledgement.
+        assert!(validate_mode_switch_with_isolation(&local, "bypass", true, &native).is_ok());
+        // Contained and Container reject bypass even with acknowledgement.
+        assert!(validate_mode_switch_with_isolation(&local, "bypass", true, &contained).is_err());
+        assert!(validate_mode_switch_with_isolation(&local, "bypass", true, &container).is_err());
+        // Non-bypass modes remain allowed locally under Contained.
+        assert!(validate_mode_switch_with_isolation(&local, "edit", false, &contained).is_ok());
+        // SSH mode switch is refused under an active non-Native floor.
+        assert!(validate_mode_switch_with_isolation(&ssh, "ask", false, &contained_floor).is_err());
+        // Without a floor, SSH still accepts SSH_MODES.
+        assert!(validate_mode_switch_with_isolation(&ssh, "ask", false, &native).is_ok());
+    }
+
+    #[test]
+    fn start_refuses_acp_under_contained_and_container_postures() {
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+        for posture in [IsolationPosture::Contained, IsolationPosture::Container] {
+            let enforced = enforced_policy(posture, None);
+            let mut req = request("ask", false);
+            req.backend = MaviBackend::Acp;
+            req.repo_path = Some("/tmp/repo".into());
+            req.launcher_id = Some("custom-acp".into());
+            let err = start_with_isolation(&state, req, emit.clone(), &enforced)
+                .expect_err("ACP must be refused under non-Native posture");
+            assert!(
+                err.message().contains("ACP") && err.message().contains(posture.as_str()),
+                "unexpected error for {posture:?}: {}",
+                err.message()
+            );
+        }
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn start_refuses_ssh_under_verified_non_native_enterprise_floor() {
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+        for floor_posture in [IsolationPosture::Contained, IsolationPosture::Container] {
+            let enforced = enforced_policy(floor_posture, Some(floor_posture));
+            let mut req = request("ask", false);
+            req.host = Some("devbox".into());
+            req.dir = Some("~/repo".into());
+            let err = start_with_isolation(&state, req, emit.clone(), &enforced)
+                .expect_err("SSH must be refused under non-Native enterprise floor");
+            assert!(
+                err.message().contains("SSH") && err.message().contains(floor_posture.as_str()),
+                "unexpected error for {floor_posture:?}: {}",
+                err.message()
+            );
+        }
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn start_refuses_all_local_mavi_backends_under_container_posture() {
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+        let enforced = enforced_policy(IsolationPosture::Container, None);
+        for backend in [MaviBackend::Claude, MaviBackend::Codex, MaviBackend::Acp] {
+            let mut req = request("ask", false);
+            req.backend = backend;
+            req.repo_path = Some("/tmp/repo".into());
+            let err = start_with_isolation(&state, req, emit.clone(), &enforced)
+                .expect_err("local Mavi must be refused under Container posture");
+            assert!(
+                err.message().contains("container"),
+                "unexpected error for {backend:?}: {}",
+                err.message()
+            );
+        }
     }
 }

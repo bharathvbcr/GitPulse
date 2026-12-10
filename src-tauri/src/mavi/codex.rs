@@ -9,6 +9,7 @@ use crate::acp::protocol::{
     AcpPermissionDecision, ContentBlock, SessionUpdate, SessionUpdateNotification, StopReason,
 };
 use crate::acp::{AcpClient, AcpEvent, AcpLaunchConfig};
+use crate::isolation::policy::IsolationPosture;
 use crate::remote::codex_app_server::{
     CodexAppServerClient, CodexApprovalPolicy, CodexApprovalRequest, CodexLaunchConfig,
     CodexNotification, CodexSandboxMode,
@@ -25,33 +26,68 @@ pub fn codex_policy_for_mode(
     mode: &str,
     acknowledged: bool,
 ) -> Result<(CodexApprovalPolicy, CodexSandboxMode), String> {
-    if mode == "bypass" && !acknowledged {
+    codex_policy_for_mode_with_posture(mode, acknowledged, IsolationPosture::Native)
+}
+
+/// Maps a Mavi permission mode onto immutable Codex host-owned policy settings,
+/// clamped by the effective runtime [`IsolationPosture`].
+///
+/// Under [`IsolationPosture::Contained`], `bypass` and
+/// [`CodexSandboxMode::DangerFullAccess`] are rejected fail-closed even when
+/// `acknowledged == true`. Under [`IsolationPosture::Container`], local Codex
+/// Mavi threads are refused because containerized Mavi is unsupported.
+pub fn codex_policy_for_mode_with_posture(
+    mode: &str,
+    acknowledged: bool,
+    posture: IsolationPosture,
+) -> Result<(CodexApprovalPolicy, CodexSandboxMode), String> {
+    let trimmed = mode.trim();
+    if posture == IsolationPosture::Container {
+        return Err(
+            "Local Codex Mavi threads execute on the host and cannot run under 'container' runtime isolation posture."
+                .into(),
+        );
+    }
+    if posture != IsolationPosture::Native && trimmed == "bypass" {
+        return Err(format!(
+            "Permission mode 'bypass' cannot be combined with '{}' runtime isolation posture.",
+            posture.as_str()
+        ));
+    }
+    if trimmed == "bypass" && !acknowledged {
         return Err("Bypass mode requires explicit acknowledgement.".into());
     }
-    if mode != "bypass" && acknowledged {
+    if trimmed != "bypass" && acknowledged {
         return Err("Only bypass mode takes an acknowledgement.".into());
     }
-    match mode {
-        "inspect" => Ok((CodexApprovalPolicy::Never, CodexSandboxMode::ReadOnly)),
-        "ask" => Ok((
+    let resolved = match trimmed {
+        "inspect" => (CodexApprovalPolicy::Never, CodexSandboxMode::ReadOnly),
+        "ask" => (
             CodexApprovalPolicy::OnRequest,
             CodexSandboxMode::WorkspaceWrite,
-        )),
-        "plan" => Ok((CodexApprovalPolicy::Untrusted, CodexSandboxMode::ReadOnly)),
-        "edit" => Ok((
+        ),
+        "plan" => (CodexApprovalPolicy::Untrusted, CodexSandboxMode::ReadOnly),
+        "edit" => (
             CodexApprovalPolicy::OnFailure,
             CodexSandboxMode::WorkspaceWrite,
-        )),
-        "preapproved" | "auto_review" => Ok((
+        ),
+        "preapproved" | "auto_review" => (
             CodexApprovalPolicy::OnRequest,
             CodexSandboxMode::WorkspaceWrite,
-        )),
-        "bypass" => Ok((
+        ),
+        "bypass" => (
             CodexApprovalPolicy::Never,
             CodexSandboxMode::DangerFullAccess,
-        )),
-        other => Err(format!("Unsupported permission mode for Codex: {other}")),
+        ),
+        other => return Err(format!("Unsupported permission mode for Codex: {other}")),
+    };
+    if posture != IsolationPosture::Native && resolved.1 == CodexSandboxMode::DangerFullAccess {
+        return Err(format!(
+            "Codex sandbox mode 'danger-full-access' is forbidden under '{}' runtime isolation posture.",
+            posture.as_str()
+        ));
     }
+    Ok(resolved)
 }
 
 /// Maps Mavi's `allow`/`deny` decision onto Codex's P0-4 decision surface.
@@ -979,6 +1015,45 @@ mod tests {
                 CodexApprovalPolicy::Never,
                 CodexSandboxMode::DangerFullAccess
             )
+        );
+    }
+
+    #[test]
+    fn codex_policy_under_contained_posture_rejects_bypass_and_danger_full_access() {
+        for mode in ["bypass", " bypass "] {
+            for acknowledged in [false, true] {
+                let err = codex_policy_for_mode_with_posture(
+                    mode,
+                    acknowledged,
+                    IsolationPosture::Contained,
+                )
+                .unwrap_err();
+                assert!(
+                    err.contains("bypass") && err.contains("contained"),
+                    "unexpected error: {err}"
+                );
+            }
+        }
+        for mode in [
+            "inspect",
+            "ask",
+            "plan",
+            "edit",
+            "preapproved",
+            "auto_review",
+        ] {
+            let (_, sandbox) =
+                codex_policy_for_mode_with_posture(mode, false, IsolationPosture::Contained)
+                    .unwrap();
+            assert_ne!(
+                sandbox,
+                CodexSandboxMode::DangerFullAccess,
+                "mode {mode} must never use DangerFullAccess under Contained posture"
+            );
+        }
+        assert!(
+            codex_policy_for_mode_with_posture("ask", false, IsolationPosture::Container).is_err(),
+            "Container posture must refuse local Codex Mavi sessions"
         );
     }
 

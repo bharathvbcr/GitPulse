@@ -46,8 +46,10 @@ use serde::{Deserialize, Serialize};
 
 /// Largest accepted frame body.
 pub const MAX_FRAME: usize = 64 * 1024;
-/// Default wait for the Mac's verdict (the spec's lid-close hold).
-pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
+/// Default wait for the Mac's verdict (strictly shorter than the 10-second
+/// `PreToolUse` hook timeout in `plugins/waylode/hooks/hooks.json` so a
+/// timed-out relay emits an explicit deny before Claude Code fails open).
+pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(8);
 /// Upper bound on a configured deadline; a larger value is clamped.
 pub const MAX_DEADLINE: Duration = Duration::from_secs(600);
 /// Domain separator prefixed to every signed verdict.
