@@ -74,6 +74,48 @@ export function detectLanguageFromPath(filePath: string): SupportedLanguage {
   return "plaintext";
 }
 
+const BACKEND_SPECIAL_BASENAMES = new Set([
+  "dockerfile",
+  "containerfile",
+  "makefile",
+  "justfile",
+]);
+
+const BACKEND_PLAIN_EXTENSIONS = new Set([
+  "txt",
+  "text",
+  "plaintext",
+  "diff",
+  "patch",
+  "log",
+]);
+
+/**
+ * Extracts a normalized language/extension hint for Rust `cmd_syntax_highlight`
+ * (Tree-sitter + 100+ language syntect fallback), bypassing the closed 18-language
+ * frontend regex whitelist. Returns `null` for plain text / log / diff formats
+ * or paths without a usable basename/extension so callers skip IPC.
+ */
+export function detectBackendLanguageFromPath(filePath: string): string | null {
+  if (!filePath) return null;
+  const basename = filePath.split(/[\\/]/).pop()?.trim().toLowerCase() ?? "";
+  if (!basename) return null;
+
+  if (BACKEND_SPECIAL_BASENAMES.has(basename)) return basename;
+
+  const dot = basename.lastIndexOf(".");
+  if (dot !== -1) {
+    const ext = basename.slice(dot + 1);
+    if (!ext || BACKEND_PLAIN_EXTENSIONS.has(ext)) return null;
+    for (const special of BACKEND_SPECIAL_BASENAMES) {
+      if (basename.startsWith(`${special}.`)) return special;
+    }
+    return ext;
+  }
+
+  return null;
+}
+
 const JS_KEYWORDS = new Set([
   "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
   "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally",

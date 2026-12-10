@@ -1,6 +1,18 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { highlightDiffSides, resolveLineTokens, usesBackendHighlight } from "../diff/highlight";
+  import {
+    detectBackendLanguageFromPath,
+    detectLanguageFromPath,
+    tokenClass,
+    type SyntaxToken,
+  } from "../files/syntaxHighlight";
+  import {
+    splitUnifiedPatch,
+    type UnifiedDiffLine,
+    type UnifiedFileStatus,
+  } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 
   interface Props {
@@ -87,6 +99,10 @@
 
   let expandedMap = $state<Record<string, boolean>>({});
   let lineLimits = $state<Record<string, number>>({});
+  let backendTokensByLine = new WeakMap<UnifiedDiffLine, SyntaxToken[]>();
+  let backendTokenRev = $state(0);
+  let requestedFileKeys = new Set<string>();
+  let patchHighlightGuard: AsyncGuard | null = null;
 
   const MAX_LINES_PER_FILE = 400;
   const LINE_CHUNK_SIZE = 400;
@@ -107,7 +123,62 @@
     expandedMap = initial;
     lineLimits = {};
     fileFilter = "";
+
+    patchHighlightGuard?.cancel();
+    const guard = createAsyncGuard();
+    patchHighlightGuard = guard;
+    backendTokensByLine = new WeakMap();
+    requestedFileKeys = new Set();
+
+    return () => {
+      guard.cancel();
+    };
   });
+
+  $effect(() => {
+    const currentFiles = files;
+    const guard = patchHighlightGuard;
+    if (!guard) return;
+    void expandedMap;
+
+    for (let i = 0; i < currentFiles.length; i += 1) {
+      const file = currentFiles[i];
+      const key = `${i}:${file.path}`;
+      if (!isExpanded(key) || file.binary || file.hunks.length === 0) continue;
+      if (requestedFileKeys.has(key)) continue;
+      requestedFileKeys.add(key);
+
+      const backendLang = detectBackendLanguageFromPath(file.path);
+      if (!usesBackendHighlight(backendLang)) continue;
+
+      const fileLines: UnifiedDiffLine[] = [];
+      for (const hunk of file.hunks) {
+        for (const line of hunk.lines) {
+          fileLines.push(line);
+        }
+      }
+      if (fileLines.length === 0) continue;
+
+      void highlightDiffSides(backendLang, fileLines).then((tokens) => {
+        if (!guard.isLive() || !tokens) return;
+        let updated = false;
+        for (let j = 0; j < fileLines.length; j += 1) {
+          const lineTokens = tokens[j];
+          if (lineTokens) {
+            backendTokensByLine.set(fileLines[j], lineTokens);
+            updated = true;
+          }
+        }
+        if (updated) backendTokenRev += 1;
+      });
+    }
+  });
+
+  function tokensForLine(filePath: string, line: UnifiedDiffLine): SyntaxToken[] {
+    void backendTokenRev;
+    const documentTokens = backendTokensByLine.get(line);
+    return resolveLineTokens(line.text, detectLanguageFromPath(filePath), { documentTokens });
+  }
 
   function isExpanded(key: string): boolean {
     if (key in expandedMap) return expandedMap[key];
@@ -300,7 +371,15 @@
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
-                        <span class="px-1.5 flex-1">{line.text}</span>
+                        <span class="px-1.5 flex-1">
+                          {#if line.kind === "meta"}
+                            {line.text}
+                          {:else}
+                            {#each tokensForLine(file.path, line) as token}
+                              <span class={tokenClass(token.type)}>{token.text}</span>
+                            {/each}
+                          {/if}
+                        </span>
                       </div>
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
