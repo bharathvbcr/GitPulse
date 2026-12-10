@@ -20,7 +20,9 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import type { MaviModeId } from "../../mavi/client";
+  import { acpLauncherIdOf, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import type { MaviAttachmentDraft } from "../../mavi/types";
+  import { listCustomLaunchers, type CustomLauncherProfile } from "../../settings/platformOps";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
@@ -52,6 +54,8 @@
     onDropFiles,
     mode = "ask",
     remote = false,
+    modeDisabled = false,
+    modeDisabledReason = null,
     onChangeMode,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
@@ -85,19 +89,22 @@
     mode?: MaviModeId;
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
+    /** Live mode switching is unsupported for this thread's backend (Codex/ACP). */
+    modeDisabled?: boolean;
+    modeDisabledReason?: string | null;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
     touchedFiles?: readonly string[];
-    pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
+    pendingHandoff?: { agent: MaviDefaultAgent; label?: string; model: string | null } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
-    onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
+    onPickAgentModel?: (agent: MaviDefaultAgent, model: string | null, label?: string) => void;
     onConfirmHandoff?: () => void;
     onDismissHandoff?: () => void;
   } = $props();
@@ -121,6 +128,7 @@
   let filesLoading = $state(false);
   let loadedRepoPath = "";
   let modelsRequested = false;
+  let acpLaunchers = $state<CustomLauncherProfile[]>([]);
 
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
@@ -154,7 +162,11 @@
       agyCatalogState?.status === "ready"
         ? agyCatalogState.catalog.models
         : agyCatalogState?.previous?.models;
-    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
+    return buildAgentModelOptions({
+      claude: claudeModels,
+      acp: acpLaunchers.map((p) => ({ id: p.id, label: p.label })),
+      agy: agyModels,
+    });
   });
 
   let slashCommands = $derived(
@@ -219,6 +231,13 @@
       modelsRequested = true;
       void loadAgentModels("claude");
       void loadAgentModels("agy");
+      void listCustomLaunchers()
+        .then((list) => {
+          acpLaunchers = list.filter((p) => p.mode === "acp");
+        })
+        .catch(() => {
+          acpLaunchers = [];
+        });
     }
   });
 
@@ -281,11 +300,20 @@
   function handleSelectAgentModel(opt: AgentModelOption) {
     if (onPickAgentModel) {
       void applyReplacement("");
-      onPickAgentModel(opt.agent, opt.model);
+      onPickAgentModel(opt.agent, opt.model, opt.isAgentDefault ? opt.label : opt.agentLabel);
     } else {
       const mention = `&${opt.agent}${opt.model ? `:${opt.model}` : ""} `;
       void applyReplacement(mention);
     }
+  }
+
+  function handoffBannerText(handoff: { agent: MaviDefaultAgent; label?: string; model: string | null }): string {
+    const suffix = handoff.model ? ` · ${handoff.model}` : "";
+    if (handoff.agent === "agy") return `Hand off to Antigravity${suffix}`;
+    if (handoff.agent === "codex") return `New Codex thread${suffix}`;
+    const acpId = acpLauncherIdOf(handoff.agent);
+    if (acpId) return `New ${handoff.label || acpId} (ACP) thread${suffix}`;
+    return `New Claude Code thread${suffix}`;
   }
 
   function selectActiveItem() {
@@ -556,7 +584,7 @@
     {#if pendingHandoff}
       <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {handoffBannerText(pendingHandoff)}
         </span>
         <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
         <button
@@ -647,7 +675,8 @@
               place="above"
               requireBypassAck={true}
               {remote}
-              {disabled}
+              disabled={disabled || modeDisabled}
+              disabledReason={modeDisabled ? modeDisabledReason : null}
               busy={changingMode}
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}

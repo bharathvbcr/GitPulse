@@ -37,6 +37,7 @@
   let {
     mode,
     disabled = false,
+    disabledReason = null,
     busy = false,
     place = "below",
     requireBypassAck = false,
@@ -46,6 +47,8 @@
   }: {
     mode: MaviModeId;
     disabled?: boolean;
+    /** Explanation shown on the trigger title when disabled (e.g. non-Claude live mode lock). */
+    disabledReason?: string | null;
     busy?: boolean;
     place?: "above" | "below";
     requireBypassAck?: boolean;
@@ -159,7 +162,7 @@
     disabled={disabled || isBusy}
     aria-expanded={open}
     aria-haspopup="dialog"
-    title={modeInfo.hint}
+    title={disabled && disabledReason ? disabledReason : modeInfo.hint}
     data-testid={testId}
     onclick={toggle}
   >

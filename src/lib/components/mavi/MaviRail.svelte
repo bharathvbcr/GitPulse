@@ -12,7 +12,7 @@
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import { backendLabel, STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -35,7 +35,8 @@
       const label = targetLabel(record.target);
       if (tokens.length > 0) {
         const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText}`;
+        const backendText = backendLabel(record.backend, record.launcherId, true).toLowerCase();
+        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText} ${backendText}`;
         if (!tokens.every((token) => haystack.includes(token))) continue;
       }
       const key = `${record.target.kind}:${label}`;
@@ -116,13 +117,16 @@
   async function remove(record: ThreadRecord) {
     const summary = maviStore.summaryOf(record);
     const live = !!summary && summary.phase !== "ended";
+    const isClaude = (summary?.backend ?? record.backend ?? "claude") === "claude";
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
         `Removes “${record.title}” from Mavi's list` +
         (live ? " and ends its agent" : "") +
-        ". Claude Code keeps the conversation's transcript" +
-        (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
+        (isClaude
+          ? ". Claude Code keeps the conversation's transcript" +
+            (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : ".")
+          : "."),
       confirmLabel: "Remove",
     });
     if (ok) maviStore.forget(record.key);
@@ -206,6 +210,8 @@
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const activeBackend = maviStore.summaryOf(record)?.backend ?? record.backend ?? "claude"}
+          {@const tag = backendLabel(activeBackend, record.launcherId)}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -249,8 +255,18 @@
                 <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
-                  <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                  <span class="flex items-center justify-between gap-1.5 mt-0.5 min-w-0">
+                    <span
+                      class="mavi-backend-tag font-mono text-micro shrink-0"
+                      data-testid="mavi-rail-backend"
+                      data-backend={activeBackend}
+                      title={backendLabel(activeBackend, record.launcherId, true)}
+                    >
+                      {tag}
+                    </span>
+                    <span class="truncate text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
+                      {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    </span>
                   </span>
                 </span>
               </button>
@@ -377,5 +393,18 @@
   }
   .mavi-dot[data-tone="ok"] {
     background: rgb(var(--c-ok));
+  }
+  .mavi-backend-tag {
+    padding: 0 5px;
+    border-radius: var(--gp-r-xs, 4px);
+    background: rgb(var(--c-surface) / 0.8);
+    border: 1px solid var(--gp-edge-soft);
+    color: rgb(var(--c-text-muted));
+    line-height: 1.45;
+  }
+  .mavi-thread-open .mavi-backend-tag {
+    color: rgb(var(--c-accent));
+    border-color: rgb(var(--c-accent) / 0.35);
+    background: rgb(var(--c-accent) / 0.12);
   }
 </style>

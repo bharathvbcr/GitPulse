@@ -27,8 +27,20 @@ export type MaviDensity = "compact" | "comfortable" | "spacious";
 export type MaviTextSize = "sm" | "md" | "lg";
 export type MaviSendKey = "enter" | "mod_enter";
 export type MaviMessageStyle = "bubbles" | "editorial";
-export type MaviDefaultAgent = "claude" | "agy";
+export type MaviDefaultAgent = "claude" | "codex" | "agy" | `acp:${string}`;
 export type MaviSummaryEngine = "claude" | "ai";
+
+const ACP_LAUNCHER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/** True when a Mavi agent selector names a configured ACP custom launcher (`acp:<id>`). */
+export function isAcpAgentSelection(value: unknown): value is `acp:${string}` {
+  return typeof value === "string" && value.startsWith("acp:") && ACP_LAUNCHER_ID_RE.test(value.slice(4));
+}
+
+/** Extracts the custom launcher id from an `acp:<id>` agent selector, or null for built-in agents. */
+export function acpLauncherIdOf(value: string): string | null {
+  return isAcpAgentSelection(value) ? value.slice(4) : null;
+}
 
 export interface MaviPrefs {
   railWidth: number;
@@ -134,7 +146,7 @@ function isMessageStyle(value: unknown): value is MaviMessageStyle {
 }
 
 function isDefaultAgent(value: unknown): value is MaviDefaultAgent {
-  return value === "claude" || value === "agy";
+  return value === "claude" || value === "codex" || value === "agy" || isAcpAgentSelection(value);
 }
 
 function isSummaryEngine(value: unknown): value is MaviSummaryEngine {

@@ -10,6 +10,7 @@
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
+  import { listCustomLaunchers, type CustomLauncherProfile } from "../../settings/platformOps";
   import {
     maviPrefs,
     type MaviChatWidth,
@@ -64,10 +65,36 @@
     { value: "editorial", label: "Editorial" },
   ];
 
-  const DEFAULT_AGENT_OPTIONS: readonly { value: MaviDefaultAgent; label: string }[] = [
+  const BUILTIN_DEFAULT_AGENT_OPTIONS: readonly { value: MaviDefaultAgent; label: string }[] = [
     { value: "claude", label: "Claude Code" },
+    { value: "codex", label: "Codex" },
     { value: "agy", label: "Antigravity" },
   ];
+
+  let acpLaunchers = $state<CustomLauncherProfile[]>([]);
+  let loadedLaunchers = false;
+
+  $effect(() => {
+    if (!open || loadedLaunchers) return;
+    loadedLaunchers = true;
+    void listCustomLaunchers()
+      .then((list) => {
+        acpLaunchers = list.filter((p) => p.mode === "acp");
+      })
+      .catch(() => {
+        acpLaunchers = [];
+      });
+  });
+
+  let defaultAgentOptions: readonly { value: MaviDefaultAgent; label: string; isAcp?: boolean }[] = $derived([
+    ...BUILTIN_DEFAULT_AGENT_OPTIONS.slice(0, 2),
+    ...acpLaunchers.map((p) => ({
+      value: `acp:${p.id}` as MaviDefaultAgent,
+      label: p.label.trim() || p.id,
+      isAcp: true,
+    })),
+    BUILTIN_DEFAULT_AGENT_OPTIONS[2]!,
+  ]);
 
   let sendKeyOptions: readonly { value: MaviSendKey; label: string }[] = $derived([
     { value: "enter", label: "Enter" },
@@ -198,18 +225,21 @@
         <div class="flex flex-col gap-2">
           <span class="text-meta font-medium text-textMuted">Defaults &amp; Behavior</span>
           <div class="flex flex-col gap-2.5">
-            <div class="flex items-center justify-between gap-3">
+            <div class="flex flex-col gap-1">
               <span class="gp-label">Default agent</span>
-              <div class="gp-segmented" data-size="sm" role="group" aria-label="Default agent">
-                {#each DEFAULT_AGENT_OPTIONS as opt (opt.value)}
+              <div class="gp-segmented w-full flex-wrap" data-size="sm" role="group" aria-label="Default agent">
+                {#each defaultAgentOptions as opt (opt.value)}
                   <button
                     type="button"
-                    class="gp-seg-btn justify-center"
+                    class="gp-seg-btn flex-1 justify-center gap-1"
                     data-active={maviPrefs.defaultAgent === opt.value}
                     aria-pressed={maviPrefs.defaultAgent === opt.value}
                     onclick={() => (maviPrefs.defaultAgent = opt.value)}
                   >
-                    {opt.label}
+                    <span class="truncate">{opt.label}</span>
+                    {#if opt.isAcp}
+                      <span class="text-micro font-mono opacity-75">ACP</span>
+                    {/if}
                   </button>
                 {/each}
               </div>

@@ -42,13 +42,18 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string; backend?: string; launcherId?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, {
+        backend: request.backend ?? "claude",
+        target,
+        mode: request.mode,
+        conversation_id: request.resume ?? null,
+      });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
@@ -874,5 +879,41 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("passes backend and launcherId on create and resume and persists them across restart", async () => {
+    const store = await freshStore();
+    const codexKey = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "edit",
+      backend: "codex",
+      firstMessage: "Refactor CLI",
+    });
+    expect(host.started.at(-1)).toMatchObject({ backend: "codex", mode: "edit", repoPath: "/repo" });
+    expect(store.record(codexKey)).toMatchObject({ backend: "codex" });
+    expect(store.record(codexKey)?.launcherId).toBeUndefined();
+    host.status!(summary("s1", { backend: "codex", phase: "ended", conversation_id: "thr-codex-99" }));
+
+    const acpKey = await store.create({
+      target: { kind: "local", repoPath: "/repo-acp" },
+      mode: "inspect",
+      backend: "acp",
+      launcherId: "opencode",
+      firstMessage: "Audit routes",
+    });
+    expect(host.started.at(-1)).toMatchObject({ backend: "acp", launcherId: "opencode", mode: "inspect", repoPath: "/repo-acp" });
+    expect(store.record(acpKey)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    host.status!(summary("s2", { backend: "acp", phase: "ended", conversation_id: "acp-sess-7" }));
+
+    // Simulate reload: backend, launcherId, and non-UUID conversation IDs come back from storage.
+    const reloaded = await freshStore();
+    expect(reloaded.record(codexKey)).toMatchObject({ backend: "codex", conversationId: "thr-codex-99" });
+    expect(reloaded.record(acpKey)).toMatchObject({ backend: "acp", launcherId: "opencode", conversationId: "acp-sess-7" });
+
+    await reloaded.resume(codexKey);
+    expect(host.started.at(-1)).toMatchObject({ backend: "codex", resume: "thr-codex-99" });
+
+    await reloaded.resume(acpKey);
+    expect(host.started.at(-1)).toMatchObject({ backend: "acp", launcherId: "opencode", resume: "acp-sess-7" });
   });
 });

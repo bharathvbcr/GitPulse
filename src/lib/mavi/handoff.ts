@@ -51,6 +51,9 @@ export function terminalHolding(
 
 /** Whether "Continue in terminal" can be offered now, and why not when it cannot. */
 export function canContinueInTerminal(record: ThreadRecord): HandoffResult {
+  if ((record.backend ?? "claude") !== "claude") {
+    return { ok: false, reason: "Continue in terminal is available only for Claude Code threads." };
+  }
   if (record.target.kind !== "local") return { ok: false, reason: "A thread on an SSH host cannot move to this computer's terminal." };
   if (!record.conversationId) return { ok: false, reason: "The agent has not saved a conversation yet." };
   if (record.movedToTerminalAt) return { ok: false, reason: "This conversation is already in a terminal tab." };
