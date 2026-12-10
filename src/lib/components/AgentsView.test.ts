@@ -72,9 +72,9 @@ describe("AgentsView", () => {
   });
 
   it("watches task attempts only while this surface is showing", () => {
-    expect(source).toContain("createBoardAgents");
-    expect(source).toContain("board.start()");
-    expect(source).toContain("board.stop()");
+    expect(source).toContain("liveRunsStore");
+    expect(source).toContain("board.acquire()");
+    expect(source).toContain("release()");
     expect(source).toContain('globalSurface === "agents"');
   });
 

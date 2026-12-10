@@ -160,6 +160,10 @@
             const item = { id: "repo-1", revision: 1, updated_at: 1, name: "GitPulse", identity_key: `local:${MAIN}/.git`, remote_url: null };
             return JSON.stringify({ ok: true, items: [item], total: 1, shown: 1, has_more: false, next_cursor: null });
           }
+          if (args.method === "runs.live_snapshot") {
+            const running = JSON.parse(runPage("running")).items;
+            return JSON.stringify({ ok: true, runs: running, complete: true, working_complete: true, pending: {} });
+          }
           if (args.method !== "runs.list") throw new Error(`unexpected workbench method ${args.method}`);
           return runPage(JSON.parse(args.input).state);
         },
@@ -596,6 +600,8 @@
 
         slot.release();
         taskMode = "empty";
+        const { emit: emitWorkbench } = await import("@tauri-apps/api/event");
+        await emitWorkbench("workbench-changed", { sequence: 1 });
         await until(() => !row("Fix the gate"), "the attempt did not leave after the board read it gone");
         mode = "fail";
         button("Refresh").click();
