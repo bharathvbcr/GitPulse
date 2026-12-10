@@ -571,6 +571,19 @@ pub async fn cmd_forge_load_context(
     off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
 }
 
+/// Load a single paginated section (`pull_requests`, `issues`, `workflow_runs`) from GitLab or Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_section_page(
+    repo: crate::github::forge::ForgeRepoRef,
+    section: String,
+    cursor: Option<String>,
+) -> Result<crate::github::GitHubSectionPage, IpcError> {
+    off_thread(move || {
+        crate::github::forge::load_non_github_forge_section_page(&repo, &section, cursor.as_deref())
+    })
+    .await
+}
+
 /// Post a note/comment on a GitLab MR or Bitbucket PR.
 #[tauri::command(async)]
 pub async fn cmd_forge_post_note(
@@ -598,9 +611,14 @@ pub async fn cmd_forge_post_note(
 pub async fn cmd_tracker_import_linear(
     team_key: Option<String>,
     limit: usize,
-) -> Result<Vec<crate::github::forge::trackers::WorkbenchImportedTask>, IpcError> {
+    cursor: Option<String>,
+) -> Result<crate::github::forge::trackers::TrackerImportPage, IpcError> {
     off_thread(move || {
-        crate::github::forge::trackers::fetch_linear_issues(team_key.as_deref(), limit)
+        crate::github::forge::trackers::fetch_linear_issues(
+            team_key.as_deref(),
+            limit,
+            cursor.as_deref(),
+        )
     })
     .await
 }
@@ -612,13 +630,15 @@ pub async fn cmd_tracker_import_jira(
     jql: String,
     email: Option<String>,
     limit: usize,
-) -> Result<Vec<crate::github::forge::trackers::WorkbenchImportedTask>, IpcError> {
+    cursor: Option<String>,
+) -> Result<crate::github::forge::trackers::TrackerImportPage, IpcError> {
     off_thread(move || {
         crate::github::forge::trackers::fetch_jira_issues(
             &site_base_url,
             &jql,
             email.as_deref(),
             limit,
+            cursor.as_deref(),
         )
     })
     .await

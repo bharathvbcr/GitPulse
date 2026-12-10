@@ -4,11 +4,12 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeHttpResponse, ForgeIssue,
+    ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
 };
+use crate::github::PaginatedList;
 use crate::ipc_error::CommandError;
-use http::Method;
+use http::{HeaderMap, Method};
 use serde::Deserialize;
 use url::Url;
 
@@ -52,7 +53,11 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+    fn get_response(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
@@ -72,8 +77,75 @@ impl GitLabProvider {
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
     }
+}
+
+fn parse_gitlab_page_cursor(cursor: Option<&str>) -> Result<u32, CommandError> {
+    match cursor.map(str::trim).filter(|c| !c.is_empty()) {
+        None => Ok(1),
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|&p| p >= 1)
+            .ok_or_else(|| CommandError::from(format!("Invalid GitLab page cursor: '{raw}'"))),
+    }
+}
+
+/// Extracts `(total_count, has_more, next_cursor)` from GitLab pagination
+/// headers (`X-Total`, `X-Next-Page`, and RFC 5988 `Link` fallback).
+pub fn parse_gitlab_pagination_headers(headers: &HeaderMap) -> (Option<u64>, bool, Option<String>) {
+    let total_count = headers
+        .get("x-total")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let next_from_header = headers
+        .get("x-next-page")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&p| p >= 1)
+        .map(|p| p.to_string());
+
+    let next_cursor = next_from_header.or_else(|| {
+        headers
+            .get("link")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_link_next_page)
+    });
+
+    let has_more = next_cursor.is_some();
+    (total_count, has_more, next_cursor)
+}
+
+fn parse_link_next_page(link_header: &str) -> Option<String> {
+    for part in link_header.split(',') {
+        let mut segments = part.split(';');
+        let url_part = segments.next()?.trim();
+        let is_next = segments.any(|param| {
+            let p = param.trim().to_ascii_lowercase();
+            p == "rel=\"next\"" || p == "rel=next"
+        });
+        if !is_next {
+            continue;
+        }
+        let raw_url = url_part.strip_prefix('<')?.strip_suffix('>')?.trim();
+        let parsed = Url::parse(raw_url).ok()?;
+        for (k, v) in parsed.query_pairs() {
+            if k == "page" {
+                if let Ok(page_num) = v.trim().parse::<u32>() {
+                    if page_num >= 1 {
+                        return Some(page_num.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 impl ForgeProvider for GitLabProvider {
@@ -84,19 +156,58 @@ impl ForgeProvider for GitLabProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+        cursor: Option<&str>,
+    ) -> Result<PaginatedList<ForgePullRequest>, CommandError> {
+        let page = parse_gitlab_page_cursor(cursor)?;
+        let resp = self.get_response(
+            repo,
+            &format!("merge_requests?state=opened&per_page=50&page={page}"),
+        )?;
+        let items = parse_gitlab_mrs(&resp.body)?;
+        let (total_count, has_more, next_cursor) = parse_gitlab_pagination_headers(&resp.headers);
+        Ok(PaginatedList {
+            items,
+            total_count,
+            has_more,
+            next_cursor,
+        })
     }
 
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
-        let body = self.get_json(repo, "pipelines?per_page=20")?;
-        parse_gitlab_pipelines(&body)
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+        cursor: Option<&str>,
+    ) -> Result<PaginatedList<ForgePipelineRun>, CommandError> {
+        let page = parse_gitlab_page_cursor(cursor)?;
+        let resp = self.get_response(repo, &format!("pipelines?per_page=20&page={page}"))?;
+        let items = parse_gitlab_pipelines(&resp.body)?;
+        let (total_count, has_more, next_cursor) = parse_gitlab_pagination_headers(&resp.headers);
+        Ok(PaginatedList {
+            items,
+            total_count,
+            has_more,
+            next_cursor,
+        })
     }
 
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
-        let body = self.get_json(repo, "issues?state=opened&per_page=30")?;
-        parse_gitlab_issues(&body)
+    fn list_issues(
+        &self,
+        repo: &ForgeRepoRef,
+        cursor: Option<&str>,
+    ) -> Result<PaginatedList<ForgeIssue>, CommandError> {
+        let page = parse_gitlab_page_cursor(cursor)?;
+        let resp = self.get_response(
+            repo,
+            &format!("issues?state=opened&per_page=50&page={page}"),
+        )?;
+        let items = parse_gitlab_issues(&resp.body)?;
+        let (total_count, has_more, next_cursor) = parse_gitlab_pagination_headers(&resp.headers);
+        Ok(PaginatedList {
+            items,
+            total_count,
+            has_more,
+            next_cursor,
+        })
     }
 
     fn post_note(
@@ -381,5 +492,37 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn parses_gitlab_pagination_headers_and_link_fallback() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-total", "134".parse().unwrap());
+        headers.insert("x-next-page", "2".parse().unwrap());
+        let (total, has_more, next_cursor) = parse_gitlab_pagination_headers(&headers);
+        assert_eq!(total, Some(134));
+        assert!(has_more);
+        assert_eq!(next_cursor.as_deref(), Some("2"));
+
+        let mut link_headers = reqwest::header::HeaderMap::new();
+        link_headers.insert(
+            "link",
+            r#"<https://gitlab.com/api/v4/projects/1/issues?page=3&per_page=50>; rel="next", <https://gitlab.com/api/v4/projects/1/issues?page=5&per_page=50>; rel="last""#
+                .parse()
+                .unwrap(),
+        );
+        let (total2, has_more2, next_cursor2) = parse_gitlab_pagination_headers(&link_headers);
+        assert_eq!(total2, None);
+        assert!(has_more2);
+        assert_eq!(next_cursor2.as_deref(), Some("3"));
+
+        let empty_headers = reqwest::header::HeaderMap::new();
+        assert_eq!(
+            parse_gitlab_pagination_headers(&empty_headers),
+            (None, false, None)
+        );
+        assert_eq!(parse_gitlab_page_cursor(Some("4")).unwrap(), 4);
+        assert!(parse_gitlab_page_cursor(Some("0")).is_err());
+        assert!(parse_gitlab_page_cursor(Some("bad")).is_err());
     }
 }

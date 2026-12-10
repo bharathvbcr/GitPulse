@@ -9,6 +9,7 @@
     importLinearIssues,
     importTasksToWorkbench,
     loadForgeContext,
+    loadForgeSectionPage,
     postForgeNote,
     type ForgeKind,
     type ForgeNoteReceipt,
@@ -16,6 +17,7 @@
     type WorkbenchImportedTask,
   } from "../../forge/client";
   import type { GitHubContext } from "../../github/types";
+  import { appendUniqueByKey, formatCountBadge } from "../../github/pagination";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
@@ -51,6 +53,7 @@
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
   let forgeContext = $state<GitHubContext | null>(null);
+  let loadingForgeSection = $state<"prs" | "issues" | "runs" | null>(null);
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
@@ -63,6 +66,10 @@
   let jiraEmail = $state("");
   let fetchLimit = $state(20);
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
+  let trackerTotalCount = $state<number | null>(null);
+  let trackerHasMore = $state(false);
+  let trackerNextCursor = $state<string | null>(null);
+  let loadingMoreTracker = $state(false);
   let selectedIds = $state<Set<string>>(new Set());
 
   $effect(() => {
@@ -126,11 +133,68 @@
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      const prCount = formatCountBadge(
+        forgeContext.pull_requests.length,
+        forgeContext.prs_total_count,
+        Boolean(forgeContext.prs_truncated),
+      );
+      const runCount = formatCountBadge(
+        forgeContext.workflow_runs.length,
+        forgeContext.runs_total_count,
+        Boolean(forgeContext.runs_truncated),
+      );
+      notice = `Loaded ${prCount} ${forgePrNoun(ref.kind)}(s) and ${runCount} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleLoadMoreForge(section: "prs" | "issues" | "runs") {
+    const ref = currentForgeRef();
+    if (!ref || !forgeContext || loadingForgeSection !== null) return;
+    const cursor =
+      section === "prs"
+        ? forgeContext.prs_next_cursor
+        : section === "issues"
+          ? forgeContext.issues_next_cursor
+          : forgeContext.runs_next_cursor;
+    if (!cursor) return;
+    loadingForgeSection = section;
+    error = null;
+    try {
+      const page = await loadForgeSectionPage(ref, section, cursor);
+      if (!forgeContext) return;
+      if (section === "prs") {
+        forgeContext = {
+          ...forgeContext,
+          pull_requests: appendUniqueByKey(forgeContext.pull_requests, page.pull_requests, (pr) => pr.number),
+          prs_truncated: page.has_more,
+          prs_total_count: page.total_count ?? forgeContext.prs_total_count ?? null,
+          prs_next_cursor: page.next_cursor,
+        };
+      } else if (section === "issues") {
+        forgeContext = {
+          ...forgeContext,
+          issues: appendUniqueByKey(forgeContext.issues, page.issues, (issue) => issue.number),
+          issues_truncated: page.has_more,
+          issues_total_count: page.total_count ?? forgeContext.issues_total_count ?? null,
+          issues_next_cursor: page.next_cursor,
+        };
+      } else {
+        forgeContext = {
+          ...forgeContext,
+          workflow_runs: appendUniqueByKey(forgeContext.workflow_runs, page.workflow_runs, (run) => run.id),
+          runs_truncated: page.has_more,
+          runs_total_count: page.total_count ?? forgeContext.runs_total_count ?? null,
+          runs_next_cursor: page.next_cursor,
+        };
+      }
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      loadingForgeSection = null;
     }
   }
 
@@ -158,7 +222,7 @@
     error = null;
     notice = null;
     try {
-      const items =
+      const page =
         trackerKind === "linear"
           ? await importLinearIssues(linearTeamKey || null, fetchLimit)
           : await importJiraIssues({
@@ -167,13 +231,43 @@
               email: jiraEmail || null,
               limit: fetchLimit,
             });
-      fetchedTasks = items;
-      selectedIds = new Set(items.map((item) => item.id));
-      notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
+      fetchedTasks = page.items;
+      trackerTotalCount = page.total_count;
+      trackerHasMore = page.has_more;
+      trackerNextCursor = page.next_cursor;
+      selectedIds = new Set(page.items.map((item) => item.id));
+      const countLabel = formatCountBadge(page.items.length, page.total_count, page.has_more);
+      notice = `Fetched ${countLabel} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleLoadMoreTrackerIssues() {
+    if (!trackerNextCursor || loadingMoreTracker || busy) return;
+    loadingMoreTracker = true;
+    error = null;
+    try {
+      const page =
+        trackerKind === "linear"
+          ? await importLinearIssues(linearTeamKey || null, fetchLimit, trackerNextCursor)
+          : await importJiraIssues({
+              siteBaseUrl: jiraBaseUrl,
+              jql: jiraJql,
+              email: jiraEmail || null,
+              limit: fetchLimit,
+              cursor: trackerNextCursor,
+            });
+      fetchedTasks = appendUniqueByKey(fetchedTasks, page.items, (item) => item.id);
+      trackerTotalCount = page.total_count ?? trackerTotalCount;
+      trackerHasMore = page.has_more;
+      trackerNextCursor = page.next_cursor;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      loadingMoreTracker = false;
     }
   }
 
@@ -313,8 +407,37 @@
 
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
-              <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+              <div class="text-meta text-textMuted flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span>
+                  {forgeContext.owner}/{forgeContext.repo} ·
+                  {formatCountBadge(forgeContext.pull_requests.length, forgeContext.prs_total_count, Boolean(forgeContext.prs_truncated))} open ·
+                  {formatCountBadge(forgeContext.issues.length, forgeContext.issues_total_count, forgeContext.issues_truncated)} issue(s) ·
+                  {formatCountBadge(forgeContext.workflow_runs.length, forgeContext.runs_total_count, Boolean(forgeContext.runs_truncated))} pipeline(s)
+                </span>
+                {#if forgeContext.issues_truncated && forgeContext.issues_next_cursor}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingForgeSection !== null}
+                    onclick={() => void handleLoadMoreForge("issues")}
+                    data-testid="forge-load-more-issues-btn"
+                  >
+                    {loadingForgeSection === "issues" ? "Loading…" : "Load more issues"}
+                  </button>
+                {/if}
+                {#if forgeContext.runs_truncated && forgeContext.runs_next_cursor}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingForgeSection !== null}
+                    onclick={() => void handleLoadMoreForge("runs")}
+                    data-testid="forge-load-more-runs-btn"
+                  >
+                    {loadingForgeSection === "runs" ? "Loading…" : "Load more pipelines"}
+                  </button>
+                {/if}
               </div>
 
               {#if forgeContext.pull_requests.length > 0}
@@ -341,6 +464,26 @@
                     </li>
                   {/each}
                 </ul>
+                {#if forgeContext.prs_truncated}
+                  <div class="flex items-center justify-between gap-2 text-meta text-warn">
+                    <span>
+                      Showing {formatCountBadge(forgeContext.pull_requests.length, forgeContext.prs_total_count, true)} open {forgePrNoun(manualKind).toLowerCase()}s.
+                    </span>
+                    {#if forgeContext.prs_next_cursor}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={loadingForgeSection !== null}
+                        onclick={() => void handleLoadMoreForge("prs")}
+                        data-testid="forge-load-more-prs-btn"
+                      >
+                        {#if loadingForgeSection === "prs"}<LoaderCircle size={11} class="animate-spin" />{/if}
+                        <span>Load more</span>
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
               {/if}
 
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
@@ -397,7 +540,7 @@
               </div>
               <label class="text-micro text-textMuted flex items-center gap-1.5">
                 <span>Limit</span>
-                <input type="number" min="1" max="50" class="gp-field w-16" bind:value={fetchLimit} />
+                <input type="number" min="1" max="100" class="gp-field w-16" bind:value={fetchLimit} />
               </label>
             </div>
 
@@ -437,7 +580,9 @@
           {#if fetchedTasks.length > 0}
             <div class="flex flex-col gap-2" data-testid="tracker-results">
               <div class="flex items-center justify-between gap-2">
-                <span class="text-meta text-textMuted">{selectedIds.size} of {fetchedTasks.length} selected</span>
+                <span class="text-meta text-textMuted">
+                  {selectedIds.size} selected · {formatCountBadge(fetchedTasks.length, trackerTotalCount, trackerHasMore)} loaded
+                </span>
                 <button
                   type="button"
                   class="gp-btn"
@@ -470,6 +615,26 @@
                   </li>
                 {/each}
               </ul>
+              {#if trackerHasMore}
+                <div class="flex items-center justify-between gap-2 text-meta text-warn">
+                  <span>
+                    Showing {formatCountBadge(fetchedTasks.length, trackerTotalCount, true)} issues; more exist.
+                  </span>
+                  {#if trackerNextCursor}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={loadingMoreTracker || busy}
+                      onclick={() => void handleLoadMoreTrackerIssues()}
+                      data-testid="tracker-load-more-btn"
+                    >
+                      {#if loadingMoreTracker}<LoaderCircle size={11} class="animate-spin" />{/if}
+                      <span>Load more</span>
+                    </button>
+                  {/if}
+                </div>
+              {/if}
             </div>
           {/if}
         {/if}

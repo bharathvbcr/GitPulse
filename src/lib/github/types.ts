@@ -62,6 +62,27 @@ export interface WorkflowRunInfo {
  * being empty says nothing about the repository. Rendering an unchecked report
  * as an empty list is how stale rows get replaced by a confident "no runs".
  */
+export interface PaginatedList<T> {
+  items: T[];
+  total_count: number | null;
+  has_more: boolean;
+  next_cursor: string | null;
+}
+
+export type GitHubSectionKind = "prs" | "issues" | "runs" | "releases" | "workflows";
+
+export interface GitHubSectionPage {
+  section: string;
+  pull_requests: PullRequestInfo[];
+  issues: IssueInfo[];
+  workflow_runs: WorkflowRunInfo[];
+  releases: ReleaseInfo[];
+  workflows: WorkflowInfo[];
+  total_count: number | null;
+  has_more: boolean;
+  next_cursor: string | null;
+}
+
 export interface GitHubRunsReport {
   available: boolean;
   checked: boolean;
@@ -70,6 +91,8 @@ export interface GitHubRunsReport {
   repo: string;
   runs: WorkflowRunInfo[];
   truncated: boolean;
+  total_count?: number | null;
+  next_cursor?: string | null;
   error: string | null;
   /**
    * Runs that finished red (`outcome: "failed"`) since the previous look at
@@ -96,6 +119,8 @@ export interface WorkflowsReport {
   cli_present: boolean;
   workflows: WorkflowInfo[];
   truncated: boolean;
+  total_count?: number | null;
+  next_cursor?: string | null;
   error: string | null;
 }
 
@@ -169,12 +194,16 @@ export interface GitHubContextBase {
   workflow_runs: WorkflowRunInfo[];
   releases: ReleaseInfo[];
   releases_truncated?: boolean;
+  releases_total_count?: number | null;
+  releases_next_cursor?: string | null;
   releases_error?: string | null;
   error?: string | null;
   /** Set when the workflow-run listing could not run or be parsed. */
   runs_error?: string | null;
   /** True when more workflow runs exist than the display cap kept. */
   runs_truncated?: boolean;
+  runs_total_count?: number | null;
+  runs_next_cursor?: string | null;
   /**
    * Section-level degradations that did not fail the whole context (e.g. a
    * PR-listing parse failure). Empty while everything fetched cleanly.
@@ -256,10 +285,14 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  prs_total_count?: number | null;
+  prs_next_cursor?: string | null;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
+  issues_total_count?: number | null;
+  issues_next_cursor?: string | null;
   issues_error?: string | null;
 }

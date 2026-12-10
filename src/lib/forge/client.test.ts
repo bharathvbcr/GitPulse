@@ -14,6 +14,7 @@ import {
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
+  loadForgeSectionPage,
   postForgeNote,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
@@ -49,6 +50,24 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     await loadForgeContext(repo);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
 
+    invokeMock.mockResolvedValueOnce({
+      section: "prs",
+      pull_requests: [],
+      issues: [],
+      workflow_runs: [],
+      releases: [],
+      workflows: [],
+      total_count: 100,
+      has_more: true,
+      next_cursor: "3",
+    });
+    await loadForgeSectionPage(repo, "prs", "2");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_section_page", {
+      repo,
+      section: "prs",
+      cursor: "2",
+    });
+
     invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
     await postForgeNote(repo, 42, "LGTM");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_post_note", {
@@ -57,25 +76,28 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
       body: "LGTM",
     });
 
-    invokeMock.mockResolvedValueOnce([]);
-    await importLinearIssues(" ENG ", 15);
+    invokeMock.mockResolvedValueOnce({ items: [], total_count: null, has_more: false, next_cursor: null });
+    await importLinearIssues(" ENG ", 15, "cursor-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_linear", {
       teamKey: "ENG",
       limit: 15,
+      cursor: "cursor-1",
     });
 
-    invokeMock.mockResolvedValueOnce([]);
+    invokeMock.mockResolvedValueOnce({ items: [], total_count: 10, has_more: false, next_cursor: null });
     await importJiraIssues({
       siteBaseUrl: "https://acme.atlassian.net",
       jql: "project = WAY",
       email: "ada@example.com",
       limit: 10,
+      cursor: "tok-2",
     });
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_jira", {
       siteBaseUrl: "https://acme.atlassian.net",
       jql: "project = WAY",
       email: "ada@example.com",
       limit: 10,
+      cursor: "tok-2",
     });
   });
 

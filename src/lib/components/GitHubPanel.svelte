@@ -6,7 +6,13 @@
     openHours,
     summarizeVelocity,
   } from "../github/prVelocity";
-  import type { WorkflowsReport, GitHubContext } from "../github/types";
+  import type {
+    GitHubContext,
+    GitHubSectionKind,
+    GitHubSectionPage,
+    WorkflowsReport,
+  } from "../github/types";
+  import { appendUniqueByKey, formatCountBadge, formatFacetCount } from "../github/pagination";
   import { notePullRequests } from "../github/pullRequestReads";
 
 
@@ -187,6 +193,9 @@
   let workflows = $state<WorkflowsReport | null>(null);
   let workflowsLoading = $state(false);
   let workflowsInflight: AsyncGuard | null = null;
+  // --- Per-section pagination ("Load more") ---
+  let loadingMoreSection = $state<GitHubSectionKind | null>(null);
+  let sectionLoadError = $state<Partial<Record<GitHubSectionKind, string>>>({});
   /** Ref a dispatched workflow runs at; prefilled from the current branch. */
   let dispatchRef = $state("");
   /** Selector of the one trigger in flight; non-null disables every action. */
@@ -254,6 +263,12 @@
   const runs = $derived(runsFromPoll ? (liveRuns?.runs ?? []) : (ctx?.workflow_runs ?? []));
   const runsTruncated = $derived(
     runsFromPoll ? (liveRuns?.truncated ?? false) : (ctx?.runs_truncated ?? false),
+  );
+  const runsTotalCount = $derived(
+    runsFromPoll ? (liveRuns?.total_count ?? null) : (ctx?.runs_total_count ?? null),
+  );
+  const runsNextCursor = $derived(
+    runsFromPoll ? (liveRuns?.next_cursor ?? null) : (ctx?.runs_next_cursor ?? null),
   );
   /**
    * Whether the source the rows on screen actually came from ran.
@@ -570,11 +585,111 @@
     }
   }
 
+  async function loadMoreSection(section: GitHubSectionKind) {
+    const repo = $repoStore.currentPath;
+    if (!repo || loadingMoreSection !== null) return;
+    const cursor =
+      section === "prs"
+        ? ctx?.prs_next_cursor
+        : section === "issues"
+          ? ctx?.issues_next_cursor
+          : section === "runs"
+            ? runsNextCursor
+            : section === "releases"
+              ? ctx?.releases_next_cursor
+              : workflows?.next_cursor;
+    if (!cursor) return;
+
+    loadingMoreSection = section;
+    sectionLoadError = { ...sectionLoadError, [section]: undefined };
+    try {
+      const page = await invoke<GitHubSectionPage>("cmd_github_section_page", {
+        repoPath: repo,
+        section,
+        cursor,
+      });
+      if ($repoStore.currentPath !== repo) return;
+
+      if (section === "workflows") {
+        if (!workflows) return;
+        const nextWorkflows: WorkflowsReport = {
+          ...workflows,
+          workflows: appendUniqueByKey(workflows.workflows, page.workflows, (wf) => wf.id),
+          truncated: page.has_more,
+          total_count: page.total_count ?? workflows.total_count ?? null,
+          next_cursor: page.next_cursor,
+        };
+        workflows = nextWorkflows;
+        workflowsCache.set(repo, nextWorkflows);
+        return;
+      }
+
+      if (section === "runs" && runsFromPoll && liveRuns) {
+        liveRuns = {
+          ...liveRuns,
+          runs: appendUniqueByKey(liveRuns.runs, page.workflow_runs, (run) => run.id),
+          truncated: page.has_more,
+          total_count: page.total_count ?? liveRuns.total_count ?? null,
+          next_cursor: page.next_cursor,
+        };
+      }
+
+      if (!ctx) return;
+      let nextCtx: GitHubContext = ctx;
+      if (section === "prs") {
+        nextCtx = {
+          ...ctx,
+          pull_requests: appendUniqueByKey(ctx.pull_requests, page.pull_requests, (pr) => pr.number),
+          prs_truncated: page.has_more,
+          prs_total_count: page.total_count ?? ctx.prs_total_count ?? null,
+          prs_next_cursor: page.next_cursor,
+        };
+        notePullRequests(repo, nextCtx.pull_requests);
+      } else if (section === "issues") {
+        nextCtx = {
+          ...ctx,
+          issues: appendUniqueByKey(ctx.issues, page.issues, (issue) => issue.number),
+          issues_truncated: page.has_more,
+          issues_total_count: page.total_count ?? ctx.issues_total_count ?? null,
+          issues_next_cursor: page.next_cursor,
+        };
+      } else if (section === "runs") {
+        nextCtx = {
+          ...ctx,
+          workflow_runs: appendUniqueByKey(ctx.workflow_runs, page.workflow_runs, (run) => run.id),
+          runs_truncated: page.has_more,
+          runs_total_count: page.total_count ?? ctx.runs_total_count ?? null,
+          runs_next_cursor: page.next_cursor,
+        };
+      } else if (section === "releases") {
+        nextCtx = {
+          ...ctx,
+          releases: appendUniqueByKey(
+            ctx.releases,
+            page.releases,
+            (release) => `${release.tag_name}|${release.name}|${release.url}`,
+          ),
+          releases_truncated: page.has_more,
+          releases_total_count: page.total_count ?? ctx.releases_total_count ?? null,
+          releases_next_cursor: page.next_cursor,
+        };
+      }
+      ctx = nextCtx;
+      ctxCache.set(repo, nextCtx);
+    } catch (err) {
+      if ($repoStore.currentPath !== repo) return;
+      sectionLoadError = { ...sectionLoadError, [section]: formatError(err) };
+    } finally {
+      if (loadingMoreSection === section) loadingMoreSection = null;
+    }
+  }
+
   async function loadAll() {
     const repo = $repoStore.currentPath;
     if (!repo) return;
     actionNotice = null;
     actionError = null;
+    sectionLoadError = {};
     await Promise.all([loadFor(repo), loadWorkflowsFor(repo)]);
   }
 
@@ -1171,11 +1286,18 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open pull requests</h3>
+              {#if ctx.pull_requests.length > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatCountBadge(ctx.pull_requests.length, ctx.prs_total_count, Boolean(ctx.prs_truncated))}
+                </span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                  {visiblePrs.length} of {formatCountBadge(ctx.pull_requests.length, ctx.prs_total_count, Boolean(ctx.prs_truncated))}
                 </span>
               {/if}
               <button
@@ -1243,7 +1365,7 @@
                         out:sendSelection={{ key: "pr-facet" }}
                       ></span>
                     {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{formatFacetCount(candidate, prCounts[candidate], ctx.prs_total_count, Boolean(ctx.prs_truncated))}</span></span>
                   </button>
                 {/each}
               </div>
@@ -1362,14 +1484,41 @@
               </div>
             {/if}
             {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+              <div class="mt-2 flex items-center justify-between gap-2 flex-wrap">
+                <div class="text-warn text-meta">
+                  Showing {formatCountBadge(ctx.pull_requests.length, ctx.prs_total_count, true)} open pull requests; more exist.
+                </div>
+                {#if ctx.prs_next_cursor}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingMoreSection !== null}
+                    onclick={() => void loadMoreSection("prs")}
+                    data-testid="github-load-more-prs"
+                  >
+                    {#if loadingMoreSection === "prs"}<LoaderCircle size={12} class="animate-spin" />{/if}
+                    <span>Load more</span>
+                  </button>
+                {/if}
+              </div>
+              {#if sectionLoadError.prs}
+                <div class="mt-1 text-danger text-meta" role="alert">{sectionLoadError.prs}</div>
+              {/if}
             {/if}
           {/if}
         </section>
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              {#if ctx.issues.length > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatCountBadge(ctx.issues.length, ctx.issues_total_count, ctx.issues_truncated)}
+                </span>
+              {/if}
+            </div>
             {#if ctx.issues.length > 3}
               <label class="relative w-48">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
@@ -1437,7 +1586,27 @@
             </div>
           {/if}
           {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
+            <div class="mt-2 flex items-center justify-between gap-2 flex-wrap">
+              <div class="text-warn text-meta">
+                Showing {formatCountBadge(c.issues.length, c.issues_total_count, true)} open issues; more exist.
+              </div>
+              {#if c.issues_next_cursor}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={loadingMoreSection !== null}
+                  onclick={() => void loadMoreSection("issues")}
+                  data-testid="github-load-more-issues"
+                >
+                  {#if loadingMoreSection === "issues"}<LoaderCircle size={12} class="animate-spin" />{/if}
+                  <span>Load more</span>
+                </button>
+              {/if}
+            </div>
+            {#if sectionLoadError.issues}
+              <div class="mt-1 text-danger text-meta" role="alert">{sectionLoadError.issues}</div>
+            {/if}
           {/if}
             {/snippet}
           </IssueTaskActions>
@@ -1448,7 +1617,14 @@
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
         <section>
-          <h3 class="gp-label mb-2">Workflows</h3>
+          <div class="flex items-center gap-2 mb-2">
+            <h3 class="gp-label">Workflows</h3>
+            {#if workflows && workflows.workflows.length > 0}
+              <span class="gp-chip" data-kind="count" data-tone="neutral">
+                {formatCountBadge(workflows.workflows.length, workflows.total_count, workflows.truncated)}
+              </span>
+            {/if}
+          </div>
           {#if workflows?.error}
             <div class="gp-notice" data-tone="unknown" role="status">
               Workflow listing unavailable: {workflows.error}
@@ -1514,7 +1690,27 @@
               bind:expanded={workflowsExpanded}
             />
             {#if workflows.truncated}
-              <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
+              <div class="mt-2 flex items-center justify-between gap-2 flex-wrap">
+                <div class="text-warn text-meta">
+                  Showing {formatCountBadge(workflows.workflows.length, workflows.total_count, true)} workflows; more exist.
+                </div>
+                {#if workflows.next_cursor}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingMoreSection !== null}
+                    onclick={() => void loadMoreSection("workflows")}
+                    data-testid="github-load-more-workflows"
+                  >
+                    {#if loadingMoreSection === "workflows"}<LoaderCircle size={12} class="animate-spin" />{/if}
+                    <span>Load more</span>
+                  </button>
+                {/if}
+              </div>
+              {#if sectionLoadError.workflows}
+                <div class="mt-1 text-danger text-meta" role="alert">{sectionLoadError.workflows}</div>
+              {/if}
             {/if}
           {/if}
         </section>
@@ -1536,7 +1732,14 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Workflow runs</h3>
+              {#if runs.length > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatCountBadge(runs.length, runsTotalCount, runsTruncated)}
+                </span>
+              {/if}
+            </div>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1682,7 +1885,27 @@
             />
           {/if}
           {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+            <div class="mt-2 flex items-center justify-between gap-2 flex-wrap">
+              <div class="text-warn text-meta">
+                Showing {formatCountBadge(runs.length, runsTotalCount, true)} recent runs; older runs exist.
+              </div>
+              {#if runsNextCursor}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={loadingMoreSection !== null}
+                  onclick={() => void loadMoreSection("runs")}
+                  data-testid="github-load-more-runs"
+                >
+                  {#if loadingMoreSection === "runs"}<LoaderCircle size={12} class="animate-spin" />{/if}
+                  <span>Load more</span>
+                </button>
+              {/if}
+            </div>
+            {#if sectionLoadError.runs}
+              <div class="mt-1 text-danger text-meta" role="alert">{sectionLoadError.runs}</div>
+            {/if}
           {/if}
         </section>
 
@@ -1691,7 +1914,9 @@
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
               {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatCountBadge(ctx.releases.length, ctx.releases_total_count, Boolean(ctx.releases_truncated))}
+                </span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1765,7 +1990,27 @@
               {/each}
             </div>
             {#if ctx.releases_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
+              <div class="mt-2 flex items-center justify-between gap-2 flex-wrap">
+                <div class="text-warn text-meta">
+                  Showing {formatCountBadge(ctx.releases.length, ctx.releases_total_count, true)} releases; more exist.
+                </div>
+                {#if ctx.releases_next_cursor}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingMoreSection !== null}
+                    onclick={() => void loadMoreSection("releases")}
+                    data-testid="github-load-more-releases"
+                  >
+                    {#if loadingMoreSection === "releases"}<LoaderCircle size={12} class="animate-spin" />{/if}
+                    <span>Load more</span>
+                  </button>
+                {/if}
+              </div>
+              {#if sectionLoadError.releases}
+                <div class="mt-1 text-danger text-meta" role="alert">{sectionLoadError.releases}</div>
+              {/if}
             {/if}
           {/if}
           <ReleasePublish

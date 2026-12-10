@@ -10,8 +10,8 @@
 //! form for `-R`; these subcommands have no separate `--hostname` flag.
 
 use super::{
-    discover_github_remote, gh_cli_reported_present, gh_unavailable_reason, probe_gh_cli,
-    GitHubRepoRef, MAX_GH_ERROR_BYTES,
+    capture_gh_api, discover_github_remote, gh_api_error_message, gh_cli_reported_present,
+    gh_unavailable_reason, probe_gh_cli, GitHubRepoRef, PaginatedList, MAX_GH_ERROR_BYTES,
 };
 use crate::engine::git_cli::validate_repo;
 use crate::engine::git_writer::validate_ref_name;
@@ -44,6 +44,10 @@ pub struct WorkflowsReport {
     pub cli_present: bool,
     pub workflows: Vec<WorkflowInfo>,
     pub truncated: bool,
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
     pub error: Option<String>,
 }
 
@@ -54,6 +58,8 @@ impl WorkflowsReport {
             cli_present,
             workflows: Vec::new(),
             truncated: false,
+            total_count: None,
+            next_cursor: None,
             error,
         }
     }
@@ -70,7 +76,58 @@ struct GhWorkflow {
     state: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct GhRestWorkflowsPage {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    workflows: Vec<GhWorkflow>,
+}
+
+/// Parses a GitHub REST `/actions/workflows` paginated JSON payload into
+/// [`PaginatedList<WorkflowInfo>`].
+pub fn parse_workflows_rest_page(
+    stdout: &[u8],
+    page: u32,
+    per_page: usize,
+) -> Result<PaginatedList<WorkflowInfo>, String> {
+    let parsed: GhRestWorkflowsPage = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse gh workflow output: {error}"))?;
+    let items: Vec<WorkflowInfo> = parsed
+        .workflows
+        .into_iter()
+        .map(|wf| WorkflowInfo {
+            id: wf.id,
+            name: if wf.name.trim().is_empty() {
+                workflow_file_label(&wf.path)
+            } else {
+                wf.name
+            },
+            path: wf.path,
+            state: wf.state,
+        })
+        .collect();
+    let page_u64 = u64::from(page.max(1));
+    let loaded_through = page_u64.saturating_mul(per_page as u64);
+    let has_more = match parsed.total_count {
+        Some(total) => !items.is_empty() && loaded_through < total,
+        None => items.len() >= per_page,
+    };
+    let next_cursor = if has_more {
+        page.checked_add(1).map(|next| next.to_string())
+    } else {
+        None
+    };
+    Ok(PaginatedList {
+        items,
+        total_count: parsed.total_count,
+        has_more,
+        next_cursor,
+    })
+}
+
 /// Leading argv for `gh workflow list`, before the repo-pinning flags.
+#[allow(dead_code)]
 fn workflow_list_leading_args(fetch_limit: &str) -> Vec<String> {
     [
         "workflow",
@@ -118,21 +175,31 @@ fn workflow_file_label(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
-pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
-    let fetch_limit = (WORKFLOW_DISPLAY_LIMIT + 1).to_string();
-    let mut args = workflow_list_leading_args(&fetch_limit);
-    args.extend(super::gh_repo_flags(remote));
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = capture_command("gh", &refs, None, GH_CALL_TIMEOUT, &[])?;
+pub fn list_workflows_page(
+    remote: &GitHubRepoRef,
+    cursor: Option<&str>,
+) -> Result<PaginatedList<WorkflowInfo>, CommandError> {
+    let page =
+        match cursor.map(str::trim).filter(|c| !c.is_empty()) {
+            None => 1u32,
+            Some(raw) => raw.parse::<u32>().ok().filter(|&p| p >= 1).ok_or_else(|| {
+                CommandError::from(format!("Invalid workflow page cursor: '{raw}'"))
+            })?,
+        };
+    let endpoint = format!(
+        "repos/{}/{}/actions/workflows?per_page={WORKFLOW_DISPLAY_LIMIT}&page={page}",
+        remote.owner, remote.name
+    );
+    let stdout = capture_gh_api(remote, &endpoint, GH_CALL_TIMEOUT)?;
     if !stdout.success {
-        let err = crate::engine::process::byte_tail(&stdout.stderr, MAX_GH_ERROR_BYTES);
-        return Err(if err.is_empty() {
-            format!("gh exited {}", stdout.status_code).into()
-        } else {
-            err.trim().to_string().into()
-        });
+        return Err(gh_api_error_message(&stdout).into());
     }
-    parse_workflow_list(&stdout.stdout, WORKFLOW_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_workflows_rest_page(&stdout.stdout, page, WORKFLOW_DISPLAY_LIMIT)
+        .map_err(CommandError::from)
+}
+
+pub fn list_workflows(remote: &GitHubRepoRef) -> Result<PaginatedList<WorkflowInfo>, CommandError> {
+    list_workflows_page(remote, None)
 }
 
 /// Upper bound for a workflow selector passed to `gh workflow run`. Real
@@ -293,11 +360,13 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
         return WorkflowsReport::unavailable(cli_present, Some(reason));
     }
     match list_workflows(&remote) {
-        Ok((workflows, truncated)) => WorkflowsReport {
+        Ok(page) => WorkflowsReport {
             available: true,
             cli_present: true,
-            workflows,
-            truncated,
+            workflows: page.items,
+            truncated: page.has_more,
+            total_count: page.total_count,
+            next_cursor: page.next_cursor,
             error: None,
         },
         Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),
@@ -346,6 +415,27 @@ mod tests {
         assert!(truncated);
         // Empty-name workflows fall back to their file label.
         assert_eq!(workflows[1].name, "w2.yml");
+    }
+
+    #[test]
+    fn rest_workflows_page_extracts_total_count_and_next_cursor() {
+        let payload = br#"{
+            "total_count": 75,
+            "workflows": [
+                {"id": 1, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active"},
+                {"id": 2, "name": "", "path": ".github/workflows/lint.yml", "state": "active"}
+            ]
+        }"#;
+        let page1 = parse_workflows_rest_page(payload, 1, 50).unwrap();
+        assert_eq!(page1.total_count, Some(75));
+        assert!(page1.has_more);
+        assert_eq!(page1.next_cursor.as_deref(), Some("2"));
+        assert_eq!(page1.items.len(), 2);
+        assert_eq!(page1.items[1].name, "lint.yml");
+
+        let page2 = parse_workflows_rest_page(payload, 2, 50).unwrap();
+        assert!(!page2.has_more);
+        assert_eq!(page2.next_cursor, None);
     }
 
     #[test]
