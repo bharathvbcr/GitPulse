@@ -130,6 +130,7 @@
     type DocsSearchHit,
     type DocsStatus,
   } from "../docs/client";
+  import { acquireDocsConsumer, clearDocsRepoDirty } from "../docs/liveVault";
   import {
     DOCS_SEARCH_DEFAULT_LIMIT,
     docGraphToLoad,
@@ -485,6 +486,13 @@
   });
   onDestroy(detailScope.dispose);
 
+  const docsConsumerActive = $derived(mapView === "docs" || mapView === "docgraph");
+
+  $effect(() => {
+    if (!docsConsumerActive) return;
+    return acquireDocsConsumer();
+  });
+
   $effect(() => {
     const path = currentRepo;
     const index = indexRevision;
@@ -590,6 +598,7 @@
     let statusCommitted = false;
     try {
       const status = await docsRefresh(repoPath);
+      clearDocsRepoDirty(repoPath);
       if (!live()) return;
       // Committed before the links read so "N notes indexed" survives a
       // links-only failure.

@@ -75,6 +75,9 @@ describe("RepoMapPanel", () => {
     // `data-testid` of its scroll area (it was a hand-written scroller).
     expect(source).toContain('<PageBody testId="docs-panel">');
     expect(source).toContain('<PageBody testId="link-candidates-panel">');
+    expect(source).toContain('const docsConsumerActive = $derived(mapView === "docs" || mapView === "docgraph");');
+    expect(source).toContain("return acquireDocsConsumer();");
+    expect(source).toContain("clearDocsRepoDirty(repoPath);");
   });
 
   it("disables Build and Refresh when the CLI is known absent", () => {

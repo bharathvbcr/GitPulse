@@ -88,6 +88,8 @@ describe("MarkDevViewer", () => {
     const effect = source.slice(source.lastIndexOf("$effect(() => {", backlinksAt), backlinksAt);
     expect(effect).toContain("const repo = repoPath;");
     expect(effect).not.toContain("$repoStore");
+    expect(source).toContain("const docsConsumerActive = $derived(Boolean(repoPath && filePath && !readOnly));");
+    expect(source).toContain("return acquireDocsConsumer();");
   });
 
   it("switches rendered Markdown to raw when a split revealTarget names a line and forwards revealTarget + onSendSelectionToAgent to CodeViewer", () => {
