@@ -123,11 +123,11 @@ pub fn serve(repo: &str) -> Result<AppFacets, String> {
         // Background), so memory-pressure background shedding and the 48-token
         // background reserve do not starve MCP callers into fallback git scans.
         with_admission(Admission::Reactive, || {
-            let (observation, obs_age) = live_sessions::observe_within(APP_TTL);
+            let (observation, obs_captured_at) = live_sessions::observe_within(APP_TTL);
             serve_with_observer(
                 &reading,
                 &observation,
-                obs_age,
+                obs_captured_at,
                 Some(&mut live_sessions::observe_fresh),
                 shared(),
                 APP_TTL,
@@ -458,7 +458,7 @@ fn serve_with(
     serve_with_observer(
         repo,
         observation,
-        Duration::ZERO,
+        None,
         None,
         memo,
         ttl,
@@ -471,7 +471,7 @@ fn serve_with(
 fn serve_with_observer(
     repo: &str,
     observation: &live_sessions::Observation,
-    obs_age: Duration,
+    obs_captured_at: Option<Instant>,
     refresh_observation: Option<&mut dyn FnMut() -> live_sessions::Observation>,
     memo: &CollisionMemo,
     ttl: Duration,
@@ -482,8 +482,8 @@ fn serve_with_observer(
     // A clock that began `ttl` ago: the status cell then hands over reads that
     // began within `ttl`, and nothing older. It ends `budget` after the ask.
     let floor = asked.checked_sub(ttl).unwrap_or(asked);
-    let mut obs_began = asked.checked_sub(obs_age).unwrap_or(floor);
-    let mut obs_from_cache = !obs_age.is_zero();
+    let mut obs_began = obs_captured_at.unwrap_or(asked);
+    let mut obs_from_cache = obs_captured_at.is_some();
     let clock = ScanDeadline::after(floor, ttl + budget);
     let key = memo_key(repo);
     let (mut listing, mut list_age) = memo.listing(&key, repo);
@@ -537,7 +537,9 @@ fn serve_with_observer(
         .filter(|party| stamps.was_from_memory(party))
         .cloned()
         .collect();
-    let should_refresh_obs = !all_positive_parties.is_empty() && refresh_observation.is_some();
+    let should_refresh_obs = !all_positive_parties.is_empty()
+        && refresh_observation.is_some()
+        && !clock.remaining().is_zero();
     if !parties.is_empty() || should_refresh_obs {
         let fresh_obs = if should_refresh_obs {
             let refreshed_at = Instant::now();

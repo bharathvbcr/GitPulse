@@ -306,7 +306,7 @@ impl AgyWorkspaceFileStamp {
 
 const MAX_AGY_WORKSPACE_CACHE_ENTRIES: usize = 4096;
 
-type CachedAgyWorkspace = Option<(AgyWorkspaceMapping, Option<u64>)>;
+type CachedAgyWorkspace = (AgyWorkspaceMapping, Option<u64>);
 
 static AGY_WORKSPACE_CACHE: OnceLock<
     Mutex<HashMap<PathBuf, (AgyWorkspaceFileStamp, CachedAgyWorkspace)>>,
@@ -317,7 +317,7 @@ thread_local! {
     static AGY_WORKSPACE_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn read_agy_workspace_mapping_cached(path: &Path) -> CachedAgyWorkspace {
+fn read_agy_workspace_mapping_cached(path: &Path) -> Option<CachedAgyWorkspace> {
     let meta = std::fs::metadata(path).ok();
     let stamp = meta.as_ref().and_then(AgyWorkspaceFileStamp::of);
     let cache = AGY_WORKSPACE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -327,30 +327,39 @@ fn read_agy_workspace_mapping_cached(path: &Path) -> CachedAgyWorkspace {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((cached_stamp, cached)) = guard.get(path) {
             if *cached_stamp == stamp {
-                return cached.clone();
+                return Some(cached.clone());
             }
         }
     }
     #[cfg(test)]
     AGY_WORKSPACE_PARSE_COUNT.with(|c| c.set(c.get() + 1));
-    let parsed = read_agy_workspace_mapping(path).ok().map(|mapping| {
-        let mtime_ms = meta
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .or_else(|| std::fs::metadata(path).ok().and_then(|m| m.modified().ok()))
-            .and_then(system_time_ms);
-        (mapping, mtime_ms)
-    });
-    if let Some(stamp) = stamp {
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= MAX_AGY_WORKSPACE_CACHE_ENTRIES {
-            guard.clear();
+    match read_agy_workspace_mapping(path) {
+        Ok(mapping) => {
+            let mtime_ms = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .or_else(|| std::fs::metadata(path).ok().and_then(|m| m.modified().ok()))
+                .and_then(system_time_ms);
+            let value = (mapping, mtime_ms);
+            if let Some(stamp) = stamp {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.len() >= MAX_AGY_WORKSPACE_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(path.to_path_buf(), (stamp, value.clone()));
+            }
+            Some(value)
         }
-        guard.insert(path.to_path_buf(), (stamp, parsed.clone()));
+        Err(_) => {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(path);
+            None
+        }
     }
-    parsed
 }
 
 fn prune_agy_workspace_cache_dir(dir: &Path, live_paths: &[PathBuf]) {

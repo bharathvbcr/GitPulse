@@ -535,6 +535,11 @@ impl StopHandle {
             probe.stop();
         }
         self.shared.stop.store(true, Ordering::Release);
+        *self
+            .shared
+            .session_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         notify_wake();
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
@@ -558,7 +563,7 @@ impl StopHandle {
         &self,
         max_age: Duration,
     ) -> Option<(
-        Duration,
+        Instant,
         Result<super::procscan::SessionScanWithRoots, String>,
     )> {
         latest_session_scan_from(&self.shared, max_age)
@@ -567,6 +572,26 @@ impl StopHandle {
 
 /// The app's own sampler, whose status [`status`] serves.
 static APP_SAMPLER: OnceLock<Arc<Shared>> = OnceLock::new();
+
+/// Whether host-load sampling is currently enabled in the app's settings.
+/// Updated immediately when settings are saved so a disabled transition never
+/// serves a preceding scan before the next sampler tick.
+static APP_SAMPLING_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Records whether app host-load sampling is enabled and immediately clears
+/// any published session scan when disabled.
+pub(crate) fn set_sampling_enabled(enabled: bool) {
+    APP_SAMPLING_ENABLED.store(enabled, Ordering::Release);
+    if !enabled {
+        if let Some(shared) = APP_SAMPLER.get() {
+            *shared
+                .session_scan
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        notify_wake();
+    }
+}
 
 /// Starts the app's sampler: the one [`status`] reports. Called once, from
 /// `lib.rs::run`; a second call is refused rather than starting a second
@@ -583,6 +608,7 @@ pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
     if let Some(probe) = &probe {
         options.exec_latency = Box::new(probe.reader());
     }
+    APP_SAMPLING_ENABLED.store((options.enabled)(), Ordering::Release);
     let mut handle = match start(options) {
         Ok(handle) => handle,
         Err(error) => {
@@ -633,18 +659,22 @@ pub fn start(options: SamplerOptions) -> Result<StopHandle, String> {
     })
 }
 
-/// Returns `(age, result)` from the app sampler's latest session scan if it was
-/// captured within `max_age` while this process was an enabled `Role::Writer`.
+/// Returns `(captured_at, result)` from the app sampler's latest session scan
+/// if it was captured within `max_age` while this process was an enabled
+/// `Role::Writer`.
 ///
 /// Returns `None` when the sampler is not running (`Role::NotSampling`),
-/// disabled, in `Role::Reader`, has not yet completed a scan, or its latest
-/// scan is older than `max_age` (including when hibernated).
+/// disabled, stopped, in `Role::Reader`, has not yet completed a scan, or its
+/// latest scan is older than `max_age` (including when hibernated).
 pub(crate) fn latest_session_scan(
     max_age: Duration,
 ) -> Option<(
-    Duration,
+    Instant,
     Result<super::procscan::SessionScanWithRoots, String>,
 )> {
+    if !APP_SAMPLING_ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
     let shared = APP_SAMPLER.get()?;
     latest_session_scan_from(shared, max_age)
 }
@@ -653,19 +683,21 @@ fn latest_session_scan_from(
     shared: &Shared,
     max_age: Duration,
 ) -> Option<(
-    Duration,
+    Instant,
     Result<super::procscan::SessionScanWithRoots, String>,
 )> {
+    if shared.stop.load(Ordering::Acquire) {
+        return None;
+    }
     let guard = shared
         .session_scan
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (captured_at, scan) = guard.as_ref()?;
-    let age = captured_at.elapsed();
-    if age > max_age {
+    if captured_at.elapsed() > max_age {
         return None;
     }
-    Some((age, scan.clone()))
+    Some((*captured_at, scan.clone()))
 }
 
 /// Host load as this process can see it: the app's sampler's latest status,
@@ -953,6 +985,18 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         .previous_boot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = trace::previous_boot(&shared.dir);
+
+    struct ClearSessionScan<'a>(&'a Shared);
+    impl Drop for ClearSessionScan<'_> {
+        fn drop(&mut self) {
+            *self
+                .0
+                .session_scan
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+    let _clear_session_scan = ClearSessionScan(shared);
 
     while !shared.stop.load(Ordering::Acquire) {
         let began = Instant::now();

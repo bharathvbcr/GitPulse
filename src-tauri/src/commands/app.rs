@@ -500,7 +500,9 @@ pub async fn cmd_host_load_settings_save(
 ) -> Result<crate::tool_config::HostLoadSettings, IpcError> {
     off_thread(move || {
         crate::tool_config::set_host_load_settings(settings)?;
-        Ok(crate::tool_config::host_load_settings())
+        let saved = crate::tool_config::host_load_settings();
+        crate::sysload::sampler::set_sampling_enabled(saved.enabled);
+        Ok(saved)
     })
     .await
 }

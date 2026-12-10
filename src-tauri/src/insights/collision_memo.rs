@@ -242,17 +242,18 @@ impl CollisionMemo {
         focus: &str,
         observation: &live_sessions::Observation,
     ) -> MemoizedCollision {
-        self.risk_for_path_with_observer(repo_path, focus, observation, Duration::ZERO, None)
+        self.risk_for_path_with_observer(repo_path, focus, observation, None, None)
     }
 
-    /// [`Self::risk_for_path`] with the age of `observation` and an optional
-    /// fresh-scan callback invoked during positive collision re-verification.
+    /// [`Self::risk_for_path`] with the capture timestamp of a reused
+    /// `observation` and an optional fresh-scan callback invoked during
+    /// positive collision re-verification.
     pub(crate) fn risk_for_path_with_observer(
         &self,
         repo_path: &str,
         focus: &str,
         observation: &live_sessions::Observation,
-        obs_age: Duration,
+        obs_captured_at: Option<Instant>,
         refresh_observation: Option<&mut dyn FnMut() -> live_sessions::Observation>,
     ) -> MemoizedCollision {
         let key = memo_key(repo_path);
@@ -278,10 +279,10 @@ impl CollisionMemo {
             .flat_map(|item| item.worktrees.iter().map(|party| party.path.clone()))
             .collect();
         let has_positive = !contended.is_empty() || !risk.shared_worktrees.is_empty();
-        let mut effective_obs_age = obs_age;
+        let mut effective_obs_captured_at = obs_captured_at;
         if has_positive {
             let fresh_obs = if let Some(refresh) = refresh_observation {
-                effective_obs_age = Duration::ZERO;
+                effective_obs_captured_at = None;
                 Some(refresh())
             } else {
                 None
@@ -291,7 +292,9 @@ impl CollisionMemo {
                 .assemble(&key, repo_path, focus, active_obs, &oldest, &contended)
                 .0;
         }
-        oldest.fetch_max(effective_obs_age.as_millis() as u64, Ordering::Relaxed);
+        if let Some(captured_at) = effective_obs_captured_at {
+            oldest.fetch_max(captured_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
 
         // The symbol verdict costs a DevMap open and two diffs per party. The
         // file-level positive above was just re-read, so what is kept here is
@@ -429,12 +432,12 @@ pub(super) fn shared() -> &'static CollisionMemo {
 /// memory between calls, so for it this would be the unmemoized scan.
 pub fn collision_for_path_memoized(repo_path: &str, path: &str) -> MemoizedCollision {
     let memo = shared();
-    let (observation, obs_age) = live_sessions::observe_within(memo.ttl);
+    let (observation, obs_captured_at) = live_sessions::observe_within(memo.ttl);
     memo.risk_for_path_with_observer(
         repo_path,
         path,
         &observation,
-        obs_age,
+        obs_captured_at,
         Some(&mut live_sessions::observe_fresh),
     )
 }
@@ -628,7 +631,7 @@ mod tests {
             &repo.path().to_string_lossy(),
             "shared.txt",
             &observation,
-            Duration::from_millis(850),
+            Instant::now().checked_sub(Duration::from_millis(850)),
             Some(&mut || {
                 refreshes += 1;
                 Vec::new()
@@ -679,7 +682,7 @@ mod tests {
             &pos_repo.path().to_string_lossy(),
             "shared.txt",
             &observation,
-            Duration::from_millis(850),
+            Instant::now().checked_sub(Duration::from_millis(850)),
             Some(&mut || {
                 refreshes += 1;
                 Vec::new()
@@ -687,8 +690,13 @@ mod tests {
         );
         assert!(positive.risk.ok);
         assert!(
-            !positive.risk.items.is_empty(),
-            "contended file must report a collision"
+            positive
+                .risk
+                .items
+                .iter()
+                .any(|item| item.path == "shared.txt" && item.worktrees.len() >= 2),
+            "contended file must report a multi-worktree collision: {:?}",
+            positive.risk.items
         );
         assert_eq!(
             refreshes, 1,

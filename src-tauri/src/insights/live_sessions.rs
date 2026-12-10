@@ -192,11 +192,13 @@ pub(crate) fn observe() -> Observation {
 /// Observes every agent kind on this machine, reusing the running desktop
 /// sampler's session scan when it is no older than `max_age`.
 ///
-/// Returns `(observation, age)` where `age` is the elapsed time since the
-/// reused sampler scan began (`Duration::ZERO` when an on-demand fresh scan
+/// Returns `(observation, captured_at)` where `captured_at` is `Some(instant)`
+/// when a cached sampler scan was reused (`None` when an on-demand fresh scan
 /// ran, a debug fixture was read, or the process-scan backend failed/is
-/// unsupported).
-pub(crate) fn observe_within(max_age: Duration) -> (Observation, Duration) {
+/// unsupported). Callers measure elapsed time from `captured_at` when building
+/// their reply so registry enrichment and worktree reads are included in
+/// `age_ms`.
+pub(crate) fn observe_within(max_age: Duration) -> (Observation, Option<std::time::Instant>) {
     observe_with_max_age(Some(max_age))
 }
 
@@ -206,10 +208,10 @@ pub(crate) fn observe_fresh() -> Observation {
     observe_with_max_age(None).0
 }
 
-fn observe_with_max_age(max_age: Option<Duration>) -> (Observation, Duration) {
+fn observe_with_max_age(max_age: Option<Duration>) -> (Observation, Option<std::time::Instant>) {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os(OBSERVATION_FIXTURE_ENV) {
-        return (fixture_observation(Path::new(&path)), Duration::ZERO);
+        return (fixture_observation(Path::new(&path)), None);
     }
     let configs = crate::workbench::conversation::claude_config_dirs();
     let registries: Vec<PathBuf> = configs
@@ -217,7 +219,7 @@ fn observe_with_max_age(max_age: Option<Duration>) -> (Observation, Duration) {
         .iter()
         .map(|dir| dir.join("sessions"))
         .collect();
-    let (scan_result, scan_age) =
+    let (scan_result, captured_at) =
         crate::sysload::procscan::observe_sessions_with_roots_within(max_age);
     match scan_result {
         Ok(scanned) => {
@@ -231,21 +233,19 @@ fn observe_with_max_age(max_age: Option<Duration>) -> (Observation, Duration) {
                     &agy_snap,
                     &scanned.workspace_roots,
                 ),
-                scan_age,
+                captured_at,
             )
         }
         // A scan that exists and failed is a failed detector; falling back to
         // the registry would report its undercount as if it were the answer.
-        Err(error) if crate::sysload::procscan::SCAN_SUPPORTED => {
-            (failed_scan(&error), Duration::ZERO)
-        }
+        Err(error) if crate::sysload::procscan::SCAN_SUPPORTED => (failed_scan(&error), None),
         Err(_) => (
             observe_registries(
                 &registries,
                 configs.error.as_deref(),
                 &process_birth::running_since,
             ),
-            Duration::ZERO,
+            None,
         ),
     }
 }
@@ -612,7 +612,7 @@ enum CachedClaudeEntry {
 const MAX_CLAUDE_REGISTRY_CACHE_ENTRIES: usize = 4096;
 
 static CLAUDE_REGISTRY_CACHE: OnceLock<
-    Mutex<HashMap<PathBuf, (RegistryFileStamp, CachedClaudeEntry)>>,
+    Mutex<HashMap<PathBuf, (RegistryFileStamp, ClaudeRegistryRecord)>>,
 > = OnceLock::new();
 
 #[cfg(test)]
@@ -630,33 +630,39 @@ fn read_claude_entry_cached(path: &Path) -> CachedClaudeEntry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((cached_stamp, cached)) = guard.get(path) {
             if *cached_stamp == stamp {
-                return cached.clone();
+                return CachedClaudeEntry::Valid(cached.clone());
             }
         }
     }
     #[cfg(test)]
     CLAUDE_REGISTRY_PARSE_COUNT.with(|c| c.set(c.get() + 1));
-    let parsed = match read_entry(path) {
+    match read_entry(path) {
         Ok(entry) => {
             let mtime_ms = meta
                 .as_ref()
                 .and_then(|m| m.modified().ok())
                 .or_else(|| std::fs::metadata(path).ok().and_then(|m| m.modified().ok()))
                 .and_then(system_time_ms);
-            CachedClaudeEntry::Valid(ClaudeRegistryRecord { entry, mtime_ms })
+            let record = ClaudeRegistryRecord { entry, mtime_ms };
+            if let Some(stamp) = stamp {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.len() >= MAX_CLAUDE_REGISTRY_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(path.to_path_buf(), (stamp, record.clone()));
+            }
+            CachedClaudeEntry::Valid(record)
         }
-        Err(_) => CachedClaudeEntry::Corrupt,
-    };
-    if let Some(stamp) = stamp {
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= MAX_CLAUDE_REGISTRY_CACHE_ENTRIES {
-            guard.clear();
+        Err(_) => {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(path);
+            CachedClaudeEntry::Corrupt
         }
-        guard.insert(path.to_path_buf(), (stamp, parsed.clone()));
     }
-    parsed
 }
 
 fn prune_claude_registry_cache_dir(dir: &Path, live_paths: &[PathBuf]) {

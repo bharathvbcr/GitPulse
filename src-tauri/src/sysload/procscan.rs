@@ -2004,10 +2004,11 @@ fn cached_identity(
     cache: &mut IdentityCache,
     pid: i32,
     start_us: u64,
+    name: &str,
     read: impl FnOnce() -> Identity,
 ) -> Arc<Identity> {
     if let Some((start, ident)) = cache.get(&pid) {
-        if *start == start_us && start_us != 0 {
+        if *start == start_us && start_us != 0 && ident.name == name {
             return ident.clone();
         }
     }
@@ -3143,39 +3144,49 @@ static FALLBACK_SCANNER: OnceLock<Mutex<Scanner>> = OnceLock::new();
 
 /// Runs a fresh session scan using the persistent on-demand [`Scanner`],
 /// reusing its PID/argument buffers and PID-identity cache across calls.
+///
+/// Uses `try_lock` so concurrent callers never block behind a slow or stuck
+/// OS process-table read; if the shared fallback scanner is busy, this call
+/// runs an independent one-off [`Scanner::os()`].
 pub(crate) fn scan_sessions_with_roots_fresh() -> Result<SessionScanWithRoots, String> {
     if !os::SUPPORTED {
         return Err("this platform has no process scan".into());
     }
+    let ctx = ScanContext::here();
     let scanner = FALLBACK_SCANNER.get_or_init(|| Mutex::new(Scanner::os()));
-    let mut guard = scanner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.scan_sessions_with_roots(&ScanContext::here())
+    match scanner.try_lock() {
+        Ok(mut guard) => guard.scan_sessions_with_roots(&ctx),
+        Err(std::sync::TryLockError::Poisoned(err)) => {
+            err.into_inner().scan_sessions_with_roots(&ctx)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => Scanner::os().scan_sessions_with_roots(&ctx),
+    }
 }
 
-/// Returns the latest session scan with workspace roots and its age.
+/// Returns the latest session scan with workspace roots and its capture
+/// timestamp when reused from the desktop sampler.
 ///
 /// When `max_age` is `Some(bound)` with `bound > Duration::ZERO` and the
 /// running desktop sampler (`Role::Writer`, `enabled == true`) published a
 /// scan within `bound`, that snapshot is reused without another OS process
-/// scan. Otherwise, falls back to the persistent on-demand [`Scanner`] with
-/// age `Duration::ZERO`.
+/// scan and its original capture [`std::time::Instant`] is returned. Otherwise,
+/// falls back to the persistent on-demand [`Scanner`] and returns `None` for
+/// the cached capture timestamp.
 pub(crate) fn observe_sessions_with_roots_within(
     max_age: Option<Duration>,
-) -> (Result<SessionScanWithRoots, String>, Duration) {
+) -> (
+    Result<SessionScanWithRoots, String>,
+    Option<std::time::Instant>,
+) {
     if !os::SUPPORTED {
-        return (
-            Err("this platform has no process scan".into()),
-            Duration::ZERO,
-        );
+        return (Err("this platform has no process scan".into()), None);
     }
     if let Some(bound) = max_age.filter(|d| !d.is_zero()) {
-        if let Some((age, result)) = super::sampler::latest_session_scan(bound) {
-            return (result, age);
+        if let Some((captured_at, result)) = super::sampler::latest_session_scan(bound) {
+            return (result, Some(captured_at));
         }
     }
-    (scan_sessions_with_roots_fresh(), Duration::ZERO)
+    (scan_sessions_with_roots_fresh(), None)
 }
 
 /// Every agent session running now, for callers outside the sampler (the
@@ -4494,7 +4505,7 @@ mod os {
             Some((exec, argv, launch)) => {
                 Identity::new(basic.name.clone(), Some(exec), argv, launch)
             }
-            None => Identity::new(basic.name.clone(), None, Vec::new(), None),
+            None => Identity::new(basic.name.clone(), pidpath(pid), Vec::new(), None),
         }
     }
 
@@ -4674,7 +4685,7 @@ mod os {
                 let cache = &mut self.cache;
                 let args = &mut self.args;
                 let fact = facts(pid, me, timebase, |basic| {
-                    super::cached_identity(cache, pid, basic.start_us, || {
+                    super::cached_identity(cache, pid, basic.start_us, &basic.name, || {
                         read_identity(pid, basic, me, args)
                     })
                 });
@@ -5293,7 +5304,9 @@ mod os {
             for &pid in &self.pids {
                 let cache = &mut self.cache;
                 let fact = facts(pid, me, ticks, page, |name, ours, start_us| {
-                    super::cached_identity(cache, pid, start_us, || read_identity(pid, name, ours))
+                    super::cached_identity(cache, pid, start_us, &name, || {
+                        read_identity(pid, name.clone(), ours)
+                    })
                 });
                 if let Some(fact) = fact {
                     out.push(fact);
@@ -5980,8 +5993,8 @@ mod os {
                     i32::try_from(entry.parent).unwrap_or(0),
                     &entry.name,
                     |live, name| {
-                        super::cached_identity(cache, pid, live.start_us, || {
-                            read_identity(live, name)
+                        super::cached_identity(cache, pid, live.start_us, &name, || {
+                            read_identity(live, name.clone())
                         })
                     },
                 );
@@ -9611,20 +9624,27 @@ pub(crate) mod tests {
             reads.set(reads.get() + 1);
             Identity::new("x".into(), Some(exec.into()), Vec::new(), None)
         };
-        let first = cached_identity(&mut cache, 77, 1_000, || read(CLAUDE));
+        let first = cached_identity(&mut cache, 77, 1_000, "x", || read(CLAUDE));
         assert_eq!(first.kind, Some(AgentKind::Claude));
         // The same process, next tick: read once, reused.
-        let again = cached_identity(&mut cache, 77, 1_000, || read("/bin/sleep"));
+        let again = cached_identity(&mut cache, 77, 1_000, "x", || read("/bin/sleep"));
         assert_eq!(again.kind, Some(AgentKind::Claude));
         assert_eq!(reads.get(), 1);
-        // The pid recycled to a process that started later.
-        let reused = cached_identity(&mut cache, 77, 2_000, || read("/bin/sleep"));
-        assert_eq!(reused.kind, None);
+        // Same pid and start_us, but exec changed the process name: re-read.
+        let execed = cached_identity(&mut cache, 77, 1_000, "sleep", || {
+            reads.set(reads.get() + 1);
+            Identity::new("sleep".into(), Some("/bin/sleep".into()), Vec::new(), None)
+        });
+        assert_eq!(execed.kind, None);
         assert_eq!(reads.get(), 2);
+        // The pid recycled to a process that started later.
+        let reused = cached_identity(&mut cache, 77, 2_000, "x", || read("/bin/sleep"));
+        assert_eq!(reused.kind, None);
+        assert_eq!(reads.get(), 3);
         // No start time to compare: never trusted from the cache.
-        cached_identity(&mut cache, 88, 0, || read(CLAUDE));
-        cached_identity(&mut cache, 88, 0, || read(CLAUDE));
-        assert_eq!(reads.get(), 4);
+        cached_identity(&mut cache, 88, 0, "x", || read(CLAUDE));
+        cached_identity(&mut cache, 88, 0, "x", || read(CLAUDE));
+        assert_eq!(reads.get(), 5);
     }
 
     #[test]
@@ -10738,11 +10758,13 @@ pub(crate) mod tests {
             session_scan.workspace_roots.get(&100),
             Some(&vec![repo_root.clone()])
         );
+        let cwds = queried_cwds.lock().unwrap();
         assert!(
-            !queried_cwds.lock().unwrap().contains(&50),
-            "cwd must never be queried for non-agent host processes: {:?}",
-            queried_cwds.lock().unwrap()
+            !cwds.is_empty() && cwds.iter().all(|&pid| pid == 100),
+            "cwd must only be queried for classified agent PIDs, got: {:?}",
+            *cwds
         );
+        drop(cwds);
 
         // On-demand scan_sessions_with_roots reuses the same Scanner.
         let direct = scanner

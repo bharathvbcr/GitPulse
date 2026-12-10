@@ -1031,7 +1031,7 @@ fn observation_age_flows_into_age_ms_and_positive_triggers_fresh_observation() {
     let negative = super::serve_with_observer(
         &clean_farm.repo,
         &obs,
-        Duration::from_millis(750),
+        Instant::now().checked_sub(Duration::from_millis(750)),
         Some(&mut || {
             refreshes += 1;
             crate::insights::live_sessions::Observation::new()
@@ -1056,7 +1056,7 @@ fn observation_age_flows_into_age_ms_and_positive_triggers_fresh_observation() {
     let positive = super::serve_with_observer(
         &contended_farm.repo,
         &obs,
-        Duration::from_millis(750),
+        Instant::now().checked_sub(Duration::from_millis(750)),
         Some(&mut || {
             refreshes += 1;
             crate::insights::live_sessions::Observation::new()
