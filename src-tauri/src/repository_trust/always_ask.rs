@@ -142,6 +142,7 @@ pub(super) fn clear_locked(root: &Path, repository: &Path) -> Result<(), Command
         Err(error) => Err(format!("Cannot clear the always-ask record: {error}").into()),
     };
     super::invalidate_store_cache();
+    super::invalidate_admission_cache_for_repo(repository);
     result
 }
 

@@ -506,6 +506,7 @@ pub(crate) fn grant_confirmed_in(
         publish_locked(root, &path, &record)
     })?;
     super::invalidate_store_cache();
+    super::invalidate_all_admission_cache();
     log::info!(
         target: "trust",
         "trusted folder granted: source={} folder={}",
@@ -736,6 +737,7 @@ pub(crate) fn revoke_in(root: &Path, path: &str) -> Result<(), CommandError> {
             }
         }
         if removed {
+            super::invalidate_all_admission_cache();
             log::info!(target: "trust", "trusted folder revoked: folder={path}");
             Ok(())
         } else {

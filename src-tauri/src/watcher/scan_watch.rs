@@ -28,20 +28,43 @@
 //! family moves its epoch), its loop thread, and the git reads its ignore
 //! rules and narrowing take on start and after index writes.
 
+use super::filter::EventFilter;
 use super::{start_watch_observed, unwatch, WatcherState};
+use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Scan watches kept at once, beside the tab watches' own limit.
 pub(crate) const SCAN_WATCH_CAP: usize = 32;
+/// Lightweight recursive directory watches kept at once for trust admission
+/// (the persistent trust store plus active repositories' `<common>` / `<git_dir>`).
+pub(crate) const TRUST_DIR_WATCH_CAP: usize = 32;
 /// A scan watch nobody asked for in this long is retired.
 pub(crate) const SCAN_WATCH_IDLE: Duration = Duration::from_secs(10 * 60);
 /// Requests waiting for the registration thread. A full queue drops the ask:
 /// the next scan asks again.
 const QUEUE: usize = 64;
+
+enum Request {
+    Worktree(String),
+    TrustDir(PathBuf),
+}
+
+struct DirWatchSession {
+    /// Kept alive for as long as this directory is watched; dropping stops the
+    /// native stream.
+    _watcher: RecommendedWatcher,
+    filter: Arc<EventFilter>,
+}
+
+impl Drop for DirWatchSession {
+    fn drop(&mut self) {
+        self.filter.skip().end();
+    }
+}
 
 struct ScanWatches {
     /// The scan watches' own sessions.
@@ -50,7 +73,14 @@ struct ScanWatches {
     tabs: WatcherState,
     /// When each worktree (canonical path) was last asked for.
     wanted: Mutex<HashMap<String, Instant>>,
-    requests: SyncSender<String>,
+    /// Active lightweight recursive directory watches (trust store, `<common>`).
+    dir_watches: Mutex<HashMap<PathBuf, DirWatchSession>>,
+    /// Filters published to [`super::vouch`] only after native registration
+    /// commits.
+    dir_filters: super::vouch::DirWatchMap,
+    /// When each trust directory (canonical path) was last asked for.
+    dir_wanted: Mutex<HashMap<PathBuf, Instant>>,
+    requests: SyncSender<Request>,
 }
 
 fn installed() -> &'static OnceLock<ScanWatches> {
@@ -65,14 +95,19 @@ pub fn install(tabs: &WatcherState) {
     if !cfg!(target_os = "macos") {
         return;
     }
-    let (tx, rx) = sync_channel::<String>(QUEUE);
+    let (tx, rx) = sync_channel::<Request>(QUEUE);
+    let dir_filters: super::vouch::DirWatchMap = Arc::new(Mutex::new(HashMap::new()));
     let scan = ScanWatches {
         state: WatcherState::default(),
         tabs: tabs.clone(),
         wanted: Mutex::new(HashMap::new()),
+        dir_watches: Mutex::new(HashMap::new()),
+        dir_filters: Arc::clone(&dir_filters),
+        dir_wanted: Mutex::new(HashMap::new()),
         requests: tx,
     };
     super::vouch::install(&scan.state);
+    super::vouch::install_dir_watches(&dir_filters);
     if installed().set(scan).is_err() {
         return;
     }
@@ -103,21 +138,78 @@ pub(crate) fn want(dir: &Path) {
         .unwrap_or_else(PoisonError::into_inner)
         .insert(key.clone(), Instant::now());
     if super::vouch::voucher_for(dir).is_none() {
-        let _ = scan.requests.try_send(key);
+        let _ = scan.requests.try_send(Request::Worktree(key));
+    }
+}
+
+/// Requests a lightweight recursive watch on `dir` (such as the persistent
+/// trust-store directory or a repository's `<common>` directory) so trust
+/// admissions can be vouched against its epoch. Never blocks and is a no-op
+/// outside the desktop app process.
+pub(crate) fn want_trust_dir(dir: &Path) {
+    let Some(scan) = installed().get() else {
+        return;
+    };
+    let Ok(canonical) = dir.canonicalize() else {
+        return;
+    };
+    let now = Instant::now();
+    scan.dir_wanted
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(canonical.clone(), now);
+    if super::vouch::voucher_covering(&canonical)
+        .and_then(|voucher| voucher.trust_epoch(now))
+        .is_none()
+    {
+        let _ = scan.requests.try_send(Request::TrustDir(canonical));
     }
 }
 
 impl ScanWatches {
     fn next_wait(&self, now: Instant) -> Option<Duration> {
         let watched: HashSet<String> = self.state.watched_roots().into_iter().collect();
-        if watched.is_empty() {
-            return None;
+        let worktrees = if watched.is_empty() {
+            None
+        } else {
+            let wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
+            next_reap_wait(&wanted, &watched, now)
+        };
+        // Trust-directory watches retire on the same idle clock, so the loop
+        // must also wake for the earliest of those.
+        let dirs: HashSet<PathBuf> = self
+            .dir_watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let trust_dirs = if dirs.is_empty() {
+            None
+        } else {
+            let wanted = self
+                .dir_wanted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            next_reap_wait(&wanted, &dirs, now)
+        };
+        match (worktrees, trust_dirs) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
-        let wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
-        next_reap_wait(&wanted, &watched, now)
     }
 
-    fn step(&self, asked: Option<String>, now: Instant) {
+    fn step(&self, asked: Option<Request>, now: Instant) {
+        let (asked_worktree, asked_dir) = match asked {
+            Some(Request::Worktree(key)) => (Some(key), None),
+            Some(Request::TrustDir(path)) => (None, Some(path)),
+            None => (None, None),
+        };
+        self.step_worktrees(asked_worktree, now);
+        self.step_trust_dirs(asked_dir, now);
+    }
+
+    fn step_worktrees(&self, asked: Option<String>, now: Instant) {
         let watched: HashSet<String> = self.state.watched_roots().into_iter().collect();
         let wanted = self
             .wanted
@@ -152,14 +244,170 @@ impl ScanWatches {
             }
         }
     }
+
+    fn step_trust_dirs(&self, asked: Option<PathBuf>, now: Instant) {
+        let (watched, moved): (HashSet<PathBuf>, HashSet<PathBuf>) = {
+            let guard = self
+                .dir_watches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut watched = HashSet::with_capacity(guard.len());
+            let mut moved = HashSet::new();
+            for (path, session) in guard.iter() {
+                watched.insert(path.clone());
+                if session.filter.skip().root_moved() {
+                    moved.insert(path.clone());
+                }
+            }
+            (watched, moved)
+        };
+        let wanted = self
+            .dir_wanted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let decision = plan_dirs(asked.as_deref(), &wanted, &watched, &moved, now);
+        if !decision.stop.is_empty() {
+            {
+                let mut filters = self
+                    .dir_filters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for path in &decision.stop {
+                    filters.remove(path);
+                }
+            }
+            let retired: Vec<DirWatchSession> = {
+                let mut watches = self
+                    .dir_watches
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                decision
+                    .stop
+                    .iter()
+                    .filter_map(|path| watches.remove(path))
+                    .collect()
+            };
+            // Drop sessions outside locks so native stream teardown cannot
+            // contend with readers.
+            drop(retired);
+            if !decision.forget.is_empty() {
+                let mut wanted = self
+                    .dir_wanted
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for path in &decision.forget {
+                    wanted.remove(path);
+                }
+            }
+        }
+        if let Some(path) = decision.start {
+            match start_dir_watch(&path) {
+                Ok(session) => {
+                    let filter = Arc::clone(&session.filter);
+                    self.dir_watches
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(path.clone(), session);
+                    // Published only after `commit()` succeeded, so no
+                    // admission can be vouched before the stream is live.
+                    self.dir_filters
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(path, filter);
+                }
+                Err(error) => {
+                    log::debug!(
+                        target: "watcher",
+                        "trust dir watch on {} not started: {error}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Starts a lightweight recursive native watch on `dir` whose callback
+/// advances the filter's `PollSkip` epoch on every invocation. No Git
+/// processes, ignore rules, or debounce loop threads are created.
+fn start_dir_watch(dir: &Path) -> Result<DirWatchSession, String> {
+    if !dir.is_dir() {
+        return Err(format!("directory does not exist: {}", dir.display()));
+    }
+    let filter = EventFilter::new(Some(dir), Vec::new(), RecursiveMode::Recursive);
+    let callback_filter = Arc::clone(&filter);
+    let mut watcher = RecommendedWatcher::new(
+        move |_res| {
+            callback_filter.skip().event();
+        },
+        Config::default().with_poll_interval(Duration::from_millis(150)),
+    )
+    .map_err(|e| format!("Failed to create trust directory watcher: {e}"))?;
+    let mut registrar = watcher.paths_mut();
+    registrar
+        .add(dir, RecursiveMode::Recursive)
+        .map_err(|e| format!("Failed to watch trust directory {}: {e}", dir.display()))?;
+    registrar.commit().map_err(|e| {
+        format!(
+            "Failed to commit trust directory watch {}: {e}",
+            dir.display()
+        )
+    })?;
+    Ok(DirWatchSession {
+        _watcher: watcher,
+        filter,
+    })
+}
+
+/// What one step of the trust-directory watcher pool does.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DirDecision {
+    start: Option<PathBuf>,
+    stop: Vec<PathBuf>,
+    forget: Vec<PathBuf>,
+}
+
+/// Retires idle or moved trust-directory watches, then starts `asked` when it
+/// is still wanted, not currently watched (or was just retired because it
+/// moved), and the cap leaves room.
+fn plan_dirs(
+    asked: Option<&Path>,
+    wanted: &HashMap<PathBuf, Instant>,
+    watched: &HashSet<PathBuf>,
+    moved: &HashSet<PathBuf>,
+    now: Instant,
+) -> DirDecision {
+    let idle = |path: &Path| {
+        wanted
+            .get(path)
+            .is_none_or(|at| now.saturating_duration_since(*at) >= SCAN_WATCH_IDLE)
+    };
+    let mut decision = DirDecision::default();
+    let mut stop: Vec<PathBuf> = watched
+        .iter()
+        .filter(|path| idle(path) || moved.contains(*path))
+        .cloned()
+        .collect();
+    stop.sort();
+    decision.forget = stop.iter().filter(|path| idle(path)).cloned().collect();
+    let remaining = watched.len() - stop.len();
+    decision.stop = stop;
+    if let Some(path) = asked {
+        let still_watched = watched.contains(path) && !moved.contains(path);
+        if !idle(path) && !still_watched && remaining < TRUST_DIR_WATCH_CAP {
+            decision.start = Some(path.to_path_buf());
+        }
+    }
+    decision
 }
 
 /// Computes how long the scan-watch loop should sleep before the earliest
 /// active scan watch reaches [`SCAN_WATCH_IDLE`]. Returns `None` when no scan
 /// watches are active so the thread blocks on `rx.recv()` with no timeout.
-fn next_reap_wait(
-    wanted: &HashMap<String, Instant>,
-    watched: &HashSet<String>,
+fn next_reap_wait<K: std::hash::Hash + Eq>(
+    wanted: &HashMap<K, Instant>,
+    watched: &HashSet<K>,
     now: Instant,
 ) -> Option<Duration> {
     if watched.is_empty() {
@@ -177,10 +425,10 @@ fn next_reap_wait(
 /// Drives the scan-watch thread using dynamic deadline sleeping: blocks
 /// indefinitely via `rx.recv()` when `next_wait` returns `None`, and sleeps
 /// only until the earliest `SCAN_WATCH_IDLE` expiration when watches exist.
-fn run_scan_watch_loop(
-    rx: &Receiver<String>,
+fn run_scan_watch_loop<T>(
+    rx: &Receiver<T>,
     mut next_wait: impl FnMut(Instant) -> Option<Duration>,
-    mut on_step: impl FnMut(Option<String>, Instant),
+    mut on_step: impl FnMut(Option<T>, Instant),
 ) {
     loop {
         let asked = match next_wait(Instant::now()) {
@@ -357,6 +605,7 @@ mod tests {
     fn nothing_is_watched_until_the_app_installs_it() {
         // The unit-test process never runs the app's setup.
         want(Path::new("/definitely/not/installed"));
+        want_trust_dir(Path::new("/definitely/not/installed"));
         assert!(installed().get().is_none());
     }
 
@@ -434,5 +683,45 @@ mod tests {
         assert!(started.elapsed() >= deadline);
         drop(tx);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn trust_dir_watch_plan_enforces_cap_and_retires_idle_and_moved() {
+        let now = Instant::now();
+        let a = PathBuf::from("/trust/a");
+        let wanted = HashMap::from([(a.clone(), now)]);
+        let empty = HashSet::new();
+        let d = plan_dirs(Some(&a), &wanted, &empty, &empty, now);
+        assert_eq!(d.start, Some(a.clone()));
+        assert!(d.stop.is_empty());
+
+        let watched = HashSet::from([a.clone()]);
+        let again = plan_dirs(Some(&a), &wanted, &watched, &empty, now);
+        assert_eq!(again.start, None, "already watched");
+
+        // A moved directory is retired and immediately eligible for re-registration.
+        let moved = HashSet::from([a.clone()]);
+        let rearm = plan_dirs(Some(&a), &wanted, &watched, &moved, now);
+        assert_eq!(rearm.stop, vec![a.clone()]);
+        assert_eq!(rearm.start, Some(a.clone()));
+
+        // Cap holds until an idle entry is retired.
+        let mut full_wanted: HashMap<PathBuf, Instant> = (0..TRUST_DIR_WATCH_CAP)
+            .map(|i| (PathBuf::from(format!("/d{i}")), now))
+            .collect();
+        let newcomer = PathBuf::from("/new");
+        full_wanted.insert(newcomer.clone(), now);
+        let full_watched: HashSet<PathBuf> = (0..TRUST_DIR_WATCH_CAP)
+            .map(|i| PathBuf::from(format!("/d{i}")))
+            .collect();
+        let capped = plan_dirs(Some(&newcomer), &full_wanted, &full_watched, &empty, now);
+        assert_eq!(capped.start, None, "at the trust dir watch cap");
+
+        let stale = now.checked_sub(SCAN_WATCH_IDLE).unwrap();
+        full_wanted.insert(PathBuf::from("/d0"), stale);
+        let freed = plan_dirs(Some(&newcomer), &full_wanted, &full_watched, &empty, now);
+        assert_eq!(freed.stop, vec![PathBuf::from("/d0")]);
+        assert_eq!(freed.forget, vec![PathBuf::from("/d0")]);
+        assert_eq!(freed.start, Some(newcomer));
     }
 }
