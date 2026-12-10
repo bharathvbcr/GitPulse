@@ -2658,7 +2658,8 @@ html[data-fullscreen] .gp-traffic-inset {
     animation: none !important;
   }
 
-  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-code, .gp-md-copy, .gp-scroll-cue-btn),
+  html .gp-md-code[data-language]::before {
     transition: none !important;
   }
 
@@ -2671,7 +2672,8 @@ html[data-motion="reduced"] :is(.gp-view, .gp-overlay, .gp-pop, .gp-dock-motion,
   animation: none !important;
 }
 
-html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-code, .gp-md-copy, .gp-scroll-cue-btn),
+html[data-motion="reduced"] .gp-md-code[data-language]::before {
   transition: none !important;
 }
 
@@ -2916,7 +2918,8 @@ html.light .gp-markdown {
 .gp-markdown li > p {
   margin-bottom: 0.4em;
 }
-.gp-markdown li:has(> input[type="checkbox"]) {
+.gp-markdown li:has(> input[type="checkbox"]),
+.gp-markdown li:has(> p > input[type="checkbox"]) {
   list-style: none;
   margin-left: -1.3em;
 }
@@ -2966,8 +2969,62 @@ html.light .gp-markdown {
 .gp-markdown .gp-md-code {
   position: relative;
 }
+.gp-markdown .gp-md-code[data-language]::before {
+  content: attr(data-language);
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  color: rgb(var(--c-text-muted));
+  font-family: var(--font-sans);
+  @apply text-micro;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  pointer-events: none;
+  transition: opacity var(--gp-dur-fast) var(--gp-ease-effect);
+}
+.gp-markdown .gp-md-code[data-language]:hover::before,
+.gp-markdown .gp-md-code[data-language]:has(.gp-md-copy:focus-visible)::before,
+.gp-markdown .gp-md-code[data-language]:has(.gp-md-copy[data-copied])::before {
+  opacity: 0;
+}
 .gp-markdown .gp-md-code > pre {
   margin: 0;
+}
+.gp-markdown .hl-keyword {
+  color: var(--c-syntax-keyword);
+  font-weight: 500;
+}
+.gp-markdown .hl-string {
+  color: var(--c-syntax-string);
+}
+.gp-markdown .hl-number {
+  color: var(--c-syntax-number);
+}
+.gp-markdown .hl-comment {
+  color: rgb(var(--c-text-muted));
+  font-style: italic;
+}
+.gp-markdown .hl-function {
+  color: var(--c-syntax-function);
+}
+.gp-markdown .hl-type {
+  color: var(--c-syntax-type);
+}
+.gp-markdown .hl-constant {
+  color: var(--c-syntax-number);
+}
+.gp-markdown .hl-variable {
+  color: var(--c-syntax-variable);
+}
+.gp-markdown .hl-operator {
+  color: var(--c-syntax-operator);
+}
+.gp-markdown .hl-punctuation {
+  color: var(--c-syntax-punctuation);
+}
+.gp-markdown .hl-attribute {
+  color: var(--c-syntax-attribute);
 }
 .gp-markdown .gp-md-copy {
   position: absolute;

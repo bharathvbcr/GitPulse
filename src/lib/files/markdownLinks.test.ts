@@ -7,6 +7,7 @@ import {
   handleMarkdownClick,
   handleMarkdownKeydown,
   MARKDOWN_ID_PREFIX,
+  prepareRenderedMarkdown,
   resolveMarkdownLink,
   type MarkdownClickContext,
   type MarkdownNote,
@@ -259,5 +260,78 @@ describe("footnote ids", () => {
     expect(source.indexOf("namespaceFootnotes(root);")).toBeLessThan(
       source.indexOf("element.id = `${MARKDOWN_ID_PREFIX}${element.id}`"),
     );
+  });
+});
+
+describe("prepareRenderedMarkdown code frames", () => {
+  it("populates data-language even when <code> contains highlighted <span> children", () => {
+    const attrs = new Map<string, string>();
+    const created: { tag: string; className: string; attrs: Map<string, string>; children: unknown[] }[] = [];
+    const codeEl = {
+      className: "language-typescript",
+      innerHTML: '<span class="hl-keyword">const</span> x = <span class="hl-number">1</span>;',
+    };
+    const preEl = {
+      parentElement: null,
+      parentNode: {
+        insertBefore: vi.fn(),
+      },
+      querySelector: (selector: string) => (selector === "code" ? codeEl : null),
+    };
+    const fakeDoc = {
+      createElement: (tag: string) => {
+        if (tag === "template") {
+          return {
+            _html: "",
+            set innerHTML(value: string) {
+              this._html = value;
+            },
+            get innerHTML() {
+              const frame = created.find((el) => el.tag === "div");
+              const lang = frame?.attrs.get("data-language");
+              return lang ? `<div class="${frame?.className}" data-language="${lang}"><pre><code class="${codeEl.className}">${codeEl.innerHTML}</code></pre></div>` : this._html;
+            },
+            content: {
+              ownerDocument: null as unknown,
+              querySelectorAll: (selector: string) => (selector === "pre" ? [preEl] : []),
+            },
+          };
+        }
+        const el = {
+          tag,
+          className: "",
+          textContent: "",
+          attrs: tag === "div" ? attrs : new Map<string, string>(),
+          children: [] as unknown[],
+          setAttribute(name: string, value: string) {
+            this.attrs.set(name, value);
+          },
+          append(...nodes: unknown[]) {
+            this.children.push(...nodes);
+          },
+        };
+        created.push(el);
+        return el;
+      },
+    };
+    const template = fakeDoc.createElement("template") as { content: { ownerDocument: unknown } };
+    const docWithOwner = {
+      createElement: (tag: string) => {
+        const el = fakeDoc.createElement(tag);
+        if (tag === "template") {
+          (el as typeof template).content.ownerDocument = fakeDoc;
+        }
+        return el;
+      },
+    } as unknown as Document;
+
+    const prepared = prepareRenderedMarkdown(
+      '<pre><code class="language-typescript"><span class="hl-keyword">const</span> x = <span class="hl-number">1</span>;</code></pre>',
+      note,
+      docWithOwner,
+    );
+    expect(attrs.get("data-language")).toBe("typescript");
+    expect(prepared).toContain('data-language="typescript"');
+    expect(prepared).toContain('<span class="hl-keyword">const</span>');
   });
 });
