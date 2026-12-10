@@ -60,6 +60,30 @@ export function workflowFiles(dir) {
 }
 
 /**
+ * Local composite action manifests (`action.yml` / `action.yaml`) nested under
+ * `dir` (typically `.github/actions`), as sorted POSIX-style relative paths.
+ *
+ * @param {string} dir
+ * @returns {string[]}
+ */
+export function actionFiles(dir) {
+  if (!existsSync(dir)) return [];
+  /** @type {string[]} */
+  const found = [];
+  /** @param {string} current @param {string} prefix */
+  const walk = (current, prefix) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(full, rel);
+      else if (entry.name === "action.yml" || entry.name === "action.yaml") found.push(rel);
+    }
+  };
+  walk(dir, "");
+  return found.sort();
+}
+
+/**
  * True when `yaml` declares a workflow-level `permissions:` map (before `jobs:`).
  * Job-only permissions leave the rest of the file on GitHub's default token,
  * which is the hole `actions/missing-workflow-permissions` reports.
@@ -372,25 +396,32 @@ export function pipedDownloads(yaml) {
 }
 
 /**
- * Every rule over every workflow in `dir`, one line per finding.
+ * Every rule over every workflow in `dir` and every local composite action in
+ * `actionsDir` (defaulting to the sibling `actions/` directory), one line per
+ * finding. Because `unpinnedActions` exempts `./` local references in workflows,
+ * auditing `.github/actions/**\/action.yml` closes the supply-chain gap inside
+ * local composite actions.
  *
  * @param {string} dir
+ * @param {string} [actionsDir]
  * @returns {string[]}
  */
-export function workflowPolicyFindings(dir) {
-  return workflowFiles(dir).flatMap((name) => {
-    const text = readFileSync(path.join(dir, name), "utf8");
-    return [
-      ...pipedDownloads(text).map((line) => `${name}: runs a download without checking it (${line})`),
-      ...unpinnedActions(text).map((ref) => `${name}: ${ref} is not pinned to a 40-character commit SHA`),
-      ...checkoutsPersistingCredentials(text).map(
-        (index) => `${name}: checkout #${index + 1} does not set persist-credentials: false`,
-      ),
-      ...installActionsWithoutTool(text).map(
-        (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
-      ),
-    ];
-  });
+export function workflowPolicyFindings(dir, actionsDir = path.join(path.dirname(dir), "actions")) {
+  /** @param {string} label @param {string} text */
+  const audit = (label, text) => [
+    ...pipedDownloads(text).map((line) => `${label}: runs a download without checking it (${line})`),
+    ...unpinnedActions(text).map((ref) => `${label}: ${ref} is not pinned to a 40-character commit SHA`),
+    ...checkoutsPersistingCredentials(text).map(
+      (index) => `${label}: checkout #${index + 1} does not set persist-credentials: false`,
+    ),
+    ...installActionsWithoutTool(text).map(
+      (index) => `${label}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
+    ),
+  ];
+  return [
+    ...workflowFiles(dir).flatMap((name) => audit(name, readFileSync(path.join(dir, name), "utf8"))),
+    ...actionFiles(actionsDir).flatMap((rel) => audit(`actions/${rel}`, readFileSync(path.join(actionsDir, rel), "utf8"))),
+  ];
 }
 
 // ---------------------------------------------------------------------------

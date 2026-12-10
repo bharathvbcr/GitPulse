@@ -50,8 +50,11 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: |
+            src-tauri
+            crates/waylode-worktree
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          cache-on-failure: true
 
       # The hygiene test pins GOTOOLCHAIN=local, so the Go on PATH is the Go
       # that runs; this makes that a known version rather than the image's.
