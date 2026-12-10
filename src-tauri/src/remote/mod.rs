@@ -11,6 +11,7 @@ pub mod manvi_tickets;
 pub mod pty_gate;
 pub mod ptyd_handoff;
 pub mod revocations;
+pub mod rpc;
 pub mod tunnel;
 
 #[cfg(test)]

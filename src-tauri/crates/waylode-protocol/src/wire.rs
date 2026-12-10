@@ -148,6 +148,21 @@ pub struct CapabilitySet {
     /// True ONLY when Desktop has granted time-boxed `pty.input` RCE consent (Opus P0-7; default false).
     #[serde(default)]
     pub pty_input_enabled: bool,
+    /// True when the harness supports interrupting an in-flight turn remotely.
+    #[serde(default)]
+    pub supports_interrupt: bool,
+    /// True when the harness supports stopping the session or its sub-agents remotely.
+    #[serde(default)]
+    pub supports_stop: bool,
+    /// True when the harness supports pausing execution remotely.
+    #[serde(default)]
+    pub supports_pause: bool,
+    /// True when the harness supports resuming a paused/idle session remotely.
+    #[serde(default)]
+    pub supports_resume: bool,
+    /// True when curated host Git actions are available for this session's worktree.
+    #[serde(default)]
+    pub supports_git_actions: bool,
 }
 
 /// Active sub-agent or swarm worker summary promoted from `alerts::bridge` into session snapshots.
@@ -168,6 +183,9 @@ pub struct SubagentSummary {
     pub started_at_ms: i64,
     /// Unix epoch milliseconds of the last observed event.
     pub updated_at_ms: i64,
+    /// Whether the host has actively observed attention state for this sub-agent (`Some(false)` flags a gap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_observed: Option<bool>,
 }
 
 /// Wire summary of an agent session in `inbox_snapshot` / `session_delta`.
@@ -484,6 +502,395 @@ pub struct SteeringConfirmResp {
     pub reason: Option<String>,
 }
 
+/// Single file's uncommitted diff hunks returned on demand by [`WorkspaceDiffResp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunkFile {
+    /// Repository-relative file path.
+    pub path: String,
+    /// Count of added lines in this file's diff.
+    pub additions: u32,
+    /// Count of deleted lines in this file's diff.
+    pub deletions: u32,
+    /// Unified diff text for this file (may be truncated at line boundary to fit frame limits).
+    pub unified_diff: String,
+    /// True when `unified_diff` was truncated to fit within the control frame byte budget.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// On-demand request for paginated uncommitted diff hunks in a session's worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiffReq {
+    /// Client-generated correlation identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Optional pagination cursor returned by a previous [`WorkspaceDiffResp::next_cursor`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Optional caller-requested byte budget (clamped by host below `MAX_TUNNEL_PLAINTEXT_BYTES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+}
+
+/// Paginated response to [`WorkspaceDiffReq`] guaranteed to fit under `MAX_CONTROL_FRAME_BYTES`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiffResp {
+    /// Echoed correlation identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Page of uncommitted diff files.
+    #[serde(default)]
+    pub files: Vec<DiffHunkFile>,
+    /// Total number of uncommitted files discovered in the worktree.
+    pub total_files: u32,
+    /// Opaque cursor for requesting the next page, or `None` when no more files remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// True when any diff in this page or the overall response was truncated.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Honest human-readable reason when `truncated` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
+}
+
+/// Compact DevMap blast-radius summary returned on demand by [`BlastRadiusResp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastRadiusSummary {
+    /// Target symbol or changed-file seed label.
+    pub target_symbol: String,
+    /// Repository-relative impacted file paths (bounded).
+    #[serde(default)]
+    pub impacted_files: Vec<String>,
+    /// Count of direct callers / edges in the dependency cone.
+    pub direct_callers: u32,
+    /// Affected test file paths or targets (bounded).
+    #[serde(default)]
+    pub affected_tests: Vec<String>,
+    /// Count of unattributed changed lines not mapped to a symbol.
+    pub unattributed_count: u32,
+    /// True when the DevMap graph walk stopped early (result is a lower bound).
+    pub walk_incomplete: bool,
+    /// True when lists were trimmed to stay within control frame size limits.
+    pub truncated: bool,
+}
+
+/// On-demand request for a session's DevMap blast-radius summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastRadiusReq {
+    /// Client-generated correlation identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Optional specific symbol or file path; when `None`, host uses uncommitted dirty files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_symbol: Option<String>,
+}
+
+/// Host response to [`BlastRadiusReq`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastRadiusResp {
+    /// Echoed correlation identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// True when DevMap produced a blast-radius summary.
+    pub available: bool,
+    /// Blast-radius summary when `available` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<BlastRadiusSummary>,
+    /// Human-readable reason when `available` is false (e.g. unindexed repo or no dirty files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Standalone remote agent lifecycle action for a parent session or individual sub-agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLifecycleAction {
+    /// Interrupt the currently active turn without terminating the session.
+    Interrupt,
+    /// Stop / terminate the session or sub-agent process.
+    Stop,
+    /// Pause agent execution when supported by the harness.
+    Pause,
+    /// Resume a paused or idle session when supported by the harness.
+    Resume,
+}
+
+impl AgentLifecycleAction {
+    /// Canonical lowercase snake_case wire string used in signing payloads.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Interrupt => "interrupt",
+            Self::Stop => "stop",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+        }
+    }
+}
+
+/// Cryptographically signed hardware P-256 envelope authorizing an [`AgentLifecycleReq`].
+///
+/// Uses `#[serde(deny_unknown_fields)]` so smuggling extra keys fails closed at deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedAgentLifecycle {
+    /// Target host device identifier.
+    pub host_id: String,
+    /// Target parent session key.
+    pub session_key: String,
+    /// Optional target sub-agent identifier (`None` targets the parent session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<String>,
+    /// Idempotent request identifier matching [`AgentLifecycleReq::request_id`].
+    pub request_id: String,
+    /// Lifecycle action being authorized.
+    pub action: AgentLifecycleAction,
+    /// Unix epoch seconds when the request was signed.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which the signature expires.
+    pub expires_at: i64,
+    /// Fresh per-request nonce to prevent replay.
+    pub nonce: String,
+    /// Mobile signer device identifier (must match verified [`DeviceCertificate`]).
+    pub device_id: String,
+    /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
+    pub sig_p256_der_b64: String,
+}
+
+/// Standalone request to interrupt, stop, pause, or resume a session or sub-agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLifecycleReq {
+    /// Idempotent client correlation identifier.
+    pub request_id: String,
+    /// Target parent session key.
+    pub session_key: String,
+    /// Optional sub-agent identifier when targeting a single worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<String>,
+    /// Requested lifecycle action.
+    pub action: AgentLifecycleAction,
+    /// Hardware P-256 biometric signature (mandatory on host; missing/invalid fails closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<SignedAgentLifecycle>,
+}
+
+/// Outcome status of an [`AgentLifecycleReq`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLifecycleStatus {
+    /// Lifecycle action succeeded on the host.
+    Applied,
+    /// Harness or session does not support the requested lifecycle action.
+    Unsupported,
+    /// Request failed cryptographic verification, revocation check, or policy check.
+    Rejected,
+    /// Target session or sub-agent was not found on the host.
+    NotFound,
+}
+
+/// Host response to [`AgentLifecycleReq`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLifecycleResp {
+    /// Echoed correlation identifier.
+    pub request_id: String,
+    /// Target parent session key.
+    pub session_key: String,
+    /// Echoed sub-agent identifier when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<String>,
+    /// Echoed lifecycle action.
+    pub action: AgentLifecycleAction,
+    /// Resulting execution status.
+    pub status: AgentLifecycleStatus,
+    /// Updated session or sub-agent presence/status after the action, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<String>,
+    /// Human-readable detail or rejection reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Curated host Git actions permitted from mobile (two-step preview + biometric confirm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitActionKind {
+    /// Save uncommitted working tree changes to a stash entry.
+    StashSave,
+    /// Stage all tracked/untracked non-ignored changes and commit locally.
+    QuickCommit,
+    /// Switch to an existing branch in the session's worktree.
+    BranchCheckout,
+    /// Create a new branch from HEAD or an optional start point.
+    BranchCreate,
+}
+
+impl GitActionKind {
+    /// Canonical lowercase snake_case wire string used in signing payloads.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::StashSave => "stash_save",
+            Self::QuickCommit => "quick_commit",
+            Self::BranchCheckout => "branch_checkout",
+            Self::BranchCreate => "branch_create",
+        }
+    }
+}
+
+/// Step 1 of two-step host Git action: ask the host for a dry-run preview and confirmation token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitActionPreviewReq {
+    /// Client-generated correlation identifier.
+    pub request_id: String,
+    /// Target session key identifying the host worktree.
+    pub session_key: String,
+    /// Curated host Git action to preview.
+    pub action: GitActionKind,
+    /// Optional commit or stash message (`quick_commit` requires non-empty message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Target branch name for `branch_checkout` or `branch_create`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    /// Optional start point revision for `branch_create`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_point: Option<String>,
+}
+
+/// Host dry-run preview response to [`GitActionPreviewReq`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitActionPreviewResp {
+    /// Echoed correlation identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Echoed curated Git action.
+    pub action: GitActionKind,
+    /// True when the action is valid and permitted to proceed to step 2 confirmation.
+    pub allowed: bool,
+    /// Current branch name on the host worktree before execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    /// Target branch name when switching or creating a branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    /// Bounded list of affected repository-relative file paths.
+    #[serde(default)]
+    pub affected_files: Vec<String>,
+    /// Current dirty file count in the worktree.
+    pub dirty_files: u32,
+    /// Single-use host confirmation token bound to this preview (present when `allowed` is true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_token: Option<String>,
+    /// Lowercase 64-char hex SHA-256 of canonical action parameters signed in step 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_sha256: Option<String>,
+    /// Unix epoch seconds when `confirm_token` expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Optional human-readable warning shown before biometric confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Human-readable refusal reason when `allowed` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Cryptographically signed hardware P-256 envelope authorizing a [`GitActionConfirmReq`].
+///
+/// Uses `#[serde(deny_unknown_fields)]` so smuggling extra keys fails closed at deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedGitActionConfirm {
+    /// Target host device identifier.
+    pub host_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Idempotent request identifier matching [`GitActionConfirmReq::request_id`].
+    pub request_id: String,
+    /// Curated Git action being confirmed.
+    pub action: GitActionKind,
+    /// Single-use host confirmation token returned by [`GitActionPreviewResp::confirm_token`].
+    pub confirm_token: String,
+    /// Lowercase 64-char hex SHA-256 of canonical `{action, branch_name, message, start_point}`.
+    pub params_sha256: String,
+    /// Unix epoch seconds when the confirmation was signed.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which the confirmation expires.
+    pub expires_at: i64,
+    /// Fresh per-confirmation nonce to prevent replay.
+    pub nonce: String,
+    /// Mobile signer device identifier (must match verified [`DeviceCertificate`]).
+    pub device_id: String,
+    /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
+    pub sig_p256_der_b64: String,
+}
+
+/// Step 2 of two-step host Git action: commit the previewed action with biometric signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitActionConfirmReq {
+    /// Idempotent correlation identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Curated host Git action.
+    pub action: GitActionKind,
+    /// Optional commit or stash message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Target branch name for `branch_checkout` or `branch_create`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    /// Optional start point revision for `branch_create`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_point: Option<String>,
+    /// Single-use confirmation token from [`GitActionPreviewResp::confirm_token`].
+    pub confirm_token: String,
+    /// Hardware P-256 biometric signature (mandatory on host; missing/invalid fails closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<SignedGitActionConfirm>,
+}
+
+/// Outcome status of a [`GitActionConfirmReq`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitActionStatus {
+    /// Host executed the Git action locally and refreshed workspace metadata.
+    Applied,
+    /// Host refused the action (invalid signature, revoked cert, policy block, or Git error).
+    Rejected,
+    /// Preview confirmation token expired before confirmation arrived.
+    Expired,
+}
+
+/// Host response to [`GitActionConfirmReq`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitActionConfirmResp {
+    /// Echoed correlation identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Echoed curated Git action.
+    pub action: GitActionKind,
+    /// Resulting execution status.
+    pub status: GitActionStatus,
+    /// Refreshed branch name after execution, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Refreshed dirty file count after execution, if measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_files: Option<u32>,
+    /// Short bounded command output summary from the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Rejection or expiry reason when `status != Applied`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Device category enrolled in a [`DeviceCertificate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -656,6 +1063,56 @@ pub enum ControlPlaneEvent {
     RevocationListUpdate {
         /// Signed revocation list.
         list: SignedRevocationList,
+    },
+    /// On-demand paginated uncommitted diff request.
+    WorkspaceDiffReq {
+        /// Diff request parameters.
+        req: WorkspaceDiffReq,
+    },
+    /// Paginated uncommitted diff response.
+    WorkspaceDiffResp {
+        /// Diff response payload.
+        resp: WorkspaceDiffResp,
+    },
+    /// On-demand DevMap blast-radius request.
+    BlastRadiusReq {
+        /// Blast-radius request parameters.
+        req: BlastRadiusReq,
+    },
+    /// DevMap blast-radius response.
+    BlastRadiusResp {
+        /// Blast-radius response payload.
+        resp: BlastRadiusResp,
+    },
+    /// Hardware-signed standalone agent lifecycle request (parent session or sub-agent).
+    AgentLifecycleReq {
+        /// Lifecycle request payload.
+        req: AgentLifecycleReq,
+    },
+    /// Host response to an agent lifecycle request.
+    AgentLifecycleResp {
+        /// Lifecycle response payload.
+        resp: AgentLifecycleResp,
+    },
+    /// Step 1 of two-step curated host Git action: dry-run preview request.
+    GitActionPreviewReq {
+        /// Git action preview request.
+        req: GitActionPreviewReq,
+    },
+    /// Host dry-run preview response for a curated Git action.
+    GitActionPreviewResp {
+        /// Git action preview response.
+        resp: GitActionPreviewResp,
+    },
+    /// Step 2 of two-step curated host Git action: hardware-signed confirmation request.
+    GitActionConfirmReq {
+        /// Git action confirm request.
+        req: GitActionConfirmReq,
+    },
+    /// Host execution receipt for a curated Git action.
+    GitActionConfirmResp {
+        /// Git action confirm response.
+        resp: GitActionConfirmResp,
     },
     /// Application-level keepalive ping.
     Ping {

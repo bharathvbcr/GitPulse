@@ -3,6 +3,8 @@ import {
   WaylodeCrypto,
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
+  type NativeGitActionSheetOutcome,
+  type NativeLifecycleSheetOutcome,
   type NativeSteeringSheetOutcome,
 } from "@waylode/crypto";
 import {
@@ -15,12 +17,21 @@ import {
   type PairedRelayHost,
 } from "../client/noiseRelayTransport";
 import {
+  type AgentLifecycleAction,
+  type AgentLifecycleResp,
   type ApprovalTicket,
+  type BlastRadiusReq,
+  type BlastRadiusResp,
+  type GitActionConfirmResp,
+  type GitActionPreviewReq,
+  type GitActionPreviewResp,
   type SessionSnapshot,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
+  type WorkspaceDiffReq,
+  type WorkspaceDiffResp,
 } from "../protocol/types";
 import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
 import {
@@ -47,6 +58,25 @@ export interface ControlPlaneContextValue {
   }>;
   readonly previewSteering: (req: SteeringPreviewReq) => Promise<SteeringPreviewResp>;
   readonly confirmSteering: (req: SteeringConfirmReq) => Promise<SteeringConfirmResp>;
+  readonly requestWorkspaceDiff: (req: WorkspaceDiffReq) => Promise<WorkspaceDiffResp>;
+  readonly requestBlastRadius: (req: BlastRadiusReq) => Promise<BlastRadiusResp>;
+  readonly launchNativeLifecycleConfirmSheet: (
+    session: SessionSnapshot,
+    action: AgentLifecycleAction,
+    options?: { subagent_id?: string; target_label?: string },
+  ) => Promise<{
+    sheet: NativeLifecycleSheetOutcome;
+    receipt?: AgentLifecycleResp;
+  }>;
+  readonly previewGitAction: (req: GitActionPreviewReq) => Promise<GitActionPreviewResp>;
+  readonly launchNativeGitActionConfirmSheet: (
+    session: SessionSnapshot,
+    preview: GitActionPreviewResp,
+    params?: { message?: string; branch_name?: string; start_point?: string },
+  ) => Promise<{
+    sheet: NativeGitActionSheetOutcome;
+    receipt?: GitActionConfirmResp;
+  }>;
   readonly sendPtyInput: (
     sessionKey: string,
     dataB64: string,
@@ -242,6 +272,71 @@ export function ControlPlaneProvider({
       },
       previewSteering: (req) => client.previewSteering(req),
       confirmSteering: (req) => client.confirmSteering(req),
+      requestWorkspaceDiff: (req) => client.requestWorkspaceDiff(req),
+      requestBlastRadius: (req) => client.requestBlastRadius(req),
+      async launchNativeLifecycleConfirmSheet(
+        session: SessionSnapshot,
+        action: AgentLifecycleAction,
+        options?: { subagent_id?: string; target_label?: string },
+      ) {
+        const requestId = `lc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const sheet = await WaylodeCrypto.presentLifecycleConfirmSheet({
+          host_id: session.host_id ?? "local-host",
+          session_key: session.session_key,
+          subagent_id: options?.subagent_id,
+          request_id: requestId,
+          action,
+          repo_label: session.repo_label,
+          harness_label: session.harness,
+          target_label: options?.target_label,
+        });
+        if (sheet.status === "signed" && sheet.signed_lifecycle) {
+          const receipt = await client.sendAgentLifecycle({
+            request_id: requestId,
+            session_key: session.session_key,
+            subagent_id: options?.subagent_id,
+            action,
+            signed: sheet.signed_lifecycle,
+          });
+          return { sheet, receipt };
+        }
+        return { sheet };
+      },
+      previewGitAction: (req) => client.previewGitAction(req),
+      async launchNativeGitActionConfirmSheet(
+        session: SessionSnapshot,
+        preview: GitActionPreviewResp,
+        params?: { message?: string; branch_name?: string; start_point?: string },
+      ) {
+        const sheet = await WaylodeCrypto.presentGitActionConfirmSheet({
+          host_id: session.host_id ?? "local-host",
+          session_key: preview.session_key,
+          request_id: preview.request_id,
+          action: preview.action,
+          params_sha256: preview.params_sha256,
+          repo_label: session.repo_label,
+          current_branch: preview.current_branch ?? session.branch,
+          message: params?.message,
+          branch_name: params?.branch_name,
+          start_point: params?.start_point,
+          dirty_files: preview.dirty_files,
+          warning: preview.warning,
+        });
+        if (sheet.status === "signed" && sheet.signed_confirm) {
+          const receipt = await client.confirmGitAction({
+            request_id: preview.request_id,
+            session_key: preview.session_key,
+            action: preview.action,
+            message: params?.message,
+            branch_name: params?.branch_name,
+            start_point: params?.start_point,
+            confirm_token: preview.confirm_token,
+            signed: sheet.signed_confirm,
+          });
+          return { sheet, receipt };
+        }
+        return { sheet };
+      },
       sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs) =>
         client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs),
       revokeDevice: (deviceId) => client.revokeDevice(deviceId),

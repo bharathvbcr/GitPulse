@@ -16,13 +16,15 @@
 //!   silently bypassing revocation checks.
 
 use crate::canonical::{
-    approval_signing_bytes, canonical_tool_input_bytes, input_sha256_hex,
+    agent_lifecycle_signing_bytes, approval_signing_bytes, canonical_tool_input_bytes,
+    git_action_params_sha256_hex, git_action_signing_bytes, input_sha256_hex,
     parse_canonical_json_value, steering_signing_bytes, steering_text_sha256_hex,
 };
 use crate::crypto::{self, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession};
 use crate::error::{ProtocolError, Result};
 use crate::wire::{
-    ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision, SignedRevocationList,
+    AgentLifecycleAction, ApprovalDecisionKind, DeviceCertificate, GitActionKind,
+    SignedAgentLifecycle, SignedApprovalDecision, SignedGitActionConfirm, SignedRevocationList,
     SignedSteeringConfirm,
 };
 
@@ -175,6 +177,156 @@ pub fn verify_steering_confirm(
         expected_session_key,
         expected_request_id,
         expected_route,
+        RevocationPolicy::Enforced {
+            list: &revocations,
+            min_version: min_revocation_version,
+        },
+        now_sec,
+    )
+}
+
+/// Builds the exact domain-separated bytes (`gitpulse-lifecycle/v1\n` + canonical JSON)
+/// signed by the mobile hardware P-256 key for a [`SignedAgentLifecycle`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_agent_lifecycle_signing_bytes(
+    host_id: &str,
+    session_key: &str,
+    subagent_id: Option<&str>,
+    request_id: &str,
+    action: AgentLifecycleAction,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    agent_lifecycle_signing_bytes(
+        host_id,
+        session_key,
+        subagent_id,
+        request_id,
+        action,
+        nonce,
+        issued_at,
+        expires_at,
+    )
+}
+
+/// Verifies a JSON-encoded [`SignedAgentLifecycle`] against a [`DeviceCertificate`],
+/// Keychain-pinned `IdentityKey`, expected binding fields, and a mandatory
+/// [`SignedRevocationList`].
+#[allow(clippy::too_many_arguments)]
+pub fn verify_agent_lifecycle(
+    signed_json: &str,
+    cert_json: &str,
+    identity_pub_ed25519: &[u8],
+    expected_host_id: &str,
+    expected_session_key: &str,
+    expected_subagent_id: Option<&str>,
+    expected_request_id: &str,
+    expected_action: AgentLifecycleAction,
+    revocations_json: &str,
+    min_revocation_version: u64,
+    now_sec: i64,
+) -> Result<()> {
+    let signed: SignedAgentLifecycle = serde_json::from_str(signed_json)
+        .map_err(|e| ProtocolError::Json(format!("signed_json: {e}")))?;
+    let cert: DeviceCertificate = serde_json::from_str(cert_json)
+        .map_err(|e| ProtocolError::Json(format!("cert_json: {e}")))?;
+    let revocations: SignedRevocationList = serde_json::from_str(revocations_json)
+        .map_err(|e| ProtocolError::Json(format!("revocations_json: {e}")))?;
+    let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
+    crypto::verify_agent_lifecycle(
+        &signed,
+        &cert,
+        &identity_pub,
+        expected_host_id,
+        expected_session_key,
+        expected_subagent_id,
+        expected_request_id,
+        expected_action,
+        RevocationPolicy::Enforced {
+            list: &revocations,
+            min_version: min_revocation_version,
+        },
+        now_sec,
+    )
+}
+
+/// Computes lowercase hex `SHA-256` of canonical curated host Git action parameters.
+pub fn hash_git_action_params(
+    action: GitActionKind,
+    message: Option<&str>,
+    branch_name: Option<&str>,
+    start_point: Option<&str>,
+) -> Result<String> {
+    git_action_params_sha256_hex(action, message, branch_name, start_point)
+}
+
+/// Builds the exact domain-separated bytes (`gitpulse-git-action/v1\n` + canonical JSON)
+/// signed by the mobile hardware P-256 key for a [`SignedGitActionConfirm`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_git_action_signing_bytes(
+    host_id: &str,
+    session_key: &str,
+    request_id: &str,
+    action: GitActionKind,
+    confirm_token: &str,
+    params_sha256: &str,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    git_action_signing_bytes(
+        host_id,
+        session_key,
+        request_id,
+        action,
+        confirm_token,
+        params_sha256,
+        nonce,
+        issued_at,
+        expires_at,
+    )
+}
+
+/// Verifies a JSON-encoded [`SignedGitActionConfirm`] against action parameters, a
+/// [`DeviceCertificate`], Keychain-pinned `IdentityKey`, expected binding fields, and
+/// a mandatory [`SignedRevocationList`].
+#[allow(clippy::too_many_arguments)]
+pub fn verify_git_action_confirm(
+    signed_json: &str,
+    message: Option<&str>,
+    branch_name: Option<&str>,
+    start_point: Option<&str>,
+    cert_json: &str,
+    identity_pub_ed25519: &[u8],
+    expected_host_id: &str,
+    expected_session_key: &str,
+    expected_request_id: &str,
+    expected_action: GitActionKind,
+    expected_confirm_token: &str,
+    revocations_json: &str,
+    min_revocation_version: u64,
+    now_sec: i64,
+) -> Result<()> {
+    let signed: SignedGitActionConfirm = serde_json::from_str(signed_json)
+        .map_err(|e| ProtocolError::Json(format!("signed_json: {e}")))?;
+    let cert: DeviceCertificate = serde_json::from_str(cert_json)
+        .map_err(|e| ProtocolError::Json(format!("cert_json: {e}")))?;
+    let revocations: SignedRevocationList = serde_json::from_str(revocations_json)
+        .map_err(|e| ProtocolError::Json(format!("revocations_json: {e}")))?;
+    let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
+    crypto::verify_git_action_confirm(
+        &signed,
+        message,
+        branch_name,
+        start_point,
+        &cert,
+        &identity_pub,
+        expected_host_id,
+        expected_session_key,
+        expected_request_id,
+        expected_action,
+        expected_confirm_token,
         RevocationPolicy::Enforced {
             list: &revocations,
             min_version: min_revocation_version,
