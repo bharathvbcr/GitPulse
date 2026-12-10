@@ -150,12 +150,12 @@ pub async fn cmd_ledger_status(repo_path: String) -> Result<crate::ledger::Ledge
 /// contend with an active agent's writer lease, and a UI process that takes one
 /// strands the task when the window closes.
 #[tauri::command(async)]
-pub async fn cmd_task_view(repo_path: String) -> Result<crate::tasks::TaskView, IpcError> {
+pub async fn cmd_task_view(repo_path: String) -> Result<crate::tasks::TaskLeasesView, IpcError> {
     off_thread(move || {
         let repo = validate_repo(&repo_path)?;
         let address = crate::ledger::bindings::repository_address(&repo.to_string_lossy())
             .map_err(|e| e.to_string())?;
-        Ok(crate::tasks::view(&address.anchor))
+        Ok(crate::tasks::leases_view(&address.anchor))
     })
     .await
 }

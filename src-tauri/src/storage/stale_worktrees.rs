@@ -125,10 +125,10 @@ pub(crate) fn stale_worktrees_with(
     // The task store is per checkout: branch leases for the lanes live in the
     // main checkout's, whichever worktree of the repository was named.
     let tasks = match main {
-        Some(main) => crate::tasks::view(&main.path),
-        None => crate::tasks::TaskView {
+        Some(main) => crate::tasks::leases_view(&main.path),
+        None => crate::tasks::TaskLeasesView {
             error: "the main checkout could not be found".into(),
-            ..crate::tasks::view(&repo.to_string_lossy())
+            ..crate::tasks::leases_view(&repo.to_string_lossy())
         },
     };
     if !tasks.error.is_empty() {
@@ -225,7 +225,7 @@ pub(crate) fn stale_worktrees_with(
                 .push("an active task lease may name its branch".into());
         }
         // The task store is per checkout: a lane can hold leases in its own.
-        let own = crate::tasks::view(&info.path);
+        let own = crate::tasks::leases_view(&info.path);
         if !own.error.is_empty() {
             row.reasons
                 .push("its own task store could not be read".into());

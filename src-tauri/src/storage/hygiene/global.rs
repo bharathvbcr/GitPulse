@@ -2584,7 +2584,7 @@ fn status_in(root: &Path, under: Option<&str>) -> Result<Vec<u8>, CommandError> 
 /// that branch or names none (then it could be anywhere); without, every lease
 /// applies.
 pub(crate) fn leases_clear(repo: &str, branch: Option<Option<&str>>) -> Result<(), CommandError> {
-    let tasks = crate::tasks::view(repo);
+    let tasks = crate::tasks::leases_view(repo);
     if !tasks.error.is_empty() {
         return Err(format!("Task activity could not be checked: {}", tasks.error).into());
     }
