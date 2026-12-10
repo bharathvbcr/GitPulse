@@ -259,6 +259,13 @@ fn cache_residency() -> &'static std::sync::RwLock<()> {
     &RESIDENCY
 }
 
+#[cfg(test)]
+pub(crate) fn test_residency_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    cache_residency()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Evicts cold cached repository vaults under the residency lock without
 /// interrupting active readers (which already hold `Arc<CachedVault>`).
 ///
@@ -322,9 +329,17 @@ fn vault_slot(repo: &Path) -> Arc<VaultSlot> {
 /// files after every request that queued before it started. A failed build
 /// publishes nothing.
 fn load_vault(repo_path: &str, force: bool) -> Result<Arc<CachedVault>, CommandError> {
-    use std::sync::atomic::Ordering;
     let repo = validate_repo(repo_path)?;
     let slot = vault_slot(&repo);
+    load_vault_slot(&repo, &slot, force)
+}
+
+fn load_vault_slot(
+    repo: &Path,
+    slot: &VaultSlot,
+    force: bool,
+) -> Result<Arc<CachedVault>, CommandError> {
+    use std::sync::atomic::Ordering;
     if !force {
         if let Some(value) = slot.current() {
             return Ok(value);
@@ -347,7 +362,7 @@ fn load_vault(repo_path: &str, force: bool) -> Result<Arc<CachedVault>, CommandE
         }
     }
     let began = REFRESH_TICKETS.load(Ordering::SeqCst);
-    let value = build_vault(&repo, previous.as_ref())?;
+    let value = build_vault(repo, previous.as_ref())?;
     slot.publish(&value);
     *scan_began = began;
     Ok(value)
@@ -362,7 +377,7 @@ pub struct BrokenLink {
 }
 
 /// Summary of the vault currently cached for a repo.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DocsStatus {
     pub note_count: u32,
@@ -381,6 +396,32 @@ pub struct DocsStatus {
 /// Builds (or rebuilds) the vault for `repo_path` from tracked markdown files.
 pub fn refresh(repo_path: &str) -> Result<DocsStatus, CommandError> {
     Ok(load_vault(repo_path, true)?.status.clone())
+}
+
+/// Refreshes the vault for `repo_path` only if a published snapshot is already
+/// resident in the cache.
+///
+/// Background watcher events (including every `.git/index` write) route through
+/// here so repositories whose Docs view was never opened — or whose cache entry
+/// was evicted by [`trim_idle_cache`] — do not pay for a cold `git ls-files`
+/// scan and full Markdown parse. Returns `Ok(None)` without allocating a
+/// `VaultSlot` when the repository is uncached or still completing its initial
+/// foreground build.
+pub fn refresh_if_cached(repo_path: &str) -> Result<Option<DocsStatus>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let slot = {
+        let cache = vault_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.get(&repo).map(|entry| Arc::clone(&entry.slot))
+    };
+    let Some(slot) = slot else {
+        return Ok(None);
+    };
+    if slot.current().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(load_vault_slot(&repo, &slot, true)?.status.clone()))
 }
 
 /// Drops a cached vault so the next query rebuilds.
@@ -929,9 +970,7 @@ mod tests {
     const SETTLED: Duration = Duration::from_secs(5);
 
     fn resident() -> std::sync::RwLockReadGuard<'static, ()> {
-        cache_residency()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        test_residency_guard()
     }
 
     fn write_corpus(dir: &Path, count: usize) {
@@ -1664,6 +1703,139 @@ mod tests {
         assert!(!active.vault.search("Plan", 10).is_empty());
         // Next query transparently rebuilds into the cache.
         assert!(!search(path, "Plan", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refresh_if_cached_skips_uncached_repo_without_scanning_or_allocating_slot() {
+        let dir = fixture_repo();
+        let path = dir.path().to_str().unwrap();
+        let repo = validate_repo(path).unwrap();
+        let (listings, reads, scans) = (
+            probe::listings(),
+            probe::files_read(),
+            probe::scans_run(&repo),
+        );
+
+        let result = refresh_if_cached(path).expect("refresh_if_cached");
+        assert_eq!(result, None);
+        assert_eq!(
+            probe::listings() - listings,
+            0,
+            "uncached background refresh must not spawn git ls-files"
+        );
+        assert_eq!(
+            probe::files_read() - reads,
+            0,
+            "uncached background refresh must not open files"
+        );
+        assert_eq!(
+            probe::scans_run(&repo) - scans,
+            0,
+            "uncached background refresh must not run build_vault"
+        );
+        let cache = vault_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !cache.contains_key(&repo),
+            "uncached background refresh must not allocate a VaultSlot"
+        );
+    }
+
+    #[test]
+    fn refresh_if_cached_skips_idle_trimmed_repo_without_scanning() {
+        let dir = fixture_repo();
+        let path = dir.path().to_str().unwrap();
+        let repo = validate_repo(path).unwrap();
+        refresh(path).expect("warm cache");
+        let evicted = trim_idle_cache();
+        assert!(evicted >= 1, "expected >= 1 cached vault evicted");
+
+        let (listings, reads, scans) = (
+            probe::listings(),
+            probe::files_read(),
+            probe::scans_run(&repo),
+        );
+        let result = refresh_if_cached(path).expect("refresh_if_cached");
+        assert_eq!(result, None);
+        assert_eq!(
+            probe::listings() - listings,
+            0,
+            "idle-trimmed background refresh must not spawn git ls-files"
+        );
+        assert_eq!(
+            probe::files_read() - reads,
+            0,
+            "idle-trimmed background refresh must not open files"
+        );
+        assert_eq!(
+            probe::scans_run(&repo) - scans,
+            0,
+            "idle-trimmed background refresh must not run build_vault"
+        );
+        let cache = vault_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !cache.contains_key(&repo),
+            "idle-trimmed background refresh must not reallocate a VaultSlot"
+        );
+    }
+
+    #[test]
+    fn refresh_if_cached_refreshes_resident_vault_after_markdown_edit() {
+        let _resident = resident();
+        let dir = fixture_repo();
+        let path = dir.path().to_str().unwrap();
+        assert_eq!(refresh(path).expect("initial refresh").note_count, 4);
+
+        write(
+            dir.path(),
+            "docs/Guide.md",
+            "# Guide\n\nbackground-refresh-updated-token\n",
+        );
+        let refreshed = refresh_if_cached(path)
+            .expect("refresh_if_cached")
+            .expect("resident vault should refresh");
+        assert_eq!(refreshed.note_count, 4);
+        assert!(
+            !search(path, "background-refresh-updated-token", 5)
+                .expect("search")
+                .is_empty(),
+            "resident vault must reflect the Markdown edit"
+        );
+    }
+
+    #[test]
+    fn refresh_if_cached_skips_when_cold_build_is_in_progress() {
+        let _resident = resident();
+        let dir = fixture_repo();
+        let path = dir.path().to_str().unwrap().to_string();
+        let repo = validate_repo(&path).unwrap();
+        let pause = probe::arm_pause(&repo);
+
+        let refreshing = {
+            let path = path.clone();
+            std::thread::spawn(move || refresh(&path))
+        };
+        assert!(
+            pause.wait_entered(Duration::from_secs(60)),
+            "cold build never reached pause point"
+        );
+
+        let listings = probe::listings();
+        let result = refresh_if_cached(&path).expect("refresh_if_cached");
+        let build_still_paused = !refreshing.is_finished();
+        pause.release();
+        let foreground = refreshing.join().unwrap().expect("foreground refresh");
+
+        assert!(
+            build_still_paused,
+            "refresh_if_cached should return without waiting on the in-flight cold build"
+        );
+        assert_eq!(result, None);
+        assert_eq!(probe::listings() - listings, 0);
+        assert_eq!(foreground.note_count, 4);
     }
 }
 
