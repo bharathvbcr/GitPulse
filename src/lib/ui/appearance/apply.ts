@@ -114,7 +114,7 @@ export interface AppearancePrefs {
    */
   readonly wallpaperMotion: boolean;
   /** The reader's theme shelf. `customTheme` is the applied one; these are the ones kept. */
-  readonly savedThemes: readonly GitPulseTheme[];
+  readonly savedThemes?: readonly GitPulseTheme[];
   /** Brand mark geometry rendered by `<Logo>`. */
   readonly logoStyle: BrandLogoStyle;
   /** Brand mark palette and `--brand-gradient` selection. */

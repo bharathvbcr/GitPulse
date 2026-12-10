@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Check, ImagePlus, Trash2 } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { ensureWallpaperMotionInstalled } from "../stores/wallpaperMotionWiring";
   import { WALLPAPER_INTENSITY_RANGE, appearanceNotes } from "../ui/appearance/apply";
   import { BUILTIN_BACKDROPS, builtinBackdropUrl, type BackdropId } from "../ui/appearance/backdrops";
   import {
@@ -35,6 +36,7 @@
   let failure = $state("");
 
   const prefs = $derived($interfaceStore);
+  ensureWallpaperMotionInstalled();
   const custom = $derived($customWallpaper);
   const notes = $derived($appearanceNotes.filter((note) => note.id.startsWith("backdrop-")));
   const motion = $derived($wallpaperMotionState);

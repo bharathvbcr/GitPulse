@@ -48,6 +48,7 @@
   import { plural } from "../format";
   import { archiveAction, archivable, archiveControl, archiveRefusal, archiveSkipped, archiveState } from "../workbench/taskArchive";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { taskPrefsStore } from "../stores/taskPrefsStore";
   import { hiddenColumnReport, visibleBoardStatuses } from "../ui/taskView";
   import { boardKey as viewBoardKey, boardPrefs, effectiveSwimlane, wipState, type SavedTaskView, type TaskViewSnapshot } from "../ui/taskBoardViews";
   import TaskSavedViews from "./TaskSavedViews.svelte";
@@ -191,7 +192,7 @@
   // ---- Hidden repositories (`taskHiddenRepositories.ts`) ------------------
   // A reader preference: the global and workspace boards leave out the tasks
   // whose primary repository is hidden, and say how many they left out.
-  const hiddenRepositories = $derived($interfaceStore.taskHiddenRepositories);
+  const hiddenRepositories = $derived($taskPrefsStore.taskHiddenRepositories);
   const hiddenRepositorySet = $derived(new Set(hiddenRepositories));
   const hidingRepositories = $derived(hidesRepositories(scope, hiddenRepositories));
   /** Whether the navigator's Hidden group is open. */
@@ -214,7 +215,7 @@
   const searching = $derived(plan.mode === "search");
   let sort = $state<SearchOrder>("relevance");
   /** How a column is drawn when no search ranks it: the most urgent first (the default), or the board's own order. A reader preference; positions are never written. */
-  const boardSort = $derived($interfaceStore.taskOrder);
+  const boardSort = $derived($taskPrefsStore.taskOrder);
   /** Manvi's ranking of what to start next (`work.tasks.suggest`), asked for on demand. */
   let showSuggest = $state(false);
   let suggestion = $state<TaskSuggestions | null>(null);
@@ -433,7 +434,7 @@
   /** 0 until the board has been measured; a hidden pane measures 0 and keeps the last real width. */
   let boardWidth = $state(0);
   const railNarrow = $derived(boardWidth > 0 && boardWidth < RAIL_MIN_BOARD_PX);
-  const railPinnedAway = $derived($interfaceStore.taskNavigatorCollapsed);
+  const railPinnedAway = $derived($taskPrefsStore.taskNavigatorCollapsed);
   const railDocked = $derived(!railNarrow && !railPinnedAway);
   let railOpen = $state(false);
   /** Where the overlay starts: under the toolbar, measured when it opens. */
@@ -458,7 +459,7 @@
     if (options?.restoreFocus) restoreFocusTo(railToggleEl);
   }
   function toggleRail() {
-    if (railDocked) { addMenu = false; repoSortMenu = false; interfaceStore.setTaskNavigatorCollapsed(true); return; }
+    if (railDocked) { addMenu = false; repoSortMenu = false; taskPrefsStore.setTaskNavigatorCollapsed(true); return; }
     if (railOpen) { closeRail({ restoreFocus: true }); return; }
     // Below the toolbar, so the toggle that opened it stays in reach to close it.
     const header = boardEl?.querySelector("header");
@@ -468,7 +469,7 @@
   }
   /** Back beside the board, for a reader who collapsed the rail on a wide window. */
   function dockRail() {
-    interfaceStore.setTaskNavigatorCollapsed(false);
+    taskPrefsStore.setTaskNavigatorCollapsed(false);
     railOpen = false;
     restoreFocusTo(railToggleEl);
   }
@@ -529,16 +530,16 @@
   const filtering = $derived(facetActive(facet) || search.trim().length > 0);
   // Layout, density, hidden columns and card chips are reader preferences the
   // profile remembers; the header and the View menu write them back.
-  const layout = $derived($interfaceStore.taskLayout);
-  const compact = $derived($interfaceStore.taskDensity === "compact");
-  const cardFields = $derived(new Set($interfaceStore.taskCardFields));
-  const hiddenColumns = $derived($interfaceStore.taskHiddenColumns);
-  const showArchived = $derived($interfaceStore.taskShowArchivedWorkspaces);
+  const layout = $derived($taskPrefsStore.taskLayout);
+  const compact = $derived($taskPrefsStore.taskDensity === "compact");
+  const cardFields = $derived(new Set($taskPrefsStore.taskCardFields));
+  const hiddenColumns = $derived($taskPrefsStore.taskHiddenColumns);
+  const showArchived = $derived($taskPrefsStore.taskShowArchivedWorkspaces);
   const visibleWorkspaces = $derived(showArchived ? workspaces : workspaces.filter((group) => !group.archived));
   /** The navigator's order; moves are computed against this same list. */
   const orderedWorkspaces = $derived(navigatorOrder(visibleWorkspaces));
   /** The navigator's repository order; the sheet's own picker keeps raw catalog order. */
-  const repositorySort = $derived($interfaceStore.taskRepositorySort);
+  const repositorySort = $derived($taskPrefsStore.taskRepositorySort);
   const orderedRepositories = $derived(sortNavigatorRepositories(repositories, repositorySort, openTabRefs, pathOpts));
   let repoSortMenu = $state(false);
   let repoSortTriggerEl: HTMLButtonElement | undefined = $state();
@@ -553,7 +554,7 @@
     repoSortMenu = !repoSortMenu;
   }
   function chooseRepositorySort(next: TaskRepositorySort) {
-    interfaceStore.setTaskRepositorySort(next);
+    taskPrefsStore.setTaskRepositorySort(next);
     announce = `Repositories sorted by ${TASK_REPOSITORY_SORT_LABELS[next]}`;
     closeRepoSortMenu({ restoreFocus: true });
   }
@@ -692,19 +693,19 @@
   const drawnColumns = $derived(Object.fromEntries(STATUSES.map((status) => [status, { items: visibleIn(status) }])) as Partial<Record<TaskStatus, { items: TaskCard[] }>>);
   // ---- Saved views, lanes and limits, per board (`taskBoardViews.ts`) -----
   const viewBoard = $derived(viewBoardKey(scope));
-  const wipLimits = $derived(boardPrefs($interfaceStore.taskBoards, viewBoard).wip);
-  const swimlane = $derived(effectiveSwimlane(layout, $interfaceStore.taskSwimlane));
+  const wipLimits = $derived(boardPrefs($taskPrefsStore.taskBoards, viewBoard).wip);
+  const swimlane = $derived(effectiveSwimlane(layout, $taskPrefsStore.taskSwimlane));
   /** Lanes over the cards on screen, or null when the board draws none. */
   const laneList = $derived(swimlane === "none" ? null : partitionLanes(listCards, swimlane, (status) => STATUS_LABELS[status], STATUSES));
   /** One grid for the head row and every lane, so a column lines up down the board. */
   const laneGrid = $derived(`grid-template-columns: repeat(${shown.length}, minmax(196px, 1fr))`);
   const viewSnapshot = $derived<TaskViewSnapshot>({
     layout,
-    density: $interfaceStore.taskDensity,
-    swimlane: $interfaceStore.taskSwimlane,
+    density: $taskPrefsStore.taskDensity,
+    swimlane: $taskPrefsStore.taskSwimlane,
     order: boardSort,
     hiddenColumns: [...hiddenColumns],
-    cardFields: [...$interfaceStore.taskCardFields],
+    cardFields: [...$taskPrefsStore.taskCardFields],
     facet: { ...facet },
     search,
   });
@@ -718,7 +719,7 @@
   }
   /** Put a saved view back: the layout preferences, then this board's filters. */
   function applyView(view: SavedTaskView) {
-    interfaceStore.applyTaskView(view);
+    taskPrefsStore.applyTaskView(view);
     facet = { ...view.facet };
     search = view.search;
     if (facetActive(view.facet)) showFilters = true;
@@ -2659,7 +2660,7 @@
         void fileTaskIssues(cards);
         break;
       case "agent":
-        if (cards[0]) handoff = { card: cards[0], settings: handoffFromTarget(item.action.target, $interfaceStore.taskHandoff) };
+        if (cards[0]) handoff = { card: cards[0], settings: handoffFromTarget(item.action.target, $taskPrefsStore.taskHandoff) };
         break;
       case "selectColumn":
         if (column) {
@@ -2855,9 +2856,9 @@
     </button>
     <span class="nav-trail">
       {#if hidden}
-        <button type="button" class="trail-item gp-icon-btn" data-size="sm" data-persist data-testid="repository-show" aria-label={`Show ${repo.name}'s tasks on the board`} title={`Show ${repo.name}'s tasks on the All and workspace boards again`} onclick={() => interfaceStore.toggleTaskRepositoryHidden(repo.id)}><Eye size={12} /></button>
+        <button type="button" class="trail-item gp-icon-btn" data-size="sm" data-persist data-testid="repository-show" aria-label={`Show ${repo.name}'s tasks on the board`} title={`Show ${repo.name}'s tasks on the All and workspace boards again`} onclick={() => taskPrefsStore.toggleTaskRepositoryHidden(repo.id)}><Eye size={12} /></button>
       {:else}
-        <button type="button" class="trail-item gp-icon-btn" data-size="sm" data-testid="repository-hide" aria-label={`Hide ${repo.name}'s tasks from the board`} title={`Hide ${repo.name}'s tasks from the All and workspace boards — its own board still shows them`} onclick={() => interfaceStore.toggleTaskRepositoryHidden(repo.id)}><EyeOff size={12} /></button>
+        <button type="button" class="trail-item gp-icon-btn" data-size="sm" data-testid="repository-hide" aria-label={`Hide ${repo.name}'s tasks from the board`} title={`Hide ${repo.name}'s tasks from the All and workspace boards — its own board still shows them`} onclick={() => taskPrefsStore.toggleTaskRepositoryHidden(repo.id)}><EyeOff size={12} /></button>
       {/if}
       {#if health?.state === "remote"}
         <button type="button" class="trail-item gp-icon-btn" data-size="sm" data-persist aria-label={`Link ${repo.name} to a local checkout`} title={`Link ${repo.name} to a checkout on this machine — its tasks, workspaces and history keep their place`} disabled={relinking || busy} onclick={() => void relinkRepo(repo)}><FolderSync size={12} /></button>
@@ -2901,7 +2902,7 @@
       <!-- "workspaces", not just "archived": this page also has an Archive
            that holds completed tasks, and two unqualified uses of the word
            on one screen read as one feature with a broken control. -->
-      <div class="archive-pick"><Checkbox label="Show archived workspaces" checked={showArchived} onchange={(next) => interfaceStore.setTaskShowArchivedWorkspaces(next)} /></div>
+      <div class="archive-pick"><Checkbox label="Show archived workspaces" checked={showArchived} onchange={(next) => taskPrefsStore.setTaskShowArchivedWorkspaces(next)} /></div>
     {/if}
     <!-- In a workspace scope this control has a second effect: whatever it
          adds also joins the workspace. It says so rather than leaving the
@@ -3006,7 +3007,7 @@
       {@const expanded = showHiddenRepositories || navFiltering || (scope.kind === "repository" && hiddenRepositorySet.has(scope.id))}
       <div class="nav-heading gp-label" data-testid="task-hidden-repositories">
         <button type="button" class="gp-btn nav-disclosure" data-variant="ghost" data-size="inline" data-testid="task-hidden-toggle" aria-expanded={expanded} aria-controls="task-hidden-repository-rows" onclick={() => { showHiddenRepositories = !expanded; }}>{#if expanded}<ChevronDown size={11} />{:else}<ChevronRight size={11} />{/if}<span class="hidden-label">{hiddenGroupLabel}</span></button>
-        <button type="button" class="gp-icon-btn" data-size="sm" title="Show every hidden repository's tasks on the board" aria-label="Show every hidden repository" onclick={() => interfaceStore.showAllTaskRepositories()}><Eye size={12} /></button>
+        <button type="button" class="gp-icon-btn" data-size="sm" title="Show every hidden repository's tasks on the board" aria-label="Show every hidden repository" onclick={() => taskPrefsStore.showAllTaskRepositories()}><Eye size={12} /></button>
       </div>
       {#if expanded}
         <div id="task-hidden-repository-rows">
@@ -3091,8 +3092,8 @@
           <div class="gp-segmented layout-switch" class:gp-liquid-tabs={macos} role="group" aria-label="Task layout">
             <!-- inline-flex: an icon is a block-level svg, so without it the
                  label wrapped under the icon and doubled the header's height. -->
-            <button type="button" class="gp-seg-btn inline-flex items-center gap-1.5" data-active={layout === "board"} aria-pressed={layout === "board"} onclick={() => interfaceStore.setTaskLayout("board")}><LayoutGrid size={12} /> Board</button>
-            <button type="button" class="gp-seg-btn inline-flex items-center gap-1.5" data-active={layout === "list"} aria-pressed={layout === "list"} onclick={() => interfaceStore.setTaskLayout("list")}><List size={12} /> List</button>
+            <button type="button" class="gp-seg-btn inline-flex items-center gap-1.5" data-active={layout === "board"} aria-pressed={layout === "board"} onclick={() => taskPrefsStore.setTaskLayout("board")}><LayoutGrid size={12} /> Board</button>
+            <button type="button" class="gp-seg-btn inline-flex items-center gap-1.5" data-active={layout === "list"} aria-pressed={layout === "list"} onclick={() => taskPrefsStore.setTaskLayout("list")}><List size={12} /> List</button>
           </div>
           <span class="tool-sep" aria-hidden="true"></span>
           <button type="button" class="gp-btn" aria-pressed={showFilters || filtering} onclick={() => { showFilters = !showFilters; }}><ListFilter size={12} />Filters</button>
@@ -3254,8 +3255,8 @@
           disabled={busy || taskTabs.tabs.length > 0}
           compact={compact}
           placeholder="Add a task — try: Fix retry loop !1 #ci @ada due:friday"
-          mode={$interfaceStore.taskQuickAddAssist ? "assist" : "manual"}
-          onMode={(next) => interfaceStore.setTaskQuickAddAssist(next === "assist")}
+          mode={$taskPrefsStore.taskQuickAddAssist ? "assist" : "manual"}
+          onMode={(next) => taskPrefsStore.setTaskQuickAddAssist(next === "assist")}
           onSubmit={(parsed, mode) => createFromQuickAdd(parsed, "backlog", mode)}
           onExpand={(parsed) => void expandQuickAdd(parsed)}
         />
@@ -3273,7 +3274,7 @@
           {#if loadingAll === "search"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => { stopLoadingAll = true; }}>Stop loading</button>
           {:else}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={blank || paging || deferredPaging !== null} onclick={() => void loadMoreCandidates(true)}>Load all tasks</button>{/if}
         {/if}
-        <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => interfaceStore.showAllTaskRepositories()}>Show hidden repositories</button>
+        <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => taskPrefsStore.showAllTaskRepositories()}>Show hidden repositories</button>
       </p>
     {/if}
     {#if hiddenWork}
@@ -3282,7 +3283,7 @@
       <p class="hidden-note" role="status" data-testid="task-hidden-columns">
         <EyeOff size={11} />
         {hiddenWork.summary} hidden from this board.
-        <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => interfaceStore.showAllTaskColumns()}>Show all columns</button>
+        <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => taskPrefsStore.showAllTaskColumns()}>Show all columns</button>
       </p>
     {/if}
     {#if pendingDelete || undoOffer}
@@ -3308,7 +3309,7 @@
           <button type="button" class="gp-btn" onclick={() => { const id = [...selected][0]; if (id) void openTask(id); }}><SquarePen size={12} /> Open</button>
           <button type="button" class="gp-btn" onclick={() => { const id = [...selected][0]; if (id) void openQuickEnhance(id); }}><Sparkles size={12} /> Quick Enhance</button>
           {#if repositories.length}
-            <button type="button" class="gp-btn" disabled={busy} onclick={() => { const card = selectedCards[0]; if (card) handoff = { card, settings: $interfaceStore.taskHandoff }; }}><Bot size={12} /> Send to agent</button>
+            <button type="button" class="gp-btn" disabled={busy} onclick={() => { const card = selectedCards[0]; if (card) handoff = { card, settings: $taskPrefsStore.taskHandoff }; }}><Bot size={12} /> Send to agent</button>
           {/if}
         {/if}
         <button type="button" class="gp-btn" onclick={() => void copyCardsForAgent(selectedCards)} disabled={busy}><Clipboard size={12} /> Copy for agent</button>
@@ -3401,7 +3402,7 @@
       <EmptyState icon={Inbox} title="Tasks unavailable" hint="Try again to load this scope." action={{label:"Try again",onClick:()=>void loadBoard(),variant:"secondary"}} />
     {:else if initialized && !blank && listCards.length === 0 && !filtering && (hiddenRepositoryReport?.tasks ?? 0) > 0}
       <!-- Not "No tasks yet": there are tasks, the reader hid where they live. -->
-      <EmptyState icon={EyeOff} title="Every loaded task is in a hidden repository" hint={hiddenRepositoryReport?.line ?? ""} action={moreCandidates ? { label: "Load more tasks", onClick: () => void loadMoreCandidates(), variant: "secondary" } : { label: "Show hidden repositories", onClick: () => interfaceStore.showAllTaskRepositories(), variant: "secondary" }} />
+      <EmptyState icon={EyeOff} title="Every loaded task is in a hidden repository" hint={hiddenRepositoryReport?.line ?? ""} action={moreCandidates ? { label: "Load more tasks", onClick: () => void loadMoreCandidates(), variant: "secondary" } : { label: "Show hidden repositories", onClick: () => taskPrefsStore.showAllTaskRepositories(), variant: "secondary" }} />
     {:else if initialized && !blank && total === 0 && !filtering}
       <!-- Gated on the same decision as the header button. Offering New task
            here where the header refuses it opened a sheet that could never be

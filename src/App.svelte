@@ -70,7 +70,7 @@
   import ToastContainer from "./lib/components/ToastContainer.svelte";
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
-  import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
+  const loadMaviBridge = () => import("./lib/components/mavi/MaviBridge.svelte");
   import StatusBar from "./lib/components/StatusBar.svelte";
   import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
@@ -216,7 +216,6 @@
   import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
   import { showMaviSession } from "./lib/mavi/navigate";
   import { openTaskForRun } from "./lib/workbench/taskOpen";
-  import { maviStore } from "./lib/mavi/store.svelte";
   import { nextNeedsYouThread } from "./lib/mavi/triageJump";
   import { showMaviThread } from "./lib/mavi/navigate";
   import { dirtyReviewQueue, stepReviewQueue } from "./lib/worktrees/reviewQueue";
@@ -230,7 +229,6 @@
   import type { RegisteredActionId } from "./lib/palette/actionRegistry";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
   import type { QuitTerminals } from "./lib/terminal/quitChoice";
-  import { listAllLiveRuns } from "./lib/workbench/client";
   import {
     hasUnsavedEditorDrafts,
     unsavedEditorDrafts,
@@ -528,14 +526,23 @@
     focusPageSearch();
   }
 
+  const loadMaviStore = () => import("./lib/mavi/store.svelte").then((mod) => mod.maviStore);
   const loadQuitCode = () =>
-    Promise.all([import("./lib/terminal/quitChoice"), import("./lib/terminal/quitGuard"), import("./lib/mavi/quit")]).then(
-      ([choice, guard, mavi]) => ({
+    Promise.all([
+      import("./lib/terminal/quitChoice"),
+      import("./lib/terminal/quitGuard"),
+      import("./lib/mavi/quit"),
+      import("./lib/workbench/client"),
+      loadMaviStore(),
+    ]).then(
+      ([choice, guard, mavi, workbench, maviStore]) => ({
         decideQuitManagedRuns: choice.decideQuitManagedRuns,
         decideQuitTerminals: choice.decideQuitTerminals,
         readTerminalBackend: choice.readTerminalBackend,
         quitRisks: guard.quitRisks,
         maviQuitRisks: mavi.maviQuitRisks,
+        listAllLiveRuns: workbench.listAllLiveRuns,
+        maviStore,
       }),
     );
   let exitRequestPending = false;
@@ -579,7 +586,7 @@
       ask: askConfirm,
       askHosted: askChoice,
       hosted: async () => (await quitCode.readTerminalBackend()).managed?.hosted === true,
-      listRuns: listAllLiveRuns,
+      listRuns: quitCode.listAllLiveRuns,
       displayName,
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
@@ -600,9 +607,9 @@
     });
     // Mavi agents end with the app whatever the terminal backend keeps.
     const maviAgents = quitCode.maviQuitRisks(
-      maviStore.records,
-      (record) => maviStore.summaryOf(record),
-      (record) => maviStore.queues[record.key]?.length ?? 0,
+      quitCode.maviStore.records,
+      (record) => quitCode.maviStore.summaryOf(record),
+      (record) => quitCode.maviStore.queues[record.key]?.length ?? 0,
     );
     const agents = [...terminalAgents, ...maviAgents];
     if (agents.length > 0) {
@@ -876,14 +883,16 @@
     track(() => window.removeEventListener("gitpulse:escape-browser", escapeBrowserFocus));
 
     const jumpMaviWaiting = (delta: 1 | -1) => {
-      const target = nextNeedsYouThread(
-        maviStore.records,
-        (record) => maviStore.status(record),
-        maviStore.openKey,
-        delta,
-      );
-      if (target) void showMaviThread(target.key);
-      else toastStore.info("No Mavi approvals or questions waiting.");
+      void loadMaviStore().then((maviStore) => {
+        const target = nextNeedsYouThread(
+          maviStore.records,
+          (record) => maviStore.status(record),
+          maviStore.openKey,
+          delta,
+        );
+        if (target) void showMaviThread(target.key);
+        else toastStore.info("No Mavi approvals or questions waiting.");
+      });
     };
 
     const stepWorktreeReviewFallback = async (delta: 1 | -1) => {
@@ -912,13 +921,16 @@
           return true;
         case "agent.next":
         case "agent.prev": {
-          const nextKey = stepMaviThreadKey(
-            maviStore.records,
-            maviStore.openKey,
-            action === "agent.next" ? 1 : -1,
-          );
-          if (nextKey) void showMaviThread(nextKey);
-          else toastStore.info("No agent threads open yet.");
+          const delta = action === "agent.next" ? 1 : -1;
+          void loadMaviStore().then((maviStore) => {
+            const nextKey = stepMaviThreadKey(
+              maviStore.records,
+              maviStore.openKey,
+              delta,
+            );
+            if (nextKey) void showMaviThread(nextKey);
+            else toastStore.info("No agent threads open yet.");
+          });
           return true;
         }
         case "agent.next_urgent":
@@ -1871,7 +1883,7 @@
   {/if}
   <NativeNotificationBridge />
   <SessionNotificationBridge />
-  <MaviBridge />
+  <LazyMount load={loadMaviBridge} name="Mavi" />
 
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
   <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>

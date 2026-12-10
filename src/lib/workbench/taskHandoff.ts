@@ -31,7 +31,7 @@ import { asAgentProvider, PERMISSION_MODES, PROVIDER_LABELS, supportsManaged, ty
 import { identityCommonDir, tabMatchesRegistered, type OpenTabRef, type RegisteredRef } from "./openMembership";
 import { identityKey, normalizeRepoPath, type PathIdentityOptions } from "../repos/paths";
 import { writable, type Readable } from "svelte/store";
-import { describeFailure } from "../ui/copy/describeFailure";
+import { HOLDING_STATES, RUN_START_FAILED_LABEL, runExpired, runHoldsCheckout, runStateLabel } from "./runLabels";
 import type { RunPreparation } from "./client";
 import { HANDOFF_MODEL_CHOICES, MODEL_FIELDS, MODEL_FIELDS_BY_LAUNCHER, isEffortLevel, isModelId, type ModelChoice } from "../terminal/agentDefaults";
 
@@ -416,36 +416,7 @@ export function releasePendingPreparation(taskId: string, id?: string): void {
  * `now` is a parameter so the caller can pass one instant to a whole render
  * pass, rather than each call reading a slightly different clock.
  */
-export function runExpired(run: { state: string; expires_at: number }, now: number = Date.now()): boolean {
-  if (run.state !== "prepared") return false;
-  // Negated rather than written as `<=`, so an unreadable expiry — NaN, a
-  // missing field, a string the wire should never have carried — lands on
-  // *expired*. Every NaN comparison is false, so `<= now` called such a row
-  // live forever: the panel would keep polling something that can never
-  // change and keep offering a recover button the store always refuses. This
-  // is also exactly the complement of the store's own "still holds the
-  // repository" test (`expires_at > now`), and the two must not drift apart:
-  // the panel calling a row live while the store has already released it is
-  // the phantom "Prepared" attempt this predicate exists to end.
-  return !(Number(run.expires_at) * 1000 > now);
-}
-
-/** States in which an attempt holds its checkout whatever the clock says. */
-export const HOLDING_STATES: readonly string[] = ["starting", "running", "unresolved"];
-
-/**
- * Whether the store still counts this attempt against its checkout.
- *
- * The exact mirror of the store's predicate — `state IN ('starting','running',
- * 'unresolved') OR (state='prepared' AND expires_at > now)`. The panel used to
- * call only prepared/starting/running "live", so an `unresolved` attempt — the
- * one that blocks a launch and needs action — rendered as finished history,
- * and the form opened as if a launch could succeed.
- */
-export function runHoldsCheckout(run: { state: string; expires_at: number }, now: number = Date.now()): boolean {
-  if (HOLDING_STATES.includes(run.state)) return true;
-  return run.state === "prepared" && !runExpired(run, now);
-}
+export { HOLDING_STATES, RUN_START_FAILED_LABEL, runExpired, runHoldsCheckout, runStateLabel };
 
 /**
  * The attempt already holding `checkout`, if any.
@@ -536,22 +507,3 @@ export function runStatusLabel(
   return runStateLabel(run.state);
 }
 
-/**
- * What a run whose process never started is called: the house headline
- * ("Couldn't start the run.") without its stop, because it fills a status chip
- * whose siblings are "Running" and "Exited". The reason is shown beside it.
- */
-export const RUN_START_FAILED_LABEL: string = describeFailure({ verb: "start", object: "the run" }, "").headline.replace(/\.$/, "");
-
-export function runStateLabel(state: string): string {
-  switch (state) {
-    case "prepared": return "Prepared";
-    case "starting": return "Starting";
-    case "running": return "Running";
-    case "exited": return "Exited";
-    case "failed": return RUN_START_FAILED_LABEL;
-    case "cancelled": return "Canceled";
-    case "unresolved": return "Unresolved";
-    default: return state;
-  }
-}

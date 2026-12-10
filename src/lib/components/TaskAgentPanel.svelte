@@ -28,6 +28,7 @@
   import SendToAgent from "./SendToAgent.svelte";
   import TaskHandoffForm from "./TaskHandoffForm.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { taskPrefsStore } from "../stores/taskPrefsStore";
   import { attemptNotices, clearAttemptNotice, consumeTaskTerminal, noteAttempt, pruneTaskTerminals, taskTerminalRequests } from "../terminal/taskLaunches";
   import { closeWithConfirmation, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
@@ -113,7 +114,7 @@
    */
   let clock = $state(Date.now());
 
-  let settings = $state<HandoffSettings>(untrack(() => sanitizeHandoff($interfaceStore.taskHandoff)));
+  let settings = $state<HandoffSettings>(untrack(() => sanitizeHandoff($taskPrefsStore.taskHandoff)));
   let gate = $state<HandoffGate>({ ok: false, reason: "" });
   let launching = $state(false);
   let preparePending = $state(false);

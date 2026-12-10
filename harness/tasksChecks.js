@@ -14,6 +14,7 @@ import { themeStore } from "../src/lib/stores/themeStore";
 import { harnessStore } from "../src/lib/stores/harnessStore";
 import { repoStore } from "../src/lib/stores/repoStore";
 import { interfaceStore } from "../src/lib/stores/interfaceStore";
+import { taskPrefsStore } from "../src/lib/stores/taskPrefsStore";
 import { describeForeground, holdForeground } from "./foreground";
 import { LIVE_RETRY_MAX_MS } from "../src/lib/workbench/liveLoader";
 
@@ -581,8 +582,8 @@ holdForeground();
 // A fresh board opens most urgent first. The checks below move cards within
 // their columns, which only the board's own order allows, so the run starts
 // there; the order checks switch to Priority first themselves.
-const openedInPriorityOrder = get(interfaceStore).taskOrder === "priority";
-interfaceStore.setTaskOrder("board");
+const openedInPriorityOrder = get(taskPrefsStore).taskOrder === "priority";
+taskPrefsStore.setTaskOrder("board");
 mount(TasksHost, {target: root});
 let confirmations = 0, confirmAnswer = true;
 const settle = async (ms = 30) => {
@@ -728,7 +729,7 @@ if (params.has("check")) {
         check("a burst of outside changes that changed nothing re-reads the board and touches no DOM (" + (reads() - before) + " reads, " + quiet.length + " mutations)", reads() > before && quiet.length === 0);
 
         flickerStep = "b: one local move";
-        interfaceStore.toggleTaskColumn("backlog");
+        taskPrefsStore.toggleTaskColumn("backlog");
         addPaged();
         failFill = 1_000_000;
         await settle(200);
@@ -749,7 +750,7 @@ if (params.has("check")) {
         await moveThroughMenu("task-2", "Review"); await settle(800);
         failFill = 0;
         dropPaged();
-        interfaceStore.showAllTaskColumns();
+        taskPrefsStore.showAllTaskColumns();
         await emit("workbench-changed", { sequence: null, source: "external" });
         await settle(1500);
 
@@ -964,7 +965,7 @@ if (params.has("check")) {
       finally {
         busyFault.failing = false; busyFault.methods = new Set(); failFill = 0; holdPages = false; listHold.left = 0; dropPaged();
         listHold.parked.splice(0).forEach(release => release()); heldPages.splice(0).forEach(release => release());
-        verdicts.delete("task-1"); parentOf.delete("task-10"); interfaceStore.showAllTaskColumns();
+        verdicts.delete("task-1"); parentOf.delete("task-10"); taskPrefsStore.showAllTaskColumns();
       }
     }
 
@@ -3862,11 +3863,11 @@ if (params.has("check")) {
       await openView(); await change(wipInput("ready"), String(readyTotal()), "change"); await closeView();
       check("exactly at the limit is not over it", column("ready").dataset.wip === "at" && !column("ready").querySelector('[data-testid="task-column-over"]'));
       await openView(); await change(wipInput("ready"), "0", "change");
-      check("a limit the board cannot hold is refused, and the box says none", wipInput("ready").value === "" && !get(interfaceStore).taskBoards.global);
+      check("a limit the board cannot hold is refused, and the box says none", wipInput("ready").value === "" && !get(taskPrefsStore).taskBoards.global);
       await change(wipInput("ready"), String(limit), "change"); await closeView();
       workspaceTab("Developer tools").click(); await settle(400);
       await openView();
-      check("limits belong to one board: the workspace's board has none", wipInput("ready").value === "" && get(interfaceStore).taskBoards.global?.wip.ready === limit);
+      check("limits belong to one board: the workspace's board has none", wipInput("ready").value === "" && get(taskPrefsStore).taskBoards.global?.wip.ready === limit);
       await closeView();
       await showAllScopes(); await settle(200);
       check("and the global board still has its own", column("ready").dataset.wip === "over");
@@ -3934,7 +3935,7 @@ if (params.has("check")) {
       await change(root.querySelector('[aria-label="Filter by priority"]'), "1", "change");
       await saveAs("Owners");
       check("saving a view names it on the control and keeps it for this board", viewsToggle().textContent.trim() === "Owners"
-        && get(interfaceStore).taskBoards.global?.views.some(view => view.name === "Owners" && view.swimlane === "owner" && view.facet.priority === 1));
+        && get(taskPrefsStore).taskBoards.global?.views.some(view => view.name === "Owners" && view.swimlane === "owner" && view.facet.priority === 1));
       // Preference saves are deferred; leaving the page flushes them, as this does.
       interfaceStore.flush();
       check("a saved view survives a reload: it is in the stored preferences", JSON.stringify({ ...localStorage }).includes("Owners"));
@@ -3973,7 +3974,7 @@ if (params.has("check")) {
       await openViews();
       button("Owners", viewsPanel()).click(); await settle(300);
       check("applying a view puts back its layout, lanes and filters",
-        get(interfaceStore).taskLayout === "board" && get(interfaceStore).taskSwimlane === "owner"
+        get(taskPrefsStore).taskLayout === "board" && get(taskPrefsStore).taskSwimlane === "owner"
         && root.querySelector('[aria-label="Filter by priority"]')?.value === "1" && lanes().length >= 1 && viewsToggle().textContent.trim() === "Owners");
       await closeViews();
       workspaceTab("Developer tools").click(); await settle(400);
@@ -3986,11 +3987,11 @@ if (params.has("check")) {
       check("and the global board does not list the workspace's", Boolean(button("Owners", viewsPanel())) && !button("Workspace view", viewsPanel()));
       viewsPanel().querySelector('[aria-label="Delete view Owners"]').click(); await settle();
       check("deleting a view removes it from this board only", !button("Owners", viewsPanel())
-        && get(interfaceStore).taskBoards["workspace:workspace"]?.views.some(view => view.name === "Workspace view"));
+        && get(taskPrefsStore).taskBoards["workspace:workspace"]?.views.some(view => view.name === "Workspace view"));
       await closeViews();
       // Leave the board as the next checks expect it.
-      interfaceStore.deleteTaskView("workspace:workspace", get(interfaceStore).taskBoards["workspace:workspace"]?.views[0]?.id ?? "");
-      interfaceStore.setTaskSwimlane("none");
+      taskPrefsStore.deleteTaskView("workspace:workspace", get(taskPrefsStore).taskBoards["workspace:workspace"]?.views[0]?.id ?? "");
+      taskPrefsStore.setTaskSwimlane("none");
       await click("Clear filters"); await settle(200);
     } catch (error) { check(`the board view checks ran to the end (${error.message} at ${guardStep}; error=${root.querySelector(".banner.error")?.textContent ?? ""})`, false); }
 
@@ -4725,21 +4726,21 @@ if (params.has("check")) {
             await untilGone(sortMenu);
             check("Name, Z to A reorders repositories descending and persists",
               JSON.stringify(rowIds()) === JSON.stringify(["repo-sort-zeta", "repo-sort-two", "repo-sort-one", "repo-sort-alpha"])
-                && get(interfaceStore).taskRepositorySort === "name-desc");
+                && get(taskPrefsStore).taskRepositorySort === "name-desc");
 
             await openSortMenu();
             sortOption("open").click();
             await untilGone(sortMenu);
             check("Open first puts open tabs before closed repositories in Name, A to Z order",
               JSON.stringify(rowIds()) === JSON.stringify(["repo-sort-two", "repo-sort-one", "repo-sort-alpha", "repo-sort-zeta"])
-                && get(interfaceStore).taskRepositorySort === "open");
+                && get(taskPrefsStore).taskRepositorySort === "open");
 
             await openSortMenu();
             sortOption("recent").click();
             await untilGone(sortMenu);
             check("Recently added orders by newest updated_at first and ties A to Z",
               JSON.stringify(rowIds()) === JSON.stringify(["repo-sort-alpha", "repo-sort-zeta", "repo-sort-one", "repo-sort-two"])
-                && get(interfaceStore).taskRepositorySort === "recent");
+                && get(taskPrefsStore).taskRepositorySort === "recent");
 
             toggle().click(); await wait(() => !scopesNav());
             toggle().click(); await wait(() => scopesNav());
@@ -4755,7 +4756,7 @@ if (params.has("check")) {
             await untilGone(sortMenu);
             check("choosing a sort inside the overlay updates order without dismissing the rail",
               Boolean(scopesNav()) && JSON.stringify(rowIds()) === JSON.stringify(["repo-sort-alpha", "repo-sort-one", "repo-sort-two", "repo-sort-zeta"])
-                && get(interfaceStore).taskRepositorySort === "name-asc");
+                && get(taskPrefsStore).taskRepositorySort === "name-asc");
             button("Dock the task scopes beside the board", scopesNav()).click();
             await wait(() => scopesNav() && !scopesNav().classList.contains("is-overlay"));
           } finally {
@@ -4763,8 +4764,8 @@ if (params.has("check")) {
             repos.splice(0, repos.length, ...savedRepos);
             await repoStore.removeRepo("/fixture/SortOpenTwo");
             await repoStore.removeRepo("/fixture/SortOpenOne");
-            interfaceStore.setTaskRepositorySort("name-asc");
-            interfaceStore.setTaskNavigatorCollapsed(false);
+            taskPrefsStore.setTaskRepositorySort("name-asc");
+            taskPrefsStore.setTaskNavigatorCollapsed(false);
             await wait(() => !root.querySelector('[aria-label="Refresh"]')?.disabled);
             await click("Refresh");
             await wait(() => Boolean(scopesNav()) && !rowIds().includes("repo-sort-alpha") && rowIds().includes("repo-0"));
@@ -4774,7 +4775,7 @@ if (params.has("check")) {
         step = "navigator collapse";
         check("the toolbar offers to hide the navigator while it is docked", toggle()?.getAttribute("aria-label") === "Hide task scopes" && toggle().getAttribute("aria-expanded") === "true");
         toggle().click(); await wait(() => !scopesNav());
-        check("hiding it removes the rail and remembers the choice", !scopesNav() && get(interfaceStore).taskNavigatorCollapsed === true && toggle().getAttribute("aria-label") === "Show task scopes");
+        check("hiding it removes the rail and remembers the choice", !scopesNav() && get(taskPrefsStore).taskNavigatorCollapsed === true && toggle().getAttribute("aria-label") === "Show task scopes");
         toggle().click(); await wait(() => scopesNav());
         check("Show opens the navigator as a floating overlay over the board", scopesNav().classList.contains("gp-glass") && scopesNav().classList.contains("is-overlay") && toggle().getAttribute("aria-expanded") === "true");
         press(document.activeElement ?? document.body, "Escape"); await wait(() => !scopesNav());
@@ -4784,7 +4785,7 @@ if (params.has("check")) {
         check("a pointer press outside the overlay closes it", !scopesNav());
         toggle().click(); await wait(() => scopesNav());
         button("Dock the task scopes beside the board", scopesNav()).click(); await wait(() => scopesNav() && !scopesNav().classList.contains("is-overlay"));
-        check("Dock puts the navigator back beside the board and forgets the collapse", !scopesNav().classList.contains("gp-glass") && get(interfaceStore).taskNavigatorCollapsed === false);
+        check("Dock puts the navigator back beside the board and forgets the collapse", !scopesNav().classList.contains("gp-glass") && get(taskPrefsStore).taskNavigatorCollapsed === false);
 
         step = "narrow board";
         appBox.style.width = "700px"; await wait(() => !scopesNav());
@@ -4803,7 +4804,7 @@ if (params.has("check")) {
         appBox.style.width = ""; await wait(() => scopesNav());
         check("widening the window docks the rail again", Boolean(scopesNav()) && !scopesNav().classList.contains("is-overlay"));
       } catch (error) { check(`the navigator rail checks ran to the end (${error.message} at ${step})`, false); }
-      finally { appBox.style.width = ""; interfaceStore.setTaskNavigatorCollapsed(false); await settle(200); }
+      finally { appBox.style.width = ""; taskPrefsStore.setTaskNavigatorCollapsed(false); await settle(200); }
 
       try {
         step = "sheet controls";

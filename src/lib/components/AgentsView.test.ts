@@ -7,7 +7,7 @@ import { get } from "svelte/store";
 import { agentDirectories } from "../agents/cwd";
 import { agentPlaneStore } from "../agents/store";
 import * as ipc from "../ipc/invoke";
-import { interfaceStore } from "../stores/interfaceStore";
+import { agentPrefsStore } from "../stores/agentPrefsStore";
 import { ledgerStatus } from "../ledger/types";
 import { sessionActivity, setSignalledAsksForReader } from "../terminal/sessionActivity";
 import { terminalSessions } from "../terminal/sessionRegistry";
@@ -120,8 +120,8 @@ describe("AgentsView", () => {
 });
 
 describe("AgentsView F11 attention UX and SSR rendering", () => {
-  const savedFilter = get(interfaceStore).agentsFilter;
-  const savedGroupMode = get(interfaceStore).agentsGroupByRepo;
+  const savedFilter = get(agentPrefsStore).agentsFilter;
+  const savedGroupMode = get(agentPrefsStore).agentsGroupByRepo;
   const slots: ReturnType<typeof terminalSessions.reserve>[] = [];
   const sessions: string[] = [];
 
@@ -151,8 +151,8 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
   afterEach(async () => {
     setSignalledAsksForReader(false);
     setAgentsRepositoryScope(null);
-    interfaceStore.setAgentsFilter(savedFilter);
-    interfaceStore.setAgentsGroupByRepo(savedGroupMode);
+    agentPrefsStore.setAgentsFilter(savedFilter);
+    agentPrefsStore.setAgentsGroupByRepo(savedGroupMode);
     while (sessions.length > 0) sessionActivity.forget(sessions.pop()!);
     while (slots.length > 0) slots.pop()?.release();
     vi.restoreAllMocks();
@@ -185,7 +185,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     });
     sessionActivity.output("s-agy-work");
 
-    interfaceStore.setAgentsFilter("all");
+    agentPrefsStore.setAgentsFilter("all");
     const html = render(AgentsView).body;
 
     expect(html).toContain('data-launcher-icon="claude"');
@@ -211,7 +211,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     sessionActivity.announce({ session: "s-block", channel: "hook", event: "permission_prompt", detail: "Approve write" });
     sessionActivity.announce({ session: "s-idle", channel: "hook", event: "idle_prompt", detail: "Ready when you are" });
 
-    interfaceStore.setAgentsFilter("attention");
+    agentPrefsStore.setAgentsFilter("attention");
     const needsActionHtml = render(AgentsView).body;
     expect(needsActionHtml).toContain('data-testid="agents-filter-attention"');
     expect(needsActionHtml).toContain('data-testid="agents-filter-notifications"');
@@ -219,7 +219,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(needsActionHtml).toContain("claude-blocking");
     expect(needsActionHtml).not.toContain("agy-idle-notice");
 
-    interfaceStore.setAgentsFilter("notifications");
+    agentPrefsStore.setAgentsFilter("notifications");
     const notificationsHtml = render(AgentsView).body;
     expect(notificationsHtml).toContain("agy-idle-notice");
     expect(notificationsHtml).toContain("Idle, waiting for input");
@@ -233,7 +233,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     sessionActivity.announce({ session: "s-block-2", channel: "hook", event: "permission_prompt", detail: "Run migration" });
     sessionActivity.announce({ session: "s-info-2", channel: "hook", event: "agent_completed", detail: "Finished verification" });
 
-    interfaceStore.setAgentsFilter("all");
+    agentPrefsStore.setAgentsFilter("all");
     const html = render(AgentsView).body;
     expect(html).toContain('data-action="dismiss"');
     expect(html).toContain('aria-label="Dismiss notification for agy-completed"');
@@ -350,7 +350,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
         detail: null,
       });
 
-      interfaceStore.setAgentsFilter("all");
+      agentPrefsStore.setAgentsFilter("all");
       const html = render(AgentsView).body;
       expect(html).toContain("Uncommitted changes");
       expect(html).toContain('data-tone="neutral"');
@@ -378,7 +378,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
       at: 8_700_000_000_000_000,
     });
 
-    interfaceStore.setAgentsFilter("all");
+    agentPrefsStore.setAgentsFilter("all");
     const html = render(AgentsView).body;
     expect(html).toContain("claude-overflow-ts");
     expect(html).toContain("Needs your permission");
@@ -456,7 +456,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     sessionActivity.output("s-alpha-work");
     sessionActivity.output("s-beta-work");
 
-    interfaceStore.setAgentsGroupByRepo("auto");
+    agentPrefsStore.setAgentsGroupByRepo("auto");
     const autoHtml = render(AgentsView).body;
     expect(autoHtml).toContain('data-testid="agents-group-toggle"');
     expect(autoHtml).toContain('aria-pressed="true"');
@@ -471,7 +471,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(autoHtml).not.toContain("Claude Code ·");
 
     // Manual flat mode ungroups and shows RepoLogo beside each row's repository label.
-    interfaceStore.setAgentsGroupByRepo("flat");
+    agentPrefsStore.setAgentsGroupByRepo("flat");
     const flatHtml = render(AgentsView).body;
     expect(flatHtml).toContain('aria-pressed="false"');
     expect(flatHtml).not.toContain('data-testid="agents-repo-group"');
@@ -485,7 +485,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     sessionActivity.announce({ session: "s-done-1", channel: "hook", event: "turn_finished", detail: "Plan complete" });
     sessionActivity.announce({ session: "s-ask-1", channel: "hook", event: "permission_prompt", detail: "Approve write" });
 
-    interfaceStore.setAgentsGroupByRepo("auto");
+    agentPrefsStore.setAgentsGroupByRepo("auto");
     const html = render(AgentsView).body;
     expect(html).toContain('data-testid="agents-attention-tray"');
     expect(html).toContain("Needs attention &amp; finished");
@@ -500,18 +500,18 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(html).toContain('data-testid="agents-columns-toggle"');
 
     // Filtered Needs action / Notifications views render ungrouped without the tray.
-    interfaceStore.setAgentsFilter("attention");
+    agentPrefsStore.setAgentsFilter("attention");
     const attentionHtml = render(AgentsView).body;
     expect(attentionHtml).not.toContain('data-testid="agents-attention-tray"');
     expect(attentionHtml).not.toContain('data-testid="agents-repo-group"');
 
-    interfaceStore.setAgentsFilter("notifications");
+    agentPrefsStore.setAgentsFilter("notifications");
     const notifHtml = render(AgentsView).body;
     expect(notifHtml).not.toContain('data-testid="agents-attention-tray"');
     expect(notifHtml).not.toContain('data-testid="agents-repo-group"');
 
     // Reset filter and verify scoped view hides repo groups and tray, showing RepoLogo inside Only <repo> chip.
-    interfaceStore.setAgentsFilter("all");
+    agentPrefsStore.setAgentsFilter("all");
     setAgentsRepositoryScope("/repo/alpha");
     const scopedHtml = render(AgentsView).body;
     expect(scopedHtml).toContain('data-testid="agents-scope"');
@@ -590,12 +590,12 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
   });
 
   it("persists and resets agentsGroupByRepo on interfaceStore", () => {
-    interfaceStore.setAgentsGroupByRepo("repo");
-    expect(get(interfaceStore).agentsGroupByRepo).toBe("repo");
-    interfaceStore.setAgentsGroupByRepo("flat");
-    expect(get(interfaceStore).agentsGroupByRepo).toBe("flat");
-    interfaceStore.setAgentsGroupByRepo("invalid" as never);
-    expect(get(interfaceStore).agentsGroupByRepo).toBe("auto");
+    agentPrefsStore.setAgentsGroupByRepo("repo");
+    expect(get(agentPrefsStore).agentsGroupByRepo).toBe("repo");
+    agentPrefsStore.setAgentsGroupByRepo("flat");
+    expect(get(agentPrefsStore).agentsGroupByRepo).toBe("flat");
+    agentPrefsStore.setAgentsGroupByRepo("invalid" as never);
+    expect(get(agentPrefsStore).agentsGroupByRepo).toBe("auto");
   });
 });
 

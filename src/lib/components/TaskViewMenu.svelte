@@ -8,7 +8,7 @@
    * are the same kind of choice and a reader should not have to learn two.
    */
   import { Settings2, Square, SquareCheck } from "@lucide/svelte";
-  import { interfaceStore } from "../stores/interfaceStore";
+  import { taskPrefsStore } from "../stores/taskPrefsStore";
   import { portal } from "../dom/portal";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import { LAYERS } from "../ui/layers";
@@ -22,24 +22,24 @@
     board: string;
     boardName: string;
   } = $props();
-  const limits = $derived(boardPrefs($interfaceStore.taskBoards, board).wip);
-  const lane = $derived($interfaceStore.taskSwimlane);
-  const order = $derived($interfaceStore.taskOrder);
-  const laneIgnored = $derived(lane !== "none" && effectiveSwimlane($interfaceStore.taskLayout, lane) === "none");
+  const limits = $derived(boardPrefs($taskPrefsStore.taskBoards, board).wip);
+  const lane = $derived($taskPrefsStore.taskSwimlane);
+  const order = $derived($taskPrefsStore.taskOrder);
+  const laneIgnored = $derived(lane !== "none" && effectiveSwimlane($taskPrefsStore.taskLayout, lane) === "none");
 
   let open = $state(false);
   let toggleEl: HTMLButtonElement | undefined = $state();
 
-  const hidden = $derived(new Set($interfaceStore.taskHiddenColumns));
-  const fields = $derived(new Set($interfaceStore.taskCardFields));
-  const compact = $derived($interfaceStore.taskDensity === "compact");
+  const hidden = $derived(new Set($taskPrefsStore.taskHiddenColumns));
+  const fields = $derived(new Set($taskPrefsStore.taskCardFields));
+  const compact = $derived($taskPrefsStore.taskDensity === "compact");
   // Layout is not listed here: the header segmented control owns it. It still
   // counts as customization, so "Reset board view" can put it back.
   const customized = $derived(
     hidden.size > 0 ||
       compact ||
       fields.size !== TASK_CARD_FIELDS.length ||
-      $interfaceStore.taskLayout !== "board" ||
+      $taskPrefsStore.taskLayout !== "board" ||
       lane !== "none" ||
       order !== "priority",
   );
@@ -101,7 +101,7 @@
         class="row"
         role="switch"
         aria-checked={compact}
-        onclick={() => interfaceStore.setTaskDensity(compact ? "comfortable" : "compact")}
+        onclick={() => taskPrefsStore.setTaskDensity(compact ? "comfortable" : "compact")}
       >
         {@render mark(compact)}<span class="flex-1 text-textPrimary">Compact cards</span>
       </button>
@@ -116,7 +116,7 @@
             aria-checked={order === option}
             data-task-order-option={option}
             title={option === "priority" ? "Most urgent first, then the earlier due date. Cards cannot be moved within a column in this order." : "Cards in the board's own order, where they can be moved."}
-            onclick={() => interfaceStore.setTaskOrder(option)}
+            onclick={() => taskPrefsStore.setTaskOrder(option)}
           >
             {@render mark(order === option)}<span class="flex-1 text-textPrimary">{TASK_ORDER_LABELS[option]}</span>
           </button>
@@ -133,7 +133,7 @@
             role="radio"
             aria-checked={lane === option}
             data-task-lane-option={option}
-            onclick={() => interfaceStore.setTaskSwimlane(option)}
+            onclick={() => taskPrefsStore.setTaskSwimlane(option)}
           >
             {@render mark(lane === option)}<span class="flex-1 text-textPrimary">{SWIMLANE_LABELS[option]}{option === "label" ? " (first label)" : ""}</span>
           </button>
@@ -144,7 +144,7 @@
 
       <p class="gp-label px-1.5 pt-2 pb-1">Columns</p>
       {#each STATUSES as status (status)}
-        {@const hideable = canHideStatus($interfaceStore.taskHiddenColumns, status)}
+        {@const hideable = canHideStatus($taskPrefsStore.taskHiddenColumns, status)}
         <button
           type="button"
           class="row"
@@ -153,7 +153,7 @@
           data-task-column-toggle={status}
           disabled={!hideable}
           title={hideable ? "" : "The board always keeps one column — it is where a new task goes."}
-          onclick={() => interfaceStore.toggleTaskColumn(status)}
+          onclick={() => taskPrefsStore.toggleTaskColumn(status)}
         >
           {@render mark(!hidden.has(status))}<span class="flex-1 text-textPrimary">{STATUS_LABELS[status]}</span>
         </button>
@@ -178,7 +178,7 @@
             onchange={(e) => {
               const raw = e.currentTarget.value;
               const limit = sanitizeWipLimit(raw);
-              interfaceStore.setTaskWipLimit(board, status, limit);
+              taskPrefsStore.setTaskWipLimit(board, status, limit);
               // A value the limit cannot hold is put back to what is stored,
               // so the box never shows a limit the board is not applying.
               e.currentTarget.value = limit === null ? "" : String(limit);
@@ -195,7 +195,7 @@
           role="switch"
           aria-checked={fields.has(field)}
           data-task-field-toggle={field}
-          onclick={() => interfaceStore.toggleTaskCardField(field)}
+          onclick={() => taskPrefsStore.toggleTaskCardField(field)}
         >
           {@render mark(fields.has(field))}<span class="flex-1 text-textPrimary">{TASK_CARD_FIELD_LABELS[field]}</span>
         </button>
@@ -206,7 +206,7 @@
         type="button"
         class="reset"
         disabled={!customized}
-        onclick={() => interfaceStore.resetTaskView()}
+        onclick={() => taskPrefsStore.resetTaskView()}
       >Reset board view</button>
     </div>
   {/if}

@@ -12,7 +12,7 @@ import { invoke } from "../ipc/invoke";
 import { checkTasksReadiness } from "./readiness";
 import { kindLabel, type RepoOperation } from "../repos/operation";
 import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
-import { interfaceStore } from "../stores/interfaceStore";
+import { taskPrefsStore } from "../stores/taskPrefsStore";
 import { repoStore } from "../stores/repoStore";
 import { loadTaskScopes } from "../tasks/scopes";
 import type { WorktreeInfo } from "../branches/types";
@@ -164,7 +164,7 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
     },
     launch: async (taskId, ids, signal) => {
       // The provider the person last chose when it can be supervised, else Claude; never bypass, which is acknowledged afresh on every launch.
-      const saved = get(interfaceStore).taskHandoff;
+      const saved = get(taskPrefsStore).taskHandoff;
       const latest = await bounded(getTask(taskId), undefined, undefined, signal);
       const repository = await bounded(getRepository(repositoryId), undefined, undefined, signal);
       const run = await bounded(prepareTaskRun({

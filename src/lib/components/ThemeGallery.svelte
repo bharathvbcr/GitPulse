@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Check, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { appearanceThemesStore } from "../stores/appearanceThemesStore";
   import { themeStore } from "../stores/themeStore";
   import { BUILTIN_BACKDROPS, builtinBackdropUrl, isBuiltinBackdrop } from "../ui/appearance/backdrops";
   import { THEME_PRESETS, sameTheme, type ThemePreset } from "../ui/appearance/presets";
@@ -31,14 +32,14 @@
   });
 
   function apply(preset: ThemePreset) {
-    interfaceStore.applyPreset(preset);
+    appearanceThemesStore.applyPreset(preset);
     status = `Applied “${preset.label}”.`;
   }
 
   function clear() {
     if (active === null) return;
     const name = active.name;
-    interfaceStore.clearTheme();
+    appearanceThemesStore.clearTheme();
     status = `Removed “${name}”. Back to the default palette.`;
   }
 </script>

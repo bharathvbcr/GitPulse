@@ -19,7 +19,7 @@ import type { AttemptNotice, TaskTerminalRequest } from "../terminal/taskLaunche
 import { asksForReader as attentionAsks, type SessionActivity } from "../terminal/sessionActivity";
 import type { OpenRepoTab } from "../stores/repoStore";
 import { identityKey, pathSegments, type PathIdentityOptions } from "../repos/paths";
-import { RUN_START_FAILED_LABEL, runExpired, runHoldsCheckout } from "./taskHandoff";
+import { RUN_START_FAILED_LABEL, runExpired, runHoldsCheckout } from "./runLabels";
 import type { TaskRun } from "./client";
 
 /** One session in this window that belongs to an attempt. */

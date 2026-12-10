@@ -14,8 +14,7 @@ import { expandedStacks } from "../repos/stackState";
 import { collapsedInactiveGroups, explicitlyExpandedGroups } from "../repos/groupState";
 import { isTauri, type HostOS } from "../platform";
 import { invoke } from "../ipc/invoke";
-import { createBoardAgents, type BoardAgents } from "../workbench/boardAgents";
-import { subscribeWorkbenchChanges } from "../workbench/client";
+import type { BoardAgents } from "../workbench/boardAgents";
 import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
 import type { AgentInboxThread, InboxSnapshot } from "../agents/inboxTypes";
 
@@ -236,24 +235,32 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
   ];
 
   if (isTauri()) {
-    const boardWatch = createBoardAgents();
-    stops.push(boardWatch.subscribe((value) => { board = value; publish(); }));
-    boardWatch.start();
-    stops.push(() => boardWatch.stop());
+    let wakeBoard: (() => void) | null = null;
+    void Promise.all([
+      import("../workbench/boardAgents"),
+      import("../workbench/client"),
+    ]).then(([{ createBoardAgents }, { subscribeWorkbenchChanges }]) => {
+      if (disposed) return;
+      const boardWatch = createBoardAgents();
+      stops.push(boardWatch.subscribe((value) => { board = value; publish(); }));
+      boardWatch.start();
+      stops.push(() => boardWatch.stop());
+      wakeBoard = () => boardWatch.wake();
 
-    const unlistenWorkbench = subscribeWorkbenchChanges({
-      changed: () => {
-        void boardWatch.refresh();
-        void refreshInbox(false);
-      },
-      unavailable: () => {},
-    });
-    stops.push(unlistenWorkbench);
+      const unlistenWorkbench = subscribeWorkbenchChanges({
+        changed: () => {
+          void boardWatch.refresh();
+          void refreshInbox(false);
+        },
+        unavailable: () => {},
+      });
+      stops.push(unlistenWorkbench);
+    }).catch(() => {});
 
     if (typeof document !== "undefined" && typeof window !== "undefined") {
       const unbindForeground = bindForegroundChanges(document, window, () => {
         if (!readBackgroundDocument()) {
-          boardWatch.wake();
+          wakeBoard?.();
           void refreshInbox(false);
         }
       });

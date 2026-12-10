@@ -5,6 +5,8 @@ import {
   interfaceStore,
   migrateBellAsksForReader,
 } from "../interfaceStore";
+import { taskPrefsStore } from "../taskPrefsStore";
+import { agentPrefsStore } from "../agentPrefsStore";
 import { memoryStorage } from "../../repos/persist";
 import { asksForReader } from "../../terminal/sessionActivity";
 
@@ -62,12 +64,12 @@ describe("interfaceStore", () => {
   it("leaves quick-add drafting off until it is asked for, and resets with the board view", () => {
     // It changes what Return does and spends a model call, so it is opt-in.
     // A reader who never touches the segment never meets the model at all.
-    expect(get(interfaceStore).taskQuickAddAssist).toBe(false);
-    interfaceStore.setTaskQuickAddAssist(true);
-    expect(get(interfaceStore).taskQuickAddAssist).toBe(true);
+    expect(get(taskPrefsStore).taskQuickAddAssist).toBe(false);
+    taskPrefsStore.setTaskQuickAddAssist(true);
+    expect(get(taskPrefsStore).taskQuickAddAssist).toBe(true);
     // It is a board-level choice, so "Reset board view" means all of it.
-    interfaceStore.resetTaskView();
-    expect(get(interfaceStore).taskQuickAddAssist).toBe(false);
+    taskPrefsStore.resetTaskView();
+    expect(get(taskPrefsStore).taskQuickAddAssist).toBe(false);
   });
 
   it("hides and re-shows the language bar independently", () => {
@@ -238,12 +240,12 @@ describe("interfaceStore", () => {
     interfaceStore.reset();
     interfaceStore.setAgentsOpen(true);
     expect(get(interfaceStore).globalSurface).toBe("agents");
-    interfaceStore.setAgentsFilter("attention");
-    interfaceStore.toggleAgentsColumn("changes");
-    expect(get(interfaceStore).agentsFilter).toBe("attention");
-    expect(get(interfaceStore).agentsHiddenColumns).toEqual(["changes"]);
-    interfaceStore.showAllAgentsColumns();
-    expect(get(interfaceStore).agentsHiddenColumns).toEqual([]);
+    agentPrefsStore.setAgentsFilter("attention");
+    agentPrefsStore.toggleAgentsColumn("changes");
+    expect(get(agentPrefsStore).agentsFilter).toBe("attention");
+    expect(get(agentPrefsStore).agentsHiddenColumns).toEqual(["changes"]);
+    agentPrefsStore.showAllAgentsColumns();
+    expect(get(agentPrefsStore).agentsHiddenColumns).toEqual([]);
     interfaceStore.setAgentsOpen(false);
     expect(get(interfaceStore).globalSurface).toBe("repository");
   });
@@ -1093,7 +1095,7 @@ describe("tasks board view preferences", () => {
   });
 
   it("opens on the board with every column and chip until told otherwise", () => {
-    const prefs = get(interfaceStore);
+    const prefs = get(taskPrefsStore);
     expect(prefs.taskLayout).toBe("board");
     expect(prefs.taskDensity).toBe("comfortable");
     expect(prefs.taskHiddenColumns).toEqual([]);
@@ -1102,83 +1104,83 @@ describe("tasks board view preferences", () => {
   });
 
   it("remembers layout and density independently", () => {
-    interfaceStore.setTaskLayout("list");
-    interfaceStore.setTaskDensity("compact");
-    expect(get(interfaceStore).taskLayout).toBe("list");
-    expect(get(interfaceStore).taskDensity).toBe("compact");
-    interfaceStore.setTaskLayout("board");
-    expect(get(interfaceStore).taskDensity).toBe("compact");
+    taskPrefsStore.setTaskLayout("list");
+    taskPrefsStore.setTaskDensity("compact");
+    expect(get(taskPrefsStore).taskLayout).toBe("list");
+    expect(get(taskPrefsStore).taskDensity).toBe("compact");
+    taskPrefsStore.setTaskLayout("board");
+    expect(get(taskPrefsStore).taskDensity).toBe("compact");
   });
 
   it("hides columns one at a time and brings them all back in one action", () => {
-    interfaceStore.toggleTaskColumn("done");
-    interfaceStore.toggleTaskColumn("backlog");
-    expect(get(interfaceStore).taskHiddenColumns).toEqual(["backlog", "done"]);
-    interfaceStore.toggleTaskColumn("backlog");
-    expect(get(interfaceStore).taskHiddenColumns).toEqual(["done"]);
-    interfaceStore.showAllTaskColumns();
-    expect(get(interfaceStore).taskHiddenColumns).toEqual([]);
+    taskPrefsStore.toggleTaskColumn("done");
+    taskPrefsStore.toggleTaskColumn("backlog");
+    expect(get(taskPrefsStore).taskHiddenColumns).toEqual(["backlog", "done"]);
+    taskPrefsStore.toggleTaskColumn("backlog");
+    expect(get(taskPrefsStore).taskHiddenColumns).toEqual(["done"]);
+    taskPrefsStore.showAllTaskColumns();
+    expect(get(taskPrefsStore).taskHiddenColumns).toEqual([]);
   });
 
   it("refuses the toggle that would leave the board with no columns", () => {
     for (const status of ["backlog", "ready", "in_progress", "review"] as const) {
-      interfaceStore.toggleTaskColumn(status);
+      taskPrefsStore.toggleTaskColumn(status);
     }
     const five = ["backlog", "ready", "in_progress", "review"];
-    expect(get(interfaceStore).taskHiddenColumns).toEqual(five);
+    expect(get(taskPrefsStore).taskHiddenColumns).toEqual(five);
     // Refused, and nothing else disturbed. This asserted `[]` before, which is
     // the storage repair leaking into a click: the reader unchecks one column
     // and the other five reappear.
-    interfaceStore.toggleTaskColumn("done");
-    expect(get(interfaceStore).taskHiddenColumns).toEqual(five);
+    taskPrefsStore.toggleTaskColumn("done");
+    expect(get(taskPrefsStore).taskHiddenColumns).toEqual(five);
     // The escape hatch is the one the menu offers by name.
-    interfaceStore.showAllTaskColumns();
-    expect(get(interfaceStore).taskHiddenColumns).toEqual([]);
+    taskPrefsStore.showAllTaskColumns();
+    expect(get(taskPrefsStore).taskHiddenColumns).toEqual([]);
   });
 
   it("normalizes card field choices and allows an explicitly empty card", () => {
-    interfaceStore.toggleTaskCardField("labels");
-    expect(get(interfaceStore).taskCardFields).toEqual(["repo", "type", "owner", "due"]);
-    interfaceStore.setTaskCardFields(["labels", "repo", "labels"]);
-    expect(get(interfaceStore).taskCardFields).toEqual(["repo", "labels"]);
-    interfaceStore.setTaskCardFields([]);
-    expect(get(interfaceStore).taskCardFields).toEqual([]);
-    interfaceStore.toggleTaskCardField("owner");
-    expect(get(interfaceStore).taskCardFields).toEqual(["owner"]);
+    taskPrefsStore.toggleTaskCardField("labels");
+    expect(get(taskPrefsStore).taskCardFields).toEqual(["repo", "type", "owner", "due"]);
+    taskPrefsStore.setTaskCardFields(["labels", "repo", "labels"]);
+    expect(get(taskPrefsStore).taskCardFields).toEqual(["repo", "labels"]);
+    taskPrefsStore.setTaskCardFields([]);
+    expect(get(taskPrefsStore).taskCardFields).toEqual([]);
+    taskPrefsStore.toggleTaskCardField("owner");
+    expect(get(taskPrefsStore).taskCardFields).toEqual(["owner"]);
   });
 
   it("orders the Tasks board by priority until the reader picks board order, and resets to priority", () => {
-    expect(get(interfaceStore).taskOrder).toBe("priority");
-    interfaceStore.setTaskOrder("board");
-    expect(get(interfaceStore).taskOrder).toBe("board");
-    interfaceStore.resetTaskView();
-    expect(get(interfaceStore).taskOrder).toBe("priority");
+    expect(get(taskPrefsStore).taskOrder).toBe("priority");
+    taskPrefsStore.setTaskOrder("board");
+    expect(get(taskPrefsStore).taskOrder).toBe("board");
+    taskPrefsStore.resetTaskView();
+    expect(get(taskPrefsStore).taskOrder).toBe("priority");
   });
 
   it("resets only the board view, leaving unrelated preferences alone", () => {
     interfaceStore.setTerminalFontSize(18);
-    interfaceStore.setTaskLayout("list");
-    interfaceStore.setTaskDensity("compact");
-    interfaceStore.toggleTaskColumn("done");
-    interfaceStore.toggleTaskCardField("due");
-    interfaceStore.setTaskShowArchivedWorkspaces(false);
-    interfaceStore.resetTaskView();
-    expect(get(interfaceStore)).toMatchObject({
+    taskPrefsStore.setTaskLayout("list");
+    taskPrefsStore.setTaskDensity("compact");
+    taskPrefsStore.toggleTaskColumn("done");
+    taskPrefsStore.toggleTaskCardField("due");
+    taskPrefsStore.setTaskShowArchivedWorkspaces(false);
+    taskPrefsStore.resetTaskView();
+    expect(get(taskPrefsStore)).toMatchObject({
       taskLayout: "board",
       taskDensity: "comfortable",
       taskHiddenColumns: [],
       taskCardFields: ["repo", "type", "owner", "due", "labels"],
       taskShowArchivedWorkspaces: true,
-      terminalFontSize: 18,
     });
+    expect(get(interfaceStore).terminalFontSize).toBe(18);
   });
 
   it("keeps the scope navigator docked until the reader collapses it, and a view reset docks it again", () => {
-    expect(get(interfaceStore).taskNavigatorCollapsed).toBe(false);
-    interfaceStore.setTaskNavigatorCollapsed(true);
-    expect(get(interfaceStore).taskNavigatorCollapsed).toBe(true);
-    interfaceStore.resetTaskView();
-    expect(get(interfaceStore).taskNavigatorCollapsed).toBe(false);
+    expect(get(taskPrefsStore).taskNavigatorCollapsed).toBe(false);
+    taskPrefsStore.setTaskNavigatorCollapsed(true);
+    expect(get(taskPrefsStore).taskNavigatorCollapsed).toBe(true);
+    taskPrefsStore.resetTaskView();
+    expect(get(taskPrefsStore).taskNavigatorCollapsed).toBe(false);
   });
 
   it("remembers a collapsed scope navigator across a reload and ignores a stored value that is not a boolean", async () => {
@@ -1190,7 +1192,7 @@ describe("tasks board view preferences", () => {
         writable: true,
       });
       vi.resetModules();
-      return get((await import("../interfaceStore")).interfaceStore).taskNavigatorCollapsed;
+      return get((await import("../taskPrefsStore")).taskPrefsStore).taskNavigatorCollapsed;
     };
     try {
       expect(await load(true)).toBe(true);
@@ -1203,20 +1205,20 @@ describe("tasks board view preferences", () => {
   });
 
   it("hides repositories one at a time and shows them all again in one action", () => {
-    expect(get(interfaceStore).taskHiddenRepositories).toEqual([]);
-    interfaceStore.toggleTaskRepositoryHidden("repo-1");
-    interfaceStore.toggleTaskRepositoryHidden("repo-0");
-    expect(get(interfaceStore).taskHiddenRepositories).toEqual(["repo-1", "repo-0"]);
-    interfaceStore.toggleTaskRepositoryHidden("repo-1");
-    expect(get(interfaceStore).taskHiddenRepositories).toEqual(["repo-0"]);
-    interfaceStore.showAllTaskRepositories();
-    expect(get(interfaceStore).taskHiddenRepositories).toEqual([]);
+    expect(get(taskPrefsStore).taskHiddenRepositories).toEqual([]);
+    taskPrefsStore.toggleTaskRepositoryHidden("repo-1");
+    taskPrefsStore.toggleTaskRepositoryHidden("repo-0");
+    expect(get(taskPrefsStore).taskHiddenRepositories).toEqual(["repo-1", "repo-0"]);
+    taskPrefsStore.toggleTaskRepositoryHidden("repo-1");
+    expect(get(taskPrefsStore).taskHiddenRepositories).toEqual(["repo-0"]);
+    taskPrefsStore.showAllTaskRepositories();
+    expect(get(taskPrefsStore).taskHiddenRepositories).toEqual([]);
   });
 
   it("keeps hidden repositories through a board view reset, which is about layout", () => {
-    interfaceStore.toggleTaskRepositoryHidden("repo-0");
-    interfaceStore.resetTaskView();
-    expect(get(interfaceStore).taskHiddenRepositories).toEqual(["repo-0"]);
+    taskPrefsStore.toggleTaskRepositoryHidden("repo-0");
+    taskPrefsStore.resetTaskView();
+    expect(get(taskPrefsStore).taskHiddenRepositories).toEqual(["repo-0"]);
   });
 
   it("reads stored hidden repositories through the sanitizer", async () => {
@@ -1227,10 +1229,10 @@ describe("tasks board view preferences", () => {
       });
       Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
       vi.resetModules();
-      expect(get((await import("../interfaceStore")).interfaceStore).taskHiddenRepositories).toEqual(["repo-0", "repo-1"]);
+      expect(get((await import("../taskPrefsStore")).taskPrefsStore).taskHiddenRepositories).toEqual(["repo-0", "repo-1"]);
       storage.setItem("gitpulse_interface_prefs", JSON.stringify({ taskHiddenRepositories: "repo-0" }));
       vi.resetModules();
-      expect(get((await import("../interfaceStore")).interfaceStore).taskHiddenRepositories).toEqual([]);
+      expect(get((await import("../taskPrefsStore")).taskPrefsStore).taskHiddenRepositories).toEqual([]);
     } finally {
       if (restore) Object.defineProperty(globalThis, "window", restore);
       else Reflect.deleteProperty(globalThis, "window");
@@ -1239,19 +1241,19 @@ describe("tasks board view preferences", () => {
   });
 
   it("defaults repository sort to name-asc, persists choices, sanitizes invalid values, and resets on view reset", async () => {
-    expect(get(interfaceStore).taskRepositorySort).toBe("name-asc");
-    interfaceStore.setTaskRepositorySort("open");
-    expect(get(interfaceStore).taskRepositorySort).toBe("open");
-    interfaceStore.setTaskRepositorySort("recent");
-    expect(get(interfaceStore).taskRepositorySort).toBe("recent");
-    interfaceStore.setTaskRepositorySort("name-desc");
-    expect(get(interfaceStore).taskRepositorySort).toBe("name-desc");
-    interfaceStore.setTaskRepositorySort("invalid" as unknown as "name-asc");
-    expect(get(interfaceStore).taskRepositorySort).toBe("name-asc");
+    expect(get(taskPrefsStore).taskRepositorySort).toBe("name-asc");
+    taskPrefsStore.setTaskRepositorySort("open");
+    expect(get(taskPrefsStore).taskRepositorySort).toBe("open");
+    taskPrefsStore.setTaskRepositorySort("recent");
+    expect(get(taskPrefsStore).taskRepositorySort).toBe("recent");
+    taskPrefsStore.setTaskRepositorySort("name-desc");
+    expect(get(taskPrefsStore).taskRepositorySort).toBe("name-desc");
+    taskPrefsStore.setTaskRepositorySort("invalid" as unknown as "name-asc");
+    expect(get(taskPrefsStore).taskRepositorySort).toBe("name-asc");
 
-    interfaceStore.setTaskRepositorySort("open");
-    interfaceStore.resetTaskView();
-    expect(get(interfaceStore).taskRepositorySort).toBe("name-asc");
+    taskPrefsStore.setTaskRepositorySort("open");
+    taskPrefsStore.resetTaskView();
+    expect(get(taskPrefsStore).taskRepositorySort).toBe("name-asc");
 
     const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
     const loadSort = async (stored: unknown) => {
@@ -1261,7 +1263,7 @@ describe("tasks board view preferences", () => {
         writable: true,
       });
       vi.resetModules();
-      return get((await import("../interfaceStore")).interfaceStore).taskRepositorySort;
+      return get((await import("../taskPrefsStore")).taskPrefsStore).taskRepositorySort;
     };
     try {
       expect(await loadSort("name-asc")).toBe("name-asc");
@@ -1290,7 +1292,7 @@ describe("tasks board view preferences", () => {
         writable: true,
       });
       vi.resetModules();
-      const reloaded = (await import("../interfaceStore")).interfaceStore;
+      const reloaded = (await import("../taskPrefsStore")).taskPrefsStore;
       expect(get(reloaded).taskHiddenColumns).toEqual(["done"]);
     } finally {
       if (restore) Object.defineProperty(globalThis, "window", restore);
@@ -1316,7 +1318,7 @@ describe("tasks board view preferences", () => {
         writable: true,
       });
       vi.resetModules();
-      const reloaded = (await import("../interfaceStore")).interfaceStore;
+      const reloaded = (await import("../taskPrefsStore")).taskPrefsStore;
       expect(get(reloaded)).toMatchObject({
         taskLayout: "board",
         taskDensity: "comfortable",
@@ -1340,7 +1342,7 @@ describe("tasks board view preferences", () => {
         writable: true,
       });
       vi.resetModules();
-      const first = (await import("../interfaceStore")).interfaceStore;
+      const first = (await import("../taskPrefsStore")).taskPrefsStore;
       first.setTaskLayout("list");
       first.setTaskDensity("compact");
       first.toggleTaskColumn("done");
@@ -1348,7 +1350,7 @@ describe("tasks board view preferences", () => {
       // Saves are deferred; leaving the page flushes them, as this does.
       first.flush();
       vi.resetModules();
-      expect(get((await import("../interfaceStore")).interfaceStore)).toMatchObject({
+      expect(get((await import("../taskPrefsStore")).taskPrefsStore)).toMatchObject({
         taskLayout: "list",
         taskDensity: "compact",
         taskHiddenColumns: ["done"],
@@ -1368,7 +1370,7 @@ describe("remembered agent handoff", () => {
   });
 
   it("starts on a terminal Claude Code handoff that asks for permissions", () => {
-    expect(get(interfaceStore).taskHandoff).toEqual({
+    expect(get(taskPrefsStore).taskHandoff).toEqual({
       provider: "claude",
       kind: "external_terminal",
       permission: "ask",
@@ -1376,8 +1378,8 @@ describe("remembered agent handoff", () => {
   });
 
   it("remembers a valid handoff", () => {
-    interfaceStore.setTaskHandoff({ provider: "codex", kind: "managed", permission: "edit" });
-    expect(get(interfaceStore).taskHandoff).toEqual({
+    taskPrefsStore.setTaskHandoff({ provider: "codex", kind: "managed", permission: "edit" });
+    expect(get(taskPrefsStore).taskHandoff).toEqual({
       provider: "codex",
       kind: "managed",
       permission: "edit",
@@ -1385,13 +1387,13 @@ describe("remembered agent handoff", () => {
   });
 
   it("refuses to remember bypass, even when a caller passes it directly", () => {
-    interfaceStore.setTaskHandoff({ provider: "codex", kind: "managed", permission: "bypass" });
-    expect(get(interfaceStore).taskHandoff.permission).toBe("ask");
+    taskPrefsStore.setTaskHandoff({ provider: "codex", kind: "managed", permission: "bypass" });
+    expect(get(taskPrefsStore).taskHandoff.permission).toBe("ask");
   });
 
   it("refuses to remember a managed connection the provider does not offer", () => {
-    interfaceStore.setTaskHandoff({ provider: "grok", kind: "managed", permission: "edit" });
-    expect(get(interfaceStore).taskHandoff).toEqual({
+    taskPrefsStore.setTaskHandoff({ provider: "grok", kind: "managed", permission: "edit" });
+    expect(get(taskPrefsStore).taskHandoff).toEqual({
       provider: "grok",
       kind: "external_terminal",
       permission: "edit",
@@ -1399,14 +1401,14 @@ describe("remembered agent handoff", () => {
   });
 
   it("remembers a managed connection for providers that offer one", () => {
-    interfaceStore.setTaskHandoff({ provider: "claude", kind: "managed", permission: "edit" });
-    expect(get(interfaceStore).taskHandoff).toEqual({
+    taskPrefsStore.setTaskHandoff({ provider: "claude", kind: "managed", permission: "edit" });
+    expect(get(taskPrefsStore).taskHandoff).toEqual({
       provider: "claude",
       kind: "managed",
       permission: "edit",
     });
-    interfaceStore.setTaskHandoff({ provider: "agy", kind: "managed", permission: "edit" });
-    expect(get(interfaceStore).taskHandoff).toEqual({
+    taskPrefsStore.setTaskHandoff({ provider: "agy", kind: "managed", permission: "edit" });
+    expect(get(taskPrefsStore).taskHandoff).toEqual({
       provider: "agy",
       kind: "managed",
       permission: "edit",
@@ -1414,14 +1416,14 @@ describe("remembered agent handoff", () => {
   });
 
   it("remembers Grok and Antigravity as terminal handoffs", () => {
-    interfaceStore.setTaskHandoff({ provider: "grok", kind: "managed", permission: "inspect" });
-    expect(get(interfaceStore).taskHandoff).toEqual({
+    taskPrefsStore.setTaskHandoff({ provider: "grok", kind: "managed", permission: "inspect" });
+    expect(get(taskPrefsStore).taskHandoff).toEqual({
       provider: "grok",
       kind: "external_terminal",
       permission: "inspect",
     });
-    interfaceStore.setTaskHandoff({ provider: "agy", kind: "external_terminal", permission: "edit" });
-    expect(get(interfaceStore).taskHandoff).toEqual({
+    taskPrefsStore.setTaskHandoff({ provider: "agy", kind: "external_terminal", permission: "edit" });
+    expect(get(taskPrefsStore).taskHandoff).toEqual({
       provider: "agy",
       kind: "external_terminal",
       permission: "edit",
@@ -1442,7 +1444,7 @@ describe("remembered agent handoff", () => {
         writable: true,
       });
       vi.resetModules();
-      const reloaded = (await import("../interfaceStore")).interfaceStore;
+      const reloaded = (await import("../taskPrefsStore")).taskPrefsStore;
       expect(get(reloaded).taskHandoff).toEqual({
         provider: "codex",
         kind: "managed",
@@ -1456,9 +1458,9 @@ describe("remembered agent handoff", () => {
   });
 
   it("resets with the rest of the board view", () => {
-    interfaceStore.setTaskHandoff({ provider: "codex", kind: "managed", permission: "inspect" });
-    interfaceStore.resetTaskView();
-    expect(get(interfaceStore).taskHandoff).toEqual({
+    taskPrefsStore.setTaskHandoff({ provider: "codex", kind: "managed", permission: "inspect" });
+    taskPrefsStore.resetTaskView();
+    expect(get(taskPrefsStore).taskHandoff).toEqual({
       provider: "claude",
       kind: "external_terminal",
       permission: "ask",

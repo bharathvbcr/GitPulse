@@ -16,15 +16,14 @@
   import Checkbox from "./Checkbox.svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import HookRunNotice from "./HookRunNotice.svelte";
-  import IdentityPrompt from "./IdentityPrompt.svelte";
+  const loadHookRunNotice = () => import("./HookRunNotice.svelte");
+  const loadIdentityPrompt = () => import("./IdentityPrompt.svelte");
   import { ipcErrorKind, type IpcErrorKind } from "../ipc/invoke";
-  import MarkdownBody from "./MarkdownBody.svelte";
+  const loadMarkdownBody = () => import("./MarkdownBody.svelte");
   import { describeFailure } from "../ui/copy/describeFailure";
   import { repoScope } from "../repos/repoScope.svelte";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { previewStore, previewSummary } from "../codeintel/previewStore";
-  import { getImpactLayeredMany, cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
   import {
     composeLayeredImpacts,
     emptyComposedBlast,
@@ -127,24 +126,32 @@
         return;
       }
       const guard = createAsyncGuard();
-      const cancelToken = newCodeintelCancelToken();
+      let cancelToken: string | null = null;
+      let cancelQuery: ((token: string) => Promise<unknown>) | null = null;
       blastGuard = {
         isLive: () => guard.isLive(),
         cancel: () => {
           guard.cancel();
-          void cancelCodeintelQuery(cancelToken);
+          if (cancelToken && cancelQuery) {
+            void cancelQuery(cancelToken);
+          }
         },
       };
       blastLoading = true;
       const { kept, omitted } = capFanout(paths);
-      void getImpactLayeredMany(repo, kept, 800, cancelToken)
-        .then((results) => {
+      void import("../codeintel/client")
+        .then(({ getImpactLayeredMany, cancelCodeintelQuery, newCodeintelCancelToken }) => {
           if (!guard.isLive()) return;
-          blast = composeLayeredImpacts(
-            [...results, ...omitted.map(omittedLayeredImpact)],
-            paths,
-          );
-          blastLoading = false;
+          cancelToken = newCodeintelCancelToken();
+          cancelQuery = cancelCodeintelQuery;
+          return getImpactLayeredMany(repo, kept, 800, cancelToken).then((results) => {
+            if (!guard.isLive()) return;
+            blast = composeLayeredImpacts(
+              [...results, ...omitted.map(omittedLayeredImpact)],
+              paths,
+            );
+            blastLoading = false;
+          });
         })
         .catch(() => {
           if (!guard.isLive()) return;
@@ -480,7 +487,9 @@
   {/if}
 
   {#if isCommitting}
-    <HookRunNotice />
+    {#await loadHookRunNotice() then { default: HookRunNotice }}
+      <HookRunNotice />
+    {/await}
   {/if}
 
   <!-- The refusal's text names shape, path and line only; the toast announces
@@ -511,10 +520,12 @@
       </div>
     </div>
   {:else if commitError?.kind === "identity_missing"}
-    <IdentityPrompt
-      onSaved={() => { commitError = null; void handleCommit(); void focusMessage(); }}
-      onDismiss={() => { commitError = null; void focusMessage(); }}
-    />
+    {#await loadIdentityPrompt() then { default: IdentityPrompt }}
+      <IdentityPrompt
+        onSaved={() => { commitError = null; void handleCommit(); void focusMessage(); }}
+        onDismiss={() => { commitError = null; void focusMessage(); }}
+      />
+    {/await}
   {:else if commitError}
     <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
   {:else if lastVerdict}
@@ -531,10 +542,12 @@
         {/if}
         <span>{verdictLabel(lastVerdict)}</span>
       </div>
-      <MarkdownBody
-        source={verdictDetail(lastVerdict)}
-        class="text-micro text-textMuted pl-4"
-      />
+      {#await loadMarkdownBody() then { default: MarkdownBody }}
+        <MarkdownBody
+          source={verdictDetail(lastVerdict)}
+          class="text-micro text-textMuted pl-4"
+        />
+      {/await}
     </div>
   {/if}
 

@@ -17,7 +17,7 @@ import { writable, type Readable } from "svelte/store";
 import { explainError, listAllLiveRuns, listPendingDecisions, type TaskRun } from "./client";
 import { createBusyGrace } from "./busyGrace";
 import { readPendingRequests, type PendingRequests } from "./taskSessions";
-import { runHoldsCheckout } from "./taskHandoff";
+import { runHoldsCheckout } from "./runLabels";
 import { TASK_RUN_POLL_MS, nextTaskRunPollDelay } from "./runPoll";
 import { readEventLoopDelay } from "../runtime/loadCadence";
 import { readBackgroundDocument } from "../runtime/foreground";
