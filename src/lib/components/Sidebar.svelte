@@ -94,6 +94,7 @@
     FolderTree,
     GitBranch,
     GitGraph,
+    LoaderCircle,
     Minus,
     PanelLeftClose,
     PanelLeftOpen,
@@ -238,6 +239,18 @@
 
   const loadSidebarExplorer = () => import("./SidebarExplorerPane.svelte");
   const loadSidebarGraph = () => import("./SidebarGraphPane.svelte");
+  const mutationActivity = repoStore.mutationActivity;
+  let activeMutations = $derived(
+    $currentRepoPath ? ($mutationActivity[$currentRepoPath] ?? []) : [],
+  );
+  let isFetching = $derived(activeMutations.includes("fetch"));
+  let isPulling = $derived(
+    activeMutations.includes("pull") || activeMutations.includes("pull-rebase"),
+  );
+  let isPushing = $derived(
+    activeMutations.includes("push") || activeMutations.includes("push-force"),
+  );
+  let isStashing = $derived(activeMutations.includes("stash"));
   let sidebarView = $derived<SidebarView>($sidebarNavStore.view);
   let explorerMounted = $state($sidebarNavStore.view === "files");
 
@@ -669,45 +682,65 @@
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.fetch()}
-            disabled={$repoStore.isLoading}
-            title="Fetch from remote"
+            disabled={$repoStore.isLoading || isFetching}
+            aria-busy={isFetching}
+            title={isFetching ? "Fetching…" : "Fetch from remote"}
             aria-label="Fetch from remote"
           >
-            <DownloadCloud size={13} class="shrink-0" />
-            <span class="@max-[279px]/actions:hidden">Fetch</span>
+            {#if isFetching}
+              <LoaderCircle size={13} class="animate-spin shrink-0" aria-hidden="true" />
+            {:else}
+              <DownloadCloud size={13} class="shrink-0" />
+            {/if}
+            <span class="truncate @max-[279px]/actions:hidden">{isFetching ? "Fetching…" : "Fetch"}</span>
           </button>
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.pull()}
-            disabled={$repoStore.isLoading}
-            title="Pull from upstream"
+            disabled={$repoStore.isLoading || isPulling}
+            aria-busy={isPulling}
+            title={isPulling ? "Pulling…" : "Pull from upstream"}
             aria-label="Pull from upstream"
           >
-            <ArrowDownToLine size={13} class="shrink-0" />
-            <span class="@max-[279px]/actions:hidden">Pull</span>
+            {#if isPulling}
+              <LoaderCircle size={13} class="animate-spin shrink-0" aria-hidden="true" />
+            {:else}
+              <ArrowDownToLine size={13} class="shrink-0" />
+            {/if}
+            <span class="truncate @max-[279px]/actions:hidden">{isPulling ? "Pulling…" : "Pull"}</span>
           </button>
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.push()}
-            disabled={$repoStore.isLoading}
-            title="Push to upstream"
+            disabled={$repoStore.isLoading || isPushing}
+            aria-busy={isPushing}
+            title={isPushing ? "Pushing…" : "Push to upstream"}
             aria-label="Push to upstream"
           >
-            <ArrowUpFromLine size={13} class="shrink-0" />
-            <span class="@max-[279px]/actions:hidden">Push</span>
+            {#if isPushing}
+              <LoaderCircle size={13} class="animate-spin shrink-0" aria-hidden="true" />
+            {:else}
+              <ArrowUpFromLine size={13} class="shrink-0" />
+            {/if}
+            <span class="truncate @max-[279px]/actions:hidden">{isPushing ? "Pushing…" : "Push"}</span>
           </button>
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.stashSave()}
-            disabled={$repoStore.isLoading}
-            title="Stash changes"
+            disabled={$repoStore.isLoading || isStashing}
+            aria-busy={isStashing}
+            title={isStashing ? "Stashing…" : "Stash changes"}
             aria-label="Stash changes"
           >
-            <Archive size={13} class="shrink-0" />
-            <span class="@max-[279px]/actions:hidden">Stash</span>
+            {#if isStashing}
+              <LoaderCircle size={13} class="animate-spin shrink-0" aria-hidden="true" />
+            {:else}
+              <Archive size={13} class="shrink-0" />
+            {/if}
+            <span class="truncate @max-[279px]/actions:hidden">{isStashing ? "Stashing…" : "Stash"}</span>
           </button>
         </div>
       </div>
@@ -1031,31 +1064,46 @@
           type="button"
           class="gp-icon-btn hover:text-accent"
           onclick={() => void repoStore.fetch()}
-          disabled={$repoStore.isLoading}
-          title="Fetch from remote"
+          disabled={$repoStore.isLoading || isFetching}
+          aria-busy={isFetching}
+          title={isFetching ? "Fetching…" : "Fetch from remote"}
           aria-label="Fetch from remote"
         >
-          <DownloadCloud size={14} />
+          {#if isFetching}
+            <LoaderCircle size={14} class="animate-spin shrink-0" aria-hidden="true" />
+          {:else}
+            <DownloadCloud size={14} />
+          {/if}
         </button>
         <button
           type="button"
           class="gp-icon-btn hover:text-accent"
           onclick={() => void repoStore.pull()}
-          disabled={$repoStore.isLoading}
-          title="Pull from upstream"
+          disabled={$repoStore.isLoading || isPulling}
+          aria-busy={isPulling}
+          title={isPulling ? "Pulling…" : "Pull from upstream"}
           aria-label="Pull from upstream"
         >
-          <ArrowDownToLine size={14} />
+          {#if isPulling}
+            <LoaderCircle size={14} class="animate-spin shrink-0" aria-hidden="true" />
+          {:else}
+            <ArrowDownToLine size={14} />
+          {/if}
         </button>
         <button
           type="button"
           class="gp-icon-btn hover:text-accent"
           onclick={() => void repoStore.push()}
-          disabled={$repoStore.isLoading}
-          title="Push to upstream"
+          disabled={$repoStore.isLoading || isPushing}
+          aria-busy={isPushing}
+          title={isPushing ? "Pushing…" : "Push to upstream"}
           aria-label="Push to upstream"
         >
-          <ArrowUpFromLine size={14} />
+          {#if isPushing}
+            <LoaderCircle size={14} class="animate-spin shrink-0" aria-hidden="true" />
+          {:else}
+            <ArrowUpFromLine size={14} />
+          {/if}
         </button>
       {/if}
     </div>

@@ -240,19 +240,28 @@ describe("Sidebar repo pulse strip", () => {
 });
 
 describe("Sidebar quick actions", () => {
-  it("wires fetch/pull/push/stash as fire-and-forget actions disabled while loading", () => {
+  it("wires fetch/pull/push/stash as fire-and-forget actions disabled while loading or mutating", () => {
     expect(source).toContain("void repoStore.fetch()");
     expect(source).toContain("void repoStore.pull()");
     expect(source).toContain("void repoStore.push()");
     expect(source).toContain("void repoStore.stashSave()");
-    expect((source.match(/disabled={\$repoStore\.isLoading}/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    expect(source).toContain("const mutationActivity = repoStore.mutationActivity;");
+    expect(source).toContain("$currentRepoPath ? ($mutationActivity[$currentRepoPath] ?? []) : []");
+    expect(source).toContain('activeMutations.includes("fetch")');
+    expect(source).toContain('activeMutations.includes("pull") || activeMutations.includes("pull-rebase")');
+    expect(source).toContain('activeMutations.includes("push") || activeMutations.includes("push-force")');
+    expect(source).toContain('activeMutations.includes("stash")');
+    expect((source.match(/disabled=\{\$repoStore\.isLoading \|\| isFetching\}/g) ?? []).length).toBe(2);
+    expect((source.match(/disabled=\{\$repoStore\.isLoading \|\| isPulling\}/g) ?? []).length).toBe(2);
+    expect((source.match(/disabled=\{\$repoStore\.isLoading \|\| isPushing\}/g) ?? []).length).toBe(2);
+    expect((source.match(/disabled=\{\$repoStore\.isLoading \|\| isStashing\}/g) ?? []).length).toBe(1);
     expect(source).toContain('aria-label="Fetch from remote"');
     expect(source).toContain('aria-label="Pull from upstream"');
     expect(source).toContain('aria-label="Push to upstream"');
     expect(source).toContain('aria-label="Stash changes"');
   });
 
-  it("shows fetch, pull, push, and stash as pills that become icons before they overflow", () => {
+  it("shows fetch, pull, push, and stash as pills with busy spinners and progressive labels", () => {
     const start = source.indexOf("<!-- Quick actions -->");
     const row = source.slice(start, source.indexOf("</div>", start));
     expect(row).toContain("gp-btn");
@@ -260,13 +269,21 @@ describe("Sidebar quick actions", () => {
     expect(row).toContain("min-w-0");
     expect(row).toContain("@container/actions");
     expect(row).not.toContain("gp-icon-btn");
-    // Visible words. Stash is the short label; the tooltip stays the full one.
-    expect(row).toContain(">Fetch</span>");
-    expect(row).toContain(">Pull</span>");
-    expect(row).toContain(">Push</span>");
-    expect(row).toContain(">Stash</span>");
+    // Visible words switch to progressive labels while active, and stay truncated within flex-1 pills.
+    expect(row).toContain('>{isFetching ? "Fetching…" : "Fetch"}</span>');
+    expect(row).toContain('>{isPulling ? "Pulling…" : "Pull"}</span>');
+    expect(row).toContain('>{isPushing ? "Pushing…" : "Push"}</span>');
+    expect(row).toContain('>{isStashing ? "Stashing…" : "Stash"}</span>');
     expect(row).not.toContain(">Stash changes</span>");
-    expect(row).toContain('title="Stash changes"');
+    expect(row).toContain('title={isFetching ? "Fetching…" : "Fetch from remote"}');
+    expect(row).toContain('title={isPulling ? "Pulling…" : "Pull from upstream"}');
+    expect(row).toContain('title={isPushing ? "Pushing…" : "Push to upstream"}');
+    expect(row).toContain('title={isStashing ? "Stashing…" : "Stash changes"}');
+    expect(row).toContain("aria-busy={isFetching}");
+    expect(row).toContain("aria-busy={isPulling}");
+    expect(row).toContain("aria-busy={isPushing}");
+    expect(row).toContain("aria-busy={isStashing}");
+    expect((row.match(/<LoaderCircle size=\{13\} class="animate-spin shrink-0" aria-hidden="true" \/>/g) ?? []).length).toBe(4);
     expect(row).toContain('aria-label="Fetch from remote"');
     expect(row).toContain('aria-label="Pull from upstream"');
     expect(row).toContain('aria-label="Push to upstream"');
@@ -274,6 +291,20 @@ describe("Sidebar quick actions", () => {
     // The row's own width, not the collapsed rail, hides the words together.
     expect(row).toContain("@max-[279px]/actions:hidden");
     expect(row.match(/@max-\[279px\]\/actions:hidden/g)?.length).toBe(4);
+  });
+
+  it("shows busy spinners, aria-busy, and progressive tooltips on collapsed rail sync buttons", () => {
+    const rail = source.slice(source.indexOf("{#snippet rail()}"), source.indexOf("{#snippet resizer()}"));
+    expect(rail).toContain("disabled={$repoStore.isLoading || isFetching}");
+    expect(rail).toContain("disabled={$repoStore.isLoading || isPulling}");
+    expect(rail).toContain("disabled={$repoStore.isLoading || isPushing}");
+    expect(rail).toContain("aria-busy={isFetching}");
+    expect(rail).toContain("aria-busy={isPulling}");
+    expect(rail).toContain("aria-busy={isPushing}");
+    expect(rail).toContain('title={isFetching ? "Fetching…" : "Fetch from remote"}');
+    expect(rail).toContain('title={isPulling ? "Pulling…" : "Pull from upstream"}');
+    expect(rail).toContain('title={isPushing ? "Pushing…" : "Push to upstream"}');
+    expect((rail.match(/<LoaderCircle size=\{14\} class="animate-spin shrink-0" aria-hidden="true" \/>/g) ?? []).length).toBe(3);
   });
 });
 

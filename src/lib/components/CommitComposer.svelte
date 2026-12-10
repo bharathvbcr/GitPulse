@@ -10,7 +10,7 @@
     type AiGeneration,
     type PolicyVerdict,
   } from "../stores/harnessStore";
-  import { Send, Sparkles, AlertTriangle, ShieldCheck, ShieldAlert, Loader } from "@lucide/svelte";
+  import { Send, Sparkles, AlertTriangle, ShieldCheck, ShieldAlert, Loader, LoaderCircle } from "@lucide/svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import Checkbox from "./Checkbox.svelte";
@@ -77,6 +77,11 @@
   /** Whether the last commit attempt was a commit-all, so "Commit anyway" repeats that one. */
   let lastAttemptQuick = false;
   let isCommitting = $state(false);
+  const mutationActivity = repoStore.mutationActivity;
+  let commitActivityBusy = $derived(
+    Boolean($currentRepoPath && ($mutationActivity[$currentRepoPath] ?? []).includes("commit")),
+  );
+  let commitBusy = $derived(isCommitting || commitActivityBusy);
   let lastVerdict = $state<PolicyVerdict | null>(null);
 
   let quickCommit = $derived(includeUnstaged && !isAmending);
@@ -85,14 +90,16 @@
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
   let commitDisabled = $derived(
-    !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
+    commitBusy || !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
   );
   let commitTitle = $derived(
-    nothingToCommit
-      ? AGENT_COMMIT_CLEAN
-      : quickCommit
-        ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
-        : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
+    commitBusy
+      ? "Committing…"
+      : nothingToCommit
+        ? AGENT_COMMIT_CLEAN
+        : quickCommit
+          ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
+          : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
   );
 
   // A1: one preview batch for staged paths — DiffFileRail reads the same store.
@@ -235,6 +242,7 @@
    * (or could not read) and commits past it.
    */
   async function handleCommit(forceQuick = false, allowSecrets = false) {
+    if (commitBusy) return;
     const message = commitMessage.trim();
     const useQuick = (forceQuick || includeUnstaged) && !isAmending;
     lastAttemptQuick = useQuick;
@@ -266,6 +274,7 @@
     if (isImeComposition(event)) return;
     if (!(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
     event.preventDefault();
+    if (commitBusy) return;
     if (event.shiftKey && !isAmending) {
       includeUnstaged = true;
       void handleCommit(true);
@@ -479,7 +488,7 @@
     </div>
   {/if}
 
-  {#if isCommitting}
+  {#if commitBusy}
     <HookRunNotice />
   {/if}
 
@@ -576,12 +585,18 @@
         type="button"
         onclick={() => void handleCommit()}
         disabled={commitDisabled}
+        aria-busy={commitBusy}
         title={commitTitle}
         class="gp-btn min-w-0 flex-1 justify-center rounded-none shadow-none whitespace-nowrap"
         data-variant="primary"
       >
-        <Send size={12} />
-        <span>{quickCommit ? "Commit all" : "Commit"} ({commitCount})</span>
+        {#if commitBusy}
+          <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
+          <span>Committing…</span>
+        {:else}
+          <Send size={12} />
+          <span>{quickCommit ? "Commit all" : "Commit"} ({commitCount})</span>
+        {/if}
       </button>
       <!-- Dims with Commit: a full-strength rule across a disabled pill read
            as a live seam. -->
