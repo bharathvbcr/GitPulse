@@ -70,7 +70,7 @@ function harness() {
       case "cmd_list_branches":
         return NAMES.map((name, i) => branch(name, i === 0)) as never;
       case "cmd_list_tags": return { tags: [], truncated: false } as never;
-      case "cmd_stash_list": return { entries: [], truncated: false } as never;
+      case "cmd_stash_list": return { entries: [], total_count: 0, truncated: false } as never;
       case "cmd_repo_operation": return null as never;
       case "cmd_last_fetch_at": return null as never;
       case "cmd_watch_repo": return path as never;

@@ -31,7 +31,7 @@ function makeStore(extra: (cmd: string, args?: Record<string, unknown>) => unkno
       case "cmd_get_status": return [] as never;
       case "cmd_list_tags": return { tags: [], truncated: false } as never;
       case "cmd_repo_operation": return null as never;
-      case "cmd_stash_list": return { entries: [], truncated: false } as never;
+      case "cmd_stash_list": return { entries: [], total_count: 0, truncated: false } as never;
       case "cmd_watch_repo": return path as never;
       case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_set_recent_menu": return undefined as never;
       default: return extra(cmd, args) as never;

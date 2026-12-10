@@ -108,7 +108,7 @@ mockIPCWithEvents((cmd, args) => {
   if (cmd === "cmd_get_status") return [];
   if (cmd === "cmd_list_tags") return { tags: [], truncated: false };
   if (cmd === "cmd_repo_operation") return null;
-  if (cmd === "cmd_stash_list") return { entries: [], truncated: false };
+  if (cmd === "cmd_stash_list") return { entries: [], total_count: 0, truncated: false };
   if (cmd === "cmd_branch_stats") return { updates: [], capped: false, compute_failures: 0, compared_to: "main" };
   if (cmd === "cmd_watch_repo" || cmd === "cmd_unwatch_repo" || cmd === "cmd_set_recent_menu") return null;
   if (cmd === "cmd_last_fetch_at" || cmd === "cmd_note_tab_activated") return null;

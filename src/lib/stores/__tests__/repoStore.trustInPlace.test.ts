@@ -31,7 +31,7 @@ function makeStore(trusted: Set<string>, storage: StorageLike = memoryStorage())
       case "cmd_repo_operation":
         return null as never;
       case "cmd_stash_list":
-        return { entries: [], truncated: false } as never;
+        return { entries: [], total_count: 0, truncated: false } as never;
       case "cmd_branch_stats":
         return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false } as never;
       case "cmd_watch_repo":

@@ -50,6 +50,7 @@ export interface MetadataFacetPayload {
   tagsFailed: boolean;
   operation: OperationState;
   stashEntries: StashEntry[];
+  stashTotalCount: number;
   stashFailed: boolean;
   stashTruncated: boolean;
   fetchedAt: number | null;
@@ -188,7 +189,7 @@ export function createHydrationController(deps: HydrationDeps) {
         .catch(() => ({ operation: null, probeFailed: true })),
       invokeFn<unknown>("cmd_stash_list", { repoPath: path })
         .then((raw) => ({ ...parseStashList(raw), failed: false }))
-        .catch(() => ({ entries: [] as StashEntry[], failed: true, truncated: false })),
+        .catch(() => ({ entries: [] as StashEntry[], failed: true, truncated: false, total_count: 0 })),
       invokeFn<number | null>("cmd_last_fetch_at", { repoPath: path })
         .then((value) => (typeof value === "number" ? value : null))
         .catch(() => null),
@@ -199,6 +200,7 @@ export function createHydrationController(deps: HydrationDeps) {
       tagsFailed: tags.failed,
       operation,
       stashEntries: stash.entries,
+      stashTotalCount: stash.total_count,
       stashFailed: stash.failed,
       stashTruncated: stash.truncated,
       fetchedAt,

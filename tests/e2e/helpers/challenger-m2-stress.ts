@@ -123,7 +123,7 @@ function createHydrationHarness(options: HydrationHarnessOptions = {}) {
         return { tags, truncated: false } as never;
       case "cmd_stash_list":
         if (options.failStash) throw new Error("MetadataFacet failed: cmd_stash_list error");
-        return { entries: stashEntries, truncated: false } as never;
+        return { entries: stashEntries, total_count: stashEntries.length, truncated: false } as never;
       case "cmd_repo_operation":
         if (options.failOps) throw new Error("MetadataFacet failed: cmd_repo_operation error");
         return null as never;

@@ -40,6 +40,7 @@ beforeEach(() => {
   mocked.mockReset();
   remotes = {
     remotes: [{ name: "origin", fetch_url: "https://github.com/acme/repo.git", push_url: null, has_credentials: false, tracking_branches: 1, is_default: true }],
+    total_count: 1,
     truncated: false,
   };
   avatarHandler = () => report();
@@ -137,7 +138,7 @@ describe("requestAuthorAvatars", () => {
   });
 
   it("never touches the lookup for a repository without a GitHub remote", async () => {
-    remotes = { remotes: [{ name: "origin", fetch_url: "https://gitlab.com/a/b.git", push_url: null, has_credentials: false, tracking_branches: 0, is_default: true }], truncated: false };
+    remotes = { remotes: [{ name: "origin", fetch_url: "https://gitlab.com/a/b.git", push_url: null, has_credentials: false, tracking_branches: 0, is_default: true }], total_count: 1, truncated: false };
     await requestAuthorAvatars(REPO, [{ id: oid(1), author_email: "ada@example.com" }]);
     expect(avatarCalls()).toHaveLength(0);
   });

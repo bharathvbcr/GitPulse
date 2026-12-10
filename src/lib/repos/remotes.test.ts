@@ -167,14 +167,16 @@ describe("describeRemotes", () => {
 
   it("counts several remotes", () => {
     expect(describeRemotes([remote(), remote({ name: "upstream" })])).toBe("2 remotes configured");
+    expect(describeRemotes([remote()], 250)).toBe("250 remotes configured");
   });
 });
 
 describe("parseRemoteList", () => {
   it("unwraps a complete listing", () => {
-    const parsed = parseRemoteList({ remotes: [remote()], truncated: false });
+    const parsed = parseRemoteList({ remotes: [remote()], truncated: false, total_count: 1 });
     expect(parsed.failed).toBe(false);
     expect(parsed.truncated).toBe(false);
+    expect(parsed.total_count).toBe(1);
     expect(parsed.remotes).toHaveLength(1);
     expect(parsed.remotes[0].name).toBe("origin");
   });
@@ -188,22 +190,25 @@ describe("parseRemoteList", () => {
     expect(parsed.truncated).toBe(false);
   });
 
-  it("fails closed when truncated is missing", () => {
+  it("fails closed when truncated or total_count is missing or invalid", () => {
     expect(parseRemoteList({ remotes: [] }).failed).toBe(true);
-    expect(parseRemoteList({ remotes: [remote()], truncated: "yes" }).failed).toBe(true);
+    expect(parseRemoteList({ remotes: [], truncated: false }).failed).toBe(true);
+    expect(parseRemoteList({ remotes: [remote()], truncated: "yes", total_count: 1 }).failed).toBe(true);
+    expect(parseRemoteList({ remotes: [remote()], truncated: false, total_count: 0 }).failed).toBe(true);
     expect(parseRemoteList(null).failed).toBe(true);
   });
 
   it("carries has_credentials and fails closed when the backend omits it", () => {
-    const parsed = parseRemoteList({ remotes: [remote({ has_credentials: true })], truncated: false });
+    const parsed = parseRemoteList({ remotes: [remote({ has_credentials: true })], truncated: false, total_count: 1 });
     expect(parsed.remotes[0].has_credentials).toBe(true);
     const { has_credentials: _omitted, ...legacy } = remote();
-    expect(parseRemoteList({ remotes: [legacy], truncated: false }).failed).toBe(true);
+    expect(parseRemoteList({ remotes: [legacy], truncated: false, total_count: 1 }).failed).toBe(true);
   });
 
-  it("carries the truncated flag through", () => {
-    const parsed = parseRemoteList({ remotes: [remote()], truncated: true });
+  it("carries the truncated flag and total_count through", () => {
+    const parsed = parseRemoteList({ remotes: [remote()], truncated: true, total_count: 250 });
     expect(parsed.failed).toBe(false);
     expect(parsed.truncated).toBe(true);
+    expect(parsed.total_count).toBe(250);
   });
 });

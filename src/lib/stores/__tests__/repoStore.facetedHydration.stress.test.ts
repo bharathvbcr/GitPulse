@@ -119,6 +119,7 @@ function makeHarness(config: {
               created_at: 1700000050,
             },
           ],
+          total_count: 1,
           truncated: false,
         } as never;
       }

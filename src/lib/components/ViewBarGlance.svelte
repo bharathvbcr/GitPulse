@@ -60,6 +60,7 @@
   const stash = $derived(
     stashGlance({
       entries: $repoStore.stashEntries.length,
+      totalCount: $repoStore.stashTotalCount,
       truncated: $repoStore.stashTruncated,
       failed: $repoStore.stashFailed,
     }),

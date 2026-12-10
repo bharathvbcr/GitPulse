@@ -84,11 +84,16 @@
   let remotesError = $state<string | null>(null);
   let remotesLoaded = $state(false);
   let remotesTruncated = $state(false);
+  let remotesTotalCount = $state(0);
+  let loadingMoreRemotes = $state(false);
 
   let submodules = $state<SubmoduleInfo[]>([]);
   let submodulesError = $state<string | null>(null);
   let submodulesLoaded = $state(false);
   let submodulesTruncated = $state(false);
+  let submodulesTotalCount = $state(0);
+  let loadingMoreSubmodules = $state(false);
+  let loadingMoreStashes = $state(false);
 
   let busy = $state<string | null>(null);
   let stashMessage = $state("");
@@ -139,6 +144,7 @@
   // The stash stack rides the session snapshot, so it is already refreshed by
   // every mutation and watcher event — no separate load or staleness here.
   const stashEntries = $derived($repoStore.stashEntries);
+  const stashTotalCount = $derived(Math.max($repoStore.stashTotalCount, stashEntries.length));
   const stashFailed = $derived($repoStore.stashFailed);
 
   // Keyed on the repository alone; everything below runs untracked, so the
@@ -160,6 +166,9 @@
     stashPaths = [];
     pullStrategy = "config";
     pullRebaseConfig = null;
+    loadingMoreRemotes = false;
+    loadingMoreSubmodules = false;
+    loadingMoreStashes = false;
     const setting = path ? repoStore.autoFetchSetting(path) : null;
     autoFetchOn = setting?.enabled ?? false;
     autoFetchMinutes = setting?.minutes ?? DEFAULT_AUTO_FETCH_MINUTES;
@@ -171,8 +180,10 @@
       submodulesLoaded = false;
       remotesError = null;
       remotesTruncated = false;
+      remotesTotalCount = 0;
       submodulesError = null;
       submodulesTruncated = false;
+      submodulesTotalCount = 0;
       renamingRemote = null;
       editingRemote = null;
       return;
@@ -252,11 +263,13 @@
           if (!active.isLive()) return;
           remotes = list.remotes;
           remotesTruncated = list.truncated;
+          remotesTotalCount = list.total_count;
           remotesError = null;
         } catch (err) {
           if (!active.isLive()) return;
           remotes = [];
           remotesTruncated = false;
+          remotesTotalCount = 0;
           remotesError = reportPanelError("remotes", err);
         } finally {
           if (active.isLive()) remotesLoaded = true;
@@ -268,17 +281,88 @@
           if (!active.isLive()) return;
           submodules = sortSubmodules(list.submodules);
           submodulesTruncated = list.truncated;
+          submodulesTotalCount = list.total_count;
           submodulesError = null;
         } catch (err) {
           if (!active.isLive()) return;
           submodules = [];
           submodulesTruncated = false;
+          submodulesTotalCount = 0;
           submodulesError = reportPanelError("submodules", err);
         } finally {
           if (active.isLive()) submodulesLoaded = true;
         }
       })(),
     ]);
+  }
+
+  async function loadMoreRemotes() {
+    if (loadingMoreRemotes || busy !== null) return;
+    const active = guard;
+    loadingMoreRemotes = true;
+    try {
+      const page = await repoStore.listRemotes({ offset: remotes.length });
+      if (active && !active.isLive()) return;
+      const seen = new Set(remotes.map((r) => r.name));
+      const merged = [...remotes];
+      for (const r of page.remotes) {
+        if (!seen.has(r.name)) {
+          seen.add(r.name);
+          merged.push(r);
+        }
+      }
+      remotes = merged;
+      remotesTotalCount = Math.max(page.total_count, merged.length);
+      remotesTruncated = page.truncated;
+    } catch (err) {
+      if (!active || active.isLive()) toastStore.error(formatError(err));
+    } finally {
+      loadingMoreRemotes = false;
+    }
+  }
+
+  async function loadMoreSubmodules() {
+    if (loadingMoreSubmodules || busy !== null) return;
+    const active = guard;
+    loadingMoreSubmodules = true;
+    try {
+      const page = await repoStore.listSubmodules({ offset: submodules.length });
+      if (active && !active.isLive()) return;
+      const seen = new Set(submodules.map((s) => s.path));
+      const merged = [...submodules];
+      for (const s of page.submodules) {
+        if (!seen.has(s.path)) {
+          seen.add(s.path);
+          merged.push(s);
+        }
+      }
+      submodules = sortSubmodules(merged);
+      submodulesTotalCount = Math.max(page.total_count, merged.length);
+      submodulesTruncated = page.truncated;
+    } catch (err) {
+      if (!active || active.isLive()) toastStore.error(formatError(err));
+    } finally {
+      loadingMoreSubmodules = false;
+    }
+  }
+
+  async function loadMoreStashes() {
+    if (loadingMoreStashes || busy !== null) return;
+    loadingMoreStashes = true;
+    try {
+      const outcome = await repoStore.loadMoreStashes();
+      if (!outcome.ok) {
+        toastStore.error(
+          isStaleStackError(outcome.cause)
+            ? "The stash list changed — refreshed. Try again."
+            : (outcome.error ?? "Couldn't load more stashes."),
+        );
+      }
+    } catch (err) {
+      toastStore.error(formatError(err));
+    } finally {
+      loadingMoreStashes = false;
+    }
   }
 
   async function run(key: string, action: () => Promise<{ ok: boolean; error?: string; cause?: unknown }>) {
@@ -398,7 +482,7 @@
           <Cloud size={15} class="shrink-0 text-accent" />
           <h2 class="font-semibold text-textPrimary">Remotes</h2>
           <span class="truncate text-meta {remotesError ? 'text-danger' : 'text-textMuted'}">
-            {remotesError ? "Couldn't read remotes" : remotesLoaded ? describeRemotes(remotes) : null}{#if !remotesError && !remotesLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
+            {remotesError ? "Couldn't read remotes" : remotesLoaded ? describeRemotes(remotes, remotesTotalCount) : null}{#if !remotesError && !remotesLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
           </span>
         </div>
         <button
@@ -439,10 +523,19 @@
       </div>
 
       {#if remotesTruncated}
-        <p class="mb-2 flex items-start gap-1.5 text-meta text-warn">
-          <AlertTriangle size={11} class="mt-0.5 shrink-0" />
-          <span>Showing {remotes.length} remotes. More exist in .git/config and are not listed.</span>
-        </p>
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted">
+          <span>Showing {remotes.length} of {remotesTotalCount} remotes.</span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={loadingMoreRemotes || busy !== null}
+            onclick={() => void loadMoreRemotes()}
+          >
+            {#if loadingMoreRemotes}<Loader2 size={11} class="animate-spin" />{/if}
+            Load more
+          </button>
+        </div>
       {/if}
       {#if remotesError}
         <p class="text-meta text-danger">{remotesError}</p>
@@ -650,7 +743,7 @@
           <Package size={15} class="shrink-0 text-accent" />
           <h2 class="font-semibold text-textPrimary">Submodules</h2>
           <span class="truncate text-meta {submodulesError ? 'text-danger' : 'text-textMuted'}">
-            {submodulesError ? "Couldn't read submodules" : submodulesLoaded ? describeSubmodules(submodules) : null}{#if !submodulesError && !submodulesLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
+            {submodulesError ? "Couldn't read submodules" : submodulesLoaded ? describeSubmodules(submodules, submodulesTotalCount) : null}{#if !submodulesError && !submodulesLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
           </span>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
@@ -682,10 +775,19 @@
       </header>
 
       {#if submodulesTruncated}
-        <p class="mb-2 flex items-start gap-1.5 text-meta text-warn">
-          <AlertTriangle size={11} class="mt-0.5 shrink-0" />
-          <span>Showing {submodules.length} submodules. More exist and are not listed.</span>
-        </p>
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted">
+          <span>Showing {submodules.length} of {submodulesTotalCount} submodules.</span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={loadingMoreSubmodules || busy !== null}
+            onclick={() => void loadMoreSubmodules()}
+          >
+            {#if loadingMoreSubmodules}<Loader2 size={11} class="animate-spin" />{/if}
+            Load more
+          </button>
+        </div>
       {/if}
       {#if submodulesError}
         <p class="text-meta text-danger">{submodulesError}</p>
@@ -781,7 +883,7 @@
         <Archive size={15} class="shrink-0 text-accent" />
         <h2 class="font-semibold text-textPrimary">Stash</h2>
         <span class="text-meta text-textMuted">
-          {stashEntries.length} entr{stashEntries.length === 1 ? "y" : "ies"}
+          {stashTotalCount} entr{stashTotalCount === 1 ? "y" : "ies"}
         </span>
       </header>
 
@@ -818,7 +920,19 @@
         <button type="submit" class="gp-btn" disabled={busy !== null || !$repoStore.statuses.length || $repoStore.isBare}>Save stash</button>
       </form>
       {#if $repoStore.stashTruncated}
-        <p class="mb-2 text-meta text-warn">Showing {stashEntries.length} entries from a limited stash list. Older or incomplete entries are not shown.</p>
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted">
+          <span>Showing {stashEntries.length} of {stashTotalCount} stashes.</span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={loadingMoreStashes || busy !== null}
+            onclick={() => void loadMoreStashes()}
+          >
+            {#if loadingMoreStashes}<Loader2 size={11} class="animate-spin" />{/if}
+            Load more
+          </button>
+        </div>
       {/if}
       {#if stashFailed}
         <!-- An unreadable stack must not render as an empty one: a forgotten

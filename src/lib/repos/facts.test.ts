@@ -113,7 +113,7 @@ describe("pathsTrustedForBackground", () => {
 });
 
 describe("collectRepoFacts", () => {
-  it("extracts churnPartial floors, folds stashTruncated into stashFailed, and defaults unhydrated tabs", () => {
+  it("extracts churnPartial floors, reports stashTotalCount without folding stashTruncated into stashFailed, and defaults unhydrated tabs", () => {
     const partial = createSession({ id: "a", path: "/work/app/core", pinned: false }, {
       hasHydrated: true,
       currentBranch: "feat",
@@ -134,6 +134,7 @@ describe("collectRepoFacts", () => {
         last_commit_summary: "wip",
         last_commit_time: 1,
       } as never],
+      stashTotalCount: 620,
       stashTruncated: true,
     });
     const list = collectRepoFacts(
@@ -155,7 +156,8 @@ describe("collectRepoFacts", () => {
       churnPartial: true,
       unpushedCommits: 2,
       behindCommits: 1,
-      stashFailed: true,
+      stashEntries: 620,
+      stashFailed: false,
       hydrated: true,
     });
     expect(list[1]).toMatchObject({

@@ -204,8 +204,12 @@ pub async fn cmd_push(
 
 /// Lists configured remotes with their fetch/push URLs. Read-only and ungated.
 #[tauri::command(async)]
-pub async fn cmd_list_remotes(repo_path: String) -> Result<RemoteList, IpcError> {
-    off_thread(move || crate::engine::remotes::list(&repo_path)).await
+pub async fn cmd_list_remotes(
+    repo_path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<RemoteList, IpcError> {
+    off_thread(move || crate::engine::remotes::list(&repo_path, offset, limit)).await
 }
 
 /// Adds, removes, renames, repoints, or prunes a remote.
@@ -230,8 +234,12 @@ pub async fn cmd_remote_change(
 
 /// Lists embedded submodules and whether each is usable. Read-only and ungated.
 #[tauri::command(async)]
-pub async fn cmd_list_submodules(repo_path: String) -> Result<SubmoduleList, IpcError> {
-    off_thread(move || crate::engine::submodules::list(&repo_path)).await
+pub async fn cmd_list_submodules(
+    repo_path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<SubmoduleList, IpcError> {
+    off_thread(move || crate::engine::submodules::list(&repo_path, offset, limit)).await
 }
 
 /// Initializes, syncs, or deinitializes submodules.

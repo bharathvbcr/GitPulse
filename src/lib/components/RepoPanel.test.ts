@@ -26,9 +26,10 @@ describe("RepoPanel remotes", () => {
     expect(source).toContain("submitRename");
   });
 
-  it("says when the remote list was capped instead of looking complete", () => {
+  it("shows progress and Load more when the remote list is paginated", () => {
     expect(source).toContain("remotesTruncated");
-    expect(source).toContain("More exist in .git/config and are not listed.");
+    expect(source).toContain("Showing {remotes.length} of {remotesTotalCount} remotes.");
+    expect(source).toContain("loadMoreRemotes()");
   });
 
   it("prefills Set URL from the backend's display URL, never a token", () => {
@@ -45,6 +46,7 @@ describe("RepoPanel remotes", () => {
         { name: "origin", fetch_url: "https://user@host/o/r.git", push_url: null, has_credentials: true, tracking_branches: 0, is_default: true },
       ],
       truncated: false,
+      total_count: 1,
     });
     expect(parsed.remotes[0].fetch_url).not.toMatch(/:[^@/]+@/);
   });
@@ -73,9 +75,9 @@ describe("RepoPanel section headers on a failed read", () => {
   };
 
   it("names the failure instead of describing an empty list", () => {
-    expect(header("remotes")).toContain("remotesLoaded ? describeRemotes(remotes) : null");
+    expect(header("remotes")).toContain("remotesLoaded ? describeRemotes(remotes, remotesTotalCount) : null");
     expect(header("remotes")).toContain("<Skeleton");
-    expect(header("submodules")).toContain("submodulesLoaded ? describeSubmodules(submodules) : null");
+    expect(header("submodules")).toContain("submodulesLoaded ? describeSubmodules(submodules, submodulesTotalCount) : null");
     expect(header("submodules")).toContain("<Skeleton");
   });
 
@@ -104,9 +106,12 @@ describe("RepoPanel submodules", () => {
     expect(source).toContain("canSync");
   });
 
-  it("says when the submodule list was capped instead of looking complete", () => {
+  it("shows progress and Load more when the submodule or stash list is paginated", () => {
     expect(source).toContain("submodulesTruncated");
-    expect(source).toContain("More exist and are not listed.");
+    expect(source).toContain("Showing {submodules.length} of {submodulesTotalCount} submodules.");
+    expect(source).toContain("loadMoreSubmodules()");
+    expect(source).toContain("Showing {stashEntries.length} of {stashTotalCount} stashes.");
+    expect(source).toContain("loadMoreStashes()");
   });
 
   it("never force-deinits; an unknown dirty tree is not discarded", () => {

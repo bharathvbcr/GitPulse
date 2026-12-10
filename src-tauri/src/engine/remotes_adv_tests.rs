@@ -202,7 +202,7 @@ fn user_can_remove_stored_credentials_without_changing_the_host() {
     };
     apply_with(path, &change, |_| Ok(())).unwrap();
     assert_eq!(stored(&dir, "url").unwrap(), "https://user@host/o/r.git");
-    assert!(!list(path).unwrap().remotes[0].has_credentials);
+    assert!(!list(path, None, None).unwrap().remotes[0].has_credentials);
 }
 
 #[test]
@@ -210,7 +210,12 @@ fn the_verdict_the_webview_receives_has_no_secret() {
     let dir = repo();
     let path = dir.path().to_str().unwrap();
     add_stored(&dir, &format!("https://user:{SECRET}@host/o/r.git"));
-    let shown = list(path).unwrap().remotes.remove(0).fetch_url.unwrap();
+    let shown = list(path, None, None)
+        .unwrap()
+        .remotes
+        .remove(0)
+        .fetch_url
+        .unwrap();
     let change = RemoteChange::SetUrl {
         name: "origin".into(),
         url: shown,
@@ -245,7 +250,12 @@ fn the_judge_never_sees_the_stored_secret() {
     let dir = repo();
     let path = dir.path().to_str().unwrap();
     add_stored(&dir, &format!("https://user:{SECRET}@host/o/r.git"));
-    let shown = list(path).unwrap().remotes.remove(0).fetch_url.unwrap();
+    let shown = list(path, None, None)
+        .unwrap()
+        .remotes
+        .remove(0)
+        .fetch_url
+        .unwrap();
     let change = RemoteChange::SetUrl {
         name: "origin".into(),
         url: shown,
@@ -327,7 +337,7 @@ fn multiple_url_entries_do_not_report_credentials_that_are_not_shown() {
             "https://clean@host/o/r3.git",
         ],
     );
-    let r = list(path).unwrap().remotes.remove(0);
+    let r = list(path, None, None).unwrap().remotes.remove(0);
     // last value wins in display; has_credentials is OR-ed across entries.
     assert_eq!(r.fetch_url.as_deref(), Some("https://clean@host/o/r3.git"));
     assert!(

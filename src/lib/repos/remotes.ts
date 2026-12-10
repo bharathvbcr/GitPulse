@@ -37,31 +37,39 @@ export type RemoteChange =
 export interface RemoteList {
   remotes: RemoteInfo[];
   truncated: boolean;
+  total_count: number;
 }
 
 /**
  * Unwraps a `cmd_list_remotes` payload.
  *
- * A bare array or a missing `truncated` flag is a failed read, not "no
- * remotes". Folding those into an empty list is how a truncated config
+ * A bare array or a missing `truncated` / `total_count` field is a failed read,
+ * not "no remotes". Folding those into an empty list is how a truncated config
  * comes to look like a local-only repository.
  */
 export function parseRemoteList(value: unknown): {
   remotes: RemoteInfo[];
   truncated: boolean;
+  total_count: number;
   failed: boolean;
 } {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return { remotes: [], truncated: false, failed: true };
+    return { remotes: [], truncated: false, total_count: 0, failed: true };
   }
-  const rec = value as { remotes?: unknown; truncated?: unknown };
-  if (!Array.isArray(rec.remotes) || typeof rec.truncated !== "boolean") {
-    return { remotes: [], truncated: false, failed: true };
+  const rec = value as { remotes?: unknown; truncated?: unknown; total_count?: unknown };
+  if (
+    !Array.isArray(rec.remotes) ||
+    typeof rec.truncated !== "boolean" ||
+    typeof rec.total_count !== "number" ||
+    !Number.isSafeInteger(rec.total_count) ||
+    rec.total_count < rec.remotes.length
+  ) {
+    return { remotes: [], truncated: false, total_count: 0, failed: true };
   }
   const remotes: RemoteInfo[] = [];
   for (const item of rec.remotes) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
-      return { remotes: [], truncated: false, failed: true };
+      return { remotes: [], truncated: false, total_count: 0, failed: true };
     }
     const r = item as {
       name?: unknown;
@@ -77,7 +85,7 @@ export function parseRemoteList(value: unknown): {
       typeof r.is_default !== "boolean" ||
       typeof r.has_credentials !== "boolean"
     ) {
-      return { remotes: [], truncated: false, failed: true };
+      return { remotes: [], truncated: false, total_count: 0, failed: true };
     }
     remotes.push({
       name: r.name,
@@ -88,7 +96,7 @@ export function parseRemoteList(value: unknown): {
       is_default: r.is_default,
     });
   }
-  return { remotes, truncated: rec.truncated, failed: false };
+  return { remotes, truncated: rec.truncated, total_count: rec.total_count, failed: false };
 }
 
 /**
@@ -187,14 +195,18 @@ export function remoteChangeConsequence(change: RemoteChange): string {
  * cannot work at all — from a normal configuration, because that is the reason
  * a first-time user's push fails.
  */
-export function describeRemotes(remotes: readonly RemoteInfo[]): string {
-  if (remotes.length === 0) {
+export function describeRemotes(
+  remotes: readonly RemoteInfo[],
+  totalCount = remotes.length,
+): string {
+  const count = Math.max(totalCount, remotes.length);
+  if (count === 0) {
     return "No remotes configured — this repository exists only on this machine.";
   }
-  if (remotes.length === 1) {
+  if (count === 1 && remotes.length === 1) {
     const only = remotes[0];
     const host = remoteHost(only.fetch_url);
     return host ? `1 remote — ${only.name} at ${host}` : `1 remote — ${only.name}`;
   }
-  return `${remotes.length} remotes configured`;
+  return `${count} remote${count === 1 ? "" : "s"} configured`;
 }

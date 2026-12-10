@@ -187,6 +187,13 @@ describe("describeSubmodules", () => {
       "1 of 1 submodule not initialized.",
     );
   });
+
+  it("reports true total when totalCount exceeds loaded entries", () => {
+    expect(describeSubmodules([sub()], 520)).toBe("520 submodules (1 loaded, all up to date).");
+    expect(describeSubmodules([sub({ state: "Uninitialized" })], 520)).toBe(
+      "1 of 520 submodules not initialized.",
+    );
+  });
 });
 
 describe("sortSubmodules", () => {
@@ -221,9 +228,11 @@ describe("parseSubmoduleList", () => {
     const parsed = parseSubmoduleList({
       submodules: [sub()],
       truncated: false,
+      total_count: 1,
     });
     expect(parsed.failed).toBe(false);
     expect(parsed.truncated).toBe(false);
+    expect(parsed.total_count).toBe(1);
     expect(parsed.submodules).toHaveLength(1);
     expect(parsed.submodules[0].path).toBe("vendor/lib");
   });
@@ -234,8 +243,10 @@ describe("parseSubmoduleList", () => {
     expect(parsed.submodules).toEqual([]);
   });
 
-  it("fails closed when truncated is missing or a state is unknown", () => {
+  it("fails closed when truncated or total_count is missing or a state is unknown", () => {
     expect(parseSubmoduleList({ submodules: [sub()] }).failed).toBe(true);
+    expect(parseSubmoduleList({ submodules: [sub()], truncated: false }).failed).toBe(true);
+    expect(parseSubmoduleList({ submodules: [sub()], truncated: false, total_count: 0 }).failed).toBe(true);
     expect(
       parseSubmoduleList({
         submodules: [
@@ -250,6 +261,7 @@ describe("parseSubmoduleList", () => {
           },
         ],
         truncated: false,
+        total_count: 1,
       }).failed,
     ).toBe(true);
   });

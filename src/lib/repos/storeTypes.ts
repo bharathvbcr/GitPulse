@@ -337,6 +337,8 @@ export interface RepoSession {
    * invisible from every other surface in the app.
    */
   stashEntries: StashEntry[];
+  /** Total entries on the stash stack, including any not yet paged in. */
+  stashTotalCount: number;
   /** True when the stash probe failed, so an empty list is not read as "none". */
   stashFailed: boolean;
   stashTruncated: boolean;
@@ -440,6 +442,8 @@ export interface RepoState {
   operation: OperationState;
   /** The active session's stash stack. */
   stashEntries: StashEntry[];
+  /** Total entries on the active session's stash stack, including unloaded pages. */
+  stashTotalCount: number;
   /** True when the active session's stash probe failed. */
   stashFailed: boolean;
   stashTruncated: boolean;

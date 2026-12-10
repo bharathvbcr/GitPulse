@@ -69,14 +69,27 @@ export function fetchGlance(fetchedAt: number | null | undefined, now: number): 
   };
 }
 
-export function stashGlance(stash: { entries: number; truncated: boolean; failed: boolean }): Glance | null {
-  if (stash.failed || stash.entries <= 0) return null;
-  const shown = stash.truncated ? `${stash.entries}+` : String(stash.entries);
+export function stashGlance(stash: {
+  entries: number;
+  totalCount?: number;
+  truncated: boolean;
+  failed: boolean;
+}): Glance | null {
+  const total = stash.totalCount !== undefined ? Math.max(stash.totalCount, stash.entries) : stash.entries;
+  if (stash.failed || total <= 0) return null;
+  if (stash.totalCount !== undefined) {
+    return {
+      text: String(total),
+      label: count(total, "stash entry", "stash entries"),
+      tone: "neutral",
+    };
+  }
+  const shown = stash.truncated ? `${total}+` : String(total);
   return {
     text: shown,
     label: stash.truncated
-      ? `At least ${count(stash.entries, "stash entry", "stash entries")}; the list was capped`
-      : count(stash.entries, "stash entry", "stash entries"),
+      ? `At least ${count(total, "stash entry", "stash entries")}; the list was capped`
+      : count(total, "stash entry", "stash entries"),
     tone: "neutral",
   };
 }

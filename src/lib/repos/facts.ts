@@ -196,8 +196,8 @@ export function collectRepoFacts(
       behindCommits: current?.behind_count ?? 0,
       // An unreadable stash list must not read as an empty one; consumers
       // treat a failed probe as unknown through `stashFailed`/`loadFailed`.
-      stashEntries: session?.stashEntries.length ?? 0,
-      stashFailed: Boolean(session?.stashFailed || session?.stashTruncated),
+      stashEntries: Math.max(session?.stashTotalCount ?? 0, session?.stashEntries.length ?? 0),
+      stashFailed: Boolean(session?.stashFailed),
       operation: session?.operation ?? IDLE_OPERATION,
       watch: session?.watch ?? WATCH_UNKNOWN,
       loadFailed: Boolean(session?.error),

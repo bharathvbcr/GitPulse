@@ -14,22 +14,34 @@ import {
 } from "./stash";
 
 describe("stash listing contract", () => {
-  it("preserves explicit truncation and duplicate objects at distinct positions", () => {
+  it("preserves explicit truncation, total_count, and duplicate objects at distinct positions", () => {
     const first = entry();
     const second = entry({ index: 1, selector: "stash@{1}" });
-    expect(parseStashList({ entries: [first, second], truncated: true })).toEqual({ entries: [first, second], truncated: true });
+    expect(parseStashList({ entries: [first, second], truncated: true, total_count: 550 })).toEqual({
+      entries: [first, second],
+      truncated: true,
+      total_count: 550,
+    });
     expect(stashEntryKey(first)).not.toBe(stashEntryKey(second));
   });
-  it.each([null, [], {}, { entries: [], truncated: "false" }, { entries: Array(501).fill(entry()), truncated: false }])("rejects malformed or oversized listings (%j)", (value) => {
+  it.each([
+    null,
+    [],
+    {},
+    { entries: [], truncated: false },
+    { entries: [], truncated: "false", total_count: 0 },
+    { entries: [entry()], truncated: false, total_count: 0 },
+    { entries: Array(501).fill(entry()), truncated: false, total_count: 501 },
+  ])("rejects malformed or oversized listings (%j)", (value) => {
     expect(() => parseStashList(value)).toThrow("Invalid stash listing");
   });
   it.each([
     { index: -1 }, { index: 0.5 }, { selector: "stash@{9}" }, { oid: "--help" }, { timestamp: NaN }, { message: null },
   ])("refuses an invalid entry without fabricating defaults (%j)", (bad) => {
-    expect(() => parseStashList({ entries: [{ ...entry(), ...bad }], truncated: false })).toThrow("Invalid stash entry");
+    expect(() => parseStashList({ entries: [{ ...entry(), ...bad }], truncated: false, total_count: 1 })).toThrow("Invalid stash entry");
   });
   it("rejects duplicate stack positions", () => {
-    expect(() => parseStashList({ entries: [entry(), entry()], truncated: false })).toThrow("Invalid stash entry");
+    expect(() => parseStashList({ entries: [entry(), entry()], truncated: false, total_count: 2 })).toThrow("Invalid stash entry");
   });
 });
 

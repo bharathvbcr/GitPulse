@@ -59,6 +59,7 @@ pub struct RemoteInfo {
 pub struct RemoteList {
     pub remotes: Vec<RemoteInfo>,
     pub truncated: bool,
+    pub total_count: usize,
 }
 
 /// Parses `git config --get-regexp -z` output.
@@ -133,19 +134,19 @@ pub(crate) fn configured_owner<'a>(
 ///
 /// Split out from the git calls so the assembly is directly testable against
 /// hostile shapes without a repository on disk.
-fn assemble(records: &[(String, String)], tracking_refs: &[String]) -> RemoteList {
+fn assemble(
+    records: &[(String, String)],
+    tracking_refs: &[String],
+    offset: usize,
+    limit: usize,
+) -> RemoteList {
     let mut by_name: BTreeMap<String, RemoteInfo> = BTreeMap::new();
-    let mut truncated = false;
     // [fetch, push] credential flags of the URL each remote currently shows.
     let mut shown_credentials: BTreeMap<String, [bool; 2]> = BTreeMap::new();
     for (key, value) in records {
         let Some((name, field)) = split_remote_key(key) else {
             continue;
         };
-        if by_name.len() >= MAX_REMOTES && !by_name.contains_key(&name) {
-            truncated = true;
-            continue;
-        }
         let entry = by_name.entry(name.clone()).or_insert_with(|| RemoteInfo {
             name,
             fetch_url: None,
@@ -217,7 +218,17 @@ fn assemble(records: &[(String, String)], tracking_refs: &[String]) -> RemoteLis
             .cmp(&a.is_default)
             .then_with(|| a.name.cmp(&b.name))
     });
-    RemoteList { remotes, truncated }
+    let total_count = remotes.len();
+    let effective_limit = limit.min(MAX_REMOTES);
+    let start = offset.min(total_count);
+    let end = start.saturating_add(effective_limit).min(total_count);
+    let page = remotes[start..end].to_vec();
+    let truncated = start.saturating_add(page.len()) < total_count;
+    RemoteList {
+        remotes: page,
+        truncated,
+        total_count,
+    }
 }
 
 /// Reads every `remote.*` config record, duplicates kept (`fetch` repeats).
@@ -308,7 +319,11 @@ fn destination_may_match(spec: &str, target: &str) -> bool {
 }
 
 /// Lists configured remotes with their URLs and tracking-ref counts.
-pub fn list(repo_path: &str) -> Result<RemoteList, CommandError> {
+pub fn list(
+    repo_path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<RemoteList, CommandError> {
     let repo = validate_repo(repo_path)?;
     let records = read_remote_records(repo.as_path())?;
     let tracking: Vec<String> = git_text(
@@ -320,7 +335,9 @@ pub fn list(repo_path: &str) -> Result<RemoteList, CommandError> {
     .map(str::trim)
     .map(str::to_string)
     .collect();
-    Ok(assemble(&records, &tracking))
+    let offset = offset.unwrap_or(0);
+    let limit = limit.unwrap_or(MAX_REMOTES).min(MAX_REMOTES);
+    Ok(assemble(&records, &tracking, offset, limit))
 }
 
 /// What may be done to a remote.
@@ -685,6 +702,8 @@ mod tests {
                 ("remote.origin.pushurl", "ssh://git@example.test/a.git"),
             ]),
             &[],
+            0,
+            MAX_REMOTES,
         )
         .remotes;
         assert_eq!(out.len(), 1);
@@ -707,6 +726,8 @@ mod tests {
                 ("remote.alpha.url", "https://example.test/al.git"),
             ]),
             &[],
+            0,
+            MAX_REMOTES,
         )
         .remotes;
         assert_eq!(out[0].name, "origin");
@@ -721,6 +742,8 @@ mod tests {
         let out = assemble(
             &records(&[("remote.fork.url", "https://example.test/f.git")]),
             &[],
+            0,
+            MAX_REMOTES,
         )
         .remotes;
         assert!(out[0].is_default);
@@ -736,6 +759,8 @@ mod tests {
                 ("remote.upstream.url", "https://example.test/u.git"),
             ]),
             &[],
+            0,
+            MAX_REMOTES,
         )
         .remotes;
         assert!(out.iter().all(|r| !r.is_default));
@@ -754,6 +779,8 @@ mod tests {
                 "refs/remotes/origin/mirror/main".to_string(),
                 "refs/heads/main".to_string(),
             ],
+            0,
+            MAX_REMOTES,
         )
         .remotes;
         let origin = out.iter().find(|r| r.name == "origin").unwrap();
@@ -772,6 +799,8 @@ mod tests {
         let out = assemble(
             &records(&[("remote.weird.fetch", "+refs/heads/*:refs/remotes/weird/*")]),
             &[],
+            0,
+            MAX_REMOTES,
         )
         .remotes;
         assert_eq!(out.len(), 1);
@@ -885,12 +914,59 @@ mod tests {
                 )
             })
             .collect();
-        let list = assemble(&pairs, &[]);
+        let list = assemble(&pairs, &[], 0, MAX_REMOTES);
         assert_eq!(list.remotes.len(), MAX_REMOTES, "payload must be capped");
+        assert_eq!(list.total_count, MAX_REMOTES + 9);
         assert!(
             list.truncated,
             "a cap that hid remotes must say so, not look like the whole config"
         );
+
+        let page2 = assemble(&pairs, &[], MAX_REMOTES, MAX_REMOTES);
+        assert_eq!(page2.remotes.len(), 9);
+        assert_eq!(page2.total_count, MAX_REMOTES + 9);
+        assert!(!page2.truncated);
+        assert_eq!(page2.remotes[0].name, format!("r{MAX_REMOTES:03}"));
+        assert_eq!(page2.remotes[8].name, format!("r{:03}", MAX_REMOTES + 8));
+    }
+
+    #[test]
+    fn assemble_sorts_full_list_before_slicing_and_clamps_limit() {
+        let pairs = records(&[
+            ("remote.zeta.url", "https://example.test/z.git"),
+            ("remote.alpha.url", "https://example.test/a.git"),
+            ("remote.origin.url", "https://example.test/o.git"),
+            ("remote.beta.url", "https://example.test/b.git"),
+        ]);
+        let page1 = assemble(&pairs, &[], 0, 2);
+        assert_eq!(page1.total_count, 4);
+        assert!(page1.truncated);
+        assert_eq!(
+            page1
+                .remotes
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["origin", "alpha"]
+        );
+        assert!(page1.remotes[0].is_default);
+
+        let page2 = assemble(&pairs, &[], 2, 2);
+        assert_eq!(page2.total_count, 4);
+        assert!(!page2.truncated);
+        assert_eq!(
+            page2
+                .remotes
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["beta", "zeta"]
+        );
+
+        let past_end = assemble(&pairs, &[], 10, 5);
+        assert_eq!(past_end.total_count, 4);
+        assert!(past_end.remotes.is_empty());
+        assert!(!past_end.truncated);
     }
 
     #[test]
@@ -903,8 +979,9 @@ mod tests {
                 )
             })
             .collect();
-        let list = assemble(&pairs, &[]);
+        let list = assemble(&pairs, &[], 0, MAX_REMOTES);
         assert_eq!(list.remotes.len(), MAX_REMOTES);
+        assert_eq!(list.total_count, MAX_REMOTES);
         assert!(
             !list.truncated,
             "an exact-fit listing is complete, not truncated"
@@ -1001,6 +1078,8 @@ mod tests {
                 ("remote.plain.url", "ssh://git@host/o/r.git"),
             ]),
             &[],
+            0,
+            MAX_REMOTES,
         );
         let json = serde_json::to_string(&out).unwrap();
         assert!(!json.contains("tok@"), "{json}");
@@ -1041,7 +1120,12 @@ mod tests {
             dir.path(),
             &["remote", "add", "origin", "https://user:tok@host/o/r.git"],
         );
-        let shown = list(path).unwrap().remotes.remove(0).fetch_url.unwrap();
+        let shown = list(path, None, None)
+            .unwrap()
+            .remotes
+            .remove(0)
+            .fetch_url
+            .unwrap();
         assert_eq!(shown, "https://user@host/o/r.git");
 
         // Submitting the unchanged display URL means "keep what is there".
@@ -1062,7 +1146,7 @@ mod tests {
         // A URL without credentials replaces the stored one and drops them.
         set_url(path, "https://other/o/r.git");
         assert_eq!(stored_url(&dir), "https://other/o/r.git");
-        assert!(!list(path).unwrap().remotes[0].has_credentials);
+        assert!(!list(path, None, None).unwrap().remotes[0].has_credentials);
     }
 
     #[test]
@@ -1087,12 +1171,14 @@ mod tests {
     fn a_repository_without_remotes_lists_none_but_a_failed_read_is_an_error() {
         let dir = repo();
         let path = dir.path().to_str().unwrap();
-        let none = list(path).expect("an unconfigured repository has no remotes");
+        let none = list(path, None, None).expect("an unconfigured repository has no remotes");
         assert!(none.remotes.is_empty());
+        assert_eq!(none.total_count, 0);
 
         for failing in ["--get-regexp", "for-each-ref"] {
-            let refused =
-                crate::engine::process::with_forced_spawn_failure_of(failing, || list(path));
+            let refused = crate::engine::process::with_forced_spawn_failure_of(failing, || {
+                list(path, None, None)
+            });
             assert!(
                 refused.is_err(),
                 "a refused {failing} read listed {refused:?} instead of failing"

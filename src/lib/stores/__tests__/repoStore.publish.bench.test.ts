@@ -37,7 +37,7 @@ const invoke: InvokeFn = async (cmd, args) => {
     case "cmd_list_tags":
       return { tags: [], truncated: false } as never;
     case "cmd_stash_list":
-      return { entries: [], truncated: false } as never;
+      return { entries: [], total_count: 0, truncated: false } as never;
     case "cmd_branch_stats":
       return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false } as never;
     case "cmd_repo_operation":
