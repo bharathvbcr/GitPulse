@@ -11,6 +11,7 @@
  */
 
 import { safeText } from "../terminal/agentPromptText";
+import { t } from "../ui/copy/catalog";
 import type { AgentSendPreview, AgentSendResult, AttentionSignal } from "./client";
 
 /**
@@ -92,8 +93,8 @@ export function describeSend(result: AgentSendResult): { tone: "note" | "error";
     return {
       tone: "note",
       text: result.listening
-        ? `Queued. A hook is waiting on the session, so it should be shown to the agent within a moment.${until} Queued is not read.`
-        : `Queued for the session. No GitPulse hook was waiting on it when this was sent, so it is shown only if a hook on the session picks it up.${until} Queued is not read.`,
+        ? t("agents.sendToAgent.queuedListening", { until })
+        : t("agents.sendToAgent.queuedNoHook", { until }),
     };
   }
   if (result.route === "managed") {

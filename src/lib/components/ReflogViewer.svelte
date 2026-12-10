@@ -31,6 +31,7 @@
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import { t } from "../ui/copy/catalog";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatDate, plural, shortHash } from "../format";
   import { reportPanelError } from "../diagnostics/report";
@@ -38,8 +39,8 @@
 
   type ReflogMode = "reflog" | "ops";
   const MODE_OPTIONS: readonly { value: ReflogMode; label: string; title: string }[] = [
-    { value: "reflog", label: "HEAD moves", title: "Git reflog entries for HEAD" },
-    { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded under refs/gitpulse/ops" },
+    { value: "reflog", label: t("reflog.modes.head.label"), title: t("reflog.modes.head.title") },
+    { value: "ops", label: t("reflog.modes.ops.label"), title: t("reflog.modes.ops.title") },
   ];
 
   const REFLOG_ENTRY_LIMIT = 200;
@@ -487,8 +488,8 @@
       {:else if opEntries.length === 0}
         <EmptyState
           icon={RotateCcw}
-          title="No agent op snapshots"
-          hint="Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
+          title={t("reflog.ops.emptyTitle")}
+          hint={t("reflog.ops.emptyHint")}
         />
       {:else if shownOps.length === 0}
         <EmptyState

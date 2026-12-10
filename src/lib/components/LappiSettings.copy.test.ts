@@ -11,24 +11,21 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { t } from "../ui/copy/catalog";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "LappiSettings.svelte"), "utf8");
 
-/** The `description` attribute of the toggle whose `label` is `label`. */
-function descriptionOf(label: string): string {
-  const at = source.indexOf(`label="${label}"`);
-  expect(at, `no toggle labelled "${label}"`).toBeGreaterThan(0);
-  const match = /description="([^"]*)"/.exec(source.slice(at));
-  expect(match, `"${label}" has no description`).not.toBeNull();
-  return match![1];
-}
+describe("the Suggest commit type locally switch", () => {
+  const description = t("settings.commitTypeHelper.suggestDescription");
 
-describe("the Ask Lappi switch", () => {
-  const description = descriptionOf("Ask Lappi on ambiguous commit types");
+  it("wires LappiSettings.svelte to the catalog description", () => {
+    expect(source).toContain('label={t("settings.commitTypeHelper.suggestLabel")}');
+    expect(source).toContain('description={t("settings.commitTypeHelper.suggestDescription")}');
+  });
 
-  it("says the staged diff is sent to the local Lappi process", () => {
-    expect(description).toContain("staged diff is sent to the local Lappi process");
+  it("says the staged diff is sent to the local commit-type helper process", () => {
+    expect(description).toContain("staged diff is sent to the local commit-type helper process");
   });
 
   it("says where it goes, and that AI commit-message generation is separate", () => {
@@ -55,7 +52,9 @@ describe("the Ask Lappi switch", () => {
 
 describe("the record switch", () => {
   it("still says it keeps no patch or message and uploads nothing", () => {
-    const description = descriptionOf("Record Lappi caller data (local only)");
+    expect(source).toContain('label={t("settings.commitTypeHelper.recordLabel")}');
+    expect(source).toContain('description={t("settings.commitTypeHelper.recordDescription")}');
+    const description = t("settings.commitTypeHelper.recordDescription");
     expect(description).toContain("never the patch or the message");
     expect(description).toContain("Nothing is uploaded");
   });

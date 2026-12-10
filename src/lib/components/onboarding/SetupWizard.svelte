@@ -16,6 +16,7 @@
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
   import { describeError } from "../../ui/copy/describeFailure";
+  import { t as tCatalog } from "../../ui/copy/catalog";
   import { LAYERS } from "../../ui/layers";
   import {
     cancelInstall,
@@ -435,8 +436,7 @@
                 </div>
               </div>
               <p class="text-meta text-textMuted mt-1 leading-relaxed">
-                Symbol-level SQLite code map for <strong>Code → Map</strong>, callers, blast radius, and affected tests.
-                Choose <strong>Analysis suite</strong> to also install <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> for Manvi.
+                {tCatalog("onboarding.devmap.summaryPrefix")} <strong>Code → Map</strong>{tCatalog("onboarding.devmap.summaryMiddle")} <strong>Analysis suite</strong> {tCatalog("onboarding.devmap.summaryInstallPrefix")} <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> {tCatalog("onboarding.devmap.summaryForPolicy")}
               </p>
             </div>
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">

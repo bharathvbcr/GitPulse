@@ -114,6 +114,7 @@
   import { currentRepoPath, repoStore, type DiffPayload } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord } from "../ui/platformCopy";
+  import { t } from "../ui/copy/catalog";
   import { tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
@@ -598,7 +599,7 @@
   </header>
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
   <details class="recovery-panel" data-testid="odb-proposal-panel">
-    <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
+    <summary>{t("conflicts.proposals.summary")}{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
     <div class="mt-2 flex flex-col gap-2">
       <div class="flex flex-wrap items-center gap-1.5">
         {#if proposalRefs.length > 0}
@@ -617,7 +618,7 @@
           class="gp-field min-w-56 flex-1 font-mono text-meta"
           data-testid="proposal-ref-input"
           bind:value={selectedProposalRef}
-          placeholder="refs/gitpulse/proposals/…"
+          placeholder={t("conflicts.proposals.refPlaceholder")}
         />
         <button
           type="button"
@@ -625,7 +626,7 @@
           data-size="sm"
           data-testid="proposal-refresh-btn"
           onclick={() => void refreshProposalRefs(true)}
-        >Refresh refs</button>
+        >{t("conflicts.proposals.refreshRefs")}</button>
         <button
           type="button"
           class="gp-btn"
@@ -634,7 +635,7 @@
           data-testid="proposal-load-btn"
           disabled={!selectedProposalRef.trim() || proposalLoading}
           onclick={() => void inspectProposal()}
-        >{proposalLoading ? "Loading…" : "Load proposal"}</button>
+        >{proposalLoading ? t("conflicts.proposals.loading") : t("conflicts.proposals.load")}</button>
       </div>
       {#if proposalError}
         <div class="source-notice" role="alert" data-testid="proposal-error">{proposalError}</div>
@@ -651,7 +652,7 @@
               <div class="flex flex-wrap items-center justify-between gap-1.5">
                 <span class="font-mono text-meta">{pfile.file_path}</span>
                 <div class="flex items-center gap-1 text-micro">
-                  <span>{pfile.proposed_marker_free ? "Marker-free" : "Contains markers"}</span>
+                  <span>{pfile.proposed_marker_free ? t("conflicts.proposals.markerFree") : t("conflicts.proposals.containsMarkers")}</span>
                   <button
                     type="button"
                     class="gp-btn"
@@ -659,7 +660,7 @@
                     data-testid="proposal-choice-accept"
                     aria-pressed={isAcceptProposal(choice)}
                     onclick={() => setProposalFileChoice(pfile.file_path, "AcceptProposal")}
-                  >Accept proposal</button>
+                  >{t("conflicts.proposals.accept")}</button>
                   <button
                     type="button"
                     class="gp-btn"
@@ -667,7 +668,7 @@
                     data-testid="proposal-choice-ours"
                     aria-pressed={sessionChoiceOf(choice) === "Ours"}
                     onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Ours" })}
-                  >Ours</button>
+                  >{t("conflicts.proposals.ours")}</button>
                   <button
                     type="button"
                     class="gp-btn"
@@ -675,7 +676,7 @@
                     data-testid="proposal-choice-theirs"
                     aria-pressed={sessionChoiceOf(choice) === "Theirs"}
                     onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Theirs" })}
-                  >Theirs</button>
+                  >{t("conflicts.proposals.theirs")}</button>
                 </div>
               </div>
               {#if pfile.proposed_text != null}
@@ -692,13 +693,13 @@
               data-testid="proposal-build-tree-btn"
               disabled={proposalBuilding || proposalSnapshot.files.length === 0}
               onclick={() => void buildProposalTree()}
-            >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+            >{proposalBuilding ? t("conflicts.proposals.buildingTree") : t("conflicts.proposals.buildTree")}</button>
           </div>
         </div>
       {/if}
       {#if resolvedProposalTree}
         <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
-          Resolved ODB tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+          {t("conflicts.proposals.resolvedTreePrefix")} <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
         </div>
       {/if}
     </div>

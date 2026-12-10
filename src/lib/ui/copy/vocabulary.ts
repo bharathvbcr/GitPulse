@@ -349,6 +349,36 @@ export const BANNED_UI_TERMS: readonly BannedTerm[] = [
     use: "Couldn't",
     note: 'The error voice is the contraction: "Couldn\'t read this file", "The log couldn\'t be read". Wire and protocol strings, text compared against Rust, comments and fixture data that mirrors a backend message keep their words; the lint reads user-string positions only, and a deliberate exception goes in the config allow list with a reason.',
   },
+  {
+    term: "Pure-ODB",
+    pattern: /\bpure-odb\b/i,
+    use: "Staged conflict proposals",
+    note: "Internal Git object-database jargon; use plain-language copy from src/lib/ui/copy/catalog.ts.",
+  },
+  {
+    term: "ODB",
+    pattern: /\bODB\b/,
+    use: "resolved tree",
+    note: "Case-sensitive acronym for Git's object database; keep out of user-visible copy.",
+  },
+  {
+    term: "Terminal PTY",
+    pattern: /\bterminal pty\b/i,
+    use: "Interactive terminal",
+    note: "Use plain-language launcher mode copy from src/lib/ui/copy/catalog.ts.",
+  },
+  {
+    term: "Lappi",
+    pattern: /\bLappi\b/,
+    use: "Commit type helper",
+    note: "Case-sensitive product codename; internal IPC/store identifiers remain lowercase lappi while UI copy uses plain language.",
+  },
+  {
+    term: "SQLite code map",
+    pattern: /\bsqlite code map\b/i,
+    use: "local code map",
+    note: "Avoid exposing the storage engine name in user-facing copy.",
+  },
 ];
 
 /**

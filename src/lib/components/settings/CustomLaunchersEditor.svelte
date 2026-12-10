@@ -9,6 +9,7 @@
     type CustomLauncherProfile,
   } from "../../settings/platformOps";
   import { formatError } from "../../ui/formatError";
+  import { t } from "../../ui/copy/catalog";
 
   let { active = false }: { active?: boolean } = $props();
 
@@ -109,10 +110,10 @@
     <div>
       <h4 class="gp-label flex items-center gap-1.5">
         <Terminal size={12} class="text-accent" />
-        <span>Custom CLI Launchers (<code class="font-mono">tools.json</code>)</span>
+        <span>{t("settings.customLaunchers.heading")} (<code class="font-mono">tools.json</code>)</span>
       </h4>
       <p class="text-micro text-textMuted">
-        Define BYO CLI tools (OpenCode, Gemini CLI, Goose, Cursor Agent, or ACP stdio servers).
+        {t("settings.customLaunchers.description")}
       </p>
     </div>
     <div class="flex items-center gap-1.5">
@@ -167,7 +168,7 @@
       {/each}
     </ul>
   {:else}
-    <p class="text-micro text-textMuted">No custom CLI launchers configured.</p>
+    <p class="text-micro text-textMuted">{t("settings.customLaunchers.empty")}</p>
   {/if}
 
   <form class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1" onsubmit={handleAddProfile}>
@@ -175,9 +176,9 @@
     <input type="text" class="gp-field" placeholder="Label (e.g. OpenCode)" bind:value={draftLabel} aria-label="Launcher label" data-testid="launcher-label-input" />
     <input type="text" class="gp-field" placeholder="Binary (e.g. opencode)" bind:value={draftBinary} aria-label="Launcher binary" data-testid="launcher-binary-input" />
     <input type="text" class="gp-field" placeholder="Args (space-separated)" bind:value={draftArgs} aria-label="Launcher args" />
-    <select class="gp-select" bind:value={draftMode} aria-label="Launcher mode">
-      <option value="terminal">Terminal PTY</option>
-      <option value="acp">ACP stdio JSON-RPC</option>
+    <select class="gp-select" bind:value={draftMode} aria-label={t("settings.customLaunchers.modeAriaLabel")}>
+      <option value="terminal">{t("settings.customLaunchers.mode.terminal")}</option>
+      <option value="acp">{t("settings.customLaunchers.mode.acp")}</option>
     </select>
     <div class="flex items-center gap-2">
       <input type="text" class="gp-field flex-1" placeholder="Ready regex (optional)" bind:value={draftReadyPattern} aria-label="Ready pattern" />

@@ -617,6 +617,20 @@ describe("SettingsModal Manvi cards in Agents", () => {
     expect(new Set(plateIds).size).toBe(plateIds.length);
   });
 
+  it("renders the Agents role orientation strip and footer catalog indicator from the typed catalog", () => {
+    const rendered = open();
+    const agents = panel(rendered, "agents");
+    expect(agents).toContain('data-testid="agents-role-orientation"');
+    expect(agents).toContain("Waylode");
+    expect(agents).toContain("Desktop Git client and workspace");
+    expect(agents).toContain("Mavi Chat");
+    expect(agents).toContain("Conversational agent threads");
+    expect(agents).toContain("Manvi Policy");
+    expect(agents).toContain("Local commit gates and system steward");
+    expect(rendered).toContain('data-testid="settings-catalog-indicator"');
+    expect(rendered).toContain("Copy catalog: English (US)");
+  });
+
   it("renders the External CLIs panel once, never again inside a Manvi card", () => {
     expect([...source.matchAll(/<ExternalToolsPanel\b/g)]).toHaveLength(1);
     expect(source).toContain('if (tool === "manvi") void harnessStore.reconnect()');

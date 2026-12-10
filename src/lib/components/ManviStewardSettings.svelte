@@ -3,12 +3,13 @@
    * Periodic Manvi system steward configuration (`src-tauri/src/harness/steward.rs`),
    * combining host-wide defaults with per-repository overrides in Settings -> Agents.
    */
-  import { RefreshCw, ShieldAlert, ShieldCheck, Gauge } from "@lucide/svelte";
+  import { RefreshCw, ShieldAlert, ShieldCheck, Gauge, Info } from "@lucide/svelte";
   import { explainError } from "../workbench/client";
   import { redactDiagnosticText } from "../diagnostics/diagnostics";
   import { manviFocusHint, manviSectionId } from "../ui/manviFocus";
   import { openManviFocus } from "../ui/openManviFocus";
   import { loadOnce } from "../settings/loadOnce";
+  import { t } from "../ui/copy/catalog";
   import BrandMark from "./BrandMark.svelte";
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
@@ -216,7 +217,14 @@
   <div class="flex items-center justify-between gap-2">
     <div class="flex items-center gap-2 min-w-0">
       <BrandMark mark="manvi" size={16} class="shrink-0" />
-      <h3 class="gp-label">Manvi system steward</h3>
+      <h3 class="gp-label">{t("settings.steward.heading")}</h3>
+      <span
+        class="text-textMuted inline-flex items-center shrink-0"
+        title={t("settings.steward.glossaryTooltip")}
+        aria-label={t("settings.steward.glossaryTooltip")}
+      >
+        <Info size={12} />
+      </span>
     </div>
     <button
       type="button"
@@ -225,19 +233,15 @@
       data-testid="manvi-steward-run-now"
       disabled={busy || runningCheck || view.running}
       onclick={() => void runCheckNow()}
-      title="Run one Manvi steward check immediately"
+      title={t("settings.steward.runCheckTitle")}
     >
       <RefreshCw size={12} class={runningCheck || view.running ? "animate-spin" : ""} />
-      <span>Run check</span>
+      <span>{t("settings.steward.runCheck")}</span>
     </button>
   </div>
 
   <p class="text-textMuted text-micro leading-snug">
-    Uses your configured Manvi model (cloud or local) every few minutes to watch memory pressure,
-    CPU load, thermal state and free disk space. When agent sessions ignore normal guards, the
-    steward messages active sessions. Slowing agents under critical load and reclaiming leftover
-    build caches when disk space is critical stay off until you switch them on below, and apply
-    only in trusted repositories.
+    {t("settings.steward.description")}
   </p>
 
   {#if view.manvi_state === "ready"}
@@ -245,7 +249,10 @@
       <ShieldCheck size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-0.5">
         <div class="font-medium">
-          Manvi active ({view.manvi_mode === "cloud" ? "cloud" : "local"} · {view.manvi_model})
+          {t("settings.steward.active", {
+            mode: view.manvi_mode === "cloud" ? "cloud" : "local",
+            model: view.manvi_model ?? "",
+          })}
         </div>
         {#if view.manvi_detail}
           <p class="text-textMuted text-micro break-all">{redactDiagnosticText(view.manvi_detail)}</p>
@@ -256,7 +263,7 @@
     <div class="gp-notice" data-tone="warn" data-testid="manvi-steward-model-rejected">
       <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-1">
-        <div class="font-medium">Anthropic rejected the API key</div>
+        <div class="font-medium">{t("settings.steward.rejectedTitle")}</div>
         <p class="text-textMuted text-micro leading-relaxed">{redactDiagnosticText(view.manvi_detail)}</p>
       </div>
     </div>
@@ -266,13 +273,13 @@
       <div class="min-w-0 flex-1 space-y-1">
         <div class="font-medium">
           {view.manvi_state === "unchecked"
-            ? "Manvi model not checked while steward is off"
-            : "Couldn't check Manvi model right now"}
+            ? t("settings.steward.uncheckedTitle")
+            : t("settings.steward.checkFailedTitle")}
         </div>
         <p class="text-textMuted text-micro leading-relaxed">
           {view.manvi_detail
             ? redactDiagnosticText(view.manvi_detail)
-            : "Couldn't query Manvi right now; press Run check once host load settles."}
+            : t("settings.steward.checkFailedFallback")}
         </p>
       </div>
     </div>
@@ -280,11 +287,11 @@
     <div class="gp-notice" data-tone="warn" data-testid="manvi-steward-model-unavailable">
       <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-1">
-        <div class="font-medium">Manvi unavailable</div>
+        <div class="font-medium">{t("settings.steward.unavailableTitle")}</div>
         <p class="text-textMuted text-micro leading-relaxed">
           {view.manvi_detail
             ? redactDiagnosticText(view.manvi_detail)
-            : "Install or update Manvi so the system steward can monitor this computer."}
+            : t("settings.steward.unavailableFallback")}
         </p>
       </div>
     </div>
@@ -292,11 +299,11 @@
     <div class="gp-notice" data-tone="warn" data-testid="manvi-steward-model-missing">
       <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-1.5">
-        <div class="font-medium">Manvi model not configured yet</div>
+        <div class="font-medium">{t("settings.steward.missingTitle")}</div>
         <p class="text-textMuted text-micro leading-relaxed">
           {view.manvi_detail
             ? redactDiagnosticText(view.manvi_detail)
-            : "Choose a cloud Claude model or a local model server for Manvi so the steward can monitor this computer."}
+            : t("settings.steward.missingFallback")}
         </p>
         <button
           type="button"
@@ -306,11 +313,18 @@
           title={manviFocusHint("model")}
           onclick={() => openManviFocus("model")}
         >
-          Choose Manvi model
+          {t("settings.steward.chooseModel")}
         </button>
       </div>
     </div>
   {/if}
+
+  <p
+    class="rounded-lg border border-edge bg-background/50 px-3 py-2 text-micro text-textMuted leading-relaxed"
+    data-testid="manvi-steward-glossary-note"
+  >
+    {t("settings.steward.glossaryNote")}
+  </p>
 
   {#if view.env_override}
     <p class="text-warn text-micro" data-testid="manvi-steward-env-override">

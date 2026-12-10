@@ -61,6 +61,26 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
     hit: ["The log could not be read", "Could not save", "COULD NOT RUN"],
     miss: ["The log couldn't be read", "Couldn't save", "could nothing", "discourse could notably"],
   },
+  "Pure-ODB": {
+    hit: ["Pure-ODB conflict proposals", "pure-odb mode"],
+    miss: ["Staged conflict proposals", "pure"],
+  },
+  ODB: {
+    hit: ["Build resolved ODB tree", "Resolved ODB tree"],
+    miss: ["Build resolved tree", "foobarodb", "odb_ref"],
+  },
+  "Terminal PTY": {
+    hit: ["Terminal PTY", "terminal pty mode"],
+    miss: ["Interactive terminal", "Terminal"],
+  },
+  Lappi: {
+    hit: ["Ask Lappi on ambiguous commit types", "Lappi"],
+    miss: ["Commit type helper", "lappiStore", "lappi"],
+  },
+  "SQLite code map": {
+    hit: ["Symbol-level SQLite code map", "Builds the SQLite code map"],
+    miss: ["Local symbol-level code map", "local code map"],
+  },
   please: { hit: ["Please wait", "Wait, please."], miss: ["pleasure", "displease"] },
   "exclamation mark": {
     hit: ["Done!", "Saved! ", 'Welcome!"', "Nice (really)! Yes"],
@@ -87,10 +107,15 @@ describe("BANNED_UI_TERMS contract", () => {
   it("is exactly the UI_RULES §3 banned line plus the glossary's never-say column", () => {
     expect(BANNED_UI_TERMS.map((banned) => banned.term).sort()).toEqual(
       [
+        "Lappi",
         "MANVI",
+        "ODB",
         "Options",
         "Oops",
         "Preferences",
+        "Pure-ODB",
+        "SQLite code map",
+        "Terminal PTY",
         "attempt",
         "code graph",
         "codeintel",

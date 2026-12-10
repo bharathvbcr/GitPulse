@@ -15,10 +15,12 @@
    * switch, because "on, nothing written" and "on, stopped at the cap" look
    * identical from the switch alone.
    */
+  import { Info } from "@lucide/svelte";
   import { explainError } from "../workbench/client";
   import SettingToggle from "./SettingToggle.svelte";
   import { lappi, refreshLappi, saveLappi, type LappiSettings } from "../stores/lappiStore";
   import { loadOnce } from "../settings/loadOnce";
+  import { t } from "../ui/copy/catalog";
 
   let { active = true }: { active?: boolean } = $props();
 
@@ -61,23 +63,32 @@
 </script>
 
 <div class="space-y-1 text-meta" data-testid="lappi-settings">
-  <h3 class="gp-label mb-1.5">Lappi</h3>
+  <div class="flex items-center gap-1.5 mb-1.5">
+    <h3 class="gp-label">{t("settings.commitTypeHelper.heading")}</h3>
+    <span
+      class="text-textMuted inline-flex items-center"
+      title={t("settings.commitTypeHelper.glossaryTooltip")}
+      aria-label={t("settings.commitTypeHelper.glossaryTooltip")}
+    >
+      <Info size={12} />
+    </span>
+  </div>
   <SettingToggle
-    label="Ask Lappi on ambiguous commit types"
-    description="Off by default. When the staged change has no clear type, the staged diff is sent to the local Lappi process on this computer, over a local socket. This is separate from AI commit-message generation, which has its own consent. Its answer can only pre-select the type in the draft you edit."
+    label={t("settings.commitTypeHelper.suggestLabel")}
+    description={t("settings.commitTypeHelper.suggestDescription")}
     checked={view.settings.ask_on_ambiguous_commit_type}
     disabled={busy || !view.transport_supported}
     onchange={(next) => void save({ ...view.settings, ask_on_ambiguous_commit_type: next })}
   />
   <SettingToggle
-    label="Record Lappi caller data (local only)"
-    description="Off by default. Keeps counts about ambiguous drafts and the type you committed — never the patch or the message — in Lappi's held-out folder on this computer. Nothing is uploaded."
+    label={t("settings.commitTypeHelper.recordLabel")}
+    description={t("settings.commitTypeHelper.recordDescription")}
     checked={view.settings.record_caller_data}
     disabled={busy || !view.transport_supported}
     onchange={(next) => void save({ ...view.settings, record_caller_data: next })}
   />
   {#if view.collect_forced_off}
-    <p class="text-textMuted" data-testid="lappi-collect-off">LAPPI_COLLECT=0 is set, so nothing is recorded.</p>
+    <p class="text-textMuted" data-testid="lappi-collect-off">{t("settings.commitTypeHelper.pausedByEnv")}</p>
   {/if}
   {#if view.store}
     <p class="text-textMuted" data-testid="lappi-store-status">
@@ -88,6 +99,6 @@
   {/if}
   {#if error}
     <p class="text-warn" role="alert">{error}</p>
-    <button type="button" class="gp-btn text-meta px-2 py-0.5" disabled={busy} onclick={() => loader.retry()}>Try again</button>
+    <button type="button" class="gp-btn text-meta px-2 py-0.5" disabled={busy} onclick={() => loader.retry()}>{t("settings.commitTypeHelper.tryAgain")}</button>
   {/if}
 </div>

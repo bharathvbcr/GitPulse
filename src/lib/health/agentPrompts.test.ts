@@ -70,7 +70,7 @@ describe("formatDependencyAgentPrompt", () => {
 
   it.each([null, "", "   \n\t "])("states a missing report (%j) as unmeasured, never as clean", (report) => {
     const prompt = formatDependencyAgentPrompt(report, "/repo");
-    expect(prompt).toContain("GitPulse Health did not attach a dependency report");
+    expect(prompt).toContain("Waylode Health did not attach a dependency report");
     expect(prompt).toMatch(/not evidence that the dependencies are clean/);
     expect(prompt).not.toMatch(/no vulnerabilities|all clear|all-clear/i);
     expectLaunchable(prompt);

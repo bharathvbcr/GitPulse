@@ -24,6 +24,7 @@ import { terminalSessionLimit } from "../terminal/sessionLimit";
 import { focusTerminalSession } from "../terminal/sessionFocus";
 import { isPermissionMode, type PermissionMode } from "../terminal/agentDefaults";
 import { repoStore } from "../stores/repoStore";
+import { t } from "../ui/copy/catalog";
 import { maviStore } from "./store.svelte";
 import { maviClient, type MaviModeId } from "./client";
 import type { ThreadRecord } from "./threads";
@@ -199,10 +200,10 @@ export function terminalConversation(
     hostedClaude.byTerminal(id),
 ): TerminalConversation | { reason: string } {
   const record = records.find((r) => r.key === tabKey);
-  if (!record) return { reason: "That terminal tab is gone." };
-  if (record.launcher !== "claude") return { reason: "Only a Claude Code tab's conversation can move to Mavi." };
+  if (!record) return { reason: t("agents.handoff.tabGone") };
+  if (record.launcher !== "claude") return { reason: t("agents.handoff.claudeOnly") };
   const hosted = record.sessionId ? byTerminal(record.sessionId) : undefined;
-  if (!hosted) return { reason: "GitPulse cannot tell which Claude Code conversation this tab is running." };
+  if (!hosted) return { reason: t("agents.handoff.unknownConversation") };
   const sub = hosted.startDir?.trim();
   const cwd = !sub || sub === "." ? hosted.repoPath : sub.startsWith("/") || /^[A-Za-z]:[\\/]/.test(sub) ? sub : `${hosted.repoPath}/${sub}`;
   return {
@@ -210,7 +211,7 @@ export function terminalConversation(
     conversationId: hosted.sessionId.toLowerCase(),
     cwd,
     mode: hosted.mode,
-    title: record.title?.trim() || "Continued from a terminal",
+    title: record.title?.trim() || t("agents.handoff.continuedTitle"),
   };
 }
 

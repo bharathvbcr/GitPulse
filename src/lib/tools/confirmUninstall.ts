@@ -1,4 +1,5 @@
 import { askConfirm } from "../stores/modalStore";
+import { t } from "../ui/copy/catalog";
 import { uninstallExternalTool, type ExternalTool } from "./externalTools";
 
 export interface UninstallDeps {
@@ -7,7 +8,7 @@ export interface UninstallDeps {
 }
 
 /**
- * Asks, in the app's own dialog, before removing a GitPulse-owned CLI.
+ * Asks, in the app's own dialog, before removing a Waylode-owned CLI.
  *
  * `window.confirm` returns null under WKWebView (see `modalStore`), so the
  * previous `!window.confirm(...)` guard read every click as a "no" and the
@@ -18,9 +19,9 @@ export async function confirmAndUninstall(
   deps: UninstallDeps = { askConfirm, uninstallExternalTool },
 ): Promise<boolean> {
   const confirmed = await deps.askConfirm({
-    title: `Remove ${tool}?`,
-    message: `Removes the GitPulse-owned ${tool} binary if it lives in the app bin directory. A cargo or go install on PATH is left on disk.`,
-    confirmLabel: "Remove",
+    title: t("tools.confirmUninstall.title", { tool }),
+    message: t("tools.confirmUninstall.message", { tool }),
+    confirmLabel: t("tools.confirmUninstall.confirmLabel"),
     destructive: true,
   });
   if (!confirmed) return false;
