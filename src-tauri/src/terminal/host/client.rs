@@ -2765,15 +2765,15 @@ pub(crate) fn registry_holds(state: &crate::terminal::TerminalSessions, key: &st
     state.host.holds_session(key)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gui-test"))]
 #[path = "client_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gui-test"))]
 #[path = "client_adversarial_tests.rs"]
 mod adversarial;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gui-test"))]
 #[path = "client_reconnect_tests.rs"]
 mod reconnect_tests;
 

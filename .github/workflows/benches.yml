@@ -111,7 +111,7 @@ jobs:
           failed=0
           for bench in $BENCHES; do
             echo "::group::cargo bench --bench $bench"
-            cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
+            cargo bench --manifest-path src-tauri/Cargo.toml --locked --features gui-test --bench "$bench" -- --smoke || failed=1
             echo "::endgroup::"
           done
           exit "$failed"

@@ -179,7 +179,7 @@ jobs:
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == "Linux" ]]; then
-            xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --test-threads=8
+            xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --no-fail-fast -- --test-threads=8
           else
-            cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --test-threads=8
+            cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --no-fail-fast -- --test-threads=8
           fi

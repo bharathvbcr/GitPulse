@@ -48,6 +48,8 @@ describe("check-windows-cross", () => {
       "--manifest-path",
       path.join("/repo", "src-tauri", "Cargo.toml"),
       "--locked",
+      "--features",
+      "gui-test",
       "--target",
       WINDOWS_TARGETS.x64,
       "--target-dir",

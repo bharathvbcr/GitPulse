@@ -8550,7 +8550,7 @@ pub(crate) fn validate_manvi_paths(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gui-test"))]
 mod tests {
     use super::*;
     use crate::procguard::LockedSpawn;

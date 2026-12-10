@@ -28,23 +28,29 @@ const GUI_CRATES = [
   "wry",
 ];
 
+/** Crates that exist only for opt-in desktop tests (`gui-test`). */
+const GUI_TEST_CRATES = ["tao", "gtk"];
+
+/** Desktop crates forbidden from any `[dev-dependencies]` or target-scoped `dev-dependencies` table. */
+const FORBIDDEN_DEV_GUI_CRATES = ["tauri", "tao", "wry", "gtk", "webkit2gtk"];
+
 /** The text of one `[table]`, comments dropped, up to the next table header. */
-function table(name: string): string {
+function table(name: string, manifest = cargo): string {
   const header = `[${name}]`;
-  const start = cargo.split("\n").findIndex((line) => line.trim() === header);
+  const start = manifest.split("\n").findIndex((line) => line.trim() === header);
   if (start < 0) return "";
   const body: string[] = [];
-  for (const line of cargo.split("\n").slice(start + 1)) {
+  for (const line of manifest.split("\n").slice(start + 1)) {
     if (/^\s*\[/.test(line)) break;
     if (!line.trim().startsWith("#")) body.push(line);
   }
   return body.join("\n");
 }
 
-/** Every dependency entry for `crate`, across all `dependencies` tables except dev. */
-function dependencyEntries(crate: string): string[] {
+/** Every dependency entry for `crate`, across all `dependencies` / `build-dependencies` tables (excluding `dev-dependencies`). */
+function dependencyEntries(crate: string, manifest = cargo): string[] {
   const out: string[] = [];
-  const lines = cargo.split("\n");
+  const lines = manifest.split("\n");
   let section = "";
   for (let i = 0; i < lines.length; i += 1) {
     const header = /^\s*\[(.+)\]\s*$/.exec(lines[i]);
@@ -68,36 +74,102 @@ function dependencyEntries(crate: string): string[] {
   return out;
 }
 
+/** Forbidden GUI crates found in `[dev-dependencies]` or any `[target.*.dev-dependencies]` table. */
+export function devDependencyGuiCrates(manifest: string, forbidden: readonly string[] = FORBIDDEN_DEV_GUI_CRATES): string[] {
+  const found: string[] = [];
+  const lines = manifest.split("\n");
+  let section = "";
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line.startsWith("#")) continue;
+    const header = /^\[(.+)\]$/.exec(line);
+    if (header) {
+      section = header[1];
+      continue;
+    }
+    if (!/(^|\.)dev-dependencies$/.test(section)) continue;
+    for (const crate of forbidden) {
+      if (new RegExp(`^${crate.replace(/-/g, "[-]")}\\s*=`).test(line)) {
+        found.push(`[${section}] ${crate}`);
+      }
+    }
+  }
+  return found;
+}
+
 describe("the gui feature owns every GUI-only crate", () => {
   const features = table("features");
+  const guiList = /^\s*gui\s*=\s*\[([^\]]*)\]/ms.exec(features)?.[1] ?? "";
+  const guiTestList = /^\s*gui-test\s*=\s*\[([^\]]*)\]/ms.exec(features)?.[1] ?? "";
 
-  it("is on by default, so the app builds unchanged", () => {
+  it("is on by default, and default never enables gui-test", () => {
     expect(features).toMatch(/^\s*default\s*=\s*\[[^\]]*"gui"/m);
+    const defaultList = /^\s*default\s*=\s*\[([^\]]*)\]/ms.exec(features)?.[1] ?? "";
+    expect(defaultList).not.toContain('"gui-test"');
+  });
+
+  it("exposes gui-test as an opt-in feature enabling gui, tauri/test, tao, wry, and gtk", () => {
+    for (const item of ['"gui"', '"tauri/test"', '"dep:tao"', '"dep:wry"', '"dep:gtk"']) {
+      expect(guiTestList, `gui-test must include ${item}`).toContain(item);
+    }
   });
 
   for (const crate of GUI_CRATES) {
-    it(`${crate} is optional and listed only under gui`, () => {
+    it(`${crate} is optional and listed only under desktop features`, () => {
       const entries = dependencyEntries(crate);
       expect(entries.length, `${crate} must be declared`).toBeGreaterThan(0);
       for (const entry of entries) {
         expect(entry, `${crate} must be optional`).toMatch(/optional\s*=\s*true/);
       }
-      const gui = /^\s*gui\s*=\s*\[([^\]]*)\]/ms.exec(features)?.[1] ?? "";
-      expect(gui, `${crate} must be enabled by the gui feature`).toContain(`"dep:${crate}"`);
-      // No other feature may switch it on: that would resurrect it headless.
-      const others = features.replace(/^\s*gui\s*=\s*\[[^\]]*\]/ms, "");
+      expect(guiList, `${crate} must be enabled by the gui feature`).toContain(`"dep:${crate}"`);
+      // No feature outside gui / gui-test may switch it on: that would resurrect it headless.
+      const others = features
+        .replace(/^\s*gui\s*=\s*\[[^\]]*\]/ms, "")
+        .replace(/^\s*gui-test\s*=\s*\[[^\]]*\]/ms, "");
       expect(others).not.toContain(`dep:${crate}`);
     });
   }
 
-  it("keeps the GUI binary, and every test that links tauri, behind gui", () => {
-    const bin = /\[\[bin\]\]\s*name = "waylode"\s*path = "src\/main\.rs"([\s\S]*?)(?=\n\[|$)/.exec(cargo)?.[1] ?? "";
-    expect(bin).toMatch(/required-features\s*=\s*\["gui"\]/);
+  for (const crate of GUI_TEST_CRATES) {
+    it(`${crate} is optional and enabled only by gui-test`, () => {
+      const entries = dependencyEntries(crate);
+      expect(entries.length, `${crate} must be declared`).toBeGreaterThan(0);
+      for (const entry of entries) {
+        expect(entry, `${crate} must be optional`).toMatch(/optional\s*=\s*true/);
+      }
+      expect(guiTestList, `${crate} must be enabled by gui-test`).toContain(`"dep:${crate}"`);
+      expect(guiList, `${crate} must not be enabled by production gui`).not.toContain(`"dep:${crate}"`);
+      const others = features.replace(/^\s*gui-test\s*=\s*\[[^\]]*\]/ms, "");
+      expect(others).not.toContain(`dep:${crate}`);
+    });
+  }
+
+  it("forbids desktop crates in [dev-dependencies] and target-scoped dev-dependencies", () => {
+    expect(devDependencyGuiCrates(cargo)).toEqual([]);
+    // Self-test: prove a desktop crate added to either table fails the contract.
+    for (const crate of FORBIDDEN_DEV_GUI_CRATES) {
+      expect(
+        devDependencyGuiCrates(`[dev-dependencies]\n${crate} = "1"\n`),
+        `must catch ${crate} in [dev-dependencies]`,
+      ).toEqual([`[dev-dependencies] ${crate}`]);
+      expect(
+        devDependencyGuiCrates(`[target.'cfg(target_os = "linux")'.dev-dependencies]\n${crate} = "1"\n`),
+        `must catch ${crate} in target-scoped dev-dependencies`,
+      ).toEqual([`[target.'cfg(target_os = "linux")'.dev-dependencies] ${crate}`]);
+    }
   });
 
-  it("gates every integration test and bench that names Tauri or a gui-only module", () => {
+  it("keeps the GUI binary, webview_regressions example, and every desktop test behind gui / gui-test", () => {
+    const bin = /\[\[bin\]\]\s*name = "waylode"\s*path = "src\/main\.rs"([\s\S]*?)(?=\n\[|$)/.exec(cargo)?.[1] ?? "";
+    expect(bin).toMatch(/required-features\s*=\s*\["gui"\]/);
+    const example =
+      /\[\[example\]\]\s*name = "webview_regressions"\s*path = "examples\/webview_regressions\.rs"([\s\S]*?)(?=\n\[|$)/.exec(cargo)?.[1] ?? "";
+    expect(example).toMatch(/required-features\s*=\s*\["gui-test"\]/);
+  });
+
+  it("gates every integration test and bench that names Tauri, GTK, TAO, WRY, or a gui-only module", () => {
     const guiOnly =
-      /(^|[^"\w])(tauri::|use tauri|tauri_plugin|waylode_lib::(commands|mavi|native_rendering|host_platform|desktop|context|run\b))|quiet_app/;
+      /(^|[^"\w])(tauri::|use tauri|tauri_plugin|gtk::|use gtk|tao::|use tao|wry::|use wry|waylode_lib::(commands|mavi|native_rendering|host_platform|desktop|context|run\b))|quiet_app/;
     const missing: string[] = [];
     for (const [dir, kind] of [
       ["tests", "test"],
@@ -108,7 +180,7 @@ describe("the gui feature owns every GUI-only crate", () => {
         if (!guiOnly.test(readFileSync(path.join(base, file), "utf8"))) continue;
         const name = file.replace(/\.rs$/, "");
         const block = new RegExp(`\\[\\[${kind}\\]\\]\\s*name = "${name}"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1] ?? "";
-        if (!/required-features\s*=\s*\["gui"\]/.test(block)) missing.push(`${dir}/${file}`);
+        if (!/required-features\s*=\s*\["gui(?:-test)?"\]/.test(block)) missing.push(`${dir}/${file}`);
       }
     }
     expect(missing).toEqual([]);
@@ -228,10 +300,16 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     expect(runs, "no ci.yml step combines --no-default-features with --test trust_cli_process").toBe(true);
   });
 
-  it("the Linux-only Headless Tests step runs a script that requires a headless test to have executed", () => {
+  it("runs Headless Build Check and Headless Tests in a dedicated GTK-free Linux CI job", () => {
     const script = readFileSync(path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"), "utf8");
     expect(script).toContain("--no-default-features");
     expect(script).toContain("headless_build::");
-    expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os == 'Linux' \}\}\s+run: bun run check:headless-tests/);
+    const headlessJob = /\n  rust-headless:\n([\s\S]*?)(?=\n  [a-z][a-z-]*:\n|$)/.exec(ci)?.[1] ?? "";
+    expect(headlessJob, "ci.yml must define a dedicated rust-headless job").not.toBe("");
+    expect(headlessJob).toContain("runs-on: ubuntu-latest");
+    expect(headlessJob).not.toContain("libgtk-3-dev");
+    expect(headlessJob).not.toContain("libwebkit2gtk-4.1-dev");
+    expect(headlessJob).toMatch(/name: Headless Build Check\s+if: \$\{\{ !cancelled\(\) \}\}\s+run: bun run check:headless/);
+    expect(headlessJob).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) \}\}\s+run: bun run check:headless-tests/);
   });
 });

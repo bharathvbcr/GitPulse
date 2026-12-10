@@ -973,6 +973,7 @@ mod tests {
             .contains("gitpulse.plist"));
     }
 
+    #[cfg(feature = "gui-test")]
     #[test]
     fn snapshot_serializes_with_expected_wire_spellings() {
         let app = tauri::test::mock_builder()

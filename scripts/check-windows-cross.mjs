@@ -250,6 +250,8 @@ export function buildXwinArgs(opts, repoRoot = REPO_ROOT) {
     "--manifest-path",
     manifest,
     "--locked",
+    "--features",
+    "gui-test",
     "--target",
     target,
     "--target-dir",

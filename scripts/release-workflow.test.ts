@@ -161,7 +161,7 @@ describe("release workflow contracts", () => {
     expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
     expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
     expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
-    expect(tests).toContain("cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1");
+    expect(tests).toContain("cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --no-fail-fast -- --nocapture --test-threads=1");
     // The version and changelog gates are all of preflight, the job every other
     // job needs: a wrong version stops the run before a build or a test starts.
     const preflight = job("preflight");

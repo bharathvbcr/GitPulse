@@ -585,7 +585,7 @@ fn message(error: WorkbenchError) -> String {
     format!("{}: {}", error.code, error.message)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "gui-test"))]
 mod tests {
     use super::{parse, spawn, start, Launch, Source};
     use crate::engine::git_cli::git_global;

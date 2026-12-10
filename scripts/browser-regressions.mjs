@@ -242,7 +242,7 @@ async function ensureNativeRunner(rebuild = false) {
   await new Promise((resolve, reject) => {
     const child = spawn(
       "cargo",
-      ["build", "--manifest-path", "src-tauri/Cargo.toml", "--locked", "--example", "webview_regressions"],
+      ["build", "--manifest-path", "src-tauri/Cargo.toml", "--locked", "--features", "gui-test", "--example", "webview_regressions"],
       { cwd: REPO_ROOT, stdio: "inherit" },
     );
     child.once("error", reject);

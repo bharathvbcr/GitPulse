@@ -27,6 +27,17 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Opt-in desktop test support (`tauri::test::MockRuntime`, `tao`, `wry`, and
+# Linux `gtk`). Kept out of `default` and `[dev-dependencies]` so headless
+# builds and tests (`--no-default-features`) resolve zero desktop crates and
+# release desktop builds ship zero test-only crates.
+gui-test = [
+    "gui",
+    "tauri/test",
+    "dep:tao",
+    "dep:wry",
+    "dep:gtk",
+]
 
 [lib]
 name = "waylode_lib"
@@ -96,6 +107,17 @@ path = "src/bin/waylode-ptyd.rs"
 # Based on the pinned Tauri revision below, locally ported to GTK3 0.19 /
 # GLib 0.22. Upstream provenance and local changes: framework/PATCHES.json.
 tauri = { path = "framework/tauri", features = ["macos-private-api", "tray-icon"], optional = true }
+# Native-engine regression runner (`examples/webview_regressions.rs`) and
+# desktop runtime tests drive the exact same vendored `framework/tao` and
+# `framework/wry` crates Tauri links (via `[patch.crates-io]` below). Kept
+# optional so `--no-default-features` resolves zero desktop crates, and `tao`
+# is enabled only by `gui-test` so production desktop builds ship no test-only
+# direct edge.
+tao = { version = "0.38.0", default-features = false, features = ["rwh_06"], optional = true }
+# The macOS browser pane builds its webview with wry directly, not through
+# Tauri, so the page gets no IPC bridge (see src/browser/mod.rs), and desktop
+# runtime/regression tests use it cross-platform behind `gui-test`.
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"], optional = true }
 tauri-plugin-opener = { version = "2.7.2", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -316,11 +338,11 @@ objc2-user-notifications = { version = "0.3.2", default-features = false, featur
     "UNNotificationTrigger",
     "UNUserNotificationCenter",
 ] }
-# The browser pane builds its webview with wry directly, not through Tauri, so
-# the page gets no IPC bridge (see src/browser/mod.rs). The same vendored crate
-# Tauri's runtime uses ([patch.crates-io] below), with the same features, so
-# nothing extra is compiled. Owner-approved 2026-11-09 for M0.
-wry = { version = "0.58.2", default-features = false, features = ["os-webview"], optional = true }
+# Exercise the same GTK/GLib instance used by Tauri on its real main thread
+# (enabled only by the opt-in `gui-test` feature, never by default/release or
+# headless builds).
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.19", optional = true }
 
 [build-dependencies]
 tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31", features = [], optional = true }
@@ -331,26 +353,15 @@ tempfile = "3.27"
 # features are off: `fork` and `timeout` add rusty-fork and a second tempfile
 # path that these pure, in-process parser properties never need.
 proptest = { version = "1.11", default-features = false, features = ["std"] }
-# Tauri's own headless test runtime (MockRuntime). Not a new third-party
-# dependency — it enables a feature of the tauri crate already in
-# [dependencies] — and it is what lets tests drive commands through the real
-# IPC bridge instead of calling the functions directly.
-tauri = { path = "framework/tauri", features = ["test"] }
-# Native-engine regression runner (`examples/webview_regressions.rs`) and
-# Windows runtime smoke test (`tests/windows_runtime.rs`) drive the exact same
-# vendored `framework/tao` and `framework/wry` crates Tauri links (via
-# `[patch.crates-io]` below), adding zero packages to the dependency graph.
-tao = { version = "0.38.0", default-features = false, features = ["rwh_06"] }
-wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
 
-# Exercise the same GTK/GLib instance used by Tauri on its real main thread.
+# Channel used by `tests/gtk_dispatch.rs` (pure Rust, no GTK dependency).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-gtk = "0.19"
 async-channel = "2.5"
 
 [[example]]
 name = "webview_regressions"
 path = "examples/webview_regressions.rs"
+required-features = ["gui-test"]
 
 [[example]]
 name = "e2e_seed_trust"
@@ -362,41 +373,45 @@ path = "examples/e2e_seed_trust.rs"
 # which IS the main thread — so the menu builder is reachable from a test.
 [[test]]
 name = "native_menu_main_thread"
-required-features = ["gui"]
+required-features = ["gui-test"]
 harness = false
 
 [[test]]
 name = "native_status_material"
-required-features = ["gui"]
+required-features = ["gui-test"]
 harness = false
 
 # The browser pane's webview is built on AppKit's main thread, which a libtest
 # harness never runs a case on.
 [[test]]
 name = "browser_pane_isolation"
-required-features = ["gui"]
+required-features = ["gui-test"]
 harness = false
 
 [[test]]
+name = "gtk_dispatch"
+required-features = ["gui-test"]
+
+[[test]]
 name = "gtk_runtime"
-required-features = ["gui"]
+required-features = ["gui-test"]
 harness = false
 
 [[test]]
 name = "windows_runtime"
-required-features = ["gui"]
+required-features = ["gui-test"]
 harness = false
 
 [[test]]
 name = "native_event_unwind"
-required-features = ["gui"]
+required-features = ["gui-test"]
 harness = false
 
 # Each scenario re-executes this binary on its own main thread: an approved
 # AppKit `terminate:` ends the process, so one process cannot run two.
 [[test]]
 name = "native_quit_guard"
-required-features = ["gui"]
+required-features = ["gui-test"]
 harness = false
 
 # Wall-clock measurement, not a pass/fail gate. `test = false` keeps it out of
@@ -464,13 +479,13 @@ test = false
 
 [[bench]]
 name = "terminal_pty"
-required-features = ["gui"]
+required-features = ["gui-test"]
 harness = false
 test = false
 
 [[bench]]
 name = "idle_wakeups"
-required-features = ["gui"]
+required-features = ["gui-test"]
 harness = false
 test = false
 
@@ -597,84 +612,85 @@ name = "worktree_create"
 harness = false
 test = false
 
-# Linked against the Tauri shell (`gui`): skipped by `--no-default-features`.
+# Linked against the Tauri shell (`gui-test`): skipped by `--no-default-features`
+# and default production builds unless `--features gui-test` is passed.
 [[test]]
 name = "adv_m3_pty_stress"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "desktop_integration"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "desktop_menu_integration"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "graph_ref_scope"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "hook_gate_app"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "hook_gate_bench"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "host_load_sampler_scope"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "ipc_bridge_integration"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "real_repo_smoke"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "repository_trust"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "session_brief_bench"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "shell_gate_stress"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "terminal_hardening"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "terminal_host"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "terminal_incident"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "terminal_ipc_latency"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "terminal_output_emits"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "terminal_pty_stress"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "terminal_session_lifecycle"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
 [[test]]
 name = "terminal_session_survival"
-required-features = ["gui"]
+required-features = ["gui-test"]
 
