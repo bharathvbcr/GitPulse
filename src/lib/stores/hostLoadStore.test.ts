@@ -6,9 +6,19 @@ import { toastStore } from "./toastStore";
 import { diagnostics } from "../diagnostics/diagnostics";
 import {
   admitAnyway,
+  admitQueuedLaunch,
+  cancelQueuedLaunch,
   DEFAULT_IDLE,
   DEFAULT_LEASES,
   DEFAULT_THRESHOLDS,
+  effectiveLaunchPolicy,
+  enqueueLaunch,
+  handleLaunchAdmittedEvent,
+  HOST_PRESSURE_QUEUED,
+  parseQueuedLaunchError,
+  queuedLaunches,
+  queuedTicketForTask,
+  registerQueuedTaskHandoff,
   thresholdsAreDefault,
   ensureHostLoadSettings,
   hostLoadSettings,
@@ -909,6 +919,88 @@ describe("hostLoadStore", () => {
       // The waits start again from the first one: several reads in twelve seconds,
       // where the leveled-off cadence would allow at most one in a minute.
       expect(reads.length - leveled, "retries resumed after the change").toBeGreaterThanOrEqual(3);
+    });
+  });
+
+  describe("FIFO launch queue", () => {
+    it("parses serialized queued launch tickets with or without the error code prefix", () => {
+      const payload = JSON.stringify({
+        ticket_id: "lq-7",
+        repo_path: "/work/repo",
+        site: "checkout_probe",
+        label: "Refactor auth",
+        task_id: "task-7",
+        enqueued_wall_ms: 1_760_000_000_000,
+        status: "queued",
+        position: 1,
+        queue_length: 3,
+      });
+      expect(parseQueuedLaunchError(payload)?.ticket_id).toBe("lq-7");
+      expect(parseQueuedLaunchError(`${HOST_PRESSURE_QUEUED}:${payload}`)?.position).toBe(1);
+      expect(parseQueuedLaunchError("plain refusal message")).toBeNull();
+    });
+
+    it("resolves effectiveLaunchPolicy and syncs govern_launches when launch_policy changes", async () => {
+      expect(effectiveLaunchPolicy({ govern_launches: true })).toBe("refuse");
+      expect(effectiveLaunchPolicy({ govern_launches: false })).toBe("off");
+      expect(effectiveLaunchPolicy({ govern_launches: true, launch_policy: "queue" })).toBe("queue");
+
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) =>
+        cmd === "cmd_host_load_settings_save" ? (args as { settings: unknown }).settings : status(),
+      );
+      const savedQueue = await updateHostLoadSettings({ launch_policy: "queue" });
+      expect(savedQueue.launch_policy).toBe("queue");
+      expect(savedQueue.govern_launches).toBe(true);
+
+      const savedOff = await updateHostLoadSettings({ launch_policy: "off" });
+      expect(savedOff.launch_policy).toBe("off");
+      expect(savedOff.govern_launches).toBe(false);
+    });
+
+    it("invokes enqueue, cancel, and admit IPC commands and runs deferred handoffs on admission", async () => {
+      const ticket = {
+        ticket_id: "lq-9",
+        repo_path: "/work/gitpulse",
+        site: "checkout_probe" as const,
+        label: "Fix queue",
+        task_id: "task-9",
+        enqueued_wall_ms: 1_760_000_000_000,
+        status: "queued" as const,
+        position: 1,
+        queue_length: 1,
+      };
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "cmd_host_load_enqueue_launch") return ticket;
+        if (cmd === "cmd_host_load_cancel_queued_launch") return { ...ticket, status: "cancelled", position: 0, queue_length: 0 };
+        if (cmd === "cmd_host_load_admit_queued_launch") return { ...ticket, status: "admitted", position: 0, queue_length: 0 };
+        return status();
+      });
+
+      const enqueued = await enqueueLaunch({ site: "checkout_probe", repoPath: "/work/gitpulse", label: "Fix queue", taskId: "task-9" });
+      expect(enqueued.ticket_id).toBe("lq-9");
+      expect(invoke).toHaveBeenCalledWith("cmd_host_load_enqueue_launch", {
+        site: "checkout_probe",
+        repoPath: "/work/gitpulse",
+        label: "Fix queue",
+        taskId: "task-9",
+      });
+
+      const run = vi.fn(async () => undefined);
+      registerQueuedTaskHandoff(ticket, run);
+      expect(queuedTicketForTask("task-9")?.ticket_id).toBe("lq-9");
+      expect(get(queuedLaunches).map((t) => t.ticket_id)).toEqual(["lq-9"]);
+
+      handleLaunchAdmittedEvent({ ...ticket, status: "admitted", position: 0, queue_length: 0 });
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+      expect(queuedTicketForTask("task-9")).toBeNull();
+
+      registerQueuedTaskHandoff(ticket, run);
+      await cancelQueuedLaunch("lq-9");
+      expect(invoke).toHaveBeenCalledWith("cmd_host_load_cancel_queued_launch", { ticketId: "lq-9" });
+      expect(queuedTicketForTask("task-9")).toBeNull();
+
+      await admitQueuedLaunch("lq-9");
+      expect(invoke).toHaveBeenCalledWith("cmd_host_load_admit_queued_launch", { ticketId: "lq-9" });
     });
   });
 });

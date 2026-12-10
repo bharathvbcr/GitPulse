@@ -34,6 +34,8 @@ export function hostLoadStatusFixture(): HostLoadStatus {
       notice: false,
       largest_foreign: null,
       override_remaining_s: null,
+      launch_policy: "refuse",
+      launch_queue: [],
     },
     profile: {
       tier: "roomy",
@@ -119,6 +121,7 @@ export function hostLoadSettingsFixture(): HostLoadSettings {
   return {
     enabled: true,
     govern_launches: true,
+    launch_policy: "refuse",
     hook_mode: "enforce",
     leases: { mode: "on", slots: 4, wait_max_s: 1800, wait_hard_s: 14400, incremental_off: false },
     idle: { idle_after_s: 900, park_after_s: 3600 },

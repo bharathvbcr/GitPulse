@@ -467,3 +467,85 @@ describe("execLatencyLine", () => {
     }
   });
 });
+
+describe("FIFO launch queue wording", () => {
+  it("reports queued launches in admissionLine while under pressure and while draining", () => {
+    const baseVerdict: GovernorReport["verdict"] = {
+      admit: false,
+      shed: { background: true, reactive: true, cause: "memory_pressure" },
+      reason: "pressure",
+      tier: "severe",
+      binding: "memory_pressure",
+      sensor: "fresh",
+      age_ms: 400,
+      message: "memory pressure critical (kernel level 4)",
+      warnings: [],
+    };
+    const queued: GovernorReport = {
+      verdict: baseVerdict,
+      refusing_for_s: 42,
+      notice: false,
+      largest_foreign: null,
+      override_remaining_s: null,
+      launch_policy: "queue",
+      launch_queue: [
+        {
+          ticket_id: "lq-1",
+          repo_path: "/work/gitpulse",
+          site: "checkout_probe",
+          label: "Fix auth",
+          task_id: "task-1",
+          enqueued_wall_ms: 1_760_000_000_000,
+          status: "queued",
+          position: 1,
+          queue_length: 2,
+        },
+        {
+          ticket_id: "lq-2",
+          repo_path: "/work/gitpulse",
+          site: "checkout_probe",
+          label: "Add tests",
+          task_id: "task-2",
+          enqueued_wall_ms: 1_760_000_010_000,
+          status: "queued",
+          position: 2,
+          queue_length: 2,
+        },
+      ],
+    };
+    expect(admissionLine(queued)).toContain("Agent launches are queued");
+    expect(admissionLine(queued)).toContain("2 waiting in FIFO order");
+
+    const draining: GovernorReport = {
+      ...queued,
+      verdict: { ...baseVerdict, admit: true, reason: "healthy", tier: "clear", binding: null },
+    };
+    expect(admissionLine(draining)).toContain("draining 2 queued launches");
+  });
+
+  it("shows queued launch count in statusChip under Queue policy", () => {
+    const chip = statusChip({
+      state: "fresh",
+      pressure: "critical",
+      level: "critical",
+      age_ms: 500,
+      enabled: true,
+      compressor_thrash: false,
+      role: "writer",
+      governor: {
+        admit: false,
+        shed_background: true,
+        shed_reactive: true,
+        binding: "memory_pressure",
+        refusing_for_s: 30,
+        notice: false,
+        overridden: false,
+        largest_foreign: null,
+        launch_policy: "queue",
+        queued_launches: 3,
+      },
+    });
+    expect(chip?.text).toContain("3 queued");
+    expect(chip?.tone).toBe("danger");
+  });
+});

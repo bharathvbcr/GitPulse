@@ -345,6 +345,36 @@ describe("HostLoadSection refresh while a read is slow", () => {
     expect(source).toContain("stopRefresh?.();");
   });
 
+  it("renders Launch policy controls and Launches waiting for admission table when tickets are queued", async () => {
+    const queued = hostLoadStatusFixture();
+    queued.governor.verdict.admit = false;
+    queued.governor.launch_policy = "queue";
+    queued.governor.launch_queue = [
+      {
+        ticket_id: "lq-42",
+        repo_path: "/work/gitpulse",
+        site: "checkout_probe",
+        label: "Refactor auth",
+        task_id: "task-42",
+        enqueued_wall_ms: Date.now() - 42_000,
+        status: "queued",
+        position: 1,
+        queue_length: 1,
+      },
+    ];
+    vi.mocked(invoke).mockResolvedValueOnce(queued);
+    await refreshHostLoad();
+    const { body } = render(HostLoadSection);
+    expect(body).toContain('data-testid="host-load-governor-policy"');
+    expect(body).toContain("Launch policy");
+    expect(body).toContain('data-testid="host-load-launch-queue"');
+    expect(body).toContain("Launches waiting for admission");
+    expect(body).toContain("Refactor auth");
+    expect(body).toContain("/work/gitpulse");
+    expect(body).toContain('data-testid="host-load-queued-cancel"');
+    expect(body).toContain('data-testid="host-load-queued-admit"');
+  });
+
   it("issues one invoke for overlapping ticks, keeps the previous snapshot on screen, and reads again once it settles", async () => {
     vi.useFakeTimers();
     const first = hostLoadStatusFixture();

@@ -19,14 +19,25 @@
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
   import BrandMark from "../BrandMark.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
+  import SettingSegment from "../SettingSegment.svelte";
   import HealthTable from "./HealthTable.svelte";
   import HostLoadLeases from "./HostLoadLeases.svelte";
   import {
     admitAnyway,
+    admitQueuedLaunch,
+    cancelQueuedLaunch,
+    DEFAULT_HOST_LOAD_SETTINGS,
+    effectiveLaunchPolicy,
+    ensureHostLoadSettings,
+    hostLoadSettings,
     hostLoadStatus,
+    queuedLaunches,
     refreshHostLoad,
     terminateOrphan,
+    updateHostLoadSettings,
+    type LaunchPolicy,
     type Orphan,
+    type QueuedLaunchTicket,
   } from "../../stores/hostLoadStore";
   import {
     isMasterStewardEnabled,
@@ -95,6 +106,18 @@
     { label: "Memory" },
     { label: "Action", hideLabel: true, width: "w-32" },
   ]);
+  const QUEUED_LAUNCH_COLUMNS = Object.freeze([
+    { label: "Place", width: "w-16" },
+    { label: "Task" },
+    { label: "Repository" },
+    { label: "Waiting", width: "w-24" },
+    { label: "Action", hideLabel: true, width: "w-48" },
+  ]);
+  const LAUNCH_POLICIES: readonly { value: LaunchPolicy; label: string; title: string }[] = [
+    { value: "queue", label: "Queue", title: "Queue launches in FIFO order under severe load" },
+    { value: "refuse", label: "Refuse", title: "Refuse launches under severe load" },
+    { value: "off", label: "Off", title: "Never refuse or queue launches under load" },
+  ];
 
   /** A failed action as one sentence for an outcome line: headline, then reason. */
   function failureText(action: FailureAction, cause: unknown): string {
@@ -111,6 +134,15 @@
   let stopRefresh: (() => void) | null = null;
 
   const status = $derived($hostLoadStatus);
+  const settings = $derived($hostLoadSettings ?? DEFAULT_HOST_LOAD_SETTINGS);
+  const launchPolicy = $derived<LaunchPolicy>(
+    status?.governor.launch_policy ?? effectiveLaunchPolicy(settings),
+  );
+  const waitingLaunches = $derived($queuedLaunches);
+  let policySaving = $state(false);
+  let queueBusyTicket = $state<string | null>(null);
+  let queueOutcome = $state("");
+  let queueNowMs = $state(Date.now());
   const snap = $derived(status?.snapshot ?? null);
   const host = $derived(snap?.host ?? null);
   const fillLine = $derived(status ? fillRateLine(snap, status.governor.disk_fill) : null);
@@ -195,12 +227,69 @@
   onMount(() => {
     void refresh();
     void refreshSteward();
+    void ensureHostLoadSettings().catch(() => undefined);
     // Stops while the window is hidden and refreshes once when it returns.
     stopRefresh = createAdaptiveTimer(() => void refresh(), REFRESH_MS);
   });
   onDestroy(() => {
     stopRefresh?.();
   });
+
+  $effect(() => {
+    if (waitingLaunches.length === 0) return;
+    queueNowMs = Date.now();
+    return createAdaptiveTimer(() => {
+      queueNowMs = Date.now();
+    }, 1_000);
+  });
+
+  function formatWaitClock(elapsedMs: number): string {
+    const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+
+  async function selectLaunchPolicy(next: LaunchPolicy) {
+    if (policySaving || next === launchPolicy) return;
+    policySaving = true;
+    admitOutcome = "";
+    try {
+      await updateHostLoadSettings({ launch_policy: next });
+    } catch (cause) {
+      admitOutcome = failureText({ verb: "save", object: "launch policy" }, cause);
+    } finally {
+      policySaving = false;
+    }
+  }
+
+  async function cancelTicket(ticket: QueuedLaunchTicket) {
+    if (queueBusyTicket) return;
+    queueBusyTicket = ticket.ticket_id;
+    queueOutcome = "";
+    try {
+      await cancelQueuedLaunch(ticket.ticket_id);
+      queueOutcome = `Cancelled queued launch "${ticket.label}".`;
+    } catch (cause) {
+      queueOutcome = failureText({ verb: "cancel", object: "queued launch" }, cause);
+    } finally {
+      queueBusyTicket = null;
+    }
+  }
+
+  async function admitTicket(ticket: QueuedLaunchTicket) {
+    if (queueBusyTicket) return;
+    queueBusyTicket = ticket.ticket_id;
+    queueOutcome = "";
+    try {
+      await admitQueuedLaunch(ticket.ticket_id);
+      queueOutcome = `Admitted queued launch "${ticket.label}".`;
+    } catch (cause) {
+      queueOutcome = failureText({ verb: "admit", object: "queued launch" }, cause);
+    } finally {
+      queueBusyTicket = null;
+    }
+  }
 
   let admitting = $state(false);
   let admitOutcome = $state("");
@@ -302,23 +391,77 @@
       {#if status.governor.verdict.reason === "sensor_unavailable"}
         <p class="text-warn">New runs are admitted and nothing extra is shed while the sensor cannot be read.</p>
       {/if}
-      {#if !status.governor.verdict.admit && status.governor.override_remaining_s === null}
-        <div class="flex items-center gap-2 pt-1">
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            disabled={admitting}
-            onclick={() => void admit()}
-            data-testid="host-load-admit-anyway"
-          >Admit anyway</button>
-          <span class="text-textMuted">Asks in a system dialog; admits new runs for two minutes.</span>
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-1.5" data-testid="host-load-governor-policy">
+        <div class="flex items-center gap-2">
+          <span class="text-textMuted">Launch policy</span>
+          <SettingSegment
+            ariaLabel="Launch policy when the machine is overloaded"
+            options={LAUNCH_POLICIES}
+            value={launchPolicy}
+            onselect={(next) => void selectLaunchPolicy(next)}
+          />
         </div>
-      {/if}
+        {#if !status.governor.verdict.admit && status.governor.override_remaining_s === null}
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={admitting}
+              onclick={() => void admit()}
+              data-testid="host-load-admit-anyway"
+            >Admit anyway</button>
+            <span class="text-textMuted">Asks in a system dialog; admits new runs for two minutes.</span>
+          </div>
+        {/if}
+      </div>
       {#if admitOutcome}
         <p class="text-textMuted" data-testid="host-load-admit-outcome">{admitOutcome}</p>
       {/if}
     </div>
+
+    {#if waitingLaunches.length > 0}
+      <div class="space-y-1.5" data-testid="host-load-launch-queue">
+        <HealthTable caption="Launches waiting for admission" columns={QUEUED_LAUNCH_COLUMNS}>
+          {#each keyedList(waitingLaunches, (ticket) => ticket.ticket_id) as { item: ticket, key } (key)}
+            <tr data-testid="host-load-queued-row">
+              <td class="px-3 py-1.5 font-mono text-textMuted tabular-nums">#{ticket.position}</td>
+              <td class="px-3 py-1.5 text-textPrimary font-medium">
+                {ticket.label}
+                {#if ticket.task_id}
+                  <span class="block text-micro font-mono text-textMuted">{ticket.task_id}</span>
+                {/if}
+              </td>
+              <td class="px-3 py-1.5 font-mono text-textMuted break-all">{ticket.repo_path}</td>
+              <td class="px-3 py-1.5 font-mono text-textMuted tabular-nums">{formatWaitClock(queueNowMs - ticket.enqueued_wall_ms)}</td>
+              <td class="px-3 py-1.5">
+                <div class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={queueBusyTicket === ticket.ticket_id}
+                    onclick={() => void cancelTicket(ticket)}
+                    data-testid="host-load-queued-cancel"
+                  >Cancel</button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={queueBusyTicket === ticket.ticket_id}
+                    onclick={() => void admitTicket(ticket)}
+                    data-testid="host-load-queued-admit"
+                  >Admit anyway</button>
+                </div>
+              </td>
+            </tr>
+          {/each}
+        </HealthTable>
+        {#if queueOutcome}
+          <p class="text-textMuted" data-testid="host-load-queue-outcome">{queueOutcome}</p>
+        {/if}
+      </div>
+    {/if}
 
     {#if host && snap}
       <dl class="grid grid-cols-2 @2xl:grid-cols-4 gap-2" data-testid="host-load-readings">

@@ -392,6 +392,52 @@ pub async fn cmd_host_load_admit_anyway() -> Result<String, IpcError> {
     .await
 }
 
+/// Enqueues an agent launch into the governor's bounded in-memory FIFO queue.
+#[tauri::command(async)]
+pub async fn cmd_host_load_enqueue_launch(
+    site: String,
+    repo_path: String,
+    label: Option<String>,
+    task_id: Option<String>,
+) -> Result<crate::sysload::QueuedLaunchTicket, IpcError> {
+    off_thread(move || {
+        let parsed_site = crate::sysload::Site::parse(&site)
+            .ok_or_else(|| CommandError::from(format!("unknown launch site: {site}")))?;
+        let display_label = label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Task launch")
+            .to_owned();
+        crate::sysload::enqueue_launch(parsed_site, &repo_path, &display_label, task_id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Cancels a queued launch ticket so it will never start when pressure clears.
+#[tauri::command(async)]
+pub async fn cmd_host_load_cancel_queued_launch(
+    ticket_id: String,
+) -> Result<crate::sysload::QueuedLaunchTicket, IpcError> {
+    off_thread(move || crate::sysload::cancel_queued_launch(&ticket_id).map_err(CommandError::from))
+        .await
+}
+
+/// A person's "Admit anyway" for one queued launch ticket: after a Yes in a
+/// native dialog that page script cannot click, releases the ticket immediately
+/// and opens the two-minute override window (`sysload::admit_queued_launch`).
+#[tauri::command(async)]
+pub async fn cmd_host_load_admit_queued_launch(
+    ticket_id: String,
+) -> Result<crate::sysload::QueuedLaunchTicket, IpcError> {
+    off_thread(move || {
+        crate::sysload::admit_queued_launch(&ticket_id, &crate::desktop::confirm::native)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
 /// What the pressure-relief supervisor has published (`host-relief.v1.json`):
 /// absent, fresh, stale or unreadable, never a bare "nothing paused" for a
 /// file that could not be read. Read-only.

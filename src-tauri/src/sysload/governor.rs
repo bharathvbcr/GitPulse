@@ -56,9 +56,11 @@
 use super::disk::LowDisk;
 use super::thresholds::{DiskFill, Readings, Thresholds};
 use super::{Level, Platform, SensorReport, SensorState, Snapshot};
+use crate::tool_config::LaunchPolicy;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::collections::VecDeque;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Consecutive samples at or above a tier before it is entered.
 pub const ENTER_SAMPLES: u32 = 3;
@@ -80,6 +82,15 @@ pub const FILL_SEVERE_RELEASE_SAMPLES: u32 =
 pub const REFUSAL_NOTICE_AFTER: Duration = Duration::from_secs(30 * 60);
 /// How long a person's "Admit anyway" lasts.
 pub const OVERRIDE_WINDOW: Duration = Duration::from_secs(120);
+/// Maximum number of pending agent launches held in the FIFO launch queue.
+pub const LAUNCH_QUEUE_MAX: usize = 16;
+/// Abandoned queued launches expire after 30 minutes to prevent unbounded memory growth.
+pub const LAUNCH_QUEUE_EXPIRY: Duration = Duration::from_secs(30 * 60);
+/// Minimum stagger interval between draining consecutive queued launches so
+/// newly spawned agents do not cause a thundering herd under marginal memory.
+pub const LAUNCH_QUEUE_STAGGER: Duration = Duration::from_secs(5);
+/// The structured error/status code a queued launch carries across IPC.
+pub const QUEUED_CODE: &str = "host_pressure_queued";
 
 /// The resource whose value is the reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -741,6 +752,8 @@ pub struct Governor {
     noticed: bool,
     override_until: Option<Instant>,
     session_override: SessionOverride,
+    launch_policy: LaunchPolicy,
+    launch_queue: LaunchQueue,
 }
 
 impl Default for Governor {
@@ -760,6 +773,8 @@ impl Default for Governor {
             noticed: false,
             override_until: None,
             session_override: SessionOverride::default(),
+            launch_policy: LaunchPolicy::default(),
+            launch_queue: LaunchQueue::default(),
         }
     }
 }
@@ -962,7 +977,13 @@ impl Governor {
                     }
                     _ => self.binding,
                 };
-                decide(&aged, held, binding)
+                let mut verdict = decide(&aged, held, binding);
+                if self.launch_policy == LaunchPolicy::Queue && verdict.reason == Reason::Pressure {
+                    verdict.message = verdict
+                        .message
+                        .replace("agent launches are refused", "agent launches are queued");
+                }
+                verdict
             }
         }
     }
@@ -1085,6 +1106,68 @@ impl Governor {
             .filter(|left| !left.is_zero())
     }
 
+    /// Updates the active three-mode launch policy (`queue`, `refuse`, `off`).
+    pub fn set_launch_policy(&mut self, policy: LaunchPolicy) {
+        self.launch_policy = policy;
+    }
+
+    pub fn launch_policy(&self) -> LaunchPolicy {
+        self.launch_policy
+    }
+
+    /// Enqueues a launch ticket into the bounded FIFO launch queue.
+    pub fn enqueue_launch(
+        &mut self,
+        now: Instant,
+        site: Site,
+        repo_path: String,
+        label: String,
+        task_id: Option<String>,
+        waiter: Option<mpsc::Sender<LaunchRelease>>,
+    ) -> Result<QueuedLaunchTicket, String> {
+        self.launch_queue
+            .enqueue(now, site, repo_path, label, task_id, waiter)
+    }
+
+    /// Cancels a queued ticket by ID, removing it immediately so it never spawns.
+    pub fn cancel_queued_launch(&mut self, ticket_id: &str) -> bool {
+        self.launch_queue.cancel(ticket_id)
+    }
+
+    /// Expires abandoned queued tickets older than [`LAUNCH_QUEUE_EXPIRY`].
+    pub fn expire_launch_queue(&mut self, now: Instant) {
+        self.launch_queue.expire(now);
+    }
+
+    /// Drains at most one queued ticket when admission is open (`verdict.admit`
+    /// or an active human override) and [`LAUNCH_QUEUE_STAGGER`] has elapsed
+    /// since the previous release.
+    pub fn drain_launch_queue(&mut self, now: Instant) -> Option<QueuedLaunchTicket> {
+        let verdict = self.verdict(now);
+        let admit_open = verdict.admit || self.override_remaining(now).is_some();
+        self.launch_queue.drain_next(now, admit_open)
+    }
+
+    /// Releases the next queued ticket immediately after a human-confirmed
+    /// "Admit anyway" override.
+    pub fn admit_next_queued(&mut self, now: Instant) -> Option<QueuedLaunchTicket> {
+        self.launch_queue.admit_next_now(now)
+    }
+
+    /// Releases a specific queued ticket immediately after a human-confirmed
+    /// "Admit anyway" override.
+    pub fn admit_queued_ticket(
+        &mut self,
+        ticket_id: &str,
+        now: Instant,
+    ) -> Option<QueuedLaunchTicket> {
+        self.launch_queue.admit_ticket_now(ticket_id, now)
+    }
+
+    pub fn queued_launch_count(&self) -> usize {
+        self.launch_queue.len()
+    }
+
     /// Everything a surface shows: the verdict, how long refusal has run,
     /// whether the person has been told, and a live override.
     pub fn report(&self, now: Instant) -> GovernorReport {
@@ -1119,6 +1202,8 @@ impl Governor {
                 .and_then(|(_, input)| input.largest_foreign),
             override_remaining_s: self.override_remaining(now).map(|d| d.as_secs().max(1)),
             advisory: None,
+            launch_policy: self.launch_policy,
+            launch_queue: self.launch_queue.snapshot(now),
         }
     }
 }
@@ -1147,6 +1232,10 @@ pub struct GovernorReport {
     /// What the latest worktree build advised: advice only, it never changes
     /// the verdict or refuses anything.
     pub advisory: Option<Advisory>,
+    /// Active three-mode launch policy (`queue`, `refuse`, `off`).
+    pub launch_policy: LaunchPolicy,
+    /// Pending FIFO launch tickets waiting for admission.
+    pub launch_queue: Vec<QueuedLaunchTicket>,
 }
 
 impl GovernorReport {
@@ -1171,6 +1260,8 @@ impl GovernorReport {
             largest_foreign: None,
             override_remaining_s: None,
             advisory: None,
+            launch_policy: LaunchPolicy::default(),
+            launch_queue: Vec::new(),
         }
     }
 }
@@ -1187,6 +1278,10 @@ pub struct GovernorPulse {
     pub overridden: bool,
     /// The heaviest process GitPulse did not start, bytes, for the notice.
     pub largest_foreign: Option<u64>,
+    /// Active three-mode launch policy (`queue`, `refuse`, `off`).
+    pub launch_policy: LaunchPolicy,
+    /// Number of launches currently waiting in the FIFO admission queue.
+    pub queued_launches: usize,
 }
 
 impl GovernorPulse {
@@ -1200,6 +1295,8 @@ impl GovernorPulse {
             notice: report.notice,
             overridden: report.override_remaining_s.is_some(),
             largest_foreign: report.largest_foreign,
+            launch_policy: report.launch_policy,
+            queued_launches: report.launch_queue.len(),
         }
     }
 }
@@ -1391,7 +1488,8 @@ pub fn note_launch_advisory(repo_path: &str, advisory: Option<Advisory>) {
 /// Stop, kill, cancel, save, commit, release and reconcile are deliberately
 /// not here, so no pressure can refuse them; `tests::the_never_gated_verbs_have_no_site`
 /// holds that, and `tests/governor_sites.rs` holds the call sites to this list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Site {
     /// Before a launch's checkout probes (`git rev-parse` and friends).
     CheckoutProbe,
@@ -1411,6 +1509,264 @@ impl Site {
             Self::EnsureRoom => "ensure_room",
             Self::PtySpawn => "pty_spawn",
         }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "checkout_probe" => Some(Self::CheckoutProbe),
+            "ensure_room" => Some(Self::EnsureRoom),
+            "pty_spawn" => Some(Self::PtySpawn),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle state of a queued launch ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketStatus {
+    Queued,
+    Admitted,
+    Cancelled,
+    Expired,
+}
+
+/// Outcome delivered to a Rust waiter blocked on a queued launch ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchRelease {
+    Admitted,
+    Cancelled,
+    Expired,
+}
+
+/// Typed launch ticket exposed in [`GovernorReport`], IPC responses, and
+/// `host-load-launch-admitted` events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedLaunchTicket {
+    pub ticket_id: String,
+    pub repo_path: String,
+    pub site: Site,
+    pub label: String,
+    pub task_id: Option<String>,
+    pub position: usize,
+    pub queue_len: usize,
+    pub enqueued_wall_ms: u64,
+    pub waiting_s: u64,
+    pub status: TicketStatus,
+}
+
+struct LaunchQueueEntry {
+    ticket_id: String,
+    repo_path: String,
+    site: Site,
+    label: String,
+    task_id: Option<String>,
+    enqueued_at: Instant,
+    enqueued_wall_ms: u64,
+    cancelled: bool,
+    waiter: Option<mpsc::Sender<LaunchRelease>>,
+}
+
+impl std::fmt::Debug for LaunchQueueEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchQueueEntry")
+            .field("ticket_id", &self.ticket_id)
+            .field("repo_path", &self.repo_path)
+            .field("site", &self.site)
+            .field("label", &self.label)
+            .field("task_id", &self.task_id)
+            .field("cancelled", &self.cancelled)
+            .finish()
+    }
+}
+
+impl LaunchQueueEntry {
+    fn to_ticket(
+        &self,
+        now: Instant,
+        position: usize,
+        queue_len: usize,
+        status: TicketStatus,
+    ) -> QueuedLaunchTicket {
+        QueuedLaunchTicket {
+            ticket_id: self.ticket_id.clone(),
+            repo_path: self.repo_path.clone(),
+            site: self.site,
+            label: self.label.clone(),
+            task_id: self.task_id.clone(),
+            position,
+            queue_len,
+            enqueued_wall_ms: self.enqueued_wall_ms,
+            waiting_s: now.saturating_duration_since(self.enqueued_at).as_secs(),
+            status,
+        }
+    }
+}
+
+/// Bounded in-memory FIFO queue of agent launches waiting for host-load
+/// admission. Not persisted across full desktop app restarts.
+#[derive(Debug, Default)]
+pub struct LaunchQueue {
+    entries: VecDeque<LaunchQueueEntry>,
+    next_seq: u64,
+    last_released_at: Option<Instant>,
+}
+
+fn now_wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+impl LaunchQueue {
+    pub fn len(&self) -> usize {
+        self.entries.iter().filter(|e| !e.cancelled).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn expire(&mut self, now: Instant) -> usize {
+        let mut expired = 0;
+        let mut kept = VecDeque::with_capacity(self.entries.len());
+        while let Some(entry) = self.entries.pop_front() {
+            if entry.cancelled {
+                continue;
+            }
+            if now.saturating_duration_since(entry.enqueued_at) >= LAUNCH_QUEUE_EXPIRY {
+                if let Some(waiter) = entry.waiter {
+                    let _ = waiter.send(LaunchRelease::Expired);
+                }
+                expired += 1;
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        self.entries = kept;
+        expired
+    }
+
+    pub fn enqueue(
+        &mut self,
+        now: Instant,
+        site: Site,
+        repo_path: String,
+        label: String,
+        task_id: Option<String>,
+        waiter: Option<mpsc::Sender<LaunchRelease>>,
+    ) -> Result<QueuedLaunchTicket, String> {
+        self.expire(now);
+        if self.len() >= LAUNCH_QUEUE_MAX {
+            return Err(format!(
+                "The launch queue is full ({LAUNCH_QUEUE_MAX} waiting). Cancel a queued launch or wait for host pressure to clear."
+            ));
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        let ticket_id = format!("lq-{}", self.next_seq);
+        let entry = LaunchQueueEntry {
+            ticket_id,
+            repo_path,
+            site,
+            label,
+            task_id,
+            enqueued_at: now,
+            enqueued_wall_ms: now_wall_ms(),
+            cancelled: false,
+            waiter,
+        };
+        let queue_len = self.len() + 1;
+        let ticket = entry.to_ticket(now, queue_len, queue_len, TicketStatus::Queued);
+        self.entries.push_back(entry);
+        Ok(ticket)
+    }
+
+    pub fn cancel(&mut self, ticket_id: &str) -> bool {
+        let mut found = false;
+        let mut kept = VecDeque::with_capacity(self.entries.len());
+        while let Some(mut entry) = self.entries.pop_front() {
+            if entry.ticket_id == ticket_id && !entry.cancelled {
+                entry.cancelled = true;
+                if let Some(waiter) = entry.waiter.take() {
+                    let _ = waiter.send(LaunchRelease::Cancelled);
+                }
+                found = true;
+            } else if !entry.cancelled {
+                kept.push_back(entry);
+            }
+        }
+        self.entries = kept;
+        found
+    }
+
+    pub fn drain_next(&mut self, now: Instant, admit_open: bool) -> Option<QueuedLaunchTicket> {
+        self.expire(now);
+        if !admit_open {
+            return None;
+        }
+        if let Some(last) = self.last_released_at {
+            if now.saturating_duration_since(last) < LAUNCH_QUEUE_STAGGER {
+                return None;
+            }
+        }
+        self.pop_front_admitted(now)
+    }
+
+    pub fn admit_next_now(&mut self, now: Instant) -> Option<QueuedLaunchTicket> {
+        self.expire(now);
+        self.pop_front_admitted(now)
+    }
+
+    pub fn admit_ticket_now(
+        &mut self,
+        ticket_id: &str,
+        now: Instant,
+    ) -> Option<QueuedLaunchTicket> {
+        self.expire(now);
+        let idx = self
+            .entries
+            .iter()
+            .position(|entry| !entry.cancelled && entry.ticket_id == ticket_id)?;
+        let entry = self.entries.remove(idx)?;
+        self.last_released_at = Some(now);
+        let remaining = self.len();
+        let ticket = entry.to_ticket(now, idx + 1, remaining + 1, TicketStatus::Admitted);
+        if let Some(waiter) = entry.waiter {
+            let _ = waiter.send(LaunchRelease::Admitted);
+        }
+        Some(ticket)
+    }
+
+    fn pop_front_admitted(&mut self, now: Instant) -> Option<QueuedLaunchTicket> {
+        while let Some(entry) = self.entries.pop_front() {
+            if entry.cancelled {
+                continue;
+            }
+            self.last_released_at = Some(now);
+            let remaining = self.len();
+            let ticket = entry.to_ticket(now, 1, remaining + 1, TicketStatus::Admitted);
+            if let Some(waiter) = entry.waiter {
+                let _ = waiter.send(LaunchRelease::Admitted);
+            }
+            return Some(ticket);
+        }
+        None
+    }
+
+    pub fn snapshot(&self, now: Instant) -> Vec<QueuedLaunchTicket> {
+        let active: Vec<&LaunchQueueEntry> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                !e.cancelled && now.saturating_duration_since(e.enqueued_at) < LAUNCH_QUEUE_EXPIRY
+            })
+            .collect();
+        let total = active.len();
+        active
+            .into_iter()
+            .enumerate()
+            .map(|(i, entry)| entry.to_ticket(now, i + 1, total, TicketStatus::Queued))
+            .collect()
     }
 }
 
@@ -1441,6 +1797,12 @@ impl Refused {
             self.site.name(),
             self.verdict.message
         )
+    }
+
+    /// Whether this refusal should enter the FIFO launch queue under `policy`.
+    /// Only pressure refusals queue; session-cap refusals stay immediate.
+    pub fn can_queue(&self, policy: LaunchPolicy) -> bool {
+        policy == LaunchPolicy::Queue && self.verdict.reason == Reason::Pressure
     }
 }
 
@@ -1806,6 +2168,133 @@ fn in_process_governor(ask: fn(&Governor, Instant) -> bool) -> bool {
     })
 }
 
+type LaunchAdmittedHook = Box<dyn Fn(QueuedLaunchTicket) + Send + Sync>;
+
+static ON_LAUNCH_ADMITTED: OnceLock<Mutex<Option<LaunchAdmittedHook>>> = OnceLock::new();
+
+/// Registers the process-wide listener notified whenever a queued launch ticket
+/// is released (by a sampler tick drain or by a human-confirmed Admit anyway).
+pub fn set_on_launch_admitted(hook: impl Fn(QueuedLaunchTicket) + Send + Sync + 'static) {
+    let slot = ON_LAUNCH_ADMITTED.get_or_init(|| Mutex::new(None));
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+}
+
+pub(super) fn notify_launch_admitted(ticket: QueuedLaunchTicket) {
+    if let Some(slot) = ON_LAUNCH_ADMITTED.get() {
+        let guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hook) = guard.as_ref() {
+            hook(ticket);
+        }
+    }
+}
+
+/// Enqueues a launch into the app governor's bounded FIFO launch queue.
+pub fn enqueue_launch(
+    site: Site,
+    repo_path: &str,
+    label: &str,
+    task_id: Option<String>,
+) -> Result<QueuedLaunchTicket, String> {
+    let (ticket, _rx) = enqueue_launch_with_waiter(site, repo_path, label, task_id, false)?;
+    Ok(ticket)
+}
+
+/// Enqueues a launch into the app governor's bounded FIFO launch queue and
+/// optionally returns a oneshot receiver that fires when the ticket is
+/// admitted, cancelled, or expired.
+pub fn enqueue_launch_with_waiter(
+    site: Site,
+    repo_path: &str,
+    label: &str,
+    task_id: Option<String>,
+    with_waiter: bool,
+) -> Result<(QueuedLaunchTicket, Option<mpsc::Receiver<LaunchRelease>>), String> {
+    let Some(governor) = APP_GOVERNOR.get() else {
+        return Err("the load governor is not running in this process".to_string());
+    };
+    let (tx, rx) = if with_waiter {
+        let (tx, rx) = mpsc::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let ticket = governor
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .enqueue_launch(
+            Instant::now(),
+            site,
+            repo_path.to_string(),
+            label.to_string(),
+            task_id,
+            tx,
+        )?;
+    Ok((ticket, rx))
+}
+
+/// Cancels a queued launch ticket by ID so it is removed immediately and never
+/// spawns its worktree or PTY.
+pub fn cancel_queued_launch(ticket_id: &str) -> Result<bool, String> {
+    let Some(governor) = APP_GOVERNOR.get() else {
+        return Err("the load governor is not running in this process".to_string());
+    };
+    Ok(governor
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .cancel_queued_launch(ticket_id))
+}
+
+/// A person's "Admit anyway" for one queued launch ticket: asks in a native
+/// Yes/No dialog that webview script cannot click, grants the pressure
+/// override, and immediately releases the chosen ticket.
+pub fn admit_queued_launch(
+    ticket_id: &str,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<String, String> {
+    let Some(governor) = APP_GOVERNOR.get() else {
+        return Err("the load governor is not running in this process".to_string());
+    };
+    let report = report();
+    let Some(target) = report
+        .launch_queue
+        .iter()
+        .find(|ticket| ticket.ticket_id == ticket_id)
+        .cloned()
+    else {
+        return Err("That queued launch is no longer waiting.".to_string());
+    };
+    let question = format!(
+        "Waylode queued \"{}\" because {}.\n\nAdmit anyway? An agent started now adds to the load the machine is already struggling with.",
+        target.label, report.verdict.message
+    );
+    if !confirm(
+        "Admit queued agent launch while the machine is overloaded?",
+        &question,
+    ) {
+        return Err("Not admitted: the launch stays queued while the pressure lasts.".to_string());
+    }
+    let released = {
+        let mut guard = governor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        guard.grant_override(now);
+        guard.admit_queued_ticket(ticket_id, now)
+    };
+    match released {
+        Some(ticket) => {
+            let label = ticket.label.clone();
+            notify_launch_admitted(ticket);
+            Ok(format!("Admitted queued launch \"{label}\"."))
+        }
+        None => Err("That queued launch was already admitted or cancelled.".to_string()),
+    }
+}
+
 /// A person's "Admit anyway": launches pass for [`OVERRIDE_WINDOW`]. Only the
 /// Tauri command behind a native confirmation calls this; there is no agent
 /// path to it.
@@ -1865,8 +2354,15 @@ pub fn admit_anyway(confirm: &dyn Fn(&str, &str) -> bool) -> Result<String, Stri
         return Err("Not admitted: launches stay refused while the pressure lasts.".to_string());
     }
     let mut admitted = Vec::new();
+    let mut released_ticket = None;
     if !verdict.admit {
         grant_override()?;
+        if let Some(governor) = APP_GOVERNOR.get() {
+            released_ticket = governor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admit_next_queued(Instant::now());
+        }
         admitted.push(format!(
             "Agent launches are admitted for the next {} seconds.",
             OVERRIDE_WINDOW.as_secs()
@@ -1875,6 +2371,11 @@ pub fn admit_anyway(confirm: &dyn Fn(&str, &str) -> bool) -> Result<String, Stri
     if session_refusal.is_some() {
         grant_session_override()?;
         admitted.push("The next agent launch is admitted over the session cap.".to_string());
+    }
+    if let Some(ticket) = released_ticket {
+        let label = ticket.label.clone();
+        notify_launch_admitted(ticket);
+        admitted.push(format!("Admitted queued launch \"{label}\"."));
     }
     Ok(admitted.join(" "))
 }
@@ -2080,6 +2581,8 @@ mod adv2;
 mod exec_latency_tests;
 #[cfg(test)]
 mod fill_tests;
+#[cfg(test)]
+mod launch_queue_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

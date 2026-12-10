@@ -383,6 +383,28 @@ export interface ExecLatency {
   slow: boolean;
 }
 
+/** What the governor does with agent launches under severe pressure (`tool_config::LaunchPolicy`). */
+export type LaunchPolicy = "queue" | "refuse" | "off";
+/** Where a queued launch originated (`sysload::Site`). */
+export type LaunchSite = "checkout_probe" | "ensure_room" | "pty_spawn";
+/** Lifecycle state of a queued launch ticket (`sysload::TicketStatus`). */
+export type TicketStatus = "queued" | "admitted" | "cancelled" | "expired";
+
+/** One launch waiting in the governor's bounded FIFO queue (`sysload::QueuedLaunchTicket`). */
+export interface QueuedLaunchTicket {
+  ticket_id: string;
+  repo_path: string;
+  site: LaunchSite;
+  label: string;
+  task_id: string | null;
+  enqueued_wall_ms: number;
+  status: TicketStatus;
+  /** 1-based FIFO position while queued, 0 once released/cancelled/expired. */
+  position: number;
+  /** Total pending tickets in the queue when this snapshot was built. */
+  queue_length: number;
+}
+
 /** `sysload::GovernorReport`: the verdict, how long refusal has run, a live override. */
 export interface GovernorReport {
   verdict: GovernorVerdict;
@@ -399,6 +421,10 @@ export interface GovernorReport {
   largest_foreign: number | null;
   override_remaining_s: number | null;
   advisory?: Advisory | null;
+  /** Active launch policy (`queue`, `refuse`, or `off`). */
+  launch_policy?: LaunchPolicy;
+  /** Pending launches waiting in the governor's bounded FIFO queue. */
+  launch_queue?: QueuedLaunchTicket[];
 }
 
 /** `sysload::GovernorPulse`: the part of the report each tick carries. */
@@ -411,6 +437,8 @@ export interface GovernorPulse {
   notice: boolean;
   overridden: boolean;
   largest_foreign: number | null;
+  launch_policy?: LaunchPolicy;
+  queued_launches?: number;
 }
 
 /** `sysload::ProfileTier`: how much headroom the machine has. */
@@ -434,6 +462,43 @@ export interface ResourceProfile {
 
 /** The error code a refused agent launch carries (`sysload::REFUSAL_CODE`). */
 export const HOST_PRESSURE_REFUSAL = "host_pressure";
+
+/** The error code a queued agent launch carries (`sysload::QUEUED_CODE`). */
+export const HOST_PRESSURE_QUEUED = "host_pressure_queued";
+
+/** Parses a serialized `QueuedLaunchTicket` from a queued launch error message. */
+export function parseQueuedLaunchError(message: string): QueuedLaunchTicket | null {
+  const trimmed = message.trim();
+  const prefix = `${HOST_PRESSURE_QUEUED}:`;
+  const raw = trimmed.startsWith(prefix) ? trimmed.slice(prefix.length).trim() : trimmed;
+  if (!raw.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<QueuedLaunchTicket>;
+    if (
+      typeof parsed.ticket_id === "string" &&
+      typeof parsed.repo_path === "string" &&
+      typeof parsed.site === "string" &&
+      typeof parsed.enqueued_wall_ms === "number" &&
+      typeof parsed.position === "number" &&
+      typeof parsed.queue_length === "number"
+    ) {
+      return {
+        ticket_id: parsed.ticket_id,
+        repo_path: parsed.repo_path,
+        site: parsed.site as LaunchSite,
+        label: typeof parsed.label === "string" && parsed.label ? parsed.label : "Task launch",
+        task_id: typeof parsed.task_id === "string" ? parsed.task_id : null,
+        enqueued_wall_ms: parsed.enqueued_wall_ms,
+        status: (parsed.status ?? "queued") as TicketStatus,
+        position: parsed.position,
+        queue_length: parsed.queue_length,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 /** `sysload::TraceRecord`: one sample of the pre-crash ring; null is unreadable, never zero. */
 export interface TraceRecord {
@@ -683,8 +748,10 @@ export interface HostLoadIdle {
 
 export interface HostLoadSettings {
   enabled: boolean;
-  /** Whether severe pressure refuses agent launches (`host_load.govern_launches`). */
+  /** Legacy compatibility flag mirrored from `launch_policy !== "off"`. */
   govern_launches: boolean;
+  /** Three-mode launch policy (`queue`, `refuse`, or `off`). Stored as `host_load_launch_policy`. */
+  launch_policy?: LaunchPolicy;
   /** Stored as the top-level `host_load_hook_mode`, never inside `host_load`. */
   hook_mode: HostLoadHookMode;
   thresholds: Thresholds;
@@ -702,6 +769,14 @@ export interface HostLoadSettings {
    * instead of resumed. Stored as the top-level `host_load_supervisor_terminate`.
    */
   supervisor_terminate: boolean;
+}
+
+/** Resolves the effective launch policy, falling back to `govern_launches` for older payloads. */
+export function effectiveLaunchPolicy(
+  settings: Pick<HostLoadSettings, "launch_policy" | "govern_launches">,
+): LaunchPolicy {
+  if (settings.launch_policy) return settings.launch_policy;
+  return settings.govern_launches ? "refuse" : "off";
 }
 
 /** Off does nothing, Advise only says what it would pause, Act pauses. */
@@ -754,6 +829,8 @@ export function thresholdsAreDefault(thresholds: Thresholds): boolean {
 
 /** The event the app's sampler emits after every tick. */
 export const HOST_LOAD_PULSE_EVENT = "host-load-pulse";
+/** The event the app's governor emits when a queued launch ticket is released. */
+export const HOST_LOAD_LAUNCH_ADMITTED_EVENT = "host-load-launch-admitted";
 
 /** Whether a pulse represents an enabled, governing sensor reading (`fresh` or `stale_recent`). */
 export function isLiveHostLoadPulse(pulse: HostLoadPulse): boolean {
@@ -807,6 +884,8 @@ export function pulseOf(status: HostLoadStatus): HostLoadPulse {
       notice: status.governor.notice,
       overridden: status.governor.override_remaining_s !== null,
       largest_foreign: status.governor.largest_foreign,
+      ...(status.governor.launch_policy ? { launch_policy: status.governor.launch_policy } : {}),
+      ...(status.governor.launch_queue ? { queued_launches: status.governor.launch_queue.length } : {}),
     },
     ...hostRoomOf(liveSnapshot?.host),
     ...hostMetricsOf(liveSnapshot),
@@ -859,7 +938,86 @@ function appendHistory(rawPulse: HostLoadPulse, seedOnly = false): void {
 }
 
 let listening: Promise<UnlistenFn | null> | null = null;
+let listeningAdmitted: Promise<UnlistenFn | null> | null = null;
 let noticeShown = false;
+
+interface DeferredTaskHandoff {
+  ticket: QueuedLaunchTicket;
+  run: () => Promise<void>;
+}
+
+const deferredHandoffs = new Map<string, DeferredTaskHandoff>();
+const localQueuedTickets = writable<readonly QueuedLaunchTicket[]>([]);
+
+function syncLocalQueuedTickets(): void {
+  localQueuedTickets.set(Array.from(deferredHandoffs.values(), (entry) => entry.ticket));
+}
+
+function ensureLaunchAdmittedListener(): void {
+  if (listeningAdmitted || !isTauri()) return;
+  const admittedAttempt: Promise<UnlistenFn | null> = listen<QueuedLaunchTicket>(
+    HOST_LOAD_LAUNCH_ADMITTED_EVENT,
+    (event) => {
+      handleLaunchAdmittedEvent(event.payload);
+    },
+  ).catch((error) => {
+    if (listeningAdmitted === admittedAttempt) listeningAdmitted = null;
+    diagnostics.warn("hostLoad", `couldn't listen for launch admission events: ${String(error)}`);
+    return null;
+  });
+  listeningAdmitted = admittedAttempt;
+}
+
+/**
+ * Registers a deferred task handoff for a queued launch ticket so that when
+ * the governor releases it (on a sampler tick or via Admit anyway), the handoff
+ * starts automatically even if the Task Handoff sheet was closed.
+ */
+export function registerQueuedTaskHandoff(
+  ticket: QueuedLaunchTicket,
+  run: () => Promise<void>,
+): void {
+  ensureLaunchAdmittedListener();
+  deferredHandoffs.set(ticket.ticket_id, { ticket, run });
+  syncLocalQueuedTickets();
+}
+
+/** Removes a deferred task handoff (for example after cancellation). */
+export function unregisterQueuedTaskHandoff(ticketId: string): void {
+  if (deferredHandoffs.delete(ticketId)) {
+    syncLocalQueuedTickets();
+  }
+}
+
+/** Finds the currently queued launch ticket for `taskId`, if any. */
+export function queuedTicketForTask(taskId: string): QueuedLaunchTicket | null {
+  const fromStatus = get(statusStore)?.governor.launch_queue?.find(
+    (ticket) => ticket.task_id === taskId && ticket.status === "queued",
+  );
+  if (fromStatus) return fromStatus;
+  for (const entry of deferredHandoffs.values()) {
+    if (entry.ticket.task_id === taskId && entry.ticket.status === "queued") {
+      return entry.ticket;
+    }
+  }
+  return null;
+}
+
+/** Handles an admitted ticket event from the backend governor. */
+export function handleLaunchAdmittedEvent(ticket: QueuedLaunchTicket): void {
+  const entry = deferredHandoffs.get(ticket.ticket_id);
+  if (entry) {
+    deferredHandoffs.delete(ticket.ticket_id);
+    syncLocalQueuedTickets();
+    void entry.run().catch((cause) => {
+      toastStore.add({
+        kind: "error",
+        message: `Queued launch "${ticket.label}" couldn't start: ${String(cause)}`,
+      });
+    });
+  }
+  refreshAfterChange();
+}
 
 /**
  * Tells the person, once per run, that launches have been refused for 30
@@ -882,7 +1040,11 @@ function announceRefusal(pulse: HostLoadPulse): void {
       label: "Stop refusing launches",
       onClick: async () => {
         const settings = await loadHostLoadSettings();
-        await saveHostLoadSettings({ ...settings, govern_launches: false });
+        await saveHostLoadSettings({
+          ...settings,
+          govern_launches: false,
+          ...(settings.launch_policy !== undefined ? { launch_policy: "off" as const } : {}),
+        });
       },
     },
   });
@@ -904,6 +1066,9 @@ export function startHostLoad(): void {
     pulseStore.set(pulse);
     appendHistory(pulse);
     announceRefusal(pulse);
+    if ((pulse.governor.queued_launches ?? 0) > 0) {
+      ensureLaunchAdmittedListener();
+    }
     rereadProfileIfUnsettled();
   }).catch((error) => {
     if (listening === attempt) listening = null;
@@ -999,6 +1164,46 @@ export async function admitAnyway(): Promise<string> {
   const message = await invoke<string>("cmd_host_load_admit_anyway");
   refreshAfterChange();
   return message;
+}
+
+/** Enqueues an agent launch into the governor's bounded FIFO launch queue. */
+export async function enqueueLaunch(input: {
+  site: LaunchSite;
+  repoPath: string;
+  label?: string;
+  taskId?: string | null;
+}): Promise<QueuedLaunchTicket> {
+  const ticket = await invoke<QueuedLaunchTicket>("cmd_host_load_enqueue_launch", {
+    site: input.site,
+    repoPath: input.repoPath,
+    label: input.label ?? null,
+    taskId: input.taskId ?? null,
+  });
+  refreshAfterChange();
+  return ticket;
+}
+
+/** Cancels a queued launch ticket so it will never start when pressure clears. */
+export async function cancelQueuedLaunch(ticketId: string): Promise<QueuedLaunchTicket> {
+  const ticket = await invoke<QueuedLaunchTicket>("cmd_host_load_cancel_queued_launch", {
+    ticketId,
+  });
+  unregisterQueuedTaskHandoff(ticketId);
+  refreshAfterChange();
+  return ticket;
+}
+
+/**
+ * A person's "Admit anyway" for one queued launch ticket: asks in a native
+ * confirmation dialog, then immediately releases the ticket and opens the
+ * two-minute override window.
+ */
+export async function admitQueuedLaunch(ticketId: string): Promise<QueuedLaunchTicket> {
+  const ticket = await invoke<QueuedLaunchTicket>("cmd_host_load_admit_queued_launch", {
+    ticketId,
+  });
+  refreshAfterChange();
+  return ticket;
 }
 
 /** `sysload::lease::Record`: what a slot or a ticket says about its build. */
@@ -1121,6 +1326,7 @@ export async function parkSession(terminalSession: string): Promise<string> {
 export const DEFAULT_HOST_LOAD_SETTINGS: HostLoadSettings = {
   enabled: true,
   govern_launches: true,
+  launch_policy: "refuse",
   hook_mode: "enforce",
   thresholds: DEFAULT_THRESHOLDS,
   leases: DEFAULT_LEASES,
@@ -1184,7 +1390,15 @@ export function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promi
   settingsStore.subscribe((value) => {
     if (value) latest = value;
   })();
-  return saveHostLoadSettings({ ...latest, ...change });
+  const next: HostLoadSettings = { ...latest, ...change };
+  if (change.launch_policy !== undefined) {
+    next.govern_launches = change.launch_policy !== "off";
+  } else if (change.govern_launches !== undefined && latest.launch_policy !== undefined) {
+    next.launch_policy = change.govern_launches
+      ? (latest.launch_policy === "queue" ? "queue" : "refuse")
+      : "off";
+  }
+  return saveHostLoadSettings(next);
 }
 
 export const hostLoadPulse: Readable<HostLoadPulse | null> = { subscribe: pulseStore.subscribe };
@@ -1194,6 +1408,15 @@ export const hostLoadStatus: Readable<HostLoadStatus | null> = {
 export const hostLoadHistory: Readable<readonly HostLoadPulse[]> = {
   subscribe: historyStore.subscribe,
 };
+export const queuedLaunches: Readable<readonly QueuedLaunchTicket[]> = derived(
+  [statusStore, localQueuedTickets],
+  ([status, local]) => {
+    const server = status?.governor.launch_queue ?? [];
+    if (local.length === 0) return server;
+    const seen = new Set(server.map((ticket) => ticket.ticket_id));
+    return [...server, ...local.filter((ticket) => !seen.has(ticket.ticket_id))];
+  },
+);
 
 /**
  * The resource profile the backend derived, or null until the first status
@@ -1227,11 +1450,14 @@ export function publishHostLoadPulseForTests(pulse: HostLoadPulse | null): void 
 /** Test seam: resets the module state between tests. */
 export function resetHostLoadForTests(): void {
   listening = null;
+  listeningAdmitted = null;
   refreshing = null;
   noticeShown = false;
   lastReaderSeq = null;
   profileRetries = 0;
   profileRetryNotBefore = 0;
+  deferredHandoffs.clear();
+  localQueuedTickets.set([]);
   pulseStore.set(null);
   statusStore.set(null);
   historyStore.set([]);

@@ -21,7 +21,18 @@
   import Checkbox from "./Checkbox.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
-  import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../stores/hostLoadStore";
+  import {
+    admitAnyway,
+    admitQueuedLaunch,
+    cancelQueuedLaunch,
+    HOST_PRESSURE_QUEUED,
+    HOST_PRESSURE_REFUSAL,
+    parseQueuedLaunchError,
+    queuedLaunches,
+    queuedTicketForTask,
+    registerQueuedTaskHandoff,
+    type QueuedLaunchTicket,
+  } from "../stores/hostLoadStore";
   import { startPreparedAttempt } from "../workbench/taskTerminal";
   import { bounded, WORKTREE_PREPARE_TIMEOUT_MS } from "../workbench/taskActions";
   import {
@@ -125,6 +136,10 @@
   let error = $state("");
   /** The last launch was refused by the load governor: offer Retry and Admit anyway. */
   let refusedByPressure = $state(false);
+  /** Restored or active FIFO launch queue ticket for this task. Closing the sheet does not cancel it. */
+  let queuedTicket = $state<QueuedLaunchTicket | null>(untrack(() => queuedTicketForTask(taskId)));
+  let queueActionBusy = $state(false);
+  let queueNowMs = $state(Date.now());
   let note = $state("");
   /** Restored for this task when an earlier form's preparation is still unanswered: closing a sheet must not forget it. */
   let pending = $state<RunPreparation | null>(untrack(() => pendingPreparationFor(taskId)));
@@ -285,6 +300,38 @@
     } catch (cause) { error = explainError(cause); }
   }
 
+  $effect(() => {
+    const active = $queuedLaunches.find(
+      (ticket) =>
+        (queuedTicket && ticket.ticket_id === queuedTicket.ticket_id) ||
+        (ticket.task_id === taskId && ticket.status === "queued"),
+    );
+    untrack(() => {
+      if (active) {
+        queuedTicket = active;
+      } else if (queuedTicket && $queuedLaunches.length === 0) {
+        const stored = queuedTicketForTask(taskId);
+        if (!stored) queuedTicket = null;
+      }
+    });
+  });
+
+  $effect(() => {
+    if (!queuedTicket) return;
+    queueNowMs = Date.now();
+    const timer = setInterval(() => {
+      queueNowMs = Date.now();
+    }, 1000);
+    return () => clearInterval(timer);
+  });
+
+  function formatWaitClock(elapsedMs: number): string {
+    const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+
   /**
    * "Admit anyway" after the load governor refused: a system dialog the page
    * cannot answer, then the launch again. A No leaves the refusal standing.
@@ -297,6 +344,34 @@
       return;
     }
     await launch();
+  }
+
+  async function cancelQueued() {
+    if (!queuedTicket || queueActionBusy) return;
+    queueActionBusy = true;
+    error = "";
+    try {
+      await cancelQueuedLaunch(queuedTicket.ticket_id);
+      if (!disposed) queuedTicket = null;
+    } catch (cause) {
+      if (!disposed) error = explainError(cause);
+    } finally {
+      if (!disposed) queueActionBusy = false;
+    }
+  }
+
+  async function admitQueued() {
+    if (!queuedTicket || queueActionBusy) return;
+    queueActionBusy = true;
+    error = "";
+    try {
+      await admitQueuedLaunch(queuedTicket.ticket_id);
+      if (!disposed) queuedTicket = null;
+    } catch (cause) {
+      if (!disposed) error = explainError(cause);
+    } finally {
+      if (!disposed) queueActionBusy = false;
+    }
   }
 
   /**
@@ -392,10 +467,40 @@
       // the form has nothing left to say about an accepted attempt.
       if (!disposed && result.ok) onLaunched(result.run);
     } catch (cause) {
-      // Settled before the disposal check: a refusal that lands after the
-      // sheet closed must not be replayed by the next one as if unanswered.
+      // Settled before the disposal check: a refusal or queue placement that
+      // lands after the sheet closed must not be replayed as if unanswered.
       const settled = cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error"].includes(cause.code);
       if (settled && sent) releasePendingPreparation(sent.task_id, sent.id);
+      if (cause instanceof WorkbenchError && cause.code === HOST_PRESSURE_QUEUED && sent) {
+        const ticket = parseQueuedLaunchError(cause.message);
+        if (ticket) {
+          const replayBase = sent;
+          registerQueuedTaskHandoff(ticket, async () => {
+            const replay: RunPreparation = {
+              ...replayBase,
+              id: newID(),
+              request_id: newID(),
+            };
+            const run = await bounded(
+              prepareTaskRun(replay),
+              replay.worktree ? WORKTREE_PREPARE_TIMEOUT_MS : undefined,
+            );
+            const result = await startPreparedAttempt(run, { remember: chosen });
+            if (!disposed) {
+              onPrepared?.(run);
+              if (result.ok) onLaunched(result.run);
+            }
+          });
+          if (!disposed) {
+            queuedTicket = ticket;
+            pending = null;
+            error = "";
+            note = "";
+            refusedByPressure = false;
+          }
+          return;
+        }
+      }
       if (disposed) return;
       error = explainError(cause);
       refusedByPressure = cause instanceof WorkbenchError && cause.code === HOST_PRESSURE_REFUSAL;
@@ -576,6 +681,22 @@
   {/if}
   {#if note}<p role="status" class="meta">{note}</p>{/if}
   {#if error}<p role="alert" class="error">{error}</p>{/if}
+  {#if queuedTicket}
+    <div role="status" class="gp-notice handoff-queued" data-tone="warn" data-testid="handoff-queued-notice">
+      <div class="handoff-queued-body">
+        <p class="handoff-queued-headline" data-testid="handoff-queued-position">
+          Queued for admission · Position {queuedTicket.position} of {queuedTicket.queue_length} · Waiting {formatWaitClock(queueNowMs - queuedTicket.enqueued_wall_ms)}
+        </p>
+        <p class="handoff-queued-copy">
+          Starts automatically when memory pressure clears. You can close this sheet.
+        </p>
+        <div class="handoff-queued-actions" data-testid="handoff-queued-actions">
+          <button type="button" class="gp-btn" data-size="sm" disabled={locked || queueActionBusy} onclick={() => void cancelQueued()}>Cancel launch</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={locked || queueActionBusy} onclick={() => void admitQueued()}>Admit anyway</button>
+        </div>
+      </div>
+    </div>
+  {/if}
   {#if refusedByPressure}
     <!-- The load governor refused the launch (docs/LOAD_GOVERNOR.md). Retry
          asks again; Admit anyway asks in a system dialog, then asks again. -->
@@ -601,4 +722,9 @@
   .error{margin:0;font-size:var(--text-meta);color:rgb(var(--c-danger))}
   .warn{margin:0;font-size:var(--text-meta);color:rgb(var(--c-warn))}
   .discard{margin-left:6px}
+  .handoff-queued{padding:10px 12px}
+  .handoff-queued-body{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+  .handoff-queued-headline{margin:0;font-size:var(--text-meta);font-weight:500;font-variant-numeric:tabular-nums}
+  .handoff-queued-copy{margin:0;font-size:var(--text-meta);color:rgb(var(--c-text-muted));line-height:1.45}
+  .handoff-queued-actions{display:flex;gap:8px;flex-wrap:wrap;padding-top:4px}
 </style>
