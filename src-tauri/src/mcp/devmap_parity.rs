@@ -42,7 +42,45 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_explore",
     "devmap_affected_tests",
     "devmap_ask_evidence",
+    "devmap_doc_drift",
+    "devmap_suspects",
+    "devmap_blast",
 ];
+
+/// Shared DevMap tool catalog manifest (`protocols/devmap/tools.v1.json`).
+#[derive(Debug, serde::Deserialize)]
+struct ToolManifest {
+    #[allow(dead_code)]
+    schema_version: u32,
+    tools: Vec<ToolManifestEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ToolManifestEntry {
+    name: String,
+    #[allow(dead_code)]
+    ipc_cmd: String,
+    cli: String,
+    #[allow(dead_code)]
+    profiles: Vec<String>,
+    #[allow(dead_code)]
+    key_params: Vec<String>,
+}
+
+fn tool_manifest() -> &'static ToolManifest {
+    static MANIFEST: std::sync::OnceLock<ToolManifest> = std::sync::OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../protocols/devmap/tools.v1.json"))
+            .expect("protocols/devmap/tools.v1.json must be valid JSON")
+    })
+}
+
+fn manifest_tool(name: &str) -> Option<&'static ToolManifestEntry> {
+    tool_manifest()
+        .tools
+        .iter()
+        .find(|entry| entry.name == name)
+}
 
 fn depth_spec() -> Spec {
     Spec::int(
@@ -97,6 +135,7 @@ tool_args! {
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
         min_rung: Option<String> = min_rung_spec(),
+        layers: Option<bool> = Spec::flag("Also band the reached symbols by hop distance (`blast_radius.layers`). Cannot be combined with `min_rung`."),
     }
 }
 
@@ -230,6 +269,50 @@ tool_args! {
         min_confidence: Option<f32> = confidence_spec(),
         paths: Option<Vec<String>> = paths_spec(),
         languages: Option<Vec<String>> = languages_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct DocDriftArgs {
+        repo_path: String = repo_spec(),
+        paths: Option<Vec<String>> = Spec::chars_array(
+            "Repo-relative Markdown files or directory prefixes to scan. Omit for every indexed Markdown file.",
+            32,
+            MAX_ARG_CHARS as usize,
+        ),
+        exclude: Option<Vec<String>> = Spec::chars_array(
+            "Repo-relative prefixes to leave out.",
+            32,
+            MAX_ARG_CHARS as usize,
+        ),
+        default_excludes: Option<bool> = Spec::flag("Leave out docs/archive unless a path names something inside it (default true)."),
+        budget: Option<u32> = budget_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct SuspectsArgs {
+        repo_path: String = repo_spec(),
+        symptom: String = path_spec("Symbol that is misbehaving — a qualified node id, or a bare name"),
+        since: String = path_spec("Revision the window opens at (a commit, tag or branch)"),
+        depth: Option<u32> = Spec::int(
+            "How many call edges out from the symptom to follow (default 3)",
+            1,
+            10,
+        ),
+    }
+}
+
+tool_args! {
+    pub(super) struct BlastArgs {
+        repo_path: String = repo_spec(),
+        since: Option<String> = path_spec("The revision the change is measured from; give this or `at`, never both."),
+        at: Option<String> = path_spec("An explicit location (`path:start-end`, `path:line`, or `path`); give this or `since`, never both."),
+        depth: Option<u32> = Spec::int(
+            "Maximum caller hop depth in code graph (default 3, max 10)",
+            1,
+            10,
+        ),
     }
 }
 
@@ -541,10 +624,24 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_impact",
             "DevMap impact",
-            "Downstream blast radius / affected callers for a symbol or file.",
+            "Downstream blast radius / affected callers for a symbol or file. Pass `layers: true` to return distance-banded `blast_radius.layers` alongside `edges` (cannot be combined with `min_rung`).",
             ImpactArgs::properties(),
             &ImpactArgs::required(),
-            envelope_schema(edge_schema()),
+            json!({
+                "type": "object",
+                "properties": {
+                    "available": { "type": "boolean" },
+                    "reason": { "type": ["string", "null"] },
+                    "items": { "type": "array", "items": edge_schema() },
+                    "total": { "type": "integer", "minimum": 0 },
+                    "shown": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "walk_incomplete": { "type": ["string", "null"] },
+                    "edges": envelope_schema(edge_schema()),
+                    "blast_radius": blast_radius_schema()
+                },
+                "required": ["available"]
+            }),
         ),
         tool(
             "devmap_trace",
@@ -610,6 +707,70 @@ pub fn tool_definitions() -> Vec<Value> {
             &AskEvidenceArgs::required(),
             ask_evidence_output_schema(),
         ),
+        tool(
+            "devmap_doc_drift",
+            "DevMap doc drift",
+            "Markdown documentation that references code which no longer exists or has moved, resolved against the latest generation and working tree.",
+            DocDriftArgs::properties(),
+            &DocDriftArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "available": { "type": "boolean" },
+                    "docs_scanned": { "type": "integer", "minimum": 0 },
+                    "docs_total": { "type": "integer", "minimum": 0 },
+                    "findings": { "type": "array" },
+                    "shown": { "type": "integer", "minimum": 0 },
+                    "hidden": { "type": "integer", "minimum": 0 },
+                    "total": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "walk_incomplete": { "type": ["string", "null"] }
+                },
+                "required": ["available", "findings", "shown", "total", "truncated"]
+            }),
+        ),
+        tool(
+            "devmap_suspects",
+            "DevMap suspects",
+            "Which commits since `since` could have caused a symptom. Blames only the lines belonging to symbols the symptom depends on.",
+            SuspectsArgs::properties(),
+            &SuspectsArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "response": envelope_schema(json!({ "type": "object" })),
+                    "scope": { "type": ["object", "null"] }
+                },
+                "required": ["response", "scope"]
+            }),
+        ),
+        tool(
+            "devmap_blast",
+            "DevMap blast",
+            "What a change affects: symbols, files, modules, and test files downstream of the lines touched since `since` or at `at`, preserving `unattributed` ranges.",
+            BlastArgs::properties(),
+            &BlastArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "response": envelope_schema(json!({ "type": "object" })),
+                    "change": { "type": "string" },
+                    "complete": { "type": "boolean" },
+                    "seeds": { "type": "array" },
+                    "unattributed": { "type": "array" },
+                    "impacted": { "type": "array" },
+                    "files": { "type": "array" },
+                    "modules": { "type": "array" },
+                    "affected_tests": { "type": "array" },
+                    "owners": { "type": "array" },
+                    "scope": { "type": ["object", "null"] }
+                },
+                "required": [
+                    "response", "change", "complete", "seeds", "unattributed",
+                    "impacted", "files", "modules", "affected_tests", "owners", "scope"
+                ]
+            }),
+        ),
     ]
 }
 
@@ -662,14 +823,28 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_impact" => {
             let a: ImpactArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::impact_at_rung(
-                &a.repo_path,
-                &a.target,
-                a.budget,
-                a.min_rung.as_deref(),
-                bounds(a.depth, a.min_confidence),
-                None
-            )))
+            if a.layers == Some(true) {
+                if a.min_rung.is_some() {
+                    return Err(
+                        "impact cannot take both layers and min_rung: the distance bands are walked without a rung floor, so the two halves of the answer would describe different graphs"
+                            .into(),
+                    );
+                }
+                Ok(json!(crate::codeintel::impact_layered(
+                    &a.repo_path,
+                    &a.target,
+                    a.budget,
+                )))
+            } else {
+                Ok(json!(crate::codeintel::impact_at_rung(
+                    &a.repo_path,
+                    &a.target,
+                    a.budget,
+                    a.min_rung.as_deref(),
+                    bounds(a.depth, a.min_confidence),
+                    None
+                )))
+            }
         }
         "devmap_trace" => {
             let a: TraceArgs = parse(name, arguments)?;
@@ -758,7 +933,48 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 true,
             )))
         }
-        _ => Err(format!("Unknown tool: {name}").into()),
+        "devmap_doc_drift" => {
+            let a: DocDriftArgs = parse(name, arguments)?;
+            let paths = a.paths.unwrap_or_default();
+            let exclude = a.exclude.unwrap_or_default();
+            let default_excludes = a.default_excludes.unwrap_or(true);
+            Ok(json!(crate::codeintel::doc_drift(
+                &a.repo_path,
+                &paths,
+                &exclude,
+                default_excludes,
+                a.budget,
+            )))
+        }
+        "devmap_suspects" => {
+            let a: SuspectsArgs = parse(name, arguments)?;
+            Ok(json!(crate::codeintel::suspects(
+                &a.repo_path,
+                &a.symptom,
+                &a.since,
+                a.depth,
+            )))
+        }
+        "devmap_blast" => {
+            let a: BlastArgs = parse(name, arguments)?;
+            Ok(json!(crate::codeintel::blast::blast_report(
+                &a.repo_path,
+                a.since.as_deref(),
+                a.at.as_deref(),
+                a.depth,
+            )))
+        }
+        _ => {
+            if let Some(entry) = manifest_tool(name) {
+                Err(format!(
+                    "Tool '{name}' is not served by the waylode profile. Run `{}` via the `devmap` CLI, or pair `devmap mcp` with `WAYLODE_MCP_NO_DEVMAP=1`.",
+                    entry.cli
+                )
+                .into())
+            } else {
+                Err(format!("Unknown tool: {name}").into())
+            }
+        }
     }
 }
 
@@ -907,7 +1123,7 @@ mod tests {
     use super::*;
 
     // Checks only that `tool_definitions()` advertises exactly this module's
-    // `TOOL_NAMES`, in order, and that there are 12. It cannot see upstream's
+    // `TOOL_NAMES`, in order, and that there are 15. It cannot see upstream's
     // list; that comparison is in `scripts/check-schema-parity.mjs`.
     #[test]
     fn advertised_names_match_upstream_tool_names() {
@@ -917,7 +1133,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(advertised, TOOL_NAMES);
-        assert_eq!(TOOL_NAMES.len(), 12);
+        assert_eq!(TOOL_NAMES.len(), 15);
     }
 
     /// A two-hop chain behind one indexed generation: `probe_caller` calls
@@ -1647,5 +1863,97 @@ mod tests {
             "expected delta_caller.rs in ask_evidence files: {out}"
         );
         assert!(out["related_tests"]["available"].is_boolean(), "{out}");
+    }
+
+    #[test]
+    fn waylode_tools_and_key_params_match_shared_manifest() {
+        let manifest = tool_manifest();
+        assert_eq!(manifest.schema_version, 1);
+
+        let mut expected: Vec<&str> = manifest
+            .tools
+            .iter()
+            .filter(|t| t.profiles.iter().any(|p| p == "waylode"))
+            .map(|t| t.name.as_str())
+            .collect();
+        expected.sort_unstable();
+        let mut actual = TOOL_NAMES.to_vec();
+        actual.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "devmap_parity::TOOL_NAMES must match the manifest waylode profile"
+        );
+
+        let defs = tool_definitions();
+        for entry in manifest
+            .tools
+            .iter()
+            .filter(|t| t.profiles.iter().any(|p| p == "waylode"))
+        {
+            let def = defs
+                .iter()
+                .find(|d| d["name"] == entry.name)
+                .unwrap_or_else(|| panic!("missing tool definition for {}", entry.name));
+            let props = def["inputSchema"]["properties"]
+                .as_object()
+                .expect("inputSchema.properties must be an object");
+            for param in &entry.key_params {
+                assert!(
+                    props.contains_key(param),
+                    "waylode tool {} missing manifest key_param '{param}'",
+                    entry.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn impact_supports_layers_true_and_refuses_layers_with_min_rung() {
+        let (_dir, root) = two_hop_repo();
+        let layered = ask(
+            "devmap_impact",
+            json!({ "repo_path": root, "target": "probe_island", "layers": true }),
+        );
+        assert_eq!(layered["available"], true, "{layered}");
+        assert!(
+            layered["blast_radius"]["layers"]["items"].is_array(),
+            "layers=true must return blast_radius.layers: {layered}"
+        );
+
+        let err = handle(
+            "devmap_impact",
+            &json!({ "repo_path": root, "target": "probe_island", "layers": true, "min_rung": "typed" }),
+        )
+        .expect_err("layers=true + min_rung must be refused");
+        assert!(
+            err.message().contains("layers") && err.message().contains("min_rung"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn unlisted_manifest_tool_returns_in_band_cli_fallback_and_unknown_stays_32602() {
+        // Known manifest tool outside the waylode profile -> in-band isError: true with CLI fallback.
+        let fallback_err = handle("devmap_cypher", &json!({}))
+            .expect_err("devmap_cypher is not in waylode profile")
+            .into_message();
+        assert!(
+            !fallback_err.starts_with("Unknown tool:"),
+            "manifest tool must map to in-band tool error, not -32602: {fallback_err}"
+        );
+        assert!(
+            fallback_err.contains("devmap cypher"),
+            "fallback hint must include manifest CLI command: {fallback_err}"
+        );
+
+        // Truly unknown tool not in manifest -> starts with "Unknown tool:" so mcp/mod.rs returns -32602.
+        let unknown_err = handle("devmap_nonexistent", &json!({}))
+            .expect_err("devmap_nonexistent is unknown")
+            .into_message();
+        assert!(
+            unknown_err.starts_with("Unknown tool:"),
+            "unknown tool must preserve -32602 prefix: {unknown_err}"
+        );
     }
 }

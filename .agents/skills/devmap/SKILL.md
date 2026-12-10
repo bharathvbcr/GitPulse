@@ -13,16 +13,21 @@ Lead with the CLI: `devmap <cmd> … --json --root <absolute repo path>` works i
 
 | Question | CLI | DevMap MCP, when available |
 |---|---|---|
+| Index health | `devmap status --json` | `devmap_status` |
 | Definition, callers, and callees | `devmap explore <name> --json` | `devmap_explore` |
 | Find a name | `devmap search <name> --json` | `devmap_search` |
 | Where a behaviour lives, with source and tests | `devmap ask --evidence "<question>" --json` | `devmap_ask_evidence` |
 | Dependencies | `devmap deps <target> --json` | `devmap_dependencies` |
-| Blast radius | `devmap impact <target> --json` | `devmap_impact` |
-| Call chain | `devmap trace <from> <to> --json` | `devmap_trace` |
+| Blast radius (pass `layers: true` for distance bands) | `devmap impact <target> --json` | `devmap_impact` |
+| Callers and callees for multiple targets | `devmap neighbors <targets...> --json` | `devmap_neighbors` |
+| Call chain | `devmap trace <a> <b> --json` | `devmap_trace` |
 | Candidate tests | `devmap affected <target> --json` | `devmap_affected_tests` |
 | Dead-code candidates | `devmap dead --json` | `devmap_dead_symbols` |
+| Duplicate or similar code groups | `devmap clones --json` | `devmap_clones` |
 | Docs that name code which moved or is gone | `devmap doc-drift --json` | `devmap_doc_drift` |
-| Proposed edit | `devmap preview --help` for installed syntax | `devmap_preview` |
+| Regression suspects for a symptom | `devmap suspects <symptom> --since <rev> --json` | `devmap_suspects` |
+| Change-set blast radius | `devmap blast --since <rev> --json` | `devmap_blast` |
+| Proposed edit | `devmap preview <file> --json` | `devmap_preview` |
 
 Read `available` or `resolution`, `reason`, `shown`, `total`, `truncated`, and `walk_incomplete` wherever present. Dead rows carry their own confidence. 0.9 means no inbound evidence *and* the symbol's language has earned the confident tier against a labelled fixture and a labelled corpus record; any other language's would-be 0.9 row comes back at 0.4 with `confident_tier_unproven`. Rows at 0.4 are unconfirmed — `only_ambiguous_callers`, unresolved namesake, coverage-capped, `confident_tier_unproven`, `external_supertype` (a method on a class inheriting from a library type whose contract DevMap does not know, which may call it by name), `object_literal_member` (reached through the object, by key), or `exported_unreferenced` (an export the manifest or the language proves module-private) — and carry `evidence` with the unbound-site count and the first `first_path:first_line` to check. `excluded` counts, per language, the uncalled symbols never examined (`not_examined` for visibility, `exempt` by reason): an empty or short list over a mostly-exported corpus is not "no dead code". `NoNamesake` is an explained ledger gap, not a dead finding. A partial walk can omit callers even when `truncated` is false. An evidence pack's `related_tests` and `role` come from call edges and test-runner annotations, not from running anything. Candidate tests are not measured test coverage; direct callers may be affected, not necessarily broken. Check source and actual tests before claiming a cause or safe deletion.
 

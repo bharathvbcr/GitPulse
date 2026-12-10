@@ -478,6 +478,11 @@ export function pinReading(reader, devcouncil, head, checkout, file, parse) {
 /** The contract Manvi owns and GitPulse copies, relative to either checkout. */
 export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
 
+/** The DevMap tool catalog manifest DevCouncil owns and GitPulse vendors. */
+export const DEVMAP_TOOLS_MANIFEST = path.join("protocols", "devmap", "tools.v1.json");
+const DEVMAP_SKILL_FILE = path.join(".agents", "skills", "devmap", "SKILL.md");
+const AGENTS_MD_FILE = "AGENTS.md";
+
 /**
  * A copied contract against its owner's file, byte for byte. Unlike a schema
  * number, there is nothing to compare but the text, so any difference is
@@ -496,6 +501,243 @@ export function contractRow(reader, copy, ownerCheckout) {
   return readFileSync(copy, "utf8") === readFileSync(owned, "utf8")
     ? { reader, verdict: "match", detail: `identical to ${owned}` }
     : { reader, verdict: "stale", detail: `differs from ${owned}; copy Manvi's file over GitPulse's and update the Rust side to it` };
+}
+
+/**
+ * Byte-for-byte parity between GitPulse's vendored DevMap tool manifest and
+ * DevCouncil's canonical `protocols/devmap/tools.v1.json`.
+ *
+ * @param {string} copy GitPulse's vendored manifest path
+ * @param {string | null} devcouncil DevCouncil checkout root, or null when absent
+ * @returns {Row}
+ */
+export function devmapToolsManifestRow(copy, devcouncil) {
+  const reader = "Waylode copy of DevCouncil devmap tool manifest";
+  if (devcouncil === null) return { reader, verdict: "absent", detail: "no DevCouncil checkout found" };
+  const owned = path.join(devcouncil, DEVMAP_TOOLS_MANIFEST);
+  if (!existsSync(owned)) return { reader, verdict: "unverifiable", detail: `${owned} is missing` };
+  if (!existsSync(copy)) return { reader, verdict: "unverifiable", detail: `${copy} is missing` };
+  return readFileSync(copy, "utf8") === readFileSync(owned, "utf8")
+    ? { reader, verdict: "match", detail: `identical to ${owned}` }
+    : { reader, verdict: "stale", detail: `differs from ${owned}; copy DevCouncil's ${DEVMAP_TOOLS_MANIFEST} into GitPulse and update consumers` };
+}
+
+/**
+ * Parse a `protocols/devmap/tools.v1.json` manifest file.
+ *
+ * @param {string} manifestPath
+ * @returns {{ tools: Array<{ name: string, ipc_cmd: string, cli: string, profiles: string[], key_params: string[] }> } | { error: string }}
+ */
+function loadDevmapToolsManifest(manifestPath) {
+  if (!existsSync(manifestPath)) return { error: `${manifestPath} is missing` };
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
+    if (!Array.isArray(parsed?.tools) || parsed.tools.length === 0) {
+      return { error: `${manifestPath} has no tools array` };
+    }
+    return parsed;
+  } catch (err) {
+    return { error: `${manifestPath} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+/**
+ * Extract the field names declared inside a `struct <Name> { ... }` block in
+ * `devmap_parity.rs` (comments stripped).
+ *
+ * @param {string} source
+ * @param {string} structName
+ * @returns {Set<string> | null}
+ */
+function rustStructFields(source, structName) {
+  const code = withoutComments(source);
+  const re = new RegExp(`\\bstruct\\s+${structName}\\s*\\{([\\s\\S]*?)\\}`);
+  const match = re.exec(code);
+  if (!match) return null;
+  const fields = new Set();
+  for (const m of match[1].matchAll(/(?:^|[,\n])\s*(?:pub(?:\([^)]*\))?\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:/g)) {
+    fields.add(m[1]);
+  }
+  return fields;
+}
+
+/**
+ * Validate `src-tauri/src/mcp/devmap_parity.rs` against the vendored manifest:
+ * `TOOL_NAMES` must match the `waylode` profile set, and key parameters
+ * (including `ImpactArgs.layers`) must be declared on their argument structs.
+ *
+ * @param {string} manifestPath
+ * @param {string} parityPath
+ * @returns {Row}
+ */
+export function devmapParityManifestRow(
+  manifestPath = path.join(REPO_ROOT, DEVMAP_TOOLS_MANIFEST),
+  parityPath = path.join(REPO_ROOT, GITPULSE_TOOLS_FILE),
+) {
+  const reader = "Waylode devmap_parity.rs (vs tools.v1.json)";
+  const manifest = loadDevmapToolsManifest(manifestPath);
+  if ("error" in manifest) return { reader, verdict: "unverifiable", detail: manifest.error };
+  if (!existsSync(parityPath)) return { reader, verdict: "unverifiable", detail: `${parityPath} is missing` };
+  const source = readFileSync(parityPath, "utf8");
+  const actual = gitpulseToolNames(source);
+  if (actual === null) return { reader, verdict: "unverifiable", detail: `no TOOL_NAMES list in ${parityPath}` };
+
+  const expectedTools = manifest.tools.filter((t) => Array.isArray(t.profiles) && t.profiles.includes("waylode"));
+  const expectedSet = new Set(expectedTools.map((t) => t.name));
+  const actualSet = new Set(actual);
+
+  const missing = [...expectedSet].filter((name) => !actualSet.has(name));
+  const extra = [...actualSet].filter((name) => !expectedSet.has(name));
+  if (missing.length > 0 || extra.length > 0) {
+    const parts = [];
+    if (missing.length > 0) parts.push(`missing waylode tools: ${missing.join(", ")}`);
+    if (extra.length > 0) parts.push(`untagged extra tools: ${extra.join(", ")}`);
+    return { reader, verdict: "stale", detail: parts.join("; ") };
+  }
+
+  /** @type {Record<string, string>} */
+  const structByTool = {
+    devmap_search: "SearchArgs",
+    devmap_dependencies: "DependenciesArgs",
+    devmap_impact: "ImpactArgs",
+    devmap_trace: "TraceArgs",
+    devmap_neighbors: "NeighborsArgs",
+    devmap_preview: "PreviewArgs",
+    devmap_explore: "ExploreArgs",
+    devmap_affected_tests: "AffectedTestsArgs",
+    devmap_ask_evidence: "AskEvidenceArgs",
+    devmap_doc_drift: "DocDriftArgs",
+    devmap_suspects: "SuspectsArgs",
+    devmap_blast: "BlastArgs",
+  };
+  const missingParams = [];
+  for (const tool of expectedTools) {
+    const structName = structByTool[tool.name];
+    if (!structName) continue;
+    const fields = rustStructFields(source, structName);
+    if (fields === null) {
+      missingParams.push(`${tool.name}: struct ${structName} not found`);
+      continue;
+    }
+    for (const param of tool.key_params ?? []) {
+      if (!fields.has(param)) missingParams.push(`${tool.name}.${param}`);
+    }
+  }
+  if (missingParams.length > 0) {
+    return { reader, verdict: "stale", detail: `missing manifest key_params: ${missingParams.join(", ")}` };
+  }
+  return { reader, verdict: "match", detail: `${actual.length} waylode tools and key_params match manifest` };
+}
+
+/**
+ * Validate `.agents/skills/devmap/SKILL.md` against the vendored manifest:
+ * every `devmap_*` tool listed in the table must exist in the manifest, its CLI
+ * column must match the manifest's CLI subcommand prefix, and every `waylode`
+ * profile tool must be represented.
+ *
+ * @param {string} manifestPath
+ * @param {string} skillPath
+ * @returns {Row}
+ */
+export function devmapSkillManifestRow(
+  manifestPath = path.join(REPO_ROOT, DEVMAP_TOOLS_MANIFEST),
+  skillPath = path.join(REPO_ROOT, DEVMAP_SKILL_FILE),
+) {
+  const reader = "Waylode .agents/skills/devmap/SKILL.md (vs tools.v1.json)";
+  const manifest = loadDevmapToolsManifest(manifestPath);
+  if ("error" in manifest) return { reader, verdict: "unverifiable", detail: manifest.error };
+  if (!existsSync(skillPath)) return { reader, verdict: "unverifiable", detail: `${skillPath} is missing` };
+  const text = readFileSync(skillPath, "utf8");
+  const byName = new Map(manifest.tools.map((t) => [t.name, t]));
+
+  const tableRows = [];
+  const problems = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim().startsWith("|")) continue;
+    const cells = line.split("|").map((c) => c.trim()).filter(Boolean);
+    if (cells.length < 3) continue;
+    const mcpMatch = cells[2].match(/`(devmap_[a-z0-9_]+)`/);
+    if (!mcpMatch) continue;
+    const toolName = mcpMatch[1];
+    const cliMatch = cells[1].match(/`(devmap\s+[^`]+)`/);
+    const cliText = cliMatch ? cliMatch[1] : "";
+    tableRows.push(toolName);
+    const entry = byName.get(toolName);
+    if (!entry) {
+      problems.push(`unknown tool ${toolName}`);
+      continue;
+    }
+    // Compare the CLI command prefix (e.g. `devmap doc-drift`, `devmap ask --evidence`).
+    const expectedPrefix = entry.cli.split(/\s+</)[0].split(/\s+"</)[0].split(/\s+--since/)[0].trim();
+    if (!cliText.startsWith(expectedPrefix)) {
+      problems.push(`${toolName} CLI "${cliText}" does not start with "${expectedPrefix}"`);
+    }
+  }
+  if (tableRows.length === 0) {
+    return { reader, verdict: "unverifiable", detail: `no devmap_* table rows found in ${skillPath}` };
+  }
+  const tableSet = new Set(tableRows);
+  const waylodeMissing = manifest.tools
+    .filter((t) => Array.isArray(t.profiles) && t.profiles.includes("waylode") && !tableSet.has(t.name))
+    .map((t) => t.name);
+  if (waylodeMissing.length > 0) {
+    problems.push(`missing waylode tools in table: ${waylodeMissing.join(", ")}`);
+  }
+  if (problems.length > 0) {
+    return { reader, verdict: "stale", detail: problems.join("; ") };
+  }
+  return { reader, verdict: "match", detail: `${tableRows.length} skill table rows match manifest` };
+}
+
+/**
+ * Validate `AGENTS.md` against the vendored manifest: every `devmap_*` name
+ * cited must exist in the manifest, and the `waylode-mcp` tool list must match
+ * the manifest's `waylode` profile.
+ *
+ * @param {string} manifestPath
+ * @param {string} agentsPath
+ * @returns {Row}
+ */
+export function devmapAgentsManifestRow(
+  manifestPath = path.join(REPO_ROOT, DEVMAP_TOOLS_MANIFEST),
+  agentsPath = path.join(REPO_ROOT, AGENTS_MD_FILE),
+) {
+  const reader = "Waylode AGENTS.md (vs tools.v1.json)";
+  const manifest = loadDevmapToolsManifest(manifestPath);
+  if ("error" in manifest) return { reader, verdict: "unverifiable", detail: manifest.error };
+  if (!existsSync(agentsPath)) return { reader, verdict: "unverifiable", detail: `${agentsPath} is missing` };
+  const text = readFileSync(agentsPath, "utf8");
+  const allNames = new Set(manifest.tools.map((t) => t.name));
+  const problems = [];
+
+  for (const m of text.matchAll(/\b(devmap_[a-z][a-z0-9_]*)\b/g)) {
+    const name = m[1];
+    if (!allNames.has(name)) problems.push(`unknown tool ${name}`);
+  }
+
+  const listMatch = text.match(/`devmap_\*`\s+tool set on\s+`waylode-mcp`\s*\(([^)]+)\)/);
+  if (!listMatch) {
+    return { reader, verdict: "unverifiable", detail: `no waylode-mcp tool list found in ${agentsPath}` };
+  }
+  const listed = listMatch[1]
+    .split(",")
+    .map((s) => s.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .map((suffix) => (suffix.startsWith("devmap_") ? suffix : `devmap_${suffix}`));
+  const listedSet = new Set(listed);
+  const expectedWaylode = manifest.tools
+    .filter((t) => Array.isArray(t.profiles) && t.profiles.includes("waylode"))
+    .map((t) => t.name);
+  const expectedSet = new Set(expectedWaylode);
+
+  const missing = expectedWaylode.filter((name) => !listedSet.has(name));
+  const extra = listed.filter((name) => !expectedSet.has(name));
+  if (missing.length > 0) problems.push(`missing waylode tools: ${missing.join(", ")}`);
+  if (extra.length > 0) problems.push(`unexpected waylode tools: ${extra.join(", ")}`);
+  if (problems.length > 0) {
+    return { reader, verdict: "stale", detail: problems.join("; ") };
+  }
+  return { reader, verdict: "match", detail: `${listed.length} waylode-mcp tools in AGENTS.md match manifest` };
 }
 
 /**
@@ -718,6 +960,10 @@ export async function collect({ app, timeoutMs, env = process.env }) {
 
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
+  rows.push(devmapToolsManifestRow(path.join(REPO_ROOT, DEVMAP_TOOLS_MANIFEST), devcouncil));
+  rows.push(devmapParityManifestRow());
+  rows.push(devmapSkillManifestRow());
+  rows.push(devmapAgentsManifestRow());
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
   return { owner, ownerError: null, devcouncil, rows };
 }

@@ -7,10 +7,15 @@ import { afterAll, describe, expect, it } from "vitest";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
+  DEVMAP_TOOLS_MANIFEST,
   SCHEMAS,
   SERVE_CONTRACT,
   contractRow,
+  devmapAgentsManifestRow,
+  devmapParityManifestRow,
   devmapReading,
+  devmapSkillManifestRow,
+  devmapToolsManifestRow,
   gitpulseToolNames,
   jarvisPin,
   judge,
@@ -606,4 +611,131 @@ process.stdin.on("data", (c) => {
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
     },
   );
+});
+
+describe("shared DevMap tool manifest parity checks", () => {
+  const sampleManifest = {
+    schema_version: 1,
+    tools: [
+      {
+        name: "devmap_status",
+        ipc_cmd: "status",
+        cli: "devmap status",
+        profiles: ["all", "core", "waylode"],
+        key_params: [],
+      },
+      {
+        name: "devmap_impact",
+        ipc_cmd: "impact",
+        cli: "devmap impact <target>",
+        profiles: ["all", "core", "waylode"],
+        key_params: ["target", "layers"],
+      },
+      {
+        name: "devmap_cypher",
+        ipc_cmd: "cypher",
+        cli: "devmap cypher \"<query>\"",
+        profiles: ["all"],
+        key_params: ["query"],
+      },
+    ],
+  };
+
+  it("checks byte-for-byte parity against DevCouncil's tools.v1.json", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-tools-manifest-"));
+    tempDirs.push(dir);
+    const ownedDir = path.join(dir, "devcouncil");
+    const owned = path.join(ownedDir, DEVMAP_TOOLS_MANIFEST);
+    const copy = path.join(dir, "copy.json");
+    mkdirSync(path.dirname(owned), { recursive: true });
+    const body = JSON.stringify(sampleManifest, null, 2) + "\n";
+    writeFileSync(owned, body);
+    writeFileSync(copy, body);
+
+    expect(devmapToolsManifestRow(copy, ownedDir).verdict).toBe("match");
+    expect(devmapToolsManifestRow(copy, null).verdict).toBe("absent");
+
+    writeFileSync(copy, body + "\n");
+    const stale = devmapToolsManifestRow(copy, ownedDir);
+    expect(stale.verdict).toBe("stale");
+    expect(stale.detail).toContain("differs from");
+  });
+
+  it("flags missing waylode tools or missing key_params in devmap_parity.rs", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-parity-manifest-"));
+    tempDirs.push(dir);
+    const manifestPath = path.join(dir, "tools.v1.json");
+    const parityPath = path.join(dir, "devmap_parity.rs");
+    writeFileSync(manifestPath, JSON.stringify(sampleManifest));
+
+    writeFileSync(
+      parityPath,
+      `pub const TOOL_NAMES: &[&str] = &["devmap_status", "devmap_impact"];
+       pub(super) struct ImpactArgs { repo_path: String, target: String, layers: Option<bool> }`,
+    );
+    expect(devmapParityManifestRow(manifestPath, parityPath).verdict).toBe("match");
+
+    // Drop layers from ImpactArgs -> stale.
+    writeFileSync(
+      parityPath,
+      `pub const TOOL_NAMES: &[&str] = &["devmap_status", "devmap_impact"];
+       pub(super) struct ImpactArgs { repo_path: String, target: String }`,
+    );
+    const missingParam = devmapParityManifestRow(manifestPath, parityPath);
+    expect(missingParam.verdict).toBe("stale");
+    expect(missingParam.detail).toContain("devmap_impact.layers");
+
+    // Drop devmap_impact from TOOL_NAMES -> stale.
+    writeFileSync(
+      parityPath,
+      `pub const TOOL_NAMES: &[&str] = &["devmap_status"];
+       pub(super) struct ImpactArgs { repo_path: String, target: String, layers: Option<bool> }`,
+    );
+    const missingTool = devmapParityManifestRow(manifestPath, parityPath);
+    expect(missingTool.verdict).toBe("stale");
+    expect(missingTool.detail).toContain("devmap_impact");
+  });
+
+  it("validates SKILL.md table rows and AGENTS.md waylode-mcp tool list against the manifest", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-docs-manifest-"));
+    tempDirs.push(dir);
+    const manifestPath = path.join(dir, "tools.v1.json");
+    const skillPath = path.join(dir, "SKILL.md");
+    const agentsPath = path.join(dir, "AGENTS.md");
+    writeFileSync(manifestPath, JSON.stringify(sampleManifest));
+
+    writeFileSync(
+      skillPath,
+      `| Question | CLI | DevMap MCP |\n|---|---|---|\n| Status | \`devmap status --json\` | \`devmap_status\` |\n| Impact | \`devmap impact <target> --json\` | \`devmap_impact\` |\n`,
+    );
+    expect(devmapSkillManifestRow(manifestPath, skillPath).verdict).toBe("match");
+
+    writeFileSync(
+      skillPath,
+      `| Question | CLI | DevMap MCP |\n|---|---|---|\n| Status | \`devmap status --json\` | \`devmap_status\` |\n| Impact | \`devmap wrong <target>\` | \`devmap_impact\` |\n`,
+    );
+    const badCli = devmapSkillManifestRow(manifestPath, skillPath);
+    expect(badCli.verdict).toBe("stale");
+    expect(badCli.detail).toContain("devmap_impact");
+
+    writeFileSync(
+      agentsPath,
+      "- Prefer the full `devmap_*` tool set on `waylode-mcp` (status, impact).\n",
+    );
+    expect(devmapAgentsManifestRow(manifestPath, agentsPath).verdict).toBe("match");
+
+    writeFileSync(
+      agentsPath,
+      "- Prefer the full `devmap_*` tool set on `waylode-mcp` (status).\n",
+    );
+    const driftedAgents = devmapAgentsManifestRow(manifestPath, agentsPath);
+    expect(driftedAgents.verdict).toBe("stale");
+    expect(driftedAgents.detail).toContain("devmap_impact");
+  });
+
+  it("passes against the committed repo files", () => {
+    expect(devmapParityManifestRow().verdict).toBe("match");
+    expect(devmapSkillManifestRow().verdict).toBe("match");
+    expect(devmapAgentsManifestRow().verdict).toBe("match");
+  });
 });
