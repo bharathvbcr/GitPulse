@@ -34,15 +34,46 @@ const pr: PullRequestDetail = {
 
 describe("describePrAction", () => {
   it("says every action is published, and where", () => {
-    for (const action of [
-      { kind: "create", title: "t", body: "", base: "main", draft: false } as const,
-      { kind: "review", number: 7, verdict: "approve", body: "" } as const,
-      { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: pr.head_oid } as const,
-    ]) {
+    const actions: import("./types").PrAction[] = [
+      { kind: "create", title: "t", body: "", base: "main", draft: false },
+      { kind: "review", number: 7, verdict: "approve", body: "" },
+      { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: pr.head_oid },
+      { kind: "comment", number: 7, body: "LGTM" },
+      { kind: "reply_thread", number: 7, thread_id: "PRRT_1", body: "Done" },
+      { kind: "resolve_thread", number: 7, thread_id: "PRRT_1", resolved: true },
+      {
+        kind: "inline_review",
+        number: 7,
+        verdict: "request_changes",
+        body: "Please fix",
+        comments: [{ path: "src/a.ts", line: 10, side: "RIGHT", body: "Check null" }],
+      },
+    ];
+    for (const action of actions) {
       expect(describePrAction(action, "acme/gitpulse", { pr, headBranch: "feat/x" }).message).toContain(
         "published on GitHub (acme/gitpulse)",
       );
     }
+  });
+
+  it("describes batched inline review submissions with comment previews", () => {
+    const confirmation = describePrAction(
+      {
+        kind: "inline_review",
+        number: 7,
+        verdict: "request_changes",
+        body: "Two small issues",
+        comments: [
+          { path: "src/auth.ts", line: 14, side: "RIGHT", body: "Handle empty token" },
+        ],
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(confirmation.destructive).toBe(false);
+    expect(confirmation.message).toContain("Request changes on #7 Add search with 1 inline comment?");
+    expect(confirmation.message).toContain("Two small issues");
+    expect(confirmation.message).toContain("src/auth.ts:14 — Handle empty token");
   });
 
   it("names the pinned head and the branch deletion on a merge, and marks it destructive", () => {

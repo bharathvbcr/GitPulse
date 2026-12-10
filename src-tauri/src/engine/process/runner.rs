@@ -126,6 +126,39 @@ pub fn run_command_in_env(
     Err(err.into())
 }
 
+/// Runs `program` with a hard timeout, optional stdin payload, and bounded pipes.
+///
+/// `cwd` is optional. When set, it must already be a directory the caller has
+/// judged (a validated repo, or a path `sandbox_join` produced). This helper
+/// does not re-validate the path. Non-zero exits are returned, not raised.
+pub fn capture_command_with_stdin(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<CapturedOutput, CommandError> {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let cmd = build_capture_command_in(
+        program,
+        args,
+        cwd,
+        extra_env,
+        path_var.as_deref(),
+        home.as_deref(),
+        PathSource::Inherited,
+    );
+    let out = run_bounded(cmd, program, timeout, stdin_bytes)?.require_complete(program)?;
+    Ok(CapturedOutput {
+        stdout: out.stdout,
+        stderr: out.stderr,
+        success: out.success,
+        status_code: out.status_code,
+    })
+}
+
 /// Runs `program` with a hard timeout and bounded pipes.
 ///
 /// `cwd` is optional. When set, it must already be a directory the caller has
@@ -138,18 +171,7 @@ pub fn capture_command(
     timeout: Duration,
     extra_env: &[(&str, &str)],
 ) -> Result<CapturedOutput, CommandError> {
-    let path_var = std::env::var_os("PATH");
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    capture_command_with_env(
-        program,
-        args,
-        cwd,
-        timeout,
-        extra_env,
-        path_var.as_deref(),
-        home.as_deref(),
-        PathSource::Inherited,
-    )
+    capture_command_with_stdin(program, args, cwd, timeout, extra_env, None)
 }
 
 /// [`capture_command_with_env`] for a tool that reads repository-controlled

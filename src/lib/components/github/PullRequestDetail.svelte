@@ -22,9 +22,24 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewThread,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestTimeline,
+  } from "../../github/types";
+  import {
+    applyThreadReply,
+    applyThreadResolved,
+    applyTopLevelComment,
+    formatReviewThreadForAgent,
+    toInlineReviewComments,
+  } from "../../github/prTimeline";
+  import PrConversationTimeline from "./PrConversationTimeline.svelte";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import UnifiedPatchView, { type PatchJumpTarget } from "../UnifiedPatchView.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -171,16 +186,27 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "conversation" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let inlineReviewBody = $state("");
+
+  let timeline = $state<PullRequestTimeline | null>(null);
+  let timelineLoading = $state(false);
+  let timelineError = $state<string | null>(null);
+  let timelineGuard: AsyncGuard | null = null;
+  let loadedTimelineKey = "";
+  let busyThreadIds = $state<Set<string>>(new Set());
+  let jumpTarget = $state<PatchJumpTarget | null>(null);
+  let jumpNonce = 0;
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const unresolvedThreadCount = $derived(timeline?.unresolved_thread_count ?? 0);
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -214,6 +240,158 @@
     }
   }
 
+  async function handleSendThreadToAgent(thread: PrReviewThread) {
+    const prompt = formatReviewThreadForAgent(thread, number);
+    if (!prompt) return;
+    const sent = await sendToAgentFromPage(prompt, repoPath);
+    if (sent) {
+      toastStore.success(`Sent review thread on ${thread.path} to agent.`);
+    }
+  }
+
+  async function loadTimeline(force = false) {
+    const key = `${repoPath}:${number}`;
+    if (!force && loadedTimelineKey === key && timeline !== null) return;
+    timelineGuard?.cancel();
+    const guard = createAsyncGuard();
+    timelineGuard = guard;
+    timelineLoading = true;
+    timelineError = null;
+    try {
+      const next = await invoke<PullRequestTimeline>("cmd_github_pr_timeline", { repoPath, number });
+      if (guard.isLive()) {
+        timeline = next;
+        loadedTimelineKey = key;
+      }
+    } catch (error) {
+      if (guard.isLive()) timelineError = failure("load", `#${number} conversation`, error);
+    } finally {
+      if (guard.isLive()) timelineLoading = false;
+    }
+  }
+
+  function setThreadBusy(threadId: string, active: boolean) {
+    const next = new Set(busyThreadIds);
+    if (active) next.add(threadId);
+    else next.delete(threadId);
+    busyThreadIds = next;
+  }
+
+  async function handleReplyThread(threadId: string, body: string) {
+    if (busy || busyThreadIds.has(threadId)) return;
+    setThreadBusy(threadId, true);
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrAction(
+        repoPath,
+        { kind: "reply_thread", number, thread_id: threadId, body },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return;
+      if (timeline) {
+        timeline = applyThreadReply(timeline, threadId, body);
+      }
+      toastStore.success(withVerdict("Reply posted.", result.policy));
+      void loadTimeline(true);
+    } catch (error) {
+      actionError = failure("post", "the thread reply", error);
+    } finally {
+      setThreadBusy(threadId, false);
+    }
+  }
+
+  async function handleToggleResolveThread(threadId: string, resolved: boolean) {
+    if (busy || busyThreadIds.has(threadId)) return;
+    setThreadBusy(threadId, true);
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrAction(
+        repoPath,
+        { kind: "resolve_thread", number, thread_id: threadId, resolved },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return;
+      if (timeline) {
+        timeline = applyThreadResolved(timeline, threadId, resolved);
+      }
+      toastStore.success(
+        withVerdict(resolved ? "Thread resolved." : "Thread reopened.", result.policy),
+      );
+    } catch (error) {
+      actionError = failure(resolved ? "resolve" : "reopen", "the review thread", error);
+    } finally {
+      setThreadBusy(threadId, false);
+    }
+  }
+
+  async function handlePostTopLevelComment(body: string) {
+    if (busy) return;
+    busy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrAction(
+        repoPath,
+        { kind: "comment", number, body },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return;
+      if (timeline) {
+        timeline = applyTopLevelComment(timeline, body);
+      }
+      toastStore.success(withVerdict("Comment posted.", result.policy));
+      void loadTimeline(true);
+    } catch (error) {
+      actionError = failure("post", "the comment", error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function publishInlineReview(verdict: PrReviewVerdict) {
+    if (busy || locked || prComments.length === 0) return;
+    busy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrAction(
+        repoPath,
+        {
+          kind: "inline_review",
+          number,
+          verdict,
+          body: inlineReviewBody,
+          commit_id: detail?.head_oid || undefined,
+          comments: toInlineReviewComments(prComments),
+        },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return;
+      reviewCommentsStore.clearScope(reviewScopeKey);
+      inlineReviewBody = "";
+      onChanged(withVerdict("Inline review published.", result.policy));
+      await Promise.all([load(), loadTimeline(true)]);
+    } catch (error) {
+      actionError = failure("publish", "the inline review", error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function handleJumpToFile(thread: PrReviewThread) {
+    jumpNonce += 1;
+    jumpTarget = {
+      path: thread.path,
+      line: thread.line ?? thread.original_line ?? 1,
+      side: thread.diff_side === "LEFT" ? "LEFT" : "RIGHT",
+      nonce: jumpNonce,
+    };
+    activeTab = "files";
+    void loadDiff();
+  }
+
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedDiffKey === key && diff !== null) return;
@@ -235,21 +413,35 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  function selectTab(tab: "overview" | "conversation" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void loadTimeline();
+    } else if (tab === "conversation") {
+      void loadTimeline();
+    }
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    timelineGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    timeline = null;
+    timelineLoading = false;
+    timelineError = null;
+    loadedTimelineKey = "";
+    jumpTarget = null;
+    inlineReviewBody = "";
+    void loadTimeline();
     return () => {
       diffGuard?.cancel();
+      timelineGuard?.cancel();
     };
   });
 
@@ -286,6 +478,7 @@
         class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "overview"}
         data-active={activeTab === "overview" ? "true" : "false"}
+        data-testid="pr-tab-overview"
         onclick={() => selectTab("overview")}
       >
         {#if macos && activeTab === "overview"}
@@ -301,9 +494,34 @@
       <button
         type="button"
         role="tab"
+        class="gp-seg-btn px-2! text-micro inline-flex items-center gap-1"
+        aria-selected={activeTab === "conversation"}
+        data-active={activeTab === "conversation" ? "true" : "false"}
+        data-testid="pr-tab-conversation"
+        onclick={() => selectTab("conversation")}
+      >
+        {#if macos && activeTab === "conversation"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Conversation</span>
+        {#if unresolvedThreadCount > 0}
+          <span class="gp-chip" data-tone="warn" data-testid="pr-tab-conversation-badge">
+            {unresolvedThreadCount}
+          </span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        role="tab"
         class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "files"}
         data-active={activeTab === "files" ? "true" : "false"}
+        data-testid="pr-tab-files"
         onclick={() => selectTab("files")}
       >
         {#if macos && activeTab === "files"}
@@ -317,7 +535,28 @@
         <span>Files ({detail.changed_files})</span>
       </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "conversation"}
+      {#if timelineLoading && !timeline}
+        <Skeleton variant="text" count={4} />
+      {:else if timelineError}
+        <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+          <span>{timelineError}</span>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadTimeline(true)}>Try again</button>
+        </div>
+      {:else if timeline}
+        <PrConversationTimeline
+          {timeline}
+          {open}
+          busy={busy || locked}
+          {busyThreadIds}
+          onJumpToFile={handleJumpToFile}
+          onReplyThread={handleReplyThread}
+          onToggleResolveThread={handleToggleResolveThread}
+          onPostComment={handlePostTopLevelComment}
+          onSendThreadToAgent={handleSendThreadToAgent}
+        />
+      {/if}
+    {:else if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -327,40 +566,86 @@
         </div>
       {:else if diff}
         {#if prComments.length > 0}
-          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
-            <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
-            </span>
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="primary"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments"
-              onclick={() => void sendPrCommentsToAgent("terminal")}
-            >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
-            </button>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments-mavi"
-              onclick={() => void sendPrCommentsToAgent("mavi")}
-            >
-              Send to Mavi
-            </button>
-            <button
-              type="button"
-              class="gp-btn ml-auto"
-              data-variant="ghost"
-              data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-            >
-              Clear
-            </button>
+          <div class="rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-2 space-y-2 text-micro" data-testid="pr-review-comments-bar">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
+                {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+              </span>
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="primary"
+                data-size="sm"
+                disabled={sendingComments}
+                data-testid="pr-send-review-comments"
+                onclick={() => void sendPrCommentsToAgent("terminal")}
+              >
+                Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+              </button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={sendingComments}
+                data-testid="pr-send-review-comments-mavi"
+                onclick={() => void sendPrCommentsToAgent("mavi")}
+              >
+                Send to Mavi
+              </button>
+              <button
+                type="button"
+                class="gp-btn ml-auto"
+                data-variant="ghost"
+                data-size="sm"
+                onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+              >
+                Clear
+              </button>
+            </div>
+            {#if open}
+              <div class="space-y-1.5" data-testid="pr-inline-review-publish-bar">
+                <textarea
+                  class="gp-field-multi w-full min-h-12 font-sans text-xs"
+                  placeholder="Optional summary to publish with these inline comments…"
+                  aria-label={`Inline review summary for #${number}`}
+                  bind:value={inlineReviewBody}
+                  disabled={busy || locked}
+                ></textarea>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy || locked}
+                    data-testid="pr-publish-inline-approve"
+                    onclick={() => void publishInlineReview("approve")}
+                  >
+                    Approve with {prComments.length} comment{prComments.length === 1 ? "" : "s"}…
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy || locked}
+                    data-testid="pr-publish-inline-comment"
+                    onclick={() => void publishInlineReview("comment")}
+                  >
+                    Comment with {prComments.length}…
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-variant="danger"
+                    disabled={busy || locked}
+                    data-testid="pr-publish-inline-request-changes"
+                    onclick={() => void publishInlineReview("request_changes")}
+                  >
+                    Request changes ({prComments.length})…
+                  </button>
+                </div>
+              </div>
+            {/if}
           </div>
         {/if}
         <UnifiedPatchView
@@ -371,6 +656,12 @@
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          {jumpTarget}
+          reviewThreads={timeline?.review_threads ?? []}
+          {busyThreadIds}
+          onReplyThread={open ? handleReplyThread : undefined}
+          onToggleResolveThread={open ? handleToggleResolveThread : undefined}
+          onSendThreadToAgent={handleSendThreadToAgent}
         />
       {/if}
     {:else}

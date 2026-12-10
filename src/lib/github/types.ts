@@ -235,6 +235,77 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PrCheckRun` in src-tauri/src/github/pr_timeline.rs. */
+export interface PrCheckRun {
+  name: string;
+  status: string;
+  conclusion: string;
+  outcome: string;
+  details_url: string;
+  completed_at: string;
+}
+
+/** Mirrors `PrReviewThreadComment` in src-tauri/src/github/pr_timeline.rs. */
+export interface PrReviewThreadComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PrReviewThread` in src-tauri/src/github/pr_timeline.rs. */
+export interface PrReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  start_line: number | null;
+  diff_side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  diff_hunk: string;
+  created_at: string;
+  comments: PrReviewThreadComment[];
+  comments_truncated: boolean;
+}
+
+/** Mirrors `PrTimelineEvent` in src-tauri/src/github/pr_timeline.rs. */
+export interface PrTimelineEvent {
+  id: string;
+  kind: string;
+  created_at: string;
+  author: string;
+  title: string;
+  body: string;
+  oid: string | null;
+  state: string | null;
+  url: string | null;
+  thread_id: string | null;
+}
+
+/** Mirrors `PullRequestTimeline` in src-tauri/src/github/pr_timeline.rs. */
+export interface PullRequestTimeline {
+  number: number;
+  events: PrTimelineEvent[];
+  review_threads: PrReviewThread[];
+  checks: PrCheckRun[];
+  unresolved_thread_count: number;
+  resolved_thread_count: number;
+  truncated: boolean;
+  truncation_notice: string | null;
+}
+
+/** Mirrors `PrInlineReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PrInlineReviewComment {
+  path: string;
+  line: number;
+  side: "LEFT" | "RIGHT";
+  body: string;
+  start_line?: number;
+  start_side?: "LEFT" | "RIGHT";
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
@@ -242,7 +313,18 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "comment"; number: number; body: string }
+  | { kind: "reply_thread"; number: number; thread_id: string; body: string }
+  | { kind: "resolve_thread"; number: number; thread_id: string; resolved: boolean }
+  | {
+      kind: "inline_review";
+      number: number;
+      verdict: PrReviewVerdict;
+      body: string;
+      commit_id?: string;
+      comments: PrInlineReviewComment[];
+    };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

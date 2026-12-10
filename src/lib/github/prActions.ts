@@ -195,5 +195,69 @@ export function describePrAction(
         destructive: true,
       };
     }
+    case "comment": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Post Pull Request Comment",
+        message: [
+          `Post a conversation comment on ${subject}?`,
+          `Comment:\n${action.body.trim()}`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post Comment",
+        destructive: false,
+      };
+    }
+    case "reply_thread": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Reply to Review Thread",
+        message: [
+          `Reply to a review thread on ${subject}?`,
+          `Reply:\n${action.body.trim()}`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post Reply",
+        destructive: false,
+      };
+    }
+    case "resolve_thread": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const verb = action.resolved ? "Resolve" : "Unresolve";
+      return {
+        title: `${verb} Review Thread`,
+        message: [
+          `${verb} this review thread on ${subject}?`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: verb,
+        destructive: false,
+      };
+    }
+    case "inline_review": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const count = action.comments.length;
+      const lines = [
+        `${VERDICT_LABEL[action.verdict]} ${subject} with ${count} inline comment${count === 1 ? "" : "s"}?`,
+      ];
+      if (action.body.trim()) {
+        lines.push(`Review summary:\n${action.body.trim()}`);
+      }
+      if (count > 0) {
+        const preview = action.comments
+          .slice(0, 5)
+          .map((c) => `• ${c.path}:${c.line} — ${c.body.trim()}`)
+          .join("\n");
+        const more = count > 5 ? `\n…and ${count - 5} more.` : "";
+        lines.push(`Inline comments:\n${preview}${more}`);
+      }
+      lines.push(published);
+      return {
+        title: action.verdict === "approve" ? "Approve Pull Request" : "Publish Inline Review",
+        message: lines.join("\n\n"),
+        confirmLabel: action.verdict === "approve" ? "Approve & Publish" : "Publish Review",
+        destructive: false,
+      };
+    }
   }
 }
