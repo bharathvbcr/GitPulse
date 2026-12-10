@@ -66,10 +66,11 @@ pub use git_cli::{
     sandbox_write, validate_repo, validate_repo_git_safe, ResolvedRepo,
 };
 pub use git_reader::{
-    AuthorOwnership, BlameLine, BranchInfo, BranchStatsReport, BranchStatsUpdate,
-    CodeAgeDistribution, CommitDetails, CommitFileChange, DoraReport, FileStatus, GitReader,
-    KnowledgeReport, OrphanedFile, PulseCommitSummary, PulseExtensionChurn, PulseFileChurn,
-    PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
+    AuthorOwnership, BlameLine, BranchCounts, BranchInfo, BranchListQuery, BranchListScope,
+    BranchPage, BranchStatsReport, BranchStatsUpdate, CodeAgeDistribution, CommitDetails,
+    CommitFileChange, DoraReport, FileStatus, GitReader, KnowledgeReport, OrphanedFile,
+    PulseCommitSummary, PulseExtensionChurn, PulseFileChurn, PulseReport, ReflogEntry,
+    RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
     GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome,

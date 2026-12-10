@@ -7,6 +7,7 @@ import { familyFromCommonDir } from "./repoFamily";
 import { hasUnstagedChanges } from "../files/fileStatus";
 import { WATCH_UNKNOWN } from "./watchState";
 import { IDLE_OPERATION } from "./operation";
+import type { RemoteBranchPagination } from "../branches/types";
 import type { FileStatus, OpenRepoTab, RepoSession, RepoState, InternalState } from "./storeTypes";
 
 /**
@@ -31,6 +32,8 @@ export function emptyProjected(): RepoState {
     groupColors: [],
     currentPath: null,
     branches: [],
+    branchCounts: null,
+    remoteBranchPagination: {},
     tags: [],
     currentBranch: null,
     defaultBranch: null,
@@ -86,6 +89,8 @@ export function createSession(
     commonDir: extras.commonDir ?? null,
     pinned: tab.pinned,
     branches: extras.branches ?? [],
+    branchCounts: extras.branchCounts ?? null,
+    remoteBranchPagination: extras.remoteBranchPagination ?? {},
     tags: extras.tags ?? [],
     currentBranch: extras.currentBranch ?? null,
     defaultBranch: extras.defaultBranch ?? null,
@@ -289,6 +294,7 @@ function projectTab(
 const NONE: never[] = [];
 Object.freeze(NONE);
 const NO_SECTIONS: Record<string, string> = Object.freeze({});
+const NO_REMOTE_PAGINATION: Record<string, RemoteBranchPagination> = Object.freeze({});
 
 function projectRest(
   internal: InternalState,
@@ -308,6 +314,8 @@ function projectRest(
     groupColors: internal.workspace.groupColors ?? NONE,
     currentPath: active?.path ?? null,
     branches: active?.branches ?? NONE,
+    branchCounts: active?.branchCounts ?? null,
+    remoteBranchPagination: active?.remoteBranchPagination ?? NO_REMOTE_PAGINATION,
     tags: active?.tags ?? NONE,
     currentBranch: active?.currentBranch ?? null,
     defaultBranch: active?.defaultBranch ?? null,

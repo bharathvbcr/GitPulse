@@ -1,4 +1,15 @@
-import { parseTagList, type BranchInfo, type TagInfo } from "../branches/types";
+import {
+  deriveBranchCounts,
+  mergeBranchesByIdentity,
+  parseBranchCounts,
+  parseBranchPage,
+  parseTagList,
+  REMOTE_BRANCH_PAGE_SIZE,
+  type BranchCounts,
+  type BranchInfo,
+  type RemoteBranchPagination,
+  type TagInfo,
+} from "../branches/types";
 import { ipcErrorKind } from "../ipc/invoke";
 import type { InvokeFn } from "../stores/graphStore";
 import { describeError } from "../ui/copy/describeFailure";
@@ -40,6 +51,8 @@ export interface FileStatusFacetPayload {
 
 export interface BranchGraphFacetPayload {
   branches: BranchInfo[];
+  branchCounts: BranchCounts | null;
+  remoteBranchPagination: Record<string, RemoteBranchPagination>;
   currentBranch: string | null;
   defaultBranch: string | null;
 }
@@ -169,12 +182,93 @@ export function createHydrationController(deps: HydrationDeps) {
   }
 
   async function loadBranchGraphFacet(path: string): Promise<BranchGraphFacetPayload> {
-    const branches = await invokeFn<BranchInfo[]>("cmd_list_branches", { repoPath: path });
+    // Kick off fast ref counting and all local branches in parallel.
+    const localPromise = invokeFn<unknown>("cmd_list_branches", {
+      repoPath: path,
+      scope: "local",
+    });
+    const countsRaw = await invokeFn<unknown>("cmd_count_branches", {
+      repoPath: path,
+    }).catch(() => null);
+    const parsedCounts = parseBranchCounts(countsRaw);
+
+    if (!parsedCounts) {
+      // Legacy fallback (e.g. unit test harnesses that only mock cmd_list_branches):
+      // use the single response and derive exact counts from the returned branches.
+      const page = parseBranchPage(await localPromise);
+      const branches = page.branches;
+      const derived = deriveBranchCounts(branches);
+      const remoteBranchPagination: Record<string, RemoteBranchPagination> = {};
+      for (const [remote, totalCount] of Object.entries(derived.remote_totals_by_remote)) {
+        remoteBranchPagination[remote] = {
+          loadedCount: totalCount,
+          totalCount,
+          hasMore: false,
+          nextOffset: null,
+          loadingMore: false,
+          error: null,
+        };
+      }
+      const currentBranch = branches.find((b) => b.is_current)?.name || null;
+      const defaultBranch =
+        branches.find((b) => b.is_default)?.name || currentBranch || "main";
+      return {
+        branches,
+        branchCounts: derived,
+        remoteBranchPagination,
+        currentBranch,
+        defaultBranch,
+      };
+    }
+
+    // Launch an initial 50-row page for every remote in parallel while the
+    // local branch listing is still completing.
+    const remoteNames = Object.keys(parsedCounts.remote_totals_by_remote);
+    const remotePagePromises = remoteNames.map(async (remote) => {
+      const raw = await invokeFn<unknown>("cmd_list_branches", {
+        repoPath: path,
+        scope: "remote",
+        remote,
+        offset: 0,
+        limit: REMOTE_BRANCH_PAGE_SIZE,
+      });
+      return [remote, parseBranchPage(raw)] as const;
+    });
+
+    const [localRaw, remotePages] = await Promise.all([
+      localPromise,
+      Promise.all(remotePagePromises),
+    ]);
+    const localPage = parseBranchPage(localRaw);
+
+    let branches: BranchInfo[] = localPage.branches;
+    const remoteBranchPagination: Record<string, RemoteBranchPagination> = {};
+    for (const [remote, page] of remotePages) {
+      branches = mergeBranchesByIdentity(branches, page.branches);
+      const totalCount = Math.max(
+        parsedCounts.remote_totals_by_remote[remote] ?? 0,
+        page.total,
+        page.branches.length,
+      );
+      const loadedCount = page.branches.length;
+      const hasMore = page.has_more && loadedCount < totalCount;
+      remoteBranchPagination[remote] = {
+        loadedCount,
+        totalCount,
+        hasMore,
+        nextOffset: hasMore ? (page.next_offset ?? loadedCount) : null,
+        loadingMore: false,
+        error: null,
+      };
+    }
+
     const currentBranch = branches.find((b) => b.is_current)?.name || null;
     const defaultBranch =
       branches.find((b) => b.is_default)?.name || currentBranch || "main";
     return {
       branches,
+      branchCounts: parsedCounts,
+      remoteBranchPagination,
       currentBranch,
       defaultBranch,
     };

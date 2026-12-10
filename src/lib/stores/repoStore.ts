@@ -10,11 +10,17 @@ import { diagnostics } from "../diagnostics/diagnostics";
 import { harnessStore } from "./harnessStore";
 import { toastStore } from "./toastStore";
 import {
+  mergeBranchesByIdentity,
+  parseBranchPage,
   parseTagList,
+  REMOTE_BRANCH_PAGE_SIZE,
+  type BranchCounts,
   type BranchInfo,
+  type BranchPage,
   type DeadbranchCleanResult,
   type DeadbranchRestoreResult,
   type MergeTeardownResult,
+  type RemoteBranchPagination,
   type TagInfo,
   type WorktreeCreated,
   type WorktreeRemoval,
@@ -161,7 +167,7 @@ export type {
   RepoState,
   RepoStoreDeps,
 };
-export type { BranchInfo, TagInfo, ViewTab };
+export type { BranchCounts, BranchInfo, BranchPage, RemoteBranchPagination, TagInfo, ViewTab };
 export type { OperationAction, OperationState, RepoOperation };
 export type { StashAction, StashEntry, RemoteChange, SubmoduleChange };
 export type { WatchState };
@@ -1493,6 +1499,197 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           }),
         { target: { tabId: session.id, path: session.path } },
       );
+    },
+    loadMoreRemoteBranches: async (
+      remote: string,
+      pageSize: number = REMOTE_BRANCH_PAGE_SIZE,
+    ): Promise<void> => {
+      const session = activeSession();
+      if (!session) return;
+      const entry = session.remoteBranchPagination[remote];
+      if (!entry || !entry.hasMore || entry.loadingMore) return;
+      const { id, path, generation } = session;
+      const offset = entry.nextOffset ?? entry.loadedCount;
+
+      applyToSession(id, generation, (current) => {
+        const prev = current.remoteBranchPagination[remote];
+        if (!prev) return {};
+        return {
+          remoteBranchPagination: {
+            ...current.remoteBranchPagination,
+            [remote]: { ...prev, loadingMore: true, error: null },
+          },
+        };
+      });
+
+      try {
+        const raw = await invokeFn<unknown>("cmd_list_branches", {
+          repoPath: path,
+          scope: "remote",
+          remote,
+          offset,
+          limit: pageSize,
+        });
+        const page = parseBranchPage(raw);
+        applyToSession(id, generation, (current) => {
+          const mergedBranches = mergeBranchesByIdentity(current.branches, page.branches);
+          const loadedForRemote = mergedBranches.filter(
+            (b) => b.is_remote && (b.remote_name || "origin") === remote,
+          ).length;
+          const totalCount = Math.max(page.total, loadedForRemote);
+          const hasMore = page.has_more && loadedForRemote < totalCount;
+          const nextOffset = hasMore ? (page.next_offset ?? loadedForRemote) : null;
+          const nextPagination: Record<string, RemoteBranchPagination> = {
+            ...current.remoteBranchPagination,
+            [remote]: {
+              loadedCount: loadedForRemote,
+              totalCount,
+              hasMore,
+              nextOffset,
+              loadingMore: false,
+              error: null,
+            },
+          };
+          let nextCounts = current.branchCounts;
+          if (nextCounts && nextCounts.remote_totals_by_remote[remote] !== totalCount) {
+            const nextByRemote = {
+              ...nextCounts.remote_totals_by_remote,
+              [remote]: totalCount,
+            };
+            const remoteTotal = Object.values(nextByRemote).reduce((sum, n) => sum + n, 0);
+            nextCounts = {
+              ...nextCounts,
+              remote_total: remoteTotal,
+              remote_totals_by_remote: nextByRemote,
+              ref_generation: page.ref_generation ?? nextCounts.ref_generation,
+            };
+          }
+          return {
+            branches: mergedBranches,
+            branchCounts: nextCounts,
+            remoteBranchPagination: nextPagination,
+          };
+        });
+      } catch (err: unknown) {
+        const message = describeError(err, "repo");
+        applyToSession(id, generation, (current) => {
+          const prev = current.remoteBranchPagination[remote];
+          if (!prev) return {};
+          return {
+            remoteBranchPagination: {
+              ...current.remoteBranchPagination,
+              [remote]: { ...prev, loadingMore: false, error: message },
+            },
+          };
+        });
+      }
+    },
+    loadAllRemoteBranches: async (remote: string): Promise<void> => {
+      const session = activeSession();
+      if (!session) return;
+      const entry = session.remoteBranchPagination[remote];
+      if (!entry || !entry.hasMore || entry.loadingMore) return;
+      const { id, path, generation } = session;
+      const offset = entry.nextOffset ?? entry.loadedCount;
+
+      applyToSession(id, generation, (current) => {
+        const prev = current.remoteBranchPagination[remote];
+        if (!prev) return {};
+        return {
+          remoteBranchPagination: {
+            ...current.remoteBranchPagination,
+            [remote]: { ...prev, loadingMore: true, error: null },
+          },
+        };
+      });
+
+      try {
+        const raw = await invokeFn<unknown>("cmd_list_branches", {
+          repoPath: path,
+          scope: "remote",
+          remote,
+          offset,
+        });
+        const page = parseBranchPage(raw);
+        applyToSession(id, generation, (current) => {
+          const mergedBranches = mergeBranchesByIdentity(current.branches, page.branches);
+          const loadedForRemote = mergedBranches.filter(
+            (b) => b.is_remote && (b.remote_name || "origin") === remote,
+          ).length;
+          const totalCount = Math.max(page.total, loadedForRemote);
+          const nextPagination: Record<string, RemoteBranchPagination> = {
+            ...current.remoteBranchPagination,
+            [remote]: {
+              loadedCount: loadedForRemote,
+              totalCount,
+              hasMore: false,
+              nextOffset: null,
+              loadingMore: false,
+              error: null,
+            },
+          };
+          let nextCounts = current.branchCounts;
+          if (nextCounts && nextCounts.remote_totals_by_remote[remote] !== totalCount) {
+            const nextByRemote = {
+              ...nextCounts.remote_totals_by_remote,
+              [remote]: totalCount,
+            };
+            const remoteTotal = Object.values(nextByRemote).reduce((sum, n) => sum + n, 0);
+            nextCounts = {
+              ...nextCounts,
+              remote_total: remoteTotal,
+              remote_totals_by_remote: nextByRemote,
+              ref_generation: page.ref_generation ?? nextCounts.ref_generation,
+            };
+          }
+          return {
+            branches: mergedBranches,
+            branchCounts: nextCounts,
+            remoteBranchPagination: nextPagination,
+          };
+        });
+      } catch (err: unknown) {
+        const message = describeError(err, "repo");
+        applyToSession(id, generation, (current) => {
+          const prev = current.remoteBranchPagination[remote];
+          if (!prev) return {};
+          return {
+            remoteBranchPagination: {
+              ...current.remoteBranchPagination,
+              [remote]: { ...prev, loadingMore: false, error: message },
+            },
+          };
+        });
+      }
+    },
+    searchBranches: async (
+      query: string,
+      opts?: {
+        repoPath?: string;
+        scope?: "all" | "local" | "remote";
+        remote?: string;
+        limit?: number;
+      },
+    ): Promise<BranchPage> => {
+      const path = opts?.repoPath ?? activeSession()?.path;
+      if (!path) {
+        return {
+          branches: [],
+          total: 0,
+          has_more: false,
+          next_offset: null,
+          ref_generation: null,
+        };
+      }
+      const raw = await invokeFn<unknown>("cmd_list_branches", {
+        repoPath: path,
+        scope: opts?.scope ?? "all",
+        ...(opts?.remote ? { remote: opts.remote } : {}),
+        offset: 0,
+        ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+        query,
+      });
+      return parseBranchPage(raw);
     },
   };
 

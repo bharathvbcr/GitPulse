@@ -1,4 +1,10 @@
-import type { BranchFolder, BranchInfo, BranchSection, TagInfo } from "./types";
+import type {
+  BranchFolder,
+  BranchInfo,
+  BranchSection,
+  RemoteBranchPagination,
+  TagInfo,
+} from "./types";
 import { uniqueKeyAllocator } from "../ui/eachKeys";
 
 export interface SectionHeaderRow {
@@ -33,7 +39,20 @@ export interface TagRow {
   key: string;
 }
 
-export type FlatRow = SectionHeaderRow | FolderHeaderRow | BranchRow | TagRow;
+export interface SectionPagerRow {
+  kind: "section-pager";
+  depth: 0;
+  sectionId: string;
+  remoteName: string;
+  loadedCount: number;
+  totalCount: number;
+  remainingCount: number;
+  loadingMore: boolean;
+  error: string | null;
+  key: string;
+}
+
+export type FlatRow = SectionHeaderRow | FolderHeaderRow | BranchRow | TagRow | SectionPagerRow;
 
 /** Mirrors BranchList's collapsed-state lookup (folders pass kind "local"). */
 export type CollapsedLookup = (id: string, kind: BranchSection["kind"]) => boolean;
@@ -80,7 +99,12 @@ export function folderToggleAction(
  * row. Keys are deterministic section/folder/name prefixes; uniqueness within
  * a section is usually unique from git; collisions are suffix-disambiguated.
  */
-export function flattenRows(sections: BranchSection[], isCollapsed: CollapsedLookup): FlatRow[] {
+export function flattenRows(
+  sections: BranchSection[],
+  isCollapsed: CollapsedLookup,
+  remotePagination?: Readonly<Record<string, RemoteBranchPagination>>,
+  hidePagers: boolean = false,
+): FlatRow[] {
   const rows: FlatRow[] = [];
   // Git names are unique within a section in healthy data; synthetic or buggy
   // listings still used to emit duplicate keys and crash BranchList's each.
@@ -127,6 +151,23 @@ export function flattenRows(sections: BranchSection[], isCollapsed: CollapsedLoo
     pushFolders(section.folders, 0, section.id);
     for (const branch of section.branches) {
       rows.push({ kind: "branch", depth: 0, branch, key: key(`b:${section.id}:${branch.name}`) });
+    }
+    if (!hidePagers && section.kind === "remote" && section.remoteName && remotePagination) {
+      const page = remotePagination[section.remoteName];
+      if (page && (page.hasMore || page.loadingMore || page.error)) {
+        rows.push({
+          kind: "section-pager",
+          depth: 0,
+          sectionId: section.id,
+          remoteName: section.remoteName,
+          loadedCount: page.loadedCount,
+          totalCount: page.totalCount,
+          remainingCount: Math.max(0, page.totalCount - page.loadedCount),
+          loadingMore: page.loadingMore,
+          error: page.error,
+          key: key(`p:${section.id}`),
+        });
+      }
     }
   }
   return rows;
