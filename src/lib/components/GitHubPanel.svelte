@@ -27,7 +27,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
-  import { readGitHubContext } from "../ipc/githubContext";
+  import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import {
     FolderGit2,
     GitPullRequest,
@@ -113,27 +113,162 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    discoverForgeRemote,
+    forgeEnterpriseLabel,
+    forgeKindLabel,
+    formatRemoteAuthority,
+    listForgeHostMappings,
+    listForgeRemotes,
+    loadForgeContext,
+    removeForgeHostMapping,
+    saveForgeHostMapping,
+    selectForgeRemote,
+    type DiscoveredRemote,
+    type ForgeKind,
+    type ForgeRepoRef,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
+  let remotes = $state<DiscoveredRemote[]>([]);
+  let hostMappings = $state<Record<string, ForgeKind>>({});
+  let switchingRemote = $state(false);
+  let mappingForgeKind = $state<ForgeKind>("git_hub");
+  let savingHostMapping = $state(false);
+  let remotesInflight: AsyncGuard | null = null;
+  const activeRemote = $derived(remotes.find((r) => r.is_active) ?? remotes[0] ?? null);
+  const unrecognizedRemotes = $derived(remotes.filter((r) => !r.recognized));
+  const promptRemote = $derived(
+    activeRemote && !activeRemote.recognized ? activeRemote : (unrecognizedRemotes[0] ?? null),
+  );
+  const savedHostMappingEntries = $derived(
+    Object.entries(hostMappings).sort(([a], [b]) => a.localeCompare(b)),
+  );
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
+
+  async function refreshRemotes(repo: string): Promise<ForgeRepoRef | null> {
+    remotesInflight?.cancel();
+    const guard = createAsyncGuard();
+    remotesInflight = guard;
+    try {
+      const [listed, mappings] = await Promise.all([
+        listForgeRemotes(repo).catch(() => [] as DiscoveredRemote[]),
+        listForgeHostMappings().catch(() => ({}) as Record<string, ForgeKind>),
+      ]);
+      if (!guard.isLive() || $currentRepoPath !== repo) return null;
+      remotes = listed;
+      hostMappings = mappings;
+      const active = listed.find((r) => r.is_active) ?? listed[0] ?? null;
+      if (active?.repo) {
+        discoveredForge = active.repo;
+        return active.repo;
+      }
+      const fallback = await discoverForgeRemote(repo).catch(() => null);
+      if (!guard.isLive() || $currentRepoPath !== repo) return null;
+      discoveredForge = fallback;
+      return fallback;
+    } catch {
+      return null;
+    }
+  }
+
+  function invalidateRepoRemoteCaches(repo: string) {
+    inflight?.cancel();
+    workflowsInflight?.cancel();
+    ctxCache.delete(repo);
+    workflowsCache.delete(repo);
+    invalidateGitHubContext(repo);
+    ctx = null;
+    workflows = null;
+    liveRuns = null;
+    fetchedAt = null;
+    actionError = null;
+    actionNotice = null;
+    backgroundError = null;
+  }
+
+  async function handleRemoteSwitch(nextRemoteName: string) {
+    const repo = $currentRepoPath;
+    if (!repo || !nextRemoteName || switchingRemote) return;
+    if (activeRemote?.name === nextRemoteName) return;
+    switchingRemote = true;
+    invalidateRepoRemoteCaches(repo);
+    try {
+      await selectForgeRemote(repo, nextRemoteName);
+      if ($currentRepoPath !== repo) return;
+      await refreshRemotes(repo);
+      if ($currentRepoPath !== repo) return;
+      await Promise.all([loadFor(repo, true), loadWorkflowsFor(repo)]);
+    } catch (err) {
+      if ($currentRepoPath === repo) {
+        actionError = failure("switch", `remote to ${nextRemoteName}`, err);
+      }
+    } finally {
+      switchingRemote = false;
+    }
+  }
+
+  async function handleSaveHostMapping(host: string) {
+    const repo = $currentRepoPath;
+    if (!repo || !host || savingHostMapping) return;
+    savingHostMapping = true;
+    actionError = null;
+    try {
+      const updated = await saveForgeHostMapping(host, mappingForgeKind);
+      if ($currentRepoPath !== repo) return;
+      hostMappings = updated;
+      invalidateRepoRemoteCaches(repo);
+      await refreshRemotes(repo);
+      if ($currentRepoPath !== repo) return;
+      await Promise.all([loadFor(repo, true), loadWorkflowsFor(repo)]);
+      if ($currentRepoPath === repo) {
+        actionNotice = `Mapped ${host} to ${forgeEnterpriseLabel(mappingForgeKind)}.`;
+      }
+    } catch (err) {
+      if ($currentRepoPath === repo) {
+        actionError = failure("map", host, err);
+      }
+    } finally {
+      savingHostMapping = false;
+    }
+  }
+
+  async function handleRemoveHostMapping(host: string) {
+    const repo = $currentRepoPath;
+    if (!repo || !host || savingHostMapping) return;
+    savingHostMapping = true;
+    actionError = null;
+    try {
+      const updated = await removeForgeHostMapping(host);
+      if ($currentRepoPath !== repo) return;
+      hostMappings = updated;
+      invalidateRepoRemoteCaches(repo);
+      await refreshRemotes(repo);
+      if ($currentRepoPath !== repo) return;
+      await Promise.all([loadFor(repo, true), loadWorkflowsFor(repo)]);
+    } catch (err) {
+      if ($currentRepoPath === repo) {
+        actionError = failure("remove", `mapping for ${host}`, err);
+      }
+    } finally {
+      savingHostMapping = false;
+    }
+  }
+
   $effect(() => {
     const repo = $currentRepoPath;
     if (!repo) {
+      remotesInflight?.cancel();
+      remotes = [];
       discoveredForge = null;
       return;
     }
-    void discoverForgeRemote(repo).then(
-      (ref) => {
-        if ($currentRepoPath === repo) discoveredForge = ref;
-      },
-      () => {},
-    );
+    void refreshRemotes(repo);
   });
 
   const BACKGROUND_REFRESH_MS = 60_000;
@@ -461,7 +596,11 @@
     inflight = guard;
     loading = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force });
+      const forgeTarget = discoveredForge;
+      const next =
+        forgeTarget && forgeTarget.kind !== "git_hub"
+          ? await loadForgeContext(forgeTarget)
+          : await readGitHubContext<GitHubContext>(repo, { force });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
@@ -548,6 +687,12 @@
 
   async function loadWorkflowsFor(repo: string) {
     workflowsInflight?.cancel();
+    const forgeTarget = discoveredForge;
+    if (forgeTarget && forgeTarget.kind !== "git_hub") {
+      workflows = null;
+      workflowsLoading = false;
+      return;
+    }
     const guard = createAsyncGuard();
     workflowsInflight = guard;
     workflowsLoading = true;
@@ -611,6 +756,7 @@
       inflight?.cancel();
       workflowsInflight?.cancel();
       ciInflight?.cancel();
+      remotesInflight?.cancel();
     };
   });
 
@@ -928,6 +1074,25 @@
 <div class="flex-1 flex flex-col bg-background h-full text-xs font-sans">
   <PageHeader title="Remote">
     {#snippet meta()}
+      {#if remotes.length > 1}
+        <label class="inline-flex items-center gap-1.5 text-meta text-textMuted">
+          <span class="sr-only">Active remote</span>
+          <select
+            class="gp-select text-meta font-mono"
+            data-testid="remote-switcher"
+            aria-label="Active remote"
+            value={activeRemote?.name ?? ""}
+            disabled={switchingRemote}
+            onchange={(e) => void handleRemoteSwitch((e.currentTarget as HTMLSelectElement).value)}
+          >
+            {#each remotes as remote (remote.name)}
+              <option value={remote.name}>
+                {remote.name} · {formatRemoteAuthority(remote.host, remote.port)}/{remote.full_path}{remote.recognized ? "" : " (unrecognized)"}
+              </option>
+            {/each}
+          </select>
+        </label>
+      {/if}
       {#if ctx?.owner}
         {#if ctx.html_url}
           <button
@@ -1000,6 +1165,69 @@
     {/snippet}
   </PageHeader>
   <PageBody>
+  {#if promptRemote}
+    <div
+      class="gp-notice flex flex-wrap items-center justify-between gap-2"
+      data-tone="warn"
+      data-testid="unrecognized-remote-banner"
+    >
+      <div class="min-w-0 flex-1 text-meta">
+        <span>
+          Unrecognized remote <code class="font-mono">{promptRemote.name}</code> on
+          <code class="font-mono">{formatRemoteAuthority(promptRemote.host, promptRemote.port)}</code>.
+          Assign its forge kind to load pull requests and issues:
+        </span>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 shrink-0">
+        <select
+          class="gp-select text-meta"
+          data-testid="enterprise-forge-kind-select"
+          aria-label="Enterprise forge kind"
+          bind:value={mappingForgeKind}
+          disabled={savingHostMapping}
+        >
+          <option value="git_hub">GitHub Enterprise Server</option>
+          <option value="git_lab">GitLab</option>
+          <option value="bitbucket">Bitbucket Server</option>
+        </select>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-testid="save-enterprise-host-btn"
+          disabled={savingHostMapping}
+          onclick={() => void handleSaveHostMapping(promptRemote.host)}
+        >
+          {savingHostMapping ? "Saving…" : "Save & connect"}
+        </button>
+      </div>
+    </div>
+  {/if}
+  {#if savedHostMappingEntries.length > 0}
+    <div
+      class="flex flex-wrap items-center gap-1.5 text-micro text-textMuted"
+      data-testid="enterprise-host-mappings"
+    >
+      <span>Enterprise hosts:</span>
+      {#each savedHostMappingEntries as [mappedHost, mappedKind] (mappedHost)}
+        <span class="inline-flex items-center gap-1 rounded-md border border-edge bg-surface px-2 py-0.5 font-mono text-textPrimary">
+          <span>{mappedHost}</span>
+          <span class="text-textMuted">({forgeEnterpriseLabel(mappedKind)})</span>
+          <button
+            type="button"
+            class="text-textMuted hover:text-danger"
+            data-testid="remove-host-mapping-btn"
+            aria-label="Remove mapping for {mappedHost}"
+            title="Remove mapping for {mappedHost}"
+            disabled={savingHostMapping}
+            onclick={() => void handleRemoveHostMapping(mappedHost)}
+          >
+            <X size={11} />
+          </button>
+        </span>
+      {/each}
+    </div>
+  {/if}
   {#if discoveredForge && discoveredForge.kind !== "git_hub"}
     <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
       <span class="text-meta">

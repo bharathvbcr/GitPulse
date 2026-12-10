@@ -66,6 +66,16 @@ describe("repoPanelCache", () => {
     expect(cache.get("/b")).toBeUndefined();
   });
 
+  it("delete() invalidates only the targeted repository entry", () => {
+    const cache = createRepoPanelCache<number>();
+    cache.set("/a", 1);
+    cache.set("/b", 2);
+    cache.delete("/a");
+    expect(cache.size).toBe(1);
+    expect(cache.get("/a")).toBeUndefined();
+    expect(cache.get("/b")).toBe(2);
+  });
+
   it("instances are independent", () => {
     const health = createRepoPanelCache<string>();
     const storage = createRepoPanelCache<string>();

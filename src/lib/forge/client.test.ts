@@ -8,13 +8,20 @@ vi.mock("../ipc/invoke", () => ({
 import {
   buildWorkbenchTaskFromImport,
   discoverForgeRemote,
+  forgeEnterpriseLabel,
   forgeKindLabel,
   forgePrNoun,
+  formatRemoteAuthority,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
+  listForgeHostMappings,
+  listForgeRemotes,
   loadForgeContext,
   postForgeNote,
+  removeForgeHostMapping,
+  saveForgeHostMapping,
+  selectForgeRemote,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
@@ -113,5 +120,44 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");
     expect(res.imported).toHaveLength(1);
     expect(res.failed).toEqual([]);
+  });
+
+  it("formats enterprise forge labels and custom HTTPS port authorities", () => {
+    expect(forgeEnterpriseLabel("git_hub")).toBe("GitHub Enterprise Server");
+    expect(forgeEnterpriseLabel("git_lab")).toBe("GitLab");
+    expect(forgeEnterpriseLabel("bitbucket")).toBe("Bitbucket Server");
+    expect(formatRemoteAuthority("git.corp.example", 8443)).toBe("git.corp.example:8443");
+    expect(formatRemoteAuthority("git.corp.example", 443)).toBe("git.corp.example");
+    expect(formatRemoteAuthority("github.com", undefined)).toBe("github.com");
+  });
+
+  it("invokes remote listing, remote switching, and enterprise host mapping IPCs", async () => {
+    invokeMock.mockResolvedValueOnce([]);
+    await listForgeRemotes("/repo");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_list_remotes", { repoPath: "/repo" });
+
+    invokeMock.mockResolvedValueOnce(null);
+    await selectForgeRemote("/repo", "upstream");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_select_remote", {
+      repoPath: "/repo",
+      remoteName: "upstream",
+    });
+
+    invokeMock.mockResolvedValueOnce({});
+    await listForgeHostMappings();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_list_host_mappings");
+
+    invokeMock.mockResolvedValueOnce({ "git.corp.example": "bitbucket" });
+    await saveForgeHostMapping(" git.corp.example ", "bitbucket");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_save_host_mapping", {
+      host: "git.corp.example",
+      kind: "bitbucket",
+    });
+
+    invokeMock.mockResolvedValueOnce({});
+    await removeForgeHostMapping(" git.corp.example ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_remove_host_mapping", {
+      host: "git.corp.example",
+    });
   });
 });

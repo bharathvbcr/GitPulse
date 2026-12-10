@@ -1946,6 +1946,200 @@ where
     )
 }
 
+/// Persisted per-repository active remote selection and global enterprise
+/// host-to-forge mappings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteProfilesConfig {
+    /// Canonical repository path -> selected Git remote name (e.g. `upstream`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub active_remotes: std::collections::BTreeMap<String, String>,
+    /// Normalized lowercase hostname (no port) -> [`crate::github::forge::ForgeKind`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub host_mappings: std::collections::BTreeMap<String, crate::github::forge::ForgeKind>,
+}
+
+const MAX_ACTIVE_REMOTE_PROFILES: usize = 512;
+const MAX_ENTERPRISE_HOST_MAPPINGS: usize = 128;
+const MAX_REMOTE_NAME_LEN: usize = 128;
+
+impl RemoteProfilesConfig {
+    pub fn is_default(&self) -> bool {
+        self.active_remotes.is_empty() && self.host_mappings.is_empty()
+    }
+
+    pub fn sanitized(self) -> Self {
+        let mut active_remotes = std::collections::BTreeMap::new();
+        for (repo, name) in self.active_remotes {
+            if active_remotes.len() >= MAX_ACTIVE_REMOTE_PROFILES {
+                break;
+            }
+            let repo_trimmed = repo.trim();
+            let name_trimmed = name.trim();
+            if !repo_trimmed.is_empty() && is_valid_persisted_remote_name(name_trimmed) {
+                active_remotes.insert(repo_trimmed.to_string(), name_trimmed.to_string());
+            }
+        }
+        let mut host_mappings = std::collections::BTreeMap::new();
+        for (host, kind) in self.host_mappings {
+            if host_mappings.len() >= MAX_ENTERPRISE_HOST_MAPPINGS {
+                break;
+            }
+            if let Ok(valid_host) = validate_enterprise_host(&host) {
+                host_mappings.insert(valid_host, kind);
+            }
+        }
+        Self {
+            active_remotes,
+            host_mappings,
+        }
+    }
+}
+
+fn is_valid_persisted_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_REMOTE_NAME_LEN
+        && !name.starts_with('-')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn validate_enterprise_host(host: &str) -> Result<String, String> {
+    let normalized = host.trim().to_ascii_lowercase();
+    if !crate::github::forge::is_valid_forge_host(&normalized) {
+        return Err(format!(
+            "Invalid enterprise forge hostname '{host}': expected a valid hostname without scheme or port"
+        ));
+    }
+    let probe_url = format!("https://{normalized}");
+    crate::github::forge::validate_https_api_base(&probe_url).map_err(|e| e.into_message())?;
+    Ok(normalized)
+}
+
+fn canonical_repo_key(repo_path: &str) -> String {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    fs::canonicalize(trimmed)
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string))
+        .unwrap_or_else(|| trimmed.trim_end_matches(['/', '\\']).to_string())
+}
+
+fn lenient_remote_profiles<'de, D>(deserializer: D) -> Result<RemoteProfilesConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    match serde_json::from_value::<RemoteProfilesConfig>(raw) {
+        Ok(cfg) => Ok(cfg.sanitized()),
+        Err(err) => {
+            log::warn!(
+                target: "tool_config",
+                "ignoring malformed remote_profiles block: {err}"
+            );
+            Ok(RemoteProfilesConfig::default())
+        }
+    }
+}
+
+/// Returns the persisted active Git remote name for `repo_path`, if configured.
+pub fn active_remote_for_repo(repo_path: &str) -> Option<String> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cfg = load().unwrap_or_default();
+    let canonical = canonical_repo_key(trimmed);
+    cfg.remote_profiles
+        .active_remotes
+        .get(&canonical)
+        .or_else(|| cfg.remote_profiles.active_remotes.get(trimmed))
+        .cloned()
+}
+
+/// Persists (or clears when `remote_name` is `None`) the active Git remote for `repo_path`.
+#[allow(dead_code)]
+pub fn set_active_remote_for_repo(
+    repo_path: &str,
+    remote_name: Option<&str>,
+) -> Result<RemoteProfilesConfig, String> {
+    let trimmed_repo = repo_path.trim();
+    if trimmed_repo.is_empty() {
+        return Err("Repository path cannot be empty".into());
+    }
+    let validated_name = match remote_name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !is_valid_persisted_remote_name(trimmed) {
+                return Err(format!("Invalid Git remote name '{raw}'"));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let canonical = canonical_repo_key(trimmed_repo);
+    update(|cfg| {
+        if canonical != trimmed_repo {
+            cfg.remote_profiles.active_remotes.remove(trimmed_repo);
+        }
+        match validated_name {
+            Some(name) => {
+                if !cfg.remote_profiles.active_remotes.contains_key(&canonical)
+                    && cfg.remote_profiles.active_remotes.len() >= MAX_ACTIVE_REMOTE_PROFILES
+                {
+                    return Err("Too many persisted repository remote profiles".into());
+                }
+                cfg.remote_profiles.active_remotes.insert(canonical, name);
+            }
+            None => {
+                cfg.remote_profiles.active_remotes.remove(&canonical);
+            }
+        }
+        Ok(cfg.remote_profiles.clone())
+    })
+}
+
+/// Returns all persisted global enterprise host-to-forge mappings.
+pub fn enterprise_host_mappings(
+) -> std::collections::BTreeMap<String, crate::github::forge::ForgeKind> {
+    load()
+        .map(|cfg| cfg.remote_profiles.host_mappings)
+        .unwrap_or_default()
+}
+
+/// Validates (hostname + SSRF check) and persists an enterprise host-to-forge mapping.
+#[allow(dead_code)]
+pub fn set_enterprise_host_mapping(
+    host: &str,
+    kind: crate::github::forge::ForgeKind,
+) -> Result<std::collections::BTreeMap<String, crate::github::forge::ForgeKind>, String> {
+    let normalized = validate_enterprise_host(host)?;
+    update(|cfg| {
+        if !cfg.remote_profiles.host_mappings.contains_key(&normalized)
+            && cfg.remote_profiles.host_mappings.len() >= MAX_ENTERPRISE_HOST_MAPPINGS
+        {
+            return Err("Too many enterprise forge host mappings configured".into());
+        }
+        cfg.remote_profiles.host_mappings.insert(normalized, kind);
+        Ok(cfg.remote_profiles.host_mappings.clone())
+    })
+}
+
+/// Removes a persisted enterprise host-to-forge mapping.
+#[allow(dead_code)]
+pub fn remove_enterprise_host_mapping(
+    host: &str,
+) -> Result<std::collections::BTreeMap<String, crate::github::forge::ForgeKind>, String> {
+    let normalized = host.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err("Enterprise hostname cannot be empty".into());
+    }
+    update(|cfg| {
+        cfg.remote_profiles.host_mappings.remove(&normalized);
+        Ok(cfg.remote_profiles.host_mappings.clone())
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolConfig {
     pub version: u32,
@@ -2140,6 +2334,13 @@ pub struct ToolConfig {
         skip_serializing_if = "crate::desktop::awake::model::AwakeConfig::is_default"
     )]
     pub awake: crate::desktop::awake::model::AwakeConfig,
+    /// Per-repository active Git remote profiles and enterprise host-to-forge mappings.
+    #[serde(
+        default,
+        deserialize_with = "lenient_remote_profiles",
+        skip_serializing_if = "RemoteProfilesConfig::is_default"
+    )]
+    pub remote_profiles: RemoteProfilesConfig,
     /// Top-level keys this build does not know, written back as they were
     /// read. Without this, saving any setting here would delete what a newer
     /// build stored, so moving between versions would quietly cost settings.
@@ -2246,6 +2447,7 @@ impl Default for ToolConfig {
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
             awake: crate::desktop::awake::model::AwakeConfig::default(),
+            remote_profiles: RemoteProfilesConfig::default(),
             unknown: serde_json::Map::new(),
         }
     }

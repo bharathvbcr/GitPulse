@@ -563,6 +563,22 @@ pub async fn cmd_forge_discover(
     off_thread(move || crate::github::forge::discover_forge_remote(&repo_path)).await
 }
 
+/// Enumerate all eligible fetch remotes for a repository with resolved host,
+/// custom HTTPS port, forge kind, recognition status, and active remote flag.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_remotes(
+    repo_path: String,
+) -> Result<Vec<crate::github::forge::DiscoveredRemote>, IpcError> {
+    off_thread(move || crate::github::forge::list_forge_remotes(&repo_path)).await
+}
+
+/// List persisted global enterprise host-to-forge mappings.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_host_mappings(
+) -> Result<std::collections::BTreeMap<String, crate::github::forge::ForgeKind>, IpcError> {
+    off_thread(move || Ok(crate::tool_config::enterprise_host_mappings())).await
+}
+
 /// Load pull/merge requests, issues, and CI pipelines from GitLab or Bitbucket.
 #[tauri::command(async)]
 pub async fn cmd_forge_load_context(

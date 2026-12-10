@@ -12,6 +12,8 @@ export interface RepoPanelCache<T> {
   /** Most-recent value stored for `path`, refreshing its recency. */
   get(path: string): T | undefined;
   set(path: string, value: T): void;
+  /** Remove a single repository entry (e.g. after switching its active remote). */
+  delete(path: string): void;
   clear(): void;
   readonly size: number;
 }
@@ -49,6 +51,9 @@ export function createRepoPanelCache<T>(options?: RepoPanelCacheOptions<T>): Rep
         }
         if (!evicted) break;
       }
+    },
+    delete(path: string): void {
+      entries.delete(path);
     },
     clear(): void {
       entries.clear();

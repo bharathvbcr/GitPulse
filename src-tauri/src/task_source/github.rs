@@ -382,6 +382,7 @@ mod tests {
             let (owner, name) = self.slug.split_once('/').unwrap();
             Ok(GitHubRepoRef {
                 host: "github.com".into(),
+                port: None,
                 owner: owner.into(),
                 name: name.into(),
             })

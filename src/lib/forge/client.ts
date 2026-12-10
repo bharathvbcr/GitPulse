@@ -8,8 +8,24 @@ export type ForgeKind = "git_hub" | "git_lab" | "bitbucket";
 export interface ForgeRepoRef {
   kind: ForgeKind;
   host: string;
+  port?: number;
   owner: string;
   name: string;
+  full_path: string;
+}
+
+export interface DiscoveredRemote {
+  name: string;
+  fetch_url: string;
+  host: string;
+  port?: number;
+  kind?: ForgeKind;
+  recognized: boolean;
+  is_active: boolean;
+  resolved_from_ssh_alias: boolean;
+  repo?: ForgeRepoRef;
+  owner: string;
+  repo_name: string;
   full_path: string;
 }
 
@@ -57,12 +73,62 @@ export function forgeKindLabel(kind: ForgeKind): string {
   }
 }
 
+export function forgeEnterpriseLabel(kind: ForgeKind): string {
+  switch (kind) {
+    case "git_lab":
+      return "GitLab";
+    case "bitbucket":
+      return "Bitbucket Server";
+    case "git_hub":
+    default:
+      return "GitHub Enterprise Server";
+  }
+}
+
+export function formatRemoteAuthority(host: string, port?: number | null): string {
+  return port && port !== 443 ? `${host}:${port}` : host;
+}
+
 export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
+}
+
+export function listForgeRemotes(repoPath: string): Promise<DiscoveredRemote[]> {
+  return invoke<DiscoveredRemote[]>("cmd_forge_list_remotes", { repoPath });
+}
+
+export function selectForgeRemote(
+  repoPath: string,
+  remoteName: string | null,
+): Promise<ForgeRepoRef | null> {
+  return invoke<ForgeRepoRef | null>("cmd_forge_select_remote", {
+    repoPath,
+    remoteName,
+  });
+}
+
+export function listForgeHostMappings(): Promise<Record<string, ForgeKind>> {
+  return invoke<Record<string, ForgeKind>>("cmd_forge_list_host_mappings");
+}
+
+export function saveForgeHostMapping(
+  host: string,
+  kind: ForgeKind,
+): Promise<Record<string, ForgeKind>> {
+  return invoke<Record<string, ForgeKind>>("cmd_forge_save_host_mapping", {
+    host: host.trim(),
+    kind,
+  });
+}
+
+export function removeForgeHostMapping(host: string): Promise<Record<string, ForgeKind>> {
+  return invoke<Record<string, ForgeKind>>("cmd_forge_remove_host_mapping", {
+    host: host.trim(),
+  });
 }
 
 export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {

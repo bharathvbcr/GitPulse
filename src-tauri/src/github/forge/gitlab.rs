@@ -44,7 +44,10 @@ impl GitLabProvider {
     /// Builds an SSRF-validated GitLab REST v4 URL for a project endpoint.
     pub fn project_endpoint(repo: &ForgeRepoRef, suffix: &str) -> Result<Url, CommandError> {
         let encoded = Self::encode_project_path(&repo.full_path);
-        let raw = format!("https://{}/api/v4/projects/{encoded}/{suffix}", repo.host);
+        let raw = format!(
+            "https://{}/api/v4/projects/{encoded}/{suffix}",
+            repo.authority()
+        );
         validate_https_api_base(&raw)
     }
 
@@ -313,6 +316,7 @@ mod tests {
         let repo = ForgeRepoRef {
             kind: ForgeKind::GitLab,
             host: "gitlab.com".to_string(),
+            port: None,
             owner: "acme/team".to_string(),
             name: "app".to_string(),
             full_path: "acme/team/app".to_string(),

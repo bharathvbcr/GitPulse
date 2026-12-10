@@ -311,6 +311,7 @@ mod tests {
     fn remote(host: &str) -> GitHubRepoRef {
         GitHubRepoRef {
             host: host.to_string(),
+            port: None,
             owner: "acme".to_string(),
             name: "gitpulse".to_string(),
         }

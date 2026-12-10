@@ -166,6 +166,32 @@
           const c = contexts[a.repoPath];
           return c ? { kind: "git_hub", host: c.host, owner: c.owner, name: c.repo, full_path: `${c.owner}/${c.repo}` } : null;
         },
+        cmd_forge_list_remotes: (a) => {
+          const c = contexts[a.repoPath];
+          if (!c) return [];
+          const full_path = `${c.owner}/${c.repo}`;
+          return [{
+            name: "origin",
+            fetch_url: `https://${c.host}/${full_path}`,
+            host: c.host,
+            port: null,
+            kind: "git_hub",
+            recognized: true,
+            is_active: true,
+            resolved_from_ssh_alias: false,
+            repo: { kind: "git_hub", host: c.host, port: null, owner: c.owner, name: c.repo, full_path },
+            owner: c.owner,
+            repo_name: c.repo,
+            full_path,
+          }];
+        },
+        cmd_forge_select_remote: (a) => {
+          const c = contexts[a.repoPath];
+          return c ? { kind: "git_hub", host: c.host, owner: c.owner, name: c.repo, full_path: `${c.owner}/${c.repo}` } : null;
+        },
+        cmd_forge_list_host_mappings: () => ({}),
+        cmd_forge_save_host_mapping: (a) => ({ [a.host]: a.kind }),
+        cmd_forge_remove_host_mapping: () => ({}),
         cmd_get_status: () => [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,
