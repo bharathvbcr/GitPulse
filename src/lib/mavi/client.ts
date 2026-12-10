@@ -13,8 +13,10 @@ import type {
   MaviFileDiff,
   MaviProbe,
   MaviReplay,
+  MaviSessionRule,
   MaviSummary,
   MaviWorkSummary,
+  SessionRuleScope,
   SummarizeRequest,
 } from "./types";
 
@@ -71,8 +73,22 @@ export const maviClient = {
     invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
   inspectAttachments: (paths: readonly string[]) =>
     invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
-  answer: (id: string, requestId: string, decision: "allow" | "deny", message?: string) =>
-    invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
+  answer: (
+    id: string,
+    requestId: string,
+    decision: "allow" | "deny",
+    message?: string,
+    rememberScope?: SessionRuleScope | null,
+  ) =>
+    invoke<void>(
+      "cmd_mavi_answer",
+      rememberScope
+        ? { id, requestId, decision, message: message ?? null, rememberScope }
+        : { id, requestId, decision, message: message ?? null },
+    ),
+  listSessionRules: (id: string) => invoke<MaviSessionRule[]>("cmd_mavi_list_session_rules", { id }),
+  revokeSessionRule: (id: string, ruleId: string) =>
+    invoke<boolean>("cmd_mavi_revoke_session_rule", { id, ruleId }),
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),

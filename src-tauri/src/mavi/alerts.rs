@@ -194,6 +194,7 @@ mod tests {
             cost_usd: 0.0,
             touched: Vec::new(),
             background_tasks,
+            session_rules_count: 0,
             started_at_ms: 0,
             last_activity_ms: 0,
             exit: None,

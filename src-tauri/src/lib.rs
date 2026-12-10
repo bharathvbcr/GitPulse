@@ -676,6 +676,8 @@ pub fn run() {
             mavi::cmd_mavi_pick_files,
             mavi::cmd_mavi_inspect_attachments,
             mavi::cmd_mavi_answer,
+            mavi::cmd_mavi_list_session_rules,
+            mavi::cmd_mavi_revoke_session_rule,
             mavi::cmd_mavi_interrupt,
             mavi::cmd_mavi_set_mode,
             mavi::cmd_mavi_stop,

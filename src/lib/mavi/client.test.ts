@@ -84,4 +84,15 @@ describe("maviClient", () => {
     offEvents();
     expect(calls.listeners.has(MAVI_EVENT)).toBe(false);
   });
+
+  it("sends rememberScope, listSessionRules, and revokeSessionRule over IPC", async () => {
+    await maviClient.answer("s", "r3", "allow", undefined, "domain_host");
+    await maviClient.listSessionRules("s");
+    await maviClient.revokeSessionRule("s", "rule-1");
+    expect(calls.invoke).toEqual([
+      ["cmd_mavi_answer", { id: "s", requestId: "r3", decision: "allow", message: null, rememberScope: "domain_host" }],
+      ["cmd_mavi_list_session_rules", { id: "s" }],
+      ["cmd_mavi_revoke_session_rule", { id: "s", ruleId: "rule-1" }],
+    ]);
+  });
 });

@@ -12,9 +12,10 @@
    */
   import { onDestroy, tick } from "svelte";
   import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
-  import type { ToolItem } from "../../mavi/types";
+  import type { SessionRuleScope, ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
+  import { buildToolPreview, sessionRuleOptionsFor } from "../../mavi/toolPreviews";
   import { createCopyFlash } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
   import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
@@ -30,7 +31,7 @@
   }: {
     tool: ToolItem;
     root: string | null;
-    onAnswer: (decision: "allow" | "deny", message?: string) => Promise<void>;
+    onAnswer: (decision: "allow" | "deny", message?: string, rememberScope?: SessionRuleScope | null) => Promise<void>;
     compact?: boolean;
     /** The thread runs in Bypass, so this request came from a check Bypass does not switch off. */
     bypass?: boolean;
@@ -40,6 +41,7 @@
   let pendingDecision = $state<"allow" | "deny" | null>(null);
   let denying = $state(false);
   let note = $state("");
+  let selectedScope = $state<SessionRuleScope | "">("");
   let error = $state<string | null>(null);
   let copied = $state(false);
   let denyNoteEl: HTMLTextAreaElement | undefined = $state();
@@ -53,6 +55,8 @@
   let why = $derived(
     tool.name === "Bash" && typeof tool.input.description === "string" ? tool.input.description : null,
   );
+  let preview = $derived(buildToolPreview(tool, root));
+  let ruleOptions = $derived(sessionRuleOptionsFor(tool, root));
 
   async function answer(decision: "allow" | "deny") {
     if (busy) return;
@@ -60,7 +64,8 @@
     pendingDecision = decision;
     error = null;
     try {
-      await onAnswer(decision, decision === "deny" ? note : undefined);
+      const rememberScope = decision === "allow" && selectedScope ? selectedScope : null;
+      await onAnswer(decision, decision === "deny" ? note : undefined, rememberScope);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -188,8 +193,53 @@
       <div class="mavi-proposed" class:mavi-proposed-compact={compact}>
         <MaviHunks {hunks} numbered={false} maxLines={compact ? 40 : 200} />
       </div>
+    {:else if preview}
+      <div class="mavi-preview flex flex-col gap-2" data-testid="mavi-tool-preview" data-preview-kind={preview.kind}>
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="text-xs font-medium text-textPrimary truncate">{preview.heading}</span>
+          {#if preview.badge}
+            <span class="gp-chip shrink-0" data-tone="neutral">{preview.badge}</span>
+          {/if}
+        </div>
+        {#if preview.fields.length > 0}
+          <dl class="mavi-preview-fields flex flex-col gap-1.5">
+            {#each preview.fields as field, idx (idx)}
+              <div class="mavi-preview-row flex items-baseline gap-2 min-w-0 text-meta">
+                <dt class="text-textMuted shrink-0 mavi-preview-label">{field.label}</dt>
+                <dd
+                  class="text-textPrimary min-w-0 flex-1 break-words select-text"
+                  class:font-mono={field.mono}
+                >
+                  {field.value}
+                </dd>
+              </div>
+            {/each}
+          </dl>
+        {/if}
+        <details class="mavi-raw-json text-meta" data-testid="mavi-raw-json-drawer">
+          <summary class="cursor-pointer text-textMuted select-none">Raw JSON</summary>
+          <pre class="mavi-command font-mono text-meta select-text mt-1.5">{preview.rawJson}</pre>
+        </details>
+      </div>
     {:else if !isEditTool(tool.name)}
       <pre class="mavi-command font-mono text-meta select-text">{JSON.stringify(tool.input, null, 2).slice(0, 2000)}</pre>
+    {/if}
+
+    {#if !denying && ruleOptions.length > 0}
+      <label class="mavi-remember flex flex-wrap items-center gap-2 mt-3 text-meta text-textMuted">
+        <span class="font-medium text-textPrimary shrink-0">Remember for session</span>
+        <select
+          class="gp-select text-meta mavi-remember-select"
+          data-testid="mavi-remember-scope"
+          disabled={busy}
+          bind:value={selectedScope}
+        >
+          <option value="">Just once</option>
+          {#each ruleOptions as option (option.scope)}
+            <option value={option.scope}>{option.label}</option>
+          {/each}
+        </select>
+      </label>
     {/if}
 
     {#if denying}
@@ -276,5 +326,17 @@
   }
   .mavi-proposed-compact {
     max-height: 9rem;
+  }
+  .mavi-preview-fields {
+    padding: 8px 10px;
+    border-radius: var(--gp-r-sm);
+    background: rgb(var(--c-bg) / 0.55);
+    border: 1px solid var(--gp-edge);
+  }
+  .mavi-preview-label {
+    min-width: 5.5rem;
+  }
+  .mavi-remember-select {
+    max-width: 24rem;
   }
 </style>

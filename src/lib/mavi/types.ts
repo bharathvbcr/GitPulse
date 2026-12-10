@@ -24,6 +24,7 @@ export interface MaviSummary {
   readonly phase: MaviPhase;
   readonly conversation_id: string | null;
   readonly pending: number;
+  readonly session_rules_count?: number;
   readonly turns: number;
   readonly cost_usd: number;
   readonly touched: string[];
@@ -108,6 +109,25 @@ export interface MaviHunk {
 export type ToolStatus = "running" | "ok" | "error" | "denied" | "interrupted";
 
 export type ApprovalState = "open" | "allowed" | "denied" | "void";
+
+/** Scope of one host-owned in-memory session approval rule (`SessionRuleScope` in rules.rs). */
+export type SessionRuleScope =
+  | "exact_tool"
+  | "domain_host"
+  | "file_prefix"
+  | "exact_command"
+  | "read_only_command";
+
+/** One active host-owned session rule (`MaviSessionRule` in rules.rs). */
+export interface MaviSessionRule {
+  readonly id: string;
+  readonly tool: string;
+  readonly scope: SessionRuleScope;
+  readonly pattern: string;
+  readonly label: string;
+  readonly createdAtMs: number;
+  readonly hitCount: number;
+}
 
 export type MaviAttachmentKind = "image" | "file" | "directory";
 

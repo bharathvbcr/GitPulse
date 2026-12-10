@@ -463,3 +463,48 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("mavi_auto_allowed", () => {
+  it("marks the matching tool approval allowed and appends a compact info notice without hiding the tool call", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "req-auto-1",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "WebFetch",
+          tool_use_id: "toolu_auto_1",
+          input: { url: "https://docs.rs/serde" },
+        },
+      }),
+    );
+    expect(openApprovals(state)).toHaveLength(1);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_auto_allowed",
+        request_id: "req-auto-1",
+        tool: "WebFetch",
+        rule_id: "rule-1",
+        scope: "domain_host",
+        pattern: "docs.rs",
+        label: "WebFetch on docs.rs",
+        at: 1000,
+      }),
+    );
+
+    // No open approval card remains, yet the tool item stays visible in the timeline.
+    expect(openApprovals(state)).toHaveLength(0);
+    const tool = state.items.find((i) => i.kind === "tool");
+    expect(tool).toBeDefined();
+    expect(tool?.kind === "tool" ? tool.approval?.state : null).toBe("allowed");
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Auto-allowed WebFetch by session rule (WebFetch on docs.rs).",
+    });
+  });
+});

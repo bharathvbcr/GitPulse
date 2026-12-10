@@ -65,6 +65,7 @@
   import MaviNewThread from "./MaviNewThread.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
+  import MaviSessionRulesPopover from "./MaviSessionRulesPopover.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import Checkbox from "../Checkbox.svelte";
 
@@ -678,6 +679,11 @@
           {/if}
         {/if}
         {#if record && !showNew}
+          <MaviSessionRulesPopover
+            threadKey={record.key}
+            rulesCount={summary?.session_rules_count ?? 0}
+            disabled={!running}
+          />
           <MaviShareContext targetKey={record.key} disabledReason={running ? null : "Resume this thread to share context into it."} />
         {/if}
         <button
@@ -760,7 +766,8 @@
               model: maviPrefs.summaryModel,
             })}
           onDismissSummary={() => maviStore.clearSummary(record.key)}
-          onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
+          onAnswer={(requestId, decision, message, rememberScope) =>
+            maviStore.answer(record.key, requestId, decision, message, rememberScope)}
           onShowTurn={showTurn}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}

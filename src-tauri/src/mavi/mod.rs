@@ -28,12 +28,14 @@
 pub(crate) mod alerts;
 pub mod codex;
 pub mod history;
+pub mod rules;
 pub mod session;
 pub mod ssh;
 pub mod summary;
 pub(crate) mod wire;
 pub(crate) mod worktree;
 
+pub use rules::{MaviSessionRule, SessionRuleScope};
 pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
 
 use crate::commands::off_thread;
@@ -723,7 +725,8 @@ pub async fn cmd_mavi_inspect_attachments(
     off_thread(move || Ok(wire::inspect_attachment_paths(paths)?)).await
 }
 
-/// Answers one permission request with `allow` or `deny`.
+/// Answers one permission request with `allow` or `deny`, optionally creating
+/// a host-owned in-memory session rule scoped by `remember_scope`.
 #[tauri::command(async)]
 pub async fn cmd_mavi_answer(
     state: tauri::State<'_, MaviState>,
@@ -731,22 +734,81 @@ pub async fn cmd_mavi_answer(
     request_id: String,
     decision: String,
     message: Option<String>,
+    remember_scope: Option<String>,
 ) -> Result<(), IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
-        let decision = wire::Decision::parse(&decision)
-            .ok_or_else(|| CommandError::plain("Answer allow or deny."))?;
-        if message
-            .as_ref()
-            .is_some_and(|m| m.len() > wire::MAX_TEXT_BYTES)
-        {
-            return Err(CommandError::plain("The note is too long."));
-        }
-        Ok(state
-            .get(&id)?
-            .answer(&request_id, decision, message.as_deref())?)
+        answer_request(
+            &state,
+            &id,
+            &request_id,
+            &decision,
+            message.as_deref(),
+            remember_scope.as_deref(),
+        )
     })
     .await
+}
+
+pub(crate) fn answer_request(
+    state: &MaviState,
+    id: &str,
+    request_id: &str,
+    decision: &str,
+    message: Option<&str>,
+    remember_scope: Option<&str>,
+) -> Result<(), CommandError> {
+    let decision = wire::Decision::parse(decision)
+        .ok_or_else(|| CommandError::plain("Answer allow or deny."))?;
+    if message.is_some_and(|m| m.len() > wire::MAX_TEXT_BYTES) {
+        return Err(CommandError::plain("The note is too long."));
+    }
+    let scope = match remember_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            SessionRuleScope::parse(raw)
+                .ok_or_else(|| CommandError::plain("Unsupported session rule scope."))?,
+        ),
+        None => None,
+    };
+    Ok(state
+        .get(id)?
+        .answer_with_rule(request_id, decision, message, scope)?)
+}
+
+/// Lists active host-owned in-memory session rules for one Mavi thread.
+#[tauri::command(async)]
+pub async fn cmd_mavi_list_session_rules(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<Vec<MaviSessionRule>, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || list_session_rules_for(&state, &id)).await
+}
+
+pub(crate) fn list_session_rules_for(
+    state: &MaviState,
+    id: &str,
+) -> Result<Vec<MaviSessionRule>, CommandError> {
+    Ok(state.get(id)?.list_session_rules())
+}
+
+/// Revokes one active host-owned session rule by id.
+#[tauri::command(async)]
+pub async fn cmd_mavi_revoke_session_rule(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    rule_id: String,
+) -> Result<bool, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || revoke_session_rule_for(&state, &id, &rule_id)).await
+}
+
+pub(crate) fn revoke_session_rule_for(
+    state: &MaviState,
+    id: &str,
+    rule_id: &str,
+) -> Result<bool, CommandError> {
+    Ok(state.get(id)?.revoke_session_rule(rule_id.trim()))
 }
 
 /// Interrupts the running turn.
@@ -1233,5 +1295,81 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_helpers_answer_with_rule_list_and_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let script = r#"
+read first
+echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"WebFetch","input":{"url":"https://docs.rs/serde"}}}'
+read ans1
+echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'
+read hold
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(root);
+        let state = MaviState::default();
+        let session = session::Session::spawn(
+            "mavi-ipc-rules".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            Arc::new(|_, _| {}),
+            history::History::default(),
+        )
+        .unwrap();
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("mavi-ipc-rules".into(), session.clone());
+
+        session.send("fetch serde").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == session::MaviPhase::Approval }
+        ));
+
+        // Unsupported scope is rejected without closing the prompt.
+        assert!(answer_request(
+            &state,
+            "mavi-ipc-rules",
+            "r1",
+            "allow",
+            None,
+            Some("bogus_scope"),
+        )
+        .is_err());
+
+        // Valid scope answers and creates a host-owned session rule.
+        answer_request(
+            &state,
+            "mavi-ipc-rules",
+            "r1",
+            "allow",
+            None,
+            Some("domain_host"),
+        )
+        .unwrap();
+
+        let rules = list_session_rules_for(&state, "mavi-ipc-rules").unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].tool, "WebFetch");
+        assert_eq!(rules[0].pattern, "docs.rs");
+
+        let rule_id = rules[0].id.clone();
+        assert!(revoke_session_rule_for(&state, "mavi-ipc-rules", &rule_id).unwrap());
+        assert!(!revoke_session_rule_for(&state, "mavi-ipc-rules", &rule_id).unwrap());
+        assert!(list_session_rules_for(&state, "mavi-ipc-rules")
+            .unwrap()
+            .is_empty());
+
+        session.stop();
     }
 }

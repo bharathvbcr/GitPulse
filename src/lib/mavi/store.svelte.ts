@@ -33,9 +33,11 @@ import {
 import type {
   MaviAttachmentDraft,
   MaviEntry,
+  MaviSessionRule,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
+  SessionRuleScope,
   SummarizeRequest,
   ThreadState,
   ThreadWorkSummary,
@@ -223,6 +225,8 @@ class MaviStore {
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
   errors = $state<Record<string, string>>({});
+  /** Active host-owned in-memory session approval rules per thread key. */
+  sessionRules = $state<Record<string, MaviSessionRule[]>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
@@ -447,6 +451,11 @@ class MaviStore {
       // Status lines arrive often; storage is written only when a record moved.
       if (changed) this.#persist();
       if (summary.phase === "idle" || summary.phase === "ready") void this.#flushQueue(record.key);
+      if (summary.phase === "ended" || summary.session_rules_count === 0) {
+        if (this.sessionRules[record.key]?.length) {
+          this.sessionRules[record.key] = [];
+        }
+      }
       if (summary.phase === "ended") this.#returnQueue(record.key);
     }
   }
@@ -868,10 +877,50 @@ class MaviStore {
     }
   }
 
-  async answer(key: string, requestId: string, decision: "allow" | "deny", message?: string): Promise<void> {
+  async answer(
+    key: string,
+    requestId: string,
+    decision: "allow" | "deny",
+    message?: string,
+    rememberScope?: SessionRuleScope | null,
+  ): Promise<void> {
     const record = this.record(key);
     if (!record?.sessionId) return;
-    await maviClient.answer(record.sessionId, requestId, decision, message);
+    if (rememberScope !== undefined) {
+      await maviClient.answer(record.sessionId, requestId, decision, message, rememberScope);
+    } else if (message !== undefined) {
+      await maviClient.answer(record.sessionId, requestId, decision, message);
+    } else {
+      await maviClient.answer(record.sessionId, requestId, decision);
+    }
+    if (decision === "allow" && rememberScope) {
+      try {
+        this.sessionRules[key] = await maviClient.listSessionRules(record.sessionId);
+      } catch {
+        /* non-fatal: popover refreshes on open */
+      }
+    }
+  }
+
+  async listSessionRules(key: string): Promise<MaviSessionRule[]> {
+    const record = this.record(key);
+    if (!record?.sessionId) {
+      this.sessionRules[key] = [];
+      return [];
+    }
+    const rules = await maviClient.listSessionRules(record.sessionId);
+    this.sessionRules[key] = rules;
+    return rules;
+  }
+
+  async revokeSessionRule(key: string, ruleId: string): Promise<boolean> {
+    const record = this.record(key);
+    if (!record?.sessionId) return false;
+    const revoked = await maviClient.revokeSessionRule(record.sessionId, ruleId);
+    if (revoked) {
+      this.sessionRules[key] = (this.sessionRules[key] ?? []).filter((r) => r.id !== ruleId);
+    }
+    return revoked;
   }
 
   async setMode(key: string, mode: MaviModeId, acknowledged = false): Promise<void> {

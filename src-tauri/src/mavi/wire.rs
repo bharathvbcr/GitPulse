@@ -944,19 +944,40 @@ impl Decision {
     }
 }
 
+/// Whether the page-facing copy of a permission request had its input withheld
+/// (too large or redaction failed). Withheld requests may never create or match
+/// session rules.
+pub(crate) fn is_hidden_input(page_value: Option<&Value>) -> bool {
+    page_value
+        .and_then(|v| v.pointer("/request/input/mavi_input_hidden"))
+        .and_then(Value::as_str)
+        .is_some()
+}
+
 /// The permission requests a session has open, keyed by request id. The input
 /// is what the agent sent, held so the answer echoes it.
 #[derive(Default)]
 pub(crate) struct Pending {
-    /// Request id to the tool the agent asked about and the input it sent.
-    open: HashMap<String, (String, Value)>,
+    /// Request id to the tool the agent asked about, the input it sent, and
+    /// whether the page copy withheld the input (`mavi_input_hidden`).
+    open: HashMap<String, (String, Value, bool)>,
 }
 
 impl Pending {
     /// Records a `can_use_tool` request. A session past [`MAX_PENDING`] open
     /// requests refuses new ones. The agent then waits, and the page still
     /// shows the request with no way to answer it, which is honest.
+    #[allow(dead_code)]
     pub(crate) fn record(&mut self, request_id: &str, line: &Value) -> bool {
+        self.record_with_hidden(request_id, line, false)
+    }
+
+    pub(crate) fn record_with_hidden(
+        &mut self,
+        request_id: &str,
+        line: &Value,
+        hidden: bool,
+    ) -> bool {
         if self.open.len() >= MAX_PENDING && !self.open.contains_key(request_id) {
             return false;
         }
@@ -969,7 +990,8 @@ impl Pending {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        self.open.insert(request_id.to_owned(), (tool, input));
+        self.open
+            .insert(request_id.to_owned(), (tool, input, hidden));
         true
     }
 
@@ -984,7 +1006,7 @@ impl Pending {
             && self
                 .open
                 .values()
-                .all(|(tool, _)| tool == "AskUserQuestion")
+                .all(|(tool, _, _)| tool == "AskUserQuestion")
     }
 
     /// Every open request is void once the process is gone or the turn ended.
@@ -1011,18 +1033,40 @@ impl Pending {
     }
 
     /// The tool and input of an open request, without closing it.
+    #[allow(dead_code)]
     pub(crate) fn peek(&self, request_id: &str) -> Option<(String, Value)> {
+        self.open
+            .get(request_id)
+            .map(|(tool, input, _)| (tool.clone(), input.clone()))
+    }
+
+    /// The tool, input, and hidden-input flag of an open request, without closing it.
+    pub(crate) fn peek_with_hidden(&self, request_id: &str) -> Option<(String, Value, bool)> {
         self.open.get(request_id).cloned()
     }
 
     /// Closes a request, returning the tool and input the agent sent with it.
     pub(crate) fn take(&mut self, request_id: &str) -> Option<(String, Value)> {
-        self.open.remove(request_id)
+        self.open
+            .remove(request_id)
+            .map(|(tool, input, _)| (tool, input))
     }
 
     /// Reopens a request whose answer could not be delivered.
+    #[allow(dead_code)]
     pub(crate) fn restore(&mut self, request_id: &str, tool: String, input: Value) {
-        self.open.insert(request_id.to_owned(), (tool, input));
+        self.restore_with_hidden(request_id, tool, input, false);
+    }
+
+    pub(crate) fn restore_with_hidden(
+        &mut self,
+        request_id: &str,
+        tool: String,
+        input: Value,
+        hidden: bool,
+    ) {
+        self.open
+            .insert(request_id.to_owned(), (tool, input, hidden));
     }
 
     /// The line answering `request_id` for `tool`. A question is answered by

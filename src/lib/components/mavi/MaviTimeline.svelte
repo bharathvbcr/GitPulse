@@ -84,7 +84,12 @@
     workSummary?: ThreadWorkSummary | null;
     summarizing?: boolean;
     summaryError?: string | null;
-    onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
+    onAnswer: (
+      requestId: string,
+      decision: "allow" | "deny",
+      message?: string,
+      rememberScope?: import("../../mavi/types").SessionRuleScope | null,
+    ) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
@@ -340,7 +345,8 @@
                 tool={row.tool}
                 {root}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
-                onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
+                onAnswer={(decision, message, rememberScope) =>
+                  onAnswer(row.tool.approval!.requestId, decision, message, rememberScope)}
               />
             {/if}
           </div>

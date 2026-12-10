@@ -13,6 +13,7 @@
 //! The ring is memory only. It is never written to disk or logged: tool
 //! results are the agent's view of the person's files.
 
+use super::rules::{self, MaviSessionRule, SessionRuleLedger, SessionRuleScope};
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,8 @@ pub struct MaviSummary {
     pub phase: MaviPhase,
     pub conversation_id: Option<String>,
     pub pending: usize,
+    #[serde(default)]
+    pub session_rules_count: usize,
     pub turns: u32,
     /// Cumulative, as the agent reports it in each `result`.
     pub cost_usd: f64,
@@ -145,6 +148,7 @@ struct PendingModeSwitch {
 
 struct LineOutcome {
     entry: MaviEntry,
+    auto_allowed_entry: Option<MaviEntry>,
     mode_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
@@ -157,6 +161,7 @@ struct Core {
     ring_bytes: usize,
     next_seq: u64,
     pending: wire::Pending,
+    rules: SessionRuleLedger,
     phase: MaviPhase,
     conversation_id: Option<String>,
     turns: u32,
@@ -206,6 +211,44 @@ pub(crate) struct ReconnectPolicy {
     pub factory: ReconnectFactory,
 }
 
+/// Evaluates whether a candidate local auto-approval is hard-blocked by
+/// `harness::policy::check_command` or `check_file`. Returns `Some(reason)` on
+/// a hard block, `None` otherwise.
+type PolicyGate = Arc<dyn Fn(&str, &str, &Value) -> Option<String> + Send + Sync>;
+
+fn hard_block_reason(verdict: &crate::harness::policy::PolicyVerdict) -> Option<String> {
+    if verdict.blocks() && verdict.severity.eq_ignore_ascii_case("hard") {
+        Some(if verdict.reason.is_empty() {
+            format!("Blocked by hard policy rule {}", verdict.rule)
+        } else {
+            verdict.reason.clone()
+        })
+    } else {
+        None
+    }
+}
+
+fn default_policy_gate() -> PolicyGate {
+    Arc::new(|root: &str, tool: &str, input: &Value| {
+        let verdict = match tool {
+            "Bash" => {
+                let cmd = input.get("command").and_then(Value::as_str)?;
+                crate::harness::policy::check_command(root, cmd, None)
+            }
+            "Write" => {
+                let path = rules::extract_tool_path(input)?;
+                crate::harness::policy::check_file(root, path, "write", None)
+            }
+            "Edit" | "MultiEdit" | "NotebookEdit" => {
+                let path = rules::extract_tool_path(input)?;
+                crate::harness::policy::check_file(root, path, "modify", None)
+            }
+            _ => return None,
+        };
+        hard_block_reason(&verdict)
+    })
+}
+
 pub(crate) struct Session {
     pub id: String,
     pub backend: MaviBackend,
@@ -234,6 +277,7 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    policy_gate: Mutex<PolicyGate>,
     emit: Emit,
 }
 
@@ -335,6 +379,7 @@ impl Session {
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                rules: SessionRuleLedger::default(),
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
@@ -358,6 +403,7 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            policy_gate: Mutex::new(default_policy_gate()),
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -476,6 +522,7 @@ impl Session {
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                rules: SessionRuleLedger::default(),
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
@@ -499,6 +546,7 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            policy_gate: Mutex::new(default_policy_gate()),
             emit,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -720,6 +768,7 @@ impl Session {
             phase: core.phase,
             conversation_id: core.conversation_id.clone(),
             pending: core.pending.len(),
+            session_rules_count: core.rules.len(),
             turns: core.turns,
             cost_usd: core.cost_usd,
             touched: core.touched.clone(),
@@ -948,19 +997,88 @@ impl Session {
         Ok(u64::from(turn))
     }
 
-    /// Answers one open permission request.
+    fn local_root(&self) -> Option<&str> {
+        match &self.target {
+            MaviTarget::Local { root } => Some(root.as_str()),
+            MaviTarget::Ssh { .. } => None,
+        }
+    }
+
+    fn check_local_policy_hard_block(
+        &self,
+        root: &str,
+        tool: &str,
+        input: &Value,
+    ) -> Option<String> {
+        let gate = self
+            .policy_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        gate(root, tool, input)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_policy_gate_for_test(&self, gate: PolicyGate) {
+        *self.policy_gate.lock().unwrap_or_else(|p| p.into_inner()) = gate;
+    }
+
+    /// Lists active host-owned in-memory session approval rules for this thread.
+    pub(crate) fn list_session_rules(&self) -> Vec<MaviSessionRule> {
+        self.core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rules
+            .list()
+    }
+
+    /// Revokes one active session approval rule by id.
+    pub(crate) fn revoke_session_rule(&self, rule_id: &str) -> bool {
+        let revoked = self
+            .core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rules
+            .revoke(rule_id);
+        if revoked {
+            self.emit_status();
+        }
+        revoked
+    }
+
+    /// Answers one open permission request without creating a session rule.
+    #[allow(dead_code)]
     pub(crate) fn answer(
         &self,
         request_id: &str,
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
-        let (line, tool, input) = {
+        self.answer_with_rule(request_id, decision, message, None)
+    }
+
+    /// Answers one open permission request, optionally creating a scoped
+    /// host-owned session rule when allowed.
+    pub(crate) fn answer_with_rule(
+        &self,
+        request_id: &str,
+        decision: wire::Decision,
+        message: Option<&str>,
+        remember_scope: Option<SessionRuleScope>,
+    ) -> Result<(), String> {
+        let local_root = self.local_root();
+        let (line, tool, input, hidden) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            let (tool, input) = core
+            let (tool, input, hidden) = core
                 .pending
-                .peek(request_id)
+                .peek_with_hidden(request_id)
                 .ok_or("That request is no longer waiting for an answer.")?;
+            if let Some(scope) = remember_scope {
+                if decision != wire::Decision::Allow {
+                    return Err("Only allowed requests can create a session rule.".into());
+                }
+                SessionRuleLedger::derive_for_request(&tool, &input, hidden, scope, local_root)?;
+            }
             // Built before the request closes: an answer the host refuses (a
             // question allowed without answers) leaves it open and answerable.
             let line = wire::Pending::respond(request_id, &tool, &input, decision, message)?;
@@ -968,7 +1086,7 @@ impl Session {
             if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
                 core.phase = MaviPhase::Working;
             }
-            (line, tool, input)
+            (line, tool, input, hidden)
         };
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::Answer {
@@ -981,11 +1099,20 @@ impl Session {
         if let Err(e) = deliver {
             // Not delivered: the request is still open, and still answerable.
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            core.pending.restore(request_id, tool, input);
+            core.pending
+                .restore_with_hidden(request_id, tool, input, hidden);
             if core.phase == MaviPhase::Working {
                 core.phase = MaviPhase::Approval;
             }
             return Err(e);
+        }
+        if let Some(scope) = remember_scope {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase != MaviPhase::Ended {
+                let _ =
+                    core.rules
+                        .add_for_request(&tool, &input, hidden, scope, local_root, now_ms());
+            }
         }
         let decision = match decision {
             wire::Decision::Allow => "allow",
@@ -1119,7 +1246,11 @@ impl Session {
         if self.has_exited() {
             return;
         }
-        self.core.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.stopped = true;
+            core.rules.clear();
+        }
         if self.has_backend_ctrl() {
             return;
         }
@@ -1195,7 +1326,12 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
+                    let flush_now = outcome.auto_allowed_entry.is_some()
+                        || outcome.mode_entry.is_some()
+                        || outcome.mode_reply.is_some();
+                    if let Some(auto_entry) = outcome.auto_allowed_entry {
+                        batch.push(auto_entry);
+                    }
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
                     }
@@ -1314,6 +1450,7 @@ impl Session {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
                         core.pending.clear();
+                        core.rules.clear();
                         if let Some(pending) = core.pending_mode_switch.take() {
                             let _ = pending.tx.send(Err(
                                 "The agent ended before confirming the permission mode change."
@@ -1391,10 +1528,13 @@ impl Session {
 
     /// Reconciles `core.mode` to `mavi_mode` on the processor thread while the
     /// session is still live, pushing a `mavi_mode` timeline entry when it
-    /// actually changes.
+    /// actually changes. Tightening the mode clears any active session rules.
     fn apply_confirmed_mode(core: &mut Core, mavi_mode: &str) -> Option<MaviEntry> {
         if core.phase == MaviPhase::Ended || core.mode == mavi_mode {
             return None;
+        }
+        if rules::mode_tightened(&core.mode, mavi_mode) {
+            core.rules.clear();
         }
         let now = now_ms();
         core.mode = mavi_mode.to_owned();
@@ -1407,10 +1547,74 @@ impl Session {
     }
 
     /// Takes one stdout line into the session. Returns the entry, any synthetic
-    /// `mavi_mode` entry produced on the processor thread, whether the summary
-    /// changed, whether a turn just ended, and any pending mode-switch reply.
+    /// `mavi_auto_allowed` or `mavi_mode` entry produced on the processor
+    /// thread, whether the summary changed, whether a turn just ended, and any
+    /// pending mode-switch reply.
     fn take_line(&self, line: String) -> LineOutcome {
         let prepared = wire::prepare(line);
+        let hidden = wire::is_hidden_input(prepared.value.as_ref());
+        let local_root = self.local_root();
+
+        // Evaluate host-owned session rules before holding `core` across any
+        // local `harness::policy` check or stdin/backend delivery.
+        let mut auto_allowed: Option<(MaviSessionRule, String)> = None;
+        if let Signal::PermissionRequest { request_id } = &prepared.signal {
+            if !hidden {
+                if let Some(raw_val) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
+                    let tool = raw_val
+                        .pointer("/request/tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let input = raw_val
+                        .pointer("/request/input")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let candidate = {
+                        let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        if core.phase == MaviPhase::Ended {
+                            None
+                        } else {
+                            core.rules.find_match(&tool, &input, hidden, local_root)
+                        }
+                    };
+                    if let Some(rule) = candidate {
+                        let hard_blocked = local_root.is_some_and(|root| {
+                            self.check_local_policy_hard_block(root, &tool, &input)
+                                .is_some()
+                        });
+                        if !hard_blocked {
+                            let still_active = {
+                                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                                core.phase != MaviPhase::Ended && core.rules.contains_id(&rule.id)
+                            };
+                            if still_active {
+                                if let Ok(response_line) = wire::Pending::respond(
+                                    request_id,
+                                    &tool,
+                                    &input,
+                                    wire::Decision::Allow,
+                                    None,
+                                ) {
+                                    let delivered = if self.has_backend_ctrl() {
+                                        self.send_backend(super::codex::BackendControl::Answer {
+                                            request_id: request_id.clone(),
+                                            decision: wire::Decision::Allow,
+                                        })
+                                    } else {
+                                        self.write(response_line)
+                                    };
+                                    if delivered.is_ok() {
+                                        auto_allowed = Some((rule, tool));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         core.last_activity_ms = now_ms();
         core.reconnecting = false;
@@ -1419,18 +1623,33 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut auto_allowed_payload: Option<Value> = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
-                // The input is recorded as the agent sent it, before the page
-                // copy was slimmed or redacted: Allow echoes what the agent
-                // asked to run, never a copy with `[REDACTED]` in it.
-                if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
-                    core.pending.record(request_id, value);
+                if let Some((rule, tool)) = auto_allowed {
+                    let updated = core.rules.record_hit(&rule.id).unwrap_or(rule);
+                    auto_allowed_payload = Some(json!({
+                        "request_id": request_id,
+                        "tool": tool,
+                        "rule_id": updated.id,
+                        "scope": updated.scope,
+                        "pattern": updated.pattern,
+                        "label": updated.label,
+                        "at": now_ms(),
+                    }));
+                    dirty = true;
+                } else {
+                    // The input is recorded as the agent sent it, before the page
+                    // copy was slimmed or redacted: Allow echoes what the agent
+                    // asked to run, never a copy with `[REDACTED]` in it.
+                    if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
+                        core.pending.record_with_hidden(request_id, value, hidden);
+                    }
+                    if core.phase != MaviPhase::Ended {
+                        core.phase = MaviPhase::Approval;
+                    }
+                    dirty = true;
                 }
-                if core.phase != MaviPhase::Ended {
-                    core.phase = MaviPhase::Approval;
-                }
-                dirty = true;
             }
             Signal::TurnEnded => {
                 core.turn_ends += 1;
@@ -1551,6 +1770,13 @@ impl Session {
             dirty |= self.track(&mut core, value);
         }
         let entry = Self::push(&mut core, prepared.text, prepared.keep);
+        let auto_allowed_entry = auto_allowed_payload.map(|payload| {
+            Self::push(
+                &mut core,
+                wire::synthetic("mavi_auto_allowed", payload),
+                true,
+            )
+        });
         let mode_entry = confirmed_mode
             .as_deref()
             .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode));
@@ -1563,6 +1789,7 @@ impl Session {
         }
         LineOutcome {
             entry,
+            auto_allowed_entry,
             mode_entry,
             dirty,
             turn_ended,
@@ -3006,6 +3233,283 @@ read never
         assert_eq!(summary.touched, vec!["a.txt"]);
         assert!(summary.conversation_id.is_some());
         session.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_rule_auto_allows_emits_notice_and_never_sends_updated_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let answers_file = root.join("answers.jsonl");
+        let script = format!(
+            r#"
+read first
+echo '{{"type":"control_request","request_id":"r1","request":{{"subtype":"can_use_tool","tool_name":"WebFetch","input":{{"url":"https://docs.rs/serde/latest"}}}}}}'
+read ans1
+printf '%s\n' "$ans1" >> "{answers}"
+echo '{{"type":"control_request","request_id":"r2","request":{{"subtype":"can_use_tool","tool_name":"WebFetch","input":{{"url":"https://docs.rs/tokio/latest"}}}}}}'
+read ans2
+printf '%s\n' "$ans2" >> "{answers}"
+echo '{{"type":"result","subtype":"success","total_cost_usd":0.01}}'
+read hold
+"#,
+            answers = answers_file.display()
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]).current_dir(root);
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "t-auto".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("fetch docs").unwrap();
+        wait_for(&seen, |s| {
+            s.iter()
+                .any(|(n, v)| *n == STATUS_EVENT && v["phase"] == "approval")
+        });
+
+        session
+            .answer_with_rule(
+                "r1",
+                wire::Decision::Allow,
+                None,
+                Some(SessionRuleScope::DomainHost),
+            )
+            .unwrap();
+
+        // Second request to docs.rs should be auto-allowed and finish the turn without prompting.
+        wait_for(&seen, |s| {
+            s.iter()
+                .any(|(n, v)| *n == STATUS_EVENT && v["phase"] == "idle" && v["turns"] == 1)
+        });
+
+        let rules = session.list_session_rules();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, "docs.rs");
+        assert_eq!(rules[0].hit_count, 1);
+
+        let lines = lines_of(&seen.lock().unwrap());
+        let auto_notice = lines
+            .iter()
+            .find(|l| l["type"] == "mavi_auto_allowed")
+            .expect("must emit synthetic mavi_auto_allowed notice");
+        assert_eq!(auto_notice["request_id"], "r2");
+        assert_eq!(auto_notice["tool"], "WebFetch");
+        assert_eq!(auto_notice["pattern"], "docs.rs");
+
+        // Verify wire responses never include updatedPermissions or setMode.
+        let raw_answers = std::fs::read_to_string(&answers_file).unwrap();
+        let parsed: Vec<Value> = raw_answers
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 2);
+        for ans in &parsed {
+            let body = &ans["response"]["response"];
+            assert_eq!(body["behavior"], "allow");
+            assert!(
+                body.get("updatedPermissions").is_none(),
+                "host must never send updatedPermissions: {ans}"
+            );
+            assert!(
+                body.get("setMode").is_none(),
+                "host must never send setMode: {ans}"
+            );
+        }
+
+        session.stop();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        assert!(
+            session.list_session_rules().is_empty(),
+            "ending session must clear session rules"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_policy_hard_block_overrides_matching_session_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let script = r#"
+read first
+echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git status"}}}'
+read ans1
+echo '{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git status"}}}'
+read ans2
+echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'
+read hold
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(root);
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "t-policy".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("check status").unwrap();
+        wait_for(&seen, |s| {
+            s.iter()
+                .any(|(n, v)| *n == STATUS_EVENT && v["phase"] == "approval")
+        });
+
+        // Install a hard-block policy gate before the second request arrives.
+        session.set_policy_gate_for_test(Arc::new(|_root, tool, _input| {
+            if tool == "Bash" {
+                Some("Blocked by local harness policy".to_owned())
+            } else {
+                None
+            }
+        }));
+
+        session
+            .answer_with_rule(
+                "r1",
+                wire::Decision::Allow,
+                None,
+                Some(SessionRuleScope::ExactCommand),
+            )
+            .unwrap();
+
+        // Second matching request must NOT be auto-allowed; it must surface as Approval.
+        wait_for(&seen, |s| {
+            lines_of(s)
+                .iter()
+                .any(|l| l["type"] == "control_request" && l["request_id"] == "r2")
+        });
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Approval && s.pending == 1
+            }
+        ));
+        assert!(
+            !lines_of(&seen.lock().unwrap())
+                .iter()
+                .any(|l| l["type"] == "mavi_auto_allowed"),
+            "hard-blocked request must never emit mavi_auto_allowed"
+        );
+        assert_eq!(session.list_session_rules()[0].hit_count, 0);
+
+        // Also verify hard_block_reason treats PolicyStatus::Blocked + severity "hard" as a refusal,
+        // while soft blocks and clean allows do not trigger a hard-block refusal.
+        let hard = crate::harness::policy::PolicyVerdict {
+            status: crate::harness::policy::PolicyStatus::Blocked,
+            checked: true,
+            target: "rm -rf /".to_owned(),
+            rule: "command.destructive_rm".to_owned(),
+            severity: "hard".to_owned(),
+            reason: "Destructive recursive delete".to_owned(),
+            demoted: String::new(),
+            task_id: String::new(),
+            grant_id: String::new(),
+            granted_by: String::new(),
+            widened: String::new(),
+            degraded: Vec::new(),
+            detail: String::new(),
+            detail_code: String::new(),
+        };
+        assert_eq!(
+            hard_block_reason(&hard).as_deref(),
+            Some("Destructive recursive delete")
+        );
+        let mut soft = hard.clone();
+        soft.severity = "soft".to_owned();
+        assert!(hard_block_reason(&soft).is_none());
+        let mut allowed = hard;
+        allowed.status = crate::harness::policy::PolicyStatus::Allowed;
+        assert!(hard_block_reason(&allowed).is_none());
+
+        session
+            .answer("r2", wire::Decision::Deny, Some("blocked"))
+            .unwrap();
+        session.stop();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tightening_permission_mode_clears_session_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let script = r#"
+read first
+echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"WebFetch","input":{"url":"https://docs.rs/a"}}}'
+read ans1
+echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'
+read mode_req
+req_id=$(printf '%s' "$mode_req" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"mode":"default"}}}\n' "$req_id"
+read hold
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(root);
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "t-tighten".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "edit".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("fetch").unwrap();
+        wait_for(&seen, |s| {
+            s.iter()
+                .any(|(n, v)| *n == STATUS_EVENT && v["phase"] == "approval")
+        });
+        session
+            .answer_with_rule(
+                "r1",
+                wire::Decision::Allow,
+                None,
+                Some(SessionRuleScope::DomainHost),
+            )
+            .unwrap();
+        wait_for(&seen, |s| {
+            s.iter()
+                .any(|(n, v)| *n == STATUS_EVENT && v["phase"] == "idle" && v["turns"] == 1)
+        });
+        assert_eq!(session.list_session_rules().len(), 1);
+        assert_eq!(session.summary().session_rules_count, 1);
+
+        // Tightening from edit -> ask must clear active session rules.
+        let updated = session.set_mode("ask".into(), "default").unwrap();
+        assert_eq!(updated.mode, "ask");
+        assert_eq!(updated.session_rules_count, 0);
+        assert!(session.list_session_rules().is_empty());
+
+        session.stop();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
     }
 }
 

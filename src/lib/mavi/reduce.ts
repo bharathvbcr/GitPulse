@@ -561,6 +561,24 @@ function onMavi(state: ThreadState, line: Json): void {
       }
       break;
     }
+    case "mavi_auto_allowed": {
+      const requestId = str(line.request_id);
+      for (const item of state.items) {
+        if (item.kind === "tool" && item.approval?.requestId === requestId) {
+          item.approval.state = "allowed";
+        }
+      }
+      const tool = str(line.tool) ?? "Tool";
+      const label = str(line.label) ?? str(line.pattern) ?? tool;
+      push(state, {
+        kind: "notice",
+        id: `auto-allow:${requestId ?? uid(state)}:${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: `Auto-allowed ${tool} by session rule (${label}).`,
+      });
+      break;
+    }
     case "mavi_mode": {
       const mode = str(line.mode);
       if (!mode) break;
