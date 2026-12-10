@@ -1,4 +1,4 @@
-import { withoutComments } from "./check-schema-parity.mjs";
+import { withoutComments } from "./rust-comments.mjs";
 
 /**
  * The crash-window table's checking logic, as pure functions over strings.
