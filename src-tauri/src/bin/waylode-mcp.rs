@@ -107,7 +107,7 @@ const SLOT_POLL: Duration = Duration::from_millis(2);
 
 /// How often an idle server checks whether its binary on disk was replaced or
 /// its parent process died so stale `waylode-mcp` PIDs do not accumulate.
-const DEFAULT_IDLE_POLL: Duration = Duration::from_secs(2);
+const DEFAULT_IDLE_POLL: Duration = WATCHDOG_IDLE_RECHECK;
 const IDLE_POLL_ENV: &str = "WAYLODE_MCP_IDLE_POLL_MS";
 
 fn idle_poll_interval() -> Duration {
@@ -1130,6 +1130,10 @@ ENVIRONMENT:
                                       read loop and deadline watchdog can wait
                                       this long behind a stalled write. At most
                                       600000 (ten minutes); zero or junk = default.
+    WAYLODE_MCP_IDLE_POLL_MS          How often an idle server polls for parent
+                                      exit or binary replacement in ms (default
+                                      30000, at least 50; zero or junk = default;
+                                      legacy fallback: GITPULSE_MCP_IDLE_POLL_MS).
     WAYLODE_MCP_MAX_RESPONSE_BYTES    Test/diagnostic knob: lowers the response
                                       cap below the 4 MiB frame; never raises it.
     WAYLODE_MCP_EXPOSE_LEGACY=1       Include deprecated gitpulse_* aliases in
@@ -3606,5 +3610,40 @@ mod cli_tests {
         };
         assert_eq!(eof_input.read(&mut buf).unwrap(), 0);
         drop(sender);
+    }
+
+    #[test]
+    fn idle_poll_interval_defaults_to_watchdog_recheck_and_honors_overrides() {
+        let serial = crate::test_env::env_serial();
+        {
+            let _binding = crate::test_env::bind_env(&serial)
+                .remove(IDLE_POLL_ENV)
+                .remove("GITPULSE_MCP_IDLE_POLL_MS");
+            assert_eq!(idle_poll_interval(), WATCHDOG_IDLE_RECHECK);
+        }
+        {
+            let _binding = crate::test_env::bind_env(&serial)
+                .set(IDLE_POLL_ENV, "250")
+                .remove("GITPULSE_MCP_IDLE_POLL_MS");
+            assert_eq!(idle_poll_interval(), Duration::from_millis(250));
+        }
+        {
+            let _binding = crate::test_env::bind_env(&serial)
+                .set(IDLE_POLL_ENV, "10")
+                .remove("GITPULSE_MCP_IDLE_POLL_MS");
+            assert_eq!(idle_poll_interval(), Duration::from_millis(50));
+        }
+        {
+            let _binding = crate::test_env::bind_env(&serial)
+                .set(IDLE_POLL_ENV, "0")
+                .remove("GITPULSE_MCP_IDLE_POLL_MS");
+            assert_eq!(idle_poll_interval(), WATCHDOG_IDLE_RECHECK);
+        }
+        {
+            let _binding = crate::test_env::bind_env(&serial)
+                .remove(IDLE_POLL_ENV)
+                .set("GITPULSE_MCP_IDLE_POLL_MS", "500");
+            assert_eq!(idle_poll_interval(), Duration::from_millis(500));
+        }
     }
 }
