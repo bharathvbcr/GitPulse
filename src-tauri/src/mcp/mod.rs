@@ -1383,13 +1383,13 @@ tool_args! {
             crate::terminal::orchestrate::MAX_SEND_BYTES,
         ),
         append_newline: Option<bool> = Spec::flag(
-            "Deprecated alias for submit (default true; ignored for pure Ctrl-C/Ctrl-D)",
+            "Deprecated alias for submit (default true; ignored for pure Ctrl-C/Ctrl-D; must be true on shell children)",
         ),
         submit: Option<bool> = Spec::flag(
-            "Submit input with Enter/CR after writing (defaults to true for input, false for key)",
+            "Submit input with Enter/CR after writing (defaults to true for input, false for key; must be true on shell children, where unsubmitted writes are rejected)",
         ),
         key: Option<String> = Spec::one_of(
-            "Send a named keystroke instead of input text",
+            "Send a named keystroke instead of input text (on shell children, only ctrl+c and ctrl+d are permitted; all other keys are rejected)",
             &["ctrl+c", "ctrl+d", "enter", "escape", "tab", "shift+tab", "up", "down", "left", "right"],
         ),
         if_idle: Option<bool> = Spec::flag(
@@ -3884,7 +3884,7 @@ fn build_tools() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_terminal_send",
             "Send gated input to a child terminal session",
-            "Write a plain-text command, prompt, or named keystroke to a child terminal session spawned by this parent (accepts child session id or alias name). Uses bracketed-paste framing when ?2004h is active, refuses when waiting on human input or while a human is typing, and runs shell commands through the safety gate",
+            "Write a plain-text command, prompt, or named keystroke to a child terminal session spawned by this parent (accepts child session id or alias name). Uses bracketed-paste framing when ?2004h is active, refuses when waiting on human input or while a human is typing, enforces atomic full-line submission (submit: true) and interrupt-only keys (ctrl+c/ctrl+d) on shell children, and runs shell commands through the safety gate",
             TerminalSendArgs::properties(),
             &TerminalSendArgs::required(),
             json!({

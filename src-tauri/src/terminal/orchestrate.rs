@@ -5796,6 +5796,22 @@ pub(crate) fn execute_with_shell_reads(
                 }
             }
 
+            let want_submit = submit.or(append_newline).unwrap_or(key_bytes.is_none());
+            if launcher == "shell" && !is_pure_interrupt {
+                if key_bytes.is_some() {
+                    let key_name = key.as_deref().unwrap_or("");
+                    return Err(format!(
+                        "key '{key_name}' is not permitted on orchestrated 'shell' children; only 'ctrl+c' and 'ctrl+d' are allowed. Send a complete command line with submit: true or use waylode_terminal_exec"
+                    ));
+                }
+                if submit == Some(false) || append_newline == Some(false) || !want_submit {
+                    return Err(
+                        "unsubmitted writes (submit: false or append_newline: false) are not permitted on orchestrated 'shell' children; send a complete command line with submit: true or use waylode_terminal_exec"
+                            .into(),
+                    );
+                }
+            }
+
             let (gate_checked, gate_notice) =
                 if is_pure_interrupt || key_bytes.is_some() || launcher != "shell" {
                     (true, None)
@@ -5819,7 +5835,6 @@ pub(crate) fn execute_with_shell_reads(
                 seq
             };
 
-            let want_submit = submit.or(append_newline).unwrap_or(key_bytes.is_none());
             let allow_raw = allow_raw_multiline.unwrap_or(false);
 
             let (payload_bytes, submit_tail): (Vec<u8>, Option<&'static [u8]>) = if let Some(
@@ -10349,5 +10364,142 @@ pub(crate) mod tests {
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
+    }
+
+    #[test]
+    fn shell_child_send_enforces_atomic_submit_and_interrupt_only_keys() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91201-1";
+        let token = state.orchestration.register_test_parent(parent, repo_path);
+
+        let child = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("atomic-send-shell".into()),
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn shell child")["child_session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1. submit: false is rejected before touching the PTY.
+        let err_submit_false = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                input: "echo partial".into(),
+                append_newline: None,
+                submit: Some(false),
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err_submit_false.contains("submit: true")
+                && err_submit_false.contains("waylode_terminal_exec"),
+            "unexpected error for submit: false: {err_submit_false}"
+        );
+
+        // 2. append_newline: false is rejected before touching the PTY.
+        let err_append_false = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                input: "echo partial".into(),
+                append_newline: Some(false),
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err_append_false.contains("append_newline: false"),
+            "unexpected error for append_newline: false: {err_append_false}"
+        );
+
+        // 3. Non-interrupt keys (enter, tab, escape, arrows) are rejected on shell children.
+        for bad_key in ["enter", "tab", "escape", "up", "down"] {
+            let err_key = execute(
+                &state,
+                &ui,
+                OrchestrateCall::Send {
+                    repo_path: repo.clone(),
+                    caller_session_id: Some(parent.into()),
+                    caller_token: Some(token.clone()),
+                    external_caller_id: None,
+                    child_session_id: child.clone(),
+                    input: String::new(),
+                    append_newline: None,
+                    submit: Some(false),
+                    key: Some(bad_key.into()),
+                    if_idle: None,
+                    allow_raw_multiline: None,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err_key.contains("ctrl+c") && err_key.contains("ctrl+d"),
+                "expected interrupt-only refusal for key '{bad_key}': {err_key}"
+            );
+        }
+
+        // 4. key: "ctrl+c" succeeds and writes \x03 (1 byte).
+        let ctrl_c = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                input: String::new(),
+                append_newline: None,
+                submit: Some(false),
+                key: Some("ctrl+c".into()),
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect("ctrl+c must succeed on shell child");
+        assert_eq!(ctrl_c["ok"], true);
+        assert_eq!(ctrl_c["bytes_sent"], 1);
     }
 }
