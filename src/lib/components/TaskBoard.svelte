@@ -1511,13 +1511,17 @@
       }
     } finally { if (!disposed && ticket === openingRevision) opening = false; }
   }
-  async function closeOpenTab(id: string) {
+  async function closeOpenTab(id: string, restoreFocus = false) {
+    const closedIndex = taskTabs.tabs.findIndex((tab) => tab.id === id);
     if (session?.tabId === id) {
       if (!(await canLeaveSession())) return;
       session = null;
     }
     taskTabs = closeTaskTab(taskTabs, id);
     if (!session && taskTabs.activeId) void restoreActiveTab();
+    if (restoreFocus && taskTabs.tabs.length > 0 && closedIndex >= 0) {
+      void tick().then(() => focusTabAt(tabStrip, Math.min(closedIndex, taskTabs.tabs.length - 1)));
+    }
   }
   async function focusOpenTab(id: string) {
     if (session?.tabId === id || busy) return;
@@ -3560,54 +3564,66 @@
     {/key}
   {/if}
   {#if taskTabs.tabs.length}
+    {@const activeTaskTab = taskTabs.tabs.find((tab) => tab.id === taskTabs.activeId) ?? taskTabs.tabs[0]}
     <div class="editor-dock">
       <div class="task-tabs">
-        <div
-          bind:this={tabStrip}
-          class="task-tab-strip gp-header-scroll"
-          role="tablist"
-          aria-label="Open tasks"
-          tabindex="-1"
-          onkeydown={onTaskTabStripKeydown}
-        >
-          {#each taskTabs.tabs as tab (tab.id)}
-            {@const isActive = tab.id === taskTabs.activeId}
-            <div class="task-tab-shell" class:is-active={isActive} class:is-draft={tab.draft}>
-              <div
+        <div class="task-tabs-scroller">
+          <div
+            bind:this={tabStrip}
+            class="task-tab-strip gp-header-scroll"
+            role="tablist"
+            aria-label="Open tasks"
+            tabindex="-1"
+            onkeydown={onTaskTabStripKeydown}
+          >
+            {#each taskTabs.tabs as tab (tab.id)}
+              {@const isActive = tab.id === taskTabs.activeId}
+              <button
+                type="button"
                 role="tab"
+                class="task-tab"
+                class:is-active={isActive}
+                class:is-draft={tab.draft}
                 data-task-tab={tab.id}
                 tabindex={isActive ? 0 : -1}
                 aria-selected={isActive}
                 aria-controls={TASK_EDITOR_PANE_ID}
+                aria-keyshortcuts="Delete Backspace"
                 title={tab.draft ? `${taskTabLabel(tab)} (draft)` : tab.title}
                 onclick={() => void focusOpenTab(tab.id)}
-                onkeydown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    void focusOpenTab(tab.id);
-                  }
-                  if (e.key === "Delete" || e.key === "Backspace") {
+                onauxclick={(e) => {
+                  if (e.button === 1) {
                     e.preventDefault();
                     void closeOpenTab(tab.id);
                   }
                 }}
+                onkeydown={(e) => {
+                  if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "Delete" || e.key === "Backspace")) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void closeOpenTab(tab.id, true);
+                  }
+                }}
               >
-                {#if !tab.draft}<span class="tab-pip" data-status={tab.status ?? "backlog"}></span>{/if}
+                {#if !tab.draft}<span class="tab-pip" data-status={tab.status ?? "backlog"} aria-hidden="true"></span>{/if}
                 <span class="tab-title">{taskTabLabel(tab)}</span>
-              </div>
-              <button
-                type="button"
-                class="gp-icon-btn" data-size="sm" data-tone="danger"
-                tabindex="-1"
-                data-testid="task-tab-close"
-                aria-label={`Close ${taskTabLabel(tab)}`}
-                title="Close tab"
-                onclick={(e) => { e.stopPropagation(); void closeOpenTab(tab.id); }}
-              ><X size={11} /></button>
-            </div>
-          {/each}
+              </button>
+            {/each}
+          </div>
+          <ScrollCue target={tabStrip} axis="x" />
         </div>
-        <ScrollCue target={tabStrip} axis="x" />
+        {#if activeTaskTab}
+          <div role="toolbar" aria-label="Open task actions" class="task-tab-actions">
+            <button
+              type="button"
+              class="gp-icon-btn" data-size="sm" data-tone="danger"
+              data-testid="task-tab-close"
+              aria-label={`Close ${taskTabLabel(activeTaskTab)}`}
+              title="Close active task tab (Delete)"
+              onclick={() => void closeOpenTab(activeTaskTab.id)}
+            ><X size={11} /></button>
+          </div>
+        {/if}
       </div>
       {#if session}
         {#key session.pane}
@@ -3784,13 +3800,13 @@
   .editor-dock{display:flex;flex-direction:column;flex-shrink:0;min-width:0;min-height:0;align-self:stretch}
   /* Same token the sheet below uses (app.css): the strip and the sheet are
      one column and must not be able to disagree about its width. */
-  .task-tabs{position:relative;width:var(--gp-task-sheet-w);flex-shrink:0}
-  .task-tab-strip{display:flex;align-items:stretch;gap:4px;min-width:0;overflow-x:auto;padding:6px 8px}
-  .task-tab-shell{display:flex;align-items:center;gap:2px;flex-shrink:0;max-width:190px;border-radius:var(--gp-r-full);border:1px solid transparent;padding:0 2px 0 8px}
-  .task-tab-shell.is-active{border-color:rgb(var(--c-accent) / 0.35);background:color-mix(in srgb,rgb(var(--c-accent)) 12%,transparent)}
-  .task-tab-shell.is-draft [role="tab"]{font-style:italic}
-  .task-tab-shell [role="tab"]{display:flex;align-items:center;gap:6px;min-width:0;flex:1;padding:5px 0;cursor:pointer;font-size:var(--text-meta)}
-  .task-tab-shell .gp-icon-btn{flex-shrink:0}
+  .task-tabs{display:flex;align-items:center;gap:4px;width:var(--gp-task-sheet-w);flex-shrink:0;padding-right:6px}
+  .task-tabs-scroller{position:relative;flex:1;min-width:0}
+  .task-tab-strip{display:flex;align-items:stretch;gap:4px;min-width:0;overflow-x:auto;padding:6px 4px 6px 8px}
+  .task-tab{display:flex;align-items:center;gap:6px;flex-shrink:0;max-width:190px;border-radius:var(--gp-r-full);border:1px solid transparent;padding:5px 10px;background:transparent;color:inherit;cursor:pointer;font-size:var(--text-meta)}
+  .task-tab.is-active{border-color:rgb(var(--c-accent) / 0.35);background:color-mix(in srgb,rgb(var(--c-accent)) 12%,transparent)}
+  .task-tab.is-draft{font-style:italic}
+  .task-tab-actions{display:flex;align-items:center;gap:2px;flex-shrink:0}
   .tab-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
   .tab-pip{width:6px;height:6px;border-radius:var(--gp-r-full);flex-shrink:0;background:rgb(var(--c-accent))}
   .task-panel{flex:1;min-height:0;display:flex}

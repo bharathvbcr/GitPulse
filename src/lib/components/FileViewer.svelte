@@ -322,14 +322,23 @@
     repoStore.selectFilePath(tabState.active);
   }
 
-  async function closeTab(path: string, event?: MouseEvent) {
+  async function closeTab(path: string, event?: MouseEvent): Promise<boolean> {
     event?.stopPropagation();
     const repo = hydratedRepo;
-    if (!repo) return;
-    if (!(await closeTabsAfterConfirm([path]))) return;
+    if (!repo) return false;
+    if (!(await closeTabsAfterConfirm([path]))) return false;
     syncSelectedFilePath();
     persistTabs(repo, true);
     if (!tabState.active) prevLoadKey = "";
+    return true;
+  }
+
+  async function closeTabFromKeyboard(path: string, index: number) {
+    if (!(await closeTab(path))) return;
+    await tick();
+    if (openTabs.length > 0) {
+      focusTabAt(tabStrip, Math.min(index, openTabs.length - 1));
+    }
   }
 
   async function closeAllTabs() {
@@ -930,22 +939,31 @@
         tabindex="-1"
         onkeydown={handleTabStripKeydown}
       >
-        {#each openTabs as tab (tab.path)}
+        {#each openTabs as tab, index (tab.path)}
           {@const isActive = tab.path === activeTabPath}
           {@const tabDirty = isTabDirty(tab.path)}
           {@const tabKind = isBrowseFolder ? "clean" : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
-          <div
+          <button
+            type="button"
             role="tab"
             data-editor-tab={tab.path}
             tabindex={isActive ? 0 : -1}
             aria-selected={isActive}
             aria-controls={EDITOR_PANE_ID}
+            aria-keyshortcuts="Delete Backspace"
             onclick={() => activateTab(tab.path)}
             ondblclick={() => pinFile(tab.path)}
-            onkeydown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
+            onauxclick={(e) => {
+              if (e.button === 1) {
                 e.preventDefault();
-                activateTab(tab.path);
+                void closeTab(tab.path, e);
+              }
+            }}
+            onkeydown={(e) => {
+              if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "Delete" || e.key === "Backspace")) {
+                e.preventDefault();
+                e.stopPropagation();
+                void closeTabFromKeyboard(tab.path, index);
               }
             }}
             class="px-2 flex items-center gap-1.5 rounded-lg text-xs transition-colors shrink-0 max-w-[190px] group cursor-pointer {isActive
@@ -961,26 +979,18 @@
               <span
                 class="w-1.5 h-1.5 rounded-full bg-warn not-italic shrink-0"
                 title="Unsaved changes"
-                aria-label="Unsaved changes"
+                aria-hidden="true"
               ></span>
+              <span class="sr-only">, unsaved changes</span>
             {:else if tabKind !== "clean"}
               <span
                 class="w-1.5 h-1.5 rounded-full bg-accent not-italic shrink-0"
                 title={statusBadgeLabel(tabKind, true)}
-                aria-label={statusBadgeLabel(tabKind, true)}
+                aria-hidden="true"
               ></span>
+              <span class="sr-only">, {statusBadgeLabel(tabKind, true)}</span>
             {/if}
-            <button
-              type="button"
-              tabindex="-1"
-              onclick={(e) => closeTab(tab.path, e)}
-              class="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-surfaceHover text-textMuted hover:text-danger transition-opacity shrink-0"
-              aria-label={`Close ${tab.name}`}
-              title="Close tab"
-            >
-              <X size={11} />
-            </button>
-          </div>
+          </button>
         {/each}
       </div>
       <ScrollCue target={tabStrip} axis="x" />
@@ -988,27 +998,42 @@
     {/if}
 
     <div class="flex items-center gap-1 shrink-0">
-      {#if openTabs.length > 1}
-        <!-- Two word-buttons used to sit here eating roughly 130px of the tab
-             strip on every repository with more than one file open. -->
-        <button
-          type="button"
-          onclick={closeOtherTabs}
-          aria-label="Close other tabs"
-          title="Close other tabs"
-          class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
-        >
-          <Columns2 size={13} />
-        </button>
-        <button
-          type="button"
-          onclick={closeAllTabs}
-          aria-label="Close all tabs"
-          title="Close all tabs"
-          class="gp-icon-btn text-textMuted hover:text-danger" data-size="sm"
-        >
-          <XCircle size={13} />
-        </button>
+      {#if openTabs.length > 0}
+        {@const activeFileTab = openTabs.find((t) => t.path === activeTabPath) ?? openTabs[0]}
+        <div role="toolbar" aria-label="Open file actions" class="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            data-testid="file-tab-close"
+            onclick={() => activeFileTab && void closeTab(activeFileTab.path)}
+            aria-label={activeFileTab ? `Close ${activeFileTab.name}` : "Close active tab"}
+            title="Close active tab (Delete)"
+            class="gp-icon-btn text-textMuted hover:text-danger" data-size="sm"
+          >
+            <X size={13} />
+          </button>
+          {#if openTabs.length > 1}
+            <!-- Two word-buttons used to sit here eating roughly 130px of the tab
+                 strip on every repository with more than one file open. -->
+            <button
+              type="button"
+              onclick={closeOtherTabs}
+              aria-label="Close other tabs"
+              title="Close other tabs"
+              class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
+            >
+              <Columns2 size={13} />
+            </button>
+            <button
+              type="button"
+              onclick={closeAllTabs}
+              aria-label="Close all tabs"
+              title="Close all tabs"
+              class="gp-icon-btn text-textMuted hover:text-danger" data-size="sm"
+            >
+              <XCircle size={13} />
+            </button>
+          {/if}
+        </div>
         <div class="h-3.5 w-1 rounded-full bg-border/50 shrink-0" aria-hidden="true"></div>
       {/if}
 

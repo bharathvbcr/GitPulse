@@ -695,7 +695,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // runs with the terminal at full width as it did before the split.
           {
             const paneTab = document.getElementById(`terminal-tab-${filePane().dataset.terminalFilePane}`);
-            paneTab?.parentElement?.querySelector('button[aria-label^="Close "]')?.click();
+            paneTab?.click();
+            await wait(60);
+            visible('[data-testid="terminal-active-tab-close"]')[0]?.click();
             await wait(400);
           }
           check("closing the file pane's tab removes the pane", () => !visible("[data-terminal-file-pane]").length);
@@ -792,7 +794,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
             if (filePane()) {
               const svgPaneTab = document.getElementById(`terminal-tab-${filePane().dataset.terminalFilePane}`);
-              svgPaneTab?.parentElement?.querySelector('button[aria-label^="Close "]')?.click();
+              svgPaneTab?.click();
+              await wait(60);
+              visible('[data-testid="terminal-active-tab-close"]')[0]?.click();
               await wait(400);
             }
           }
@@ -2274,8 +2278,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         if (label("Close split view")) { button("Close split view").click(); await wait(); }
         button("Repository GitPulse").click(); await wait();
         if (!visible("[data-terminal-dock]").length) { button("Show terminal").click(); await wait(); }
-        for (let guard = 0; guard < 40 && visible("[data-terminal-tab] button[aria-label^='Close ']").length > 3; guard++) {
-          visible("[data-terminal-tab] button[aria-label^='Close ']").at(-1).click(); await wait(150);
+        for (let guard = 0; guard < 40 && tabs().length > 3; guard++) {
+          tabs().at(-1)?.click(); await wait(80);
+          visible('[data-testid="terminal-active-tab-close"]')[0]?.click(); await wait(150);
           if (get(promptState)) completePrompt(true);
           await wait(100);
         }
@@ -2287,7 +2292,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const setupTabs = tabs().length;
 
         await section(async (check) => {
-          check(`setup: three shells in the active repository (tabs ${setupTabs}, panels ${panels().length}, close buttons ${visible("[data-terminal-tab] button[aria-label^='Close ']").length}, prompt ${JSON.stringify(get(promptState)?.options?.message ?? null)}, killed ${report.killed})`, () => setupTabs === 3 && panels().length === 3);
+          check(`setup: three shells in the active repository (tabs ${setupTabs}, panels ${panels().length}, prompt ${JSON.stringify(get(promptState)?.options?.message ?? null)}, killed ${report.killed})`, () => setupTabs === 3 && panels().length === 3);
           // What xterm's fit addon would read for a pane nobody can see.
           const hiddenBox = panels().filter((panel) => !panel.getClientRects().length).map(boxOf)[0];
           check(`characterization: a hidden terminal box measures as ${getComputedStyle(hiddenBox).height} x ${getComputedStyle(hiddenBox).width} (shown: ${getComputedStyle(boxOf(shownPanels()[0])).height})`, () => !!hiddenBox);
@@ -2491,7 +2496,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           let measured = 0, watched = null;
           window.getComputedStyle = (element, pseudo) => { if (watched && element === watched) measured++; return realComputedStyle(element, pseudo); };
           try {
-            if (tabs().length >= 6) { visible("[data-terminal-tab] button[aria-label^='Close ']").at(-1).click(); await wait(200); }
+            if (tabs().length >= 6) { tabs().at(-1)?.click(); await wait(60); visible('[data-testid="terminal-active-tab-close"]')[0]?.click(); await wait(200); }
             visible("[data-terminal-new]")[0].click(); await wait(600);
             check("a new session watches the display's pixel ratio", () => armed.length >= 1);
             watched = boxOf(shownPanels()[0]);
@@ -3338,10 +3343,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await waitFor(() => document.getElementById(`terminal-tab-${tabA}`)?.getAttribute("aria-selected") === "true");
 
           const openSplitBtn = await waitFor(() =>
-            document.querySelector(`[data-terminal-tab="${tabB}"] [data-testid="terminal-tab-open-in-split"]`)
+            document.querySelector('[data-testid="terminal-tab-open-in-split"]')
           );
-          if (!openSplitBtn) throw new Error(`Missing open-in-split button on ${tabB}`);
-          openSplitBtn.click();
+          if (!openSplitBtn) throw new Error("Missing open-in-split button in active terminal toolbar");
+          document.getElementById(`terminal-tab-${tabB}`)?.dispatchEvent(
+            new MouseEvent("click", { bubbles: true, cancelable: true, altKey: true })
+          );
           await waitFor(() => visible('[role="tabpanel"]').length === 2);
 
           check("A: open-in-split creates a 2-pane split with Pane 2 of 2 indicator", () => {
@@ -3721,7 +3728,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return panes.length === 2 && active2 && indicator.includes("Build Pair");
           });
 
-          const ungroup2Btn = visible(`[data-testid="terminal-tab-group"][data-group-id="${group2Id}"] [data-testid="terminal-tab-group-unsplit"]`)[0];
+          const ungroup2Btn = visible('[data-testid="terminal-tab-group-unsplit"]')[0];
           if (!ungroup2Btn) throw new Error("Missing Build Pair ungroup button");
           ungroup2Btn.click();
           await waitFor(() => visible('[data-testid="terminal-tab-group"]').length === 1);
@@ -4367,8 +4374,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0]?.click();
                 await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
               }
-              const mainTsTabWrap = visible("[data-terminal-tab]").find((el) => el.textContent?.includes("main.ts"));
-              mainTsTabWrap?.querySelector('button[aria-label^="Close "]')?.click();
+              const mainTsTabBtn = visible('[data-terminal-tab] [role="tab"]').find((el) => el.textContent?.includes("main.ts"));
+              mainTsTabBtn?.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }));
               await wait(40);
               visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0]?.click();
               await waitFor(() => terminalPanels().length === 2);
@@ -4382,8 +4389,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const treeItem = (root, name) =>
                 [...(root?.querySelectorAll('[role="treeitem"]') ?? [])].find((el) => el.textContent?.includes(name));
               const closeFileTab = async (name) => {
-                const wrap = visible("[data-terminal-tab]").find((el) => el.textContent?.includes(name));
-                wrap?.querySelector('button[aria-label^="Close "]')?.click();
+                const btn = visible('[data-terminal-tab] [role="tab"]').find((el) => el.textContent?.includes(name));
+                btn?.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }));
                 await waitFor(() => !hasTab(name));
               };
               sidebarHost.querySelector('[data-testid="sidebar-view-files"]')?.click();
