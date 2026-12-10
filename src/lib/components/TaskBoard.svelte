@@ -89,6 +89,14 @@
   import CardVerdict from "./CardVerdict.svelte";
   import { getBoardVerdicts, sameVerdicts, type CardVerdict as Verdict } from "../workbench/verification";
   import { childProgressLabel, getBoardLineage, sameLineage, withLineage, type CardLineage } from "../workbench/lineage";
+  import { pollGitHubIssue, type IssueSyncLink, type OutboxEntry } from "../workbench/githubSync";
+  import {
+    cardSyncBadge,
+    listAllGitHubIssueSync,
+    listAllOutboxEntries,
+    parseGitHubRepoSlug,
+    pollLinkedIssuesSequentially,
+  } from "../workbench/githubSyncUi";
   import { mergeEligibility } from "../workbench/taskMerge";
   import TaskEditor from "./TaskEditor.svelte";
   import WorkspaceEditor from "./WorkspaceEditor.svelte";
@@ -142,6 +150,12 @@
   let lineageError = $state("");
   /** DAG dependency readiness for loaded cards (`items.readiness`). */
   let readiness = $state<ReadonlyMap<string, ReadinessCheck>>(new Map());
+  /** GitHub issue sync links and outbox queues indexed by task id. */
+  let syncLinks = $state<ReadonlyMap<string, IssueSyncLink>>(new Map());
+  let outboxByTask = $state<ReadonlyMap<string, OutboxEntry[]>>(new Map());
+  let syncingLinked = $state(false);
+  let syncLinkedProgress = $state<{ done: number; total: number } | null>(null);
+  let syncLinkedStop = false;
   let search = $state(""); let initialized = $state(false); let loading = $state(false);
   let error = $state(""); let catalogError = $state(""); let liveNotice = $state(""); let announce = $state("");
   let taskTabs = $state<TaskTabState>(emptyTaskTabs());
@@ -665,7 +679,7 @@
    * Kept until linked, across runs and reloads: such a task has no link
    * label, so this is also what stops a re-run filing it twice.
    */
-  let relinks = $state<{ taskId: string; number: number; title: string }[]>([]);
+  let relinks = $state<{ taskId: string; number: number; title: string; url?: string | null; repoSlug?: string | null }[]>([]);
   const busy = $derived(moving || opening || deleting || deletesRunning > 0 || filingIssue || actionDialog !== null || mergeDialog !== null || pendingUpdate !== null);
   /** The selection bar's Archive button: disabled with its reason when nothing would change. */
   const archiveBar = $derived(archiveControl(selectionArchived, busy));
@@ -889,6 +903,7 @@
         if (candidatesComplete(set) && JSON.stringify(current.scope) === JSON.stringify(target)) inProgressCount = (pages.in_progress?.items ?? []).filter((card) => !hiddenHere(card)).length;
         keepSelected(pages);
         settled(quiet);
+        void loadGitHubSync(generation);
         void fillBoard(generation, key, target, current);
         return "applied";
       }
@@ -1071,13 +1086,124 @@
       if (generation === revision && !disposed) readiness = new Map();
     }
   }
-  /** Everything a card shows that the card list does not carry: its verdict and its place in a task tree. */
+  async function loadGitHubSync(generation: number) {
+    try {
+      const [links, entries] = await Promise.all([
+        listAllGitHubIssueSync(),
+        listAllOutboxEntries(),
+      ]);
+      if (generation !== revision || disposed) return;
+      const linkMap = new Map<string, IssueSyncLink>();
+      for (const link of links) linkMap.set(link.task_id, link);
+      const outboxMap = new Map<string, OutboxEntry[]>();
+      for (const entry of entries) {
+        const list = outboxMap.get(entry.task_id) ?? [];
+        list.push(entry);
+        outboxMap.set(entry.task_id, list);
+      }
+      syncLinks = linkMap;
+      outboxByTask = outboxMap;
+    } catch {
+      if (generation === revision && !disposed) {
+        syncLinks = new Map();
+        outboxByTask = new Map();
+      }
+    }
+  }
+  /** Everything a card shows that the card list does not carry: its verdict, its place in a task tree, and its GitHub sync state. */
   function loadCardReads(ids: string[], generation: number) {
     cardRun = Promise.all([
       loadVerdicts(ids, generation),
       loadLineage(ids, generation),
       loadReadiness(ids, generation),
+      loadGitHubSync(generation),
     ]).then(() => undefined);
+  }
+  /** Active repository scope and checkout path for board-level GitHub issue sync. */
+  const activeSyncRepo = $derived.by((): { repo: Repository; checkoutPath: string } | null => {
+    const candidateRepo =
+      scope.kind === "repository"
+        ? repositories.find((r) => r.id === scope.id) ?? null
+        : ($repoStore.currentPath
+            ? repositories.find((r) => checkoutCandidates(r.id, repositories, openTabRefs, pathOpts).some((c) => c.path === $repoStore.currentPath)) ?? null
+            : null);
+    if (!candidateRepo) return null;
+    const checkout = checkoutCandidates(candidateRepo.id, repositories, openTabRefs, pathOpts)[0];
+    const checkoutPath = checkout?.path ?? (scope.kind === "repository" ? repositoryPath : $repoStore.currentPath) ?? "";
+    if (!checkoutPath) return null;
+    return { repo: candidateRepo, checkoutPath };
+  });
+  /** Linked GitHub issues bounded to the active repository scope. */
+  const scopedSyncLinks = $derived.by((): IssueSyncLink[] => {
+    const target = activeSyncRepo;
+    if (!target) return [];
+    const loadedIds = new Set(
+      loadedCards
+        .filter((c) => c.primary_repository_id === target.repo.id || c.repository_ids.includes(target.repo.id))
+        .map((c) => c.id),
+    );
+    const repoSlug = parseGitHubRepoSlug(target.repo.remote_url)?.toLowerCase() ?? null;
+    const matched: IssueSyncLink[] = [];
+    for (const link of syncLinks.values()) {
+      if (loadedIds.has(link.task_id) || (repoSlug !== null && link.repo_slug.toLowerCase() === repoSlug)) {
+        matched.push(link);
+      }
+    }
+    return matched;
+  });
+  async function syncLinkedIssues() {
+    if (syncingLinked || busy) return;
+    const target = activeSyncRepo;
+    if (!target) {
+      toastStore.info("Select a repository scope to sync linked GitHub issues.");
+      return;
+    }
+    const links = scopedSyncLinks;
+    if (links.length === 0) {
+      toastStore.info(`No linked GitHub issues found in ${target.repo.name}.`);
+      return;
+    }
+    syncingLinked = true;
+    syncLinkedStop = false;
+    syncLinkedProgress = { done: 0, total: links.length };
+    try {
+      const summary = await pollLinkedIssuesSequentially(
+        links,
+        (link) => pollGitHubIssue({ id: link.id, repo_path: target.checkoutPath }),
+        {
+          isCancelled: () => syncLinkedStop || disposed,
+          onProgress: (done, total) => {
+            if (!disposed) syncLinkedProgress = { done, total };
+          },
+        },
+      );
+      if (disposed) return;
+      await loadGitHubSync(revision);
+      const proposalText = summary.proposals === 1 ? "1 inbound proposal" : `${summary.proposals} inbound proposals`;
+      if (summary.cancelled) {
+        const msg = `Stopped syncing after ${summary.polled} of ${links.length} linked issues (${proposalText}).`;
+        announce = msg;
+        toastStore.info(msg);
+      } else if (summary.errors > 0) {
+        const msg = `Synced ${summary.polled} linked ${summary.polled === 1 ? "issue" : "issues"} (${proposalText}); ${summary.errors} failed.`;
+        announce = msg;
+        toastStore.warning(msg);
+      } else {
+        const msg = summary.proposals > 0
+          ? `Synced ${summary.polled} linked ${summary.polled === 1 ? "issue" : "issues"} — ${proposalText} ready for review.`
+          : `Synced ${summary.polled} linked ${summary.polled === 1 ? "issue" : "issues"} — all up to date.`;
+        announce = msg;
+        toastStore.success(msg);
+      }
+    } catch (cause) {
+      if (!disposed) error = failure("sync", "linked GitHub issues", cause);
+    } finally {
+      if (!disposed) {
+        syncingLinked = false;
+        syncLinkedProgress = null;
+        syncLinkedStop = false;
+      }
+    }
   }
   /**
    * The latest card reads. The background read awaits them, as it does the fill,
@@ -1255,7 +1381,7 @@
     listeners.track(stopClock);
     listeners.track(bindForegroundChanges(document, typeof window === "undefined" ? null : window, onForeground));
     return () => {
-      disposed = true; suggestWatch.reset(); revision++; unreadRevision++; initializationRevision++; openingRevision++; pendingUpdate?.stop(); background.dispose(); clearTimeout(undoTimer); clearTimeout(skipClickTimer); dropFrame.cancel(); listeners.dispose();
+      disposed = true; syncLinkedStop = true; suggestWatch.reset(); revision++; unreadRevision++; initializationRevision++; openingRevision++; pendingUpdate?.stop(); background.dispose(); clearTimeout(undoTimer); clearTimeout(skipClickTimer); dropFrame.cancel(); listeners.dispose();
       // Leaving the board ends the undo window rather than dropping it: the
       // reader saw these tasks go, so they go.
       if (pendingDelete && !pendingDelete.running) void commitPendingDelete();
@@ -2489,7 +2615,12 @@
     if (!repository) return "its repository is not loaded, so there is no remote to file on";
     const checkout = checkoutCandidates(repository.id, repositories, openTabRefs, pathOpts)[0];
     if (!checkout) return `no working checkout of ${repository.name} is known; open it in Waylode first`;
-    return { repositoryName: repository.name, checkout: checkout.path, derived: checkout.source === "derived" };
+    return {
+      repositoryName: repository.name,
+      checkout: checkout.path,
+      derived: checkout.source === "derived",
+      repoSlug: parseGitHubRepoSlug(repository.remote_url),
+    };
   }
   /** Carry a freshly linked task into the editor tab that has it open. */
   function adoptLinked(task: Task) {
@@ -2540,7 +2671,12 @@
       const urls = results.flatMap((r) => (r.state === "linked" || r.state === "unlinked") && r.url ? [r.url] : []);
       const open = urls.length === 1 ? { label: "Open", onClick: () => openExternal(urls[0]) } : undefined;
       const lost = results.find((r): r is Extract<TaskIssueResult, { state: "unlinked" }> => r.state === "unlinked" && r.number !== null);
-      if (lost && lost.number !== null) relinks = [...relinks.filter((entry) => entry.taskId !== lost.taskId), { taskId: lost.taskId, number: lost.number, title: lost.title }];
+      if (lost && lost.number !== null) {
+        relinks = [
+          ...relinks.filter((entry) => entry.taskId !== lost.taskId),
+          { taskId: lost.taskId, number: lost.number, title: lost.title, url: lost.url, repoSlug: parseGitHubRepoSlug(lost.url) },
+        ];
+      }
       // Reload before reporting: a reload clears `error` as it starts, and
       // would otherwise erase the account of what this run did not file.
       if (linked.length) {
@@ -2564,12 +2700,14 @@
    * because the task was edited while the run was going. Reads the task again
    * and links at its current revision, so nothing is filed twice.
    */
-  async function retryIssueLink(pending: { taskId: string; number: number; title: string }) {
+  async function retryIssueLink(pending: { taskId: string; number: number; title: string; url?: string | null; repoSlug?: string | null }) {
     if (busy) return;
     filingIssue = true;
     try {
       const fresh = await bounded(getTask(pending.taskId));
-      const linked = await linkTaskToIssue(fresh, pending.number);
+      const repo = repositories.find((r) => r.id === fresh.primary_repository_id);
+      const repoSlug = pending.repoSlug ?? parseGitHubRepoSlug(pending.url) ?? parseGitHubRepoSlug(repo?.remote_url);
+      const linked = await linkTaskToIssue(fresh, pending.number, { repoSlug, issueUrl: pending.url ?? null });
       if (disposed) return;
       if (!linked.ok) { error = `Issue #${pending.number} still is not linked to “${pending.title}”: ${linked.reason}.`; return; }
       relinks = relinks.filter((entry) => entry.taskId !== pending.taskId);
@@ -2744,6 +2882,7 @@
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
     {@render readinessMark(card)}
+    {@render syncMark(card)}
     {#if face.repo && cardFields.has("repo")}<div class="card-repos">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</div>{/if}
     {#if (chrome.kind && cardFields.has("type")) || (chrome.owner && cardFields.has("owner")) || (dueLabel(chrome.due) && cardFields.has("due"))}
       <div class="card-extra">
@@ -2785,12 +2924,30 @@
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
     {@render readinessMark(card)}
+    {@render syncMark(card)}
     {#if openCardIds.has(card.id)}<span class="gp-chip open-mark" data-kind="label" data-tone="accent">Open</span>{/if}
     {#if face.repo && cardFields.has("repo")}<span class="muted">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</span>{/if}
     {#if chrome.owner && cardFields.has("owner")}<span class="muted">{chrome.owner}</span>{/if}
     {#if dueLabel(chrome.due) && cardFields.has("due")}<span class="gp-chip due" data-kind="label" data-tone={chrome.due === "overdue" ? "danger" : "warn"} data-due={chrome.due}>{dueLabel(chrome.due)}</span>{/if}
     {@render matchHint(card)}
   </button>
+{/snippet}
+{#snippet syncMark(card: TaskCard)}
+  {@const badge = cardSyncBadge(syncLinks.get(card.id), outboxByTask.get(card.id) ?? [])}
+  {#if badge}
+    <span
+      class="gp-chip sync-mark"
+      data-kind="label"
+      data-tone={badge.tone}
+      data-testid="card-github-sync"
+      data-sync-state={badge.state}
+      title={badge.title}
+    >
+      <span class="sync-dot" aria-hidden="true"></span>
+      <span>{badge.label}</span>
+      {#if badge.detail}<span class="sync-detail">· {badge.detail}</span>{/if}
+    </span>
+  {/if}
 {/snippet}
 {#snippet readinessMark(card: TaskCard)}
   {@const check = readiness.get(card.id)}
@@ -3073,6 +3230,28 @@
         {/if}
         <button type="button" class="gp-icon-btn" aria-label="Refresh" title="Refresh" onclick={() => { void boardAgents.refresh(); checkoutToken++; void explicitRefresh(); }} disabled={refreshing || blank || (!initialized && loading)}><RefreshCw size={13} /></button>
         <span class="tool-sep" aria-hidden="true"></span>
+        {#if syncingLinked}
+          <button
+            type="button"
+            class="gp-btn"
+            data-testid="task-sync-linked-stop"
+            onclick={() => { syncLinkedStop = true; }}
+            title="Stop syncing linked GitHub issues"
+          >Stop sync{syncLinkedProgress ? ` (${syncLinkedProgress.done}/${syncLinkedProgress.total})` : "…"}</button>
+        {:else}
+          <button
+            type="button"
+            class="gp-btn"
+            data-testid="task-sync-linked-btn"
+            disabled={!initialized || busy || !activeSyncRepo || scopedSyncLinks.length === 0}
+            title={!activeSyncRepo
+              ? "Select a repository scope to sync linked GitHub issues"
+              : scopedSyncLinks.length === 0
+                ? `No linked GitHub issues in ${activeSyncRepo.repo.name}`
+                : `Poll ${plural(scopedSyncLinks.length, "linked GitHub issue")} in ${activeSyncRepo.repo.name}`}
+            onclick={() => void syncLinkedIssues()}
+          ><RefreshCw size={12} />Sync linked issues</button>
+        {/if}
         <button type="button" class="gp-btn" data-variant="primary" onclick={() => void createTask()} disabled={!creation.allowed} title={creation.blocked ?? creation.caveat ?? "New task"} aria-label="New task"><Plus size={12} />New task</button>
         <!-- A disabled New task always says why, and a caveat says what the
              sheet will ask for. This used to render only for a profile with no
@@ -3612,7 +3791,7 @@
       {#if session}
         {#key session.pane}
           <div id={TASK_EDITOR_PANE_ID} role="tabpanel" class="task-panel">
-            <TaskEditor bind:this={editorHandle} active={active && !actionDialog} value={session.value} seed={session.seed ?? null} initialStatus={session.status ?? "backlog"} {repositories} {workspaces} openTabs={openTabRefs} primary={creation.seed.primaryRepositoryId} home={creation.seed.homeWorkspaceId} onSaved={onEditorSaved} onClose={onEditorClose} />
+            <TaskEditor bind:this={editorHandle} active={active && !actionDialog} value={session.value} seed={session.seed ?? null} initialStatus={session.status ?? "backlog"} {repositories} {workspaces} openTabs={openTabRefs} primary={creation.seed.primaryRepositoryId} home={creation.seed.homeWorkspaceId} onSaved={onEditorSaved} onSyncChanged={() => void loadGitHubSync(revision)} onClose={onEditorClose} />
           </div>
         {/key}
       {/if}
@@ -3830,4 +4009,8 @@
   .is-compact .labels{margin-top:3px}
   .is-compact .columns{gap:6px;padding:8px}
   .is-compact .cards{padding:4px}
+  .sync-mark{display:inline-flex;align-items:center;gap:4px;align-self:flex-start;flex-shrink:0;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .card .sync-mark{margin-top:4px}
+  .sync-dot{width:6px;height:6px;border-radius:var(--gp-r-full);flex-shrink:0;background:currentColor}
+  .sync-detail{opacity:.85}
 </style>

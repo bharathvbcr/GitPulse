@@ -8,6 +8,7 @@
   import NativeNotificationSettings from "./NativeNotificationSettings.svelte";
   import TaskManviAssist from "./TaskManviAssist.svelte";
   import TaskVerification from "./TaskVerification.svelte";
+  import TaskGitHubSync from "./TaskGitHubSync.svelte";
   import TaskRefine from "./TaskRefine.svelte";
   import { repoStore } from "../stores/repoStore";
   import TaskRepositoryPicker from "./TaskRepositoryPicker.svelte";
@@ -19,6 +20,7 @@
   import { deleteTask, explainError, freshTaskFields, getTask, getTaskBrief, getWorkspace, newID, putTask, registerRepository, STATUSES, STATUS_LABELS, taskDraft, taskWrite, WorkbenchError, type EnhancementField, type Repository, type Task, type TaskDraft, type TaskStatus, type WorkspaceCard } from "../workbench/client";
   import { deleteAttempt, deleteConfirmCopy, isRetryableDelete } from "../workbench/taskDelete";
   import { addableOpenTabs, attachRepositories, openMembershipCandidates, type OpenTabRef } from "../workbench/openMembership";
+  import { checkoutCandidates } from "../workbench/taskHandoff";
   import { linkSummary, repositoryRows, shouldOfferFilter, triggerChips } from "../workbench/taskRepositories";
   import { appendCriteria, canAskManvi, composeFromNotes, describeChecklistMove, describeRefusedCriteria, criteriaFromPaste, extractDraftSubtasks, formatDraftAgentCopy, MAX_SUBTASKS, SUBTASK_CAP, wrapSavedBriefForAgent } from "../workbench/taskCompose";
   import { sanitizeLogs } from "../workbench/taskLogs";
@@ -45,10 +47,10 @@
     { value: "critical", label: "Critical" },
   ] as const;
 
-  let { value, seed = null, repositories, workspaces, openTabs = [], primary = "", home = null, active = true, initialStatus = "backlog", onSaved, onClose }: {
+  let { value, seed = null, repositories, workspaces, openTabs = [], primary = "", home = null, active = true, initialStatus = "backlog", onSaved, onClose, onSyncChanged }: {
     value: Task | null; seed?: Partial<TaskDraft> | null; repositories: Repository[]; workspaces: WorkspaceCard[]; openTabs?: OpenTabRef[];
     primary?: string; home?: string | null; active?: boolean; initialStatus?: TaskStatus;
-    onSaved: (task: Task) => void; onClose: () => void;
+    onSaved: (task: Task) => void; onClose: () => void; onSyncChanged?: () => void;
   } = $props();
   // A mounted editor owns one snapshot. Background board updates never replace it.
   const initial = untrack(() => ({ value, seed, primary, home, initialStatus }));
@@ -194,6 +196,14 @@
     const map = new Map(repositories.map((repo) => [repo.id, repo]));
     for (const extra of extras) map.set(extra.id, extra);
     return [...map.values()];
+  });
+  const syncRepoPath = $derived.by(() => {
+    const repoId = current?.primary_repository_id || current?.repository_ids[0] || "";
+    if (repoId) {
+      const candidate = checkoutCandidates(repoId, known, openTabs, pathOpts)[0];
+      if (candidate?.path) return candidate.path;
+    }
+    return $repoStore.currentPath ?? "";
   });
   const addable = $derived(addableOpenTabs(openMembershipCandidates(openTabs, known, draft.repository_ids, pathOpts)));
   const homeWorkspaceName = $derived(
@@ -939,6 +949,18 @@
                     <textarea class="gp-field-multi" bind:value={draft.description} disabled={enhancementBusy} rows="6" maxlength="65536" placeholder="Context, reproduction steps, links. A “- [ ] item” checklist here can move into Acceptance criteria."></textarea>
                   </label>
                 </fieldset>
+                {#if current}
+                  <div class="sync-slot">
+                    <TaskGitHubSync
+                      task={current}
+                      repoPath={syncRepoPath}
+                      {dirty}
+                      disabled={saving || reloading || pending !== null || pendingDelete !== null || enhancementBusy}
+                      onTaskUpdated={applied}
+                      {onSyncChanged}
+                    />
+                  </div>
+                {/if}
               {:else if section.id === "criteria"}
                 <fieldset disabled={enhancementBusy} class="criteria" data-testid="task-criteria-section">
                   <div class="criteria-tools">
@@ -1273,4 +1295,5 @@
   .notes-preview dd{margin:0;min-width:0;overflow-wrap:anywhere;font-size:var(--text-meta);display:flex;flex-wrap:wrap;gap:4px;align-items:center}
   .preview-title{font-weight:600}
   .preview-excerpt{flex-basis:100%;color:rgb(var(--c-text-muted));white-space:pre-line;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-  .notes-preview > button{align-self:flex-start}</style>
+  .notes-preview > button{align-self:flex-start}
+  .sync-slot{margin-top:12px}</style>

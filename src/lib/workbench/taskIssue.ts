@@ -19,7 +19,9 @@
 
 import { outcomeUnknown } from "../async/deferral";
 import { clipUtf8 } from "../terminal/agentPromptText";
-import { explainError, putTask, taskDraft, taskWrite, type Task, type TaskCard } from "./client";
+import { explainError, putTask, taskDraft, taskWrite, WorkbenchError, type Task, type TaskCard } from "./client";
+import { linkGitHubIssue, type IssueSnapshot } from "./githubSync";
+import { parseGitHubRepoSlug, snapshotFromTask } from "./githubSyncUi";
 import { issueLinkLabel, linkedIssueNumber } from "./issueTask";
 import { bounded, MAX_TASK_LABELS } from "./taskActions";
 
@@ -127,8 +129,17 @@ export function linkedLabels(
   return { ok: true, labels: [...labels, label] };
 }
 
+export interface LinkTaskToIssueIO {
+  put?: (input: Record<string, unknown>) => Promise<Task>;
+  linkSync?: typeof linkGitHubIssue;
+  repoSlug?: string | null;
+  issueUrl?: string | null;
+  snapshot?: IssueSnapshot;
+}
+
 /**
- * Write the link label onto the task the issue was filed from.
+ * Write the link label onto the task the issue was filed from, and persist a
+ * `work_issue_sync` link record when the GitHub `owner/repo` slug is known.
  *
  * Written against the revision the draft was read at, so a task edited while
  * the confirmation was open is refused by the store rather than overwritten.
@@ -139,14 +150,35 @@ export function linkedLabels(
 export async function linkTaskToIssue(
   task: Task,
   issueNumber: number,
-  io: { put: (input: Record<string, unknown>) => Promise<Task> } = { put: putTask },
+  io: LinkTaskToIssueIO = { put: putTask },
 ): Promise<{ ok: true; task: Task } | { ok: false; reason: string }> {
   const next = linkedLabels(task.labels, issueNumber);
   if (!next.ok) return next;
+  const put = io.put ?? putTask;
   try {
-    const saved = await bounded(io.put(taskWrite(task.id, task.revision, { ...taskDraft(task), labels: next.labels })));
+    const saved = await bounded(put(taskWrite(task.id, task.revision, { ...taskDraft(task), labels: next.labels })));
     if (saved.id !== task.id || !saved.labels.includes(issueLinkLabel(issueNumber))) {
       return { ok: false, reason: "the saved task does not carry the link label" };
+    }
+    const repoSlug = parseGitHubRepoSlug(io.issueUrl) ?? (io.repoSlug?.trim() || null);
+    if (repoSlug) {
+      const linkSync = io.linkSync ?? linkGitHubIssue;
+      try {
+        await bounded(
+          linkSync({
+            task_id: saved.id,
+            repo_slug: repoSlug,
+            issue_number: issueNumber,
+            issue_url: io.issueUrl?.trim() || undefined,
+            outbound_opt_in: false,
+            last_seen: io.snapshot ?? snapshotFromTask(saved),
+          }),
+        );
+      } catch (syncCause) {
+        if (!(syncCause instanceof WorkbenchError && syncCause.code === "already_linked")) {
+          return { ok: false, reason: explainError(syncCause) };
+        }
+      }
     }
     return { ok: true, task: saved };
   } catch (cause) {
@@ -195,6 +227,7 @@ export interface TaskIssueTarget {
   repositoryName: string;
   checkout: string;
   derived: boolean;
+  repoSlug?: string | null;
 }
 
 /** A task read, drafted and ready to file. */
@@ -360,7 +393,18 @@ export async function runTaskIssues(entries: readonly PreparedTaskIssue[], io: T
       halted = true;
       continue;
     }
-    const linked = await link(entry.task, number);
+    const linked = await link(entry.task, number, {
+      put: putTask,
+      repoSlug: parseGitHubRepoSlug(url) ?? entry.target.repoSlug ?? null,
+      issueUrl: url,
+      snapshot: {
+        title: entry.draft.title,
+        body: entry.draft.body,
+        state: "open",
+        labels: [],
+        updated_at: null,
+      },
+    });
     if (!linked.ok) {
       results.push({ state: "unlinked", title, taskId: entry.task.id, number, url, reason: linked.reason });
       halted = true;

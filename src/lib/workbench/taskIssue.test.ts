@@ -193,6 +193,28 @@ describe("linkTaskToIssue", () => {
     expect(result.ok).toBe(false);
     expect(put).not.toHaveBeenCalled();
   });
+
+  it("also creates a work_issue_sync link record when repoSlug or issueUrl is provided", async () => {
+    const put = vi.fn(async (input: Record<string, unknown>) => task({ revision: 4, labels: input.labels as string[] }));
+    const linkSync = vi.fn(async () => ({}));
+    const result = await linkTaskToIssue(task(), 42, {
+      put,
+      linkSync,
+      issueUrl: "https://github.com/bharathvbcr/GitPulse/issues/42",
+    });
+    expect(result.ok).toBe(true);
+    expect(linkSync).toHaveBeenCalledWith(expect.objectContaining({
+      task_id: "t1",
+      repo_slug: "bharathvbcr/GitPulse",
+      issue_number: 42,
+      issue_url: "https://github.com/bharathvbcr/GitPulse/issues/42",
+      outbound_opt_in: false,
+      last_seen: expect.objectContaining({
+        title: "Fix the flaky watcher",
+        state: "open",
+      }),
+    }));
+  });
 });
 
 describe("taskIssueConfirmation", () => {

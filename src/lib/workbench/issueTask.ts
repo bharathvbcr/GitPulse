@@ -24,11 +24,14 @@ import {
   taskWrite,
   freshTaskFields,
   explainError,
+  WorkbenchError,
   type Task,
   type TaskCard,
   type TaskDraft,
   type TaskStatus,
 } from "./client";
+import { linkGitHubIssue } from "./githubSync";
+import { parseGitHubRepoSlug, snapshotFromIssueInfo } from "./githubSyncUi";
 import { bounded, MAX_TASK_LABELS } from "./taskActions";
 import { DEFAULT_PRIORITY, type Priority } from "./taskPriority";
 import type { IssueInfo } from "../ops/model";
@@ -370,8 +373,36 @@ export function issueToTaskDraft(
 }
 
 /**
+ * Creates a persisted `work_issue_sync` link for an imported GitHub issue when
+ * a canonical `owner/repo` slug can be derived from the issue URL or remote.
+ */
+async function ensureImportedIssueSyncLink(
+  task: Task,
+  issue: IssueInfo,
+  remoteUrl: string | null | undefined,
+): Promise<void> {
+  const repoSlug = parseGitHubRepoSlug(issue.url) ?? parseGitHubRepoSlug(remoteUrl);
+  if (!repoSlug) return;
+  try {
+    await bounded(
+      linkGitHubIssue({
+        task_id: task.id,
+        repo_slug: repoSlug,
+        issue_number: issue.number,
+        issue_url: issue.url?.trim() || undefined,
+        outbound_opt_in: false,
+        last_seen: snapshotFromIssueInfo(issue),
+      }),
+    );
+  } catch (cause) {
+    if (cause instanceof WorkbenchError && cause.code === "already_linked") return;
+    throw cause;
+  }
+}
+
+/**
  * Creates a workbench Task from a GitHub issue, registering the repository
- * first if needed.
+ * first if needed, and links it to the GitHub issue for two-way sync.
  */
 export async function createTaskFromIssue(
   issue: IssueInfo,
@@ -398,6 +429,9 @@ export async function createTaskFromIssue(
   const taskId = newID();
   const writeBody = taskWrite(taskId, 0, draft);
   const saved = await bounded(putTask(writeBody));
+
+  // 4. Persist durable GitHub sync link with initial snapshot
+  await ensureImportedIssueSyncLink(saved, issue, repo.remote_url);
 
   return saved;
 }
@@ -460,6 +494,8 @@ export async function batchCreateTasksFromIssues(
       const taskId = newID();
       const writeBody = taskWrite(taskId, 0, draft);
       const saved = await bounded(putTask(writeBody));
+
+      await ensureImportedIssueSyncLink(saved, issue, repo.remote_url);
 
       result.created.push(saved);
       currentTasks.push(saved);
