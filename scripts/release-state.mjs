@@ -80,6 +80,8 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
   ]),
   "coverage.yml": Object.freeze([
     "Generate Code Coverage Reports",
+    "Companion Crate Coverage (waylode-gate-proxy)",
+    "Companion Crate Coverage (waylode-vt)",
   ]),
   "e2e-desktop.yml": Object.freeze([
     "Desktop E2E & Native WebKitGTK (ubuntu-22.04, X11 + Wayland)",

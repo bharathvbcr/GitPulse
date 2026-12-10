@@ -147,6 +147,28 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete verification suite, cont
 
 `bun install` (or `bun install --frozen-lockfile`) runs the `prepare` script (`scripts/setup-githooks.mjs`), which sets `core.hooksPath` to `.githooks` automatically in local clones and worktrees (skipped when `CI` is set or `--ignore-scripts` is passed). `.githooks/pre-commit` validates commit author/committer identities first, then runs `scripts/pre-commit-checks.mjs` to execute path-scoped checks (`bun run check`, `bun run design:gate`, `bun run check:workflows`, `bun run check:ipc`, `bun run check:types`, `bun run check:release`, and `cargo fmt --manifest-path <manifest> --all -- --check`) against staged files in one pass without short-circuiting. Run `bun run ci:local` for the full local CI suite before opening a pull request. Use `git commit --no-verify` only for an intentional exception.
 
+## Local coverage checks (companion crates)
+
+`bun run check:coverage` validates the default frontend (`coverage/lcov.info`) and `src-tauri` (`lcov.info`) reports used by `scripts/ci-local.mjs`. To measure and validate an individual standalone Rust crate locally against its named floor in `scripts/check-coverage-floor.mjs`, run `cargo llvm-cov --branch` with the pinned nightly toolchain (`nightly-2026-10-05`) and pass `--rust-only --crate <name>`:
+
+```bash
+# crates/waylode-gate-proxy (pure Rust)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path crates/waylode-gate-proxy/Cargo.toml --workspace --locked --lcov --output-path waylode-gate-proxy-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-gate-proxy --rust waylode-gate-proxy-lcov.info
+
+# src-tauri/crates/waylode-vt (pure Rust)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --workspace --locked --lcov --output-path waylode-vt-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-vt --rust waylode-vt-lcov.info
+
+# crates/waylode-worktree (depends on src-tauri)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --lcov --output-path worktree-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-worktree --rust worktree-lcov.info
+
+# src-tauri/crates/waylode-protocol (pure Rust)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --workspace --locked --lcov --output-path protocol-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-protocol --rust protocol-lcov.info
+```
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.

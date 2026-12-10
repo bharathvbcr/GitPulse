@@ -433,6 +433,67 @@ describe("check:workflows", () => {
     expect(coverage).toMatch(/toolchain:\s*nightly-\d{4}-\d{2}-\d{2}/);
   });
 
+  it("instruments waylode-worktree, waylode-gate-proxy, and waylode-vt with --branch and never disables floors with --rust-lines 0", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    const lcovLines = coverage
+      .split("\n")
+      .filter((line) => line.includes("cargo llvm-cov") && line.includes("--lcov"));
+    expect(lcovLines.length).toBeGreaterThanOrEqual(3);
+    for (const line of lcovLines) {
+      expect(line).toContain("--branch");
+      expect(line).toContain("--test-threads=1");
+      expect(line).not.toContain("--no-run");
+    }
+    const summaryLines = coverage
+      .split("\n")
+      .filter((line) => line.includes("cargo llvm-cov") && line.includes("--summary-only"));
+    expect(summaryLines.length).toBeGreaterThanOrEqual(3);
+    for (const line of summaryLines) {
+      expect(line).toContain("--branch");
+      expect(line).toContain("--no-run");
+    }
+
+    // Link each crate's manifest directly to the llvm-cov invocations.
+    for (const manifestArg of [
+      "--manifest-path src-tauri/Cargo.toml",
+      "--manifest-path crates/waylode-worktree/Cargo.toml",
+      '--manifest-path "$CRATE_MANIFEST"',
+    ]) {
+      expect(
+        lcovLines.some((line) => line.includes(manifestArg)),
+        `coverage.yml missing --lcov invocation for ${manifestArg}`,
+      ).toBe(true);
+      expect(
+        summaryLines.some((line) => line.includes(manifestArg)),
+        `coverage.yml missing --summary-only invocation for ${manifestArg}`,
+      ).toBe(true);
+    }
+
+    // Verify companion matrix axis and crate-to-manifest/artifact case mappings.
+    expect(coverage).toContain("name: Companion Crate Coverage (${{ matrix.crate }})");
+    expect(coverage).toMatch(/crate:\s*\[waylode-gate-proxy,\s*waylode-vt\]/);
+    expect(coverage).toMatch(
+      /waylode-gate-proxy\)[\s\S]*?CRATE_MANIFEST=crates\/waylode-gate-proxy\/Cargo\.toml[\s\S]*?CRATE_ARTIFACT=gate-proxy-lcov[\s\S]*?;;/,
+    );
+    expect(coverage).toMatch(
+      /waylode-vt\)[\s\S]*?CRATE_MANIFEST=src-tauri\/crates\/waylode-vt\/Cargo\.toml[\s\S]*?CRATE_ARTIFACT=vt-lcov[\s\S]*?;;/,
+    );
+
+    // Verify every distinct LCOV artifact is actually uploaded by actions/upload-artifact.
+    const uploadNames = [...coverage.matchAll(/uses:\s*actions\/upload-artifact@[^\n]+\n\s+with:\n\s+name:\s*([^\n]+)/g)].map(
+      (match) => match[1].trim(),
+    );
+    expect(uploadNames).toContain("rust-lcov");
+    expect(uploadNames).toContain("worktree-lcov");
+    expect(uploadNames).toContain("${{ env.CRATE_ARTIFACT }}");
+
+    expect(coverage).not.toMatch(/--rust-lines(?:=|\s+)0(?:\.0+)?(?:\s|$)/);
+    expect(coverage).not.toContain("--allow-zero-floor");
+  });
+
   // The release gate refuses a commit unless this job is green on its push run, so a
   // limit the job can overrun is a limit nothing can release through. Measured on
   // 15 runs on 2026-12-03/04 that reached the Rust step: 8 finished green in 77-89

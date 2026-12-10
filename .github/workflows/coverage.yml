@@ -310,7 +310,7 @@ jobs:
           }
 
       - name: Validate Worktree LCOV
-        run: node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust worktree-lcov.info --rust-lines 0
+        run: node scripts/check-coverage-floor.mjs --rust-only --crate waylode-worktree --rust worktree-lcov.info
 
       - name: Upload Worktree Crate Coverage Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -333,7 +333,7 @@ jobs:
           }
 
       - name: Validate Protocol LCOV
-        run: node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust protocol-lcov.info --rust-lines 0
+        run: node scripts/check-coverage-floor.mjs --rust-only --crate waylode-protocol --rust protocol-lcov.info
 
       - name: Upload Protocol Crate Coverage Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -364,4 +364,116 @@ jobs:
             echo
             echo "#### Frontend"
             echo "Vitest v8 coverage artifact: \`coverage/lcov.info\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  companion-crate-coverage:
+    name: Companion Crate Coverage (${{ matrix.crate }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [waylode-gate-proxy, waylode-vt]
+    env:
+      # Repo-root rust-toolchain.toml pins 1.100.0 and outranks rustup default;
+      # RUSTUP_TOOLCHAIN selects the pinned nightly for llvm-cov --branch.
+      RUSTUP_TOOLCHAIN: nightly-2026-10-05
+      MATRIX_CRATE: ${{ matrix.crate }}
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve Companion Crate Paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$MATRIX_CRATE" in
+            waylode-gate-proxy)
+              echo "CRATE_WORKSPACE=crates/waylode-gate-proxy" >> "$GITHUB_ENV"
+              echo "CRATE_MANIFEST=crates/waylode-gate-proxy/Cargo.toml" >> "$GITHUB_ENV"
+              echo "CRATE_LCOV=waylode-gate-proxy-lcov.info" >> "$GITHUB_ENV"
+              echo "CRATE_ARTIFACT=gate-proxy-lcov" >> "$GITHUB_ENV"
+              ;;
+            waylode-vt)
+              echo "CRATE_WORKSPACE=src-tauri/crates/waylode-vt" >> "$GITHUB_ENV"
+              echo "CRATE_MANIFEST=src-tauri/crates/waylode-vt/Cargo.toml" >> "$GITHUB_ENV"
+              echo "CRATE_LCOV=waylode-vt-lcov.info" >> "$GITHUB_ENV"
+              echo "CRATE_ARTIFACT=vt-lcov" >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "Unknown companion crate: $MATRIX_CRATE" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly-2026-10-05
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-llvm-cov@0.9.2
+
+      - name: cargo-llvm-cov is installed
+        run: cargo llvm-cov --version
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3-${MATRIX_CRATE}" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ${{ env.CRATE_WORKSPACE }}
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          cache-on-failure: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Generate Companion Crate Coverage (LCOV + summary)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo llvm-cov --branch --manifest-path "$CRATE_MANIFEST" --workspace --locked --lcov --output-path "$CRATE_LCOV" -- --test-threads=1
+          cargo llvm-cov --branch --manifest-path "$CRATE_MANIFEST" --workspace --locked --summary-only --no-run > "${MATRIX_CRATE}-coverage-summary.txt"
+          cat "${MATRIX_CRATE}-coverage-summary.txt"
+
+      - name: Verify Companion Crate LCOV Was Produced
+        shell: bash
+        run: |
+          test -f "$CRATE_LCOV" || {
+            echo "$CRATE_LCOV missing — cargo llvm-cov did not emit lcov";
+            exit 1;
+          }
+
+      - name: Validate Companion Crate LCOV
+        shell: bash
+        run: node scripts/check-coverage-floor.mjs --rust-only --crate "$MATRIX_CRATE" --rust "$CRATE_LCOV"
+
+      - name: Upload Companion Crate Coverage Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ env.CRATE_ARTIFACT }}
+          path: ${{ env.CRATE_LCOV }}
+          if-no-files-found: error
+
+      - name: Report Companion Crate Coverage Summary
+        shell: bash
+        run: |
+          {
+            echo "### Companion crate coverage (\`${MATRIX_CRATE}\`)"
+            echo
+            echo '```'
+            cat "${MATRIX_CRATE}-coverage-summary.txt"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
