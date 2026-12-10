@@ -9,6 +9,7 @@
   import { formatFetchAge, statusDetailRows, statusInsights, statusKeyAction, statusShortcuts } from "./menuState";
   import { formatRemainingSecs } from "../awake/format";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { formatLabelInName, formatMetricLabel } from "../ui/accessibleName";
   let { snapshot, error = null, pending = false, material = "opaque", onaction }: {
     snapshot: MenuState | null; error?: string | null; pending?: boolean;
     material?: "opaque" | "preview" | "native";
@@ -138,7 +139,7 @@
       <div class="mark" aria-hidden="true"><Logo size={24} variant="badge" /></div>
       <div class="identity">
         <button class="repository" onclick={() => choosing = !choosing} disabled={(snapshot?.repositories.length ?? 0) < 2}
-          aria-expanded={choosing} aria-label="Choose repository" title={snapshot?.activePath ?? "Waylode"}>
+          aria-expanded={choosing} aria-label={formatLabelInName(card?.repository ?? "Waylode", "choose repository")} title={snapshot?.activePath ?? "Waylode"}>
           <span>{card?.repository ?? "Waylode"}</span>
           {#if snapshot && snapshot.repositories.length > 1}
             <ChevronDown size={13} class={choosing ? "expanded" : ""} />
@@ -401,7 +402,7 @@
             <button class="metric" class:attention={metric.label === "Conflicts" && !!metric.value}
               class:zero={metric.value === 0} class:unknown={metric.value == null}
               disabled={!enabled(metric.action) || !metric.value}
-              aria-label={`${metric.value ?? "Unknown"} ${metric.label.toLowerCase()}`} onclick={() => act(metric.action)}>
+              aria-label={formatMetricLabel(metric.label, metric.value)} onclick={() => act(metric.action)}>
               <span class="metric-label"><metric.icon size={12} />{metric.label}</span>
               <strong>{metric.value ?? "—"}</strong>
             </button>
@@ -434,9 +435,9 @@
           <div class="details" id="status-details" tabindex="0" role="region" aria-label="Repository details"
             transition:slide={{ duration: motion }}>
             <div class="detail-actions">
-              <button class="gp-btn w-full justify-start" data-size="md" aria-label={`${card.stashes ?? "Unknown"} stashes`}
+              <button class="gp-btn w-full justify-start" data-size="md" aria-label={formatMetricLabel("Stashes", card.stashes)}
                 disabled={!enabled("section:work:overview") || !card.stashes} onclick={() => act("section:work:overview")}>
-                <Archive size={13} /><span>Stashes</span><strong class="ml-auto tabular-nums">{card.stashes ?? "—"}</strong>
+                <Archive size={13} /><span>Stashes</span> <strong class="ml-auto tabular-nums">{card.stashes ?? "—"}</strong>
               </button>
               <button class="gp-btn w-full justify-start" data-size="md" aria-label="Command palette" disabled={!enabled("palette")} onclick={() => act("palette")}>
                 <Command size={13} /><span>Command palette</span>
