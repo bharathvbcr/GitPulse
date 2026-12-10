@@ -8,6 +8,11 @@
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
 use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorProvider};
+#[cfg(test)]
+use crate::remote::transport::build_rustls_client_config_from_roots;
+use crate::remote::transport::{
+    build_rustls_client_config, connect_http_proxy_tunnel, LocalMtlsIdentity, RelayTransportPolicy,
+};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -41,34 +46,32 @@ use waylode_protocol::ProtocolError;
 /// error, never an empty `RootCertStore` that would fail every handshake later, and
 /// certificate verification is rustls's default WebPKI verifier: it is never disabled.
 pub(crate) fn relay_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
-    let loaded = rustls_native_certs::load_native_certs();
-    if !loaded.errors.is_empty() {
-        log::warn!(target: "wayloded", "relay tls: {} native root certificate load error(s): {:?}", loaded.errors.len(), loaded.errors);
-    }
-    relay_tls_config_from_roots(loaded.certs, &format!("{:?}", loaded.errors))
+    relay_tls_client_config_with_policy(&RelayTransportPolicy::default(), None)
+}
+
+/// Builds the rustls client configuration for the hosted/enterprise relay
+/// `wss://` connection under a verified [`RelayTransportPolicy`] (custom CA
+/// bundle + optional/required local device mTLS).
+pub(crate) fn relay_tls_client_config_with_policy(
+    policy: &RelayTransportPolicy,
+    mtls_identity: Option<&LocalMtlsIdentity>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    build_rustls_client_config(policy, mtls_identity)
 }
 
 /// The config for a given root set, split from the OS lookup so the fail-closed refusal is
 /// testable on every host. `load_errors` is only text for the refusal.
+#[cfg(test)]
 pub(super) fn relay_tls_config_from_roots(
     certs: Vec<rustls::pki_types::CertificateDer<'static>>,
     load_errors: &str,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    let (added, _ignored) = roots.add_parsable_certificates(certs);
-    if added == 0 {
-        return Err(format!(
-            "no usable root certificates in the OS trust store (errors: {load_errors})"
-        ));
-    }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| format!("protocol versions: {e}"))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(Arc::new(config))
+    build_rustls_client_config_from_roots(
+        certs,
+        load_errors,
+        &RelayTransportPolicy::default(),
+        None,
+    )
 }
 
 /// WS close code sent by `gitpulse-relay` on device revocation or tier downgrade.
@@ -640,6 +643,8 @@ pub struct HostTunnelParams {
     pub state_dir: PathBuf,
     pub after_epoch: u64,
     pub after_seq: u64,
+    pub transport_policy: RelayTransportPolicy,
+    pub mtls_identity: Option<LocalMtlsIdentity>,
 }
 
 /// Runs one outbound WSS connection to `gitpulse-relay`:
@@ -753,17 +758,59 @@ pub async fn run_host_tunnel_once(
         }
     }
 
-    let connector = match relay_tls_client_config() {
+    let discovered_mtls = if params.mtls_identity.is_some() {
+        params.mtls_identity.clone()
+    } else if params.transport_policy.require_mtls {
+        match LocalMtlsIdentity::discover(Some(&params.state_dir)) {
+            Ok(id) => id,
+            Err(e) => return TunnelSessionEnd::TransportError(format!("relay mTLS identity: {e}")),
+        }
+    } else {
+        None
+    };
+
+    let connector = match relay_tls_client_config_with_policy(
+        &params.transport_policy,
+        discovered_mtls.as_ref(),
+    ) {
         Ok(cfg) => tokio_tungstenite::Connector::Rustls(cfg),
         Err(e) => return TunnelSessionEnd::TransportError(format!("relay tls config: {e}")),
     };
-    let (ws_stream, _resp) =
+    let (ws_stream, _resp) = if let Some(proxy_url) = params.transport_policy.proxy_url.as_deref() {
+        let parsed = match url::Url::parse(&full_url) {
+            Ok(u) => u,
+            Err(e) => return TunnelSessionEnd::TransportError(format!("parse ws url: {e}")),
+        };
+        let host = match parsed.host_str() {
+            Some(h) => h.to_string(),
+            None => return TunnelSessionEnd::TransportError("ws url missing host".into()),
+        };
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if parsed.scheme() == "wss" { 443 } else { 80 });
+        let tcp = match connect_http_proxy_tunnel(proxy_url, &host, port).await {
+            Ok(s) => s,
+            Err(e) => {
+                return TunnelSessionEnd::TransportError(format!("ws proxy connect failed: {e}"))
+            }
+        };
+        match tokio_tungstenite::client_async_tls_with_config(req, tcp, None, Some(connector)).await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                return TunnelSessionEnd::TransportError(format!(
+                    "ws proxied handshake failed: {e}"
+                ))
+            }
+        }
+    } else {
         match tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
             .await
         {
             Ok(pair) => pair,
             Err(e) => return TunnelSessionEnd::TransportError(format!("ws connect failed: {e}")),
-        };
+        }
+    };
 
     let host_epoch = noise_mgr
         .lock()

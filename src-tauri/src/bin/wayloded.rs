@@ -504,7 +504,21 @@ fn main() {
                     waylode_lib::procguard::exit(1);
                 }
             };
-            let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
+            let pinned_org_key = match waylode_lib::remote::config::load_pinned_org_key(Some(
+                &config_dir,
+            )) {
+                Ok(Some(pinned)) => Some(pinned.key),
+                Ok(None) => None,
+                Err(err) => {
+                    log::error!(target: "wayloded", "failed to load pinned org verifying key: {err}");
+                    waylode_lib::procguard::exit(1);
+                }
+            };
+            let code = waylode_lib::remote::run_relay_mode(
+                &config_dir,
+                relay_cfg.once,
+                pinned_org_key.as_ref(),
+            );
             waylode_lib::procguard::exit(code);
         }
         Parsed::Run(config) => {

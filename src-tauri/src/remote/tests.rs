@@ -765,6 +765,8 @@ async fn tunnel_emits_inbox_snapshot_on_connect_and_releases_state_on_4003() {
         state_dir: state_dir.path().to_path_buf(),
         after_epoch: 7,
         after_seq: 0,
+        transport_policy: Default::default(),
+        mtls_identity: None,
     };
 
     let end = run_host_tunnel_once(
@@ -810,6 +812,8 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
         state_dir: state_dir.path().to_path_buf(),
         after_epoch: 1,
         after_seq: 0,
+        transport_policy: Default::default(),
+        mtls_identity: None,
     };
     let end = run_host_tunnel_once(
         &params,
@@ -847,6 +851,8 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
         state_dir: state_dir.path().to_path_buf(),
         after_epoch: 1,
         after_seq: 0,
+        transport_policy: Default::default(),
+        mtls_identity: None,
     };
     let end2 = run_host_tunnel_once(
         &params2, &unlocked, &rev_arc, &mgr_arc, &snap, None, None, rx2,

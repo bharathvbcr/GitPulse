@@ -11,14 +11,18 @@ pub mod manvi_tickets;
 pub mod pty_gate;
 pub mod ptyd_handoff;
 pub mod revocations;
+pub mod transport;
 pub mod tunnel;
 
+#[cfg(test)]
+mod enterprise_policy_tests;
 #[cfg(test)]
 mod tests;
 
 use config::{
-    acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, EffectiveRelayConfig,
-    KeychainStatus, RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
+    acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate_with_managed_policy,
+    resolve_managed_org_policy, EffectiveRelayConfig, KeychainStatus, ManagedOrgPolicyResolution,
+    RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
 };
 use revocations::{PlatformTrustAnchor, TrustAnchorError, TrustAnchorProvider};
 use serde::Serialize;
@@ -57,6 +61,20 @@ pub fn run_relay_mode(
     once: bool,
     pinned_org_key: Option<&ed25519_dalek::VerifyingKey>,
 ) -> i32 {
+    let now = now_unix_secs();
+    let managed = resolve_managed_org_policy(Some(config_dir), now);
+    run_relay_mode_with_managed_policy(config_dir, once, &managed, pinned_org_key, now)
+}
+
+/// Core relay entrypoint parameterized over a pre-resolved [`ManagedOrgPolicyResolution`]
+/// so tests can exercise expired/invalid MDM bundles without touching system paths.
+pub fn run_relay_mode_with_managed_policy(
+    config_dir: &Path,
+    once: bool,
+    managed_policy: &ManagedOrgPolicyResolution,
+    pinned_org_key: Option<&ed25519_dalek::VerifyingKey>,
+    now_secs: i64,
+) -> i32 {
     let cfg = match RemoteControlConfig::load_from_dir(config_dir) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -65,14 +83,27 @@ pub fn run_relay_mode(
         }
     };
 
-    let effective: EffectiveRelayConfig =
-        match evaluate_relay_gate(&cfg, pinned_org_key, now_unix_secs()) {
-            Ok(effective) => effective,
-            Err(refusal) => {
-                log::error!(target: "wayloded", "{refusal}");
-                return refusal.exit_code();
+    let effective: EffectiveRelayConfig = match evaluate_relay_gate_with_managed_policy(
+        &cfg,
+        managed_policy,
+        pinned_org_key,
+        now_secs,
+    ) {
+        Ok(effective) => effective,
+        Err(refusal) => {
+            log::error!(target: "wayloded", "{refusal}");
+            if matches!(refusal, config::RelayGateError::InvalidEnterpriseBundle(_)) {
+                let _ = write_remote_approval_state(
+                    config_dir,
+                    &RemoteApprovalState::ReleasedToNative {
+                        reason: format!("enterprise_policy_invalid: {refusal}"),
+                        updated_at_ms: now_unix_ms(),
+                    },
+                );
             }
-        };
+            return refusal.exit_code();
+        }
+    };
 
     // Production trust anchor ONLY — never falls back to an in-memory anchor!
     let platform_trust = PlatformTrustAnchor::new(&effective.keychain_access_group);
