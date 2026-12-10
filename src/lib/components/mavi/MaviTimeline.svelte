@@ -50,6 +50,8 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
+  import { elapsed } from "../../mavi/progress";
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
 
   let {
@@ -96,6 +98,50 @@
   let lane: HTMLDivElement | undefined = $state();
   let pin = $state(createScrollPinState({ autoScroll: untrack(() => autoScroll) }));
   let openThinking = $state<Record<string, boolean>>({});
+  let now = $state(Date.now());
+
+  $effect(() => {
+    if (!working) return;
+    now = Date.now();
+    return createAdaptiveTimer(() => {
+      now = Date.now();
+    }, 1000);
+  });
+
+  const STALL_CUE_MS = 30_000;
+
+  let hasWaitPhase = $derived(Boolean(thread.waitPhase || thread.rateLimit));
+
+  let workingLabel = $derived.by(() => {
+    if (thread.rateLimit) {
+      const rl = thread.rateLimit;
+      let targetMs: number | null = rl.resetsAt;
+      if (targetMs === null && rl.retryAfterMs !== null && rl.since !== null) {
+        targetMs = rl.since + rl.retryAfterMs;
+      }
+      if (targetMs !== null) {
+        const remainingSecs = Math.max(0, Math.ceil((targetMs - now) / 1000));
+        if (remainingSecs > 0) {
+          return `Rate limited · resets in ${remainingSecs}s`;
+        }
+      }
+      return rl.limitType ? `Rate limited (${rl.limitType})` : "Rate limited";
+    }
+    if (thread.waitPhase === "compacting") return "Compacting context…";
+    if (thread.waitPhase === "requesting") return "Requesting…";
+    return thread.activity ?? "Working…";
+  });
+
+  let workingElapsed = $derived.by(() => {
+    const since = thread.rateLimit?.since ?? thread.waitPhaseSince ?? thread.turnStartedAt;
+    return elapsed(since, now);
+  });
+
+  let stallCue = $derived.by(() => {
+    if (hasWaitPhase || thread.lastActivityAt === null) return "";
+    if (now - thread.lastActivityAt < STALL_CUE_MS) return "";
+    return `no update for ${elapsed(thread.lastActivityAt, now)}`;
+  });
 
   let rows = $derived(toRows(thread.items, root));
   /** Every turn's footer totals, in one pass. */
@@ -457,11 +503,17 @@
           </div>
         {/if}
       {/each}
-      {#if working && thread.items[thread.items.length - 1]?.kind !== "tool"}
+      {#if working && (hasWaitPhase || thread.items[thread.items.length - 1]?.kind !== "tool")}
         <div class="mavi-row">
-          <span class="gp-chip" data-tone="accent" role="status">
+          <span class="gp-chip" data-tone={thread.rateLimit ? "warn" : "accent"} role="status">
             <LoaderCircle size={11} class="shrink-0 animate-spin" aria-hidden="true" />
-            <span class="truncate">{thread.activity ?? "Working…"}</span>
+            <span class="truncate">{workingLabel}</span>
+            {#if workingElapsed}
+              <span class="shrink-0 tabular-nums text-textMuted">{workingElapsed}</span>
+            {/if}
+            {#if stallCue}
+              <span class="shrink-0 tabular-nums text-textMuted">· {stallCue}</span>
+            {/if}
           </span>
         </div>
       {/if}

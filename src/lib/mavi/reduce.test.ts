@@ -463,3 +463,78 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("system/status and rate_limit_event wait telemetry", () => {
+  it("tracks requesting and compacting phases with start timestamps and clears on result", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", turn: 1, text: "hi" }), 1, 10_000);
+    expect(state.turnStartedAt).toBe(10_000);
+
+    applyLine(
+      state,
+      JSON.stringify({ type: "system", subtype: "status", status: "requesting", permissionMode: "acceptEdits" }),
+      2,
+      11_000,
+    );
+    expect(state.waitPhase).toBe("requesting");
+    expect(state.waitPhaseSince).toBe(11_000);
+    expect(state.permissionMode).toBe("acceptEdits");
+
+    // Repeated same status preserves original start timestamp.
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "requesting" }), 3, 13_000);
+    expect(state.waitPhaseSince).toBe(11_000);
+
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "compacting" }), 4, 15_000);
+    expect(state.waitPhase).toBe("compacting");
+    expect(state.waitPhaseSince).toBe(15_000);
+
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false }), 5, 20_000);
+    expect(state.waitPhase).toBeNull();
+    expect(state.waitPhaseSince).toBeNull();
+    expect(state.turnStartedAt).toBeNull();
+  });
+
+  it("retains rate_limit_event reset time, retry delay, and limit type and clears on result", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", turn: 1, text: "hi" }), 1, 1_765_386_000_000);
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: {
+          status: "rejected",
+          resetsAt: 1_765_386_042,
+          retryAfter: 42,
+          rateLimitType: "five_hour",
+        },
+      }),
+      2,
+      1_765_386_000_000,
+    );
+    expect(state.rateLimit).toEqual({
+      status: "rejected",
+      resetsAt: 1_765_386_042_000,
+      retryAfterMs: 42_000,
+      limitType: "five_hour",
+      since: 1_765_386_000_000,
+    });
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: "The agent hit a usage limit (five_hour) · retrying in 42s.",
+    });
+
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false }), 3, 1_765_386_050_000);
+    expect(state.rateLimit).toBeNull();
+  });
+
+  it("keeps waitPhaseSince and turnStartedAt null when lineAt is null", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", turn: 1, text: "hi" }), 1, null);
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "compacting" }), 2, null);
+    expect(state.turnStartedAt).toBeNull();
+    expect(state.waitPhase).toBe("compacting");
+    expect(state.waitPhaseSince).toBeNull();
+  });
+});
+
