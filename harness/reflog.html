@@ -125,7 +125,16 @@ fixtures.cmd_reset_preview=a=>{calls.push({cmd:"cmd_reset_preview",args:a});retu
 fixtures.cmd_reset=a=>{calls.push({cmd:"cmd_reset",args:a});return null;};
 fixtures.cmd_create_branch=a=>{calls.push({cmd:"cmd_create_branch",args:a});return null;};
 fixtures.cmd_get_reflog=a=>{calls.push({cmd:"cmd_get_reflog",args:a});return reflog;};
-fixtures.cmd_list_op_snapshots=a=>{calls.push({cmd:"cmd_list_op_snapshots",args:a});return {entries:[],total:0,truncated:false};};
+let reflogPageFixture=null;
+fixtures.cmd_get_reflog_page=a=>{
+ calls.push({cmd:"cmd_get_reflog_page",args:a});
+ if(reflogPageFixture)return reflogPageFixture(a);
+ const offset=a.offset??0,limit=a.limit??200;
+ const slice=reflog.slice(offset,offset+limit);
+ const next_offset=Math.min(reflog.length,offset+slice.length);
+ return {entries:slice,total:reflog.length,has_more:next_offset<reflog.length,next_offset};
+};
+fixtures.cmd_list_op_snapshots=a=>{calls.push({cmd:"cmd_list_op_snapshots",args:a});return {entries:[],total:0,truncated:false,has_more:false,next_offset:0};};
 fixtures.cmd_undo_op_snapshot=a=>{calls.push({cmd:"cmd_undo_op_snapshot",args:a});return {policy:{decision:"allow",reason:"fixture",policy_mode:"enforced",source:"manvi"},output:{seq:a.plan?.seq??1,op_ref:"refs/gitpulse/ops/1",restored_refs:0,head_before:hex(0),head_after:hex(0)}};};
 fixtures.cmd_get_commit_details=a=>{calls.push({cmd:"cmd_get_commit_details",args:a});return {id:a.commitId,parent_ids:[],author_name:a.commitId===ORPHAN?"Orphan Author":"Ada",author_email:"ada@example.com",author_date:"Tue Nov 14 2023",committer_name:"Ada",committer_email:"ada@example.com",committer_date:"",summary:`details of ${a.commitId.slice(0,4)}`,body:"",co_authors:[],changed_files:[{path:`file-of-${a.commitId.slice(0,4)}.ts`,status_code:"M",additions:2,deletions:1}],total_additions:2,total_deletions:1};};
 window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{if(cmd.startsWith("plugin:event|"))return 1;if(fixtures[cmd])return fixtures[cmd](args);unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);},transformCallback:cb=>cb};
@@ -187,7 +196,7 @@ const type=(input,value)=>{input.value=value;input.dispatchEvent(new Event("inpu
  await until(()=>entry("HEAD@{1}"),"reflog rows");
  check("HEAD moves swaps in the reflog list",()=>table()&&get(repoStore).historyList==="moves"&&option("HEAD moves").getAttribute("aria-pressed")==="true");
  check("the details pane stays under the reflog list",()=>details()&&details().getBoundingClientRect().top>=table().getBoundingClientRect().top);
- check("the reflog was read on each open, and served from cache in between",()=>callsOf("cmd_get_reflog").length===2);
+ check("the reflog was read on each open, and served from cache in between",()=>callsOf("cmd_get_reflog_page").length===2);
 
  // --- selecting an orphaned entry, in place --------------------------------
  const detailsBefore=callsOf("cmd_get_commit_details").length;
@@ -395,6 +404,42 @@ const type=(input,value)=>{input.value=value;input.dispatchEvent(new Event("inpu
   check("nothing in a crowded hover card is cut or runs out of it",()=>full&&cut().length===0,()=>JSON.stringify(cut()));
   check("the crowded card shows every ref name, the address and the load hint in full",()=>full&&[...LONG_REFS.map(r=>r.name),"ada.lovelace.with.a.long.address@analytical-engine.example.com","load older history to follow it"].every(t=>full.textContent.replace(/\s+/g," ").includes(t)),()=>full?.textContent.replace(/\s+/g," ").slice(0,400));
   lab.remove();
+ }
+
+ {
+  // --- ReflogViewer pagination & ListPreviewToggle --------------------------
+  const ReflogViewer=(await loadReflog()).default;
+  const pagedEntries=Array.from({length:8},(_,i)=>({
+   index:i,commit_id:hex(20+i),selector:`HEAD@{${i}}`,action:"commit",message:`paged move ${i}`,timestamp:1_700_001_000-i*60,
+  }));
+  reflogPageFixture=(a)=>{
+   const offset=a.offset??0;
+   const slice=offset===0?pagedEntries.slice(0,6):pagedEntries.slice(offset);
+   const next_offset=Math.min(pagedEntries.length,offset+slice.length);
+   return {entries:slice,total:pagedEntries.length,has_more:next_offset<pagedEntries.length,next_offset};
+  };
+  const pageHost=document.createElement("div");
+  pageHost.style.cssText="display:flex;flex-direction:column;height:420px;width:900px";
+  document.body.appendChild(pageHost);
+  mount(ReflogViewer,{target:pageHost});
+  await until(()=>pageHost.textContent.includes("HEAD's reflog · 6 of 8 entries"),"paginated reflog header");
+  check("paginated reflog header displays loaded and total counts",()=>pageHost.textContent.includes("HEAD's reflog · 6 of 8 entries"));
+  check("paginated reflog starts collapsed to preview rows behind ListPreviewToggle",()=>{
+   const rows=pageHost.querySelectorAll("tbody tr");
+   const toggleBtn=pageHost.querySelector("[data-list-preview-toggle]");
+   return rows.length===5&&toggleBtn&&toggleBtn.textContent.includes("Show all 6 entries");
+  });
+  const loadOlderBtn=[...pageHost.querySelectorAll("button")].find(b=>b.textContent.trim()==="Load older entries");
+  check("paginated reflog renders Load older entries button when has_more is true",()=>Boolean(loadOlderBtn));
+  loadOlderBtn.click();
+  await until(()=>pageHost.textContent.includes("HEAD's reflog · 8 of 8 entries"),"loaded older reflog page");
+  check("clicking Load older entries appends older rows in order and hides the button",()=>{
+   const rows=[...pageHost.querySelectorAll("tbody tr")];
+   const stillHasBtn=[...pageHost.querySelectorAll("button")].some(b=>b.textContent.trim()==="Load older entries");
+   return rows.length===8&&rows[7].textContent.includes("HEAD@{7}")&&!stillHasBtn;
+  });
+  pageHost.remove();
+  reflogPageFixture=null;
  }
 
  check("No unexpected commands",()=>unexpected.length===0);

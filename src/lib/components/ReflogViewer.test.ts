@@ -17,8 +17,8 @@ describe("ReflogViewer interaction contract", () => {
 
   it("provides a real action control without assigning interactive behavior to a table row", () => {
     const row = source.slice(
-      source.indexOf("{#each shown as entry (entry.selector)}"),
-      source.indexOf("{/each}", source.indexOf("{#each shown as entry (entry.selector)}")),
+      source.indexOf("{#each visibleEntries as entry (entry.selector)}"),
+      source.indexOf("{/each}", source.indexOf("{#each visibleEntries as entry (entry.selector)}")),
     );
 
     expect(row).toContain('<button\n                    type="button"');
@@ -58,12 +58,16 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("if (prev && prev.repo === repo && prev.head && head && prev.head !== head) void load();");
   });
 
-  it("discloses when the 200-entry request ceiling may hide older history", () => {
+  it("pages through reflog entries with load-more and collapses long tables with ListPreviewToggle", () => {
     expect(source).toContain("const REFLOG_ENTRY_LIMIT = 200;");
-    expect(source).toContain("maxEntries: REFLOG_ENTRY_LIMIT");
-    expect(source).toContain("entries.length >= REFLOG_ENTRY_LIMIT");
-    expect(source).toContain("Showing the 200 most recent reflog entries");
-    expect(source).toContain("Older reflog history may exist");
+    expect(source).toContain('invoke<ReflogPage>("cmd_get_reflog_page"');
+    expect(source).toContain("limit: REFLOG_ENTRY_LIMIT");
+    expect(source).toContain("offset: nextOffset");
+    expect(source).toContain("Load older entries");
+    expect(source).toContain("Load older snapshots");
+    expect(source).toContain("<ListPreviewToggle");
+    expect(source).toContain("previewSlice(");
+    expect(source).not.toContain("Showing the 200 most recent reflog entries");
   });
 
   it("offers Agent ops snapshot listing and CAS undo review without a nested SettingSegment", () => {

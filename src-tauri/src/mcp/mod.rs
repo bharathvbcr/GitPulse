@@ -754,7 +754,7 @@ tool_args! {
             20,
         ),
         limit: Option<u32> = Spec::int(
-            "Maximum number of checkpoints listed (default 20, max 50)",
+            "Maximum number of checkpoints listed (default 20, max 200)",
             1,
             crate::engine::turn_checkpoint::MAX_LIST_LIMIT as u64,
         ),

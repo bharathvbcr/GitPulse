@@ -19,6 +19,8 @@
   import { askConfirm } from "../stores/modalStore";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
+  import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
+  import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import Checkbox from "./Checkbox.svelte";
   import { LAYERS } from "../ui/layers";
@@ -62,10 +64,15 @@
 
   let { repoPath, onOpenTimeline, onRestored }: Props = $props();
 
+  const PAGE_SIZE = 50;
+
   let listData = $state<TurnCheckpointList | null>(null);
   let loading = $state(false);
+  let loadingMore = $state(false);
   let loadError = $state<string | null>(null);
+  let loadMoreError = $state<string | null>(null);
   let query = $state("");
+  let expanded = $state(false);
   let checkpointsEnabled = $state<boolean | null>(null);
   let enabling = $state(false);
   let enableError = $state<string | null>(null);
@@ -92,6 +99,7 @@
   let rewindError = $state<string | null>(null);
 
   let listGuard: AsyncGuard | null = null;
+  let moreGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
   let previewGuard: AsyncGuard | null = null;
 
@@ -104,6 +112,7 @@
   const checkpointsActive = $derived(settingsView?.effective_enabled ?? false);
 
   const filtered = $derived(filterTurnCheckpoints(listData?.entries ?? [], query));
+  const visible = $derived(previewSlice(filtered, expanded, LIST_PREVIEW_ROWS));
   const applyAllowed = $derived(
     canApplyTurnCheckpointRewind(previewData, overwriteConfirmed, rewindApplying),
   );
@@ -123,13 +132,16 @@
       return;
     }
     listGuard?.cancel();
+    moreGuard?.cancel();
+    loadingMore = false;
+    loadMoreError = null;
     const guard = createAsyncGuard();
     listGuard = guard;
     loading = true;
     loadError = null;
     try {
       const [next, settings] = await Promise.all([
-        listTurnCheckpoints(repoPath, 60),
+        listTurnCheckpoints(repoPath, PAGE_SIZE),
         getTurnCheckpointSettings().catch(() => null),
       ]);
       if (guard.isLive()) {
@@ -146,6 +158,31 @@
       if (guard.isLive()) loadError = describeError(err, "history");
     } finally {
       if (guard.isLive()) loading = false;
+    }
+  }
+
+  async function loadMore() {
+    if (!repoPath || !listData || loading || loadingMore || !listData.has_more) return;
+    moreGuard?.cancel();
+    const guard = createAsyncGuard();
+    moreGuard = guard;
+    loadingMore = true;
+    loadMoreError = null;
+    try {
+      const next = await listTurnCheckpoints(repoPath, PAGE_SIZE, listData.next_offset);
+      if (guard.isLive() && listData) {
+        const seen = new Set(listData.entries.map((entry) => entry.id));
+        const appended = next.entries.filter((entry) => !seen.has(entry.id));
+        listData = {
+          ...next,
+          entries: [...listData.entries, ...appended],
+        };
+        expanded = true;
+      }
+    } catch (err) {
+      if (guard.isLive()) loadMoreError = describeError(err, "history");
+    } finally {
+      if (guard.isLive()) loadingMore = false;
     }
   }
 
@@ -364,12 +401,15 @@
     popoverOpen = false;
     settingsError = null;
     listData = null;
+    expanded = false;
+    loadMoreError = null;
     void refresh();
     if (repoPath) {
       void refreshTurnCheckpointSettings(repoPath).catch(() => {});
     }
     return () => {
       listGuard?.cancel();
+      moreGuard?.cancel();
       diffGuard?.cancel();
       previewGuard?.cancel();
     };
@@ -862,7 +902,7 @@
             {/if}
           </div>
         {:else}
-          {#each filtered as entry (entry.id)}
+          {#each visible as entry (entry.id)}
             {@const omitted = totalOmittedFiles(entry.omissions)}
             {@const isPreviewing = previewTarget?.id === entry.id}
             <div
@@ -910,10 +950,25 @@
               {/if}
             </div>
           {/each}
-          {#if listData?.truncated}
-            <div class="px-2 py-1 text-micro text-textMuted">
-              Showing {listData.entries.length} of {listData.total} checkpoints.
+          <ListPreviewToggle total={filtered.length} noun="checkpoints" bind:expanded={expanded} />
+          {#if loadMoreError}
+            <div class="gp-notice space-y-1.5" data-tone="danger" role="alert">
+              <div>{loadMoreError}</div>
+              <button type="button" class="gp-btn" data-size="sm" onclick={() => void loadMore()}>Try again</button>
             </div>
+          {/if}
+          {#if listData?.has_more}
+            <button
+              type="button"
+              class="gp-btn w-full"
+              data-size="sm"
+              disabled={loadingMore || loading}
+              onclick={() => void loadMore()}
+            >
+              {loadingMore
+                ? "Loading older checkpoints…"
+                : `Load older checkpoints (${listData.entries.length} of ${listData.total})`}
+            </button>
           {/if}
         {/if}
       </div>

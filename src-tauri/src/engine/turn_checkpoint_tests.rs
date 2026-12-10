@@ -820,6 +820,32 @@ fn list_is_newest_first_with_stats_and_says_when_it_was_cut() {
             .len()
             <= MAX_LIST_LIMIT
     );
+    assert_eq!(MAX_LIST_LIMIT, 200);
+
+    let page1 = list_turn_checkpoints_page(&path_of(&dir), 2, 0).unwrap();
+    assert_eq!(page1.total, 3);
+    assert!(page1.has_more);
+    assert!(page1.truncated);
+    assert_eq!(page1.next_offset, 2);
+    assert_eq!(page1.entries.len(), 2);
+    assert_eq!(page1.entries[0].id, all.entries[0].id);
+    assert_eq!(page1.entries[1].id, all.entries[1].id);
+    assert_eq!(page1.entries[1].files, all.entries[1].files);
+
+    let page2 = list_turn_checkpoints_page(&path_of(&dir), 2, page1.next_offset).unwrap();
+    assert_eq!(page2.total, 3);
+    assert!(!page2.has_more);
+    assert!(!page2.truncated);
+    assert_eq!(page2.next_offset, 3);
+    assert_eq!(page2.entries.len(), 1);
+    assert_eq!(page2.entries[0].id, all.entries[2].id);
+    assert_eq!(page2.entries[0].files, all.entries[2].files);
+
+    let past_end = list_turn_checkpoints_page(&path_of(&dir), 2, 10).unwrap();
+    assert_eq!(past_end.total, 3);
+    assert!(past_end.entries.is_empty());
+    assert!(!past_end.has_more);
+    assert_eq!(past_end.next_offset, 3);
 }
 
 #[test]
