@@ -10,9 +10,9 @@
   import { composeLineSpans, shiftMatches, type DiffSpan, type Range } from "../diff/highlight";
   import type { SupportedLanguage } from "../files/syntaxHighlight";
   import { get } from "svelte/store";
-  import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { rowHeight, scaledRowHeight } from "../ui/density";
+  import { resolveRowHeight } from "../ui/density";
+  import { effectiveCssScale } from "../ui/uiScale";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
 
   const parseCache = createParseCache();
@@ -404,7 +404,7 @@
   // half-million-line agent diff render exactly like a twenty-line one.
   // Row height follows both Density and UI font scale so zoomed code never clips.
   let ROW_HEIGHT = $derived(
-    scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100)),
+    resolveRowHeight("diff", $interfaceStore.density, $effectiveCssScale),
   );
   /**
    * How many diff lines may be wrapped at once.

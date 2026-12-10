@@ -14,17 +14,21 @@
  */
 
 import type { FlatRow } from "../branches/flattenRows";
+import type { Density } from "../ui/appearance/density";
+import { normalizeUiScale } from "../ui/uiScale";
 
-export type SidebarDensity = "spacious" | "compact";
+export type SidebarDensity = Density;
 
 /** Row height in px for branch/tag/folder/section header rows, per density. */
 export const BRANCH_ROW_HEIGHT: Record<SidebarDensity, number> = {
-  spacious: 30,
   compact: 24,
+  comfortable: 30,
+  spacious: 36,
 };
 
-export function branchRowHeight(density: SidebarDensity): number {
-  return BRANCH_ROW_HEIGHT[density] ?? BRANCH_ROW_HEIGHT.spacious;
+export function branchRowHeight(density: SidebarDensity, cssScale: number = 1): number {
+  const base = BRANCH_ROW_HEIGHT[density] ?? BRANCH_ROW_HEIGHT.spacious;
+  return Math.max(1, Math.round(base * normalizeUiScale(cssScale)));
 }
 
 /* --- Branch row layout ---------------------------------------------------- */
@@ -97,8 +101,9 @@ export function branchRowLines(layout: BranchRowLayout): 1 | 2 | 3 {
  * whole reason this module exists.
  */
 export const BRANCH_ROW_HEIGHT_TWO_LINE: Record<SidebarDensity, number> = {
-  spacious: 40,
   compact: 34,
+  comfortable: 40,
+  spacious: 46,
 };
 
 /**
@@ -107,18 +112,20 @@ export const BRANCH_ROW_HEIGHT_TWO_LINE: Record<SidebarDensity, number> = {
  * Measured the same way, in `harness/branches.html`: the content stack
  * renders at exactly 47px — three lines of 13px (the 10px micro type's 1.3
  * line height; line one is the name beside the 13px glyph) with a 4px gap
- * between each pair. The padding is the same ~7.5px a side spacious and
+ * between each pair. The padding is the same ~7.5px a side comfortable and
  * ~4.5px a side compact the two-line row's comment set out, so 47 + 15 = 62
- * and 47 + 9 = 56. The breathing room is at least the two-line row's: its gap
- * is 2px where this one is 4px, and 62/3 and 56/3 px per line are above the
- * 40/2 and 34/2 it gives each.
+ * and 47 + 9 = 56, with spacious adding extra breathing room at 70px. The
+ * breathing room is at least the two-line row's: its gap is 2px where this one
+ * is 4px, and 70/3, 62/3 and 56/3 px per line are above the 46/2, 40/2 and
+ * 34/2 it gives each.
  *
  * A harness check ties each of these to the stack it measures, so a change to
  * a line's height or gap fails there instead of clipping a row.
  */
 export const BRANCH_ROW_HEIGHT_THREE_LINE: Record<SidebarDensity, number> = {
-  spacious: 62,
   compact: 56,
+  comfortable: 62,
+  spacious: 70,
 };
 
 /**
@@ -146,14 +153,16 @@ export type SidebarRowKind = FlatRow["kind"];
 export function sidebarRowHeight(
   kind: SidebarRowKind,
   density: SidebarDensity,
-  layout: BranchRowLayout
+  layout: BranchRowLayout,
+  cssScale: number = 1,
 ): number {
   const lines = branchRowLines(layout);
   if (kind !== "branch" || lines === 1) {
-    return branchRowHeight(density);
+    return branchRowHeight(density, cssScale);
   }
   const heights = lines === 2 ? BRANCH_ROW_HEIGHT_TWO_LINE : BRANCH_ROW_HEIGHT_THREE_LINE;
-  return heights[density] ?? heights.spacious;
+  const base = heights[density] ?? heights.spacious;
+  return Math.max(1, Math.round(base * normalizeUiScale(cssScale)));
 }
 
 /** Rows rendered beyond the visible window so scrolling never shows a gap. */

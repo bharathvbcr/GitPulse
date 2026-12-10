@@ -353,7 +353,7 @@ describe("BranchList virtual window tail guarantee", () => {
     // Two independent height decisions is how a variable-height list drifts
     // into blank bands and overlapping rows.
     expect(source).toContain(
-      "allRows.map((row) => sidebarRowHeight(row.kind, $densityStore, rowLayout))",
+      "sidebarRowHeight(row.kind, $interfaceStore.density, rowLayout, $effectiveCssScale)",
     );
   });
 
@@ -363,8 +363,8 @@ describe("BranchList virtual window tail guarantee", () => {
     expect(source).not.toContain("const OVERSCAN");
   });
 
-  it("derives ROW_HEIGHT from the density store instead of hardcoding 26", () => {
-    expect(source).toContain("branchRowHeight($densityStore)");
+  it("derives ROW_HEIGHT from interfaceStore.density and effectiveCssScale instead of hardcoding 26", () => {
+    expect(source).toContain("branchRowHeight($interfaceStore.density, $effectiveCssScale)");
     expect(source).not.toContain("const ROW_HEIGHT = 26");
     expect(source).toContain("$derived");
   });
@@ -611,8 +611,8 @@ describe("BranchList density-aware rows", () => {
     // Branch rows are the only kind that grows; the other three stay headers.
     expect((source.match(/height: \{BRANCH_HEIGHT\}px/g) ?? []).length).toBe(1);
     expect((source.match(/height: \{HEADER_HEIGHT\}px/g) ?? []).length).toBe(3);
-    expect(source).toContain('sidebarRowHeight("branch", $densityStore, rowLayout)');
-    expect(source).toContain("branchRowHeight($densityStore)");
+    expect(source).toContain('sidebarRowHeight("branch", $interfaceStore.density, rowLayout, $effectiveCssScale)');
+    expect(source).toContain("branchRowHeight($interfaceStore.density, $effectiveCssScale)");
   });
 
   it("varies chrome spacing by density without dynamic class fragments", () => {

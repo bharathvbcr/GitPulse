@@ -6,17 +6,16 @@
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
   import { filterStore } from "../stores/filterStore";
   import { themeStore } from "../stores/themeStore";
-  import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { effectiveCssScale } from "../ui/uiScale";
   import { avatarUrlFor, githubAvatarsVersion, requestAuthorAvatars } from "../authors/githubAvatars";
   import { avatarImage, onAvatarImagesLoaded } from "../authors/avatarImages";
   import {
-    AVATAR_STYLES,
-    GRAPH_DENSITY_CONFIGS,
+    GRAPH_AVATAR_STYLES,
     GraphRenderer,
     primedRowRange,
+    resolveGraphDensityConfig,
     themeFromCss,
-    type DensityMode,
     type GraphHitKind,
     type GraphTheme,
     type VisualCommitRow,
@@ -109,10 +108,15 @@
   let containerHeight = $state(600);
   let rootWidth = $state(1_200);
 
-  const renderer = new GraphRenderer(GRAPH_DENSITY_CONFIGS[get(interfaceStore).density]);
+  const renderer = new GraphRenderer(
+    resolveGraphDensityConfig(get(interfaceStore).density, get(effectiveCssScale)),
+  );
   const scheduler = createFrameScheduler();
 
-  let rowHeight = $derived(GRAPH_DENSITY_CONFIGS[$interfaceStore.density].rowHeight);
+  let graphConfig = $derived(
+    resolveGraphDensityConfig($interfaceStore.density, $effectiveCssScale),
+  );
+  let rowHeight = $derived(graphConfig.rowHeight);
 
   let gpuCtx: CanvasRenderingContext2D | null = null;
   let attachedCanvas: HTMLCanvasElement | null = null;
@@ -191,11 +195,11 @@
    * column centre X.
    */
   let showAvatars = $derived($interfaceStore.showGraphAvatars);
-  let densityMode = $derived<DensityMode>($densityStore);
+  let density = $derived($interfaceStore.density);
   let avatarSlot = $derived.by(() => {
     if (!showAvatars) return { gap: 0, radius: 0, width: 0 };
-    const style = AVATAR_STYLES[densityMode];
-    const gap = densityMode === "spacious" ? 12 : 9;
+    const style = GRAPH_AVATAR_STYLES[density] ?? GRAPH_AVATAR_STYLES.comfortable;
+    const gap = density === "compact" ? 9 : density === "spacious" ? 14 : 12;
     return { gap, radius: style.radius, width: gap + style.radius * 2 };
   });
 
@@ -474,7 +478,7 @@
       widthCss: graphContentWidth,
       heightCss: containerHeight,
       dpr: window.devicePixelRatio || 1,
-      densitySignature: $densityStore,
+      densitySignature: `${$interfaceStore.density}@${$effectiveCssScale}`,
       theme: currentTheme(),
       scrollTop,
       startIndex,
@@ -737,11 +741,11 @@
     // the diff resolves (or never, when it fails). Both are dependencies.
     $graphStore.selectedCommit;
     $graphStore.headId;
-    $densityStore;
     $interfaceStore.density;
+    $effectiveCssScale;
     $interfaceStore.showGraphAvatars;
     $interfaceStore.graphWidthMode;
-    renderer.setGlobalDensity($interfaceStore.density);
+    renderer.setGlobalDensity($interfaceStore.density, $effectiveCssScale);
     // Density flips change the gutter width and can shift layout around it;
     // the cached pointer rects must not survive the shift or hit-testing
     // lands offset by exactly whatever moved. Same contract as the theme
@@ -1025,7 +1029,8 @@
         {#each visibleRows as row (row.id)}
           <CommitRow
             {row}
-            density={$densityStore}
+            density={$interfaceStore.density}
+            {rowHeight}
             timestampStyle={$interfaceStore.timestampStyle}
             refs={refsByCommit.get(row.id) ?? []}
             isSelected={currentId === row.id}

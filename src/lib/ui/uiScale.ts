@@ -27,6 +27,7 @@
 import { writable, type Readable } from "svelte/store";
 
 const appliedPageZoom = writable(1);
+const appliedCssScale = writable(1);
 
 /**
  * The webview page zoom actually in effect: the scale when the native zoom
@@ -35,6 +36,14 @@ const appliedPageZoom = writable(1);
  * points, which are CSS pixels times this.
  */
 export const pageZoom: Readable<number> = { subscribe: appliedPageZoom.subscribe };
+
+/**
+ * The CSS-fallback UI scale actually in effect: `1` when native webview zoom
+ * is active (since the webview scales CSS pixels uniformly on its own), and
+ * the normalized `uiFontScale` in `css-fallback` mode so virtualized row
+ * heights scale in lockstep with `--ui-font-scale`.
+ */
+export const effectiveCssScale: Readable<number> = { subscribe: appliedCssScale.subscribe };
 
 /** Bounds mirrored from interfaceStore's clampScale; see MIN/MAX there. */
 export const MIN_UI_SCALE = 0.75;
@@ -85,6 +94,7 @@ export async function applyUiScale(
       // time on top of it.
       root?.style.setProperty("--ui-font-scale", "1");
       appliedPageZoom.set(value);
+      appliedCssScale.set(1);
       return "webview-zoom";
     } catch {
       /* fall through to the stylesheet path */
@@ -93,6 +103,7 @@ export async function applyUiScale(
 
   root?.style.setProperty("--ui-font-scale", String(value));
   appliedPageZoom.set(1);
+  appliedCssScale.set(value);
   return "css-fallback";
 }
 

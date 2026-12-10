@@ -1,7 +1,7 @@
 <script module lang="ts">
   import { createRepoPanelCache } from "../panels/repoPanelCache";
-  import { densityStore } from "../stores/densityStore";
-  import { rowHeight } from "../ui/density";
+  import { resolveRowHeight } from "../ui/density";
+  import { effectiveCssScale } from "../ui/uiScale";
   import type { CoverageReport, FileCoverageSummary } from "../coverage/types";
 
   // Survives the per-tab remount so revisiting the coverage view renders the
@@ -160,9 +160,16 @@
     coverageFilter = "all";
   }
 
+  const coverageFileRowHeight = $derived(
+    resolveRowHeight("coverageFile", $interfaceStore.density, $effectiveCssScale),
+  );
+  const coverageSourceRowHeight = $derived(
+    resolveRowHeight("coverageSource", $interfaceStore.density, $effectiveCssScale),
+  );
+
   function jumpMissed(direction: 1 | -1) {
     activeMissed = moveMissedBlock(missedBlocks, activeMissed, direction);
-    if (activeMissed !== null) sourceScrollTop = Math.max(0, (activeMissed - 3) * rowHeight("coverageSource", $densityStore));
+    if (activeMissed !== null) sourceScrollTop = Math.max(0, (activeMissed - 3) * coverageSourceRowHeight);
   }
 
   function coverageKey(event: KeyboardEvent) {
@@ -1872,7 +1879,7 @@
         {/if}
         <!-- Virtualized: the scan cap allows 4,000 files, and a keyed each of
              that size mounts ~20k nodes and re-diffs them on every selection. -->
-        <VirtualList items={visibleFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
+        <VirtualList items={visibleFiles} bind:scrollTop={fileScrollTop} rowHeight={coverageFileRowHeight} overscan={20} class="flex-1">
           {#snippet row(file)}
             {#if file}
               {@const label = pathLabel(file.path)}
@@ -1881,7 +1888,7 @@
                 onclick={() => selectFile(file.path)}
                 aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
                 aria-current={selectedPath === file.path ? "true" : undefined}
-                style:height={`${rowHeight("coverageFile", $densityStore)}px`}
+                style:height={`${coverageFileRowHeight}px`}
                 class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
               >
                 <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
@@ -2100,11 +2107,11 @@
           </div>
         </div>
       {:else if sourceLines.length > 0}
-        <VirtualList items={sourceLines} contentWidth bind:scrollTop={sourceScrollTop} rowHeight={rowHeight("coverageSource", $densityStore)} overscan={15} class="flex-1 min-h-0">
+        <VirtualList items={sourceLines} contentWidth bind:scrollTop={sourceScrollTop} rowHeight={coverageSourceRowHeight} overscan={15} class="flex-1 min-h-0">
           {#snippet row(line, index)}
             {#if line !== undefined}
               {@const hits = hitMap.get(index + 1)}
-              <div data-coverage-line={index + 1} data-missed-active={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end} class:ring-inset={!!activeBlock} class:ring-accent={!!activeBlock} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
+              <div data-coverage-line={index + 1} data-missed-active={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end} class:ring-inset={!!activeBlock} class:ring-accent={!!activeBlock} style:height={`${coverageSourceRowHeight}px`}>
                 <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{index + 1}</span>
                 <span class={hitBadgeClass(hits)}>{hits === undefined ? "·" : hits}</span>
                 <span class="px-3 whitespace-pre overflow-hidden text-textPrimary">{line}</span>

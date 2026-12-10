@@ -12,10 +12,17 @@ import {
 } from "./metrics";
 
 describe("branchRowHeight", () => {
-  it("returns a distinct height per density and defaults to spacious", () => {
-    expect(branchRowHeight("spacious")).toBe(BRANCH_ROW_HEIGHT.spacious);
+  it("returns three strictly increasing heights across compact, comfortable, and spacious", () => {
     expect(branchRowHeight("compact")).toBe(BRANCH_ROW_HEIGHT.compact);
-    expect(BRANCH_ROW_HEIGHT.spacious).toBeGreaterThan(BRANCH_ROW_HEIGHT.compact);
+    expect(branchRowHeight("comfortable")).toBe(BRANCH_ROW_HEIGHT.comfortable);
+    expect(branchRowHeight("spacious")).toBe(BRANCH_ROW_HEIGHT.spacious);
+    expect(BRANCH_ROW_HEIGHT.compact).toBeLessThan(BRANCH_ROW_HEIGHT.comfortable);
+    expect(BRANCH_ROW_HEIGHT.comfortable).toBeLessThan(BRANCH_ROW_HEIGHT.spacious);
+  });
+
+  it("scales proportionally with cssScale and fails closed on non-finite scale", () => {
+    expect(branchRowHeight("comfortable", 1.5)).toBe(Math.round(BRANCH_ROW_HEIGHT.comfortable * 1.5));
+    expect(branchRowHeight("comfortable", Number.NaN)).toBe(BRANCH_ROW_HEIGHT.comfortable);
   });
 
   it("falls back to the spacious height for unknown density strings", () => {

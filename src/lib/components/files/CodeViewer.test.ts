@@ -167,7 +167,8 @@ describe("CodeViewer", () => {
 
   it("scrolls long lines and chrome instead of letting them overlap", () => {
     expect(source).toContain("contentWidth");
-    expect(source).toContain("scaledRowHeight");
+    expect(source).toContain("resolveRowHeight");
+    expect(source).toContain("$effectiveCssScale");
     expect(source).toContain("style:height=\"{rowPx}px\"");
     expect(source).toContain("rowHeight={rowPx}");
     expect(source).not.toContain("leading-5");

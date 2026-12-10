@@ -155,18 +155,18 @@ if(params.has("check")) {
     // The window math derives every scroll position from these heights. A
     // row whose markup outgrows its declared height desynchronises the
     // virtual window into blank bands, and nothing else here would notice.
-    const declaredHeight = sidebarRowHeight("branch","spacious","two-line");
+    const declaredHeight = sidebarRowHeight("branch","comfortable","two-line");
     check("each branch row is exactly as tall as the window math believes",
       branchRows().every(r => Math.round(r.getBoundingClientRect().height)===declaredHeight));
     // The 28px the metrics comment documents: two 13px lines and a 2px gap,
-    // inside 6px of padding a side (12px in all) at spacious density.
+    // inside 6px of padding a side (12px in all) at comfortable density.
     check("the two-line content stack is the 28px the metrics document, with 12px of padding",
       branchRows().every(r => Math.round(r.querySelector(".flex-col").getBoundingClientRect().height)===28
         && Math.round(r.getBoundingClientRect().height - r.querySelector(".flex-col").getBoundingClientRect().height)===12));
     check("headers stay one line while branch rows grow",
       [...document.querySelectorAll(".gp-cv-row")]
         .filter(r => !r.querySelector('[aria-label^="Copy branch name"]'))
-        .every(r => Math.round(r.getBoundingClientRect().height)===sidebarRowHeight("section-header","spacious","two-line")));
+        .every(r => Math.round(r.getBoundingClientRect().height)===sidebarRowHeight("section-header","comfortable","two-line")));
     // The action rail sits level with line one, so line one must end before
     // it and line two must start below it; line two then has the full row.
     const rail = row => row.querySelector('[aria-label^="Copy branch name"]').parentElement.getBoundingClientRect();
@@ -247,7 +247,7 @@ if(params.has("check")) {
     // age and author. Everything here is geometry again, so it is measured.
     const sidebarWidth = px => {document.getElementById("sidebar").style.width = px ? `${px}px` : "";};
     interfaceStore.setBranchRowLayout("three-line");await settle();
-    const threeLine = sidebarRowHeight("branch","spacious","three-line");
+    const threeLine = sidebarRowHeight("branch","comfortable","three-line");
     const stackOf = row => row.querySelector(".flex-col").getBoundingClientRect().height;
     const spans = (row,i,prefix) => [...lines(row)[i].querySelectorAll("span")].filter(el => el.title.startsWith(prefix));
     check("three-line rows exist to measure",branchRows().length===4);
@@ -263,9 +263,9 @@ if(params.has("check")) {
     check("no row clips its own content",
       branchRows().every(r => r.scrollHeight <= r.clientHeight + 0.5 && stackOf(r) <= r.getBoundingClientRect().height));
     check("three lines are taller than two, and headers do not grow",
-      threeLine > sidebarRowHeight("branch","spacious","two-line")
+      threeLine > sidebarRowHeight("branch","comfortable","two-line")
       && [...document.querySelectorAll(".gp-cv-row")].filter(r => !r.querySelector('[aria-label^="Copy branch name"]'))
-          .every(r => Math.round(r.getBoundingClientRect().height)===sidebarRowHeight("section-header","spacious","three-line")));
+          .every(r => Math.round(r.getBoundingClientRect().height)===sidebarRowHeight("section-header","comfortable","three-line")));
     // Three distinct line boxes, stacked and not overlapping: a collapsed
     // line two (no churn) would still be a box, because min-h-lh holds it.
     check("the three lines are separate boxes stacked top to bottom",branchRows().every(row => {
@@ -285,6 +285,10 @@ if(params.has("check")) {
     check("compact rows match their declared height and keep the same stack",
       branchRows().every(r => Math.round(r.getBoundingClientRect().height)===sidebarRowHeight("branch","compact","three-line")
         && Math.round(stackOf(r))===47 && Math.round(r.getBoundingClientRect().height - stackOf(r))===9));
+    interfaceStore.setDensity("spacious");await settle();
+    check("spacious rows match their declared height and keep the same stack",
+      branchRows().every(r => Math.round(r.getBoundingClientRect().height)===sidebarRowHeight("branch","spacious","three-line")
+        && Math.round(stackOf(r))===47 && Math.round(r.getBoundingClientRect().height - stackOf(r))===23));
     interfaceStore.setDensity(density);await settle();
     // Line one: the glyph level with the name, and the name and its chips
     // only. Line two: the numbers. Line three: age then author, nothing else.
