@@ -14,9 +14,12 @@ use crate::github::{
     is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
+use crate::isolation::egress_proxy::is_blocked_resolved_ip;
 use http::{header, HeaderValue, Method};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
@@ -496,8 +499,13 @@ pub fn validate_https_api_base(raw_url: &str) -> Result<Url, CommandError> {
 }
 
 fn is_disallowed_ssrf_host(host: &str) -> bool {
-    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if lower == "localhost"
+    let lower = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || (lower.ends_with(".internal") && lower.contains("metadata"))
@@ -506,34 +514,61 @@ fn is_disallowed_ssrf_host(host: &str) -> bool {
         return true;
     }
     if let Ok(ip) = lower.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-            IpAddr::V6(v6) => is_disallowed_ipv6(v6),
-        };
+        return is_blocked_resolved_ip(ip);
     }
     false
 }
 
-fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 0b0100_0000)
+/// Validates a set of DNS-resolved socket addresses against the SSRF IP blocklist.
+/// Rejects empty responses and dual-stack responses where *any* A or AAAA record
+/// resolves to a blocked IP (loopback, RFC1918, link-local, CGNAT, ULA, metadata, etc.).
+fn validate_resolved_addrs(host: &str, addrs: Vec<SocketAddr>) -> std::io::Result<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("DNS returned no addresses for forge host '{host}'"),
+        ));
+    }
+    for addr in &addrs {
+        if is_blocked_resolved_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "SSRF protection blocked resolved IP {} for forge host '{host}'",
+                    addr.ip()
+                ),
+            ));
+        }
+    }
+    Ok(addrs)
 }
 
-fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_disallowed_ipv4(v4);
+/// Custom `reqwest` DNS resolver that resolves via `tokio::net::lookup_host`, validates
+/// every returned IP against [`is_blocked_resolved_ip`], and hands the validated
+/// `SocketAddr`s directly to `reqwest` so the dialed IP matches the checked IP with no
+/// TOCTOU rebinding window.
+struct ValidatingForgeResolver;
+
+impl Resolve for ValidatingForgeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().trim().trim_end_matches('.').to_string();
+        Box::pin(async move {
+            if is_disallowed_ssrf_host(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("SSRF protection blocked forge host '{host}'"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            let validated = validate_resolved_addrs(&host, addrs)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            Ok(Box::new(validated.into_iter()) as Addrs)
+        })
     }
-    let seg0 = ip.segments()[0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (seg0 & 0xfe00) == 0xfc00
-        || (seg0 & 0xffc0) == 0xfe80
 }
 
 fn is_valid_forge_host(host: &str) -> bool {
@@ -610,6 +645,11 @@ pub(crate) fn forge_http_request(
     headers: &[(&str, &str, bool)],
     json_body: Option<&serde_json::Value>,
 ) -> Result<ForgeHttpResponse, CommandError> {
+    if url.host_str().is_none_or(is_disallowed_ssrf_host) {
+        return Err(CommandError::from(
+            "Refusing private, loopback, or metadata API host",
+        ));
+    }
     let client = forge_http_client()?;
 
     let mut req = client
@@ -671,6 +711,7 @@ fn forge_http_client() -> Result<reqwest::Client, CommandError> {
         .map_err(|e| CommandError::from(format!("Cannot set up TLS for forge requests: {e}")))?;
     reqwest::Client::builder()
         .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+        .dns_resolver(Arc::new(ValidatingForgeResolver))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -762,7 +803,84 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_https_api_base("https://10.0.0.5/api/v4").is_err());
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
+        assert!(validate_https_api_base("https://localhost./api/v4").is_err());
+        assert!(validate_https_api_base("https://sub.localhost./api/v4").is_err());
+        assert!(validate_https_api_base("https://api.local./v1").is_err());
+        assert!(validate_https_api_base("https://metadata.google.internal./").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[::ffff:127.0.0.1]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[64:ff9b::127.0.0.1]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[2002:7f00:0001::]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[fd00:ec2::254]/api/v4").is_err());
+        assert!(validate_https_api_base("https://198.18.0.1/api/v4").is_err());
+        assert!(validate_https_api_base("https://100.64.0.1/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn resolved_addr_validator_rejects_empty_and_mixed_dual_stack_blocked_ips() {
+        let public_v4: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let public_v6: SocketAddr = "[2606:2800:220:1:248:1893:25c8:1946]:443".parse().unwrap();
+        let loopback_v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:443".parse().unwrap();
+        let rfc1918: SocketAddr = "10.0.0.8:443".parse().unwrap();
+        let ula: SocketAddr = "[fd00::1]:443".parse().unwrap();
+        let link_local: SocketAddr = "169.254.169.254:443".parse().unwrap();
+
+        assert!(validate_resolved_addrs("empty.example", vec![]).is_err());
+        assert!(validate_resolved_addrs("public.example", vec![public_v4, public_v6]).is_ok());
+
+        // Dual-stack responses must be rejected if *any* record resolves to a blocked IP,
+        // even when the first record is public.
+        for blocked in [loopback_v4, loopback_v6, rfc1918, ula, link_local] {
+            let err = validate_resolved_addrs("rebind.example", vec![public_v4, blocked])
+                .expect_err("mixed public + blocked dual-stack response must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    /// A hostname alias that resolves to loopback (e.g. `ip6-localhost` -> `::1`) must be
+    /// rejected at DNS resolution time inside `forge_http_client` without opening any TCP
+    /// connection to a bound local listener.
+    #[test]
+    fn loopback_resolving_hostname_alias_is_refused_without_connecting() {
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().unwrap().port();
+
+        let direct_url = Url::parse(&format!("https://ip6-localhost:{port}/api")).unwrap();
+        let direct_result = forge_http_request(
+            Method::GET,
+            direct_url,
+            &[("Authorization", "inert-canary-token", true)],
+            None,
+        );
+        assert!(
+            direct_result.is_err(),
+            "loopback-resolving hostname alias must fail in forge_http_request"
+        );
+        assert!(
+            matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "forge_http_request must not open a TCP connection to a loopback alias"
+        );
+
+        let target_url = format!("https://ip6-localhost:{port}");
+        let prev_token = std::env::var_os("JIRA_API_TOKEN");
+        std::env::set_var("JIRA_API_TOKEN", "inert-canary-token");
+        let jira_result = trackers::fetch_jira_issues(&target_url, "project = TEST", None, 1);
+        match prev_token {
+            Some(val) => std::env::set_var("JIRA_API_TOKEN", val),
+            None => std::env::remove_var("JIRA_API_TOKEN"),
+        }
+        assert!(
+            jira_result.is_err(),
+            "fetch_jira_issues must fail for loopback-resolving hostname alias"
+        );
+        assert!(
+            matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "fetch_jira_issues must not open a TCP connection to a loopback alias"
+        );
     }
 }
