@@ -4,6 +4,8 @@ import {
   dirtyAncestorCounts,
   isUntrackedStatusCode,
   mergeListedAndStatusPaths,
+  sortFileRowsByChurn,
+  sortFileRowsByStatus,
   statusMatchesScope,
   statusLiveKey,
   statusPathKey,
@@ -13,6 +15,7 @@ import {
   uniqueRowKeys,
   type StatusLike,
 } from "./fileStatus";
+import { buildFileTree, fileTreeBuildCount, type FileRow } from "./fileTree";
 
 function status(over: Partial<StatusLike> & Pick<StatusLike, "path">): StatusLike {
   return {
@@ -106,6 +109,175 @@ describe("statusPathKey and mergeListedAndStatusPaths", () => {
       "gone.ts",
     ]);
     expect(mergeListedAndStatusPaths(["a.ts"], [])).toEqual(["a.ts"]);
+  });
+
+  it("preserves merged identity and avoids tree rebuilds when unchanged status paths include an absent path", () => {
+    const listed = ["a.ts", "src/b.ts", "src/c.ts"];
+    const firstStatuses = [
+      status({ path: "src/b.ts", additions: 1, deletions: 0 }),
+      status({ path: "deleted/gone.ts", status_code: "D ", is_staged: true }),
+    ];
+    const secondStatuses = [
+      status({ path: "src/b.ts", additions: 12, deletions: 4 }),
+      status({ path: "deleted/gone.ts", status_code: "D ", is_staged: true }),
+    ];
+
+    const key1 = statusPathKey(firstStatuses);
+    const key2 = statusPathKey(secondStatuses);
+    expect(key2).toBe(key1);
+
+    let lastListedPaths: readonly string[] | null = null;
+    const buildsBefore = fileTreeBuildCount();
+    const firstMerged = mergeListedAndStatusPaths(listed, key1.split("\n"));
+    if (firstMerged !== lastListedPaths) {
+      lastListedPaths = firstMerged;
+      buildFileTree(firstMerged);
+    }
+    const buildsAfterFirst = fileTreeBuildCount() - buildsBefore;
+    expect(buildsAfterFirst).toBe(1);
+
+    // Repeated status polls with unchanged path membership (and one path absent from `listed`)
+    // keep the exact same merged array reference and trigger zero additional tree rebuilds.
+    for (let tick = 0; tick < 5; tick += 1) {
+      const nextMerged = mergeListedAndStatusPaths(listed, key2.split("\n"));
+      expect(nextMerged).toBe(firstMerged);
+      if (nextMerged !== lastListedPaths) {
+        lastListedPaths = nextMerged;
+        buildFileTree(nextMerged);
+      }
+    }
+    expect(fileTreeBuildCount() - buildsBefore).toBe(1);
+
+    // Adding another tracked path while keeping the same absent path still preserves identity.
+    const withAnotherTracked = mergeListedAndStatusPaths(listed, ["a.ts", "deleted/gone.ts", "src/b.ts"]);
+    expect(withAnotherTracked).toBe(firstMerged);
+
+    // Deduplicating repeated absent paths does not pollute the cached listing set.
+    const dupes = mergeListedAndStatusPaths(listed, ["deleted/gone.ts", "deleted/gone.ts"]);
+    expect(dupes).toBe(firstMerged);
+    expect(dupes).toEqual(["a.ts", "src/b.ts", "src/c.ts", "deleted/gone.ts"]);
+
+    // Changing the absent path produces a new merged array reference.
+    const differentExtra = mergeListedAndStatusPaths(listed, ["deleted/other.ts"]);
+    expect(differentExtra).not.toBe(firstMerged);
+    expect(differentExtra).toEqual(["a.ts", "src/b.ts", "src/c.ts", "deleted/other.ts"]);
+  });
+});
+
+describe("partitioned file row sorts", () => {
+  function fileRow(path: string): FileRow {
+    const name = path.slice(path.lastIndexOf("/") + 1);
+    return { kind: "file", key: `f:${path}`, path, name, depth: 0 };
+  }
+
+  function baselineStatusSort(
+    rows: readonly FileRow[],
+    statusMap: ReadonlyMap<string, StatusLike>,
+  ): FileRow[] {
+    return [...rows].sort((a, b) => {
+      const sA = statusMap.get(a.path)?.status_code || "zz";
+      const sB = statusMap.get(b.path)?.status_code || "zz";
+      return sA.localeCompare(sB);
+    });
+  }
+
+  function baselineChurnSort(
+    rows: readonly FileRow[],
+    statusMap: ReadonlyMap<string, StatusLike>,
+  ): FileRow[] {
+    return [...rows].sort((a, b) => {
+      const chA = (statusMap.get(a.path)?.additions || 0) + (statusMap.get(a.path)?.deletions || 0);
+      const chB = (statusMap.get(b.path)?.additions || 0) + (statusMap.get(b.path)?.deletions || 0);
+      return chB - chA;
+    });
+  }
+
+  it("sortFileRowsByStatus matches baseline localeCompare sort across before/equal/after zz and clean rows", () => {
+    const rows = [
+      fileRow("clean-1.ts"),
+      fileRow("after-upper.ts"),
+      fileRow("unstaged-a.ts"),
+      fileRow("clean-2.ts"),
+      fileRow("untracked.ts"),
+      fileRow("equal-zz.ts"),
+      fileRow("empty-code.ts"),
+      fileRow("conflict.ts"),
+      fileRow("after-long.ts"),
+      fileRow("staged.ts"),
+      fileRow("unstaged-b.ts"),
+      fileRow("after-unicode.ts"),
+      fileRow("clean-3.ts"),
+    ];
+    const statusMap = new Map<string, StatusLike>([
+      ["after-upper.ts", status({ path: "after-upper.ts", status_code: "ZZ" })],
+      ["unstaged-a.ts", status({ path: "unstaged-a.ts", status_code: " M" })],
+      ["untracked.ts", status({ path: "untracked.ts", status_code: "??" })],
+      ["equal-zz.ts", status({ path: "equal-zz.ts", status_code: "zz" })],
+      ["empty-code.ts", status({ path: "empty-code.ts", status_code: "" })],
+      ["conflict.ts", status({ path: "conflict.ts", status_code: "UU", is_conflicted: true })],
+      ["after-long.ts", status({ path: "after-long.ts", status_code: "zzz" })],
+      ["staged.ts", status({ path: "staged.ts", status_code: "A ", is_staged: true })],
+      ["unstaged-b.ts", status({ path: "unstaged-b.ts", status_code: " M" })],
+      ["after-unicode.ts", status({ path: "after-unicode.ts", status_code: "α" })],
+    ]);
+
+    const partitioned = sortFileRowsByStatus(rows, statusMap);
+    const baseline = baselineStatusSort(rows, statusMap);
+    expect(partitioned).toEqual(baseline);
+
+    // Clean rows (and equal-to-"zz" rows) stay in their exact original relative order,
+    // after before-"zz" dirty rows and before after-"zz" rows.
+    const paths = partitioned.map((r) => r.path);
+    expect(paths.indexOf("staged.ts")).toBeLessThan(paths.indexOf("clean-1.ts"));
+    expect(paths.indexOf("clean-1.ts")).toBeLessThan(paths.indexOf("clean-2.ts"));
+    expect(paths.indexOf("clean-2.ts")).toBeLessThan(paths.indexOf("equal-zz.ts"));
+    expect(paths.indexOf("equal-zz.ts")).toBeLessThan(paths.indexOf("empty-code.ts"));
+    expect(paths.indexOf("empty-code.ts")).toBeLessThan(paths.indexOf("clean-3.ts"));
+    expect(paths.indexOf("clean-3.ts")).toBeLessThan(paths.indexOf("after-long.ts"));
+    expect(paths.indexOf("clean-3.ts")).toBeLessThan(paths.indexOf("after-unicode.ts"));
+
+    // Empty statusMap returns the input array unchanged.
+    expect(sortFileRowsByStatus(rows, new Map())).toBe(rows);
+  });
+
+  it("sortFileRowsByChurn matches baseline descending churn sort across positive, zero-churn, and clean rows", () => {
+    const rows = [
+      fileRow("clean-1.ts"),
+      fileRow("zero-dirty-1.ts"),
+      fileRow("churn-10-a.ts"),
+      fileRow("clean-2.ts"),
+      fileRow("churn-25.ts"),
+      fileRow("zero-dirty-2.ts"),
+      fileRow("churn-10-b.ts"),
+      fileRow("churn-3.ts"),
+      fileRow("clean-3.ts"),
+    ];
+    const statusMap = new Map<string, StatusLike>([
+      ["zero-dirty-1.ts", status({ path: "zero-dirty-1.ts", status_code: "??", additions: 0, deletions: 0 })],
+      ["churn-10-a.ts", status({ path: "churn-10-a.ts", additions: 6, deletions: 4 })],
+      ["churn-25.ts", status({ path: "churn-25.ts", additions: 20, deletions: 5 })],
+      ["zero-dirty-2.ts", status({ path: "zero-dirty-2.ts", status_code: "A ", additions: 0, deletions: 0 })],
+      ["churn-10-b.ts", status({ path: "churn-10-b.ts", additions: 10, deletions: 0 })],
+      ["churn-3.ts", status({ path: "churn-3.ts", additions: 0, deletions: 3 })],
+    ]);
+
+    const partitioned = sortFileRowsByChurn(rows, statusMap);
+    const baseline = baselineChurnSort(rows, statusMap);
+    expect(partitioned).toEqual(baseline);
+    expect(partitioned.map((r) => r.path)).toEqual([
+      "churn-25.ts",
+      "churn-10-a.ts",
+      "churn-10-b.ts",
+      "churn-3.ts",
+      "clean-1.ts",
+      "zero-dirty-1.ts",
+      "clean-2.ts",
+      "zero-dirty-2.ts",
+      "clean-3.ts",
+    ]);
+
+    // Empty statusMap returns the input array unchanged.
+    expect(sortFileRowsByChurn(rows, new Map())).toBe(rows);
   });
 });
 

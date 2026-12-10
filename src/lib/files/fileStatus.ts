@@ -4,7 +4,7 @@
  * centralized so the explorer pills and the live dashboard cannot drift.
  */
 
-import { ancestorsOf } from "./fileTree";
+import { ancestorsOf, type FileRow } from "./fileTree";
 import type { FileStatusScope } from "./fileQuery";
 
 import type { StatusLike } from "../repos/statusPoll";
@@ -146,6 +146,34 @@ export function dirtyAncestorCounts(statusPaths: readonly string[]): Map<string,
   return counts;
 }
 
+interface ListedMembershipCache {
+  readonly set: ReadonlySet<string>;
+  lastExtraKey: string;
+  lastMerged: readonly string[] | null;
+}
+
+/**
+ * Per-listing membership index keyed by array identity so closed repository
+ * listings are garbage-collected automatically without manual eviction.
+ * Also remembers the most recent merged array for a given sequence of absent
+ * status paths (e.g. staged deletions) so repeated status polls with unchanged
+ * path membership preserve `listedPaths` identity and skip tree rebuilds.
+ */
+const listedMembershipCache = new WeakMap<readonly string[], ListedMembershipCache>();
+
+function getListedMembershipCache(listed: readonly string[]): ListedMembershipCache {
+  let entry = listedMembershipCache.get(listed);
+  if (!entry) {
+    entry = {
+      set: new Set(listed),
+      lastExtraKey: "",
+      lastMerged: null,
+    };
+    listedMembershipCache.set(listed, entry);
+  }
+  return entry;
+}
+
 export function mergeListedAndStatusPaths(
   listed: readonly string[],
   statusPaths: readonly string[],
@@ -154,15 +182,129 @@ export function mergeListedAndStatusPaths(
   // only when this array's identity changes, so a copy here would rebuild it
   // on every publish.
   if (statusPaths.length === 0) return listed;
-  const seen = new Set(listed);
-  const extra: string[] = [];
+  const cache = getListedMembershipCache(listed);
+  const listedSet = cache.set;
+  let extra: string[] | null = null;
+  let extraSeen: Set<string> | null = null;
   for (const path of statusPaths) {
-    if (seen.has(path)) continue;
-    seen.add(path);
-    extra.push(path);
+    if (listedSet.has(path)) continue;
+    if (extra === null) {
+      extra = [path];
+    } else {
+      if (extraSeen === null) {
+        if (extra[0] === path) continue;
+        extraSeen = new Set(extra);
+      } else if (extraSeen.has(path)) {
+        continue;
+      }
+      extraSeen.add(path);
+      extra.push(path);
+    }
   }
-  if (extra.length === 0) return listed;
-  return listed.concat(extra);
+  if (extra === null) return listed;
+  // NUL cannot appear in git paths, so joining extra paths with NUL is
+  // collision-free and avoids re-concatenating a 100k listing when the same
+  // absent paths (such as staged deletions) persist across status polls.
+  const extraKey = extra.length === 1 ? extra[0] : extra.join("\0");
+  if (cache.lastMerged !== null && cache.lastExtraKey === extraKey) {
+    return cache.lastMerged;
+  }
+  const merged = listed.concat(extra);
+  cache.lastExtraKey = extraKey;
+  cache.lastMerged = merged;
+  return merged;
+}
+
+const CLEAN_STATUS_SENTINEL = "zz";
+
+/**
+ * Partitioned O(N + K log K) status sort for flat file rows.
+ * Clean rows (absent from `statusMap` or empty `status_code`) use `"zz"` as
+ * their sentinel key, so only dirty rows whose code sorts strictly before or
+ * after `"zz"` need sorting; rows comparing equal to `"zz"` keep their exact
+ * original relative order, matching a full stable `localeCompare` sort on all
+ * inputs.
+ */
+export function sortFileRowsByStatus(
+  fileRows: readonly FileRow[],
+  statusMap: ReadonlyMap<string, Pick<StatusLike, "status_code">>,
+): readonly FileRow[] {
+  if (statusMap.size === 0 || fileRows.length <= 1) return fileRows;
+  const before: Array<{ row: FileRow; code: string }> = [];
+  const after: Array<{ row: FileRow; code: string }> = [];
+  const clean: FileRow[] = [];
+
+  for (let i = 0; i < fileRows.length; i += 1) {
+    const row = fileRows[i];
+    const code = statusMap.get(row.path)?.status_code;
+    if (!code) {
+      clean.push(row);
+      continue;
+    }
+    const cmp = code.localeCompare(CLEAN_STATUS_SENTINEL);
+    if (cmp < 0) {
+      before.push({ row, code });
+    } else if (cmp > 0) {
+      after.push({ row, code });
+    } else {
+      clean.push(row);
+    }
+  }
+
+  if (before.length === 0 && after.length === 0) return fileRows;
+  if (before.length > 1) before.sort((a, b) => a.code.localeCompare(b.code));
+  if (after.length > 1) after.sort((a, b) => a.code.localeCompare(b.code));
+
+  const result = new Array<FileRow>(fileRows.length);
+  let out = 0;
+  for (let i = 0; i < before.length; i += 1) result[out++] = before[i].row;
+  for (let i = 0; i < clean.length; i += 1) result[out++] = clean[i];
+  for (let i = 0; i < after.length; i += 1) result[out++] = after[i].row;
+  return result;
+}
+
+/**
+ * Partitioned O(N + K log K) churn sort for flat file rows.
+ * Places rows with positive `additions + deletions` ahead of zero-churn rows
+ * in descending order while preserving the exact relative order of zero-churn
+ * rows, matching a full stable descending churn sort on all inputs.
+ */
+export function sortFileRowsByChurn(
+  fileRows: readonly FileRow[],
+  statusMap: ReadonlyMap<string, Pick<StatusLike, "additions" | "deletions">>,
+): readonly FileRow[] {
+  if (statusMap.size === 0 || fileRows.length <= 1) return fileRows;
+  const positive: Array<{ row: FileRow; churn: number }> = [];
+  const zero: FileRow[] = [];
+  const negative: Array<{ row: FileRow; churn: number }> = [];
+
+  for (let i = 0; i < fileRows.length; i += 1) {
+    const row = fileRows[i];
+    const status = statusMap.get(row.path);
+    if (!status) {
+      zero.push(row);
+      continue;
+    }
+    const churn = (status.additions || 0) + (status.deletions || 0);
+    if (churn > 0) {
+      positive.push({ row, churn });
+    } else if (churn < 0) {
+      negative.push({ row, churn });
+    } else {
+      zero.push(row);
+    }
+  }
+
+  if (positive.length === 0 && negative.length === 0) return fileRows;
+  if (positive.length > 1) positive.sort((a, b) => b.churn - a.churn);
+  if (negative.length > 1) negative.sort((a, b) => b.churn - a.churn);
+
+  const result = new Array<FileRow>(fileRows.length);
+  let out = 0;
+  for (let i = 0; i < positive.length; i += 1) result[out++] = positive[i].row;
+  for (let i = 0; i < zero.length; i += 1) result[out++] = zero[i];
+  for (let i = 0; i < negative.length; i += 1) result[out++] = negative[i].row;
+  return result;
 }
 
 /**
