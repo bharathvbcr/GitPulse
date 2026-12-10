@@ -70,11 +70,42 @@ struct Stamp {
     inode: u64,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ShapeStamp {
+    stamp: Stamp,
+    #[cfg(unix)]
+    dev: u64,
+    hash_len: usize,
+}
+
 type Cache = Mutex<HashMap<PathBuf, (Stamp, Result<IndexShape, String>)>>;
+type ShapeSupportedCache = Mutex<HashMap<PathBuf, (ShapeStamp, bool)>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE.get_or_init(Default::default)
+}
+
+fn shape_supported_cache() -> &'static ShapeSupportedCache {
+    static CACHE: OnceLock<ShapeSupportedCache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+static SHAPE_SUPPORTED_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn shape_supported_walks_for_test() -> u64 {
+    SHAPE_SUPPORTED_WALKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn shape_stamp_of(meta: &std::fs::Metadata, hash_len: usize) -> ShapeStamp {
+    ShapeStamp {
+        stamp: stamp_of(meta),
+        #[cfg(unix)]
+        dev: std::os::unix::fs::MetadataExt::dev(meta),
+        hash_len,
+    }
 }
 
 #[cfg(unix)]
@@ -492,8 +523,17 @@ pub(crate) fn repo_hash_len(common_dir: &Path) -> Option<usize> {
 
 /// Lightweight check that `git_dir/index` has no split (`link`), sparse
 /// (`sdir` / `CE_SKIP_WORKTREE`), gitlink, non-UTF8, or corrupt layout without
-/// allocating tracked path strings.
+/// allocating tracked path strings. Stamp-cached by path, size, mtime, inode,
+/// device, and object-id width so unwatched calls avoid redundant index walks.
 pub(crate) fn index_shape_supported(git_dir: &Path, common_dir: &Path) -> bool {
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos());
+    index_shape_supported_at(git_dir, common_dir, now_ns)
+}
+
+fn index_shape_supported_at(git_dir: &Path, common_dir: &Path, now_ns: Option<u128>) -> bool {
     let Some(hash_len) = repo_hash_len(common_dir) else {
         return false;
     };
@@ -505,6 +545,21 @@ pub(crate) fn index_shape_supported(git_dir: &Path, common_dir: &Path) -> bool {
     };
     if meta.len() > MAX_INDEX_BYTES {
         return false;
+    }
+    let stamp = shape_stamp_of(&meta, hash_len);
+    // Same 3-second racy-git guard as `walk()`: a file written in the last few
+    // seconds may be rewritten within the same timestamp tick.
+    let young = now_ns.is_none_or(|now| now.saturating_sub(stamp.stamp.mtime_ns) < 3_000_000_000);
+    if !young {
+        if let Some((seen, supported)) = shape_supported_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&index_path)
+        {
+            if *seen == stamp {
+                return *supported;
+            }
+        }
     }
     let mut head = [0u8; INDEX_HEADER_LEN];
     if file.read_exact(&mut head).is_err() {
@@ -519,6 +574,8 @@ pub(crate) fn index_shape_supported(git_dir: &Path, common_dir: &Path) -> bool {
     if file.rewind().is_err() {
         return false;
     }
+    #[cfg(test)]
+    SHAPE_SUPPORTED_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let walked = walk_entries(file, meta.len(), header, hash_len, |mode, raw| {
         if (mode & GITLINK_MODE_MASK) == GITLINK_MODE {
             return Err("submodule gitlink requires git".to_string());
@@ -528,7 +585,15 @@ pub(crate) fn index_shape_supported(git_dir: &Path, common_dir: &Path) -> bool {
         }
         Ok(())
     });
-    matches!(walked, Ok(shape) if !shape.split && !shape.sparse)
+    let supported = matches!(walked, Ok(shape) if !shape.split && !shape.sparse);
+    let mut cache = shape_supported_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= CACHE_CAPACITY {
+        cache.clear();
+    }
+    cache.insert(index_path, (stamp, supported));
+    supported
 }
 
 /// Reads unique tracked UTF-8 paths from `git_dir/index` when config and index
@@ -1118,5 +1183,57 @@ mod tests {
             panic!("conflict stages for 1 unique file must fit under max_unique=1");
         };
         assert_eq!(paths, vec!["conflict.txt"]);
+    }
+
+    #[test]
+    fn index_shape_supported_uses_stamp_cache_and_invalidates_on_change() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-b", "main"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        fs::write(root.join("a.txt"), "hello\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+
+        let git_dir = root.join(".git");
+        let meta = fs::metadata(git_dir.join("index")).unwrap();
+        let mtime_ns = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        // Simulate a steady-state index older than the 3-second racy-git guard.
+        let warm_now = Some(mtime_ns + 10_000_000_000);
+
+        let before = shape_supported_walks_for_test();
+        assert!(index_shape_supported_at(&git_dir, &git_dir, warm_now));
+        let after_first = shape_supported_walks_for_test();
+        assert_eq!(after_first, before + 1, "first call walks the index");
+
+        assert!(index_shape_supported_at(&git_dir, &git_dir, warm_now));
+        assert_eq!(
+            shape_supported_walks_for_test(),
+            after_first,
+            "second call with identical stamp must hit cache without walking"
+        );
+
+        // Mutating the index changes its stamp and forces a fresh walk.
+        fs::write(root.join("b.txt"), "world\n").unwrap();
+        run_git(root, &["add", "b.txt"]);
+        let meta2 = fs::metadata(git_dir.join("index")).unwrap();
+        let mtime2_ns = meta2
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let warm_now2 = Some(mtime2_ns + 10_000_000_000);
+        assert!(index_shape_supported_at(&git_dir, &git_dir, warm_now2));
+        assert_eq!(
+            shape_supported_walks_for_test(),
+            after_first + 1,
+            "modified index must miss cache and re-walk"
+        );
     }
 }
