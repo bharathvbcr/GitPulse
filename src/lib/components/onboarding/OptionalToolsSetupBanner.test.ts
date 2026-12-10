@@ -8,12 +8,14 @@ function toolStatus(tool: "devmap" | "manvi", installed: boolean): ToolStatus {
   return {
     tool,
     installed,
-    binary: installed ? `/usr/local/bin/${tool}` : null,
-    lookup: installed ? "path" : null,
+    path: installed ? `/usr/local/bin/${tool}` : null,
+    lookup: installed ? "path_search" : "missing",
     version: installed ? "0.1.0" : null,
-    compatible: installed,
-    min_version: "0.1.0",
     reason: null,
+    source_checkout: null,
+    install_ready: !installed,
+    install_block: null,
+    install_command: `cargo install ${tool}`,
   };
 }
 

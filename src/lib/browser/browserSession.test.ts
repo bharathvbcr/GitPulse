@@ -464,7 +464,7 @@ describe("snapshot drift detection and debounced auto-refresh", () => {
     vi.useFakeTimers();
     let nowMs = 10_000;
     const pendingChanges: boolean[] = [];
-    let resolveRefresh: (() => void) | null = null;
+    let resolveRefresh = null as (() => void) | null;
     const onRefresh = vi.fn(
       () =>
         new Promise<void>((resolve) => {
