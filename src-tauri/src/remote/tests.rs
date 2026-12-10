@@ -1891,3 +1891,37 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn relay_and_keychain_defaults_match_waylode_with_legacy_fallbacks() {
+    use super::config::{
+        evaluate_relay_gate, RemoteControlConfig, Tier, DEFAULT_CLOUD_RELAY_URL,
+        DEFAULT_KEYCHAIN_ACCESS_GROUP, LEGACY_CLOUD_RELAY_URL, LEGACY_KEYCHAIN_ACCESS_GROUP,
+    };
+
+    assert_eq!(DEFAULT_CLOUD_RELAY_URL, "wss://relay.waylode.dev");
+    assert_eq!(LEGACY_CLOUD_RELAY_URL, "wss://relay.gitpulse.dev");
+    assert_eq!(DEFAULT_KEYCHAIN_ACCESS_GROUP, "dev.vbcr.waylode.shared");
+    assert_eq!(LEGACY_KEYCHAIN_ACCESS_GROUP, "com.gitpulse.desktop.shared");
+
+    // Default Pro config resolves to wss://relay.waylode.dev and dev.vbcr.waylode.shared.
+    let default_cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        ..Default::default()
+    };
+    let eff = evaluate_relay_gate(&default_cfg, None, 1_700_000_000).unwrap();
+    assert_eq!(eff.relay_url, "wss://relay.waylode.dev");
+    assert_eq!(eff.keychain_access_group, "dev.vbcr.waylode.shared");
+
+    // Legacy wss://relay.gitpulse.dev remains accepted as fallback on Pro tier.
+    let legacy_cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        relay_url: Some(LEGACY_CLOUD_RELAY_URL.to_string()),
+        ..Default::default()
+    };
+    let eff_legacy = evaluate_relay_gate(&legacy_cfg, None, 1_700_000_000)
+        .expect("legacy wss://relay.gitpulse.dev must remain accepted as fallback");
+    assert_eq!(eff_legacy.relay_url, "wss://relay.gitpulse.dev");
+}
