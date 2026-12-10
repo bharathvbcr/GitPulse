@@ -685,7 +685,7 @@
       };
       const checked = resolveTranscriptAnswer(hostedClaude, sourceSessionId, "claude", answer);
       if (!checked.offer) {
-        toastStore.warning(checked.note ?? "Forked worktree, but the source Claude transcript could not be verified.");
+        toastStore.warning(checked.note ?? "Forked worktree, but the source Claude transcript couldn't be verified.");
         return;
       }
       repoStore.setTerminalOpen(true);

@@ -215,7 +215,7 @@
   async function openInSplit(key: string | null = null) {
     const id = await maviStore.split(key);
     if (id === null) {
-      toastStore.info(`Close a pane first: Mavi shows at most ${MAX_MAVI_PANES} conversations side by side.`);
+      toastStore.info(`Close a pane first: Agents shows at most ${MAX_MAVI_PANES} conversations side by side.`);
       return;
     }
     focusPath = null;
@@ -341,7 +341,7 @@
 
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
     {#if initError}
-      <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
+      <p class="gp-notice gp-notice-error text-meta" role="alert">Agents couldn't reach its host: {initError}</p>
     {/if}
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}

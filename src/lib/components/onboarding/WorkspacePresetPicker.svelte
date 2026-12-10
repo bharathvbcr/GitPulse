@@ -11,7 +11,7 @@
     // What is turned off is Rust's to store; when it is refused the preset is
     // not applied half way.
     if (!(await featureStore.save(preset.disabledFeatures))) {
-      error = $featureStore.error ?? "Feature settings could not be saved.";
+      error = $featureStore.error ?? "Feature settings couldn't be saved.";
       return;
     }
     interfaceStore.applySettingsPatch(preset.prefsPatch);

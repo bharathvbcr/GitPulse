@@ -1020,7 +1020,7 @@
                 onclick={() => onAskMavi(buildMaviDiagnosticPrompt(entry, analysis))}
               >
                 <MessagesSquare size={10} aria-hidden="true" />
-                <span>Ask Mavi</span>
+                <span>Ask Agents</span>
               </button>
             {/if}
 

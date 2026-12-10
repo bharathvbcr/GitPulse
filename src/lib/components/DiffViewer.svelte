@@ -1231,7 +1231,7 @@
       if (res.sent) {
         toastStore.success(
           target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
+            ? `Opened Agents composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
             : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
         );
       }
@@ -3166,7 +3166,7 @@
             data-testid="diff-send-review-comments-mavi"
             onclick={() => void sendReviewComments("mavi")}
           >
-            Send to Mavi
+            Send to Agents
           </button>
           <button
             type="button"

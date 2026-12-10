@@ -200,9 +200,9 @@
       title: "Continue in a terminal",
       message:
         `Moves this conversation to a Claude Code tab in the terminal dock, in ${targetLabel(record.target)}. ` +
-        "Mavi's agent for it ends first; the terminal resumes the same conversation with the same permission mode" +
+        "The agent for this thread ends first; the terminal resumes the same conversation with the same permission mode" +
         (bypass ? " (Bypass: the tab will ask you to acknowledge it again)." : ".") +
-        " You can bring it back to Mavi once the terminal session ends.",
+        " You can bring it back to Agents once the terminal session ends.",
       confirmLabel: "Move to terminal",
     });
     if (!ok) return;
@@ -235,7 +235,7 @@
   async function showTerminalTab() {
     const holder = record?.conversationId ? terminalHolding(record.conversationId) : null;
     if (holder) await focusTerminalSession(holder);
-    else toastStore.info("No terminal tab is running this conversation now; bring it back to Mavi to continue.");
+    else toastStore.info("No terminal tab is running this conversation now; bring it back to Agents to continue.");
   }
 
   async function shellHere() {
@@ -654,7 +654,7 @@
           {/if}
         </div>
       {:else}
-        <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
+        <div class="flex-1 text-xs font-medium text-textPrimary">Agents</div>
       {/if}
       <div class="flex items-center gap-1.5 shrink-0">
         {#if focused && !changesOpen && record && !showNew}
@@ -834,7 +834,7 @@
                   <Checkbox label="Bypass: run everything without asking" checked={resumeAck} onchange={(next) => (resumeAck = next)} />
                 {/if}
                 <button class="gp-btn" data-variant="primary" disabled={moving || (record.mode === "bypass" && !resumeAck)} onclick={bringBack}>
-                  <ArrowRightLeft size={12} aria-hidden="true" /> Bring back to Mavi
+                  <ArrowRightLeft size={12} aria-hidden="true" /> Bring back to Agents
                 </button>
                 {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
               </div>

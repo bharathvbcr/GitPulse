@@ -79,7 +79,7 @@ const SLASH_COMMANDS: readonly SlashCommandItem[] = [
     id: "customize",
     command: "/customize",
     label: "Customize layout",
-    description: "Open Mavi layout and behavior settings",
+    description: "Open Agents layout and behavior settings",
     kind: "action",
   },
   {

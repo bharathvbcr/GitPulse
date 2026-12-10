@@ -14,7 +14,7 @@
     "terminal.dock": "Toggle Dock",
     "shortcuts.open": "Keyboard shortcuts",
     "settings.open": "Settings",
-    "mavi.next_waiting": "Next waiting Mavi",
+    "mavi.next_waiting": "Next waiting agent",
     "worktree.next_review": "Next worktree review",
     "diff.stage_line": "Stage diff line",
     "code.goto_definition": "Go to definition",

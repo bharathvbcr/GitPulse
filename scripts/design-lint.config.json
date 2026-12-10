@@ -40,6 +40,18 @@
       "file": "src/lib/components/HarnessBadge.svelte",
       "term": "<select>",
       "reason": "An invisible native <select> (opacity 0, inset 0) sits over a gp-select face that draws the chosen model with its own icon. The native element keeps keyboard, screen-reader role and the platform popup; the painting is the gp-select span beside it."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/GlobalCleaner.svelte",
+      "term": "could not",
+      "reason": "Backend wire prefix, not interface copy: COULD_NOT_CHECK matches the exact Rust cleaner reason string ('could not be checked:') to count unchecked folders."
+    },
+    {
+      "rule": 14,
+      "file": "src/lib/components/mavi/MaviChildTabs.svelte",
+      "term": "snake_case identifier",
+      "reason": "Agent prompt, not interface copy: the prompt instructs the coding agent to invoke the exact MCP tool name (waylode_terminal_read)."
     }
   ],
   "deferred": []

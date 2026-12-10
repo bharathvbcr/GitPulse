@@ -280,7 +280,7 @@
       if (action.repoPath) {
         const repoName = displayName(action.repoPath);
         return options.canSplit
-          ? `${verb} ${action.path} in ${repoName}${at} beside terminal (${chord} to open repo)`
+          ? `${verb} ${action.path} in ${repoName}${at} beside terminal (${chord} to open repository)`
           : `${verb} ${action.path} in ${repoName}${at}`;
       }
       return options.canSplit
@@ -2411,7 +2411,7 @@
     try {
       await openTaskForRun(linkedRunId);
     } catch (cause) {
-      toastStore.error(`This attempt's task couldn't be opened: ${describeError(cause, "terminal")}`);
+      toastStore.error(`This run's task couldn't be opened: ${describeError(cause, "terminal")}`);
     }
   }
 
