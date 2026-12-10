@@ -5,7 +5,6 @@
 
 import { writable, derived, get } from "svelte/store";
 import { invoke } from "../ipc/invoke";
-import { cancelCodeintelQuery, newCodeintelCancelToken, previewDevmapEdits } from "./client";
 import {
   CODEINTEL_FANOUT_CAP,
   capFanout,
@@ -50,11 +49,20 @@ const generation = beginGeneration();
  * stops it before its next file.
  */
 let inflightCancelToken: string | null = null;
+let cancelInflight: ((token: string) => Promise<void>) | null = null;
 
 function abandonInflightPreview(): void {
   const token = inflightCancelToken;
   inflightCancelToken = null;
-  if (token) void Promise.resolve(cancelCodeintelQuery(token)).catch(() => {});
+  if (token) {
+    if (cancelInflight) {
+      void cancelInflight(token).catch(() => {});
+    } else {
+      void import("./client")
+        .then(({ cancelCodeintelQuery }) => cancelCodeintelQuery(token))
+        .catch(() => {});
+    }
+  }
 }
 
 function pathsKey(paths: string[]): string {
@@ -184,6 +192,9 @@ export const previewStore = {
       let outcome: DevmapPreviewOutcome | null = null;
       let fromPreview: DevmapPreviewFileResult[] = [];
       if (pairs.length > 0) {
+        const { cancelCodeintelQuery, newCodeintelCancelToken, previewDevmapEdits } = await import("./client");
+        cancelInflight = cancelCodeintelQuery;
+        if (!generation.isCurrent(token)) return;
         const cancelToken = newCodeintelCancelToken();
         inflightCancelToken = cancelToken;
         try {

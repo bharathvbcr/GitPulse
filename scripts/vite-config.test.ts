@@ -3,8 +3,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  MAX_PRODUCTION_CHUNK_BYTES,
+  MAX_STARTUP_PRELOAD_JS_BYTES,
+  gitpulseBundleBudget,
   gitpulseManualChunk,
   gitpulseTauriFullReload,
+  startupPreloadJsPaths,
   tauriHotUpdateDecision,
 } from "../vite.config.ts";
 import vitestConfig from "../vitest.config.ts";
@@ -66,6 +70,98 @@ describe("tauriHotUpdateDecision", () => {
       reloadClient: false,
       modules: [],
     });
+  });
+});
+
+describe("gitpulseBundleBudget", () => {
+  type BundleEntry =
+    | { type: "chunk"; fileName: string; code: string }
+    | { type: "asset"; fileName: string; source: string | Uint8Array };
+
+  function runBudget(
+    bundle: Record<string, BundleEntry>,
+    limits?: { maxChunkBytes?: number; maxStartupPreloadJsBytes?: number },
+  ): string[] {
+    const plugin = gitpulseBundleBudget(limits);
+    const errors: string[] = [];
+    const hook = plugin.generateBundle as {
+      order: string;
+      handler: (this: { error: (msg: string) => void }, opts: unknown, bundle: Record<string, BundleEntry>) => void;
+    };
+    hook.handler.call({ error: (msg) => errors.push(msg) }, {}, bundle);
+    return errors;
+  }
+
+  it("enforces post-hook ordering so final Vite-transformed chunks and index.html are measured", () => {
+    const plugin = gitpulseBundleBudget();
+    expect(plugin.name).toBe("gitpulse-bundle-budget");
+    expect(plugin.apply).toBe("build");
+    expect(plugin.enforce).toBe("post");
+    expect(plugin.generateBundle).toMatchObject({ order: "post" });
+    expect(MAX_PRODUCTION_CHUNK_BYTES).toBe(640_000);
+    expect(MAX_STARTUP_PRELOAD_JS_BYTES).toBeLessThan(1_533_370);
+  });
+
+  it("parses startup JS paths from emitted index.html script and preload tags", () => {
+    const html = [
+      '<!doctype html><html><head>',
+      '<script type="module" crossorigin src="/assets/main-abc.js"></script>',
+      '<link rel="modulepreload" crossorigin href="/assets/shared-1.js">',
+      '<link href="./assets/shared-2.mjs?v=1" rel="preload" as="script">',
+      '<link rel="modulepreload" href="/assets/shared-1.js">',
+      '<link rel="stylesheet" href="/assets/main-abc.css">',
+      '<script src="https://example.com/external.js"></script>',
+      '</head></html>',
+    ].join("\n");
+    expect(startupPreloadJsPaths(html)).toEqual([
+      "assets/main-abc.js",
+      "assets/shared-1.js",
+      "assets/shared-2.mjs",
+    ]);
+  });
+
+  it("fails when a single production chunk exceeds the per-chunk budget", () => {
+    const errors = runBudget(
+      {
+        "assets/main.js": { type: "chunk", fileName: "assets/main.js", code: "x".repeat(200) },
+      },
+      { maxChunkBytes: 100, maxStartupPreloadJsBytes: 1000 },
+    );
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("assets/main.js");
+    expect(errors[0]).toContain("200 bytes");
+  });
+
+  it("fails when total startup-preloaded JS exceeds the index.html budget even if every chunk is under the per-chunk cap", () => {
+    const html = [
+      '<script type="module" src="/assets/main.js"></script>',
+      '<link rel="modulepreload" href="/assets/shared.js">',
+    ].join("");
+    const errors = runBudget(
+      {
+        "index.html": { type: "asset", fileName: "index.html", source: html },
+        "assets/main.js": { type: "chunk", fileName: "assets/main.js", code: "a".repeat(80) },
+        "assets/shared.js": { type: "chunk", fileName: "assets/shared.js", code: "b".repeat(80) },
+        "assets/lazy.js": { type: "chunk", fileName: "assets/lazy.js", code: "c".repeat(90) },
+      },
+      { maxChunkBytes: 100, maxStartupPreloadJsBytes: 150 },
+    );
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("160 bytes across 2 files");
+    expect(errors[0]).toContain("150 bytes");
+  });
+
+  it("passes when chunks and startup-preloaded JS stay within both limits (ignoring unpreloaded lazy chunks)", () => {
+    const html = '<script type="module" src="/assets/main.js"></script>';
+    const errors = runBudget(
+      {
+        "index.html": { type: "asset", fileName: "index.html", source: html },
+        "assets/main.js": { type: "chunk", fileName: "assets/main.js", code: "a".repeat(80) },
+        "assets/lazy.js": { type: "chunk", fileName: "assets/lazy.js", code: "c".repeat(90) },
+      },
+      { maxChunkBytes: 100, maxStartupPreloadJsBytes: 150 },
+    );
+    expect(errors).toEqual([]);
   });
 });
 

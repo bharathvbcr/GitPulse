@@ -140,7 +140,7 @@ vi.mock("../workbench/client", () => ({
   },
 }));
 
-async function flushAsync(turns = 5): Promise<void> {
+async function flushAsync(turns = 20): Promise<void> {
   for (let i = 0; i < turns; i += 1) {
     await Promise.resolve();
   }

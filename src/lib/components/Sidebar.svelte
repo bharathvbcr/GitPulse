@@ -53,11 +53,11 @@
   import { displayName } from "../repos/paths";
   import { repoScope } from "../repos/repoScope.svelte";
   import BranchList from "./BranchList.svelte";
-  import CommitComposer from "./CommitComposer.svelte";
-  import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import WorktreesPanel from "./WorktreesPanel.svelte";
   import TrustExtensionBanner from "./TrustExtensionBanner.svelte";
-  import LanguageLogo from "./LanguageLogo.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import LazyLanguageLogo from "./LazyLanguageLogo.svelte";
+  import { loadAgentCommitMenu, loadCommitComposer } from "./lazyLoaders";
   import VirtualList from "./VirtualList.svelte";
   import LazyView from "./LazyView.svelte";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
@@ -641,7 +641,7 @@
                   </span>
                 {/if}
               </button>
-              <AgentCommitMenu compact={true} align="right" />
+              <LazyMount load={loadAgentCommitMenu} props={{ compact: true, align: "right" }} />
             </div>
           {/if}
           <div
@@ -798,7 +798,7 @@
                     {@const parts = formatPathParts(f.path)}
                     <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
                       <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
-                        <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
+                        <LazyLanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button
                           type="button"
                           draggable="true"
@@ -886,7 +886,7 @@
                     {@const parts = formatPathParts(f.path)}
                     <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
                       <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
-                        <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
+                        <LazyLanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button
                           type="button"
                           draggable="true"
@@ -926,7 +926,7 @@
     <ScrollCue target={bodyScroller} axis="y" endLabel={sectionBelow?.label} onEnd={sectionBelow ? revealSectionBelow : undefined} />
     </div>
 
-    <CommitComposer />
+    <LazyMount load={loadCommitComposer} name="commit composer" />
     </div>
 
     {#if $repoStore.currentPath}
@@ -1025,7 +1025,7 @@
           {dirtyCount}
         </button>
         {#if dirtyCount > 0}
-          <AgentCommitMenu compact={true} iconOnly={true} align="left" />
+          <LazyMount load={loadAgentCommitMenu} props={{ compact: true, iconOnly: true, align: "left" }} />
         {/if}
         <button
           type="button"

@@ -57,7 +57,7 @@
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { trustExtended } from "../repos/trustExtension";
-  import { listAllLiveRuns, type TaskRun } from "../workbench/client";
+  import type { TaskRun } from "../workbench/client";
   import { liveRunIn } from "../workbench/liveRun";
   import { squashesByDefault } from "../workbench/attemptBranch";
   import { MERGE_MODES } from "../branches/mergeSelection";
@@ -359,6 +359,7 @@
       return;
     }
     try {
+      const { listAllLiveRuns } = await import("../workbench/client");
       const { runs } = await listAllLiveRuns();
       if (!guard.isLive()) return;
       liveRuns = runs;

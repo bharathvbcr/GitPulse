@@ -19,12 +19,10 @@
   import HookRunNotice from "./HookRunNotice.svelte";
   import IdentityPrompt from "./IdentityPrompt.svelte";
   import { ipcErrorKind, type IpcErrorKind } from "../ipc/invoke";
-  import MarkdownBody from "./MarkdownBody.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { repoScope } from "../repos/repoScope.svelte";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { previewStore, previewSummary } from "../codeintel/previewStore";
-  import { getImpactLayeredMany, cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
   import {
     composeLayeredImpacts,
     emptyComposedBlast,
@@ -32,7 +30,7 @@
   } from "../codeintel/blastCompose";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import LazyMount from "./LazyMount.svelte";
-  import { loadBlastRadiusPanel } from "./lazyLoaders";
+  import { loadBlastRadiusPanel, loadMarkdownBody } from "./lazyLoaders";
   import { tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   // The rail already derives its per-file verdict from these; the composer
   // used to re-render the raw report beside it, which is how the two came to
@@ -127,24 +125,30 @@
         return;
       }
       const guard = createAsyncGuard();
-      const cancelToken = newCodeintelCancelToken();
+      let cancelToken: string | null = null;
+      let cancelQuery: ((token: string) => Promise<void>) | null = null;
       blastGuard = {
         isLive: () => guard.isLive(),
         cancel: () => {
           guard.cancel();
-          void cancelCodeintelQuery(cancelToken);
+          if (cancelToken && cancelQuery) void cancelQuery(cancelToken);
         },
       };
       blastLoading = true;
       const { kept, omitted } = capFanout(paths);
-      void getImpactLayeredMany(repo, kept, 800, cancelToken)
-        .then((results) => {
+      void import("../codeintel/client")
+        .then(({ getImpactLayeredMany, cancelCodeintelQuery, newCodeintelCancelToken }) => {
           if (!guard.isLive()) return;
-          blast = composeLayeredImpacts(
-            [...results, ...omitted.map(omittedLayeredImpact)],
-            paths,
-          );
-          blastLoading = false;
+          cancelToken = newCodeintelCancelToken();
+          cancelQuery = cancelCodeintelQuery;
+          return getImpactLayeredMany(repo, kept, 800, cancelToken).then((results) => {
+            if (!guard.isLive()) return;
+            blast = composeLayeredImpacts(
+              [...results, ...omitted.map(omittedLayeredImpact)],
+              paths,
+            );
+            blastLoading = false;
+          });
         })
         .catch(() => {
           if (!guard.isLive()) return;
@@ -531,9 +535,12 @@
         {/if}
         <span>{verdictLabel(lastVerdict)}</span>
       </div>
-      <MarkdownBody
-        source={verdictDetail(lastVerdict)}
-        class="text-micro text-textMuted pl-4"
+      <LazyMount
+        load={loadMarkdownBody}
+        props={{
+          source: verdictDetail(lastVerdict),
+          class: "text-micro text-textMuted pl-4",
+        }}
       />
     </div>
   {/if}

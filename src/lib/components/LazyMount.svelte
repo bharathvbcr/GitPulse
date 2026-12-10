@@ -61,11 +61,24 @@
     name: string;
     /** Spread onto the component once it resolves. */
     props?: Record<string, unknown>;
+    /** Optional callback receiving the mounted component instance (and undefined on unmount). */
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    onInstance?: (instance: any) => void;
   }
 
-  let { load, name, props = {} }: Props = $props();
+  let { load, name, props = {}, onInstance }: Props = $props();
 
   let view = $derived(resolved.get(load));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let mountedRef = $state<any>(undefined);
+
+  $effect(() => {
+    if (!onInstance) return;
+    onInstance(mountedRef);
+    return () => {
+      onInstance(undefined);
+    };
+  });
 
   $effect(() => {
     const loader = load;
@@ -94,5 +107,5 @@
 
 {#if view}
   {@const Mounted = view}
-  <Mounted {...props} />
+  <Mounted bind:this={mountedRef} {...props} />
 {/if}

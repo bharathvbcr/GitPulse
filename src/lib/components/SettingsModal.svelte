@@ -4,6 +4,16 @@
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
   import LazyMount from "./LazyMount.svelte";
+  import {
+    loadAgentModelSettings,
+    loadAppearanceSettings,
+    loadAwakeSettings,
+    loadIsolationSettingsSection,
+    loadKeybindingsSettings,
+    loadManviStewardSettings,
+    loadPermissionsSettings,
+    loadSessionAlertSettings,
+  } from "./lazyLoaders";
   import { REGISTERED_VIEWS } from "../views/viewRegistry";
   import type { GlobalSurfaceName } from "../features/catalog";
   import {
@@ -110,14 +120,11 @@
   } from "../ui/codeDisplay";
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
-  import AppearanceSettings from "./AppearanceSettings.svelte";
   import FeatureSettings from "./FeatureSettings.svelte";
-  import PermissionsSettings from "./PermissionsSettings.svelte";
   import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
   import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
   import ManviConnection from "./ManviConnection.svelte";
   import LocalModelServers from "./LocalModelServers.svelte";
-  import ManviStewardSettings from "./ManviStewardSettings.svelte";
   import { harnessStore } from "../stores/harnessStore";
   import {
     MANVI_FOCUS_TARGETS,
@@ -129,9 +136,7 @@
   import DevcouncilSuitePanel from "./DevcouncilSuitePanel.svelte";
   import AgentIntegrationPanel from "./AgentIntegrationPanel.svelte";
   import AgentConnectPanel from "./AgentConnectPanel.svelte";
-  import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
-  import IsolationSettingsSection from "./IsolationSettingsSection.svelte";
   import LappiSettings from "./LappiSettings.svelte";
   import HostLoadSetting from "./HostLoadSetting.svelte";
   import IdleMemorySetting from "./IdleMemorySetting.svelte";
@@ -150,10 +155,8 @@
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
-  import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import HygieneDefaultsPanel from "./HygieneDefaultsPanel.svelte";
-  import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
 
@@ -163,7 +166,6 @@
   $effect(() => {
     if (workspaceImporterOpen) workspaceImporterMounted = true;
   });
-  import AwakeSettings from "./AwakeSettings.svelte";
 
   let {
     isOpen = false,
@@ -195,7 +197,9 @@
   const COMPRESSOR_INPUT = "compressor_segments" as const;
   const CLI_NAMES = { codeMap: "devmap", policy: "manvi" } as const;
 
-  let activeSection = $state<SettingsSectionId>("appearance");
+  let activeSection = $state<SettingsSectionId>(
+    untrack(() => (requestedSection && isSettingsSectionId(requestedSection) ? requestedSection : "appearance")),
+  );
 
   $effect(() => {
     const onOpenSettings = (event: Event) => {
@@ -1137,15 +1141,21 @@
               </div>
 
               {#if entry.id === "appearance"}
-                <AppearanceSettings
-                  {shown}
-                  filtering={!filter.all}
-                  {themePreference}
-                  onTheme={setTheme}
-                  {tipsStatus}
-                  onResetTips={resetTips}
-                  onReplayTour={replayWalkthrough}
-                />
+                {#if isOpen && activeSection === "appearance"}
+                  <LazyMount
+                    load={loadAppearanceSettings}
+                    name="Appearance settings"
+                    props={{
+                      shown,
+                      filtering: !filter.all,
+                      themePreference,
+                      onTheme: setTheme,
+                      tipsStatus,
+                      onResetTips: resetTips,
+                      onReplayTour: replayWalkthrough,
+                    }}
+                  />
+                {/if}
               {:else if entry.id === "layout"}
                 <div class="flex flex-col gap-4">
                   <section
@@ -1720,12 +1730,16 @@
                 <div class="flex flex-col gap-4">
                   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
                     <div data-setting="keybindings-editor" hidden={!shown("keybindings-editor")}>
-                      <KeybindingsSettings mode="editor" />
+                      {#if isOpen && activeSection === "keybindings"}
+                        <LazyMount load={loadKeybindingsSettings} name="Keybindings settings" props={{ mode: "editor" }} />
+                      {/if}
                     </div>
                   </section>
                   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
                     <div data-setting="config-portability" hidden={!shown("config-portability")}>
-                      <KeybindingsSettings mode="portability" />
+                      {#if isOpen && activeSection === "keybindings"}
+                        <LazyMount load={loadKeybindingsSettings} name="Keybindings settings" props={{ mode: "portability" }} />
+                      {/if}
                     </div>
                   </section>
                 </div>
@@ -1738,10 +1752,16 @@
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-isolation"])}>
                   <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
-                    <IsolationSettingsSection
-                      active={isOpen && activeSection === "agents"}
-                      repoPath={$repoStore.currentPath}
-                    />
+                    {#if isOpen && activeSection === "agents"}
+                      <LazyMount
+                        load={loadIsolationSettingsSection}
+                        name="Isolation settings"
+                        props={{
+                          active: isOpen && activeSection === "agents",
+                          repoPath: $repoStore.currentPath,
+                        }}
+                      />
+                    {/if}
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>
@@ -1785,7 +1805,13 @@
                        a search that matched one of these but not the CLIs hid
                        its parent and so hid it too, leaving an empty panel. -->
                   <div data-setting="session-alerts" hidden={!shown("session-alerts")}>
-                    <SessionAlertSettings active={isOpen && activeSection === "agents"} />
+                    {#if isOpen && activeSection === "agents"}
+                      <LazyMount
+                        load={loadSessionAlertSettings}
+                        name="Session alert settings"
+                        props={{ active: isOpen && activeSection === "agents" }}
+                      />
+                    {/if}
                   </div>
                   <div data-setting="bell-asks" hidden={!shown("bell-asks")}>
                     <SettingToggle
@@ -1803,7 +1829,13 @@
                     <AgentSettingSourcesSetting active={isOpen && activeSection === "agents"} />
                   </div>
                   <div data-setting="agent-models" hidden={!shown("agent-models")}>
-                    <AgentModelSettings active={isOpen && activeSection === "agents"} />
+                    {#if isOpen && activeSection === "agents"}
+                      <LazyMount
+                        load={loadAgentModelSettings}
+                        name="Agent model settings"
+                        props={{ active: isOpen && activeSection === "agents" }}
+                      />
+                    {/if}
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["custom-launchers"])}>
@@ -1849,7 +1881,18 @@
                   <LocalModelServers />
                 </div>
                 <div data-setting="manvi-steward" hidden={!shown("manvi-steward")}>
-                  <ManviStewardSettings active={isOpen && activeSection === "agents"} repoPath={$repoStore.currentPath} />
+                  {#if isOpen && activeSection === "agents"}
+                    <LazyMount
+                      load={loadManviStewardSettings}
+                      name="Manvi steward settings"
+                      props={{
+                        active: isOpen && activeSection === "agents",
+                        repoPath: $repoStore.currentPath,
+                      }}
+                    />
+                  {:else}
+                    <div id={manviSectionId("steward")} tabindex="-1"></div>
+                  {/if}
                 </div>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["apple-intelligence"])}>
                   <h3 class="gp-label">Apple Intelligence</h3>
@@ -2125,11 +2168,17 @@
                 </section>
                 </div>
               {:else if entry.id === "permissions"}
-                <PermissionsSettings
-                  active={isOpen && activeSection === "permissions"}
-                  {shown}
-                  filtering={!filter.all}
-                />
+                {#if isOpen && activeSection === "permissions"}
+                  <LazyMount
+                    load={loadPermissionsSettings}
+                    name="Permissions settings"
+                    props={{
+                      active: isOpen && activeSection === "permissions",
+                      shown,
+                      filtering: !filter.all,
+                    }}
+                  />
+                {/if}
               {:else if entry.id === "hygiene"}
                 <div class="flex flex-col gap-4">
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
@@ -2138,11 +2187,17 @@
                   <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
                 </div>
               {:else if entry.id === "awake"}
-                <AwakeSettings
-                  {shown}
-                  filtering={!filter.all}
-                  active={isOpen && activeSection === "awake"}
-                />
+                {#if isOpen && activeSection === "awake"}
+                  <LazyMount
+                    load={loadAwakeSettings}
+                    name="Keep Awake settings"
+                    props={{
+                      shown,
+                      filtering: !filter.all,
+                      active: isOpen && activeSection === "awake",
+                    }}
+                  />
+                {/if}
               {:else if entry.id === "updates"}
                 <section
                   class="gp-card p-4 flex flex-col gap-2"

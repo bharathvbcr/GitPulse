@@ -67,7 +67,8 @@
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import RepoPanel from "./RepoPanel.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import { loadRepoPanel } from "./lazyLoaders";
   import LazyView from "./LazyView.svelte";
   import {
     degradedSummary,
@@ -1291,7 +1292,7 @@
       {@render detailToggle(showRepoDetail, () => (showRepoDetail = !showRepoDetail), "Remotes, submodules and stash")}
       {#if showRepoDetail}
         <div class="mt-2">
-          <RepoPanel embedded />
+          <LazyMount load={loadRepoPanel} props={{ embedded: true }} name="repository details" />
         </div>
       {/if}
     </div>

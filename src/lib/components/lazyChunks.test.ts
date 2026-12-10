@@ -61,6 +61,24 @@ const DEFERRED = [
   "onboarding/SetupWizard",
   "NativeNotificationBridgeView",
   "InterruptedAgentsNotice",
+  "mavi/MaviBridge",
+  "BrowserSession",
+  "TerminalFilePane",
+  "DockAgentsSection",
+  "DockConsoleSection",
+  "AppearanceSettings",
+  "AwakeSettings",
+  "ManviStewardSettings",
+  "PermissionsSettings",
+  "AgentModelSettings",
+  "SessionAlertSettings",
+  "IsolationSettingsSection",
+  "KeybindingsSettings",
+  "RepoPanel",
+  "CommitComposer",
+  "SessionNotificationBridge",
+  "DropOverlay",
+  "CoachMark",
 ];
 const files = sourceFiles(src).map((path) => ({ path, text: readFileSync(path, "utf8") }));
 
@@ -122,11 +140,19 @@ describe("entry-chunk budget: components kept out of the startup bundle", () => 
 describe("entry-chunk budget: quit and menu code load when asked for", () => {
   const app = readFileSync(join(src, "App.svelte"), "utf8");
   it("App.svelte reaches the quit questions and menu commands only through dynamic imports", () => {
-    for (const module of ["terminal/quitChoice", "terminal/quitGuard", "mavi/quit", "desktop/menuCommands"]) {
+    for (const module of [
+      "terminal/quitChoice",
+      "terminal/quitGuard",
+      "mavi/quit",
+      "mavi/store.svelte",
+      "workbench/client",
+      "desktop/menuCommands",
+    ]) {
       const staticImport = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*from\\s+["'][^"']*/${module}["']`, "m");
       expect(app, `${module} is statically imported`).not.toMatch(staticImport);
     }
     expect(app).toContain('import("./lib/terminal/quitChoice")');
+    expect(app).toContain('import("./lib/workbench/client")');
     // The first pick waits for a chunk, so it must be re-checked when it lands.
     // The guard's behaviour (workspace read AT THE PICK, quit, workspace and the
     // dispatcher's open-prompt rule) is tested on createMenuPickGuard itself; here

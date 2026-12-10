@@ -28,7 +28,7 @@
  */
 
 import { asAgentProvider, PERMISSION_MODES, PROVIDER_LABELS, supportsManaged, type AgentProvider, type PermissionMode, type RunKind } from "./vocabulary";
-import { identityCommonDir, tabMatchesRegistered, type OpenTabRef, type RegisteredRef } from "./openMembership";
+import { identityCommonDir, tabMatchesRegistered, type OpenTabRef, type RegisteredRef } from "./repoMatch";
 import { identityKey, normalizeRepoPath, type PathIdentityOptions } from "../repos/paths";
 import { writable, type Readable } from "svelte/store";
 import { describeFailure } from "../ui/copy/describeFailure";

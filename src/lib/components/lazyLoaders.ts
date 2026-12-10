@@ -29,6 +29,31 @@ export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
 export const loadWorkspacePresetPicker: MountLoader = () =>
   import("./onboarding/WorkspacePresetPicker.svelte");
+export const loadMaviBridge: MountLoader = () => import("./mavi/MaviBridge.svelte");
+export const loadRepoPanel: MountLoader = () => import("./RepoPanel.svelte");
+export const loadMarkdownBody: MountLoader = () => import("./MarkdownBody.svelte");
+export const loadLanguageLogo: MountLoader = () => import("./LanguageLogo.svelte");
+export const loadSessionNotificationBridge: MountLoader = () => import("./SessionNotificationBridge.svelte");
+export const loadDropOverlay: MountLoader = () => import("./DropOverlay.svelte");
+export const loadCoachMark: MountLoader = () => import("./CoachMark.svelte");
+export const loadCommitComposer: MountLoader = () => import("./CommitComposer.svelte");
+export const loadAgentCommitMenu: MountLoader = () => import("./AgentCommitMenu.svelte");
+
+/** TerminalPanel sub-panes and dock lenses kept out of the monolithic TerminalPanel chunk. */
+export const loadBrowserSession: MountLoader = () => import("./BrowserSession.svelte");
+export const loadTerminalFilePane: MountLoader = () => import("./TerminalFilePane.svelte");
+export const loadDockAgentsSection: MountLoader = () => import("./DockAgentsSection.svelte");
+export const loadDockConsoleSection: MountLoader = () => import("./DockConsoleSection.svelte");
+
+/** SettingsModal sections loaded on demand when their section becomes active. */
+export const loadAppearanceSettings: MountLoader = () => import("./AppearanceSettings.svelte");
+export const loadAwakeSettings: MountLoader = () => import("./AwakeSettings.svelte");
+export const loadManviStewardSettings: MountLoader = () => import("./ManviStewardSettings.svelte");
+export const loadPermissionsSettings: MountLoader = () => import("./PermissionsSettings.svelte");
+export const loadAgentModelSettings: MountLoader = () => import("./AgentModelSettings.svelte");
+export const loadSessionAlertSettings: MountLoader = () => import("./SessionAlertSettings.svelte");
+export const loadIsolationSettingsSection: MountLoader = () => import("./IsolationSettingsSection.svelte");
+export const loadKeybindingsSettings: MountLoader = () => import("./KeybindingsSettings.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is

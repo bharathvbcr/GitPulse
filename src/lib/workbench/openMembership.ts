@@ -1,45 +1,22 @@
 import {
   identityKey,
-  normalizeRepoPath,
-  sameRepo,
   type PathIdentityOptions,
 } from "../repos/paths";
 import { getWorkspace, newID, putWorkspace, workspaceDraft, type Workspace } from "./client";
+import {
+  identityCommonDir,
+  tabMatchesRegistered,
+  type OpenTabRef,
+  type RegisteredRef,
+} from "./repoMatch";
 
-const LOCAL_PREFIX = "local:";
-
-export interface OpenTabRef {
-  path: string;
-  label: string;
-}
-
-export interface RegisteredRef {
-  id: string;
-  identity_key: string;
-}
+export { identityCommonDir, tabMatchesRegistered, type OpenTabRef, type RegisteredRef };
 
 export interface OpenMembershipCandidate {
   path: string;
   label: string;
   registeredId: string | null;
   alreadyMember: boolean;
-}
-
-/** Git common dir stored as `local:{common}` by native registration. */
-export function identityCommonDir(identityKeyValue: string): string | null {
-  if (!identityKeyValue.startsWith(LOCAL_PREFIX)) return null;
-  return identityKeyValue.slice(LOCAL_PREFIX.length) || null;
-}
-
-export function tabMatchesRegistered(
-  path: string,
-  identityKeyValue: string,
-  options: PathIdentityOptions,
-): boolean {
-  const common = identityCommonDir(identityKeyValue);
-  const normalized = normalizeRepoPath(path);
-  if (!common || !normalized) return false;
-  return sameRepo(common, normalized, options) || sameRepo(common, `${normalized}/.git`, options);
 }
 
 export function registeredIdForPath(
