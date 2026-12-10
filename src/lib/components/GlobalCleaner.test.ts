@@ -55,15 +55,16 @@ describe("GlobalCleaner status read failures", () => {
 });
 
 describe("GlobalCleaner reclaim scopes and clone budget", () => {
-  it("offers the four reclaim scopes (two on by default, none used before a preview) and the idle period, each reading a missing scopes as the default", () => {
-    expect(source).toContain("Reclaim more (build caches and agent scratch builds are on by default)");
+  it("offers the five reclaim scopes (three on by default, none used before a preview) and the idle period, each reading a missing scopes as the default", () => {
+    expect(source).toContain("Reclaim more (build caches, agent scratch builds, and internal Git refs are on by default)");
     for (const label of [
       "Reclaim build caches in idle linked worktrees",
       "Judge uncommitted work per directory, not per repository",
       "Remove stale linked worktrees",
       "Remove agent scratch builds",
+      "Prune internal Git refs",
     ]) expect(source).toContain(`ariaLabel="${label}"`);
-    for (const key of ["worktree_caches", "per_tree_vetoes", "prune_worktrees", "worktree_idle_days", "agent_scratch_builds", "agent_scratch_days"]) expect(source).toContain(`"${key}"`);
+    for (const key of ["worktree_caches", "per_tree_vetoes", "prune_worktrees", "worktree_idle_days", "agent_scratch_builds", "agent_scratch_days", "prune_internal_refs", "internal_ref_retention_days"]) expect(source).toContain(`"${key}"`);
     expect(source).toContain("scopesOf(draft)");
     expect(source).toContain("[7, 14, 30, 90]");
   });
