@@ -1972,7 +1972,70 @@ fn sidecar_command(
                 .env_remove("MANVI_LLM_LOCAL_MODEL");
         }
     }
+    let config_dir = crate::insights::spend::effective_config_dir();
+    let breaker_cfg = crate::insights::spend::load_breaker_config_in_dir(config_dir.as_deref());
+    apply_spend_breaker_env(&mut command, dir, config_dir.as_deref(), &breaker_cfg);
     command
+}
+
+const BUDGET_DAILY_ENV: &str = "MANVI_BUDGET_DAILY_USD";
+const BUDGET_RUN_ENV: &str = "MANVI_BUDGET_RUN_USD";
+const BUDGET_LEDGER_ENV: &str = "MANVI_BUDGET_LEDGER";
+const LEGACY_ANTHROPIC_BUDGET_ENV: &str = "MANVI_ANTHROPIC_BUDGET_USD";
+const LEGACY_ANTHROPIC_LEDGER_ENV: &str = "MANVI_ANTHROPIC_BUDGET_LEDGER";
+const MANVI_BUDGET_LEDGER_FILE: &str = "manvi-budget.json";
+
+/// Formats a positive USD cap as a plain decimal string (never scientific
+/// notation) accepted by Manvi's strict `parseUSD` parser.
+fn format_budget_usd(usd: f64) -> Option<String> {
+    if !usd.is_finite() || usd <= 0.0 || usd > 1_000_000.0 {
+        return None;
+    }
+    let nano = (usd * 1_000_000_000.0).round() as u64;
+    if nano == 0 {
+        return None;
+    }
+    let whole = nano / 1_000_000_000;
+    let frac = nano % 1_000_000_000;
+    if frac == 0 {
+        Some(whole.to_string())
+    } else {
+        let frac_str = format!("{frac:09}");
+        let trimmed = frac_str.trim_end_matches('0');
+        Some(format!("{whole}.{trimmed}"))
+    }
+}
+
+/// Injects GitPulse's local solo spend breaker caps into a `manvi serve`
+/// child process when `cfg.enabled` is true, overriding any ambient shell
+/// budget variables.
+fn apply_spend_breaker_env(
+    command: &mut Command,
+    dir: &Path,
+    config_dir: Option<&Path>,
+    cfg: &crate::insights::spend::SpendBreakerConfig,
+) {
+    if !cfg.enabled {
+        return;
+    }
+    command
+        .env_remove(BUDGET_DAILY_ENV)
+        .env_remove(BUDGET_RUN_ENV)
+        .env_remove(BUDGET_LEDGER_ENV)
+        .env_remove(LEGACY_ANTHROPIC_BUDGET_ENV)
+        .env_remove(LEGACY_ANTHROPIC_LEDGER_ENV);
+
+    if let Some(daily) = cfg.daily_cap_usd.and_then(format_budget_usd) {
+        command.env(BUDGET_DAILY_ENV, daily);
+    }
+    if let Some(run) = cfg.session_cap_usd.and_then(format_budget_usd) {
+        command.env(BUDGET_RUN_ENV, run);
+    }
+    let ledger_path = match config_dir {
+        Some(cfg_dir) if cfg_dir.is_absolute() => cfg_dir.join(MANVI_BUDGET_LEDGER_FILE),
+        _ => dir.join("state").join(MANVI_BUDGET_LEDGER_FILE),
+    };
+    command.env(BUDGET_LEDGER_ENV, ledger_path);
 }
 
 /// The `manvi serve` command with its credential attached: the one owner of
@@ -4726,6 +4789,89 @@ done
                 "{key} must not be set when no selection is given: {cleared:?}"
             );
         }
+    }
+
+    #[test]
+    fn spend_breaker_env_injects_caps_and_overrides_ambient_when_enabled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg_dir = tempfile::TempDir::new().unwrap();
+        let mut cmd = Command::new("manvi");
+        cmd.env_clear()
+            .env(BUDGET_DAILY_ENV, "9999")
+            .env(BUDGET_RUN_ENV, "8888")
+            .env(BUDGET_LEDGER_ENV, "/tmp/ambient-ledger.json")
+            .env(LEGACY_ANTHROPIC_BUDGET_ENV, "7777")
+            .env(LEGACY_ANTHROPIC_LEDGER_ENV, "/tmp/legacy.json");
+
+        let cfg = crate::insights::spend::SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(25.5),
+            session_cap_usd: Some(5.0),
+        };
+        apply_spend_breaker_env(&mut cmd, dir.path(), Some(cfg_dir.path()), &cfg);
+
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_owned()),
+                )
+            })
+            .collect();
+        let val = |k: &str| envs.get(k).cloned().flatten();
+
+        assert_eq!(val(BUDGET_DAILY_ENV), Some("25.5".into()));
+        assert_eq!(val(BUDGET_RUN_ENV), Some("5".into()));
+        assert_eq!(
+            val(BUDGET_LEDGER_ENV),
+            Some(
+                cfg_dir
+                    .path()
+                    .join(MANVI_BUDGET_LEDGER_FILE)
+                    .into_os_string()
+            )
+        );
+        assert_eq!(val(LEGACY_ANTHROPIC_BUDGET_ENV), None);
+        assert_eq!(val(LEGACY_ANTHROPIC_LEDGER_ENV), None);
+    }
+
+    #[test]
+    fn spend_breaker_env_skips_injection_when_disabled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg_dir = tempfile::TempDir::new().unwrap();
+        let mut cmd = Command::new("manvi");
+        cmd.env_clear();
+
+        let cfg = crate::insights::spend::SpendBreakerConfig {
+            enabled: false,
+            daily_cap_usd: Some(25.0),
+            session_cap_usd: Some(5.0),
+        };
+        apply_spend_breaker_env(&mut cmd, dir.path(), Some(cfg_dir.path()), &cfg);
+
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_owned()),
+                )
+            })
+            .collect();
+        assert!(!envs.contains_key(BUDGET_DAILY_ENV));
+        assert!(!envs.contains_key(BUDGET_RUN_ENV));
+        assert!(!envs.contains_key(BUDGET_LEDGER_ENV));
+    }
+
+    #[test]
+    fn format_budget_usd_produces_plain_decimals() {
+        assert_eq!(format_budget_usd(25.0).as_deref(), Some("25"));
+        assert_eq!(format_budget_usd(49.50).as_deref(), Some("49.5"));
+        assert_eq!(format_budget_usd(0.000001).as_deref(), Some("0.000001"));
+        assert_eq!(format_budget_usd(0.0), None);
+        assert_eq!(format_budget_usd(-5.0), None);
+        assert_eq!(format_budget_usd(f64::NAN), None);
     }
 
     #[test]
