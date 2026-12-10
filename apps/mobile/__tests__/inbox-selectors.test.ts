@@ -237,15 +237,15 @@ describe("inboxSelectors unified filtering, counts, and feed building", () => {
     expect(claude.probeGaps.map((g) => g.id)).toEqual(["gap-blocking"]);
     expect(claude.sessions.map((s) => s.session_key)).toEqual(["claude-1"]);
 
-    const antigravity = selectFilteredInbox(state, "antigravity");
+    const antigravity = selectFilteredInbox(state, "agy");
     expect(antigravity.openTickets).toEqual([]);
     expect(antigravity.probeGaps).toEqual([]);
     expect(antigravity.sessions).toEqual([]);
 
-    const emptyFeed = buildInboxFeedItems(state, "antigravity");
+    const emptyFeed = buildInboxFeedItems(state, "agy");
     expect(emptyFeed).toEqual([
       { type: "filter_bar", id: "filter-bar" },
-      { type: "empty", id: "empty-state", filter: "antigravity", hasAnyData: true },
+      { type: "empty", id: "empty-state", filter: "agy", hasAnyData: true },
     ]);
   });
 
@@ -257,7 +257,7 @@ describe("inboxSelectors unified filtering, counts, and feed building", () => {
       attention: 5, // 2 open tickets + 1 blocking gap + 2 attention/approval sessions
       gaps: 2, // 2 probe gaps
       claude: 3, // 1 ticket + 1 gap + 1 session
-      antigravity: 0,
+      agy: 0,
       codex: 3, // 1 ticket + 1 gap + 1 session
       manvi: 1, // 1 session
     });

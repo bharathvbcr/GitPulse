@@ -65,6 +65,7 @@ pub const MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES: usize = 60 * 1024;
 /// `pty` frames are never buffered; `control`, `approval`, and `workspace` frames
 /// may be buffered in memory with bounded TTL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FrameClass {
     /// Control-plane state snapshots, deltas, steering, and revocations.
@@ -81,6 +82,7 @@ pub enum FrameClass {
 ///
 /// Carries zero repository names, paths, commands, or diffs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct OuterFrame {
     /// Protocol version (`1`).
     pub v: u8,
@@ -105,6 +107,7 @@ pub struct OuterFrame {
 
 /// Metadata-free APNs/FCM wake push descriptor emitted by host to relay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WakePushFrame {
     /// Protocol version (`1`).
     pub v: u8,
@@ -124,6 +127,7 @@ pub struct WakePushFrame {
 
 /// Generic wake notification kind visible to APNs/FCM (zero metadata leakage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WakePushKind {
     /// A pending tool approval ticket requires attention.
@@ -134,6 +138,7 @@ pub enum WakePushKind {
 
 /// Per-session runtime approval channel (Opus §4: never a static per-harness table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalChannel {
     /// Universal presence-gated `PermissionRequest` bridge (Claude Code).
@@ -154,6 +159,7 @@ pub enum ApprovalChannel {
 
 /// Runtime capability matrix advertised per session (Opus §4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct CapabilitySet {
     /// Harness identifier (`"claude"`, `"agy"`, `"codex"`, `"manvi"`, etc.).
     pub harness: String,
@@ -177,6 +183,7 @@ pub struct CapabilitySet {
 
 /// Active sub-agent or swarm worker summary promoted from `alerts::bridge` into session snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct SubagentSummary {
     /// Unique sub-agent identifier (`agent_id` from hook/bridge).
     pub agent_id: String,
@@ -201,6 +208,7 @@ pub struct SubagentSummary {
 
 /// Compact summary of a single dirty file in a session's working tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WorkspaceFileSummary {
     /// Repository-relative POSIX path.
     pub path: String,
@@ -219,6 +227,7 @@ pub struct WorkspaceFileSummary {
 
 /// Compact DevMap blast-radius summary carried inside [`WorkspaceSummary`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct BlastRadiusSummary {
     /// Primary modified symbol or module analyzed for blast radius.
     pub target_symbol: String,
@@ -244,6 +253,7 @@ pub struct BlastRadiusSummary {
 
 /// Strictly size-bounded workspace diff & blast-radius summary carried in [`SessionSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WorkspaceSummary {
     /// Total dirty files measured in the worktree.
     pub total_dirty_files: u32,
@@ -398,6 +408,7 @@ pub fn bound_inbox_snapshot_sessions(sessions: &mut [SessionSnapshot]) {
 
 /// Wire summary of an agent session in `inbox_snapshot` / `session_delta`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct SessionSnapshot {
     /// Stable Waylode session key.
     pub session_key: String,
@@ -451,6 +462,7 @@ pub struct SessionSnapshot {
 /// Keyed and deduplicated by `(session_id, input_sha256)` — Claude's
 /// `PermissionRequest` payload omits `tool_use_id` (Opus P0-2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct ApprovalTicket {
     /// Unique ticket identifier minted by the host `ApprovalBroker`.
     pub ticket_id: String,
@@ -490,6 +502,7 @@ pub struct ApprovalTicket {
 /// `updatedPermissions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionKind {
     /// Allow this exact canonical tool invocation once.
@@ -516,6 +529,7 @@ impl ApprovalDecisionKind {
 /// Uses `#[serde(deny_unknown_fields)]` so any attempt to inject `updatedInput`,
 /// `updatedPermissions`, or unrecognized keys is rejected at deserialization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SignedApprovalDecision {
     /// Target host device identifier.
@@ -543,6 +557,7 @@ pub struct SignedApprovalDecision {
 
 /// Terminal disposition of an [`ApprovalTicket`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalOutcome {
     /// Verdict was applied to the waiting hook/harness.
@@ -561,6 +576,7 @@ pub enum ApprovalOutcome {
 
 /// Event emitted when an approval ticket resolves or a late decision is rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct ApprovalResolvedEvent {
     /// Ticket identifier.
     pub ticket_id: String,
@@ -583,6 +599,7 @@ pub struct ApprovalResolvedEvent {
 
 /// Expected steering delivery route computed by step 1 (`steering_preview`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SteeringDeliveryMode {
     /// Delivered immediately into an active turn or `codex app-server` `turn/start`.
@@ -597,6 +614,7 @@ pub enum SteeringDeliveryMode {
 
 /// Step 1 of two-step confirm steering: ask the host how a steering message would route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct SteeringPreviewReq {
     /// Client-generated correlation identifier.
     pub request_id: String,
@@ -608,6 +626,7 @@ pub struct SteeringPreviewReq {
 
 /// Host response to [`SteeringPreviewReq`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct SteeringPreviewResp {
     /// Correlation identifier echoing [`SteeringPreviewReq::request_id`].
     pub request_id: String,
@@ -638,6 +657,7 @@ pub struct SteeringPreviewResp {
 /// issued_at, nonce, request_id, session_key, text_sha256})` using the hardware P-256
 /// approval key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SignedSteeringConfirm {
     /// Target host device identifier.
@@ -664,6 +684,7 @@ pub struct SignedSteeringConfirm {
 
 /// Step 2 of two-step confirm steering: commit the previewed steering delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct SteeringConfirmReq {
     /// Idempotent client request identifier.
     pub request_id: String,
@@ -685,6 +706,7 @@ pub struct SteeringConfirmReq {
 
 /// Delivery status returned by [`SteeringConfirmResp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SteeringStatus {
     /// Delivered immediately to the target session.
@@ -699,6 +721,7 @@ pub enum SteeringStatus {
 
 /// Host response to [`SteeringConfirmReq`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct SteeringConfirmResp {
     /// Echoed idempotent request identifier.
     pub request_id: String,
@@ -719,6 +742,7 @@ pub struct SteeringConfirmResp {
 
 /// Unified diff hunks for a single changed file returned by [`SessionDiffResp`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct DiffHunkFile {
     /// Repository-relative POSIX path.
     pub path: String,
@@ -737,6 +761,7 @@ pub struct DiffHunkFile {
 
 /// Read-only on-demand request to fetch unified diff hunks for a session's worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct SessionDiffReq {
     /// Client-generated correlation identifier.
     pub request_id: String,
@@ -761,6 +786,7 @@ pub struct SessionDiffReq {
 
 /// Host response to [`SessionDiffReq`] containing bounded read-only unified diff hunks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct SessionDiffResp {
     /// Correlation identifier echoing [`SessionDiffReq::request_id`].
     pub request_id: String,
@@ -791,6 +817,7 @@ pub struct SessionDiffResp {
 
 /// Standalone remote agent lifecycle action permitted without a pending approval ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AgentLifecycleAction {
     /// Interrupt the agent's active turn while keeping the session alive.
@@ -816,6 +843,7 @@ impl AgentLifecycleAction {
 ///
 /// Uses `#[serde(deny_unknown_fields)]` so smuggling extra keys fails closed at deserialization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SignedAgentLifecycle {
     /// Target host device identifier.
@@ -840,6 +868,7 @@ pub struct SignedAgentLifecycle {
 
 /// Hardware-signed request to interrupt, stop, or resume a host agent session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct AgentLifecycleReq {
     /// Idempotent client request identifier.
     pub request_id: String,
@@ -853,6 +882,7 @@ pub struct AgentLifecycleReq {
 
 /// Result status of an [`AgentLifecycleReq`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AgentLifecycleStatus {
     /// Lifecycle action was applied on the host.
@@ -867,6 +897,7 @@ pub enum AgentLifecycleStatus {
 
 /// Host response to [`AgentLifecycleReq`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct AgentLifecycleResp {
     /// Echoed idempotent request identifier.
     pub request_id: String,
@@ -891,6 +922,7 @@ pub struct AgentLifecycleResp {
 
 /// Device category enrolled in a [`DeviceCertificate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
     /// Desktop / headless host running `wayloded --relay`.
@@ -906,6 +938,7 @@ pub enum DeviceKind {
 /// optional hardware `approval_pub_p256` (Secure Enclave / StrongBox P-256 key
 /// used exclusively for `SignedApprovalDecision`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct DeviceCertificate {
     /// Certificate schema version (`2` supports optional P-256 approval key).
     pub version: u8,
@@ -937,6 +970,7 @@ pub struct DeviceCertificate {
 /// latest verified list and bypass remote approval holds if it becomes stale past
 /// `expires_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct SignedRevocationList {
     /// Strictly monotonic revocation list version (rollback rejected).
     pub version: u64,
@@ -960,6 +994,7 @@ pub struct SignedRevocationList {
 
 /// Payload category transferred over a resumable [`FrameClass::Workspace`] stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceStreamKind {
     /// Uncommitted unified diffs only.
@@ -972,6 +1007,7 @@ pub enum WorkspaceStreamKind {
 
 /// Complete JSON payload carried across one or more [`WorkspaceStreamChunk`] frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WorkspaceInspectionPayload {
     /// Target session key on the host.
     pub session_key: String,
@@ -994,6 +1030,7 @@ pub struct WorkspaceInspectionPayload {
 
 /// Client request to stream workspace diff / DevMap impact payloads from the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WorkspaceInspectReq {
     /// Client-generated correlation identifier.
     pub request_id: String,
@@ -1011,6 +1048,7 @@ pub struct WorkspaceInspectReq {
 
 /// Single chunk of a resumable [`FrameClass::Workspace`] payload transfer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WorkspaceStreamChunk {
     /// Unique stream identifier minted by the host for this transfer.
     pub stream_id: String,
@@ -1036,6 +1074,7 @@ pub struct WorkspaceStreamChunk {
 
 /// Client acknowledgement for received [`WorkspaceStreamChunk`] progress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WorkspaceStreamAck {
     /// Stream identifier being acknowledged.
     pub stream_id: String,
@@ -1049,6 +1088,7 @@ pub struct WorkspaceStreamAck {
 
 /// Named host workspace recipe combining agent lifecycle and Git mutations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceRecipeKind {
     /// Stop the running agent, stash uncommitted edits, and verify clean worktree.
@@ -1078,6 +1118,7 @@ impl WorkspaceRecipeKind {
 
 /// Individual atomic step inside a host workspace transaction plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceStepKind {
     /// Stop active coding-agent / runner session.
@@ -1113,6 +1154,7 @@ impl WorkspaceStepKind {
 
 /// Single step in a dry-run [`WorkspaceTxPlan`] shown to the user before biometric signing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WorkspacePlannedStep {
     /// Zero-based execution order index.
     pub step_index: u32,
@@ -1128,6 +1170,7 @@ pub struct WorkspacePlannedStep {
 
 /// Mobile request for a host-computed dry-run [`WorkspaceTxPlan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WorkspaceTxPlanReq {
     /// Client-generated correlation identifier.
     pub request_id: String,
@@ -1154,6 +1197,7 @@ pub struct WorkspaceTxPlanReq {
 
 /// Host-computed dry-run transaction plan bound by `plan_sha256` prior to P-256 signing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WorkspaceTxPlan {
     /// Unique transaction identifier minted by the host broker.
     pub tx_id: String,
@@ -1194,6 +1238,7 @@ pub struct WorkspaceTxPlan {
 ///
 /// Uses `#[serde(deny_unknown_fields)]` so extra keys fail closed at deserialization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SignedWorkspaceTxCommit {
     /// Target host device identifier.
@@ -1218,6 +1263,7 @@ pub struct SignedWorkspaceTxCommit {
 
 /// Execution state of a single step inside a workspace transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceStepStatus {
     /// Step has not yet started.
@@ -1238,6 +1284,7 @@ pub enum WorkspaceStepStatus {
 
 /// Live per-step execution receipt streamed from the host broker to mobile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WorkspaceStepReceipt {
     /// Transaction identifier.
     pub tx_id: String,
@@ -1263,6 +1310,7 @@ pub struct WorkspaceStepReceipt {
 
 /// Terminal outcome of a host workspace transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceTxOutcome {
     /// Every planned step succeeded.
@@ -1279,6 +1327,7 @@ pub enum WorkspaceTxOutcome {
 
 /// Terminal audit record and result emitted by the host broker when a transaction finishes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct WorkspaceTxResult {
     /// Transaction identifier.
     pub tx_id: String,
@@ -1315,6 +1364,7 @@ pub struct WorkspaceTxResult {
 
 /// Inner E2EE control-plane event / RPC envelope carried inside Noise `IK` ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum ControlPlaneEvent {
@@ -1654,5 +1704,136 @@ mod pty_wire_tests {
             data_b64: "DQ==".into(),
         };
         assert_eq!(input.frame_class(), FrameClass::Pty);
+    }
+}
+
+/// Deterministic JSON Schema bundle for every canonical wire type and constant in
+/// `waylode-protocol` (`GPTF` v1).
+///
+/// Gated behind the opt-in `schema-export` Cargo feature so default mobile FFI
+/// builds do not pull in `schemars`.
+#[cfg(feature = "schema-export")]
+pub fn export_wire_schema_json() -> String {
+    use schemars::schema_for;
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize)]
+    struct WireConstants {
+        gptf_version: u8,
+        max_cert_ttl_secs: i64,
+        clock_skew_secs: i64,
+        max_control_frame_bytes: usize,
+        max_pty_frame_bytes: usize,
+        max_preview_ct_bytes: usize,
+    }
+
+    #[derive(Serialize)]
+    struct WireSchemaExport {
+        schema_format_version: u8,
+        constants: WireConstants,
+        schemas: BTreeMap<&'static str, schemars::Schema>,
+    }
+
+    let mut schemas = BTreeMap::new();
+    schemas.insert("ApprovalChannel", schema_for!(ApprovalChannel));
+    schemas.insert("ApprovalDecisionKind", schema_for!(ApprovalDecisionKind));
+    schemas.insert("ApprovalOutcome", schema_for!(ApprovalOutcome));
+    schemas.insert("ApprovalResolvedEvent", schema_for!(ApprovalResolvedEvent));
+    schemas.insert("ApprovalTicket", schema_for!(ApprovalTicket));
+    schemas.insert("CapabilitySet", schema_for!(CapabilitySet));
+    schemas.insert("ControlPlaneEvent", schema_for!(ControlPlaneEvent));
+    schemas.insert("DeviceCertificate", schema_for!(DeviceCertificate));
+    schemas.insert("DeviceKind", schema_for!(DeviceKind));
+    schemas.insert("FrameClass", schema_for!(FrameClass));
+    schemas.insert("OuterFrame", schema_for!(OuterFrame));
+    schemas.insert("SessionSnapshot", schema_for!(SessionSnapshot));
+    schemas.insert(
+        "SignedApprovalDecision",
+        schema_for!(SignedApprovalDecision),
+    );
+    schemas.insert("SignedRevocationList", schema_for!(SignedRevocationList));
+    schemas.insert("SignedSteeringConfirm", schema_for!(SignedSteeringConfirm));
+    schemas.insert("SteeringConfirmReq", schema_for!(SteeringConfirmReq));
+    schemas.insert("SteeringConfirmResp", schema_for!(SteeringConfirmResp));
+    schemas.insert("SteeringDeliveryMode", schema_for!(SteeringDeliveryMode));
+    schemas.insert("SteeringPreviewReq", schema_for!(SteeringPreviewReq));
+    schemas.insert("SteeringPreviewResp", schema_for!(SteeringPreviewResp));
+    schemas.insert("SteeringStatus", schema_for!(SteeringStatus));
+    schemas.insert("SubagentSummary", schema_for!(SubagentSummary));
+    schemas.insert("WakePushFrame", schema_for!(WakePushFrame));
+    schemas.insert("WakePushKind", schema_for!(WakePushKind));
+
+    let bundle = WireSchemaExport {
+        schema_format_version: 1,
+        constants: WireConstants {
+            gptf_version: GPTF_VERSION,
+            max_cert_ttl_secs: MAX_CERT_TTL_SECS,
+            clock_skew_secs: CLOCK_SKEW_SECS,
+            max_control_frame_bytes: MAX_CONTROL_FRAME_BYTES,
+            max_pty_frame_bytes: MAX_PTY_FRAME_BYTES,
+            max_preview_ct_bytes: MAX_PREVIEW_CT_BYTES,
+        },
+        schemas,
+    };
+
+    serde_json::to_string_pretty(&bundle).expect("wire schema bundle serializes to JSON")
+}
+
+#[cfg(all(test, feature = "schema-export"))]
+mod schema_export_tests {
+    use super::*;
+
+    #[test]
+    fn wire_schema_export_is_deterministic_and_complete() {
+        let first = export_wire_schema_json();
+        let second = export_wire_schema_json();
+        assert_eq!(
+            first, second,
+            "wire schema export must be byte-deterministic"
+        );
+
+        let parsed: Value = serde_json::from_str(&first).expect("valid JSON");
+        let schemas = parsed["schemas"].as_object().expect("schemas map");
+        for expected in [
+            "ApprovalChannel",
+            "ApprovalDecisionKind",
+            "ApprovalOutcome",
+            "ApprovalResolvedEvent",
+            "ApprovalTicket",
+            "CapabilitySet",
+            "ControlPlaneEvent",
+            "DeviceCertificate",
+            "DeviceKind",
+            "FrameClass",
+            "OuterFrame",
+            "SessionSnapshot",
+            "SignedApprovalDecision",
+            "SignedRevocationList",
+            "SignedSteeringConfirm",
+            "SteeringConfirmReq",
+            "SteeringConfirmResp",
+            "SteeringDeliveryMode",
+            "SteeringPreviewReq",
+            "SteeringPreviewResp",
+            "SteeringStatus",
+            "SubagentSummary",
+            "WakePushFrame",
+            "WakePushKind",
+        ] {
+            assert!(
+                schemas.contains_key(expected),
+                "missing exported schema for {expected}"
+            );
+        }
+        assert_eq!(
+            schemas["SignedApprovalDecision"]["additionalProperties"],
+            Value::Bool(false),
+            "SignedApprovalDecision must deny unknown fields in exported schema"
+        );
+        assert_eq!(
+            schemas["SignedSteeringConfirm"]["additionalProperties"],
+            Value::Bool(false),
+            "SignedSteeringConfirm must deny unknown fields in exported schema"
+        );
     }
 }

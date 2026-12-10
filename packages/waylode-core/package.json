@@ -11,6 +11,7 @@
     ".": "./src/index.ts",
     "./protocol": "./src/protocol/types.ts",
     "./workspace-stream": "./src/protocol/workspaceStream.ts",
+    "./protocol/generated": "./src/protocol/generated/index.ts",
     "./agents": "./src/agents/plane.ts",
     "./paths": "./src/agents/paths.ts",
     "./vocabulary": "./src/agents/vocabulary.ts",

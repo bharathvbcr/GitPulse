@@ -47,12 +47,12 @@ function makeAntigravityIdleSession(): SessionSnapshot {
     repo_label: "Waylode",
     worktree_path: "/Users/dev/GitPulse",
     branch: "main",
-    harness: "antigravity",
+    harness: "agy",
     title: "Antigravity IDE Session",
     presence: "idle",
     fully_idle: true,
     capabilities: {
-      harness: "antigravity",
+      harness: "agy",
       approval_channel: "native_only",
       supports_remote_approval: false,
       supports_active_steering: true,
@@ -296,7 +296,7 @@ describe("ControlPlaneClient state machine", () => {
       seq: 2,
       request_id: "req-agy-1",
       session_key: "agy:repo:1",
-      harness: "antigravity",
+      harness: "agy",
       message: "Queued steering message expired after 2h TTL without a new turn.",
     });
 

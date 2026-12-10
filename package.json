@@ -47,6 +47,8 @@
     "check:vendor-schema": "node scripts/check-vendor-schema.mjs",
     "check:pinned-releases": "node scripts/check-pinned-releases.mjs",
     "check:schema-parity": "node scripts/check-schema-parity.mjs",
+    "generate:wire-schemas": "node scripts/generate-wire-schemas.mjs",
+    "check:wire-schemas": "node scripts/generate-wire-schemas.mjs --check",
     "check:brand-assets": "node scripts/generate-brand-assets.mjs --check",
     "check:fixture-authors": "bash .githooks/lib/fixture-commits.sh",
     "mcp:install": "cargo install --path src-tauri --no-default-features --bin waylode-mcp --bin waylode-hook --locked --force && node scripts/record-install.mjs",

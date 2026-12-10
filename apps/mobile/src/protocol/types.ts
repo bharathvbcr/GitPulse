@@ -96,7 +96,7 @@ export {
   type WorkspaceTxResult,
 };
 
-export type HarnessKind = "claude" | "antigravity" | "codex" | "manvi";
+export type HarnessKind = "claude" | "agy" | "codex" | "manvi";
 
 /** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `CapabilitySet` (board #18). */
 export interface CapabilitySet {
@@ -552,7 +552,7 @@ export function deriveCapabilityBadges(session: SessionSnapshot): CapabilityBadg
         label: "Ungated / Native Only",
         tone: "warning",
         detail:
-          session.harness === "antigravity"
+          session.harness === "agy"
             ? "Antigravity tool calls are NOT gated remotely or by Manvi; approve natively in IDE."
             : "Approvals stay native on desktop.",
       });
