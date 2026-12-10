@@ -40,7 +40,7 @@ These run on the user's machine or on infrastructure the user pays for. None has
 | SSH runners | `src-tauri/src/runner/` (`ssh.rs`, `registry.rs`, `approval.rs`) | The user's SSH keys stay in `~/.ssh`; host approvals are granted only by a native confirm on the Mac |
 | `cloud_vms` runners | `src-tauri/src/runner/cloud.rs` (`gitpulse-cloud` helper) | The user's own AWS credential chain; `cloud-vms.json` stores a profile name, region, owner tag and key path, no key or token |
 | Multi-forge clients | `src-tauri/src/github/forge/` (GitHub, GitLab, Bitbucket, Linear, Jira) | Keychain or environment tokens, direct HTTPS, no relay |
-| External task sources | `src-tauri/src/task_source/` | As for the forge clients; external text is sanitized and redacted |
+| External task sources | `src-tauri/src/github/forge/trackers.rs` | As for the forge clients (Keychain or environment tokens, direct HTTPS with SSRF validation, no relay) |
 | Solo AI spend and runaway circuit breakers | `src-tauri/src/insights/spend.rs` | No credentials; computed from the local ledger |
 
 **BYOK isolation invariant**: the user's SSH keys, `cloud_vms` configuration, forge tokens and AI provider credentials are never transmitted to `gitpulse-relay` or any Waylode-operated server. The opt-in Claude sign-in token is the one credential that leaves the Mac, and only to a runner host the user approved (`src-tauri/src/runner/mac_signin.rs`; `docs/SECURITY.md`, *Remote Runners: The Mac Sign-In Token*).
