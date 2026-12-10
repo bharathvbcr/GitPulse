@@ -551,7 +551,7 @@ where
 mod tests {
     use super::*;
     use crate::isolation::policy::{EgressPolicy, IsolationPosture, ResourceLimits};
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use crate::procguard::LockedSpawn as _;
 
     fn sample_spec(repo: &Path, common: &Path, ssh_dir: &Path) -> IsolationSpawnSpec {
@@ -1198,7 +1198,7 @@ mod tests {
                 ]);
                 let out = std::process::Command::new(LINUX_BWRAP)
                     .args(&full_args)
-                    .output()
+                    .output_locked()
                     .ok()?;
                 return Some(out);
             }
@@ -1207,7 +1207,7 @@ mod tests {
             // (skipping the root `/` mount) inside `unshare --user --map-root-user --mount`.
             let probe = std::process::Command::new("unshare")
                 .args(["--user", "--map-root-user", "--mount", "/bin/true"])
-                .output()
+                .output_locked()
                 .ok()?;
             if !probe.status.success() {
                 return None;
@@ -1256,7 +1256,7 @@ mod tests {
                     "-c",
                     &script,
                 ])
-                .output()
+                .output_locked()
                 .ok()
         }
 
@@ -1271,7 +1271,7 @@ mod tests {
         let init1 = std::process::Command::new("git")
             .args(["init"])
             .current_dir(&std_repo)
-            .output()
+            .output_locked()
             .expect("git init");
         assert!(init1.status.success(), "git init failed");
         std::fs::create_dir_all(std_repo.join(".git/hooks")).unwrap();
@@ -1327,7 +1327,7 @@ mod tests {
         let init2 = std::process::Command::new("git")
             .args(["init", "--template="])
             .current_dir(&hookless_repo)
-            .output()
+            .output_locked()
             .expect("git init --template=");
         assert!(init2.status.success(), "git init --template= failed");
         assert!(
