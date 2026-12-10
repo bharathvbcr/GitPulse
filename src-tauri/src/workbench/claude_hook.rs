@@ -191,13 +191,13 @@ pub(crate) fn decide(binary: Result<PathBuf, String>) -> HookInjection {
     }
 }
 
-/// What `provider`'s launch does about the hook. Only Claude Code takes
-/// hooks.
+/// What `provider`'s launch does about the hook. Claude Code and Codex take
+/// native `PreToolUse` hooks; Grok and locked Antigravity use `guard-bin`.
 ///
 /// A missing binary is logged here, once per launch, because nothing else
 /// will say so: the launch proceeds and the agent runs ungated.
 pub(crate) fn for_launch(provider: &str) -> HookInjection {
-    if provider != "claude" {
+    if !matches!(provider, "claude" | "codex") {
         return HookInjection::NotApplicable;
     }
     let explicit = crate::env_compat::var_os_compat("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH")
@@ -208,7 +208,7 @@ pub(crate) fn for_launch(provider: &str) -> HookInjection {
     if let HookInjection::BinaryMissing(reason) = &decision {
         log::warn!(
             target: "workbench",
-            "claude launches without the Waylode command gate: {reason}"
+            "{provider} launches without the Waylode command gate: {reason}"
         );
     }
     decision
@@ -1090,5 +1090,13 @@ mod tests {
             );
         }
         assert!(settings_hooks_for(Path::new(""), true).is_err());
+    }
+
+    #[test]
+    fn for_launch_accepts_codex_and_keeps_grok_and_agy_not_applicable() {
+        assert!(!matches!(for_launch("claude"), HookSetup::NotApplicable));
+        assert!(!matches!(for_launch("codex"), HookSetup::NotApplicable));
+        assert!(matches!(for_launch("grok"), HookSetup::NotApplicable));
+        assert!(matches!(for_launch("agy"), HookSetup::NotApplicable));
     }
 }

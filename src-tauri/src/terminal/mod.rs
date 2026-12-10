@@ -5490,6 +5490,47 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 None => cmd.env_remove(name),
             }
         }
+        // Vendors without native PreToolUse hooks (Grok and locked Antigravity
+        // IDE <= 2.32.1 / agy CLI 1.x) receive the `guard-bin` PATH command shim
+        // fallback so shared regex rules and Signal Guard still apply.
+        #[cfg(unix)]
+        if let Some(kind) = launcher_kind(&resolved) {
+            let agy_unlocked = if kind == "agy" {
+                crate::workbench::agy_plugin::live_runtime_capabilities()
+                    .pre_tool_use_canary
+                    .enabled
+            } else {
+                false
+            };
+            let guard_enabled =
+                crate::hooks::guard_wrapper::should_inject_guard_bin(kind, agy_unlocked);
+            if guard_enabled {
+                if let (Some(cfg), Some(hook_bin)) = (
+                    config.as_deref(),
+                    crate::workbench::claude_hook::resolve_binary(
+                        crate::env_compat::var_os_compat("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH")
+                            .filter(|p| !p.is_empty())
+                            .map(std::path::PathBuf::from)
+                            .as_deref(),
+                        std::env::current_exe().ok().as_deref(),
+                    )
+                    .ok(),
+                ) {
+                    let _ = crate::hooks::guard_wrapper::ensure_links(cfg, &hook_bin);
+                }
+            }
+            let current_path = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
+            for (name, value) in crate::hooks::guard_wrapper::launch_env(
+                config.as_deref(),
+                current_path.as_deref(),
+                guard_enabled,
+            ) {
+                match value {
+                    Some(value) => cmd.env(name, value),
+                    None => cmd.env_remove(name),
+                }
+            }
+        }
     }
     if let Some(observer) = &observer {
         observer.before_spawn(&session_id)?;

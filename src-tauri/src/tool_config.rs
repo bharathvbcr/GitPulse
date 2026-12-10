@@ -1946,6 +1946,253 @@ where
     )
 }
 
+/// Maximum number of regex rules per guard bucket (`always_deny`, `always_ask`, `always_allow`).
+pub const MAX_GUARD_RULES_PER_BUCKET: usize = 128;
+
+/// Maximum byte length of a single guard regex pattern.
+pub const MAX_GUARD_RULE_PATTERN_BYTES: usize = 512;
+
+/// Maximum byte length of an optional guard rule note.
+pub const MAX_GUARD_RULE_NOTE_BYTES: usize = 200;
+
+/// Which tool surface a shared guard regex rule applies to.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardRuleScope {
+    /// Matches shell commands evaluated by `command-gate` and `guard-bin`.
+    #[default]
+    Command,
+    /// Matches file paths evaluated by `collision-guard`.
+    File,
+    /// Matches both shell commands and file paths.
+    Both,
+}
+
+impl GuardRuleScope {
+    fn matches_command(self) -> bool {
+        matches!(self, Self::Command | Self::Both)
+    }
+
+    fn matches_file(self) -> bool {
+        matches!(self, Self::File | Self::Both)
+    }
+}
+
+/// One user-configured regex rule enforced across all agent vendors.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GuardRule {
+    pub pattern: String,
+    #[serde(default)]
+    pub scope: GuardRuleScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Result of evaluating a command or file path against [`GuardRulesConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardRuleDecision {
+    /// Hard refusal from `always_deny`. Always overrides `always_ask` and `always_allow`.
+    Deny {
+        pattern: String,
+        note: Option<String>,
+    },
+    /// Escalation to human confirmation from `always_ask`.
+    Ask {
+        pattern: String,
+        note: Option<String>,
+    },
+    /// User-declared allow from `always_allow`. Suppresses non-deny escalations
+    /// without ever bypassing built-in Signal Guard, `ref_guard`, or `always_deny`.
+    Allow { pattern: String },
+}
+
+/// Shared cross-vendor regex policy rules evaluated by `command-gate`,
+/// `collision-guard`, and the `guard-bin` PATH shim.
+///
+/// Evaluation order is strictly `always_deny` -> `always_ask` -> `always_allow`,
+/// so explicit denials can never be bypassed by broad allow rules. All patterns
+/// are compiled with Rust's linear-time `regex` crate to prevent catastrophic
+/// backtracking inside the 8s hook budget.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GuardRulesConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always_deny: Vec<GuardRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always_ask: Vec<GuardRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always_allow: Vec<GuardRule>,
+}
+
+impl GuardRulesConfig {
+    pub fn is_default(&self) -> bool {
+        self.always_deny.is_empty() && self.always_ask.is_empty() && self.always_allow.is_empty()
+    }
+
+    fn validate_bucket(bucket: &str, rules: &[GuardRule]) -> Result<(), String> {
+        if rules.len() > MAX_GUARD_RULES_PER_BUCKET {
+            return Err(format!(
+                "{bucket} has too many rules (maximum {MAX_GUARD_RULES_PER_BUCKET})"
+            ));
+        }
+        for (idx, rule) in rules.iter().enumerate() {
+            let trimmed = rule.pattern.trim();
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "{bucket} rule #{} has an empty regex pattern",
+                    idx + 1
+                ));
+            }
+            if trimmed.len() > MAX_GUARD_RULE_PATTERN_BYTES {
+                return Err(format!(
+                    "{bucket} rule #{} exceeds {MAX_GUARD_RULE_PATTERN_BYTES} bytes",
+                    idx + 1
+                ));
+            }
+            if let Some(note) = rule.note.as_deref() {
+                if note.len() > MAX_GUARD_RULE_NOTE_BYTES {
+                    return Err(format!(
+                        "{bucket} rule #{} note exceeds {MAX_GUARD_RULE_NOTE_BYTES} bytes",
+                        idx + 1
+                    ));
+                }
+            }
+            regex::Regex::new(trimmed).map_err(|err| {
+                format!(
+                    "Invalid regex in {bucket} rule #{} ({trimmed:?}): {err}",
+                    idx + 1
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Validates every regex pattern in all three buckets using Rust's
+    /// linear-time `regex` crate.
+    pub fn validate(&self) -> Result<(), String> {
+        Self::validate_bucket("always_deny", &self.always_deny)?;
+        Self::validate_bucket("always_ask", &self.always_ask)?;
+        Self::validate_bucket("always_allow", &self.always_allow)?;
+        Ok(())
+    }
+
+    /// Returns a trimmed copy suitable for persistence.
+    pub fn sanitized(&self) -> Self {
+        let clean = |rules: &[GuardRule]| -> Vec<GuardRule> {
+            rules
+                .iter()
+                .map(|r| GuardRule {
+                    pattern: r.pattern.trim().to_owned(),
+                    scope: r.scope,
+                    note: r
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                })
+                .collect()
+        };
+        Self {
+            always_deny: clean(&self.always_deny),
+            always_ask: clean(&self.always_ask),
+            always_allow: clean(&self.always_allow),
+        }
+    }
+
+    fn match_first<'a>(
+        rules: &'a [GuardRule],
+        haystack: &str,
+        scope_ok: impl Fn(GuardRuleScope) -> bool,
+    ) -> Option<&'a GuardRule> {
+        for rule in rules {
+            if !scope_ok(rule.scope) {
+                continue;
+            }
+            let pattern = rule.pattern.trim();
+            if pattern.is_empty() {
+                continue;
+            }
+            if let Ok(re) = regex::Regex::new(pattern) {
+                if re.is_match(haystack) {
+                    return Some(rule);
+                }
+            }
+        }
+        None
+    }
+
+    /// Evaluates a shell command against the rule table.
+    /// Precedence: `always_deny` > `always_ask` > `always_allow`.
+    pub fn evaluate_command(&self, command: &str) -> Option<GuardRuleDecision> {
+        if let Some(rule) =
+            Self::match_first(&self.always_deny, command, GuardRuleScope::matches_command)
+        {
+            return Some(GuardRuleDecision::Deny {
+                pattern: rule.pattern.clone(),
+                note: rule.note.clone(),
+            });
+        }
+        if let Some(rule) =
+            Self::match_first(&self.always_ask, command, GuardRuleScope::matches_command)
+        {
+            return Some(GuardRuleDecision::Ask {
+                pattern: rule.pattern.clone(),
+                note: rule.note.clone(),
+            });
+        }
+        if let Some(rule) =
+            Self::match_first(&self.always_allow, command, GuardRuleScope::matches_command)
+        {
+            return Some(GuardRuleDecision::Allow {
+                pattern: rule.pattern.clone(),
+            });
+        }
+        None
+    }
+
+    /// Evaluates a file path against the rule table.
+    /// Precedence: `always_deny` > `always_ask` > `always_allow`.
+    pub fn evaluate_file(&self, file_path: &str) -> Option<GuardRuleDecision> {
+        if let Some(rule) =
+            Self::match_first(&self.always_deny, file_path, GuardRuleScope::matches_file)
+        {
+            return Some(GuardRuleDecision::Deny {
+                pattern: rule.pattern.clone(),
+                note: rule.note.clone(),
+            });
+        }
+        if let Some(rule) =
+            Self::match_first(&self.always_ask, file_path, GuardRuleScope::matches_file)
+        {
+            return Some(GuardRuleDecision::Ask {
+                pattern: rule.pattern.clone(),
+                note: rule.note.clone(),
+            });
+        }
+        if let Some(rule) =
+            Self::match_first(&self.always_allow, file_path, GuardRuleScope::matches_file)
+        {
+            return Some(GuardRuleDecision::Allow {
+                pattern: rule.pattern.clone(),
+            });
+        }
+        None
+    }
+}
+
+fn lenient_guard_rules<'de, D>(deserializer: D) -> Result<GuardRulesConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<GuardRulesConfig>(raw)
+        .ok()
+        .filter(|cfg| cfg.validate().is_ok())
+        .unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolConfig {
     pub version: u32,
@@ -2140,6 +2387,13 @@ pub struct ToolConfig {
         skip_serializing_if = "crate::desktop::awake::model::AwakeConfig::is_default"
     )]
     pub awake: crate::desktop::awake::model::AwakeConfig,
+    /// Shared cross-vendor regex guard rules (`always_deny`, `always_ask`, `always_allow`).
+    #[serde(
+        default,
+        deserialize_with = "lenient_guard_rules",
+        skip_serializing_if = "GuardRulesConfig::is_default"
+    )]
+    pub guard_rules: GuardRulesConfig,
     /// Top-level keys this build does not know, written back as they were
     /// read. Without this, saving any setting here would delete what a newer
     /// build stored, so moving between versions would quietly cost settings.
@@ -2246,6 +2500,7 @@ impl Default for ToolConfig {
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
             awake: crate::desktop::awake::model::AwakeConfig::default(),
+            guard_rules: GuardRulesConfig::default(),
             unknown: serde_json::Map::new(),
         }
     }
@@ -4314,6 +4569,30 @@ pub fn save_awake_settings(
         Ok(())
     })?;
     Ok(awake_settings())
+}
+
+/// Stored shared cross-vendor regex guard rules, or empty defaults.
+pub fn guard_rules() -> GuardRulesConfig {
+    load().map(|cfg| cfg.guard_rules).unwrap_or_default()
+}
+
+/// [`guard_rules`] read from `tools.json` in `dir`, for hooks and tests.
+pub fn guard_rules_in(dir: &Path) -> GuardRulesConfig {
+    read_disk(&dir.join("tools.json"))
+        .map(|cfg| cfg.guard_rules)
+        .unwrap_or_default()
+}
+
+/// Validates every pattern with Rust's linear-time `regex` crate and atomically
+/// saves [`GuardRulesConfig`] to `tools.json`.
+pub fn save_guard_rules(next: GuardRulesConfig) -> Result<GuardRulesConfig, String> {
+    let clean = next.sanitized();
+    clean.validate()?;
+    update(|cfg| {
+        cfg.guard_rules = clean;
+        Ok(())
+    })?;
+    Ok(guard_rules())
 }
 
 /// Host-wide and per-repository Manvi system steward settings, or defaults.
@@ -7999,6 +8278,124 @@ mod model_setting_tests {
             fs::read(target.join("workbench.sqlite.pre-upgrade-v1.sqlite")).unwrap(),
             corrupt_bytes
         );
+    }
+
+    #[test]
+    fn guard_rules_validation_rejects_invalid_regex_and_empty_pattern() {
+        let invalid = GuardRulesConfig {
+            always_deny: vec![GuardRule {
+                pattern: "[unclosed".into(),
+                scope: GuardRuleScope::Command,
+                note: None,
+            }],
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
+
+        let empty = GuardRulesConfig {
+            always_ask: vec![GuardRule {
+                pattern: "   ".into(),
+                scope: GuardRuleScope::Both,
+                note: None,
+            }],
+            ..Default::default()
+        };
+        assert!(empty.validate().is_err());
+
+        let lookahead = GuardRulesConfig {
+            always_allow: vec![GuardRule {
+                pattern: "(?=foo)bar".into(),
+                scope: GuardRuleScope::Command,
+                note: None,
+            }],
+            ..Default::default()
+        };
+        // Rust's linear-time `regex` crate rejects lookarounds to guarantee O(n) evaluation.
+        assert!(lookahead.validate().is_err());
+    }
+
+    #[test]
+    fn guard_rules_always_deny_overrides_always_allow_and_respects_scope() {
+        let rules = GuardRulesConfig {
+            always_deny: vec![
+                GuardRule {
+                    pattern: r"rm\s+-rf\s+/".into(),
+                    scope: GuardRuleScope::Command,
+                    note: Some("no root wipe".into()),
+                },
+                GuardRule {
+                    pattern: r"\.env\.production$".into(),
+                    scope: GuardRuleScope::File,
+                    note: Some("protect prod env".into()),
+                },
+            ],
+            always_ask: vec![GuardRule {
+                pattern: r"terraform\s+apply".into(),
+                scope: GuardRuleScope::Command,
+                note: Some("confirm apply".into()),
+            }],
+            always_allow: vec![GuardRule {
+                pattern: ".*".into(),
+                scope: GuardRuleScope::Both,
+                note: Some("broad allow must never override deny or ask".into()),
+            }],
+        };
+        rules.validate().unwrap();
+
+        // Always Deny overrides Always Allow.
+        assert!(matches!(
+            rules.evaluate_command("rm -rf /tmp/foo"),
+            Some(GuardRuleDecision::Deny { .. })
+        ));
+        // Always Ask overrides Always Allow.
+        assert!(matches!(
+            rules.evaluate_command("terraform apply -auto-approve"),
+            Some(GuardRuleDecision::Ask { .. })
+        ));
+        // Unmatched by deny/ask falls through to Always Allow.
+        assert!(matches!(
+            rules.evaluate_command("cargo test"),
+            Some(GuardRuleDecision::Allow { .. })
+        ));
+        // File scope applies to file evaluation and not command evaluation.
+        assert!(matches!(
+            rules.evaluate_file("/repo/.env.production"),
+            Some(GuardRuleDecision::Deny { .. })
+        ));
+        assert!(matches!(
+            rules.evaluate_command("cat .env.production"),
+            Some(GuardRuleDecision::Allow { .. })
+        ));
+    }
+
+    #[test]
+    fn guard_rules_round_trip_in_tools_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = GuardRulesConfig {
+            always_deny: vec![GuardRule {
+                pattern: r"curl\s+.*\|\s*sh".into(),
+                scope: GuardRuleScope::Command,
+                note: Some("block pipe to shell".into()),
+            }],
+            always_ask: vec![GuardRule {
+                pattern: r"migrations/.*\.sql$".into(),
+                scope: GuardRuleScope::File,
+                note: None,
+            }],
+            always_allow: vec![GuardRule {
+                pattern: r"^cargo\s+check".into(),
+                scope: GuardRuleScope::Command,
+                note: None,
+            }],
+        };
+
+        let mut cfg = ToolConfig::default();
+        cfg.guard_rules = rules.sanitized().unwrap();
+        let bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        fs::write(dir.path().join(FILE_NAME), bytes).unwrap();
+
+        let loaded = guard_rules_in(dir.path());
+        assert_eq!(loaded, rules);
     }
 }
 

@@ -111,16 +111,25 @@ describe("Cursor peer-inbox push delivery", () => {
     expect(existsSync(resolved)).toBe(true);
   });
 
-  it("runs peer-inbox at session start and after each tool call, and nowhere it cannot inject", () => {
+  it("runs peer-inbox at session start and after each tool call, and guards preToolUse", () => {
     const file = readJson(path.join(PLUGIN, "hooks", "cursor-hooks.json")) as {
       hooks: Record<string, Array<{ command: string; timeout?: number }>>;
     };
-    expect(Object.keys(file.hooks).sort()).toEqual(["postToolUse", "sessionStart"]);
-    for (const entries of Object.values(file.hooks)) {
+    expect(Object.keys(file.hooks).sort()).toEqual(["postToolUse", "preToolUse", "sessionStart"]);
+    for (const event of ["postToolUse", "sessionStart"] as const) {
+      const entries = file.hooks[event];
       expect(entries).toHaveLength(1);
       // No `--host=`: waylode-hook knows Cursor from `cursor_version` in the payload.
       expect(entries[0].command).toBe("waylode-hook peer-inbox");
       expect(entries[0].timeout).toBeLessThanOrEqual(5);
+    }
+    const preToolUseCommands = file.hooks.preToolUse.map((entry) => entry.command);
+    expect(preToolUseCommands).toEqual([
+      "waylode-hook collision-guard",
+      "waylode-hook command-gate",
+    ]);
+    for (const entry of file.hooks.preToolUse) {
+      expect(entry.timeout).toBeLessThanOrEqual(10);
     }
   });
 });

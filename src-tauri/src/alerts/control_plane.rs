@@ -502,6 +502,7 @@ mod tests {
             broker_wait.register_and_wait_in_process(
                 &RegisterApprovalRequest {
                     session_id: "sess-1".into(),
+                    vendor: "claude".into(),
                     tool_name: "Bash".into(),
                     tool_input: json!({"command": "cargo test"}),
                     cwd: "/repo".into(),

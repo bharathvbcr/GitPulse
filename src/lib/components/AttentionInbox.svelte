@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import NativeNotificationSettings from "./NativeNotificationSettings.svelte";
+  import ApprovalCards from "./ApprovalCards.svelte";
   import SendToAgent from "./SendToAgent.svelte";
   import Logo from "./Logo.svelte";
   import { createListenerTracker } from "../dom/listenerTracker";
@@ -111,6 +112,7 @@
     <summary>Notifications</summary>
     <NativeNotificationSettings {scope} />
   </details>
+  <ApprovalCards {active} />
   {#if error}<div role="alert">{error}</div>{/if}
   {#if notice}<p role="status">{notice}</p>{/if}
   {#if result?.items.length === 0}<p class="empty">None</p>{/if}

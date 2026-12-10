@@ -58,6 +58,8 @@ use crate::insights::{self, same_path, CollisionRisk, InsightsSnapshot};
 
 pub mod advisory_once;
 pub mod deliver;
+#[cfg(unix)]
+pub mod guard_wrapper;
 mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]
@@ -261,8 +263,29 @@ pub const BRIEF_LIMIT: usize = 2000;
 pub enum HostKind {
     #[default]
     Claude,
+    Codex,
     Cursor,
     Antigravity,
+}
+
+impl HostKind {
+    /// Canonical lowercase vendor identifier surfaced in approval tickets and logs.
+    pub fn vendor_id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::Antigravity => "antigravity",
+        }
+    }
+}
+
+fn is_codex_payload(value: &Value) -> bool {
+    value.get("codex_version").is_some_and(|v| !v.is_null())
+        || value.get("codex_thread_id").is_some_and(|v| !v.is_null())
+        || crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV)
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case("codex"))
 }
 
 /// Returns `true` when the environment explicitly identifies `gitpulse-hook` as
@@ -437,6 +460,8 @@ impl HookInput {
             HostKind::Cursor
         } else if is_antigravity_payload(value) {
             HostKind::Antigravity
+        } else if is_codex_payload(value) {
+            HostKind::Codex
         } else {
             HostKind::Claude
         };
@@ -447,11 +472,14 @@ impl HookInput {
         // tool's own published input schema rather than the hook reference's
         // `tool_input` table, which does not list it. Antigravity's `toolCall.args`
         // uses `Path` (`write_file`, `edit_file`) or `TargetFile` (`multi_edit`).
+        // Codex / Cursor edit tools may also pass `path` or `target_file`.
         // Should any name move we derive no path and report a non-check, which
         // is the safe direction.
         let file_path = first_non_empty([
             string_at(tool_input, "file_path"),
             string_at(tool_input, "notebook_path"),
+            string_at(tool_input, "path"),
+            string_at(tool_input, "target_file"),
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
             string_at(tool_args, "file_path"),
@@ -474,6 +502,7 @@ impl HookInput {
         ]);
         let command = first_non_empty([
             string_at(tool_input, "command"),
+            string_at(tool_input, "cmd"),
             string_at(tool_args, "CommandLine"),
             string_at(tool_args, "command"),
         ]);
@@ -949,7 +978,7 @@ impl HookOutput {
     /// Antigravity never accepts 0-byte stdout: silent passes render `"{}"`.
     pub fn render_for_host_kind(&self, host: HostKind, fallback_event: &str) -> Option<String> {
         match host {
-            HostKind::Claude => self.render(),
+            HostKind::Claude | HostKind::Codex => self.render(),
             HostKind::Cursor => self.render_cursor(),
             HostKind::Antigravity => Some(self.render_antigravity(fallback_event)),
         }
@@ -2026,6 +2055,80 @@ fn collision_guard_with(
     )
 }
 
+/// Applies shared user regex guard rules to a `PreToolUse` output.
+///
+/// Precedence:
+/// - `always_deny` ALWAYS overrides `always_allow` and returns `Deny`.
+/// - `always_ask` returns `Ask` unless the underlying check already returned `Deny`.
+/// - `always_allow` suppresses non-deny `Ask` escalations to silent/no-decision,
+///   NEVER emitting `allow` on `PreToolUse` and NEVER overriding a `Deny`.
+fn apply_guard_rule_decision(
+    rule: Option<crate::tool_config::GuardRuleDecision>,
+    base: HookOutput,
+    target_kind: &str,
+) -> HookOutput {
+    use crate::tool_config::GuardRuleDecision;
+    let base_is_deny = base
+        .hook_specific_output
+        .as_ref()
+        .is_some_and(|s| s.permission_decision == Some(PermissionDecision::Deny));
+    match rule {
+        Some(GuardRuleDecision::Deny { pattern, note }) => {
+            let suffix = note
+                .as_deref()
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
+            HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    format!(
+                        "Blocked by Waylode Always Deny {target_kind} rule `{pattern}`{suffix}."
+                    ),
+                )),
+                system_message: None,
+            }
+        }
+        Some(GuardRuleDecision::Ask { pattern, note }) => {
+            if base_is_deny {
+                return base;
+            }
+            let suffix = note
+                .as_deref()
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
+            HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Ask,
+                    format!(
+                        "Confirmation required by Waylode Always Ask {target_kind} rule `{pattern}`{suffix}."
+                    ),
+                )),
+                system_message: base.system_message,
+            }
+        }
+        Some(GuardRuleDecision::Allow { .. }) => {
+            if base_is_deny {
+                return base;
+            }
+            // Demote `Ask` to silent (no decision), NEVER emitting `allow` on PreToolUse.
+            if base
+                .hook_specific_output
+                .as_ref()
+                .is_some_and(|s| s.permission_decision == Some(PermissionDecision::Ask))
+            {
+                return HookOutput {
+                    hook_specific_output: None,
+                    system_message: base.system_message,
+                };
+            }
+            base
+        }
+        None => base,
+    }
+}
+
 /// [`collision_guard_with`] with an explicit [`SharedCheckoutGuardMode`]
 /// (tests inject `Off`/`Ask`/`Enforce` directly or via `WAYLODE_TOOL_CONFIG`).
 fn collision_guard_with_mode(
@@ -2034,13 +2137,25 @@ fn collision_guard_with_mode(
     shared_mode: crate::tool_config::SharedCheckoutGuardMode,
     run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
 ) -> HookOutput {
+    let rule_decision = if !input.file_path.is_empty() {
+        crate::tool_config::guard_rules().evaluate_file(&input.file_path)
+    } else {
+        None
+    };
+    if matches!(
+        rule_decision,
+        Some(crate::tool_config::GuardRuleDecision::Deny { .. })
+    ) {
+        return apply_guard_rule_decision(rule_decision, HookOutput::silent(), "file");
+    }
     let (waivable, enforced, pending) = collision_guard_evaluated(input, budget, shared_mode, run);
     let after_bypass = under_bypass(input, waivable);
     let final_output = match enforced {
         Some(deny) => merge_outputs(after_bypass, deny),
         None => after_bypass,
     };
-    record_let_through(input, pending, final_output)
+    let with_rules = apply_guard_rule_decision(rule_decision, final_output, "file");
+    record_let_through(input, pending, with_rules)
 }
 
 /// [`collision_guard_with`] before the permission mode is applied.
@@ -4330,6 +4445,11 @@ mod ref_guard {
 /// job on their own thread, because the sidecar's test serial guard is
 /// reentrant only on the thread that holds it — the budget's worker thread
 /// would wait on it until the budget expired.
+/// Shared `ref_guard` entrypoint used by both `command-gate` and the `guard-bin` PATH shim.
+pub(crate) fn ref_guard_check(command: &str) -> Option<String> {
+    ref_guard::check_bash_command(command, 0)
+}
+
 fn command_gate_with(
     input: &HookInput,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
@@ -4340,7 +4460,19 @@ fn command_gate_with(
             system_message: None,
         };
     }
+    let rule_decision = if !input.command.is_empty() {
+        crate::tool_config::guard_rules().evaluate_command(&input.command)
+    } else {
+        None
+    };
+    if matches!(
+        rule_decision,
+        Some(crate::tool_config::GuardRuleDecision::Deny { .. })
+    ) {
+        return apply_guard_rule_decision(rule_decision, HookOutput::silent(), "command");
+    }
     let output = under_bypass(input, command_gate_decided(input, run));
+    let output = apply_guard_rule_decision(rule_decision, output, "command");
     maybe_record_git_op(input, output)
 }
 
@@ -5891,6 +6023,7 @@ fn peer_provider_and_surface(input: &HookInput) -> (&'static str, &'static str) 
         Some("claude") => "claude",
         _ if input.is_antigravity() => "agy",
         _ if input.host == HostKind::Cursor => "cursor",
+        _ if input.host == HostKind::Codex => "codex",
         _ => "claude",
     };
     let is_agy_ide_paths = is_agy_ide_path(&input.transcript_path)
@@ -16758,5 +16891,118 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod cross_vendor_guard_rule_tests {
+    use super::*;
+    use crate::tool_config::{GuardRule, GuardRuleScope, GuardRulesConfig};
+
+    #[test]
+    fn apply_guard_rule_decision_enforces_deny_over_allow_and_never_emits_allow() {
+        let rules = GuardRulesConfig {
+            always_deny: vec![GuardRule {
+                pattern: r"docker\s+system\s+prune".into(),
+                scope: GuardRuleScope::Command,
+                note: Some("blocked by policy".into()),
+            }],
+            always_ask: vec![GuardRule {
+                pattern: r"kubectl\s+apply".into(),
+                scope: GuardRuleScope::Command,
+                note: Some("confirm cluster mutation".into()),
+            }],
+            always_allow: vec![GuardRule {
+                pattern: r".*".into(),
+                scope: GuardRuleScope::Both,
+                note: None,
+            }],
+        };
+
+        // Always Deny produces a Deny decision even when Always Allow is `.*`.
+        let deny_out = apply_guard_rule_decision(
+            rules.evaluate_command("docker system prune -af"),
+            HookOutput::silent(),
+            "command",
+        );
+        let deny_decision = deny_out
+            .hook_specific_output
+            .as_ref()
+            .and_then(|s| s.permission_decision);
+        assert_eq!(deny_decision, Some(PermissionDecision::Deny));
+
+        // Always Ask produces an Ask decision even when Always Allow is `.*`.
+        let ask_out = apply_guard_rule_decision(
+            rules.evaluate_command("kubectl apply -f prod.yaml"),
+            HookOutput::silent(),
+            "command",
+        );
+        let ask_decision = ask_out
+            .hook_specific_output
+            .as_ref()
+            .and_then(|s| s.permission_decision);
+        assert_eq!(ask_decision, Some(PermissionDecision::Ask));
+
+        // Always Allow demotes a non-deny Ask to silent and NEVER emits `"allow"`.
+        let base_ask = HookOutput {
+            hook_specific_output: Some(decision(
+                PRE_TOOL_USE,
+                PermissionDecision::Ask,
+                "review me".into(),
+            )),
+            system_message: None,
+        };
+        let allow_out = apply_guard_rule_decision(
+            rules.evaluate_command("cargo test --lib"),
+            base_ask,
+            "command",
+        );
+        let allow_decision = allow_out
+            .hook_specific_output
+            .as_ref()
+            .and_then(|s| s.permission_decision);
+        assert_eq!(allow_decision, None);
+
+        // Always Allow NEVER overrides an existing Deny (e.g. from Signal Guard or ref_guard).
+        let base_deny = HookOutput {
+            hook_specific_output: Some(decision(
+                PRE_TOOL_USE,
+                PermissionDecision::Deny,
+                "signal guard refusal".into(),
+            )),
+            system_message: None,
+        };
+        let preserved = apply_guard_rule_decision(
+            rules.evaluate_command("cargo test --lib"),
+            base_deny,
+            "command",
+        );
+        let preserved_decision = preserved
+            .hook_specific_output
+            .as_ref()
+            .and_then(|s| s.permission_decision);
+        assert_eq!(preserved_decision, Some(PermissionDecision::Deny));
+    }
+
+    #[test]
+    fn hook_input_extracts_codex_and_cursor_payload_fields() {
+        let codex_val = serde_json::json!({
+            "session_id": "codex-sess-1",
+            "cwd": "/repo",
+            "tool_name": "shell_command",
+            "tool_input": { "cmd": "git status" }
+        });
+        let codex_input = HookInput::from_value(&codex_val);
+        assert_eq!(codex_input.command, "git status");
+
+        let cursor_val = serde_json::json!({
+            "conversation_id": "cursor-conv-1",
+            "cursor_version": "0.49.0",
+            "workspace_roots": ["/repo"],
+            "tool_name": "StrReplace",
+            "tool_input": { "target_file": "/repo/src/lib.rs" }
+        });
+        let cursor_input = HookInput::from_value(&cursor_val);
+        assert_eq!(cursor_input.file_path, "/repo/src/lib.rs");
     }
 }
