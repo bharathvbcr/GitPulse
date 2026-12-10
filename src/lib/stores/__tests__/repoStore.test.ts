@@ -4762,7 +4762,7 @@ describe("repoStore tab grouping", () => {
       filter: makeFilter(),
     });
     const restoring = store.restoreWorkspace();
-    await vi.waitFor(() => expect(resolves).toBe(3));
+    await vi.waitFor(() => expect(resolves).toBeGreaterThanOrEqual(3));
     store.flushPersistedWorkspace();
     const during = JSON.parse(storage.getItem(STORAGE_KEY_WORKSPACE) ?? "{}") as {
       tabs?: Array<{ path: string; group?: string; color?: string }>;
