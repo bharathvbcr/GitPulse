@@ -51,20 +51,19 @@ pub fn complete(params: &Value) -> Result<Value, CompleteError> {
     // client asks for everything.
     let prefix = argument.get("value").and_then(Value::as_str).unwrap_or("");
 
-    let accepted = match reference.get("type").and_then(Value::as_str) {
+    let accepted: Vec<String> = match reference.get("type").and_then(Value::as_str) {
         Some("ref/prompt") => {
             let name = reference
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| CompleteError::InvalidParams("ref.name must be a string".into()))?;
-            let arguments = super::prompts::argument_names(name);
-            if arguments.is_empty() {
+            if !super::prompts::exists(name) {
                 return Err(CompleteError::InvalidParams(format!(
                     "no prompt named {name:?}; known: [{}]",
                     super::prompts::names().join(", ")
                 )));
             }
-            arguments
+            super::prompts::argument_names(name)
         }
         Some("ref/resource") => {
             let uri = reference
@@ -72,6 +71,9 @@ pub fn complete(params: &Value) -> Result<Value, CompleteError> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| CompleteError::InvalidParams("ref.uri must be a string".into()))?;
             template_arguments(uri)?
+                .into_iter()
+                .map(str::to_string)
+                .collect()
         }
         Some(other) => {
             return Err(CompleteError::InvalidParams(format!(
@@ -87,7 +89,7 @@ pub fn complete(params: &Value) -> Result<Value, CompleteError> {
 
     // An argument the reference does not have is the client's mistake, and
     // answering it with an empty list would look like "nothing matches".
-    if !accepted.contains(&argument_name) {
+    if !accepted.iter().any(|a| a == argument_name) {
         return Err(CompleteError::InvalidParams(format!(
             "no argument named {argument_name:?} on that reference; accepted: [{}]",
             accepted.join(", ")

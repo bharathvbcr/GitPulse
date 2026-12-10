@@ -150,6 +150,7 @@
   const loadPulseView = () => import("./lib/components/pulse/PulseView.svelte");
   const loadFleetView = () => import("./lib/components/FleetView.svelte");
   const loadAgentsView = () => import("./lib/components/AgentsView.svelte");
+  const loadAgentConfigWorkspace = () => import("./lib/components/agent-config/AgentConfigWorkspace.svelte");
   const loadTaskBoard = () => import("./lib/components/TaskBoard.svelte");
   const loadCodeView = () => import("./lib/components/CodeView.svelte");
   const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
@@ -356,9 +357,11 @@
     }
   });
   let agentsMounted = $state(false);
+  let agentConfigMounted = $state(false);
   let fleetShed = $state(false);
   let tasksShed = $state(false);
   let agentsShed = $state(false);
+  let agentConfigShed = $state(false);
   // Each surface's mounted/shed flags are its effect's own output, so they are
   // read and written under untrack: the effect re-runs on the surface and the
   // idle stage only, never on a flag it just wrote.
@@ -413,6 +416,24 @@
       if (shedNow && agentsMounted) {
         agentsMounted = false;
         agentsShed = true;
+      }
+    });
+  });
+  $effect(() => {
+    const open = $interfaceStore.globalSurface === "agent-config";
+    const shedNow = shouldShedInactiveSurfaces;
+    return untrack(() => {
+      if (open) {
+        agentConfigMounted = true;
+        if (!agentConfigShed) return;
+        const frame = requestAnimationFrame(() => {
+          agentConfigShed = false;
+        });
+        return () => cancelAnimationFrame(frame);
+      }
+      if (shedNow && agentConfigMounted) {
+        agentConfigMounted = false;
+        agentConfigShed = true;
       }
     });
   });
@@ -2115,6 +2136,18 @@
           <Skeleton variant="pane-shell" />
         {:else}
           <LazyView load={loadAgentsView} name="Agents" />
+        {/if}
+      </div>
+    </svelte:boundary>
+  {/if}
+
+  {#if agentConfigMounted && !surfaceDisabled("agent-config", $featureStore.disabled)}
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("agent-config", error)}>
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "agent-config"} data-waylode-moddable="true" data-waylode-region="surface-agent-config">
+        {#if agentConfigShed}
+          <Skeleton variant="pane-shell" />
+        {:else}
+          <LazyView load={loadAgentConfigWorkspace} name="Agent Config" props={{ active: $interfaceStore.globalSurface === "agent-config" }} />
         {/if}
       </div>
     </svelte:boundary>

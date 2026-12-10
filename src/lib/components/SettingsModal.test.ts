@@ -319,39 +319,19 @@ describe("SettingsModal automatic coverage toggle", () => {
 });
 
 describe("SettingsModal MCP / Agent Plugins", () => {
-  it("names the plugin package, the protocol version and the read-only guarantee", () => {
-    // Pinned on what the panel promises rather than the package's marketing
-    // name: the manifest filenames and protocol come from the Rust side and
-    // have been renamed before, but "read-only" is a claim about behaviour
-    // and must never quietly disappear from the copy.
+  it("replaces redundant MCP and rule cards with a summary card linking to Agent Config", () => {
     const agents = panel(open(), "agents");
-    expect(agents).toContain("plugin.json");
-    expect(agents).toContain("mcp.json");
-    expect(agents).toContain("MCP 2026-07-28");
-    expect(agents).toContain("read-only");
+    expect(agents).toContain('data-testid="agent-config-summary-card"');
+    expect(agents).toContain("Open Agent Config");
+    expect(agents).toContain("MCP");
+    expect(agents).toContain(".mcp.json");
+    expect(agents).toContain("CLAUDE.md");
+    expect(agents).toContain("AGENTS.md");
   });
 
-  it("loads installer facts through cmd_mcp_info rather than guessing a path", () => {
+  it("loads MCP summary facts through cmd_mcp_info and opens Agent Config on click", () => {
     expect(source).toContain("getMcpInfo");
-    expect(source).toContain("plugin.json");
-    expect(source).toContain("mcp.json");
-    expect(source).toContain("waylode_insights");
-  });
-
-  it("copies the resolved absolute-path manifests and reports an unreachable hook binary", () => {
-    // The shipped manifests name bare `gitpulse-mcp` / `gitpulse-hook`, which a
-    // released app never puts on PATH; what Settings copies is built from the
-    // path it resolved, and nothing is offered when the hook binary is missing.
-    expect(source).toContain('copyMcp("mcp", mcpInfo?.mcp_config_json ?? "")');
-    expect(source).toContain('copyMcp("hooks", mcpInfo?.hooks_config_json ?? "")');
-    expect(source).toContain("disabled={!mcpInfo.hooks_config_json}");
-    // Windows deciding hooks block a missing binary through `onFailure`, which
-    // Claude Code honours from 2.1.295; the floor is stated beside the copy.
-    expect(source).toContain('data-testid="hooks-version-floor"');
-    expect(source).toContain("Claude Code 2.1.295 or later");
-    expect(source).not.toContain("plugin_mcp_json");
-    expect(source).toContain("not reachable.");
-    expect(source).toContain("hook_on_path");
+    expect(source).toContain("interfaceStore.setAgentConfigOpen(true)");
   });
 });
 

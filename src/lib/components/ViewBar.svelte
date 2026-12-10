@@ -45,7 +45,7 @@
 
   let { conflictedCount = 0 }: { conflictedCount?: number } = $props();
 
-  const SURFACE_LABEL = { fleet: "Fleet", agents: "Agents", tasks: "Tasks" } as const;
+  const SURFACE_LABEL = { fleet: "Fleet", agents: "Agents", tasks: "Tasks", "agent-config": "Agent Config" } as const;
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
 
   let bar: HTMLElement | undefined = $state();

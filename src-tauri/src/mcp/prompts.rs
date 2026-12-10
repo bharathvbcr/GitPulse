@@ -81,9 +81,64 @@ const CATALOG: &[Prompt] = &[
 ];
 
 pub fn capability() -> Value {
-    // No `listChanged`: this catalog is compiled in and cannot change while the
-    // process runs, so a client that subscribed would wait forever.
-    json!({})
+    // User-defined prompt templates in `tools.json` can be added, edited, or
+    // removed while `waylode-mcp` is running; subscribers receive
+    // `notifications/prompts/list_changed` when the catalog changes.
+    json!({ "listChanged": true })
+}
+
+/// Returns true if `name` matches one of the 4 built-in Waylode prompts
+/// (including its legacy `gitpulse_*` alias).
+pub fn is_builtin_name(name: &str) -> bool {
+    let canonical = canonical_prompt_name(name);
+    CATALOG.iter().any(|p| p.name == canonical.as_ref())
+}
+
+/// Read-only descriptors of the 4 built-in prompts for the Prompt Library UI.
+pub fn builtin_info() -> Vec<crate::tool_config::BuiltinPromptInfo> {
+    CATALOG
+        .iter()
+        .map(|p| crate::tool_config::BuiltinPromptInfo {
+            name: p.name.to_string(),
+            title: p.title.to_string(),
+            description: p.description.to_string(),
+            arguments: p
+                .arguments
+                .iter()
+                .map(|a| crate::tool_config::CustomPromptArgument {
+                    name: a.name.to_string(),
+                    description: a.description.to_string(),
+                    required: a.required,
+                })
+                .collect(),
+            facets: p.facets.iter().map(|f| (*f).to_string()).collect(),
+        })
+        .collect()
+}
+
+/// Stable fingerprint of the current custom prompt catalog, used by
+/// `waylode-mcp` to detect changes and emit `notifications/prompts/list_changed`.
+pub fn custom_prompts_fingerprint() -> String {
+    let custom = crate::tool_config::custom_prompts();
+    serde_json::to_string(&custom).unwrap_or_default()
+}
+
+fn prompt_entry_owned(
+    name: &str,
+    title: &str,
+    description: &str,
+    arguments: &[crate::tool_config::CustomPromptArgument],
+) -> Value {
+    json!({
+        "name": name,
+        "title": title,
+        "description": description,
+        "arguments": arguments.iter().map(|arg| json!({
+            "name": arg.name,
+            "description": arg.description,
+            "required": arg.required,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 fn prompt_entry(name: &str, title: &str, description: &str, arguments: &[Argument]) -> Value {
@@ -128,20 +183,49 @@ pub fn list() -> Vec<Value> {
             }
         }
     }
+    for custom in crate::tool_config::custom_prompts() {
+        out.push(prompt_entry_owned(
+            &custom.name,
+            &custom.title,
+            &custom.description,
+            &custom.arguments,
+        ));
+    }
     out
 }
 
-pub fn names() -> Vec<&'static str> {
-    CATALOG.iter().map(|p| p.name).collect()
+pub fn names() -> Vec<String> {
+    let mut out: Vec<String> = CATALOG.iter().map(|p| p.name.to_string()).collect();
+    for custom in crate::tool_config::custom_prompts() {
+        out.push(custom.name);
+    }
+    out
+}
+
+pub fn exists(prompt: &str) -> bool {
+    let canonical = canonical_prompt_name(prompt);
+    if CATALOG.iter().any(|p| p.name == canonical.as_ref()) {
+        return true;
+    }
+    crate::tool_config::custom_prompts()
+        .iter()
+        .any(|p| p.name == prompt)
 }
 
 /// Argument names a prompt accepts, for `completion/complete`.
-pub fn argument_names(prompt: &str) -> Vec<&'static str> {
+pub fn argument_names(prompt: &str) -> Vec<String> {
     let canonical = canonical_prompt_name(prompt);
-    CATALOG
-        .iter()
-        .find(|p| p.name == canonical.as_ref())
-        .map(|p| p.arguments.iter().map(|a| a.name).collect())
+    if let Some(builtin) = CATALOG.iter().find(|p| p.name == canonical.as_ref()) {
+        return builtin
+            .arguments
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect();
+    }
+    crate::tool_config::custom_prompts()
+        .into_iter()
+        .find(|p| p.name == prompt)
+        .map(|p| p.arguments.into_iter().map(|a| a.name).collect())
         .unwrap_or_default()
 }
 
@@ -160,19 +244,93 @@ impl PromptError {
     }
 }
 
-/// Resolve one prompt against live repository state.
+/// Resolve one prompt against live repository state or user-defined templates.
 pub fn get(name: &str, arguments: &Value) -> Result<Value, PromptError> {
     let canonical = canonical_prompt_name(name);
-    let prompt = CATALOG
-        .iter()
-        .find(|p| p.name == canonical.as_ref())
-        .ok_or_else(|| {
-            PromptError::InvalidParams(format!(
-                "no prompt named {name:?}; known: [{}]",
-                names().join(", ")
-            ))
-        })?;
+    if let Some(prompt) = CATALOG.iter().find(|p| p.name == canonical.as_ref()) {
+        return get_builtin(prompt, arguments);
+    }
+    if let Some(custom) = crate::tool_config::custom_prompts()
+        .into_iter()
+        .find(|p| p.name == name)
+    {
+        return get_custom(&custom, arguments);
+    }
+    Err(PromptError::InvalidParams(format!(
+        "no prompt named {name:?}; known: [{}]",
+        names().join(", ")
+    )))
+}
 
+fn get_custom(
+    prompt: &crate::tool_config::CustomPromptTemplate,
+    arguments: &Value,
+) -> Result<Value, PromptError> {
+    let mut violations: Vec<Violation> = Vec::new();
+    let empty = serde_json::Map::new();
+    let provided = arguments.as_object().unwrap_or(&empty);
+    for argument in &prompt.arguments {
+        match provided.get(&argument.name) {
+            Some(Value::String(value)) if !value.trim().is_empty() => {}
+            Some(Value::String(_)) | None | Some(Value::Null) if argument.required => {
+                violations.push(Violation {
+                    path: argument.name.clone(),
+                    message: "required argument is missing or empty".into(),
+                });
+            }
+            Some(value) if !value.is_string() && !value.is_null() => violations.push(Violation {
+                path: argument.name.clone(),
+                message: format!("must be a string, got {value}"),
+            }),
+            _ => {}
+        }
+    }
+    for key in provided.keys() {
+        if !prompt.arguments.iter().any(|a| a.name == *key) {
+            let accepted: Vec<&str> = prompt.arguments.iter().map(|a| a.name.as_str()).collect();
+            violations.push(Violation {
+                path: key.clone(),
+                message: format!("unknown argument; accepted: [{}]", accepted.join(", ")),
+            });
+        }
+    }
+    if !violations.is_empty() {
+        return Err(PromptError::InvalidParams(
+            violations
+                .iter()
+                .map(Violation::render)
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
+    }
+
+    let mut rendered = prompt.template.clone();
+    for argument in &prompt.arguments {
+        let placeholder = format!("{{{{{}}}}}", argument.name);
+        let value = provided
+            .get(&argument.name)
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        rendered = rendered.replace(&placeholder, value);
+    }
+
+    Ok(json!({
+        "description": if prompt.description.is_empty() {
+            prompt.title.clone()
+        } else {
+            prompt.description.clone()
+        },
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "text",
+                "text": rendered,
+            }],
+        }],
+    }))
+}
+
+fn get_builtin(prompt: &Prompt, arguments: &Value) -> Result<Value, PromptError> {
     // Prompt arguments are always strings on the wire, so this is the same
     // required/unknown check the tool schemas get, expressed against the
     // catalog rather than a JSON Schema.
@@ -364,7 +522,7 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for name in names() {
             assert!(name.starts_with("waylode_"), "{name} is not namespaced");
-            assert!(seen.insert(name), "{name} is listed twice");
+            assert!(seen.insert(name.clone()), "{name} is listed twice");
         }
     }
 
@@ -404,5 +562,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn capability_advertises_list_changed() {
+        assert_eq!(capability(), json!({ "listChanged": true }));
+    }
+
+    #[test]
+    fn custom_prompts_appear_in_list_and_resolve_with_arguments() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &path)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let template = crate::tool_config::CustomPromptTemplate {
+            name: "release_notes".into(),
+            title: "Draft Release Notes".into(),
+            description: "Generate release notes for a milestone".into(),
+            arguments: vec![crate::tool_config::CustomPromptArgument {
+                name: "version".into(),
+                description: "Target semver tag".into(),
+                required: true,
+            }],
+            template: "Summarize all changes for release {{version}}.".into(),
+        };
+        crate::tool_config::set_custom_prompts(vec![template]).unwrap();
+
+        let listed = list();
+        assert!(listed.iter().any(|p| p["name"] == "release_notes"));
+
+        let missing = get("release_notes", &json!({})).expect_err("required arg missing");
+        assert!(missing.message().contains("version"));
+
+        let resolved = get("release_notes", &json!({ "version": "0.3.0" })).unwrap();
+        assert_eq!(
+            resolved["messages"][0]["content"][0]["text"],
+            "Summarize all changes for release 0.3.0."
+        );
     }
 }

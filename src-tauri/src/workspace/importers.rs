@@ -169,6 +169,13 @@ pub fn preview_workspace_imports_with_roots(
         }
     }
 
+    if filter == ImportSourceFilter::All {
+        let opencode_json = home.join(".config/opencode/opencode.json");
+        if opencode_json.is_file() {
+            scan_opencode_json(&opencode_json, &mut acc);
+        }
+    }
+
     Ok(acc.finish())
 }
 
@@ -553,6 +560,42 @@ fn scan_mcp_json_file(path: &Path, source: &str, acc: &mut Accumulator) {
         }
     };
     extract_mcp_servers_map(&val, source, acc);
+}
+
+fn scan_opencode_json(path: &Path, acc: &mut Accumulator) {
+    acc.record_source(path);
+    let text = match read_bounded(path) {
+        Ok(t) => t,
+        Err(e) => {
+            acc.warnings.push(e);
+            return;
+        }
+    };
+    let val: Value = match serde_json::from_str(&strip_jsonc(&text)) {
+        Ok(v) => v,
+        Err(e) => {
+            acc.warnings
+                .push(format!("Could not parse {}: {e}", path.display()));
+            return;
+        }
+    };
+    let Some(mcp) = val.get("mcp").and_then(Value::as_object) else {
+        return;
+    };
+    for (name, spec) in mcp {
+        if spec.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        if let Some(arr) = spec.get("command").and_then(Value::as_array) {
+            let mut items = arr.iter().filter_map(Value::as_str);
+            if let Some(cmd) = items.next() {
+                let args: Vec<String> = items.map(str::to_owned).collect();
+                acc.push_mcp(name, cmd, args, "opencode");
+            }
+        } else if let Some(url) = spec.get("url").and_then(Value::as_str) {
+            acc.push_mcp(name, url, Vec::new(), "opencode");
+        }
+    }
 }
 
 fn extract_mcp_servers_map(val: &Value, source: &str, acc: &mut Accumulator) {

@@ -28,6 +28,7 @@
     Bot,
     LayoutGrid,
     ListChecks,
+    SlidersHorizontal,
     SquareTerminal,
     BellRing,
     PinOff,
@@ -315,6 +316,7 @@
   );
   const tasksOpen = $derived($interfaceStore.globalSurface === "tasks");
   const agentsOpen = $derived($interfaceStore.globalSurface === "agents");
+  const agentConfigOpen = $derived($interfaceStore.globalSurface === "agent-config");
   const fleetOpen = $derived($interfaceStore.globalSurface === "fleet");
   // The Agents plane's own definition, over the directories it last read, so
   // the chip and the plane's "live terminals" are one number.
@@ -1792,6 +1794,17 @@
         countTitle: `${plural(liveAgents, "live agent terminal", "live agent terminals")} this window started`,
         countNoun: "running",
         tour: "agents",
+      })}
+      {/if}
+      {#if !surfaceDisabled("agent-config", $featureStore.disabled) && (agentConfigOpen || !$interfaceStore.hiddenSurfaces.includes("agent-config"))}
+      {@render surfaceTab({
+        id: "agent-config",
+        open: agentConfigOpen,
+        label: "Agent Config",
+        title: "Agent Config — models, project rules, MCP tool-family gates, host config sync, and prompt library.",
+        icon: SlidersHorizontal,
+        onselect: () => interfaceStore.setAgentConfigOpen(true),
+        onclose: () => interfaceStore.setAgentConfigOpen(false),
       })}
       {/if}
       {#if !surfaceDisabled("tasks", $featureStore.disabled) && (tasksOpen || !$interfaceStore.hiddenSurfaces.includes("tasks"))}

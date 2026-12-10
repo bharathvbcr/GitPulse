@@ -111,7 +111,7 @@ import {
   type EditorChoice,
 } from "../desktop/editorChoice";
 
-export type GlobalSurface = "repository" | "fleet" | "tasks" | "agents";
+export type GlobalSurface = "repository" | "fleet" | "tasks" | "agents" | "agent-config";
 
 /**
  * How much of a worktree the macOS FSEvents stream covers. "narrow" leaves out
@@ -953,7 +953,7 @@ function readPrefs(): InterfacePrefs {
         ? parsed.diagnosticsButton
         : DEFAULTS.diagnosticsButton,
       headerLabels: readHeaderLabelMode(parsed, DEFAULTS.headerLabels),
-      globalSurface: parsed.globalSurface === "tasks" || parsed.globalSurface === "fleet" || parsed.globalSurface === "agents" || parsed.globalSurface === "repository"
+      globalSurface: parsed.globalSurface === "tasks" || parsed.globalSurface === "fleet" || parsed.globalSurface === "agents" || parsed.globalSurface === "agent-config" || parsed.globalSurface === "repository"
         ? parsed.globalSurface
         : parsed.fleetOpen === true ? "fleet" : "repository",
       fleetPulseOpen: bool(parsed.fleetPulseOpen, DEFAULTS.fleetPulseOpen),
@@ -1284,6 +1284,7 @@ function createInterfaceStore() {
     showAllFleetColumns: () => patch({ fleetHiddenColumns: [] }),
     toggleFleetCompact: () => patch((prefs) => ({ fleetCompact: !prefs.fleetCompact })),
     setAgentsOpen: (open: boolean) => patch({ globalSurface: open ? "agents" : "repository" }),
+    setAgentConfigOpen: (open: boolean) => patch({ globalSurface: open ? "agent-config" : "repository" }),
     toggleAgentsColumn: (key: string) =>
       patch((prefs) => ({
         agentsHiddenColumns: prefs.agentsHiddenColumns.includes(key)
