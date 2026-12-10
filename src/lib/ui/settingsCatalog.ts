@@ -788,6 +788,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "export import profile json tools.json backup restore portable share copy settings",
   },
   {
+    id: "offline-mode",
+    section: "updates",
+    label: "Offline mode",
+    keywords: "offline network egress airgap local privacy WAYLODE_OFFLINE block",
+  },
+  {
     id: "update-now",
     section: "updates",
     label: "Check now",
@@ -856,7 +862,7 @@ export const SECTION_RESET_FIELDS: Partial<
   graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
   diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth"],
   analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
-  updates: ["checkForUpdates", "includeBetaUpdates"],
+  updates: ["offlineMode", "checkForUpdates", "includeBetaUpdates"],
 };
 
 export function isSectionModified(

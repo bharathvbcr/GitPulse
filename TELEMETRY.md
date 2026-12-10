@@ -1,16 +1,17 @@
 # Waylode Telemetry Notice
 
-**Waylode is local-first with no analytics dependency added: it builds in no product telemetry, usage analytics, behavioral tracking or automatic crash reporting. A full network audit is pending.**
+**Waylode is local-first with zero analytics dependencies, opt-in outbound network defaults, strict webview `img-src 'self' data: blob:`, and a global offline mode (`offlineMode` / `WAYLODE_OFFLINE=1`). These guarantees are enforced in CI.**
 
 This notice explains both what Waylode **never transmits** off your machine and what **local-only operational metrics** exist inside the UI so engineers and auditors inspecting the codebase have complete clarity.
 
 ---
 
-## 1. No Analytics Dependency (Network Audit Pending)
+## 1. No Analytics Dependency (CI-Backed Network Audit)
 
-- **No analytics or phone-home SDKs:** no PostHog, Sentry, Google Analytics, Mixpanel, OpenTelemetry collector, or ad/tracking SDK is declared in `src-tauri/Cargo.toml`, `package.json` or `apps/mobile/package.json`, which cover Waylode Desktop, its CLI helpers (`waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-worktree`) and Mobile. The full network audit that would confirm no other path sends data is still pending.
-- **No hidden CDN requests:** The desktop webview Content Security Policy (`default-src 'self'`; `script-src 'self'`) prohibits remote scripts and third-party trackers.
-- **No Waylode collection server:** Waylode operates no server that receives hardware IDs, MAC addresses, repository names, file paths, or code metrics. Git remotes, GitHub and the providers you configure receive what those tools send, under their own policies.
+- **No analytics or phone-home SDKs:** `scripts/egress-audit-contract.test.ts` verifies in CI that no PostHog, Sentry, Google Analytics, Mixpanel, OpenTelemetry collector, or ad/tracking SDK is declared in `src-tauri/Cargo.toml`, `package.json`, or `apps/mobile/package.json`, which cover Waylode Desktop, its CLI helpers (`waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-worktree`), and Mobile.
+- **No hidden CDN requests or direct remote webview images:** The desktop webview Content Security Policy (`default-src 'self'`; `script-src 'self'`; `img-src 'self' data: blob:`) prohibits remote scripts, third-party trackers, and direct remote `https:` images. Opt-in GitHub avatars and clicked Markdown images are fetched through a bounded Rust command into local `blob:` URLs only when enabled and not in offline mode.
+- **Global offline mode & opt-in defaults:** GitHub author avatars (`showGithubAvatars`), automatic launch alert scans (`autoScanGithubAlerts`), and release checks (`checkForUpdates`) all default to **Off**. Enabling **Offline mode** in Settings or setting `WAYLODE_OFFLINE=1` gates all outbound Rust network seams (`gh`, forge HTTP, remote relay, update checks, and remote image fetches) while preserving local loopback (`127.0.0.1` / `::1`).
+- **No Waylode collection server:** Waylode operates no server that receives hardware IDs, MAC addresses, repository names, file paths, or code metrics. Git remotes, GitHub, and the providers you configure receive what those tools send, under their own policies.
 
 ---
 
@@ -54,7 +55,7 @@ Certain features in the Waylode codebase use the word *"telemetry"* or *"metrics
 You can verify these contracts locally:
 
 ```bash
-bun test scripts/update-privacy-contract.test.ts scripts/terminal-isolation-contract.test.ts
+bun test scripts/egress-audit-contract.test.ts scripts/update-privacy-contract.test.ts scripts/terminal-isolation-contract.test.ts
 bun test scripts/dev-port.test.ts
 ```
 

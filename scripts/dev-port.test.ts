@@ -287,25 +287,24 @@ describe("tauri config helpers", () => {
   });
 
   /**
-   * Rendered repository Markdown shows remote pictures (README badges), so
-   * images may come from any https origin — and only images, and never over
-   * plain http: a page could otherwise be watched or rewritten in transit.
+   * Remote images are fetched on opt-in through Rust into local `blob:` URLs,
+   * never loaded directly by the webview, so `img-src` admits only `'self'`,
+   * `data:`, and `blob:` (matching `HTML_PREVIEW_SANDBOX_CSP`).
    * Scripts, styles and connections stay same-origin; media plays only from
    * this origin or an object URL the page minted (a video wallpaper).
    */
-  it("admits remote https pictures and nothing else remote", () => {
+  it("forbids remote https images and all remote origins in every CSP directive", () => {
     const conf = JSON.parse(
       readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"),
     ) as { app: { security: { csp: Record<string, string>; devCsp: Record<string, string> } } };
     const policies: Record<string, string>[] = [conf.app.security.csp, conf.app.security.devCsp, devCspForPort(5181)];
     for (const csp of policies) {
       const sources = (directive: string) => (csp[directive] ?? "").split(/\s+/).filter(Boolean);
-      expect(sources("img-src")).toEqual(["'self'", "data:", "blob:", "https:"]);
+      expect(sources("img-src")).toEqual(["'self'", "data:", "blob:"]);
       // A video wallpaper plays from an object URL this page minted; media
       // never comes from the network or a file path.
       expect(sources("media-src")).toEqual(["'self'", "blob:"]);
       for (const [directive, value] of Object.entries(csp)) {
-        if (directive === "img-src") continue;
         const tokens = value.split(/\s+/);
         expect(tokens, directive).not.toContain("https:");
         expect(tokens, directive).not.toContain("*");

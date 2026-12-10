@@ -1,7 +1,10 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { FETCH_REMOTE_IMAGE_COMMAND, resetRemoteImagesForTests } from "../net/remoteImage";
+import { interfaceStore } from "../stores/interfaceStore";
 import {
   findFragmentTarget,
   handleMarkdownClick,
@@ -11,6 +14,26 @@ import {
   type MarkdownClickContext,
   type MarkdownNote,
 } from "./markdownLinks";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+
+const mockedInvoke = vi.mocked(invoke);
+let blobCounter = 0;
+
+beforeEach(() => {
+  resetRemoteImagesForTests();
+  interfaceStore.reset();
+  mockedInvoke.mockReset();
+  blobCounter = 0;
+  vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:test-md-${++blobCounter}`);
+  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  mockedInvoke.mockImplementation(async (cmd: string) => {
+    if (cmd === FETCH_REMOTE_IMAGE_COMMAND) {
+      return { contentType: "image/png", dataBase64: "iVBORw0KGgo=" };
+    }
+    throw new Error(`unexpected command ${cmd}`);
+  });
+});
 
 const note: MarkdownNote = { repoPath: "/work/repo", path: "docs/guide/README.md" };
 
@@ -140,20 +163,28 @@ function context(overrides: Partial<MarkdownClickContext> = {}): MarkdownClickCo
 }
 
 describe("handleMarkdownClick", () => {
-  it("loads a withheld remote picture only when it is clicked, and only for network addresses", () => {
+  it("loads a withheld remote picture only when it is clicked, routed through Rust into a blob: URL", async () => {
     const attrs = { src: "#", "data-withheld-src": "https://tracker.example/p.png?u=1" };
     const picture = element(attrs, ["img[data-withheld-src]"]);
     const click = event(picture);
     handleMarkdownClick(click, context());
     expect(click.preventDefault).toHaveBeenCalled();
-    expect(attrs.src).toBe("https://tracker.example/p.png?u=1");
+    await vi.waitFor(() => expect(attrs.src).toMatch(/^blob:/));
+    expect(mockedInvoke).toHaveBeenCalledWith(FETCH_REMOTE_IMAGE_COMMAND, {
+      url: "https://tracker.example/p.png?u=1",
+      kind: "markdown",
+    });
     expect("data-withheld-src" in attrs).toBe(false);
     expect((attrs as Record<string, string>).referrerpolicy).toBe("no-referrer");
 
     // Scheme-relative would resolve against the app's own scheme: read as https.
     const relative = { src: "#", "data-withheld-src": "//cdn.example/p.png" };
     handleMarkdownClick(event(element(relative, ["img[data-withheld-src]"])), context());
-    expect(relative.src).toBe("https://cdn.example/p.png");
+    await vi.waitFor(() => expect(relative.src).toMatch(/^blob:/));
+    expect(mockedInvoke).toHaveBeenCalledWith(FETCH_REMOTE_IMAGE_COMMAND, {
+      url: "https://cdn.example/p.png",
+      kind: "markdown",
+    });
 
     for (const bad of ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "", "http://plain.example/p.png", "https://", "///x"]) {
       const held = { src: "#", "data-withheld-src": bad };
@@ -162,7 +193,7 @@ describe("handleMarkdownClick", () => {
     }
 
     // An https prefix is not an address: only text that parses as an https
-    // URL reaches `src`, and it arrives as the parsed URL, not the raw text.
+    // URL reaches the fetch command, and it arrives as the parsed URL.
     for (const unparsable of ["https://exa mple.com/p.png", "https://[::1/p.png"]) {
       const held = { src: "#", "data-withheld-src": unparsable };
       handleMarkdownClick(event(element(held, ["img[data-withheld-src]"])), context());
@@ -170,16 +201,31 @@ describe("handleMarkdownClick", () => {
     }
     const spaced = { src: "#", "data-withheld-src": "https://cdn.example/a picture.png" };
     handleMarkdownClick(event(element(spaced, ["img[data-withheld-src]"])), context());
-    expect(spaced.src).toBe("https://cdn.example/a%20picture.png");
+    await vi.waitFor(() => expect(spaced.src).toMatch(/^blob:/));
+    expect(mockedInvoke).toHaveBeenCalledWith(FETCH_REMOTE_IMAGE_COMMAND, {
+      url: "https://cdn.example/a%20picture.png",
+      kind: "markdown",
+    });
   });
 
-  it("loads a withheld picture from the keyboard with Enter or Space, and ignores other keys", () => {
+  it("refuses withheld remote pictures when offlineMode is enabled and reports why", () => {
+    interfaceStore.setOfflineMode(true);
+    const attrs = { src: "#", "data-withheld-src": "https://cdn.example/offline.png" };
+    const ctx = context();
+    handleMarkdownClick(event(element(attrs, ["img[data-withheld-src]"])), ctx);
+    expect(attrs.src).toBe("#");
+    expect(attrs["data-withheld-src"]).toBe("https://cdn.example/offline.png");
+    expect(mockedInvoke).not.toHaveBeenCalled();
+    expect(ctx.report).toHaveBeenCalledWith(expect.stringContaining("offline mode"));
+  });
+
+  it("loads a withheld picture from the keyboard with Enter or Space, and ignores other keys", async () => {
     for (const key of ["Enter", " "]) {
-      const attrs = { src: "#", "data-withheld-src": "https://cdn.example/p.png", role: "button", tabindex: "0" };
+      const attrs = { src: "#", "data-withheld-src": `https://cdn.example/p-${key.trim() || "space"}.png`, role: "button", tabindex: "0" };
       const press = { key, target: element(attrs, ["img[data-withheld-src]"]), preventDefault: vi.fn() };
       handleMarkdownKeydown(press as unknown as KeyboardEvent);
       expect(press.preventDefault, key).toHaveBeenCalled();
-      expect(attrs.src, key).toBe("https://cdn.example/p.png");
+      await vi.waitFor(() => expect(attrs.src, key).toMatch(/^blob:/));
       expect("tabindex" in attrs, key).toBe(false);
     }
     const attrs = { src: "#", "data-withheld-src": "https://cdn.example/p.png" };
