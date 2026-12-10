@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
+import { readThreadRecords, STATUS_LABEL, statusTone, targetLabel, THREADS_STORAGE_KEY, threadStatus, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
 
 class MemoryStorage {
   map = new Map<string, string>();
@@ -104,5 +104,17 @@ describe("labels", () => {
       "muted",
       "muted",
     ]);
+  });
+
+  it("maps reconnecting phase to reconnecting status with warn tone", () => {
+    const status = threadStatus(
+      { seenAt: 0 },
+      { phase: "reconnecting", last_activity_ms: 10, background_tasks: 0, exit_ok: false },
+      null,
+      false,
+    );
+    expect(status).toBe("reconnecting");
+    expect(STATUS_LABEL[status]).toBe("Reconnecting");
+    expect(statusTone(status)).toBe("warn");
   });
 });

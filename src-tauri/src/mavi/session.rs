@@ -90,6 +90,8 @@ pub enum MaviPhase {
     Working,
     /// Waiting for the person to answer a permission request.
     Approval,
+    /// Transient SSH transport reconnect is in progress.
+    Reconnecting,
     Ended,
 }
 
@@ -223,6 +225,12 @@ pub(crate) struct Session {
     stopped: Arc<std::sync::atomic::AtomicBool>,
     /// Set once the process has been reaped for good.
     exited: Arc<std::sync::atomic::AtomicBool>,
+    /// Set once any attachment has been staged onto the remote SSH host.
+    staged_remote: Arc<std::sync::atomic::AtomicBool>,
+    /// Ensures best-effort remote staging cleanup runs at most once per session.
+    staged_cleanup_started: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic counter for unique staged attachment filename prefixes.
+    stage_seq: Arc<std::sync::atomic::AtomicU64>,
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
@@ -325,6 +333,9 @@ impl Session {
             registration: Arc::new(Mutex::new(Some(Arc::clone(&reg_arc)))),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            staged_remote: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            staged_cleanup_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stage_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
@@ -466,6 +477,9 @@ impl Session {
             registration: Arc::new(Mutex::new(None)),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            staged_remote: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            staged_cleanup_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stage_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
@@ -869,12 +883,91 @@ impl Session {
                     .into(),
             );
         }
-        let local_root = match &self.target {
-            MaviTarget::Local { root } => Some(root.as_str()),
-            MaviTarget::Ssh { .. } => None,
+        let (line, timeline_attachments) = match &self.target {
+            MaviTarget::Local { root } => {
+                wire::user_message_with_attachments(text, attachments, Some(root.as_str()))?
+            }
+            MaviTarget::Ssh { host, .. } => {
+                if !attachments.is_empty() {
+                    // Reject early before staging files over SSH if the session
+                    // cannot accept a turn right now.
+                    {
+                        let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        match core.phase {
+                            MaviPhase::Ended => {
+                                return Err(
+                                    "The agent has ended. Start or resume the thread.".into()
+                                )
+                            }
+                            MaviPhase::Working | MaviPhase::Approval => {
+                                return Err(
+                                    "A turn is still running; send this when it ends.".into()
+                                )
+                            }
+                            MaviPhase::Reconnecting => {
+                                return Err(
+                                    "Reconnecting SSH session; try again in a moment.".into()
+                                )
+                            }
+                            MaviPhase::Ready | MaviPhase::Idle => {
+                                if core.reconnecting {
+                                    return Err(
+                                        "Reconnecting SSH session; try again in a moment.".into()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let plan = wire::plan_remote_staging(
+                        attachments,
+                        super::ssh::MAX_STAGED_FILE_BYTES,
+                        super::ssh::MAX_STAGED_TURN_BYTES,
+                    )?;
+                    let mut staged = std::collections::HashMap::with_capacity(plan.len());
+                    for item in plan {
+                        let seq = self
+                            .stage_seq
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let prefix = format!("a{seq}");
+                        let (remote_path, size_bytes) = match &item.source {
+                            wire::RemoteStageSource::LocalFile(local_path) => {
+                                super::ssh::stage_file(
+                                    host,
+                                    &self.id,
+                                    std::path::Path::new(local_path),
+                                    &item.name,
+                                    &prefix,
+                                    super::ssh::STAGE_DEADLINE,
+                                )?
+                            }
+                            wire::RemoteStageSource::Bytes(bytes) => super::ssh::stage_bytes(
+                                host,
+                                &self.id,
+                                bytes,
+                                &item.name,
+                                &prefix,
+                                super::ssh::STAGE_DEADLINE,
+                            )?,
+                        };
+                        self.staged_remote
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        staged.insert(
+                            item.index,
+                            wire::StagedRemoteAttachment {
+                                remote_path,
+                                kind: item.kind,
+                                mime_type: item.mime_type,
+                                size_bytes: Some(size_bytes),
+                                warning: item.warning,
+                            },
+                        );
+                    }
+                    wire::user_message_with_attachments_remote(text, attachments, &staged)?
+                } else {
+                    wire::user_message_with_attachments(text, attachments, None)?
+                }
+            }
         };
-        let (line, timeline_attachments) =
-            wire::user_message_with_attachments(text, attachments, local_root)?;
         let started = std::time::Instant::now();
         loop {
             let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -884,6 +977,9 @@ impl Session {
                 }
                 MaviPhase::Working | MaviPhase::Approval => {
                     return Err("A turn is still running; send this when it ends.".into())
+                }
+                MaviPhase::Reconnecting => {
+                    return Err("Reconnecting SSH session; try again in a moment.".into());
                 }
                 MaviPhase::Ready | MaviPhase::Idle => {
                     if core.reconnecting {
@@ -904,7 +1000,10 @@ impl Session {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
                 core.phase,
-                MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
+                MaviPhase::Working
+                    | MaviPhase::Approval
+                    | MaviPhase::Reconnecting
+                    | MaviPhase::Ended
             ) {
                 return Err("The thread changed state; try again.".into());
             }
@@ -1058,6 +1157,9 @@ impl Session {
             if core.phase == MaviPhase::Ended {
                 return Err("The agent has ended. Choose the mode and resume.".into());
             }
+            if core.phase == MaviPhase::Reconnecting || core.reconnecting {
+                return Err("Reconnecting SSH session; try again in a moment.".into());
+            }
             if core.pending_mode_switch.is_some() {
                 return Err("A permission mode change is already in progress.".into());
             }
@@ -1107,6 +1209,7 @@ impl Session {
     pub(crate) fn stop(self: &Arc<Self>) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
+        self.spawn_remote_staging_cleanup();
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(tx) = self
             .backend_ctrl
@@ -1149,6 +1252,36 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Spawns a bounded best-effort SSH cleanup of `/tmp/mavi-attachments/<id>`
+    /// if this session staged any remote attachments.
+    fn spawn_remote_staging_cleanup(&self) {
+        if !self
+            .staged_remote
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        if self
+            .staged_cleanup_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let MaviTarget::Ssh { host, .. } = &self.target else {
+            return;
+        };
+        let host = host.clone();
+        let session_id = self.id.clone();
+        let _ = crate::supervisor::spawn_one_of_many("mavi-stage-cleanup", SUBSYSTEM, move || {
+            if let Err(err) = super::ssh::cleanup_staging_dir(&host, &session_id) {
+                log::debug!(
+                    target: "mavi",
+                    "Best-effort SSH staging cleanup failed for {session_id} on {host}: {err}"
+                );
+            }
+        });
     }
 
     /// Whether the process has been reaped.
@@ -1250,9 +1383,12 @@ impl Session {
                             let baseline = core.baseline.take();
                             core.finishing = baseline.is_some();
                             core.last_turn = Some("interrupted".to_owned());
-                            core.phase = MaviPhase::Idle;
+                            core.phase = MaviPhase::Reconnecting;
                             Some((baseline, core.turns))
                         } else {
+                            if core.phase != MaviPhase::Ended {
+                                core.phase = MaviPhase::Reconnecting;
+                            }
                             None
                         }
                     };
@@ -1281,6 +1417,13 @@ impl Session {
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = false;
+                        if core.phase == MaviPhase::Reconnecting {
+                            core.phase = if core.turns > 0 {
+                                MaviPhase::Idle
+                            } else {
+                                MaviPhase::Ready
+                            };
+                        }
                         Self::push(
                             &mut core,
                             wire::synthetic("mavi_reconnected", json!({"attempt": attempt})),
@@ -1294,6 +1437,7 @@ impl Session {
                     continue;
                 }
                 Some(Msg::Exit((exit, success))) => {
+                    self.spawn_remote_staging_cleanup();
                     let unfinished = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = false;
@@ -1415,6 +1559,14 @@ impl Session {
         core.last_activity_ms = now_ms();
         core.reconnecting = false;
         let mut dirty = false;
+        if core.phase == MaviPhase::Reconnecting {
+            core.phase = if core.turns > 0 {
+                MaviPhase::Idle
+            } else {
+                MaviPhase::Ready
+            };
+            dirty = true;
+        }
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
@@ -2255,6 +2407,94 @@ read hold
             attempts_log.contains("attempt:2 conv:0d235a3d-03cf-44a9-ad04-effb59321456"),
             "reconnect must pass observed conversation_id: {attempts_log}"
         );
+        session.stop();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        assert_eq!(session.summary().phase, MaviPhase::Ended);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_reconnecting_phase_is_emitted_blocks_send_and_restores_ready_or_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let marker = dir.path().join("count.txt");
+        let marker_clone = marker.clone();
+        let make_cmd = move |_conv_id: Option<&str>, _mode: &str| -> Result<Command, String> {
+            let p = marker_clone.to_string_lossy().into_owned();
+            let script = format!(
+                r#"
+count=$(wc -l < "{p}" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" >> "{p}"
+if [ "$count" -eq 1 ]; then
+  echo 'Connection reset by peer' >&2
+  exit 255
+fi
+read hold
+"#
+            );
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &script]).current_dir(&dir_path);
+            Ok(cmd)
+        };
+        let initial = make_cmd(None, "ask").unwrap();
+        let (emit, seen) = collector();
+        let policy = ReconnectPolicy {
+            // Long enough to observe MaviPhase::Reconnecting while waiting.
+            delays: vec![Duration::from_millis(250)],
+            factory: Arc::new(make_cmd),
+        };
+        let session = Session::spawn_with_reconnect(
+            "ssh-phase".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            initial,
+            emit,
+            super::super::history::History::default(),
+            Some(policy),
+        )
+        .unwrap();
+
+        wait_for(&seen, |s| {
+            s.iter()
+                .any(|(n, v)| *n == STATUS_EVENT && v["phase"] == "reconnecting")
+        });
+        assert_eq!(session.summary().phase, MaviPhase::Reconnecting);
+        let send_err = session.send("during drop").unwrap_err();
+        assert!(send_err.contains("Reconnecting SSH session"), "{send_err}");
+
+        // Since 0 turns were sent, Reconnected restores MaviPhase::Ready.
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
+        });
+        wait_for(&seen, |s| {
+            s.iter()
+                .rev()
+                .find(|(n, _)| *n == STATUS_EVENT)
+                .is_some_and(|(_, v)| v["phase"] == "ready")
+        });
+        assert_eq!(session.summary().phase, MaviPhase::Ready);
+
+        // Directory attachment is rejected on SSH before any transfer.
+        let dir_att = vec![wire::MaviAttachmentInput {
+            path: Some(dir.path().to_string_lossy().into_owned()),
+            name: "dir".into(),
+            kind: "directory".into(),
+            mime_type: None,
+            data_base64: None,
+            size_bytes: None,
+        }];
+        let err = session
+            .send_with_attachments("check dir", &dir_att)
+            .unwrap_err();
+        assert_eq!(err, wire::SSH_DIRECTORY_ATTACHMENT_ERROR);
+
         session.stop();
         wait_for(&seen, |s| {
             lines_of(s).iter().any(|l| l["type"] == "mavi_exit")

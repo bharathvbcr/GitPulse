@@ -307,5 +307,47 @@ describe("MaviPane drop-zone and attachment wiring", () => {
     expect(paneSource).toContain("onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}");
     expect(paneSource).toContain("queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}");
     expect(paneSource).toContain("attachments={maviStore.draftAttachments[record.key] ?? []}");
+    expect(paneSource).toContain("mavi-reconnecting-banner");
+    expect(paneSource).toContain("mavi-uploading-banner");
+    expect(paneSource).toContain("Directory attachments are not supported on remote SSH threads");
+  });
+
+  it("renders MaviComposer reconnecting and uploading states cleanly", () => {
+    const { warnings } = compile(composerSource, { generate: "client", filename: "MaviComposer.svelte" });
+    expect(warnings).toEqual([]);
+
+    const reconnectingHtml = render(MaviComposer, {
+      props: {
+        working: false,
+        reconnecting: true,
+        remote: true,
+        queue: ["queued msg"],
+        pendingApprovals: 0,
+        onSend: vi.fn(async () => {}),
+        onStop: vi.fn(async () => {}),
+        onUnqueue: vi.fn(),
+        onReviewApproval: vi.fn(),
+      },
+    }).body;
+    expect(reconnectingHtml).toContain("Reconnecting SSH…");
+    expect(reconnectingHtml).toContain("Sends when reconnected");
+    expect(reconnectingHtml).toContain("Queue");
+
+    const uploadingHtml = render(MaviComposer, {
+      props: {
+        working: false,
+        reconnecting: false,
+        uploadingCount: 2,
+        remote: true,
+        queue: [],
+        pendingApprovals: 0,
+        onSend: vi.fn(async () => {}),
+        onStop: vi.fn(async () => {}),
+        onUnqueue: vi.fn(),
+        onReviewApproval: vi.fn(),
+      },
+    }).body;
+    expect(uploadingHtml).toContain("Uploading 2 attachments over SSH…");
+    expect(uploadingHtml).toContain("Uploading…");
   });
 });

@@ -143,11 +143,19 @@
   // bypass acknowledgement given for this Mac.
   // The mode picker offers only the remote modes while `where` is ssh, so the
   // one way to hold a refused mode over ssh is this move.
+  const SSH_DIR_REJECT_MSG =
+    "Directory attachments are not supported on remote SSH threads; attach individual files instead.";
+
   function chooseSsh() {
     where = "ssh";
     if (!MAVI_SSH_MODES.includes(mode)) {
       mode = "ask";
       acknowledged = false;
+    }
+    const filtered = attachments.filter((a) => a.kind !== "directory");
+    if (filtered.length < attachments.length) {
+      attachments = filtered;
+      toastStore.warning(SSH_DIR_REJECT_MSG);
     }
   }
   let model = $state(
@@ -514,10 +522,12 @@
     }
     try {
       const inspected = await maviClient.inspectAttachments(toInspect);
-      mergeIncomingAttachments(
-        inspected.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)),
-        skipped,
-      );
+      const rawDrafts = inspected.map((info) => attachmentDraftFromInfo(info, $currentRepoPath));
+      const drafts = where === "ssh" ? rawDrafts.filter((d) => d.kind !== "directory") : rawDrafts;
+      if (where === "ssh" && drafts.length < rawDrafts.length) {
+        toastStore.warning(SSH_DIR_REJECT_MSG);
+      }
+      mergeIncomingAttachments(drafts, skipped);
     } catch (e) {
       toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -537,7 +547,13 @@
       try {
         const picked = await maviClient.pickFiles($currentRepoPath);
         if (picked.length === 0) return;
-        mergeIncomingAttachments(picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)));
+        const rawDrafts = picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath));
+        const drafts = where === "ssh" ? rawDrafts.filter((d) => d.kind !== "directory") : rawDrafts;
+        if (where === "ssh" && drafts.length < rawDrafts.length) {
+          toastStore.warning(SSH_DIR_REJECT_MSG);
+        }
+        if (drafts.length === 0) return;
+        mergeIncomingAttachments(drafts);
       } catch (e) {
         toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
       }

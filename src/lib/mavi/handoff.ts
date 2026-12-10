@@ -58,6 +58,9 @@ export function canContinueInTerminal(record: ThreadRecord): HandoffResult {
   if (summary && (summary.phase === "working" || summary.phase === "approval")) {
     return { ok: false, reason: "Wait for the turn to end (or stop it) before moving the conversation." };
   }
+  if (summary && summary.phase === "reconnecting") {
+    return { ok: false, reason: "Wait for the SSH session to reconnect before moving the conversation." };
+  }
   if ((maviStore.queues[record.key] ?? []).length > 0) {
     return { ok: false, reason: "Messages are queued for this thread; send or remove them first." };
   }

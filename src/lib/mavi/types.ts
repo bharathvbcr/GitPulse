@@ -12,7 +12,7 @@ export type MaviTarget =
 export type MaviBackend = "claude" | "codex" | "acp";
 
 /** The host's phase for a thread (`Phase` in session.rs). */
-export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
+export type MaviPhase = "ready" | "idle" | "working" | "approval" | "reconnecting" | "ended";
 
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {

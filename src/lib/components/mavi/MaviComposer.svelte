@@ -39,6 +39,8 @@
   let {
     disabled = false,
     working,
+    reconnecting = false,
+    uploadingCount = 0,
     queue,
     queuedAttachments = [],
     pendingApprovals,
@@ -70,6 +72,8 @@
   }: {
     disabled?: boolean;
     working: boolean;
+    reconnecting?: boolean;
+    uploadingCount?: number;
     queue: readonly string[];
     queuedAttachments?: readonly (readonly MaviAttachmentDraft[])[];
     /** Open requests not on screen now; the bar points at them. */
@@ -124,7 +128,19 @@
 
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
+  let isUploading = $derived(uploadingCount > 0 || (sending && remote && attachments.length > 0));
+  let queuesInstead = $derived(working || reconnecting);
   let hintText = $derived.by(() => {
+    if (isUploading) {
+      return uploadingCount > 1
+        ? `Uploading ${uploadingCount} attachments over SSH…`
+        : "Uploading attachment over SSH…";
+    }
+    if (reconnecting) {
+      return sendKey === "mod_enter"
+        ? `Reconnecting SSH… ${modChord} queues · Enter new line`
+        : "Reconnecting SSH… Enter queues · Shift+Enter new line";
+    }
     if (sendKey === "mod_enter") {
       return working ? `${modChord} queues · Enter new line · Esc stops` : `${modChord} sends · Enter new line`;
     }
@@ -132,6 +148,8 @@
   });
   let sendTitle = $derived.by(() => {
     const keyLabel = sendKey === "mod_enter" ? modChord : "Enter";
+    if (isUploading) return "Uploading attachments over SSH…";
+    if (reconnecting) return `Queue until SSH reconnects (${keyLabel})`;
     return working ? `Queue for when this turn ends (${keyLabel})` : `Send (${keyLabel})`;
   });
 
@@ -524,7 +542,7 @@
       <div class="mavi-queue gp-card">
         <div class="flex items-center justify-between text-micro text-textMuted mb-1.5">
           <span class="font-medium">Queued ({queue.length})</span>
-          <span>Sends when this turn ends</span>
+          <span>{reconnecting ? "Sends when reconnected" : "Sends when this turn ends"}</span>
         </div>
         <ul class="mavi-queue-list" aria-label="Queued messages">
           {#each queue as item, i (i)}
@@ -647,7 +665,7 @@
               place="above"
               requireBypassAck={true}
               {remote}
-              {disabled}
+              disabled={disabled || reconnecting}
               busy={changingMode}
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}
@@ -717,7 +735,7 @@
             onclick={send}
             title={sendTitle}
           >
-            <ArrowUp size={12} aria-hidden="true" /> {working ? "Queue" : "Send"}
+            <ArrowUp size={12} aria-hidden="true" /> {isUploading ? "Uploading…" : queuesInstead ? "Queue" : "Send"}
           </button>
         </div>
         {#if error}
