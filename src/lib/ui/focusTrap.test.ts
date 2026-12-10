@@ -287,6 +287,59 @@ describe("trapFocus action", () => {
     action.destroy();
     expect(currentTarget()).toBe(outside);
   });
+
+  it("restores focus to explicit restoreTo element or getter instead of previous", async () => {
+    installFakeDocument();
+    (globalThis as Record<string, unknown>).HTMLElement = FakeNodeWithEvents;
+
+    const outside = new FakeNodeWithEvents();
+    const trigger = new FakeNodeWithEvents();
+    (globalThis as Record<string, unknown>).document = { activeElement: outside };
+
+    const dialog = new FakeNodeWithEvents();
+    const btn1 = new FakeNodeWithEvents();
+    dialog.children = [btn1];
+
+    const { trapFocus } = await import("./focusTrap");
+    const action = trapFocus(dialog as unknown as HTMLElement, {
+      restoreTo: () => trigger as unknown as HTMLElement,
+    });
+    expect(currentTarget()).toBe(btn1);
+
+    action.destroy();
+    expect(currentTarget()).toBe(trigger);
+    expect(trigger.focusCalls).toBe(1);
+    expect(outside.focusCalls).toBe(0);
+  });
+
+  it("falls back to previous when restoreTo is disconnected and skips restoration when restoreFocus is false", async () => {
+    installFakeDocument();
+    (globalThis as Record<string, unknown>).HTMLElement = FakeNodeWithEvents;
+
+    const outside = new FakeNodeWithEvents();
+    const detachedTrigger = new FakeNodeWithEvents();
+    detachedTrigger.isConnected = false;
+    (globalThis as Record<string, unknown>).document = { activeElement: outside };
+
+    const dialog = new FakeNodeWithEvents();
+    const btn1 = new FakeNodeWithEvents();
+    dialog.children = [btn1];
+
+    const { trapFocus } = await import("./focusTrap");
+    const first = trapFocus(dialog as unknown as HTMLElement, {
+      restoreTo: detachedTrigger as unknown as HTMLElement,
+    });
+    first.destroy();
+    expect(currentTarget()).toBe(outside);
+
+    const second = trapFocus(dialog as unknown as HTMLElement, {
+      restoreTo: outside as unknown as HTMLElement,
+      restoreFocus: false,
+    });
+    expect(currentTarget()).toBe(btn1);
+    second.destroy();
+    expect(currentTarget()).toBe(btn1);
+  });
 });
 
 describe("focusAdjacentToMenuOpener", () => {

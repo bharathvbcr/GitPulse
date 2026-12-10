@@ -1,3 +1,10 @@
+<script lang="ts" module>
+  /** Deterministic option element id for combobox `aria-activedescendant` linkage. */
+  export function triggerOptionId(listboxId: string, index: number): string {
+    return `${listboxId}-opt-${index}`;
+  }
+</script>
+
 <script lang="ts">
   /**
    * Floating trigger completion menu rendered above a Mavi composer when `/`,
@@ -27,6 +34,7 @@
 
   let {
     trigger,
+    listboxId,
     commands,
     files,
     filesLoading = false,
@@ -41,6 +49,7 @@
     onClose,
   }: {
     trigger: ActiveTrigger | null;
+    listboxId?: string;
     commands: readonly SlashCommandItem[];
     files: readonly string[];
     filesLoading?: boolean;
@@ -55,6 +64,8 @@
     onClose: () => void;
   } = $props();
 
+  const uid = $props.id();
+  let resolvedListboxId = $derived(listboxId ?? `mavi-trigger-listbox-${uid}`);
   let listEl: HTMLDivElement | undefined = $state();
 
   const COMMAND_ICONS: Record<string, typeof Sparkles> = {
@@ -122,6 +133,7 @@
 
     <div
       bind:this={listEl}
+      id={resolvedListboxId}
       class="mavi-trigger-list"
       role="listbox"
       aria-label={categoryTitle}
@@ -133,6 +145,7 @@
           {#each commands as cmd, i (cmd.id)}
             {@const Icon = COMMAND_ICONS[cmd.id] ?? Sparkles}
             <button
+              id={triggerOptionId(resolvedListboxId, i)}
               type="button"
               role="option"
               aria-selected={i === selectedIndex}
@@ -166,6 +179,7 @@
           {#each files as path, i (path)}
             {@const parts = splitPath(path)}
             <button
+              id={triggerOptionId(resolvedListboxId, i)}
               type="button"
               role="option"
               aria-selected={i === selectedIndex}
@@ -194,6 +208,7 @@
         {:else}
           {#each agentModels as opt, i (opt.id)}
             <button
+              id={triggerOptionId(resolvedListboxId, i)}
               type="button"
               role="option"
               aria-selected={i === selectedIndex}

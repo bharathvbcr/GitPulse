@@ -566,11 +566,186 @@ describe("restoreFocusTo", () => {
   });
 });
 
+describe("popover focus lifecycle", () => {
+  class FakeFocusableElement {
+    nodeType = 1;
+    offsetWidth = 100;
+    offsetHeight = 50;
+    style: Record<string, string> = {};
+    isConnected = true;
+    focusCalls = 0;
+    attributes = new Map<string, string>();
+    children: FakeFocusableElement[] = [];
+    listeners = new Map<string, Array<(event: unknown) => void>>();
+
+    constructor(attrs: Record<string, string> = {}) {
+      for (const [k, v] of Object.entries(attrs)) this.attributes.set(k, v);
+    }
+
+    getAttribute(name: string): string | null {
+      return this.attributes.has(name) ? (this.attributes.get(name) as string) : null;
+    }
+
+    hasAttribute(name: string): boolean {
+      return this.attributes.has(name);
+    }
+
+    querySelectorAll(): FakeFocusableElement[] {
+      return this.children;
+    }
+
+    contains(other: unknown): boolean {
+      return other === this || this.children.includes(other as FakeFocusableElement);
+    }
+
+    closest(): null {
+      return null;
+    }
+
+    addEventListener(type: string, fn: (event: unknown) => void): void {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+
+    removeEventListener(type: string, fn: (event: unknown) => void): void {
+      const list = this.listeners.get(type) ?? [];
+      const index = list.indexOf(fn);
+      if (index >= 0) list.splice(index, 1);
+    }
+
+    dispatchEvent(event: { type: string; [key: string]: unknown }): void {
+      for (const fn of [...(this.listeners.get(event.type) ?? [])]) fn(event);
+    }
+
+    focus(): void {
+      this.focusCalls += 1;
+      const doc = (globalThis as Record<string, unknown>).document as { activeElement: unknown };
+      doc.activeElement = this;
+    }
+  }
+
+  it("is opt-in: does not touch focus or attach a Tab trap when focus.trap is omitted", () => {
+    fakeWindow();
+    const doc = { activeElement: null as unknown };
+    vi.stubGlobal("HTMLElement", FakeFocusableElement);
+    vi.stubGlobal("document", doc);
+
+    const trigger = new FakeFocusableElement();
+    doc.activeElement = trigger;
+
+    const panel = new FakeFocusableElement({ tabindex: "-1" });
+    const btn = new FakeFocusableElement();
+    panel.children = [btn];
+
+    const handle = popover(panel as unknown as HTMLElement, {});
+    expect(doc.activeElement).toBe(trigger);
+    expect(panel.listeners.get("keydown") ?? []).toHaveLength(0);
+    handle.destroy();
+  });
+
+  it("moves initial focus, traps Tab/Shift+Tab, and restores focus to restoreTo on Escape/teardown", () => {
+    const win = fakeWindow();
+    const doc = { activeElement: null as unknown };
+    vi.stubGlobal("HTMLElement", FakeFocusableElement);
+    vi.stubGlobal("document", doc);
+
+    const trigger = new FakeFocusableElement();
+    const outside = new FakeFocusableElement();
+    doc.activeElement = outside;
+
+    const panel = new FakeFocusableElement({ tabindex: "-1" });
+    const first = new FakeFocusableElement();
+    const second = new FakeFocusableElement();
+    panel.children = [first, second];
+
+    let dismissed: string | null = null;
+    const handle = popover(panel as unknown as HTMLElement, {
+      dismiss: { escape: "capture" },
+      focus: {
+        trap: true,
+        initial: () => second as unknown as HTMLElement,
+        restoreTo: () => trigger as unknown as HTMLElement,
+      },
+      onDismiss: (reason) => {
+        dismissed = reason;
+      },
+    });
+
+    expect(doc.activeElement).toBe(second);
+
+    let prevented = false;
+    panel.dispatchEvent({
+      type: "keydown",
+      key: "Tab",
+      shiftKey: false,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    expect(prevented).toBe(true);
+    expect(doc.activeElement).toBe(first);
+
+    panel.dispatchEvent({
+      type: "keydown",
+      key: "Tab",
+      shiftKey: true,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      preventDefault: () => {},
+    });
+    expect(doc.activeElement).toBe(second);
+
+    win.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} }, true);
+    expect(dismissed).toBe("escape");
+
+    handle.destroy();
+    expect(doc.activeElement).toBe(trigger);
+    expect(panel.listeners.get("keydown") ?? []).toHaveLength(0);
+  });
+
+  it("does not yank focus back to trigger when dismissed by an outside pointer click", () => {
+    const win = fakeWindow();
+    const doc = { activeElement: null as unknown };
+    vi.stubGlobal("HTMLElement", FakeFocusableElement);
+    vi.stubGlobal("document", doc);
+
+    const trigger = new FakeFocusableElement();
+    const clickedInput = new FakeFocusableElement();
+    doc.activeElement = trigger;
+
+    const panel = new FakeFocusableElement({ tabindex: "-1" });
+    const first = new FakeFocusableElement();
+    panel.children = [first];
+
+    const handle = popover(panel as unknown as HTMLElement, {
+      dismiss: { pointer: "pointerdown" },
+      focus: { trap: true, restoreTo: () => trigger as unknown as HTMLElement },
+      onDismiss: () => {
+        doc.activeElement = clickedInput;
+      },
+    });
+    expect(doc.activeElement).toBe(first);
+
+    win.dispatch("pointerdown", { target: clickedInput }, true);
+    handle.destroy();
+    expect(doc.activeElement).toBe(clickedInput);
+  });
+});
+
 describe("popover outside a browser", () => {
-  it("is inert under SSR instead of throwing", () => {
+  it("is inert under SSR instead of throwing even when focus.trap is true", () => {
     vi.stubGlobal("window", undefined);
-    const handle = popover(fakeNode(), { anchor: { kind: "point", x: 1, y: 2 }, dismiss: { resize: true } });
-    expect(() => handle.update({})).not.toThrow();
+    const handle = popover(fakeNode(), {
+      anchor: { kind: "point", x: 1, y: 2 },
+      dismiss: { resize: true },
+      focus: { trap: true },
+    });
+    expect(() => handle.update({ focus: { trap: true } })).not.toThrow();
     expect(() => handle.destroy()).not.toThrow();
   });
 });

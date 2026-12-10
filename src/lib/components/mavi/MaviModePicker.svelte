@@ -7,6 +7,7 @@
    * into an inline danger confirmation step with an explicit acknowledgement
    * checkbox so mid-chat escalation never clutters the composer toolbar.
    */
+  import { tick } from "svelte";
   import {
     Check,
     ChevronDown,
@@ -59,6 +60,7 @@
 
   let open = $state(false);
   let triggerEl: HTMLButtonElement | undefined = $state();
+  let dialogEl: HTMLDivElement | undefined = $state();
   let confirmingBypass = $state(false);
   let bypassAck = $state(false);
   let submitting = $state(false);
@@ -77,6 +79,11 @@
       inside: `[data-mavi-mode-pop="${uid}"]`,
       escape: "capture",
       resize: true,
+    },
+    focus: {
+      trap: true,
+      initial: () => dialogEl?.querySelector<HTMLElement>(`[data-mode="${modeInfo.id}"]`) ?? null,
+      restoreTo: () => triggerEl,
     },
     onDismiss: (reason) => {
       if (isBusy) return;
@@ -119,6 +126,8 @@
       confirmingBypass = true;
       bypassAck = false;
       localError = null;
+      await tick();
+      dialogEl?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.focus();
       return;
     }
     close();
@@ -131,6 +140,42 @@
     } finally {
       submitting = false;
     }
+  }
+
+  async function cancelBypass() {
+    confirmingBypass = false;
+    bypassAck = false;
+    localError = null;
+    await tick();
+    dialogEl?.querySelector<HTMLButtonElement>('button[data-mode="bypass"]')?.focus();
+  }
+
+  function handleDialogKeydown(event: KeyboardEvent) {
+    if (confirmingBypass || !dialogEl) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (
+      event.key !== "ArrowDown" &&
+      event.key !== "ArrowUp" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
+      return;
+    }
+    const buttons = [...dialogEl.querySelectorAll<HTMLButtonElement>("button[data-mode]:not([disabled])")];
+    if (buttons.length === 0) return;
+    event.preventDefault();
+    const currentIndex = buttons.findIndex((btn) => btn === document.activeElement);
+    let nextIndex: number;
+    if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = buttons.length - 1;
+    } else if (event.key === "ArrowDown") {
+      nextIndex = currentIndex >= 0 ? (currentIndex + 1) % buttons.length : 0;
+    } else {
+      nextIndex = currentIndex >= 0 ? (currentIndex - 1 + buttons.length) % buttons.length : buttons.length - 1;
+    }
+    buttons[nextIndex]?.focus();
   }
 
   async function confirmBypass() {
@@ -174,6 +219,7 @@
 
   {#if open}
     <div
+      bind:this={dialogEl}
       use:portal={"body"}
       use:popover={popoverOptions}
       in:popupEnter
@@ -183,6 +229,8 @@
       style:z-index={LAYERS.MENU}
       role="dialog"
       aria-label="Permission mode"
+      tabindex="-1"
+      onkeydown={handleDialogKeydown}
     >
       {#if confirmingBypass}
         <div class="p-2.5 flex flex-col gap-2.5">
@@ -208,11 +256,7 @@
               data-variant="ghost"
               data-size="sm"
               disabled={isBusy}
-              onclick={() => {
-                confirmingBypass = false;
-                bypassAck = false;
-                localError = null;
-              }}
+              onclick={() => void cancelBypass()}
             >
               Cancel
             </button>

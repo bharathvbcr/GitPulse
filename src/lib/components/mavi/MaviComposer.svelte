@@ -34,7 +34,7 @@
   } from "../../mavi/composerTriggers";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
-  import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
+  import MaviTriggerMenu, { triggerOptionId } from "./MaviTriggerMenu.svelte";
 
   let {
     disabled = false,
@@ -175,8 +175,16 @@
           ? matchedModels.length
           : 0,
   );
+  const uid = $props.id();
+  const triggerListboxId = `mavi-composer-trigger-${uid}`;
+
   let effectiveSelectedIndex = $derived(
     itemCount > 0 ? Math.min(selectedIndex, itemCount - 1) : 0,
+  );
+  let activeOptionId = $derived(
+    activeTrigger && itemCount > 0
+      ? triggerOptionId(triggerListboxId, effectiveSelectedIndex)
+      : undefined,
   );
 
   let lastTriggerSignature = "";
@@ -574,6 +582,7 @@
     <div class="relative">
       <MaviTriggerMenu
         trigger={activeTrigger}
+        listboxId={triggerListboxId}
         commands={slashCommands}
         files={matchedFiles}
         {filesLoading}
@@ -624,7 +633,12 @@
           rows="1"
           class="mavi-input {textClass} text-textPrimary"
           {placeholder}
+          role="combobox"
           aria-label="Message to the agent"
+          aria-expanded={Boolean(activeTrigger)}
+          aria-controls={activeTrigger ? triggerListboxId : undefined}
+          aria-autocomplete="list"
+          aria-activedescendant={activeOptionId}
           {disabled}
           onkeydown={onKeydown}
           onkeyup={syncCaret}
