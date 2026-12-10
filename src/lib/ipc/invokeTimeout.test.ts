@@ -11,7 +11,7 @@ describe("ft-3b404cb4 the exported invoke has a deadline", () => {
     vi.useFakeTimers();
     const { invoke } = await import("./invoke");
     let settled: "pending" | "resolved" | "rejected" = "pending";
-    invoke("cmd_github_context", { repoPath: "/r" }).then(
+    invoke("cmd_remote_context", { repoPath: "/r" }).then(
       () => (settled = "resolved"),
       () => (settled = "rejected"),
     );

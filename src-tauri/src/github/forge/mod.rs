@@ -1,17 +1,23 @@
-//! Multi-forge abstraction (`GitHub`, `GitLab`, `Bitbucket`) and external issue trackers
-//! (`Linear`, `Jira`) with shared SSRF validation, OS Keychain/env token lookup, and bounded HTTP.
+//! Multi-forge abstraction (`GitHub`, `GitLab`, `Bitbucket`, `Gitea`, `Forgejo`) and external issue
+//! trackers (`Linear`, `Jira`) with shared SSRF validation, OS Keychain/env token lookup, and
+//! bounded HTTP.
 //!
 //! 100% local / BYOK in Waylode Primary: uses standard direct HTTPS (`reqwest`) with
 //! zero corporate proxy hooks, zero relay dependency, and zero sign-in gating.
 
+pub mod accounts;
 pub mod bitbucket;
+pub mod gitea;
+pub mod github_provider;
 pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, load_github_context, outcome, GitHubContext, IssueInfo, PrAction,
+    PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff, PullRequestInfo,
+    ReleaseInfo, WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -36,26 +42,71 @@ pub enum ForgeKind {
     GitHub,
     GitLab,
     Bitbucket,
+    Gitea,
+    Forgejo,
 }
 
 impl ForgeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GitHub => "git_hub",
+            Self::GitLab => "git_lab",
+            Self::Bitbucket => "bitbucket",
+            Self::Gitea => "gitea",
+            Self::Forgejo => "forgejo",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::GitHub => "GitHub",
             Self::GitLab => "GitLab",
             Self::Bitbucket => "Bitbucket",
+            Self::Gitea => "Gitea",
+            Self::Forgejo => "Forgejo",
         }
     }
 
     pub fn pr_noun(self) -> &'static str {
         match self {
             Self::GitLab => "Merge Request",
-            Self::GitHub | Self::Bitbucket => "Pull Request",
+            Self::GitHub | Self::Bitbucket | Self::Gitea | Self::Forgejo => "Pull Request",
+        }
+    }
+
+    pub fn pr_prefix(self) -> &'static str {
+        match self {
+            Self::GitLab => "!",
+            Self::GitHub | Self::Bitbucket | Self::Gitea | Self::Forgejo => "#",
+        }
+    }
+
+    pub fn keychain_service(self) -> &'static str {
+        match self {
+            Self::GitHub => "com.gitpulse.desktop.forge.github",
+            Self::GitLab => gitlab::GITLAB_KEYCHAIN_SERVICE,
+            Self::Bitbucket => bitbucket::BITBUCKET_KEYCHAIN_SERVICE,
+            Self::Gitea => gitea::GITEA_KEYCHAIN_SERVICE,
+            Self::Forgejo => gitea::FORGEJO_KEYCHAIN_SERVICE,
         }
     }
 }
 
-/// Parsed repository identity across GitHub, GitLab (including nested subgroups), and Bitbucket.
+/// Explicit capability flags advertised by each [`ForgeProvider`].
+/// The UI gates actions and sections from these flags instead of branching on forge names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeCapabilities {
+    pub diffs: bool,
+    pub approvals: bool,
+    pub merges: bool,
+    pub pipelines: bool,
+    pub releases: bool,
+    pub comments: bool,
+    pub checkout: bool,
+}
+
+/// Parsed repository identity across GitHub, GitLab (including nested subgroups),
+/// Bitbucket, Gitea, and Forgejo (including Codeberg).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgeRepoRef {
     pub kind: ForgeKind,
@@ -83,6 +134,146 @@ impl ForgeRepoRef {
 pub struct NamedForgeRemote {
     pub remote_name: String,
     pub repo: ForgeRepoRef,
+}
+
+/// Forge-agnostic Remote payload returned by `cmd_remote_context`.
+///
+/// Replaces `GitHubContext` as the primary Remote payload while preserving
+/// existing section fields (`workflow_runs`, `releases`, etc.) so downstream
+/// consumers and contract checks stay consistent across all 5 forges.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteContext {
+    pub available: bool,
+    pub cli_present: bool,
+    pub forge: Option<ForgeRepoRef>,
+    pub remote_name: Option<String>,
+    pub available_remotes: Vec<NamedForgeRemote>,
+    pub capabilities: ForgeCapabilities,
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    pub html_url: String,
+    pub pull_requests: Vec<PullRequestInfo>,
+    pub prs_truncated: bool,
+    pub prs_error: Option<String>,
+    pub issues: Vec<IssueInfo>,
+    pub issues_truncated: bool,
+    pub issues_error: Option<String>,
+    pub pipelines: Vec<ForgePipelineRun>,
+    pub pipelines_truncated: bool,
+    pub pipelines_error: Option<String>,
+    pub workflow_runs: Vec<WorkflowRunInfo>,
+    pub runs_error: Option<String>,
+    pub runs_truncated: bool,
+    pub releases: Vec<ReleaseInfo>,
+    pub releases_error: Option<String>,
+    pub releases_truncated: bool,
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+impl RemoteContext {
+    pub fn unavailable(error: Option<String>, available_remotes: Vec<NamedForgeRemote>) -> Self {
+        Self {
+            available: false,
+            cli_present: false,
+            forge: None,
+            remote_name: None,
+            available_remotes,
+            capabilities: ForgeCapabilities::default(),
+            host: String::new(),
+            owner: String::new(),
+            repo: String::new(),
+            html_url: String::new(),
+            pull_requests: Vec::new(),
+            prs_truncated: false,
+            prs_error: None,
+            issues: Vec::new(),
+            issues_truncated: false,
+            issues_error: None,
+            pipelines: Vec::new(),
+            pipelines_truncated: false,
+            pipelines_error: None,
+            workflow_runs: Vec::new(),
+            runs_error: None,
+            runs_truncated: false,
+            releases: Vec::new(),
+            releases_error: None,
+            releases_truncated: false,
+            error,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn from_github_context(
+        ctx: GitHubContext,
+        named: Option<NamedForgeRemote>,
+        available_remotes: Vec<NamedForgeRemote>,
+        capabilities: ForgeCapabilities,
+    ) -> Self {
+        let pipelines: Vec<ForgePipelineRun> = ctx
+            .workflow_runs
+            .iter()
+            .map(|r| ForgePipelineRun {
+                id: r.id,
+                name: r.name.clone(),
+                status: r.status.clone(),
+                conclusion: r.conclusion.clone(),
+                branch: r.head_branch.clone(),
+                sha: r.head_sha.clone(),
+                url: r.url.clone(),
+                created_at: r.created_at.clone(),
+                updated_at: r.updated_at.clone(),
+            })
+            .collect();
+        let (forge, remote_name) = match named {
+            Some(n) => (Some(n.repo), Some(n.remote_name)),
+            None if !ctx.owner.is_empty() && !ctx.repo.is_empty() => (
+                Some(ForgeRepoRef {
+                    kind: ForgeKind::GitHub,
+                    host: if ctx.host.is_empty() {
+                        "github.com".to_string()
+                    } else {
+                        ctx.host.clone()
+                    },
+                    owner: ctx.owner.clone(),
+                    name: ctx.repo.clone(),
+                    full_path: format!("{}/{}", ctx.owner, ctx.repo),
+                }),
+                None,
+            ),
+            None => (None, None),
+        };
+        Self {
+            available: ctx.available,
+            cli_present: ctx.cli_present,
+            forge,
+            remote_name,
+            available_remotes,
+            capabilities,
+            host: ctx.host,
+            owner: ctx.owner,
+            repo: ctx.repo,
+            html_url: ctx.html_url,
+            pull_requests: ctx.pull_requests,
+            prs_truncated: ctx.prs_truncated,
+            prs_error: ctx.prs_error,
+            issues: ctx.issues,
+            issues_truncated: ctx.issues_truncated,
+            issues_error: ctx.issues_error,
+            pipelines,
+            pipelines_truncated: ctx.runs_truncated,
+            pipelines_error: ctx.runs_error.clone(),
+            workflow_runs: ctx.workflow_runs,
+            runs_error: ctx.runs_error,
+            runs_truncated: ctx.runs_truncated,
+            releases: ctx.releases,
+            releases_error: ctx.releases_error,
+            releases_truncated: ctx.releases_truncated,
+            error: ctx.error,
+            warnings: ctx.warnings,
+        }
+    }
 }
 
 /// Unified pull request / merge request representation across forges.
@@ -191,13 +382,24 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
-/// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
+/// Full provider contract implemented by GitHub, GitLab, Bitbucket, Gitea, and Forgejo.
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
+    fn capabilities(&self) -> ForgeCapabilities;
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
     ) -> Result<Vec<ForgePullRequest>, CommandError>;
+    fn get_pull_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+    ) -> Result<PullRequestDetail, CommandError>;
+    fn get_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+    ) -> Result<PullRequestDiff, CommandError>;
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError>;
     fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError>;
     fn post_note(
@@ -206,14 +408,360 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+    fn submit_review(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        verdict: PrReviewVerdict,
+        body: &str,
+    ) -> Result<String, CommandError>;
+    fn merge_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        head_oid: &str,
+    ) -> Result<String, CommandError>;
+    /// Verifies live credentials for `host`, returning the authenticated username if available.
+    fn verify_auth(&self, host: &str) -> Result<Option<String>, CommandError>;
+}
+
+/// Central registry owning all five forge providers and coordinating remote dispatch.
+pub struct ForgeRegistry {
+    github: github_provider::GitHubProvider,
+    gitlab: gitlab::GitLabProvider,
+    bitbucket: bitbucket::BitbucketProvider,
+    gitea: gitea::GiteaForgejoProvider,
+    forgejo: gitea::GiteaForgejoProvider,
+}
+
+impl Default for ForgeRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ForgeRegistry {
+    pub fn new() -> Self {
+        Self {
+            github: github_provider::GitHubProvider::new(),
+            gitlab: gitlab::GitLabProvider::new(),
+            bitbucket: bitbucket::BitbucketProvider::new(),
+            gitea: gitea::GiteaForgejoProvider::gitea(),
+            forgejo: gitea::GiteaForgejoProvider::forgejo(),
+        }
+    }
+
+    pub fn provider(&self, kind: ForgeKind) -> &dyn ForgeProvider {
+        match kind {
+            ForgeKind::GitHub => &self.github,
+            ForgeKind::GitLab => &self.gitlab,
+            ForgeKind::Bitbucket => &self.bitbucket,
+            ForgeKind::Gitea => &self.gitea,
+            ForgeKind::Forgejo => &self.forgejo,
+        }
+    }
+
+    pub fn capabilities(&self, kind: ForgeKind) -> ForgeCapabilities {
+        self.provider(kind).capabilities()
+    }
+
+    /// Loads the unified [`RemoteContext`] for `repo_path`, optionally targeting a specific
+    /// Git remote name (otherwise selecting `origin` or the first recognized forge remote).
+    pub fn load_remote_context(&self, repo_path: &str, remote_name: Option<&str>) -> RemoteContext {
+        let available_remotes = list_forge_remotes(repo_path).unwrap_or_default();
+        let selected = match select_named_remote(&available_remotes, remote_name) {
+            Some(found) => found,
+            None => {
+                if let Some(requested) = remote_name {
+                    return RemoteContext::unavailable(
+                        Some(format!(
+                            "Remote '{requested}' is not a recognized Git forge remote."
+                        )),
+                        available_remotes,
+                    );
+                }
+                // Fall back to existing GitHub context loader so repositories with no remotes
+                // or custom GitHub setups surface the exact same diagnostic message.
+                let gh = load_github_context(repo_path);
+                let caps = if gh.available {
+                    self.capabilities(ForgeKind::GitHub)
+                } else {
+                    ForgeCapabilities::default()
+                };
+                return RemoteContext::from_github_context(gh, None, available_remotes, caps);
+            }
+        };
+
+        let caps = self.capabilities(selected.repo.kind);
+        if selected.repo.kind == ForgeKind::GitHub {
+            let gh = load_github_context(repo_path);
+            return RemoteContext::from_github_context(gh, Some(selected), available_remotes, caps);
+        }
+
+        self.load_provider_context(&selected, available_remotes)
+    }
+
+    fn load_provider_context(
+        &self,
+        selected: &NamedForgeRemote,
+        available_remotes: Vec<NamedForgeRemote>,
+    ) -> RemoteContext {
+        let repo = &selected.repo;
+        let provider = self.provider(repo.kind);
+        let caps = provider.capabilities();
+
+        let mut warnings = Vec::new();
+        let (pull_requests, prs_error) = match provider.list_pull_requests(repo) {
+            Ok(prs) => (prs.into_iter().map(PullRequestInfo::from).collect(), None),
+            Err(err) => {
+                let msg = err.into_message();
+                warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
+                (Vec::new(), Some(msg))
+            }
+        };
+        let (issues, issues_error) = match provider.list_issues(repo) {
+            Ok(list) => (list.into_iter().map(IssueInfo::from).collect(), None),
+            Err(err) => {
+                let msg = err.into_message();
+                warnings.push(format!("{} issues: {msg}", repo.kind.label()));
+                (Vec::new(), Some(msg))
+            }
+        };
+        let (pipelines, workflow_runs, pipelines_error) = if caps.pipelines {
+            match provider.list_pipelines(repo) {
+                Ok(runs) => {
+                    let wf: Vec<WorkflowRunInfo> =
+                        runs.iter().cloned().map(WorkflowRunInfo::from).collect();
+                    (runs, wf, None)
+                }
+                Err(err) => {
+                    let msg = err.into_message();
+                    warnings.push(format!("{} pipelines: {msg}", repo.kind.label()));
+                    (Vec::new(), Vec::new(), Some(msg))
+                }
+            }
+        } else {
+            (Vec::new(), Vec::new(), None)
+        };
+
+        let all_failed = prs_error.is_some()
+            && issues_error.is_some()
+            && (!caps.pipelines || pipelines_error.is_some());
+        let top_error = if all_failed {
+            prs_error.clone().or_else(|| issues_error.clone())
+        } else {
+            None
+        };
+
+        RemoteContext {
+            available: !all_failed,
+            cli_present: true,
+            forge: Some(repo.clone()),
+            remote_name: Some(selected.remote_name.clone()),
+            available_remotes,
+            capabilities: caps,
+            host: repo.host.clone(),
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            html_url: repo.html_url(),
+            pull_requests,
+            prs_truncated: false,
+            prs_error,
+            issues,
+            issues_truncated: false,
+            issues_error,
+            pipelines,
+            pipelines_truncated: false,
+            pipelines_error: pipelines_error.clone(),
+            workflow_runs,
+            runs_error: pipelines_error,
+            runs_truncated: false,
+            releases: Vec::new(),
+            releases_truncated: false,
+            releases_error: None,
+            error: top_error,
+            warnings,
+        }
+    }
+
+    pub fn view_pull_request(
+        &self,
+        repo_path: &str,
+        number: u64,
+        remote_name: Option<&str>,
+    ) -> Result<PullRequestDetail, CommandError> {
+        let named = resolve_forge_remote(repo_path, remote_name)?;
+        if named.repo.kind == ForgeKind::GitHub {
+            return crate::github::view_pull_request(repo_path, number);
+        }
+        self.provider(named.repo.kind)
+            .get_pull_request_detail(&named.repo, number)
+    }
+
+    pub fn fetch_pull_request_diff(
+        &self,
+        repo_path: &str,
+        number: u64,
+        remote_name: Option<&str>,
+    ) -> Result<PullRequestDiff, CommandError> {
+        let named = resolve_forge_remote(repo_path, remote_name)?;
+        if named.repo.kind == ForgeKind::GitHub {
+            return crate::github::fetch_pull_request_diff(repo_path, number);
+        }
+        self.provider(named.repo.kind)
+            .get_pull_request_diff(&named.repo, number)
+    }
+
+    /// Builds a deterministic command-gate argv representing a non-GitHub forge mutation so
+    /// every published review, comment, or merge is judged and logged by the policy gate.
+    pub fn non_github_pr_action_gate_argv(
+        repo: &ForgeRepoRef,
+        action: &PrAction,
+    ) -> Result<Vec<String>, CommandError> {
+        let kind_str = repo.kind.as_str().to_string();
+        let target = format!("{}/{}", repo.host, repo.full_path);
+        match action {
+            PrAction::Review {
+                number, verdict, ..
+            } => {
+                let verb = match verdict {
+                    PrReviewVerdict::Approve => "approve",
+                    PrReviewVerdict::RequestChanges => "request-changes",
+                    PrReviewVerdict::Comment => "comment",
+                };
+                Ok(vec![
+                    "forge".into(),
+                    kind_str,
+                    "pr".into(),
+                    verb.into(),
+                    number.to_string(),
+                    "--repo".into(),
+                    target,
+                ])
+            }
+            PrAction::Merge {
+                number,
+                method,
+                delete_branch,
+                ..
+            } => {
+                let method_flag = match method {
+                    PrMergeMethod::Merge => "merge",
+                    PrMergeMethod::Squash => "squash",
+                    PrMergeMethod::Rebase => "rebase",
+                };
+                let mut argv = vec![
+                    "forge".into(),
+                    kind_str,
+                    "pr".into(),
+                    "merge".into(),
+                    number.to_string(),
+                    "--method".into(),
+                    method_flag.into(),
+                    "--repo".into(),
+                    target,
+                ];
+                if *delete_branch {
+                    argv.push("--delete-branch".into());
+                }
+                Ok(argv)
+            }
+            PrAction::Create { .. } => Err(CommandError::plain(format!(
+                "Creating a {} directly is currently supported for GitHub remotes; open {} in your browser to create one.",
+                repo.kind.pr_noun(),
+                repo.html_url()
+            ))),
+        }
+    }
+
+    /// Executes a non-GitHub PR/MR action after the command gate has approved it.
+    pub fn execute_non_github_pr_action(
+        &self,
+        repo: &ForgeRepoRef,
+        action: &PrAction,
+    ) -> Result<String, CommandError> {
+        let provider = self.provider(repo.kind);
+        match action {
+            PrAction::Review {
+                number,
+                verdict,
+                body,
+            } => {
+                if *verdict == PrReviewVerdict::Comment {
+                    let receipt = provider.post_note(repo, *number, body)?;
+                    Ok(receipt
+                        .url
+                        .unwrap_or_else(|| format!("Comment posted (#{})", receipt.id)))
+                } else {
+                    provider.submit_review(repo, *number, *verdict, body)
+                }
+            }
+            PrAction::Merge {
+                number,
+                method,
+                delete_branch,
+                head_oid,
+            } => provider.merge_pull_request(repo, *number, *method, *delete_branch, head_oid),
+            PrAction::Create { .. } => Err(CommandError::plain(format!(
+                "Creating a {} directly is currently supported for GitHub remotes.",
+                repo.kind.pr_noun()
+            ))),
+        }
+    }
+
+    /// Builds the `git fetch` argv for checking out a non-GitHub PR/MR ref locally.
+    pub fn non_github_checkout_fetch_argv(
+        remote_name: &str,
+        kind: ForgeKind,
+        number: u64,
+    ) -> Result<(Vec<String>, String), CommandError> {
+        if number == 0 {
+            return Err(CommandError::plain("Pull request number must be non-zero"));
+        }
+        let local_branch = format!("pr-{number}");
+        let refspec = match kind {
+            ForgeKind::GitLab => format!("refs/merge-requests/{number}/head:{local_branch}"),
+            ForgeKind::Gitea | ForgeKind::Forgejo => {
+                format!("refs/pull/{number}/head:{local_branch}")
+            }
+            ForgeKind::Bitbucket => {
+                return Err(CommandError::plain(
+                    "Bitbucket Cloud does not expose fetchable PR refspecs; fetch the source branch directly.",
+                ));
+            }
+            ForgeKind::GitHub => format!("refs/pull/{number}/head:{local_branch}"),
+        };
+        Ok((
+            vec!["git".into(), "fetch".into(), remote_name.into(), refspec],
+            local_branch,
+        ))
+    }
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
-/// `gitlab.*` and explicitly configured self-hosted GitLab domains), and Bitbucket.
+/// `gitlab.*` and explicitly configured custom hosts), Bitbucket, Gitea, and Forgejo
+/// (including `codeberg.org`).
 pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeKind> {
+    let custom_hosts = accounts::configured_custom_forge_hosts();
+    classify_forge_host_with_custom(host, self_hosted_gitlab_hosts, &custom_hosts)
+}
+
+pub fn classify_forge_host_with_custom(
+    host: &str,
+    self_hosted_gitlab_hosts: &[String],
+    custom_hosts: &[accounts::ForgeHostConfig],
+) -> Option<ForgeKind> {
     let h = host.trim().to_ascii_lowercase();
     if h.is_empty() {
         return None;
+    }
+    if let Some(matched) = custom_hosts
+        .iter()
+        .find(|cfg| cfg.host.trim().eq_ignore_ascii_case(&h))
+    {
+        return Some(matched.kind);
     }
     if is_github_host(&h) {
         return Some(ForgeKind::GitHub);
@@ -230,12 +778,27 @@ pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> O
     if h == "bitbucket.org" || h.ends_with(".bitbucket.org") {
         return Some(ForgeKind::Bitbucket);
     }
+    if h == "codeberg.org" || h.starts_with("forgejo.") {
+        return Some(ForgeKind::Forgejo);
+    }
+    if h == "gitea.com" || h.ends_with(".gitea.com") || h.starts_with("gitea.") {
+        return Some(ForgeKind::Gitea);
+    }
     None
 }
 
 /// Parses and classifies a Git remote URL (SSH scp-style, `ssh://`, `git://`, `https://`, `http://`)
 /// into a [`ForgeRepoRef`]. Strips embedded credentials and `.git` suffix safely.
 pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeRepoRef> {
+    let custom_hosts = accounts::configured_custom_forge_hosts();
+    classify_remote_url_with_custom(url, self_hosted_gitlab_hosts, &custom_hosts)
+}
+
+pub fn classify_remote_url_with_custom(
+    url: &str,
+    self_hosted_gitlab_hosts: &[String],
+    custom_hosts: &[accounts::ForgeHostConfig],
+) -> Option<ForgeRepoRef> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
@@ -290,7 +853,8 @@ pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Op
         host.to_ascii_lowercase()
     };
 
-    let kind = classify_forge_host(&canonical_host, self_hosted_gitlab_hosts)?;
+    let kind =
+        classify_forge_host_with_custom(&canonical_host, self_hosted_gitlab_hosts, custom_hosts)?;
 
     let clean_path = raw_path
         .trim()
@@ -325,14 +889,14 @@ pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Op
     })
 }
 
-/// Selects the primary trusted forge remote from `git remote -v` output.
-pub fn pick_forge_remote(
+/// Lists all recognized forge remotes from `git remote -v` output (fetch URLs only, deduplicated
+/// by remote name, with `origin` ordered first if present).
+pub fn parse_forge_remotes(
     remote_v_output: &str,
     self_hosted_gitlab_hosts: &[String],
-) -> Option<NamedForgeRemote> {
-    let mut origin: Option<NamedForgeRemote> = None;
-    let mut first: Option<NamedForgeRemote> = None;
-
+) -> Vec<NamedForgeRemote> {
+    let custom_hosts = accounts::configured_custom_forge_hosts();
+    let mut out: Vec<NamedForgeRemote> = Vec::new();
     for line in remote_v_output.lines() {
         let mut parts = line.split_whitespace();
         let Some(name) = parts.next() else {
@@ -344,25 +908,47 @@ pub fn pick_forge_remote(
         if matches!(parts.next(), Some("(push)")) {
             continue;
         }
-        if let Some(repo) = classify_remote_url(url, self_hosted_gitlab_hosts) {
-            let named = NamedForgeRemote {
+        if out.iter().any(|existing| existing.remote_name == name) {
+            continue;
+        }
+        if let Some(repo) =
+            classify_remote_url_with_custom(url, self_hosted_gitlab_hosts, &custom_hosts)
+        {
+            out.push(NamedForgeRemote {
                 remote_name: name.to_string(),
                 repo,
-            };
-            if name == "origin" {
-                origin = Some(named);
-                break;
-            }
-            if first.is_none() {
-                first = Some(named);
-            }
+            });
         }
     }
+    if let Some(pos) = out.iter().position(|r| r.remote_name == "origin") {
+        let origin = out.remove(pos);
+        out.insert(0, origin);
+    }
+    out
+}
 
-    origin.or(first)
+/// Selects the primary trusted forge remote from `git remote -v` output.
+pub fn pick_forge_remote(
+    remote_v_output: &str,
+    self_hosted_gitlab_hosts: &[String],
+) -> Option<NamedForgeRemote> {
+    parse_forge_remotes(remote_v_output, self_hosted_gitlab_hosts)
+        .into_iter()
+        .next()
+}
+
+fn select_named_remote(
+    remotes: &[NamedForgeRemote],
+    remote_name: Option<&str>,
+) -> Option<NamedForgeRemote> {
+    if let Some(requested) = remote_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return remotes.iter().find(|r| r.remote_name == requested).cloned();
+    }
+    remotes.first().cloned()
 }
 
 /// Reads configured self-hosted GitLab hosts from `WAYLODE_GITLAB_HOSTS` (comma-separated).
+/// Retained for backward compatibility; prefer [`accounts::ForgeAccountStore`].
 pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
     std::env::var("WAYLODE_GITLAB_HOSTS")
         .unwrap_or_default()
@@ -372,44 +958,61 @@ pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
         .collect()
 }
 
-/// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
-pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
+/// Lists all recognized Git forge remotes configured on `repo_path`.
+pub fn list_forge_remotes(repo_path: &str) -> Result<Vec<NamedForgeRemote>, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stdout = git_text(&repo, &["remote", "-v"])?;
     let extra_hosts = configured_self_hosted_gitlab_hosts();
-    Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+    Ok(parse_forge_remotes(&stdout, &extra_hosts))
 }
 
-/// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
+/// Resolves a specific (or default primary) forge remote for `repo_path`.
+pub fn resolve_forge_remote(
+    repo_path: &str,
+    remote_name: Option<&str>,
+) -> Result<NamedForgeRemote, CommandError> {
+    let remotes = list_forge_remotes(repo_path)?;
+    select_named_remote(&remotes, remote_name).ok_or_else(|| match remote_name {
+        Some(name) => CommandError::from(format!("Remote '{name}' is not a recognized forge")),
+        None => CommandError::from("No recognized Git forge remote configured"),
+    })
+}
+
+/// Discovers the repository's primary configured Git forge remote.
+pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
+    let remotes = list_forge_remotes(repo_path)?;
+    Ok(remotes.into_iter().next().map(|named| named.repo))
+}
+
+/// Loads unified context for a non-GitHub forge using [`ForgeProvider`].
+#[allow(dead_code)]
 pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
-    let provider: Box<dyn ForgeProvider> = match repo.kind {
-        ForgeKind::GitLab => Box::new(gitlab::GitLabProvider::new()),
-        ForgeKind::Bitbucket => Box::new(bitbucket::BitbucketProvider::new()),
-        ForgeKind::GitHub => {
-            return GitHubContext {
-                available: false,
-                cli_present: false,
-                host: repo.host.clone(),
-                owner: repo.owner.clone(),
-                repo: repo.name.clone(),
-                html_url: repo.html_url(),
-                pull_requests: Vec::new(),
-                prs_truncated: false,
-                prs_error: None,
-                issues: Vec::new(),
-                issues_truncated: false,
-                issues_error: None,
-                workflow_runs: Vec::new(),
-                runs_error: None,
-                runs_truncated: false,
-                releases: Vec::new(),
-                releases_truncated: false,
-                releases_error: None,
-                error: Some("Use GitHub provider for GitHub remotes".to_string()),
-                warnings: Vec::new(),
-            };
-        }
-    };
+    let registry = ForgeRegistry::new();
+    let provider = registry.provider(repo.kind);
+    if repo.kind == ForgeKind::GitHub {
+        return GitHubContext {
+            available: false,
+            cli_present: false,
+            host: repo.host.clone(),
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            html_url: repo.html_url(),
+            pull_requests: Vec::new(),
+            prs_truncated: false,
+            prs_error: None,
+            issues: Vec::new(),
+            issues_truncated: false,
+            issues_error: None,
+            workflow_runs: Vec::new(),
+            runs_error: None,
+            runs_truncated: false,
+            releases: Vec::new(),
+            releases_truncated: false,
+            releases_error: None,
+            error: Some("Use GitHub provider for GitHub remotes".to_string()),
+            warnings: Vec::new(),
+        };
+    }
 
     let mut warnings = Vec::new();
     let (pull_requests, prs_error) = match provider.list_pull_requests(repo) {
@@ -610,11 +1213,19 @@ pub(crate) fn forge_http_request(
     headers: &[(&str, &str, bool)],
     json_body: Option<&serde_json::Value>,
 ) -> Result<ForgeHttpResponse, CommandError> {
+    forge_http_request_with_accept(method, url, "application/json", headers, json_body)
+}
+
+pub(crate) fn forge_http_request_with_accept(
+    method: Method,
+    url: Url,
+    accept: &str,
+    headers: &[(&str, &str, bool)],
+    json_body: Option<&serde_json::Value>,
+) -> Result<ForgeHttpResponse, CommandError> {
     let client = forge_http_client()?;
 
-    let mut req = client
-        .request(method, url)
-        .header(header::ACCEPT, "application/json");
+    let mut req = client.request(method, url).header(header::ACCEPT, accept);
     for &(name, value, sensitive) in headers {
         let mut hv = HeaderValue::from_str(value)
             .map_err(|_| CommandError::from(format!("Invalid HTTP header '{name}'")))?;
@@ -764,5 +1375,90 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn classifies_gitea_forgejo_codeberg_and_custom_hosts() {
+        let cb =
+            classify_remote_url_with_custom("git@codeberg.org:acme/cli.git", &[], &[]).unwrap();
+        assert_eq!(cb.kind, ForgeKind::Forgejo);
+        assert_eq!(cb.host, "codeberg.org");
+        assert_eq!(cb.slug(), "acme/cli");
+
+        let gitea =
+            classify_remote_url_with_custom("https://gitea.example.org/team/app.git", &[], &[])
+                .unwrap();
+        assert_eq!(gitea.kind, ForgeKind::Gitea);
+
+        let custom = vec![accounts::ForgeHostConfig {
+            id: "forgejo:code.acme.org".into(),
+            kind: ForgeKind::Forgejo,
+            label: "Acme Code".into(),
+            host: "code.acme.org".into(),
+            api_base_url: "https://code.acme.org".into(),
+        }];
+        let custom_ref =
+            classify_remote_url_with_custom("https://code.acme.org/eng/service.git", &[], &custom)
+                .unwrap();
+        assert_eq!(custom_ref.kind, ForgeKind::Forgejo);
+        assert_eq!(custom_ref.host, "code.acme.org");
+    }
+
+    #[test]
+    fn registry_registers_all_five_forges_with_explicit_capabilities() {
+        let reg = ForgeRegistry::new();
+        for kind in [
+            ForgeKind::GitHub,
+            ForgeKind::GitLab,
+            ForgeKind::Bitbucket,
+            ForgeKind::Gitea,
+            ForgeKind::Forgejo,
+        ] {
+            let p = reg.provider(kind);
+            assert_eq!(p.kind(), kind);
+            let caps = p.capabilities();
+            assert!(caps.diffs && caps.approvals && caps.merges && caps.comments);
+        }
+        assert!(reg.capabilities(ForgeKind::GitHub).releases);
+        assert!(!reg.capabilities(ForgeKind::Bitbucket).checkout);
+        assert!(reg.capabilities(ForgeKind::GitLab).checkout);
+        assert!(reg.capabilities(ForgeKind::Gitea).pipelines);
+        assert!(reg.capabilities(ForgeKind::Forgejo).pipelines);
+    }
+
+    #[test]
+    fn non_github_gate_argv_is_deterministic() {
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.acme.org".into(),
+            owner: "core".into(),
+            name: "api".into(),
+            full_path: "core/api".into(),
+        };
+        let argv = ForgeRegistry::non_github_pr_action_gate_argv(
+            &repo,
+            &PrAction::Merge {
+                number: 42,
+                method: PrMergeMethod::Squash,
+                delete_branch: true,
+                head_oid: "abc1234".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "forge",
+                "git_lab",
+                "pr",
+                "merge",
+                "42",
+                "--method",
+                "squash",
+                "--repo",
+                "gitlab.acme.org/core/api",
+                "--delete-branch"
+            ]
+        );
     }
 }

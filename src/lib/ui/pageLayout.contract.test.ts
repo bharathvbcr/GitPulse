@@ -16,7 +16,7 @@ const css = read("src/app.css");
 
 /** The pages design-lint rule 19 always reads: the survey pages plus Health. */
 const PAGES = [
-  "StoragePanel", "FirebasePanel", "GitHubPanel", "CodeStackViewer", "WorkView", "HygienePanel",
+  "StoragePanel", "FirebasePanel", "RemotePanel", "CodeStackViewer", "WorkView", "HygienePanel",
   "RepoPanel", "OutgoingCommitReview", "CoverageViewer", "GlobalCleaner", "AgentsView", "HealthPanel",
 ].map((n) => `src/lib/components/${n}.svelte`);
 
@@ -113,15 +113,15 @@ describe("migrated pages carry no fixed content cap", () => {
   });
 
   it("the full-pane pages sit in PageBody or gp-page", () => {
-    for (const name of ["StoragePanel", "GitHubPanel", "HealthPanel", "CodeStackViewer"]) {
+    for (const name of ["StoragePanel", "RemotePanel", "HealthPanel", "CodeStackViewer"]) {
       expect(read(`src/lib/components/${name}.svelte`), name).toMatch(/<PageBody\b/);
     }
     expect(read("src/lib/components/AgentsView.svelte")).toMatch(/class="gp-page"/);
     expect(read("src/lib/components/pulse/PulseView.svelte")).toMatch(/class="gp-page /);
   });
 
-  it("GitHubPanel's listings split on the pane's width, not the window's", () => {
-    const text = read("src/lib/components/GitHubPanel.svelte");
+  it("RemotePanel's listings split on the pane's width, not the window's", () => {
+    const text = read("src/lib/components/RemotePanel.svelte");
     expect(text).toMatch(/grid-cols-1 @4xl:grid-cols-3/);
     expect(text).toMatch(/@4xl:col-span-2/);
     expect(text).not.toMatch(/\bxl:(?:grid-cols|col-span)/);
@@ -129,7 +129,7 @@ describe("migrated pages carry no fixed content cap", () => {
 
   it("no page-layout class is keyed to a viewport breakpoint", () => {
     const files = [
-      "StoragePanel", "GitHubPanel", "HealthPanel", "WorkView", "GlobalCleaner", "PolicyActivity",
+      "StoragePanel", "RemotePanel", "HealthPanel", "WorkView", "GlobalCleaner", "PolicyActivity",
       "ManviConnection", "BranchTagCleanup", "FleetPulse", "pulse/PulseView", "pulse/PulseDora",
       "pulse/PulseHygiene", "pulse/PulseCodeAge", "pulse/PulseRhythm", "pulse/PulseKnowledgeMap",
       "pulse/PulseExtensionChurn", "health/HostLoadSection",

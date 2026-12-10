@@ -173,10 +173,10 @@ describe("validateWorkResponse", () => {
 
   it("maps all violations to a single command-scoped exception", () => {
     expect(() =>
-      validateWorkResponse("cmd_github_context", {
+      validateWorkResponse("cmd_remote_context", {
         available: true,
         pull_requests: [{ title: "x", head_ref: 1, url: "x", ci_status: "queued", review_decision: "approve", number: 1, is_draft: false }],
       }),
-    ).toThrow("cmd_github_context: invalid response");
+    ).toThrow("cmd_remote_context: invalid response");
   });
 });

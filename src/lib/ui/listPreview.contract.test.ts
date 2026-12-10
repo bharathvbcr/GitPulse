@@ -29,7 +29,7 @@ const CONVERTED: readonly { file: string; slices: boolean }[] = [
   { file: "components/health/GithubAlertsSection.svelte", slices: false },
   { file: "components/health/HostLoadSection.svelte", slices: true },
   { file: "components/health/TerminalIncidentsSection.svelte", slices: true },
-  { file: "components/GitHubPanel.svelte", slices: true },
+  { file: "components/RemotePanel.svelte", slices: true },
   { file: "components/DeliveryTimeline.svelte", slices: true },
   { file: "components/StoragePanel.svelte", slices: true },
   { file: "components/HygienePanel.svelte", slices: true },

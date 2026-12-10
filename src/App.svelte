@@ -142,7 +142,7 @@
   const loadStoragePanel = () => import("./lib/components/StoragePanel.svelte");
   const loadTerminalPanel = () => import("./lib/components/TerminalPanel.svelte");
   const loadCodeStackViewer = () => import("./lib/components/CodeStackViewer.svelte");
-  const loadGitHubPanel = () => import("./lib/components/GitHubPanel.svelte");
+  const loadRemotePanel = () => import("./lib/components/RemotePanel.svelte");
   const loadReflogViewer = () => import("./lib/components/ReflogViewer.svelte");
   const loadSuspectsList = () => import("./lib/components/SuspectsList.svelte");
   const loadRepoMapPanel = () => import("./lib/components/RepoMapPanel.svelte");
@@ -1957,7 +1957,7 @@
               {#if $repoStore.activeTab === "work"}
                 <WorkspaceView
                   loadConflict={loadConflictEditor}
-                  loadGitHub={loadGitHubPanel}
+                  loadGitHub={loadRemotePanel}
                   loadStack={loadCodeStackViewer}
                 />
               {:else if $repoStore.activeTab === "mavi"}

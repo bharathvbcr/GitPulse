@@ -53,7 +53,7 @@ export function validateWorkResponse(command: string, value: unknown): void {
         });
         break;
       }
-      case "cmd_github_context": {
+      case "cmd_remote_context": {
         const v = record(value); flag(v.available); nullableText(v.error); nullableText(v.runs_error);
         if (v.prs_error != null) nullableText(v.prs_error);
         if (v.warnings != null) texts(v.warnings);
