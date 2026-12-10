@@ -21,7 +21,7 @@ interface TourState extends Progress { open: boolean; error: string | null }
 type TourStorage = Pick<Storage, "getItem" | "setItem">;
 
 function parseProgress(raw: string | null): Progress {
-  const initial: Progress = { version: 1, step: 0, status: "active" };
+  const initial: Progress = { version: 1, step: 0, status: "deferred" };
   if (!raw) return initial;
   const value: unknown = JSON.parse(raw);
   if (typeof value !== "object" || !value || !("version" in value) || value.version !== 1 ||
@@ -32,7 +32,7 @@ function parseProgress(raw: string | null): Progress {
 }
 
 export function createProductTour(storage: () => TourStorage) {
-  let state: TourState = { version: 1, step: 0, status: "active", open: false, error: null };
+  let state: TourState = { version: 1, step: 0, status: "deferred", open: false, error: null };
   let initialized = false;
   const { subscribe, set } = writable(state);
   const publish = (patch: Partial<TourState>) => { state = { ...state, ...patch }; set(state); };
@@ -54,14 +54,15 @@ export function createProductTour(storage: () => TourStorage) {
   }
   return {
     subscribe,
-    initialize() {
+    initialize(options?: { autoOpen?: boolean }) {
       if (initialized) return;
       initialized = true;
+      const autoOpen = options?.autoOpen ?? false;
       try {
         const progress = parseProgress(storage().getItem(STORAGE_KEY));
-        publish({ ...progress, open: progress.status === "active" });
+        publish({ ...progress, open: autoOpen && progress.status === "active" });
       } catch {
-        publish({ open: true, error: "Walkthrough progress couldn't be loaded. You can continue from the beginning." });
+        publish({ open: false, status: "deferred", error: "Walkthrough progress couldn't be loaded. You can continue from the beginning." });
       }
     },
     open() {

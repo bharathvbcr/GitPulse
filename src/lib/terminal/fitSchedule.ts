@@ -77,8 +77,14 @@ export const FIT_BURST_QUIET_MS = 100;
  * of never.
  */
 export const FIT_BURST_MAX_WAIT_MS = 4000;
-/** And for a layout change that moves many panes at once (unzoom). */
+/** And for a layout change that moves many panes at once (unzoom, split). */
 export const FIT_UNZOOM_SETTLE_MS = 100;
+/** Layout holds whose settle timer must not be bypassed by intermediate `settle()` or `reveal()` calls. */
+export const LAYOUT_HOLD_CAUSES: readonly ResizeCause[] = ["unzoom", "split"];
+
+function isLayoutHold(cause: ResizeCause): boolean {
+  return LAYOUT_HOLD_CAUSES.includes(cause);
+}
 
 export interface FitSchedulerOptions {
   minIntervalMs?: number;
@@ -131,6 +137,11 @@ export interface FitScheduler {
    * with `cause`. Each call extends the hold.
    */
   hold(cause: ResizeCause, quietMs?: number): void;
+  /**
+   * Whether a hold is currently active. When `causes` is supplied, returns true
+   * only if the active hold's cause is one of `causes`.
+   */
+  isHeld(causes?: readonly ResizeCause[]): boolean;
   /**
    * The terminal is being shown, or the metrics under its grid changed: fit
    * once on the next animation frame, which is after the layout that made it
@@ -200,6 +211,11 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
 
   const settleFit: FitScheduler["settle"] = (after, cause) => {
     if (after) afterFit.add(after);
+    // Layout holds (unzoom, split) own the next fit so sibling panes settle
+    // once after the layout stops moving; queued `afterFit` callbacks run when
+    // that hold finishes. Non-layout holds (e.g. window-resize) still allow a
+    // reveal to fit on the next frame.
+    if (held && isLayoutHold(holdCause)) return;
     if (cause) pendingCause = cause;
     dragDirty = false;
     dropTimer();
@@ -275,6 +291,10 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
         if (dragging) dragDirty = true;
         else settleFit(undefined, holdCause);
       }, quietMs);
+    },
+    isHeld(causes) {
+      if (!held) return false;
+      return causes ? causes.includes(holdCause) : true;
     },
     observed() {
       const at = now();

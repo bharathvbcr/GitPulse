@@ -256,7 +256,7 @@ impl InnerWebView {
   pub fn new_gtk<W>(
     container: &W,
     mut attributes: WebViewAttributes,
-    pl_attrs: super::PlatformSpecificWebViewAttributes,
+    mut pl_attrs: super::PlatformSpecificWebViewAttributes,
   ) -> Result<Self>
   where
     W: IsA<gtk::Container>,
@@ -316,6 +316,15 @@ impl InnerWebView {
 
     // Webview handlers
     Self::attach_handlers(&webview, web_context, &mut attributes);
+
+    // Web content process termination handler
+    if let Some(on_web_content_process_terminate_handler) =
+      pl_attrs.on_web_content_process_terminate_handler.take()
+    {
+      webview.connect_web_process_terminated(move |_webview, _reason| {
+        on_web_content_process_terminate_handler();
+      });
+    }
 
     // IPC handler
     let ipc_enabled = attributes.ipc_handler.is_some();

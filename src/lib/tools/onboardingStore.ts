@@ -27,13 +27,14 @@ import {
   type VerifyReport,
 } from "./externalTools";
 
-import { getDevcouncilSuite } from "../codeintel/client";
 import type { SuiteReport } from "../codeintel/types";
 import type { DevcouncilPreset } from "./devcouncilInstall";
 import { formatError } from "../ui/formatError";
 import { describeError } from "../ui/copy/describeFailure";
+import { onboardingCoordinator } from "./onboardingCoordinator";
+import { markChecklistItem } from "./gettingStartedStore";
 
-export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
+export type WizardStep = "explain" | "install" | "connect";
 
 export interface StackInstallState {
   active: boolean;
@@ -118,10 +119,15 @@ export const onboardingStore = {
   }),
 };
 
-export async function refreshToolsStatus(): Promise<ToolsStatus | null> {
+export async function refreshToolsStatus(options?: {
+  forceRefresh?: boolean;
+}): Promise<ToolsStatus | null> {
+  const forceRefresh = options?.forceRefresh ?? true;
   try {
-    await refreshToolCapability();
-    const next = await getExternalToolsStatus();
+    if (forceRefresh) {
+      await refreshToolCapability();
+    }
+    const next = await getExternalToolsStatus({ forceRefresh });
     status.set(next);
     loadError.set(null);
     return next;
@@ -135,14 +141,30 @@ let toolsStatusFirstRead: Promise<ToolsStatus | null> | null = null;
 
 /**
  * The tools status for a surface that only needs it to exist: one read for
- * every caller, attempted once. A failed read is not retried from here (its
- * error is in `loadError`); `refreshToolsStatus` is what asks again.
+ * every caller, attempted once. Uses lightweight mode so inline notices do not
+ * invalidate `tool_capability` or spawn `probe_version` subprocesses. A failed
+ * read is not retried from here (its error is in `loadError`);
+ * `refreshToolsStatus` is what asks again.
  */
 export function ensureToolsStatus(): Promise<ToolsStatus | null> {
   const known = get(status);
   if (known) return Promise.resolve(known);
-  toolsStatusFirstRead ??= refreshToolsStatus();
+  toolsStatusFirstRead ??= refreshToolsStatus({ forceRefresh: false });
   return toolsStatusFirstRead;
+}
+
+/**
+ * Cold-start tool check: reads tool config first, skips status checks on
+ * returning launches (onboarding already dismissed or completed), and runs a
+ * lightweight cached status check on first-run launches.
+ */
+export async function initToolsOnLaunch(): Promise<void> {
+  const view = await refreshToolConfig();
+  if (!view) return;
+  if (view.config.onboarding.dismissed || view.config.onboarding.completed_at) {
+    return;
+  }
+  await refreshToolsStatus({ forceRefresh: false });
 }
 
 /** Test seam: forget the once-only first read. */
@@ -152,6 +174,7 @@ export function resetEnsureToolsStatus(): void {
 
 export async function refreshSuiteStatus(repoPath: string | null = null): Promise<SuiteReport | null> {
   try {
+    const { getDevcouncilSuite } = await import("../codeintel/client");
     const next = await getDevcouncilSuite(repoPath);
     suite.set(next);
     return next;
@@ -172,6 +195,7 @@ export async function refreshToolConfig(): Promise<ToolConfigView | null> {
 }
 
 export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep = "explain") {
+  onboardingCoordinator.claim("setup-wizard");
   wizard.set({
     open: true,
     tool,
@@ -189,6 +213,7 @@ export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep 
 
 export function closeSetupWizard() {
   wizard.update((w) => ({ ...w, open: false }));
+  onboardingCoordinator.release("setup-wizard");
 }
 
 export function setWizardStep(step: WizardStep) {
@@ -273,6 +298,7 @@ export async function runInstall(
     }
     if (outcome.ok) {
       verify.set(await verifyTool(tool));
+      markChecklistItem("optionalTools");
     }
     return outcome;
   } catch (e) {
@@ -391,6 +417,7 @@ export async function runInstallStack(
 
     await refreshToolsStatus();
     await refreshSuiteStatus();
+    markChecklistItem("optionalTools");
     return true;
   } finally {
     stackInstall.update((s) => ({ ...s, active: false, currentLabel: null }));
@@ -465,6 +492,7 @@ export async function finishSetup(): Promise<boolean> {
     actionError.set(formatError(e));
     return false;
   }
+  markChecklistItem("optionalTools");
   closeSetupWizard();
   return true;
 }

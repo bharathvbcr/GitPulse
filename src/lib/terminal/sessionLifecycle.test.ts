@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
+import { createAckCoalescer } from "./outputCredit";
 import { createSessionLifecycle, type SessionTransport } from "./sessionLifecycle";
 import { ProtectedSkip } from "./killOrigin";
 import { IpcError } from "../ipc/invoke";
@@ -797,6 +798,69 @@ describe("a view that goes away without Close", () => {
     await f.owner.close(); f.owner.dispose(); await flush();
   });
 
+  it("keeps keyboard input open on transient and exhausted ack failures without forcing restart", async () => {
+    const f = fixture();
+    await f.owner.start();
+    f.hooks.state.mockClear();
+
+    const ackCalls: Array<[string, number]> = [];
+    const retries: Array<() => void> = [];
+    let remainingFailures = 1;
+    const acks = createAckCoalescer(
+      async (sessionId, bytes) => {
+        ackCalls.push([sessionId, bytes]);
+        if (remainingFailures > 0) {
+          remainingFailures -= 1;
+          throw new Error("Terminal host socket reconnecting");
+        }
+      },
+      (run) => { run(); return () => {}; },
+      {
+        maxRetries: 2,
+        scheduleRetry: (retry) => {
+          retries.push(retry);
+          return () => {};
+        },
+        onError(sessionId, err) {
+          if (f.owner.isCurrent(sessionId)) {
+            f.owner.warn(`Output acknowledgement failed: ${String(err)}`);
+          }
+        },
+      },
+    );
+
+    // Transient rejection: owed bytes are re-queued and keyboard input stays active.
+    acks.add("native-a", 4096);
+    await flush();
+    expect(ackCalls).toEqual([["native-a", 4096]]);
+    expect(f.owner.write("ls\n")).toBe(true);
+    expect(f.hooks.warning).not.toHaveBeenCalled();
+    expect(f.hooks.state).not.toHaveBeenCalled();
+
+    // Retry re-sends the owed bytes and succeeds.
+    retries.shift()?.();
+    await flush();
+    expect(ackCalls).toEqual([["native-a", 4096], ["native-a", 4096]]);
+    expect(acks.owed()).toBe(0);
+    expect(f.hooks.warning).not.toHaveBeenCalled();
+
+    // Exhaust retries: non-fatal warning via hooks.warning, keyboard input still returns true.
+    remainingFailures = 10;
+    acks.add("native-a", 2048);
+    await flush();
+    while (retries.length > 0) {
+      retries.shift()?.();
+      await flush();
+    }
+    expect(f.hooks.warning).toHaveBeenCalledTimes(1);
+    expect(f.hooks.warning).toHaveBeenCalledWith(expect.stringContaining("Output acknowledgement failed"));
+    expect(f.hooks.state).not.toHaveBeenCalled();
+    expect(get(f.registry)[0].status).toBe("running");
+    expect(f.owner.write("pwd\n")).toBe(true);
+
+    await f.owner.close(); f.owner.dispose(); await flush();
+  });
+
   it("survives a storm: every tab at the session limit disposed at once, none killed, no slot leaked", async () => {
     const registry = createSessionRegistry();
     const { keep, adopted } = keeper();
@@ -901,3 +965,116 @@ describe("a start the backend refuses because the repository is not trusted", ()
     }
   });
 });
+
+describe("leave() listener cleanup when options.keep fails", () => {
+  it("unsubscribes the view output listener when options.keep returns null and keeps a stoppable exit-only slot", async () => {
+    const f = fixture({}, createSessionRegistry(), "tab-null", false, {
+      keep: vi.fn(async () => null),
+    });
+    await f.owner.start();
+    f.hooks.output.mockClear();
+    f.owner.dispose();
+    await flush();
+
+    expect(f.transport.detach).toHaveBeenCalledWith("native-a");
+    // Full view subscription was unsubscribed right after detach.
+    expect(f.unsubscribe).toHaveBeenCalledTimes(1);
+    // Subsequent output does not reach the disposed view's hooks.output.
+    f.output("after-detach");
+    expect(f.hooks.output).not.toHaveBeenCalled();
+    // Fallback registry slot stays listed and stoppable until the process exits.
+    expect(get(f.registry)).toHaveLength(1);
+    expect(get(f.registry)[0]?.status).toBe("Still running — its tab was closed");
+
+    f.exit();
+    expect(get(f.registry)).toHaveLength(0);
+    // Exit-only watcher was also unsubscribed on process exit.
+    expect(f.unsubscribe).toHaveBeenCalledTimes(2);
+  });
+
+  it("unsubscribes the view output listener when options.keep throws or adopt throws", async () => {
+    for (const keep of [
+      vi.fn(async () => { throw new Error("cmd_terminal_sessions failed"); }),
+      vi.fn(async () => () => { throw new Error("adopter failed"); }),
+    ]) {
+      const f = fixture({}, createSessionRegistry(), "tab-err", false, { keep });
+      await f.owner.start();
+      f.hooks.output.mockClear();
+      f.owner.dispose();
+      await flush();
+
+      expect(f.transport.detach).toHaveBeenCalledWith("native-a");
+      expect(f.unsubscribe).toHaveBeenCalledTimes(1);
+      f.output("ignored-after-detach");
+      expect(f.hooks.output).not.toHaveBeenCalled();
+      expect(get(f.registry)).toHaveLength(1);
+
+      f.exit();
+      expect(get(f.registry)).toHaveLength(0);
+      expect(f.unsubscribe).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("does not accumulate duplicate bus.subscribe listeners across repeated unmounts when options.keep fails", async () => {
+    const registry = createSessionRegistry();
+    const active = new Map<string, PtySessionHandlers>();
+    const subscribe = vi.fn((sessionId: string, h: PtySessionHandlers) => {
+      active.set(sessionId, h);
+      return () => {
+        if (active.get(sessionId) === h) active.delete(sessionId);
+      };
+    });
+    const bus = {
+      prepare: async () => () => {},
+      pendingCount: () => 0,
+      openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+      subscribe,
+    };
+
+    const hooksList: Array<ReturnType<typeof vi.fn>> = [];
+    for (let i = 0; i < 5; i++) {
+      const output = vi.fn();
+      hooksList.push(output);
+      const owner = createSessionLifecycle({
+        key: `tab-repeat-${i}`,
+        repoPath: "/repo",
+        label: "Shell",
+        registry,
+        bus,
+        keep: async () => null,
+        transport: {
+          spawn: async () => ({ id: `native-r-${i}`, shell: "/bin/sh", cwd: "/repo" }),
+          write: async () => {},
+          resize: async () => {},
+          kill: async () => {},
+          detach: async () => true,
+        },
+        hooks: { state: vi.fn(), started: vi.fn(), output, exit: vi.fn(), reset: vi.fn(), warning: vi.fn() },
+      });
+      await owner.start();
+      owner.dispose();
+      await flush();
+    }
+
+    // Only one lightweight exit-only watcher per live detached session; no output reaches disposed views.
+    expect(active.size).toBe(5);
+    for (let i = 0; i < 5; i++) {
+      active.get(`native-r-${i}`)?.onOutput(new TextEncoder().encode("post-detach"));
+      expect(hooksList[i]).not.toHaveBeenCalled();
+    }
+    // Exiting all five sessions tears down every watcher and releases every slot.
+    for (let i = 0; i < 5; i++) {
+      active.get(`native-r-${i}`)?.onExit({
+        id: `native-r-${i}`,
+        exit_code: 0,
+        signal: "",
+        error: null,
+        reaped: true,
+        ended_by_gitpulse: false,
+      });
+    }
+    expect(active.size).toBe(0);
+    expect(get(registry)).toHaveLength(0);
+  });
+});
+

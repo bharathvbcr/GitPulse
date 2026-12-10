@@ -375,11 +375,6 @@ fn layout(
         }
     }
     let mut paths = vec![(git_dir.to_path_buf(), RecursiveMode::Recursive)];
-    if let Some(common) = common {
-        if common != git_dir && common.exists() {
-            paths.push((common.to_path_buf(), RecursiveMode::Recursive));
-        }
-    }
     let mut entries = BTreeMap::new();
     for ancestor in &ancestors {
         let base = if ancestor.is_empty() {

@@ -53,6 +53,9 @@ pub async fn cmd_terminal_spawn(
         // `async fn` doing either parks a Tauri async-runtime worker.
         let defaults = crate::tool_config::agent_defaults();
         let sources = defaults.claude_setting_sources_arg();
+        // Inject launch-time PreToolUse guard hooks for supported hosts
+        // (Claude Code via `--settings`, Codex via `-c` config overrides) even
+        // when the user's profile has not enabled the Waylode plugin manually.
         let hook = match program.as_deref() {
             Some(provider) => crate::workbench::claude_hook::for_launch(provider.trim()),
             None => crate::workbench::claude_hook::HookInjection::NotApplicable,
@@ -196,6 +199,19 @@ pub async fn cmd_terminal_listening_ports(
     .await
 }
 
+/// Batched loopback TCP `LISTEN` port probe for multiple terminal sessions,
+/// sharing one host RPC round trip and one cached host process-table snapshot.
+#[tauri::command(async)]
+pub async fn cmd_terminal_listening_ports_batch(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_ids: Vec<String>,
+) -> Result<std::collections::HashMap<String, Vec<u16>>, String> {
+    crate::terminal::control_async(&state, "terminal_listening_ports_batch", move |state| {
+        crate::terminal::session_listening_ports_batch(state, &session_ids)
+    })
+    .await
+}
+
 /// The newest `max_bytes` of a session's saved output (default and ceiling:
 /// `MAX_TRANSCRIPT_TAIL_BYTES`), for a session still running or one that has
 /// ended, including one that ended before the app or the terminal host
@@ -239,23 +255,79 @@ pub async fn cmd_terminal_sessions(
 }
 
 /// Shows a session a reloaded page left running in a new tab, from now on on
-/// `on_output`. Refused for a session a tab still holds.
+/// `on_output`. Refused for a session a tab still holds. When `since_offset`
+/// is supplied and falls inside the host's 512 KiB ring, only unseen delta
+/// bytes after `since_offset` are replayed.
 #[tauri::command(async)]
 pub async fn cmd_terminal_attach(
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
     rows: u16,
     cols: u16,
+    since_offset: Option<u64>,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, String> {
     crate::terminal::control_async(&state, "terminal_attach", move |state| {
-        crate::terminal::attach_session(
+        crate::terminal::attach_session_since(
             state,
             &session_id,
             rows,
             cols,
+            since_offset,
             crate::terminal::OutputSink::channel(on_output),
         )
+    })
+    .await
+}
+
+/// Atomically persists a serialized xterm.js scrollback snapshot for
+/// `session_id` alongside its last acknowledged host `written_offset` and
+/// terminal dimensions (`rows` x `cols`).
+#[tauri::command(async)]
+pub async fn cmd_terminal_save_snapshot(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+    data: String,
+    written_offset: u64,
+    rows: u16,
+    cols: u16,
+) -> Result<(), String> {
+    crate::terminal::control_async(&state, "terminal_save_snapshot", move |state| {
+        let Some(store) = state.snapshots() else {
+            return Ok(());
+        };
+        store.save(&session_id, data, written_offset, rows, cols)
+    })
+    .await
+}
+
+/// Loads a previously persisted xterm.js scrollback snapshot for `session_id`,
+/// or `None` if absent, expired, or invalid.
+#[tauri::command(async)]
+pub async fn cmd_terminal_load_snapshot(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+) -> Result<Option<crate::terminal::snapshots::PersistedTerminalSnapshot>, String> {
+    crate::terminal::control_async(&state, "terminal_load_snapshot", move |state| {
+        let Some(store) = state.snapshots() else {
+            return Ok(None);
+        };
+        store.load(&session_id)
+    })
+    .await
+}
+
+/// Deletes the persisted xterm.js scrollback snapshot for `session_id`, if any.
+#[tauri::command(async)]
+pub async fn cmd_terminal_delete_snapshot(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+) -> Result<(), String> {
+    crate::terminal::control_async(&state, "terminal_delete_snapshot", move |state| {
+        let Some(store) = state.snapshots() else {
+            return Ok(());
+        };
+        store.delete(&session_id)
     })
     .await
 }
@@ -624,26 +696,17 @@ pub async fn cmd_terminal_backend(
 /// With the terminal host (all Unix platforms) this is a round trip to that
 /// process (answered inline there, so a refused acknowledgement is refused
 /// here), and a wait does not belong on an async-runtime worker: it goes to the
-/// control pool, never the session's input lane, which would hold the release
-/// of output behind a write waiting on a stuck child. On non-Unix in-process
-/// targets it runs inline under short locks with no I/O.
+/// dedicated acknowledgement pool (isolated from slow control commands) and
+/// never the session's input lane, which would hold the release of output
+/// behind a write waiting on a stuck child. On non-Unix in-process targets it
+/// runs inline under short locks with no I/O.
 #[tauri::command(async)]
 pub async fn cmd_terminal_ack(
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
     bytes: usize,
 ) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        crate::terminal::control_async(&state, "terminal_ack", move |state| {
-            crate::terminal::acknowledge_output(state, &session_id, bytes)
-        })
-        .await
-    }
-    #[cfg(not(unix))]
-    {
-        crate::terminal::acknowledge_output(&state, &session_id, bytes)
-    }
+    crate::terminal::ack_async(&state, session_id, bytes).await
 }
 
 /// Runs one argv to completion with a hard timeout and capped tails.
@@ -853,6 +916,7 @@ pub async fn cmd_terminal_set_title(
                         .into(),
                 );
             }
+            state.sync_session_protected(&session_id, protected);
             if title.is_none() {
                 return Ok(flag_changed);
             }

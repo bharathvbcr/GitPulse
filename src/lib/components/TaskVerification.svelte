@@ -31,13 +31,20 @@
   let error = $state("");
   let activeTask = "";
   let activeRepo = "";
+  let inFlight = false;
+  let seq = 0;
 
-  async function refresh(targetTask = taskId) {
+  async function refresh(targetTask = taskId, force = false) {
+    if (!force && inFlight) return;
+    inFlight = true;
+    const token = ++seq;
     try {
       const next = await getVerification(targetTask);
-      if (targetTask === taskId) { verification = next; error = ""; }
+      if (token === seq && targetTask === taskId) { verification = next; error = ""; }
     } catch (e) {
-      if (targetTask === taskId) error = describeFailureText({ verb: "read", object: "the verification" }, e);
+      if (token === seq && targetTask === taskId) error = describeFailureText({ verb: "read", object: "the verification" }, e);
+    } finally {
+      if (token === seq) inFlight = false;
     }
   }
   async function verify() {
@@ -46,7 +53,7 @@
     try { await runVerification(taskId); }
     catch (e) { error = describeFailureText({ verb: "start", object: "the verification" }, e); }
     finally { busy = false; }
-    await refresh();
+    await refresh(taskId, true);
   }
   async function readOptIn(path: string) {
     optedIn = null; optInError = "";
@@ -93,7 +100,7 @@
       posted = "";
       error = "";
     }
-    void refresh(id);
+    void refresh(id, true);
   });
   $effect(() => {
     const path = repositoryPath;
@@ -105,10 +112,14 @@
     }
     void readOptIn(path);
   });
-  onMount(() =>
+  onMount(() => {
     // Stops while the window is hidden and polls once when it returns.
-    createAdaptiveTimer(() => { if (verification?.state === "running") void refresh(); }, 4000),
-  );
+    const stopTimer = createAdaptiveTimer(() => { if (verification?.state === "running") void refresh(); }, 4000);
+    return () => {
+      seq += 1;
+      stopTimer();
+    };
+  });
 </script>
 
 <section class="verification" data-testid="task-verification">

@@ -11,7 +11,9 @@ use crate::engine::process::{
 };
 use crate::harness::{guard_command, PolicyVerdict};
 use crate::ipc_error::CommandError;
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+#[cfg(unix)]
+use portable_pty::{native_pty_system, MasterPty};
+use portable_pty::{Child, CommandBuilder, PtySize};
 pub mod console_context;
 mod cursor_query;
 pub mod events;
@@ -33,6 +35,8 @@ mod input;
 mod ipc;
 #[cfg(unix)]
 mod jobs;
+#[cfg(windows)]
+mod jobs_win;
 pub mod lifecycle;
 pub mod orchestrate;
 pub mod port_probe;
@@ -45,10 +49,13 @@ pub mod session_identity;
 pub mod session_ledger;
 pub mod shell_integration;
 mod sink;
+pub mod snapshots;
 #[cfg(unix)]
 mod sync_scan;
 mod transcript;
 mod transcripts;
+#[cfg(windows)]
+pub mod win_conpty;
 #[cfg(feature = "gui")]
 pub use events::AppEvents;
 pub use events::{SessionEnded, SessionEvents};
@@ -56,7 +63,7 @@ use executor::Executor;
 use flow::{OutputFlow, Route};
 #[cfg(unix)]
 pub use host::legacy::LegacyHostReport;
-pub use ipc::{control_async, deliver_peer_wake_async, resize_async, write_async};
+pub use ipc::{ack_async, control_async, deliver_peer_wake_async, resize_async, write_async};
 pub use lifecycle::{KillOrigin, KillOutcome};
 pub use ring::RING_BYTES;
 use serde::{Deserialize, Serialize};
@@ -124,10 +131,20 @@ pub const INPUT_QUEUE_CAPACITY: usize = 64;
 pub const GEOMETRY_QUEUE_CAPACITY: usize = 16;
 /// Slow terminal commands (context, close, attach) that may wait for a thread.
 const CONTROL_QUEUE_CAPACITY: usize = 256;
+/// Bounded worker cap for Unix output acknowledgements, isolated from the
+/// control pool so slow control commands cannot delay or reject credit release.
+#[cfg(unix)]
+const ACK_MAX_THREADS: usize = 8;
+/// Output acknowledgements that may wait for an ack-pool worker thread.
+#[cfg(unix)]
+const ACK_QUEUE_CAPACITY: usize = 256;
 /// How long a session's lane thread outlives its last job.
 const LANE_IDLE: Duration = Duration::from_secs(30);
 /// How long a control-pool thread outlives its last job.
 const CONTROL_IDLE: Duration = Duration::from_secs(5);
+/// How long an ack-pool thread outlives its last job.
+#[cfg(unix)]
+const ACK_IDLE: Duration = CONTROL_IDLE;
 /// Words that mark an answer as "there is no session any more". The frontend
 /// ends a tab's input on an answer carrying one (`inputQueue.ts::sessionIsGone`,
 /// matched as whole words, ignoring case) and on nothing else a backend says;
@@ -232,6 +249,19 @@ pub struct TerminalSpawned {
     /// Kept on the session entry, so a later attach hands back the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<crate::isolation::policy::EffectiveIsolation>,
+    /// Monotonic `Ring::written` byte counter at the end of the attach replay
+    /// (or `Some(0)` on fresh spawn).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_offset: Option<u64>,
+    /// Exact number of bytes delivered in the attach replay (after stripping
+    /// cursor queries), so the frontend can align its painted-byte counter with
+    /// `written_offset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_bytes: Option<u64>,
+    /// True when `attach` accepted the caller's `since_offset` and replayed
+    /// only the unseen delta bytes after that offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_replayed: Option<bool>,
 }
 
 /// Bytes one output message may carry, and reserve. The renderer refuses a
@@ -286,6 +316,11 @@ pub const SHED_NOTICE: &str = "Terminal output was skipped while this window was
 /// sheds instead. Long enough that a busy page is not shed for a hiccup;
 /// shedding no longer costs the process, only skipped output.
 pub const DEFAULT_OUTPUT_STALL: Duration = Duration::from_secs(30);
+
+/// How long an attached session must stay quiet before its output ring
+/// compacts `VecDeque` capacity back toward 64 KiB.
+#[cfg(unix)]
+const RING_IDLE_SHRINK_MS: u64 = 30_000;
 
 /// Output at least this large, read and still dry, is the front of a stream
 /// rather than an echo or a prompt, and is worth a short wait for more. Below
@@ -606,7 +641,10 @@ pub fn new_shared_telemetry() -> SharedSessionTelemetry {
 /// shell had exited (Windows: see `close_console_when_the_shell_exits`); a
 /// resize or a size read then answers that the terminal has closed. On Unix it
 /// is always `Some`.
+#[cfg(unix)]
 type SharedMaster = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
+#[cfg(windows)]
+type SharedMaster = Arc<Mutex<Option<win_conpty::ConPtyMaster>>>;
 
 /// What a resize or size read of a closed terminal answers.
 const MASTER_CLOSED: &str = "the terminal has closed";
@@ -677,6 +715,12 @@ struct SessionEntry {
     /// [`clock_ms`] when the reader last got output from the child: the
     /// session's own clock for "this terminal has been quiet for".
     last_output_ms: Arc<AtomicU64>,
+    /// Monotonic [`clock_ms`] + 1 when the session transitioned to detached, or
+    /// `0` while a view is attached.
+    detached_at_ms: Arc<AtomicU64>,
+    /// Synced from the app's session ledger so `waylode-ptyd` spares protected
+    /// sessions even while no app is connected.
+    protected: Arc<AtomicBool>,
 }
 
 struct ProxyThreadGuard(Mutex<Option<std::sync::mpsc::Sender<()>>>);
@@ -704,9 +748,169 @@ impl Drop for ProxyThreadGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ContainerLaneReservationEntry {
+    lane_id: String,
+    limits: crate::isolation::policy::ResourceLimits,
+}
+
+/// In-memory reservation ledger tracking committed memory and CPU budgets across
+/// both active container lanes and in-flight container launches.
+///
+/// Admission checks and reservation inserts execute atomically under one lock so
+/// concurrent launches cannot double-spend the same host pool capacity.
+#[derive(Default)]
+pub(in crate::terminal) struct ContainerReservationLedger {
+    inner: Mutex<HashMap<u64, ContainerLaneReservationEntry>>,
+    next_id: AtomicU64,
+}
+
+impl ContainerReservationLedger {
+    fn snapshot_committed_locked(
+        entries: &HashMap<u64, ContainerLaneReservationEntry>,
+    ) -> (
+        crate::isolation::policy::CommittedContainerResources,
+        Vec<String>,
+    ) {
+        let mut memory_mib = 0u64;
+        let mut cpus = 0u32;
+        let mut active_lane_ids = Vec::with_capacity(entries.len());
+        for entry in entries.values() {
+            memory_mib = memory_mib.saturating_add(entry.limits.memory_mib);
+            cpus = cpus.saturating_add(entry.limits.cpus);
+            active_lane_ids.push(entry.lane_id.clone());
+        }
+        (
+            crate::isolation::policy::CommittedContainerResources {
+                memory_mib,
+                cpus,
+                active_lanes: entries.len(),
+            },
+            active_lane_ids,
+        )
+    }
+
+    pub(in crate::terminal) fn reserve(
+        self: &Arc<Self>,
+        lane_id: &str,
+        requested: &crate::isolation::policy::ResourceLimits,
+    ) -> Result<
+        (
+            ContainerBudgetReservation,
+            crate::sysload::ContainerBudgetDecision,
+        ),
+        String,
+    > {
+        self.reserve_with(lane_id, requested, |req, committed, active_lanes| {
+            crate::sysload::container_lane_memory_budget(req, committed, active_lanes)
+                .map_err(|err| err.to_string())
+        })
+    }
+
+    pub(in crate::terminal) fn reserve_with<F>(
+        self: &Arc<Self>,
+        lane_id: &str,
+        requested: &crate::isolation::policy::ResourceLimits,
+        evaluate: F,
+    ) -> Result<
+        (
+            ContainerBudgetReservation,
+            crate::sysload::ContainerBudgetDecision,
+        ),
+        String,
+    >
+    where
+        F: FnOnce(
+            &crate::isolation::policy::ResourceLimits,
+            &crate::isolation::policy::CommittedContainerResources,
+            &[String],
+        ) -> Result<crate::sysload::ContainerBudgetDecision, String>,
+    {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (committed, active_lane_ids) = Self::snapshot_committed_locked(&guard);
+        let decision = evaluate(requested, &committed, &active_lane_ids)?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        guard.insert(
+            id,
+            ContainerLaneReservationEntry {
+                lane_id: lane_id.to_owned(),
+                limits: decision.limits.clone(),
+            },
+        );
+        Ok((
+            ContainerBudgetReservation {
+                ledger: Arc::clone(self),
+                id,
+                limits: decision.limits.clone(),
+            },
+            decision,
+        ))
+    }
+
+    fn release(&self, id: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    #[cfg(test)]
+    pub(in crate::terminal) fn committed(
+        &self,
+    ) -> crate::isolation::policy::CommittedContainerResources {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::snapshot_committed_locked(&guard).0
+    }
+}
+
+/// RAII guard holding one container lane's committed memory and CPU reservation.
+///
+/// Automatically releases its ledger entry on drop when a launch fails or a
+/// container lane exits.
+pub(in crate::terminal) struct ContainerBudgetReservation {
+    ledger: Arc<ContainerReservationLedger>,
+    id: u64,
+    #[allow(dead_code)]
+    limits: crate::isolation::policy::ResourceLimits,
+}
+
+impl Drop for ContainerBudgetReservation {
+    fn drop(&mut self) {
+        self.ledger.release(self.id);
+    }
+}
+
+/// Builds the [`crate::isolation::policy::EffectiveIsolation`] reported for a container
+/// session from the admitted [`crate::sysload::ContainerBudgetDecision`], preserving any
+/// existing `degraded_reason` and appending clamping details when host headroom reduced
+/// the requested limits.
+fn build_container_effective_isolation(
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+    decision: &crate::sysload::ContainerBudgetDecision,
+) -> crate::isolation::policy::EffectiveIsolation {
+    let mut effective_spec = spec.clone();
+    effective_spec.limits = decision.limits.clone();
+    if let Some(ref clamped) = decision.clamped_reason {
+        effective_spec.degraded_reason = Some(match effective_spec.degraded_reason {
+            Some(ref prior) if !prior.trim().is_empty() => format!("{prior} {clamped}"),
+            _ => clamped.clone(),
+        });
+    }
+    effective_spec.effective()
+}
+
 struct ContainerLaneState {
     runtime: crate::isolation::policy::ContainerRuntimeKind,
     lane_id: String,
+    #[allow(dead_code)]
+    committed_limits: crate::isolation::policy::ResourceLimits,
+    _budget_reservation: Option<ContainerBudgetReservation>,
     isolated_git: crate::isolation::git_boundary::IsolatedGitLane,
     lane_root: std::path::PathBuf,
     proxy_shutdown: Option<std::sync::mpsc::Sender<()>>,
@@ -927,9 +1131,9 @@ fn collect_proxy_secrets(
 }
 
 /// Drops credential-shaped variables (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`,
-/// `NPM_TOKEN`, `OPENAI_API_KEY`, ...) the sandboxed child inherited from this
-/// process, so an ambient token never reaches an agent whose filesystem and
-/// network the sandbox is there to confine. A variable the caller named in
+/// `NPM_TOKEN`, `OPENAI_API_KEY`, ...) the child inherited from this process,
+/// so an ambient host token never reaches an agent PTY (under any isolation
+/// posture) or an OS-sandboxed shell. A variable the caller named in
 /// `caller_env` is the launcher's deliberate grant (a provider key for the
 /// CLI being run) and stays. Classification is
 /// [`crate::engine::process::is_credential_env_name`], the env-scrubbing owner's.
@@ -1106,6 +1310,8 @@ pub(in crate::terminal) struct Engine {
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     /// Orchestration registry observing output and child lifecycle inside this engine.
     pub(in crate::terminal) orchestration: Arc<orchestrate::OrchestrationRegistry>,
+    /// Committed-pool reservation ledger for active and in-flight container lanes.
+    pub(in crate::terminal) container_budget: Arc<ContainerReservationLedger>,
 }
 
 impl Default for Engine {
@@ -1124,6 +1330,7 @@ impl Default for Engine {
             ring_taps: Arc::default(),
             agent_meta: Arc::default(),
             orchestration: Arc::default(),
+            container_budget: Arc::default(),
         }
     }
 }
@@ -1217,6 +1424,10 @@ pub struct TerminalSessions {
     /// Where slow terminal commands run, outside Tauri's runtime so a blocking
     /// host call never stalls other IPC commands.
     control: Executor,
+    /// Dedicated pool for output acknowledgements so slow control commands
+    /// (kill, context, attach, transcript) cannot saturate or delay credit
+    /// release.
+    ack: Executor,
     host: host::client::HostClient,
     /// Whether this app's quit leaves the host's sessions running. Starts
     /// `true` for a live host (updated from the quit choice); `false` when the
@@ -1229,6 +1440,8 @@ pub struct TerminalSessions {
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
+    /// Persisted per-session xterm.js scrollback snapshots.
+    pub(crate) snapshots: Option<Arc<snapshots::SnapshotStore>>,
     /// Direct handle to the backing unit-test engine when constructed with `Default`
     /// in unit tests, so white-box tests can inspect/poison internal engine state.
     #[cfg(test)]
@@ -1254,6 +1467,8 @@ pub struct TerminalSessions {
     transcripts: Result<Arc<transcripts::Transcripts>, String>,
     #[cfg(test)]
     _unit_transcript_dir: Option<Arc<tempfile::TempDir>>,
+    /// Persisted per-session xterm.js scrollback snapshots.
+    pub(crate) snapshots: Option<Arc<snapshots::SnapshotStore>>,
 }
 
 #[cfg(not(unix))]
@@ -1305,6 +1520,7 @@ impl Default for TerminalSessions {
             transcripts,
             #[cfg(test)]
             _unit_transcript_dir: unit_transcript_dir,
+            snapshots: snapshots::SnapshotStore::for_app().map(Arc::new),
         }
     }
 }
@@ -1328,6 +1544,7 @@ impl Default for TerminalSessions {
             dir: unit_dir.path().to_path_buf(),
             binary: None,
             idle_exit: Some(Duration::from_millis(500)),
+            detached_shell_ttl: None,
             log_dir: None,
         };
         let orchestration: Arc<orchestrate::OrchestrationRegistry> = Arc::default();
@@ -1346,6 +1563,9 @@ impl Default for TerminalSessions {
                 let serve_cfg = host::server::ServeConfig {
                     dir: cfg.dir.clone(),
                     idle_exit: cfg.idle_exit.unwrap_or(Duration::from_millis(500)),
+                    detached_shell_ttl: cfg
+                        .detached_shell_ttl
+                        .unwrap_or(host::server::DEFAULT_DETACHED_SHELL_TTL),
                     wakeups: None,
                 };
                 crate::supervisor::spawn_one_of_many(
@@ -1370,11 +1590,15 @@ impl Default for TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: Executor::new("ack", ACK_MAX_THREADS, ACK_QUEUE_CAPACITY, ACK_IDLE),
             host,
             leave_running: Arc::new(AtomicBool::new(true)),
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            snapshots: Some(Arc::new(snapshots::SnapshotStore::new(
+                unit_dir.path().join("snapshots"),
+            ))),
             test_engine,
             _unit_host_dir: Some(unit_dir),
         }
@@ -1397,9 +1621,11 @@ struct SessionParts {
     output_stall_ms: Arc<AtomicU64>,
     incidents: Arc<incident::Recorder>,
     control: Executor,
+    ack: Executor,
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     session_ledger: Arc<session_ledger::SessionLedger>,
+    snapshots: Option<Arc<snapshots::SnapshotStore>>,
     #[cfg(test)]
     test_engine: Engine,
     #[cfg(test)]
@@ -1417,9 +1643,11 @@ impl TerminalSessions {
                 output_stall_ms: self.output_stall_ms.clone(),
                 incidents: self.incidents.clone(),
                 control: self.control.clone(),
+                ack: self.ack.clone(),
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
                 session_ledger: self.session_ledger.clone(),
+                snapshots: self.snapshots.clone(),
                 #[cfg(test)]
                 test_engine: self.test_engine.clone(),
                 #[cfg(test)]
@@ -1439,11 +1667,13 @@ impl WeakTerminalSessions {
             output_stall_ms: rest.output_stall_ms.clone(),
             incidents: rest.incidents.clone(),
             control: rest.control.clone(),
+            ack: rest.ack.clone(),
             host: self.host.upgrade()?,
             leave_running: rest.leave_running.clone(),
             agent_meta: rest.agent_meta.clone(),
             orchestration: self.orchestration.upgrade()?,
             session_ledger: rest.session_ledger.clone(),
+            snapshots: rest.snapshots.clone(),
             #[cfg(test)]
             test_engine: rest.test_engine.clone(),
             #[cfg(test)]
@@ -1476,6 +1706,11 @@ impl TerminalSessions {
     /// Durable per-tab recovery ledger for hosted agent & shell tabs.
     pub fn session_ledger(&self) -> &Arc<session_ledger::SessionLedger> {
         &self.session_ledger
+    }
+
+    /// Disk-backed per-session xterm.js scrollback snapshot store.
+    pub fn snapshots(&self) -> Option<&Arc<snapshots::SnapshotStore>> {
+        self.snapshots.as_ref()
     }
 
     /// Marks every non-withdrawn running session as `AppQuit` before shutdown
@@ -1524,6 +1759,33 @@ impl TerminalSessions {
         self.session_ledger
             .begin_reconcile_retry()
             .then(|| self.reconcile_session_ledger())
+    }
+
+    /// Pushes one session's `protected` flag to the terminal host (or local
+    /// engine on non-Unix) so `waylode-ptyd` enforces protection even when no
+    /// app is connected.
+    pub fn sync_session_protected(&self, session_id: &str, protected: bool) {
+        #[cfg(unix)]
+        {
+            if let Err(error) = self.host.set_protected(session_id, protected) {
+                log::warn!(
+                    target: "terminal",
+                    "could not sync protected={protected} for session '{session_id}' to terminal host: {error}"
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            engine_set_session_protected(&self.engine, session_id, protected);
+        }
+    }
+
+    /// Pushes every live session's `protected` flag from the session ledger to
+    /// the terminal host after connecting or reconnecting.
+    pub fn sync_protected_to_host(&self) {
+        for session_id in self.session_ledger.protected_terminal_ids() {
+            self.sync_session_protected(&session_id, true);
+        }
     }
 
     /// The hosted session's input lane. Windows runs sessions in process and
@@ -1590,6 +1852,8 @@ impl TerminalSessions {
     pub fn with_host(config: host::client::HostConfig) -> Self {
         let orchestration: Arc<orchestrate::OrchestrationRegistry> = Arc::default();
         let agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>> = Arc::default();
+        let snapshots = Arc::new(snapshots::SnapshotStore::new(config.dir.join("snapshots")));
+        snapshots.prune_expired();
         Self {
             limit: Arc::new(AtomicUsize::new(DEFAULT_PTY_SESSIONS)),
             output_stall_ms: Arc::new(AtomicU64::new(DEFAULT_OUTPUT_STALL.as_millis() as u64)),
@@ -1600,6 +1864,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: Executor::new("ack", ACK_MAX_THREADS, ACK_QUEUE_CAPACITY, ACK_IDLE),
             host: host::client::HostClient::with_shared_state(
                 config,
                 orchestration.clone(),
@@ -1609,6 +1874,7 @@ impl TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            snapshots: Some(snapshots),
             #[cfg(test)]
             test_engine: Engine::default(),
             #[cfg(test)]
@@ -1629,6 +1895,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: Executor::new("ack", ACK_MAX_THREADS, ACK_QUEUE_CAPACITY, ACK_IDLE),
             host: host::client::HostClient::unavailable(
                 reason,
                 orchestration.clone(),
@@ -1638,6 +1905,7 @@ impl TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            snapshots: None,
             #[cfg(test)]
             test_engine: Engine::default(),
             #[cfg(test)]
@@ -2471,7 +2739,7 @@ fn build_pty_command(
     // `env` overrides are applied, so a Waylode or waylode-ptyd started
     // inside an existing agent shell never leaks a parent token or triggers a
     // nested-session error.
-    const SCRUB_ENV_KEYS: [&str; 20] = [
+    const SCRUB_ENV_KEYS: [&str; 22] = [
         crate::agent_env::CLAUDE_CODE,
         crate::agent_env::CLAUDE_CODE_ENTRYPOINT,
         orchestrate::SESSION_TOKEN_ENV,
@@ -2488,6 +2756,8 @@ fn build_pty_command(
         crate::hooks::lease_env::LEGACY_BIN_ENV,
         crate::hooks::lease_env::HELD_ENV,
         crate::hooks::lease_env::LEGACY_HELD_ENV,
+        crate::hooks::guard_env::BIN_ENV,
+        crate::hooks::guard_env::HELD_ENV,
         crate::sysload::RUN_ID_ENV,
         crate::sysload::LEGACY_RUN_ID_ENV,
         crate::hooks::AGENT_KIND_ENV,
@@ -2503,6 +2773,14 @@ fn build_pty_command(
     }
     for key in SCRUB_ENV_KEYS {
         cmd.env_remove(key);
+    }
+    // Scrub inherited host credentials on all agent PTY launches (`!is_default_shell`),
+    // regardless of isolation posture (`Native`, provider-owned `Contained`, Waylode
+    // OS-sandboxed `Contained`, or `Container`), while leaving interactive non-agent
+    // user shells intact in `Native` posture (isolated shells are scrubbed in
+    // `prepare_os_sandbox_pty_command`). Explicit `env` grants are preserved.
+    if !is_default_shell {
+        scrub_inherited_credential_env(&mut cmd, env);
     }
     for (key, value) in env.into_iter().flatten() {
         cmd.env(key, value);
@@ -3862,6 +4140,25 @@ pub fn session_listening_ports(
     }
 }
 
+/// Batched counterpart to [`session_listening_ports`]: queries multiple
+/// sessions in one host RPC round trip and one shared process-table snapshot.
+pub fn session_listening_ports_batch(
+    state: &TerminalSessions,
+    session_ids: &[String],
+) -> Result<std::collections::HashMap<String, Vec<u16>>, String> {
+    if session_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    #[cfg(unix)]
+    {
+        state.host.listening_ports_batch(session_ids)
+    }
+    #[cfg(not(unix))]
+    {
+        engine_session_listening_ports_batch(&state.engine, session_ids)
+    }
+}
+
 pub(in crate::terminal) fn engine_session_listening_ports(
     engine: &Engine,
     session_id: &str,
@@ -3886,6 +4183,60 @@ pub(in crate::terminal) fn engine_session_listening_ports(
         return Ok(Vec::new());
     };
     Ok(port_probe::listening_loopback_ports_for_root_pid(root))
+}
+
+pub(in crate::terminal) fn engine_session_listening_ports_batch(
+    engine: &Engine,
+    session_ids: &[String],
+) -> Result<std::collections::HashMap<String, Vec<u16>>, String> {
+    let mut results = std::collections::HashMap::with_capacity(session_ids.len());
+    if session_ids.is_empty() {
+        return Ok(results);
+    }
+    // Snapshot session handles in one short lock, then probe each session
+    // while holding at most one child mutex at a time against PID reuse.
+    let handles: Vec<_> = {
+        let sessions = engine.lock_sessions();
+        let mut seen = std::collections::HashSet::with_capacity(session_ids.len());
+        let mut out = Vec::with_capacity(session_ids.len());
+        for session_id in session_ids {
+            if !seen.insert(session_id.as_str()) {
+                continue;
+            }
+            if let Some(session) = sessions.get(session_id.as_str()) {
+                out.push((
+                    session_id.clone(),
+                    session.child.clone(),
+                    session.closing.clone(),
+                ));
+            } else {
+                results.insert(session_id.clone(), Vec::new());
+            }
+        }
+        out
+    };
+    for (session_id, child, closing) in handles {
+        let mut child = child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if closing.load(Ordering::SeqCst) > 0 {
+            results.insert(session_id, Vec::new());
+            continue;
+        }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            results.insert(session_id, Vec::new());
+            continue;
+        }
+        let Some(root) = child.process_id() else {
+            results.insert(session_id, Vec::new());
+            continue;
+        };
+        results.insert(
+            session_id,
+            port_probe::listening_loopback_ports_for_root_pid(root),
+        );
+    }
+    Ok(results)
 }
 
 /// The newest `max_bytes` of a session's saved output, live or finished. Kept by
@@ -4163,14 +4514,20 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
 }
 
 pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
-    let live: Vec<(Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = engine
+    let live: Vec<_> = engine
         .lock_sessions()
         .values()
         .filter(|session| !session.dead.load(Ordering::Acquire))
-        .map(|session| (session.flow.clone(), session.ring.clone()))
+        .map(|session| {
+            (
+                session.flow.clone(),
+                session.ring.clone(),
+                session.detached_at_ms.clone(),
+            )
+        })
         .collect();
-    for (flow, ring) in &live {
-        let_go(flow, ring);
+    for (flow, ring, detached_at_ms) in &live {
+        let_go(flow, ring, detached_at_ms);
     }
     live.len()
 }
@@ -4182,24 +4539,28 @@ pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
 /// that lock, and only the detach wakes it. The mark is set only if the
 /// session is still detached once the lock is had, because a view may have
 /// taken it over in between.
-fn let_go(flow: &OutputFlow, ring: &Mutex<ring::Ring>) {
+fn let_go(flow: &OutputFlow, ring: &Mutex<ring::Ring>, detached_at_ms: &AtomicU64) {
     flow.detach();
-    unseen(flow, ring);
+    unseen(flow, ring, Some(detached_at_ms));
 }
 
 /// [`let_go`] for a view that still holds the session and is being replaced:
 /// its credit is kept as stale, because it can still repay it.
 fn take_from(flow: &OutputFlow, ring: &Mutex<ring::Ring>) {
     flow.abandon();
-    unseen(flow, ring);
+    unseen(flow, ring, None);
 }
 
-fn unseen(flow: &OutputFlow, ring: &Mutex<ring::Ring>) {
+fn unseen(flow: &OutputFlow, ring: &Mutex<ring::Ring>, detached_at_ms: Option<&AtomicU64>) {
     let mut ring = ring
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if flow.is_detached() {
         ring.detached();
+        if let Some(slot) = detached_at_ms {
+            let now = clock_ms().saturating_add(1);
+            let _ = slot.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+        }
     }
 }
 
@@ -4212,6 +4573,8 @@ struct Takeover {
     master: SharedMaster,
     spawned: TerminalSpawned,
     size_mark: Arc<ring::SizeMark>,
+    detached_at_ms: Arc<AtomicU64>,
+    dead: Arc<AtomicBool>,
 }
 
 impl Takeover {
@@ -4224,6 +4587,8 @@ impl Takeover {
             master: session.master.clone(),
             spawned: session.spawned.clone(),
             size_mark: session.size_mark.clone(),
+            detached_at_ms: session.detached_at_ms.clone(),
+            dead: session.dead.clone(),
         }
     }
 
@@ -4232,10 +4597,11 @@ impl Takeover {
     /// prints from here on, then a resize nudge so a full-screen program also
     /// redraws itself. `forced` takes it from a view that still holds it.
     fn hand_to(
-        self,
+        mut self,
         output: OutputSink,
         rows: u16,
         cols: u16,
+        since_offset: Option<u64>,
         forced: bool,
         stall: Duration,
     ) -> Result<TerminalSpawned, String> {
@@ -4249,18 +4615,27 @@ impl Takeover {
         // Whether the new view is now shown everything the program has
         // printed (see `Nudge::Attach`).
         let mut replay_is_whole;
+        let replay_written;
+        let replay_delta;
+        let replayed_len;
         {
             let mut ring = self
                 .ring
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.dead.load(Ordering::Acquire) {
+                return Err(format!("Terminal session '{}' has ended", self.spawned.id));
+            }
             if !self.flow.attach() {
                 return Err("This terminal is already shown in a tab.".into());
             }
+            self.detached_at_ms.store(0, Ordering::Release);
             // The new view's channel, before anything is sent to it: the
             // replay and the repaint are what it is shown first.
             self.output.replace(output);
-            let replay = ring.attached();
+            let replay = ring.attached_since(since_offset);
+            replay_written = replay.written;
+            replay_delta = replay.delta;
             if replay.lost_while_detached > 0 {
                 self.events.loss(TerminalLossPayload {
                     id: self.spawned.id.clone(),
@@ -4268,12 +4643,18 @@ impl Takeover {
                 });
             }
             let sink = self.output.current();
-            replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
+            let size_ok = if replay.delta {
+                self.size_mark.no_resize_since(since_offset.unwrap_or(0))
+            } else {
+                self.size_mark.all_drawn_at_current_size()
+            };
+            replay_is_whole = replay.complete && size_ok;
             // Without the queries in it (every one a view answers): each was
             // answered when it was printed, by the view shown it or by the
             // reader, and a view answering a replayed one would type a second
             // answer at the program (see `cursor_query`).
             let replayed = cursor_query::without_queries(&replay.bytes);
+            replayed_len = replayed.len() as u64;
             for chunk in replayed.chunks(OUTPUT_CHUNK_BYTES) {
                 // The ring is one window, and the window is fresh, so this
                 // never waits; anything but Deliver means the view went away.
@@ -4303,6 +4684,9 @@ impl Takeover {
         if changed_size {
             self.size_mark.note_resize();
         }
+        self.spawned.written_offset = Some(replay_written);
+        self.spawned.replayed_bytes = Some(replayed_len);
+        self.spawned.delta_replayed = Some(replay_delta);
         Ok(self.spawned)
     }
 }
@@ -4332,15 +4716,15 @@ pub(in crate::terminal) fn engine_detach_session(
     engine: &Engine,
     session_id: &str,
 ) -> Result<bool, String> {
-    let Some((flow, ring)) = engine
+    let Some((flow, ring, detached_at_ms)) = engine
         .lock_sessions()
         .get(session_id)
         .filter(|s| !s.dead.load(Ordering::Acquire))
-        .map(|s| (s.flow.clone(), s.ring.clone()))
+        .map(|s| (s.flow.clone(), s.ring.clone(), s.detached_at_ms.clone()))
     else {
         return Ok(false);
     };
-    let_go(&flow, &ring);
+    let_go(&flow, &ring, &detached_at_ms);
     log::info!(target: "terminal", "terminal view went away; session detached and left running");
     Ok(true)
 }
@@ -4362,9 +4746,24 @@ pub fn attach_session(
     cols: u16,
     output: OutputSink,
 ) -> Result<TerminalSpawned, String> {
+    attach_session_since(state, session_id, rows, cols, None, output)
+}
+
+/// Hands a detached session to a new view at that view's size, optionally
+/// resuming from a persisted snapshot captured at `since_offset`.
+pub fn attach_session_since(
+    state: &TerminalSessions,
+    session_id: &str,
+    rows: u16,
+    cols: u16,
+    since_offset: Option<u64>,
+    output: OutputSink,
+) -> Result<TerminalSpawned, String> {
     #[cfg(unix)]
     {
-        let out = state.host.attach(session_id, rows, cols, output);
+        let out = state
+            .host
+            .attach(session_id, rows, cols, since_offset, output);
         if out.is_ok() {
             state.orchestration.resize(session_id, rows, cols);
         }
@@ -4374,13 +4773,15 @@ pub fn attach_session(
                 "session_id": session_id,
                 "ok": out.is_ok(),
                 "error": out.as_ref().err(),
+                "since_offset": since_offset,
+                "delta_replayed": out.as_ref().ok().and_then(|s| s.delta_replayed),
             }),
         );
         out
     }
     #[cfg(not(unix))]
     {
-        engine_attach_session(&state.engine, session_id, rows, cols, output)
+        engine_attach_session(&state.engine, session_id, rows, cols, since_offset, output)
     }
 }
 
@@ -4389,6 +4790,7 @@ pub(in crate::terminal) fn engine_attach_session(
     session_id: &str,
     rows: u16,
     cols: u16,
+    since_offset: Option<u64>,
     output: OutputSink,
 ) -> Result<TerminalSpawned, String> {
     let (takeover, entry_rows, entry_cols) = engine
@@ -4397,7 +4799,14 @@ pub(in crate::terminal) fn engine_attach_session(
         .filter(|s| !s.dead.load(Ordering::Acquire))
         .map(|s| (Takeover::of(s), s.rows.clone(), s.cols.clone()))
         .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
-    let out = takeover.hand_to(output, rows, cols, false, engine.output_stall());
+    let out = takeover.hand_to(
+        output,
+        rows,
+        cols,
+        since_offset,
+        false,
+        engine.output_stall(),
+    );
     if out.is_ok() {
         let size = bounded_pty_size(rows, cols);
         entry_rows.store(size.rows, Ordering::Release);
@@ -4405,6 +4814,20 @@ pub(in crate::terminal) fn engine_attach_session(
         engine.orchestration.resize(session_id, rows, cols);
     }
     out
+}
+
+/// Monotonic `Ring::written` byte counter for a live session, lock-free via
+/// `SizeMark::written`.
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_session_written(
+    engine: &Engine,
+    session_id: &str,
+) -> Option<u64> {
+    let mark = engine
+        .lock_sessions()
+        .get(session_id)
+        .map(|s| s.size_mark.clone())?;
+    Some(mark.written())
 }
 
 /// The live tracked task session of `run_id`, which repairs a lost launch
@@ -4422,7 +4845,11 @@ pub(crate) fn attach_tracked_session(
 ) -> Option<TerminalSpawned> {
     #[cfg(unix)]
     {
-        state.host.attach_tracked(run_id, rows, cols, output)
+        let out = state.host.attach_tracked(run_id, rows, cols, output);
+        if let Some(spawned) = out.as_ref() {
+            state.orchestration.resize(&spawned.id, rows, cols);
+        }
+        out
     }
     #[cfg(not(unix))]
     {
@@ -4437,20 +4864,32 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
     cols: u16,
     output: OutputSink,
 ) -> Option<TerminalSpawned> {
-    let takeover = engine
+    let (takeover, session_id, entry_rows, entry_cols) = engine
         .lock_sessions()
         .values()
         .find(|s| s.tracked_run.as_deref() == Some(run_id) && !s.dead.load(Ordering::Acquire))
-        .map(Takeover::of)?;
+        .map(|s| {
+            (
+                Takeover::of(s),
+                s.spawned.id.clone(),
+                s.rows.clone(),
+                s.cols.clone(),
+            )
+        })?;
     // The caller brings its own channel, so even a session a view still holds
     // is taken over: the channel the lost launch response went with belongs to
     // a call that never learned this session's id, and what it was sent will
     // never be shown or repaid. A fresh window, the ring and a repaint are what
     // a view that starts here needs.
-    takeover
-        .hand_to(output, rows, cols, true, engine.output_stall())
+    let out = takeover
+        .hand_to(output, rows, cols, None, true, engine.output_stall())
         .inspect_err(|error| log::warn!(target: "terminal", "a task terminal could not be taken over: {error}"))
-        .ok()
+        .ok()?;
+    let size = bounded_pty_size(rows, cols);
+    entry_rows.store(size.rows, Ordering::Release);
+    entry_cols.store(size.cols, Ordering::Release);
+    engine.orchestration.resize(&session_id, rows, cols);
+    Some(out)
 }
 
 /// Has the program redraw at the size it already has: what a view that
@@ -4928,11 +5367,48 @@ pub(crate) fn spawn_at_with_isolation(
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
     let (repo, start) = place.resolve()?;
     // An agent CLI or any orchestrated child is a launch the load governor may
-    // refuse under severe memory pressure; the user's own interactive shell
-    // (no program and not orchestrated) is never gated.
+    // queue under severe memory pressure or the session cap; the user's own
+    // interactive shell (no program and not orchestrated) is never gated.
     if program.as_deref().is_some_and(|p| !p.trim().is_empty()) || orchestrated.is_some() {
-        crate::sysload::admit(crate::sysload::Site::PtySpawn, &repo.to_string_lossy())
-            .map_err(|refused| refused.message())?;
+        let repo_str = repo.to_string_lossy().into_owned();
+        let repo_name = repo
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&repo_str);
+        let (priority, label, prefix) = match &orchestrated {
+            Some(meta) => (
+                crate::sysload::LaunchPriority::Orchestrated,
+                format!("Subagent {} · {repo_name}", meta.launcher),
+                "child",
+            ),
+            None => (
+                crate::sysload::LaunchPriority::Interactive,
+                format!(
+                    "{} · {repo_name}",
+                    program
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or("Agent")
+                ),
+                "pty",
+            ),
+        };
+        let req = crate::sysload::LaunchQueueRequest {
+            ticket_id: crate::sysload::LaunchQueueRequest::next_ticket_id(prefix),
+            priority,
+            site: crate::sysload::Site::PtySpawn,
+            repo_path: repo_str,
+            label,
+            task_id: None,
+            run_id: None,
+            binding: None,
+            reason: crate::sysload::Reason::Pressure,
+            message: String::new(),
+        };
+        crate::sysload::admit_or_queue(req, crate::sysload::WaitOptions::default())
+            .map_err(|err| err.message())?;
     }
     let session_id = next_session_id();
     // The session's identity is minted here, once. Its launcher comes from the
@@ -5237,15 +5713,22 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         return Err(format!("Terminal session '{session_id}' already exists").into());
     }
     let reservation = reserve_session(engine)?;
-    let pty_system = native_pty_system();
     let size = bounded_pty_size(rows, cols);
-    // `openpty` sets `FD_CLOEXEC` on the master and slave in two `fcntl` calls
-    // after the descriptors exist, and `spawn_command` below forks. Both halves
-    // of `procguard`'s inheritance race live in this function, and the shell
-    // this starts is the longest-lived thief the app has: a stolen `git` pipe
-    // end is held for the whole session rather than the next millisecond.
-    let pair = crate::procguard::with_inheritance_lock(|| pty_system.openpty(size))
-        .map_err(|e| format!("Failed to open PTY: {e}"))?;
+    // On Unix, `openpty` sets `FD_CLOEXEC` on the master and slave in two
+    // `fcntl` calls after the descriptors exist, and `spawn_command` below
+    // forks. Both halves of `procguard`'s inheritance race live in this
+    // function, and the shell this starts is the longest-lived thief the app
+    // has: a stolen `git` pipe end is held for the whole session rather than
+    // the next millisecond. On Windows, `win_conpty::open` creates
+    // non-inheritable anonymous pipes and a native ConPTY pseudoconsole.
+    #[cfg(unix)]
+    let pair = {
+        let pty_system = native_pty_system();
+        crate::procguard::with_inheritance_lock(|| pty_system.openpty(size))
+            .map_err(|e| format!("Failed to open PTY: {e}"))?
+    };
+    #[cfg(windows)]
+    let pair = win_conpty::open(size).map_err(|e| format!("Failed to open PTY: {e}"))?;
 
     let requested = program.filter(|p| !p.trim().is_empty());
     // A caller-supplied program is an agent CLI (`claude`, `codex`, …); no
@@ -5323,13 +5806,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             let backend = crate::isolation::backend::select_backend(spec.runtime)
                 .map_err(CommandError::plain)?;
             let lane_id = spec.lane_id.clone().unwrap_or_else(|| session_id.clone());
-            let active_containers = engine
-                .lock_sessions()
-                .values()
-                .filter(|entry| entry.container_lane.is_some())
-                .count();
-            let limits =
-                crate::sysload::container_lane_memory_budget(&spec.limits, active_containers + 1);
+            let (budget_reservation, budget_decision) = engine
+                .container_budget
+                .reserve(&lane_id, &spec.limits)
+                .map_err(CommandError::plain)?;
+            let limits = budget_decision.limits.clone();
+            effective_isolation = Some(build_container_effective_isolation(spec, &budget_decision));
             let repo_hash = crate::isolation::backend::short_repo_hash(&repo.to_string_lossy());
 
             // Option A container git boundary (#27): validate lane branch BEFORE touching
@@ -5413,7 +5895,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     image,
                     workspace_host_path: isolated_git.clone_dir.clone(),
                     git_common_dir,
-                    limits,
+                    limits: limits.clone(),
                     egress: spec.egress.clone(),
                     egress_proxy_addr,
                     env: container_env,
@@ -5431,6 +5913,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             container_lane = Some(Arc::new(ContainerLaneGuard::new(ContainerLaneState {
                 runtime: backend.kind(),
                 lane_id: lane_id.clone(),
+                committed_limits: limits,
+                _budget_reservation: Some(budget_reservation),
                 isolated_git,
                 lane_root,
                 proxy_shutdown,
@@ -5582,6 +6066,39 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             }
         }
     }
+    // Non-Claude agent PTYs (`codex`, `agy`, `grok`) do not receive native
+    // `PreToolUse` hook injection, so prepend Waylode's managed `guard-bin`
+    // PATH shim to protect them with Signal Guard and Manvi's command gate.
+    // Claude Code keeps native hooks; plain user shells are never shimmed.
+    {
+        let guard_enabled =
+            crate::hooks::guard_env::should_inject_guard_bin(launcher_kind(&resolved));
+        #[cfg(unix)]
+        {
+            let existing = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
+            let config = crate::tool_config::default_config_dir();
+            if guard_enabled {
+                if let Some(config_dir) = config.as_deref() {
+                    crate::hooks::guard_shim::ensure_links_best_effort(config_dir);
+                }
+            }
+            for (name, value) in crate::hooks::guard_shim::launch_env(
+                config.as_deref(),
+                existing.as_deref(),
+                guard_enabled,
+            ) {
+                match value {
+                    Some(value) => cmd.env(name, value),
+                    None => cmd.env_remove(name),
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = guard_enabled;
+            cmd.env_remove(crate::hooks::guard_env::BIN_ENV);
+        }
+    }
     if let Some(observer) = &observer {
         observer.before_spawn(&session_id)?;
     }
@@ -5601,7 +6118,11 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // set in two non-atomic `fcntl` calls.
     let spawn_result =
         crate::repository_trust::require_unsubstitutable_dir(&repo).and_then(|_anchored| {
-            crate::procguard::with_inheritance_lock(|| pair.slave.spawn_command(cmd))
+            #[cfg(unix)]
+            let spawned = crate::procguard::with_inheritance_lock(|| pair.slave.spawn_command(cmd));
+            #[cfg(windows)]
+            let spawned = pair.slave.spawn(cmd, &format!("terminal shell {shell}"));
+            spawned
                 .map_err(|error| format!("Failed to spawn process '{shell}': {error}"))
                 .map_err(CommandError::from)
         });
@@ -5666,7 +6187,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     #[cfg(windows)]
     {
         let (writer, wait) = (writer_arc.clone(), console_wait.clone());
-        close_console_when_the_shell_exits(&session_id, &child, &master, move || {
+        close_console_when_the_shell_exits(&session_id, &child, &master, &closing, move || {
             answer_before_close(&wait, &writer);
         });
     }
@@ -5688,6 +6209,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             shell: resolved.clone(),
             cwd: start.to_string_lossy().into_owned(),
             isolation: effective_isolation.clone(),
+            written_offset: None,
+            replayed_bytes: None,
+            delta_replayed: None,
         },
         repo: repo.clone(),
         input,
@@ -5709,6 +6233,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         container_lane: container_lane.clone(),
         os_sandbox_proxy: os_sandbox_proxy.clone(),
         last_output_ms: last_output_ms.clone(),
+        detached_at_ms: Arc::new(AtomicU64::new(0)),
+        protected: Arc::new(AtomicBool::new(false)),
     };
 
     {
@@ -6186,6 +6712,15 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         {
                             break;
                         }
+                        if !output_flow.is_detached()
+                            && clock_ms().saturating_sub(last_output_ms.load(Ordering::Relaxed))
+                                >= RING_IDLE_SHRINK_MS
+                        {
+                            thread_ring
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .shrink_if_idle();
+                        }
                         // thread_master owns reader_fd until this thread exits.
                         // The kernel wakes this thread for output or for the
                         // child's exit; a quiet session sleeps, bounded only by
@@ -6341,6 +6876,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         ended_by_gitpulse,
                         program: exit_program.clone(),
                         cwd: exit_cwd.clone(),
+                        kill_origin: None,
                     });
                 },
             );
@@ -6387,6 +6923,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // holds.
             cwd: start.to_string_lossy().into_owned(),
             isolation: effective_isolation,
+            written_offset: Some(0),
+            replayed_bytes: Some(0),
+            delta_replayed: None,
         },
         #[cfg(unix)]
         process: identity,
@@ -6779,6 +7318,11 @@ pub(in crate::terminal) fn engine_resize_session(
     // one thread, and a master lock that never came free must make this resize
     // fail, not take every later resize of the session down with it.
     let size = bounded_pty_size(rows, cols);
+    if entry_rows.load(Ordering::Acquire) == size.rows
+        && entry_cols.load(Ordering::Acquire) == size.cols
+    {
+        return Ok(());
+    }
     let resized = {
         let held = lock_within(&master, MASTER_LOCK_BUDGET)?;
         held.as_ref()
@@ -7255,6 +7799,180 @@ pub(in crate::terminal) fn engine_acknowledge_output(
 /// Internal PTY engine entry points used directly by `host::server` (Unix)
 /// and by [`TerminalSessions`] on non-Unix platforms.
 #[cfg_attr(not(unix), allow(unused_imports))]
+pub(in crate::terminal) fn engine_set_session_protected(
+    engine: &Engine,
+    session_id: &str,
+    protected: bool,
+) -> bool {
+    let Some(flag) = engine
+        .lock_sessions()
+        .get(session_id)
+        .map(|s| s.protected.clone())
+    else {
+        return false;
+    };
+    flag.store(protected, Ordering::Release);
+    true
+}
+
+#[cfg(unix)]
+fn elapsed_since_detached_ms(detached_at_ms: u64, now_ms: u64) -> Option<u64> {
+    let started_ms = detached_at_ms.checked_sub(1)?;
+    Some(now_ms.saturating_sub(started_ms))
+}
+
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_has_detached_sessions(engine: &Engine) -> bool {
+    engine
+        .lock_sessions()
+        .values()
+        .any(|s| !s.dead.load(Ordering::Acquire) && s.flow.is_detached())
+}
+
+/// Detached plain-shell sessions that have been both detached and quiet for at
+/// least `ttl` and are not agents, tracked task runs, or protected.
+///
+/// Process inspection (`engine_session_context`) happens afterwards per
+/// candidate outside the session-map lock so the accept loop and PTY readers
+/// never block.
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_idle_reap_candidates(
+    engine: &Engine,
+    ttl: Duration,
+) -> Vec<String> {
+    let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+    let now_ms = clock_ms();
+    engine
+        .lock_sessions()
+        .iter()
+        .filter_map(|(id, s)| {
+            if s.dead.load(Ordering::Acquire) || s.closing.load(Ordering::SeqCst) > 0 {
+                return None;
+            }
+            if !s.flow.is_detached() {
+                return None;
+            }
+            if launcher_kind(&s.spawned.shell).is_some()
+                || s.child_launcher.is_some()
+                || s.tracked_run.is_some()
+                || s.protected.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            let detached_for =
+                elapsed_since_detached_ms(s.detached_at_ms.load(Ordering::Acquire), now_ms)?;
+            let quiet_for = now_ms.saturating_sub(s.last_output_ms.load(Ordering::Relaxed));
+            (detached_for >= ttl_ms && quiet_for >= ttl_ms).then(|| id.clone())
+        })
+        .collect()
+}
+
+/// Fail-closed idle plain-shell reap for one candidate session.
+///
+/// Proves `busy == Some(false)` and `jobs == Some(false)` (and no foreground
+/// agent) via [`engine_session_context`], then serializes on the session's
+/// `ring` lock with [`Takeover::hand_to`] so a concurrent `attach` or
+/// `attach_tracked` cancels the reap immediately before any hangup is sent.
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_try_reap_idle_shell(
+    engine: &Engine,
+    session_id: &str,
+    ttl: Duration,
+    on_claimed: impl FnOnce(),
+) -> Result<bool, String> {
+    let ctx = match engine_session_context(engine, session_id) {
+        Ok(ctx) => ctx,
+        Err(_) => return Ok(false),
+    };
+    // Fail closed on every ambiguity: only positively idle shells with no
+    // foreground command, no background/suspended jobs, and no foreground agent.
+    if ctx.busy != Some(false) || ctx.jobs != Some(false) || ctx.agent.is_some() {
+        return Ok(false);
+    }
+
+    let handles = {
+        let guard = engine.lock_sessions();
+        guard.get(session_id).map(|s| {
+            (
+                s.child.clone(),
+                s.master.clone(),
+                s.flow.clone(),
+                s.ring.clone(),
+                s.dead.clone(),
+                s.closing.clone(),
+                s.protected.clone(),
+                s.detached_at_ms.clone(),
+                s.last_output_ms.clone(),
+                launcher_kind(&s.spawned.shell).is_some()
+                    || s.child_launcher.is_some()
+                    || s.tracked_run.is_some(),
+            )
+        })
+    };
+    let Some((
+        child,
+        master,
+        flow,
+        ring,
+        dead,
+        closing,
+        protected,
+        detached_at_ms,
+        last_output_ms,
+        non_shell,
+    )) = handles
+    else {
+        return Ok(false);
+    };
+    if non_shell {
+        return Ok(false);
+    }
+
+    let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+    {
+        // Serialized with `Takeover::hand_to` (`attach` / `attach_tracked`) on
+        // the session's ring lock: if a view claimed the session before this
+        // point, `flow.is_detached()` is false and we abort immediately.
+        let _ring = ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_ms = clock_ms();
+        let detached_for =
+            elapsed_since_detached_ms(detached_at_ms.load(Ordering::Acquire), now_ms);
+        let quiet_for = now_ms.saturating_sub(last_output_ms.load(Ordering::Relaxed));
+        if dead.load(Ordering::Acquire)
+            || closing.load(Ordering::SeqCst) > 0
+            || !flow.is_detached()
+            || protected.load(Ordering::Acquire)
+            || detached_for.is_none_or(|ms| ms < ttl_ms)
+            || quiet_for < ttl_ms
+        {
+            return Ok(false);
+        }
+        dead.store(true, Ordering::SeqCst);
+        on_claimed();
+    }
+
+    log::info!(
+        target: "terminal",
+        "reaping detached idle plain shell '{session_id}' after {:?} TTL",
+        ttl
+    );
+    terminate_pty_child(&child, &master, &closing)?;
+    flow.stop();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if !engine.lock_sessions().contains_key(session_id) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("Idle-reaped terminal process has not finished cleanup".into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(true)
+}
+
 pub(in crate::terminal) mod engine {
     #[cfg(any(not(unix), test))]
     pub(in crate::terminal) use super::engine_start_session as start_session;
@@ -7267,13 +7985,18 @@ pub(in crate::terminal) mod engine {
         engine_pty_size as pty_size, engine_reader_wakeups as reader_wakeups,
         engine_resize_session as resize_session, engine_session_context as session_context,
         engine_session_listening_ports as session_listening_ports,
+        engine_session_listening_ports_batch as session_listening_ports_batch,
         engine_set_background_sessions as set_background_sessions,
+        engine_set_session_protected as set_session_protected,
         engine_shutdown_sessions as shutdown_sessions, MasterHold,
     };
     #[cfg(unix)]
     pub(in crate::terminal) use super::{
+        engine_has_detached_sessions as has_detached_sessions,
         engine_hosted_session_snapshot as hosted_session_snapshot,
+        engine_idle_reap_candidates as idle_reap_candidates,
         engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
+        engine_try_reap_idle_shell as try_reap_idle_shell,
         engine_write_pty_bytes as write_pty_bytes,
     };
 }
@@ -7347,11 +8070,13 @@ fn close_console_when_the_shell_exits(
     session_id: &str,
     child: &Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     master: &SharedMaster,
+    closing: &Arc<AtomicUsize>,
     before_close: impl FnOnce() + Send + 'static,
 ) {
     let mut before_close = Some(before_close);
     let child = Arc::clone(child);
     let master = Arc::downgrade(master);
+    let closing = Arc::clone(closing);
     let session = session_id.to_owned();
     let spawned = crate::supervisor::spawn_one_of_many(
         format!("terminal-console-{session_id}"),
@@ -7361,10 +8086,16 @@ fn close_console_when_the_shell_exits(
             let Some(held) = master.upgrade() else {
                 return;
             };
-            let exited = child
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .try_wait();
+            let (exited, pty_job) = {
+                let mut guard = child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let job = guard
+                    .as_any()
+                    .downcast_ref::<win_conpty::WinConPtyChild>()
+                    .map(|c| c.pty_job().clone());
+                (guard.try_wait(), job)
+            };
             match exited {
                 Ok(None) => {
                     drop(held);
@@ -7384,7 +8115,7 @@ fn close_console_when_the_shell_exits(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take();
-                    let closing = Instant::now();
+                    let close_started = Instant::now();
                     // Outside the lock: closing waits for the reader to drain
                     // what the console still holds.
                     let had_console = console.is_some();
@@ -7392,9 +8123,18 @@ fn close_console_when_the_shell_exits(
                     log::info!(
                         target: "terminal",
                         "terminal console closed in {} ms (it was {}): session={session}",
-                        closing.elapsed().as_millis(),
+                        close_started.elapsed().as_millis(),
                         if had_console { "open" } else { "already closed" },
                     );
+                    // On normal shell exit (when no `terminate_pty_child_within`
+                    // call is honoring `HANGUP_GRACE`), terminate any remaining
+                    // Job Object members (such as detached descendants) after
+                    // the pseudoconsole has closed and drained.
+                    if closing.load(Ordering::SeqCst) == 0 {
+                        if let Some(ref job) = pty_job {
+                            jobs_win::terminate_remaining(job);
+                        }
+                    }
                     return;
                 }
                 Err(error) => {
@@ -7435,7 +8175,17 @@ fn terminate_pty_child_within(
     };
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut shell = lock();
+    #[cfg(windows)]
+    let pty_job = shell
+        .as_any()
+        .downcast_ref::<win_conpty::WinConPtyChild>()
+        .map(|c| c.pty_job().clone());
     if shell.try_wait().map_err(|e| e.to_string())?.is_some() {
+        drop(shell);
+        #[cfg(windows)]
+        if let Some(ref job) = pty_job {
+            jobs_win::terminate_remaining(job);
+        }
         return Ok(());
     }
     #[cfg(unix)]
@@ -7461,18 +8211,40 @@ fn terminate_pty_child_within(
         }
     }
     let _ = master;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = grace;
     // The shell may have gone with its jobs; there is nothing left to signal.
     if shell.try_wait().map_err(|e| e.to_string())?.is_some() {
+        drop(shell);
+        #[cfg(windows)]
+        if let Some(ref job) = pty_job {
+            jobs_win::terminate_remaining(job);
+        }
         return Ok(());
     }
     #[cfg(unix)]
     {
         stop_leader(&mut shell)
     }
-    // The shell itself: `kill` hangs it up before it kills it.
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Terminate the shell first so `close_console_when_the_shell_exits`
+        // answers any pending DSR 6 query and closes ConPTY on its dedicated
+        // thread without deadlocking the reader, then honor `grace` for
+        // remaining Job Object members before calling `TerminateJobObject`.
+        let kill_result = shell.kill().map_err(|e| {
+            log::warn!(target: "terminal", "could not signal terminal child: {e}");
+            format!("Could not stop terminal process: {e}")
+        });
+        drop(shell);
+        if let Some(ref job) = pty_job {
+            if !jobs_win::wait_for_exit(job, grace) {
+                jobs_win::terminate_remaining(job);
+            }
+        }
+        kill_result
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         shell.kill().map_err(|e| {
             log::warn!(target: "terminal", "could not signal terminal child: {e}");
@@ -9892,6 +10664,41 @@ mod tests {
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
     }
 
+    /// Unchanged bounded dimensions must return early without touching the PTY
+    /// master (no redundant SIGWINCH), while a real dimension change must still
+    /// reach the master and report errors such as a closed master.
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_resize_skips_pty_master_and_changed_resize_still_reaches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_script(&state, dir.path(), "sleep 300".into());
+        let master = state
+            .test_engine
+            .lock_sessions()
+            .get(&spawned.id)
+            .unwrap()
+            .master
+            .clone();
+
+        // Resize to a known size first.
+        resize_session(&state, &spawned.id, 35, 110).unwrap();
+
+        // While the master lock is held, an unchanged resize returns Ok(())
+        // immediately without blocking on the master or issuing a SIGWINCH.
+        let held = master.lock().unwrap();
+        resize_session(&state, &spawned.id, 35, 110).unwrap();
+        drop(held);
+
+        // If the master is closed, a resize to DIFFERENT dimensions must still
+        // surface MASTER_CLOSED rather than being masked.
+        *master.lock().unwrap() = None;
+        let err = resize_session(&state, &spawned.id, 36, 110).unwrap_err();
+        assert_eq!(err, MASTER_CLOSED);
+
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
+    }
+
     /// The native smoke test the browser harness cannot be: it executes a real
     /// command. Bytes typed into the session go through a real `openpty` pair to
     /// a real `/bin/sh`, and what the shell prints comes back out of the master
@@ -10820,6 +11627,110 @@ mod tests {
         );
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
         assert!(list_sessions(&state).unwrap().is_empty());
+    }
+
+    /// The defect: Unix `cmd_terminal_ack` shared `state.control` with slow
+    /// control commands (`kill`, `context`, `attach`, `transcript`), so
+    /// saturating `CONTROL_QUEUE_CAPACITY` rejected or delayed acks.
+    #[cfg(unix)]
+    #[test]
+    fn saturating_control_pool_does_not_reject_or_delay_acks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_script(&state, dir.path(), "read finish".into());
+
+        // Reserve output credit deterministically on the session's flow so
+        // `ack_async` can repay it over the host Unix socket.
+        let flow = state
+            .test_engine
+            .lock_sessions()
+            .get(&spawned.id)
+            .map(|s| s.flow.clone())
+            .expect("live session flow");
+        assert_eq!(
+            flow.reserve(16, Duration::ZERO).unwrap(),
+            Route::Deliver,
+            "expected output credit reservation to succeed"
+        );
+
+        // Saturate every worker thread AND every queue slot of `state.control`.
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut running = Vec::with_capacity(MAX_PTY_SESSIONS);
+        for _ in 0..MAX_PTY_SESSIONS {
+            let state = state.clone();
+            let release = release.clone();
+            let started = started.clone();
+            let mut fut = Box::pin(async move {
+                control_async(&state, "test_slow_control", move |_| {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (lock, cvar) = &*release;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cvar.wait(done).unwrap();
+                    }
+                    Ok(())
+                })
+                .await
+            });
+            assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+            running.push(fut);
+        }
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                started.load(Ordering::SeqCst) == MAX_PTY_SESSIONS
+            }),
+            "all control workers should be busy"
+        );
+        let mut queued = Vec::with_capacity(CONTROL_QUEUE_CAPACITY);
+        for _ in 0..CONTROL_QUEUE_CAPACITY {
+            let state = state.clone();
+            let mut fut =
+                Box::pin(
+                    async move { control_async(&state, "test_queued_control", |_| Ok(())).await },
+                );
+            assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+            queued.push(fut);
+        }
+
+        // Control pool is now completely saturated and rejects immediately.
+        let saturated =
+            crate::rt::block_on(control_async(&state, "test_overflow", |_| Ok(()))).unwrap_err();
+        assert!(
+            saturated.contains("queue is full"),
+            "expected saturated control pool error, got: {saturated}"
+        );
+
+        // Acknowledgements run on their own isolated pool: neither rejected nor delayed.
+        let ack_started = Instant::now();
+        crate::rt::block_on(ack_async(&state, spawned.id.clone(), 4))
+            .expect("ack_async must succeed while control pool is saturated");
+        assert!(
+            ack_started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
+            "ack_async was delayed by saturated control pool"
+        );
+
+        // Answered wire protocol still reports invalid credit rejections.
+        let invalid = crate::rt::block_on(ack_async(&state, spawned.id.clone(), 0)).unwrap_err();
+        assert!(
+            invalid.contains("Invalid terminal output acknowledgement"),
+            "expected invalid credit rejection, got: {invalid}"
+        );
+
+        // Release all blocked control workers and clean up.
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        for fut in running {
+            crate::rt::block_on(fut).unwrap();
+        }
+        for fut in queued {
+            crate::rt::block_on(fut).unwrap();
+        }
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
     }
 
     /// The defect: shutdown returned on a poisoned map before killing any PTY.
@@ -15092,6 +16003,86 @@ mod tests {
         assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm"));
     }
 
+    /// Agent PTY launches (`claude`, `codex`, `agy`, `grok`) scrub inherited host
+    /// credentials in `build_pty_command` regardless of isolation posture while
+    /// preserving `caller_env` grants, whereas interactive non-agent user shells
+    /// (`is_default_shell = true`) keep their inherited environment in `Native` posture.
+    #[test]
+    fn build_pty_command_scrubs_inherited_credentials_for_agents_but_not_default_shells() {
+        const CHILD_GUARD: &str = "GITPULSE_TEST_CHILD_AGENT_CRED_SCRUB";
+        if std::env::var_os(CHILD_GUARD).is_some() {
+            let home = tempfile::tempdir().unwrap();
+            let proc_env = PtyEnv::from_process();
+            let granted =
+                HashMap::from([("ANTHROPIC_API_KEY".to_owned(), "sk-granted".to_owned())]);
+
+            for agent in ["claude", "codex", "agy", "grok"] {
+                let cmd =
+                    build_pty_command(agent, false, None, Some(&granted), home.path(), &proc_env)
+                        .cmd;
+                assert!(
+                    cmd.get_env("GH_TOKEN").is_none(),
+                    "{agent} must not inherit GH_TOKEN"
+                );
+                assert!(
+                    cmd.get_env("AWS_SECRET_ACCESS_KEY").is_none(),
+                    "{agent} must not inherit AWS_SECRET_ACCESS_KEY"
+                );
+                assert!(
+                    cmd.get_env("NPM_TOKEN").is_none(),
+                    "{agent} must not inherit NPM_TOKEN"
+                );
+                assert_eq!(
+                    cmd.get_env("ANTHROPIC_API_KEY").and_then(|v| v.to_str()),
+                    Some("sk-granted"),
+                    "{agent} must preserve explicit caller_env grants"
+                );
+                assert_eq!(
+                    cmd.get_env("EDITOR").and_then(|v| v.to_str()),
+                    Some("vi"),
+                    "{agent} must preserve non-secret toolchain env"
+                );
+            }
+
+            // Interactive non-agent user shell in Native posture keeps host env.
+            let shell_cmd =
+                build_pty_command("/bin/zsh", true, None, None, home.path(), &proc_env).cmd;
+            assert_eq!(
+                shell_cmd.get_env("GH_TOKEN").and_then(|v| v.to_str()),
+                Some("ghp_ambient_secret")
+            );
+            assert_eq!(
+                shell_cmd
+                    .get_env("AWS_SECRET_ACCESS_KEY")
+                    .and_then(|v| v.to_str()),
+                Some("aws_ambient_secret")
+            );
+            return;
+        }
+
+        use crate::procguard::LockedSpawn;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD_GUARD, "1")
+            .env("GH_TOKEN", "ghp_ambient_secret")
+            .env("AWS_SECRET_ACCESS_KEY", "aws_ambient_secret")
+            .env("NPM_TOKEN", "npm_ambient_secret")
+            .env("ANTHROPIC_API_KEY", "sk-ambient-should-be-replaced")
+            .env("EDITOR", "vi")
+            .args([
+                "--exact",
+                "terminal::tests::build_pty_command_scrubs_inherited_credentials_for_agents_but_not_default_shells",
+                "--nocapture",
+            ])
+            .output_locked()
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn resolve_container_image_refuses_provider_cli_without_devcontainer_image() {
         use crate::isolation::devcontainer::DevcontainerAudit;
@@ -15169,6 +16160,8 @@ mod tests {
         let mut dirty_state = super::ContainerLaneState {
             runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
             lane_id: "test-dirty".into(),
+            committed_limits: crate::isolation::policy::ResourceLimits::default(),
+            _budget_reservation: None,
             isolated_git: dirty_git,
             lane_root: dirty_lane_root.clone(),
             proxy_shutdown: None,
@@ -15192,6 +16185,8 @@ mod tests {
         let mut clean_state = super::ContainerLaneState {
             runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
             lane_id: "test-clean".into(),
+            committed_limits: crate::isolation::policy::ResourceLimits::default(),
+            _budget_reservation: None,
             isolated_git: clean_git,
             lane_root: clean_lane_root.clone(),
             proxy_shutdown: None,
@@ -15201,5 +16196,277 @@ mod tests {
         assert!(!clean_state.preserve_on_drop);
         drop(clean_state);
         assert!(!clean_lane_root.exists());
+    }
+
+    #[test]
+    fn container_reservation_ledger_bounds_sequential_and_concurrent_launches() {
+        let pool = crate::isolation::policy::ContainerPoolCapacity {
+            memory_mib: 12288,
+            cpus: 8,
+        };
+        let requested = crate::isolation::policy::ResourceLimits {
+            memory_mib: 4096,
+            cpus: 4,
+            pids_limit: 512,
+        };
+        let eval_fixed_pool =
+            move |req: &crate::isolation::policy::ResourceLimits,
+                  committed: &crate::isolation::policy::CommittedContainerResources,
+                  active: &[String]| {
+                let limits =
+                    crate::isolation::policy::recommend_container_limits(pool, *committed, req)
+                        .map_err(|err| format!("{err}; active={}", active.join(",")))?;
+                let clamped = limits.memory_mib < req.sanitized().memory_mib
+                    || limits.cpus < req.sanitized().cpus;
+                Ok(crate::sysload::ContainerBudgetDecision {
+                    limits,
+                    pool,
+                    tier: crate::sysload::Tier::Clear,
+                    clamped_reason: clamped.then(|| "clamped by host headroom".to_owned()),
+                })
+            };
+
+        // 1. Four sequential launches never exceed host memory or CPU pool caps.
+        let seq_ledger = Arc::new(super::ContainerReservationLedger::default());
+        let mut seq_guards = Vec::new();
+        for idx in 0..4 {
+            let (guard, decision) = seq_ledger
+                .reserve_with(&format!("seq-{idx}"), &requested, eval_fixed_pool)
+                .unwrap();
+            assert!(decision.limits.memory_mib >= 256);
+            assert!(decision.limits.cpus >= 1);
+            seq_guards.push(guard);
+            let committed = seq_ledger.committed();
+            assert!(committed.memory_mib <= pool.memory_mib);
+            assert!(committed.cpus <= pool.cpus);
+        }
+        assert_eq!(seq_ledger.committed().active_lanes, 4);
+        // Dropping all guards releases all reservations cleanly.
+        drop(seq_guards);
+        assert_eq!(
+            seq_ledger.committed(),
+            crate::isolation::policy::CommittedContainerResources::default()
+        );
+
+        // 2. Four concurrent launches contend on the same ledger and never double-spend.
+        let conc_ledger = Arc::new(super::ContainerReservationLedger::default());
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let ledger = Arc::clone(&conc_ledger);
+            let barrier = Arc::clone(&barrier);
+            let req = requested.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                ledger.reserve_with(&format!("conc-{idx}"), &req, eval_fixed_pool)
+            }));
+        }
+        let mut conc_guards = Vec::new();
+        for h in handles {
+            let (guard, _decision) = h.join().unwrap().unwrap();
+            conc_guards.push(guard);
+        }
+        let committed = conc_ledger.committed();
+        assert_eq!(committed.active_lanes, 4);
+        assert!(committed.memory_mib <= pool.memory_mib);
+        assert!(committed.cpus <= pool.cpus);
+        drop(conc_guards);
+        assert_eq!(conc_ledger.committed().active_lanes, 0);
+    }
+
+    #[test]
+    fn container_reservation_releases_on_failed_start_and_normal_exit_preserving_dirty_git() {
+        let pool = crate::isolation::policy::ContainerPoolCapacity {
+            memory_mib: 8192,
+            cpus: 4,
+        };
+        let requested = crate::isolation::policy::ResourceLimits {
+            memory_mib: 4096,
+            cpus: 2,
+            pids_limit: 512,
+        };
+        let eval_pool = move |req: &crate::isolation::policy::ResourceLimits,
+                              committed: &crate::isolation::policy::CommittedContainerResources,
+                              _active: &[String]| {
+            let limits =
+                crate::isolation::policy::recommend_container_limits(pool, *committed, req)
+                    .map_err(|e| e.to_string())?;
+            Ok(crate::sysload::ContainerBudgetDecision {
+                limits,
+                pool,
+                tier: crate::sysload::Tier::Clear,
+                clamped_reason: None,
+            })
+        };
+
+        let ledger = Arc::new(super::ContainerReservationLedger::default());
+
+        // 1. Simulated failed backend.start_lane drops the RAII guard and frees the ledger.
+        let failed_launch: Result<(), String> = (|| {
+            let (_reservation, _decision) =
+                ledger.reserve_with("lane-fail", &requested, eval_pool)?;
+            assert_eq!(ledger.committed().memory_mib, 4096);
+            assert_eq!(ledger.committed().cpus, 2);
+            Err("simulated start_lane failure".to_owned())
+        })();
+        assert!(failed_launch.is_err());
+        assert_eq!(
+            ledger.committed(),
+            crate::isolation::policy::CommittedContainerResources::default()
+        );
+
+        // 2. Successful launch transfers guard to ContainerLaneState; teardown releases
+        //    the reservation while still preserving a dirty Git clone.
+        let tmp = tempfile::tempdir().unwrap();
+        let host_repo = tmp.path().join("host");
+        std::fs::create_dir_all(&host_repo).unwrap();
+        crate::test_support::git_in(&host_repo, &["init"]);
+        std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+        crate::test_support::git_in(&host_repo, &["add", "README.md"]);
+        crate::test_support::git_in(&host_repo, &["commit", "-m", "initial"]);
+
+        let lane_root = tmp.path().join("lane-active");
+        let clone_dir = lane_root.join("workspace");
+        std::fs::create_dir_all(&lane_root).unwrap();
+        let isolated_git = crate::isolation::git_boundary::prepare_isolated_shallow_clone(
+            &host_repo,
+            &clone_dir,
+            "waylode-lane/lane-active",
+        )
+        .unwrap();
+        std::fs::write(clone_dir.join("dirty.txt"), "keep me\n").unwrap();
+
+        let (reservation, decision) = ledger
+            .reserve_with("lane-active", &requested, eval_pool)
+            .unwrap();
+        assert_eq!(ledger.committed().memory_mib, 4096);
+        assert_eq!(ledger.committed().cpus, 2);
+
+        let guard = super::ContainerLaneGuard::new(super::ContainerLaneState {
+            runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
+            lane_id: "lane-active".into(),
+            committed_limits: decision.limits,
+            _budget_reservation: Some(reservation),
+            isolated_git,
+            lane_root: lane_root.clone(),
+            proxy_shutdown: None,
+            preserve_on_drop: false,
+        });
+        assert_eq!(ledger.committed().active_lanes, 1);
+
+        guard.stop();
+        assert_eq!(
+            ledger.committed(),
+            crate::isolation::policy::CommittedContainerResources::default()
+        );
+        assert!(
+            lane_root.exists(),
+            "dirty container workspace must be preserved even after budget reservation is released"
+        );
+    }
+
+    #[test]
+    fn container_effective_isolation_matches_launch_limits_and_reports_clamping() {
+        let spec = crate::isolation::policy::IsolationSpawnSpec {
+            posture: crate::isolation::policy::IsolationPosture::Container,
+            owner: crate::isolation::policy::SandboxOwner::OciContainer,
+            runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
+            egress: crate::isolation::policy::EgressPolicy::default(),
+            limits: crate::isolation::policy::ResourceLimits {
+                memory_mib: 8192,
+                cpus: 8,
+                pids_limit: 512,
+            },
+            repo_root: None,
+            git_common_dir: None,
+            deny_read: Vec::new(),
+            deny_write: Vec::new(),
+            allow_write: Vec::new(),
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: Some("lane-clamped".into()),
+            provider: Some("claude".into()),
+            egress_proxy_addr: None,
+            degraded_reason: None,
+        };
+        let decision = crate::sysload::ContainerBudgetDecision {
+            limits: crate::isolation::policy::ResourceLimits {
+                memory_mib: 2048,
+                cpus: 2,
+                pids_limit: 512,
+            },
+            pool: crate::isolation::policy::ContainerPoolCapacity {
+                memory_mib: 4096,
+                cpus: 4,
+            },
+            tier: crate::sysload::Tier::Elevated,
+            clamped_reason: Some(
+                "Container limits clamped by host headroom under elevated host memory pressure."
+                    .into(),
+            ),
+        };
+
+        let effective = super::build_container_effective_isolation(&spec, &decision);
+        assert_eq!(effective.limits, decision.limits);
+        assert!(effective
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("clamped by host headroom")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_attach_tracked_session_syncs_dimensions_and_avoids_false_resize_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_script(&state, dir.path(), "sleep 300".into());
+
+        // Bind this session as a tracked run and record its initial state.
+        let (entry_rows, entry_cols, ring, size_mark) = {
+            let mut sessions = state.test_engine.lock_sessions();
+            let entry = sessions.get_mut(&spawned.id).unwrap();
+            entry.tracked_run = Some("run-tracked-size".into());
+            (
+                entry.rows.clone(),
+                entry.cols.clone(),
+                entry.ring.clone(),
+                entry.size_mark.clone(),
+            )
+        };
+
+        // Attach tracked session at a new size (40x120 vs initial 24x80).
+        let reattached = super::engine_attach_tracked_session(
+            &state.test_engine,
+            "run-tracked-size",
+            40,
+            120,
+            discard(),
+        );
+        assert_eq!(
+            reattached.as_ref().map(|s| s.id.as_str()),
+            Some(spawned.id.as_str())
+        );
+        assert_eq!(entry_rows.load(Ordering::Acquire), 40);
+        assert_eq!(entry_cols.load(Ordering::Acquire), 120);
+
+        // Ensure ring has bytes written while size_mark still considers all
+        // output drawn at the current size (changed_at == 0).
+        ring.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(b"tracked output\n");
+        assert!(
+            size_mark.all_drawn_at_current_size(),
+            "baseline: size_mark should report all_drawn_at_current_size before same-size resize"
+        );
+
+        // Resizing to the same dimensions (40x120) must NOT see stale
+        // entry_rows/entry_cols or call SizeMark::note_resize().
+        super::engine_resize_session(&state.test_engine, &spawned.id, 40, 120).unwrap();
+        assert!(
+            size_mark.all_drawn_at_current_size(),
+            "same-size engine_resize_session after engine_attach_tracked_session must not trigger SizeMark::note_resize"
+        );
+
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
     }
 }

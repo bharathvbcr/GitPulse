@@ -805,6 +805,15 @@ pub(crate) struct ParsedWorktree {
 /// second read as an unknown line, or as a bogus entry), and a trailing space
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+    if let crate::engine::gix_refs::GixRead::Ok(entries) =
+        crate::engine::gix_refs::read_worktree_entries(repo)?
+    {
+        return Ok(entries);
+    }
+    read_worktree_entries_cli(repo)
+}
+
+fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
     let run =
         crate::engine::git_cli::git_captured(repo, &["worktree", "list", "--porcelain", "-z"])
             .and_then(|run| run.require_complete("Worktree listing"))?;
@@ -818,6 +827,13 @@ pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, 
     Ok(parse_worktree_porcelain_z(&String::from_utf8_lossy(
         &run.stdout,
     )))
+}
+
+#[cfg(test)]
+pub(crate) fn read_worktree_entries_cli_for_test(
+    repo: &Path,
+) -> Result<Vec<ParsedWorktree>, CommandError> {
+    read_worktree_entries_cli(repo)
 }
 
 /// Parses `git worktree list --porcelain -z` output.
@@ -5807,6 +5823,9 @@ pub(crate) fn merge_and_teardown_configured(
     // refresh that needs the lock cannot deadlock with the wait.
     let _no_refresh =
         crate::devmap::live::quiesce_for_removal(&plain_path_text(&worktree.to_string_lossy()))?;
+    // Release any native tab or scan watcher handles on the worktree outside
+    // `repo_mutation_lock` before `remove_worktree_split` renames or deletes it.
+    crate::watcher::quiesce_worktree_watch(&plain_path_text(&worktree.to_string_lossy()));
 
     // Steps 3-6 hold one lock: the checks that the worktree is clean and that
     // the branch is what will be merged, the merge, and the removal and branch
@@ -7790,6 +7809,9 @@ pub fn remove_worktree_with(
     // A seeded background index refresh may still be writing into the target;
     // hold its writer slot, bounded, before anything is renamed or deleted.
     let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_path_text(target_path))?;
+    // Release any native tab or scan watcher handles on the worktree outside
+    // `repo_mutation_lock` before renaming or deleting the directory.
+    crate::watcher::quiesce_worktree_watch(&plain_path_text(target_path));
     let sweep_problems = sweep_teardown_asides(&repo).notes();
     let aside = {
         let _repo_lock = repo_mutation_lock(&repo);
@@ -9624,6 +9646,8 @@ mod tests {
             claimed_symbols: Vec::new(),
             updated_at_ms: 0,
             expires_at_ms: None,
+            boot_id: None,
+            mono_ms: None,
             owner_pid: None,
             owner_proc_identity: None,
             owner_proc_start_ns: None,
@@ -13782,7 +13806,9 @@ some-future-field whatever
         // The one lookup is the default base's: the remote HEAD symref is
         // what every computation of it starts with (git_reader's marker).
         assert!(
-            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD") == 1,
+            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD")
+                + crate::engine::gix_refs::read_log::count_in(&root, "refs/remotes/origin/HEAD")
+                == 1,
             "expected exactly one default-base lookup"
         );
         // And what it measures is what git measures.
@@ -14003,6 +14029,7 @@ some-future-field whatever
                 argv.iter().any(|a| a == "list") && argv.iter().any(|a| a == "--porcelain")
             })
             .count()
+            + crate::engine::gix_refs::read_log::count_in_all(root, "list", "--porcelain")
     }
 
     /// Whether a listing of `root` is gathering callers right now.
@@ -17466,6 +17493,7 @@ some-future-field whatever
                 .iter()
                 .filter(|argv| argv.iter().any(|a| a == needle))
                 .count()
+                + crate::engine::gix_refs::read_log::count_in(&root, needle)
         };
         crate::engine::ref_cache::eager(|| {
             let cold = list_worktrees(root.to_str().unwrap()).expect("list");
@@ -19567,6 +19595,110 @@ mod scan_once_tests {
         assert_eq!(status_reads::vouched_in(&dir), 0);
     }
 
+    /// In a multi-worktree repo, an active sibling staging files and writing
+    /// turn checkpoints / `<common>/gitpulse/` metadata emits events under the
+    /// shared common git directory. The idle sibling's watch must not advance
+    /// its `PollSkip` epoch for those paths, so `Voucher::vouches` and
+    /// `status_cell::read_in` reuse cached status with zero convictions.
+    #[cfg(unix)]
+    #[test]
+    fn idle_sibling_reuses_cached_status_while_active_worktree_stages_and_checkpoints() {
+        let (_main, _parent, linked) = repo_with_worktrees(2);
+        let idle = linked[0].canonicalize().unwrap();
+        let active = linked[1].canonicalize().unwrap();
+        let idle_git_dir = crate::engine::git_cli::resolve_git_dir(&idle).unwrap();
+        let active_git_dir = crate::engine::git_cli::resolve_git_dir(&active).unwrap();
+        let common_dir = crate::engine::git_cli::resolve_git_common_dir(&idle).unwrap();
+        assert_ne!(idle_git_dir, common_dir);
+
+        let watch = crate::watcher::vouch::test_seam::arm_with_internal_roots(
+            &idle,
+            vec![idle_git_dir.clone(), common_dir.clone()],
+        );
+        let voucher = crate::watcher::vouch::voucher_for(&idle).expect("armed voucher");
+
+        // Prime the idle sibling's status cell.
+        let first = read_status_since(&idle, None, Instant::now()).unwrap();
+        assert!(first.led);
+        let epoch_after_prime = watch.filter.skip().epoch_now();
+
+        // Active sibling stages a new file and writes a turn checkpoint + Waylode metadata.
+        std::fs::write(active.join("active-work.txt"), "hello\n").unwrap();
+        let add = std::process::Command::new("git")
+            .args(["add", "active-work.txt"])
+            .current_dir(&active)
+            .output()
+            .unwrap();
+        assert!(add.status.success(), "{add:?}");
+
+        let head_oid = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&active)
+            .output()
+            .unwrap();
+        assert!(head_oid.status.success());
+        let oid = String::from_utf8_lossy(&head_oid.stdout).trim().to_string();
+        let checkpoint = std::process::Command::new("git")
+            .args([
+                "update-ref",
+                "refs/gitpulse/turns/0123456789abcdef/0001",
+                &oid,
+            ])
+            .current_dir(&active)
+            .output()
+            .unwrap();
+        assert!(checkpoint.status.success(), "{checkpoint:?}");
+
+        let claims_path = common_dir.join("gitpulse/file-claims.jsonl");
+        std::fs::create_dir_all(claims_path.parent().unwrap()).unwrap();
+        std::fs::write(&claims_path, "{}\n").unwrap();
+
+        // Deliver the common-dir FSEvents that the idle sibling's recursive
+        // `target.common` watch receives from those sibling writes.
+        let modify = |path: PathBuf| {
+            Ok(
+                notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                    notify::event::DataChange::Content,
+                )))
+                .add_path(path),
+            )
+        };
+        for path in [
+            active_git_dir.join("index"),
+            common_dir.join("objects/ab/cdef0123456789"),
+            common_dir.join("logs/refs/gitpulse/turns/0123456789abcdef/0001"),
+            common_dir.join("refs/gitpulse/turns/0123456789abcdef/0001"),
+            claims_path,
+        ] {
+            let _ = watch.filter.admit(&modify(path));
+        }
+
+        assert_eq!(watch.filter.skip().epoch_now(), epoch_after_prime);
+        let now = Instant::now();
+        assert!(
+            voucher.vouches(epoch_after_prime, first.started, now),
+            "Voucher::vouches must keep vouching for idle sibling"
+        );
+
+        let reused = consenting(|| read_status_since(&idle, None, now)).unwrap();
+        assert!(!reused.led, "idle sibling must reuse cached PorcelainRead");
+        assert_eq!(reused.bytes, first.bytes);
+        assert_eq!(gix_reads(std::slice::from_ref(&idle)), 1);
+        assert_eq!(status_reads::vouched_in(&idle), 1);
+        assert!(!watch.filter.skip().is_convicted());
+
+        // A real edit in the idle worktree's own git_dir/index or common
+        // info/exclude still advances the epoch and forces a fresh read.
+        let _ = watch.filter.admit(&modify(common_dir.join("info/exclude")));
+        assert!(!voucher.vouches(epoch_after_prime, first.started, Instant::now()));
+        let fresh = consenting(|| read_status_since(&idle, None, Instant::now())).unwrap();
+        assert!(
+            fresh.led,
+            "common info/exclude change must invalidate cache"
+        );
+        assert!(!watch.filter.skip().is_convicted());
+    }
+
     /// A failure is not kept: once the worktree is back the next ask reads it.
     #[test]
     fn a_failed_read_is_never_kept() {
@@ -19964,5 +20096,113 @@ mod scan_once_adversarial_tests {
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
         );
+    }
+
+    #[test]
+    fn remove_worktree_with_quiesces_registered_watcher_outside_repo_mutation_lock() {
+        let _lock = crate::watcher::lifecycle::test_support::registry_lock();
+        let (dir, wt) = super::tests::teardown_fixture(None);
+        let repo_canon = validate_repo(dir.path().to_str().unwrap()).unwrap();
+        let wt_canon = validate_repo(wt.path().to_str().unwrap()).unwrap();
+        let wt_key = wt_canon.to_string_lossy().into_owned();
+
+        let watcher_state = crate::watcher::WatcherState::default();
+        let _guard = crate::watcher::lifecycle::test_support::register_scoped(&watcher_state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = watcher_state.insert_mock_session(&wt_key, Some(rx));
+
+        let repo_for_worker = repo_canon.clone();
+        let wt_for_worker = wt_canon.clone();
+        let ack = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop.is_stopped() {
+                assert!(
+                    Instant::now() < deadline,
+                    "remove_worktree_with must quiesce target worktree watcher"
+                );
+                std::thread::yield_now();
+            }
+            // Directory must still exist when quiesce runs (before rename/delete).
+            assert!(
+                wt_for_worker.exists(),
+                "watcher must be quiesced before worktree directory is moved or deleted"
+            );
+            // `repo_mutation_lock` must NOT be held while waiting for shutdown receipt.
+            let lock = repo_mutation_lock(&repo_for_worker);
+            assert!(
+                lock.try_lock().is_ok(),
+                "repo_mutation_lock must not be held during watcher quiesce"
+            );
+            tx.send(Ok(())).unwrap();
+        });
+
+        let removed = remove_worktree_with(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            true,
+            &mut delete_dir_tree,
+        )
+        .expect("remove_worktree_with succeeds");
+        ack.join().unwrap();
+        assert!(removed.cleanup_error.is_none());
+        assert_eq!(watcher_state.watch_count().unwrap(), 0);
+        assert!(!wt.path().exists());
+    }
+
+    #[test]
+    fn merge_and_teardown_quiesces_registered_watcher_outside_repo_mutation_lock() {
+        let _lock = crate::watcher::lifecycle::test_support::registry_lock();
+        let (dir, wt) = super::tests::teardown_fixture(None);
+        let repo_canon = validate_repo(dir.path().to_str().unwrap()).unwrap();
+        let wt_canon = validate_repo(wt.path().to_str().unwrap()).unwrap();
+        let wt_key = wt_canon.to_string_lossy().into_owned();
+
+        // Add a commit on the feature worktree so merge_and_teardown merges and removes it.
+        std::fs::write(wt.path().join("feature.txt"), "hello\n").unwrap();
+        git_in(wt.path(), &["add", "feature.txt"]);
+        git_in(wt.path(), &["commit", "-q", "-m", "feature commit"]);
+
+        let watcher_state = crate::watcher::WatcherState::default();
+        let _guard = crate::watcher::lifecycle::test_support::register_scoped(&watcher_state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = watcher_state.insert_mock_session(&wt_key, Some(rx));
+
+        let repo_for_worker = repo_canon.clone();
+        let wt_for_worker = wt_canon.clone();
+        let ack = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop.is_stopped() {
+                assert!(
+                    Instant::now() < deadline,
+                    "merge_and_teardown must quiesce target worktree watcher"
+                );
+                std::thread::yield_now();
+            }
+            assert!(
+                wt_for_worker.exists(),
+                "watcher must be quiesced before remove_worktree_split"
+            );
+            let lock = repo_mutation_lock(&repo_for_worker);
+            assert!(
+                lock.try_lock().is_ok(),
+                "repo_mutation_lock must not be held during watcher quiesce"
+            );
+            tx.send(Ok(())).unwrap();
+        });
+
+        let result = merge_and_teardown_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut |_| Ok(()),
+        )
+        .expect("merge_and_teardown succeeds");
+        ack.join().unwrap();
+        assert!(result.merged);
+        assert!(result.worktree_removed);
+        assert_eq!(watcher_state.watch_count().unwrap(), 0);
+        assert!(!wt.path().exists());
     }
 }

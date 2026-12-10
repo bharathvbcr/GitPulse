@@ -5,6 +5,7 @@ import { render } from "svelte/server";
 import DiffFileRail from "./DiffFileRail.svelte";
 import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
 import { buildFileRail, type RailInput } from "../diff/fileRail";
+import { densityStore } from "../stores/densityStore";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
 function rail(over: Partial<RailInput> = {}) {
@@ -66,6 +67,15 @@ describe("DiffFileRail", () => {
   it("marks the file currently on screen", () => {
     const { body } = render(DiffFileRail, { props: props() });
     expect(body).toContain('aria-current="true"');
+    expect(body).toContain('data-selected="true"');
+  });
+
+  it("renders file rows through ListRowButton at at least 24px without emitting aria-expanded on files", () => {
+    const { body } = render(DiffFileRail, { props: props() });
+    expect(body).toContain("gp-row");
+    expect(body).toContain("height: 26px;");
+    expect(body).toContain("min-height: 26px;");
+    expect(body).not.toContain("aria-expanded");
   });
 
   it("says when the list was cut short, rather than passing it off as whole", () => {
@@ -106,6 +116,22 @@ describe("DiffFileRail", () => {
     });
     const { body } = render(DiffFileRail, { props: props({ rail: nasty }) });
     expect(body).not.toContain("<script>alert(1)</script>");
+  });
+
+  it("sizes file rows from densityStore with a 24px minimum floor", () => {
+    try {
+      densityStore.setDensity("comfortable");
+      const comfortable = render(DiffFileRail, { props: props() }).body;
+      expect(comfortable).toContain("height: 26px;");
+      expect(comfortable).toContain("min-h-6");
+
+      densityStore.setDensity("compact");
+      const compact = render(DiffFileRail, { props: props() }).body;
+      expect(compact).toContain("height: 24px;");
+      expect(compact).toContain("min-h-6");
+    } finally {
+      densityStore.setDensity("comfortable");
+    }
   });
 });
 
@@ -443,5 +469,30 @@ describe("DiffFileRail resize handle", () => {
     expect(source).toContain("onResize(MIN_WIDTH)");
     expect(source).toContain("onResize(MAX_WIDTH)");
     expect(source).toContain("Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, next))");
+  });
+
+  it("memoizes tree preparation separately from folder collapse state", () => {
+    // Toggling a folder mutates `collapsed`; tree construction must stay in
+    // its own `$derived` so folder toggles only re-flatten rows.
+    expect(source).toMatch(/const preparedTree = \$derived\([\s\S]*prepareRailTree\(visibleEntries, query\)/);
+    expect(source).toContain("flattenPreparedRailTree(preparedTree, (dir) => collapsed.has(dir))");
+  });
+});
+
+describe("DiffFileRail row height floor", () => {
+  it("sizes rows from densityStore and keeps every row at least 24px tall", () => {
+    try {
+      densityStore.setDensity("spacious");
+      const spaciousBody = render(DiffFileRail, { props: props() }).body;
+      expect(spaciousBody).toContain("height: 26px");
+      expect(spaciousBody).not.toContain("height: 22px");
+
+      densityStore.setDensity("compact");
+      const compactBody = render(DiffFileRail, { props: props() }).body;
+      expect(compactBody).toContain("height: 24px");
+      expect(compactBody).not.toContain("height: 22px");
+    } finally {
+      densityStore.setDensity("comfortable");
+    }
   });
 });

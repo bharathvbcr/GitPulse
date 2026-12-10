@@ -142,7 +142,10 @@ describe("terminal pill copy", () => {
       repoPath: "/repo/app",
       identity,
     });
-    expect(urgentView.summary).toBe("Deploy check · Needs input");
+    expect(urgentView.summary).toBe("Deploy check");
+    expect(urgentView.attentionLabel).toBe("Needs input");
+    expect(urgentView.attentionTone).toBe("warn");
+    expect(urgentView.attentionCount).toBe(1);
     expect(urgentView.detail).toBe("2 sessions · Deploy check · Needs input");
 
     // Non-PTY open tabs (Browser/File) when alive === 0
@@ -404,5 +407,111 @@ describe("terminal pill copy", () => {
     expect(unread.sessions[0].phrase).toBeNull();
     const other = terminalPillView([shell({ sessionId: "term-z" })], { open: true, repoPath: "/repo/app", identity, buildQueue: queue });
     expect(other.sessions[0].phrase).toBeNull();
+  });
+
+  it("separates attentionLabel from summary and prioritizes danger over warn across sessions", () => {
+    const waiting = shell({
+      key: "w1",
+      repoPath: "/repo/app",
+      label: "Claude",
+      launcher: "claude",
+      title: "Very long session title that truncates in pill",
+      attention: "Needs input",
+    });
+    const failed = shell({
+      key: "f1",
+      repoPath: "/repo/other",
+      label: "Mavi",
+      launcher: "manvi",
+      status: "error",
+      title: "Release pipeline check",
+      attention: "Failed",
+      attentionTone: "danger",
+    });
+
+    const singleWarn = terminalPillView([waiting], { open: false, repoPath: "/repo/app", identity });
+    expect(singleWarn.summary).toBe("Very long session title tha…");
+    expect(singleWarn.summary).not.toContain("Needs input");
+    expect(singleWarn.attentionLabel).toBe("Needs input");
+    expect(singleWarn.attentionTone).toBe("warn");
+    expect(singleWarn.attentionCount).toBe(1);
+    expect(singleWarn.detail).toContain("Needs input");
+
+    const mixed = terminalPillView([waiting, failed], { open: false, repoPath: "/repo/app", identity });
+    expect(mixed.summary).toBe("Release pipeline check");
+    expect(mixed.attentionLabel).toBe("Failed");
+    expect(mixed.attentionTone).toBe("danger");
+    expect(mixed.attentionCount).toBe(2);
+    expect(mixed.highlightedLauncher).toBe("manvi");
+    expect(mixed.detail).toBe("2 sessions · Release pipeline check · Failed");
+
+    const inferredDanger = terminalPillView(
+      [shell({ key: "e1", label: "Codex", title: "Migration", attention: "Error" })],
+      { open: false, repoPath: "/repo/app", identity },
+    );
+    expect(inferredDanger.summary).toBe("Migration");
+    expect(inferredDanger.attentionLabel).toBe("Error");
+    expect(inferredDanger.attentionTone).toBe("danger");
+    expect(inferredDanger.attentionCount).toBe(1);
+  });
+
+  it("replaces inline session summary with high-contrast alert counter and tone when unified alerts are non-empty", () => {
+    const running = shell({ key: "a", label: "Claude", title: "Long task title that would clip" });
+    const oneFailed = terminalPillView([running], {
+      open: true,
+      repoPath: "/repo/app",
+      identity,
+      alerts: { total: 1, failed: 1, waiting: 0, highestSeverity: "danger" },
+    });
+    expect(oneFailed.summary).toBe("1 failed");
+    expect(oneFailed.alertSummary).toBe("1 failed");
+    expect(oneFailed.alertCount).toBe(1);
+    expect(oneFailed.alertTone).toBe("danger");
+    expect(oneFailed.highlightedLauncher).toBeNull();
+    expect(oneFailed.detail).toBe("1 failed · 1 session");
+
+    const twoAlertsMaviOnly = terminalPillView([], {
+      open: false,
+      repoPath: "/repo/app",
+      identity,
+      alerts: { total: 2, failed: 1, waiting: 1, highestSeverity: "danger" },
+    });
+    expect(twoAlertsMaviOnly.summary).toBe("2 alerts");
+    expect(twoAlertsMaviOnly.alertCount).toBe(2);
+    expect(twoAlertsMaviOnly.alertTone).toBe("danger");
+    expect(twoAlertsMaviOnly.detail).toBe("2 alerts");
+
+    const oneWaiting = terminalPillView([running], {
+      open: false,
+      repoPath: "/repo/app",
+      identity,
+      alerts: { total: 1, failed: 0, waiting: 1, highestSeverity: "warn" },
+    });
+    expect(oneWaiting.summary).toBe("1 alert");
+    expect(oneWaiting.alertTone).toBe("warn");
+  });
+
+  it("shows Waiting for host load in the status pill when launches are queued", () => {
+    const launchQueue = [
+      {
+        ticket_id: "q-1",
+        position: 1,
+        priority: "interactive" as const,
+        label: "Implement backend launch admission queue",
+        task_id: "task-1",
+        run_id: "run-1",
+        binding: "memory_pressure" as const,
+        message: "memory pressure critical",
+        waited_s: 21,
+        enqueued_wall_ms: 1_700_000_000_000,
+      },
+    ];
+    const idleView = terminalPillView([], { open: false, repoPath: "/repo/app", identity, launchQueue });
+    expect(idleView.summary).toBe("Waiting for host load (1st)");
+    expect(idleView.detail).toBe("Waiting for host load (1st)");
+
+    const busyView = terminalPillView([shell()], { open: false, repoPath: "/repo/app", identity, launchQueue });
+    expect(busyView.summary).toBe("Waiting for host load (1st)");
+    expect(busyView.detail).toContain("Waiting for host load (1st)");
   });
 });

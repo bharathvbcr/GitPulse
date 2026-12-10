@@ -9,6 +9,10 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_CANDIDATE_PIDS: usize = 64;
 
+/// How long a host process-table snapshot is reused before rescanning.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Executable names of the agent CLIs a terminal can host. A port one of them
 /// (or something it started) listens on is the agent's own plumbing, such as
 /// agy's language server, and never a dev server the user is waiting for.
@@ -24,6 +28,164 @@ struct ProcRow {
     pgid: i32,
     name: String,
 }
+
+/// A single-pass snapshot of host process metadata shared across panes and
+/// concurrent probes within [`SNAPSHOT_TTL`].
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone, Default)]
+struct ProcessSnapshot {
+    rows_by_pid: std::collections::HashMap<i32, ProcRow>,
+    children_by_ppid: std::collections::HashMap<i32, Vec<i32>>,
+    #[cfg(target_os = "macos")]
+    pids_by_sid: std::collections::HashMap<i32, Vec<i32>>,
+    #[cfg(target_os = "macos")]
+    sid_by_pid: std::collections::HashMap<i32, i32>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl ProcessSnapshot {
+    fn contains_pid(&self, pid: i32) -> bool {
+        self.rows_by_pid.contains_key(&pid)
+    }
+
+    fn rows_for_candidates(&self, candidates: &[i32]) -> Vec<ProcRow> {
+        candidates
+            .iter()
+            .filter_map(|pid| self.rows_by_pid.get(pid).cloned())
+            .collect()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn pid_is_alive(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: signal 0 checks process existence without delivering a signal.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct SnapshotCacheState {
+    snapshot: Option<std::sync::Arc<ProcessSnapshot>>,
+    captured_at: Option<std::time::Instant>,
+    refreshing: bool,
+    generation: u64,
+}
+
+/// Short-lived process-table snapshot cache with singleflight coalescing so
+/// concurrent or closely spaced probes across split panes perform at most one
+/// full-host process scan per TTL window.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct ProcessSnapshotCache {
+    state: std::sync::Mutex<SnapshotCacheState>,
+    condvar: std::sync::Condvar,
+    ttl: std::time::Duration,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl ProcessSnapshotCache {
+    fn new(ttl: std::time::Duration) -> Self {
+        Self {
+            state: std::sync::Mutex::new(SnapshotCacheState {
+                snapshot: None,
+                captured_at: None,
+                refreshing: false,
+                generation: 0,
+            }),
+            condvar: std::sync::Condvar::new(),
+            ttl,
+        }
+    }
+
+    fn get_or_refresh<F>(
+        &self,
+        required_live_pids: &[i32],
+        scan: F,
+    ) -> Option<std::sync::Arc<ProcessSnapshot>>
+    where
+        F: FnOnce() -> Option<ProcessSnapshot>,
+    {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        if let (Some(snap), Some(captured_at)) = (&guard.snapshot, guard.captured_at) {
+            if now.saturating_duration_since(captured_at) < self.ttl {
+                let missing_live_root = required_live_pids
+                    .iter()
+                    .any(|&pid| !snap.contains_pid(pid) && pid_is_alive(pid));
+                if !missing_live_root {
+                    return Some(std::sync::Arc::clone(snap));
+                }
+            }
+        }
+
+        if guard.refreshing {
+            let seen_gen = guard.generation;
+            while guard.refreshing && guard.generation == seen_gen {
+                guard = self
+                    .condvar
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            return guard.snapshot.as_ref().map(std::sync::Arc::clone);
+        }
+
+        guard.refreshing = true;
+        drop(guard);
+
+        struct ResetOnDrop<'a> {
+            cache: &'a ProcessSnapshotCache,
+            completed: bool,
+        }
+        impl Drop for ResetOnDrop<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let mut guard = self
+                        .cache
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.refreshing = false;
+                    guard.generation = guard.generation.wrapping_add(1);
+                    self.cache.condvar.notify_all();
+                }
+            }
+        }
+
+        let mut reset_guard = ResetOnDrop {
+            cache: self,
+            completed: false,
+        };
+        let scanned = scan().map(std::sync::Arc::new);
+
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.snapshot = scanned.as_ref().map(std::sync::Arc::clone);
+        guard.captured_at = scanned.as_ref().map(|_| std::time::Instant::now());
+        guard.refreshing = false;
+        guard.generation = guard.generation.wrapping_add(1);
+        reset_guard.completed = true;
+        self.condvar.notify_all();
+        scanned
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn global_snapshot_cache() -> &'static ProcessSnapshotCache {
+    static CACHE: std::sync::OnceLock<ProcessSnapshotCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| ProcessSnapshotCache::new(SNAPSHOT_TTL))
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+static OS_SCAN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Shells an agent runs its commands through. What starts under one is the
 /// user's work (a dev server started with Claude's Bash tool), not the agent's.
@@ -71,16 +233,16 @@ fn agent_owned_pids(rows: &[ProcRow]) -> std::collections::HashSet<i32> {
 /// (`127.0.0.0/8`, `::1`) or wildcard (`0.0.0.0`, `::`) owned by `root_pid` or
 /// its live session/descendant processes.
 pub fn listening_loopback_ports_for_root_pid(root_pid: u32) -> Vec<u16> {
-    if root_pid == 0 {
+    if root_pid <= 1 {
         return Vec::new();
     }
     #[cfg(target_os = "macos")]
     {
-        macos::listening_ports(root_pid)
+        macos::listening_ports(root_pid, global_snapshot_cache())
     }
     #[cfg(target_os = "linux")]
     {
-        linux::listening_ports(root_pid)
+        linux::listening_ports(root_pid, global_snapshot_cache())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -89,47 +251,114 @@ pub fn listening_loopback_ports_for_root_pid(root_pid: u32) -> Vec<u16> {
     }
 }
 
+/// Batched counterpart to [`listening_loopback_ports_for_root_pid`]: probes
+/// multiple root PIDs using one shared host process-table snapshot.
+pub fn listening_loopback_ports_for_root_pids(
+    root_pids: &[u32],
+) -> std::collections::HashMap<u32, Vec<u16>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::listening_ports_batch(root_pids, global_snapshot_cache())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::listening_ports_batch(root_pids, global_snapshot_cache())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        root_pids.iter().map(|&pid| (pid, Vec::new())).collect()
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::MAX_CANDIDATE_PIDS;
+    use super::{ProcessSnapshot, ProcessSnapshotCache, MAX_CANDIDATE_PIDS};
     use crate::listeners::macos::{
         bound_addrs, for_each_listener, list_all_pids, short_bsdinfo, InSockInfo,
     };
     use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
     use std::net::IpAddr;
 
-    fn collect_candidate_pids(root_pid: i32) -> Vec<i32> {
+    pub(super) fn scan_os_snapshot() -> Option<ProcessSnapshot> {
+        #[cfg(test)]
+        super::OS_SCAN_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        let all_pids = list_all_pids()?;
+        let mut rows_by_pid = HashMap::with_capacity(all_pids.len());
+        let mut children_by_ppid: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut pids_by_sid: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut sid_by_pid: HashMap<i32, i32> = HashMap::with_capacity(all_pids.len());
+
+        for pid in all_pids {
+            if pid <= 1 {
+                continue;
+            }
+            // SAFETY: `getsid` takes an integer PID and touches no memory.
+            let sid = unsafe { libc::getsid(pid) };
+            if sid > 1 {
+                sid_by_pid.insert(pid, sid);
+                pids_by_sid.entry(sid).or_default().push(pid);
+            }
+            if let Some(info) = short_bsdinfo(pid) {
+                if let (Ok(ppid), Ok(pgid)) =
+                    (i32::try_from(info.pbsi_ppid), i32::try_from(info.pbsi_pgid))
+                {
+                    if ppid > 1 {
+                        children_by_ppid.entry(ppid).or_default().push(pid);
+                    }
+                    let name: Vec<u8> = info
+                        .pbsi_comm
+                        .iter()
+                        .take_while(|c| **c != 0)
+                        .map(|c| *c as u8)
+                        .collect();
+                    rows_by_pid.insert(
+                        pid,
+                        super::ProcRow {
+                            pid,
+                            ppid,
+                            pgid,
+                            name: String::from_utf8_lossy(&name).into_owned(),
+                        },
+                    );
+                }
+            }
+        }
+
+        Some(ProcessSnapshot {
+            rows_by_pid,
+            children_by_ppid,
+            pids_by_sid,
+            sid_by_pid,
+        })
+    }
+
+    fn collect_candidate_pids_from_snapshot(
+        snapshot: Option<&ProcessSnapshot>,
+        root_pid: i32,
+    ) -> Vec<i32> {
+        let Some(snapshot) = snapshot else {
+            return vec![root_pid];
+        };
+
         let mut seen = HashSet::with_capacity(MAX_CANDIDATE_PIDS);
         let mut queue = VecDeque::with_capacity(MAX_CANDIDATE_PIDS);
         seen.insert(root_pid);
         queue.push_back(root_pid);
 
-        let Some(all_pids) = list_all_pids() else {
-            return vec![root_pid];
-        };
-
-        // SAFETY: `getsid` takes an integer PID and touches no memory.
-        let root_sid = unsafe { libc::getsid(root_pid) };
-        let match_session = root_sid == root_pid && root_sid > 1;
-
-        let mut children_by_ppid: HashMap<i32, Vec<i32>> = HashMap::new();
-        for pid in all_pids {
-            if pid <= 1 {
-                continue;
-            }
-            if match_session {
+        let root_sid = snapshot
+            .sid_by_pid
+            .get(&root_pid)
+            .copied()
+            .unwrap_or_else(|| {
                 // SAFETY: `getsid` takes an integer PID and touches no memory.
-                if unsafe { libc::getsid(pid) } == root_sid
-                    && seen.len() < MAX_CANDIDATE_PIDS
-                    && seen.insert(pid)
-                {
-                    queue.push_back(pid);
-                }
-            }
-            if let Some(info) = short_bsdinfo(pid) {
-                if let Ok(ppid) = i32::try_from(info.pbsi_ppid) {
-                    if ppid > 1 {
-                        children_by_ppid.entry(ppid).or_default().push(pid);
+                unsafe { libc::getsid(root_pid) }
+            });
+        if root_sid == root_pid && root_sid > 1 {
+            if let Some(members) = snapshot.pids_by_sid.get(&root_sid) {
+                for &pid in members {
+                    if seen.len() < MAX_CANDIDATE_PIDS && seen.insert(pid) {
+                        queue.push_back(pid);
                     }
                 }
             }
@@ -141,7 +370,7 @@ mod macos {
             if ordered.len() >= MAX_CANDIDATE_PIDS {
                 break;
             }
-            if let Some(kids) = children_by_ppid.get(&pid) {
+            if let Some(kids) = snapshot.children_by_ppid.get(&pid) {
                 for &kid in kids {
                     if seen.len() < MAX_CANDIDATE_PIDS && seen.insert(kid) {
                         queue.push_back(kid);
@@ -173,33 +402,13 @@ mod macos {
         });
     }
 
-    pub(super) fn listening_ports(root_pid: u32) -> Vec<u16> {
-        let Ok(root) = i32::try_from(root_pid) else {
-            return Vec::new();
-        };
-        if root <= 1 {
-            return Vec::new();
-        }
+    fn listening_ports_with_snapshot(root: i32, snapshot: Option<&ProcessSnapshot>) -> Vec<u16> {
         let mut ports = BTreeSet::new();
-        let candidates = collect_candidate_pids(root);
-        let rows: Vec<super::ProcRow> = candidates
-            .iter()
-            .filter_map(|&pid| {
-                let info = short_bsdinfo(pid)?;
-                let name: Vec<u8> = info
-                    .pbsi_comm
-                    .iter()
-                    .take_while(|c| **c != 0)
-                    .map(|c| *c as u8)
-                    .collect();
-                Some(super::ProcRow {
-                    pid,
-                    ppid: i32::try_from(info.pbsi_ppid).ok()?,
-                    pgid: i32::try_from(info.pbsi_pgid).ok()?,
-                    name: String::from_utf8_lossy(&name).into_owned(),
-                })
-            })
-            .collect();
+        let candidates = collect_candidate_pids_from_snapshot(snapshot, root);
+        let rows = match snapshot {
+            Some(snap) => snap.rows_for_candidates(&candidates),
+            None => Vec::new(),
+        };
         let agent_owned = super::agent_owned_pids(&rows);
         for pid in candidates {
             if !agent_owned.contains(&pid) {
@@ -207,6 +416,51 @@ mod macos {
             }
         }
         ports.into_iter().collect()
+    }
+
+    pub(super) fn listening_ports(root_pid: u32, cache: &ProcessSnapshotCache) -> Vec<u16> {
+        let Ok(root) = i32::try_from(root_pid) else {
+            return Vec::new();
+        };
+        if root <= 1 {
+            return Vec::new();
+        }
+        let snapshot = cache.get_or_refresh(&[root], scan_os_snapshot);
+        listening_ports_with_snapshot(root, snapshot.as_deref())
+    }
+
+    pub(super) fn listening_ports_batch(
+        root_pids: &[u32],
+        cache: &ProcessSnapshotCache,
+    ) -> HashMap<u32, Vec<u16>> {
+        let mut results = HashMap::with_capacity(root_pids.len());
+        let mut valid_roots = Vec::with_capacity(root_pids.len());
+        let mut seen = HashSet::with_capacity(root_pids.len());
+        for &pid in root_pids {
+            if !seen.insert(pid) {
+                continue;
+            }
+            if let Ok(root) = i32::try_from(pid) {
+                if root > 1 {
+                    valid_roots.push(root);
+                    continue;
+                }
+            }
+            results.insert(pid, Vec::new());
+        }
+        if valid_roots.is_empty() {
+            return results;
+        }
+        let snapshot = cache.get_or_refresh(&valid_roots, scan_os_snapshot);
+        for root in valid_roots {
+            if let Ok(pid) = u32::try_from(root) {
+                results.insert(
+                    pid,
+                    listening_ports_with_snapshot(root, snapshot.as_deref()),
+                );
+            }
+        }
+        results
     }
 }
 
@@ -244,27 +498,30 @@ fn collect_socket_inodes_from_dir(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::MAX_CANDIDATE_PIDS;
+    use super::{ProcessSnapshot, ProcessSnapshotCache, MAX_CANDIDATE_PIDS};
     use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
     use std::fs;
     use std::net::Ipv4Addr;
 
-    fn parse_stat_ppid(pid: u32) -> Option<u32> {
+    fn parse_proc_stat(pid: u32) -> Option<super::ProcRow> {
         let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let open = text.find('(')?;
         let close = text.rfind(')')?;
-        let rest = text.get(close + 2..)?;
-        let mut parts = rest.split_whitespace();
-        let _state = parts.next()?;
-        parts.next()?.parse::<u32>().ok()
+        let mut rest = text.get(close + 2..)?.split_whitespace().skip(1);
+        Some(super::ProcRow {
+            pid: i32::try_from(pid).ok()?,
+            ppid: rest.next()?.parse().ok()?,
+            pgid: rest.next()?.parse().ok()?,
+            name: text.get(open + 1..close)?.to_owned(),
+        })
     }
 
-    fn collect_candidate_pids(root_pid: u32) -> Vec<u32> {
-        let mut seen = HashSet::with_capacity(MAX_CANDIDATE_PIDS);
-        let mut queue = VecDeque::with_capacity(MAX_CANDIDATE_PIDS);
-        seen.insert(root_pid);
-        queue.push_back(root_pid);
+    pub(super) fn scan_os_snapshot() -> Option<ProcessSnapshot> {
+        #[cfg(test)]
+        super::OS_SCAN_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-        let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut rows_by_pid = HashMap::new();
+        let mut children_by_ppid: HashMap<i32, Vec<i32>> = HashMap::new();
         if let Ok(entries) = fs::read_dir("/proc") {
             for entry in entries.flatten() {
                 let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
@@ -273,13 +530,28 @@ mod linux {
                 if pid <= 1 {
                     continue;
                 }
-                if let Some(ppid) = parse_stat_ppid(pid) {
-                    if ppid > 1 {
-                        children_by_ppid.entry(ppid).or_default().push(pid);
+                if let Some(row) = parse_proc_stat(pid) {
+                    if row.ppid > 1 {
+                        children_by_ppid.entry(row.ppid).or_default().push(row.pid);
                     }
+                    rows_by_pid.insert(row.pid, row);
                 }
             }
         }
+        Some(ProcessSnapshot {
+            rows_by_pid,
+            children_by_ppid,
+        })
+    }
+
+    fn collect_candidate_pids_from_snapshot(
+        snapshot: Option<&ProcessSnapshot>,
+        root_pid: i32,
+    ) -> Vec<i32> {
+        let mut seen = HashSet::with_capacity(MAX_CANDIDATE_PIDS);
+        let mut queue = VecDeque::with_capacity(MAX_CANDIDATE_PIDS);
+        seen.insert(root_pid);
+        queue.push_back(root_pid);
 
         let mut ordered = Vec::new();
         while let Some(pid) = queue.pop_front() {
@@ -287,7 +559,7 @@ mod linux {
             if ordered.len() >= MAX_CANDIDATE_PIDS {
                 break;
             }
-            if let Some(kids) = children_by_ppid.get(&pid) {
+            if let Some(kids) = snapshot.and_then(|snap| snap.children_by_ppid.get(&pid)) {
                 for &kid in kids {
                     if seen.len() < MAX_CANDIDATE_PIDS && seen.insert(kid) {
                         queue.push_back(kid);
@@ -382,30 +654,26 @@ mod linux {
         }
     }
 
-    pub(super) fn listening_ports(root_pid: u32) -> Vec<u16> {
-        if root_pid <= 1 {
+    fn listening_ports_with_snapshot(
+        root_pid: u32,
+        snapshot: Option<&ProcessSnapshot>,
+    ) -> Vec<u16> {
+        let Ok(root) = i32::try_from(root_pid) else {
+            return Vec::new();
+        };
+        if root <= 1 {
             return Vec::new();
         }
-        let pids = collect_candidate_pids(root_pid);
-        let rows: Vec<super::ProcRow> = pids
-            .iter()
-            .filter_map(|&pid| {
-                let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-                let open = text.find('(')?;
-                let close = text.rfind(')')?;
-                let mut rest = text.get(close + 2..)?.split_whitespace().skip(1);
-                Some(super::ProcRow {
-                    pid: i32::try_from(pid).ok()?,
-                    ppid: rest.next()?.parse().ok()?,
-                    pgid: rest.next()?.parse().ok()?,
-                    name: text.get(open + 1..close)?.to_owned(),
-                })
-            })
-            .collect();
+        let candidates = collect_candidate_pids_from_snapshot(snapshot, root);
+        let rows = match snapshot {
+            Some(snap) => snap.rows_for_candidates(&candidates),
+            None => Vec::new(),
+        };
         let agent_owned = super::agent_owned_pids(&rows);
-        let pids: Vec<u32> = pids
+        let pids: Vec<u32> = candidates
             .into_iter()
-            .filter(|&pid| !i32::try_from(pid).is_ok_and(|p| agent_owned.contains(&p)))
+            .filter(|pid| !agent_owned.contains(pid))
+            .filter_map(|pid| u32::try_from(pid).ok())
             .collect();
         let inodes = collect_socket_inodes(&pids);
         if inodes.is_empty() {
@@ -425,6 +693,48 @@ mod linux {
             &mut ports,
         );
         ports.into_iter().collect()
+    }
+
+    pub(super) fn listening_ports(root_pid: u32, cache: &ProcessSnapshotCache) -> Vec<u16> {
+        let Ok(root) = i32::try_from(root_pid) else {
+            return Vec::new();
+        };
+        if root <= 1 {
+            return Vec::new();
+        }
+        let snapshot = cache.get_or_refresh(&[root], scan_os_snapshot);
+        listening_ports_with_snapshot(root_pid, snapshot.as_deref())
+    }
+
+    pub(super) fn listening_ports_batch(
+        root_pids: &[u32],
+        cache: &ProcessSnapshotCache,
+    ) -> HashMap<u32, Vec<u16>> {
+        let mut results = HashMap::with_capacity(root_pids.len());
+        let mut valid_roots = Vec::with_capacity(root_pids.len());
+        let mut seen = HashSet::with_capacity(root_pids.len());
+        for &pid in root_pids {
+            if !seen.insert(pid) {
+                continue;
+            }
+            if let Ok(root) = i32::try_from(pid) {
+                if root > 1 {
+                    valid_roots.push(root);
+                    continue;
+                }
+            }
+            results.insert(pid, Vec::new());
+        }
+        if valid_roots.is_empty() {
+            return results;
+        }
+        let snapshot = cache.get_or_refresh(&valid_roots, scan_os_snapshot);
+        for root in valid_roots {
+            if let Ok(pid) = u32::try_from(root) {
+                results.insert(pid, listening_ports_with_snapshot(pid, snapshot.as_deref()));
+            }
+        }
+        results
     }
 }
 
@@ -741,5 +1051,138 @@ mod tests {
             }
             other => panic!("a same-user child's listener must be Ours, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn batched_probe_performs_only_one_os_scan_per_ttl_window() {
+        let (mut srv_a, port_a, _dir_a) = start_listener_named("devsrv-a");
+        let (mut srv_b, port_b, _dir_b) = start_listener_named("devsrv-b");
+        let (mut agent, agent_port, _dir_agent) = start_listener_named("agy");
+
+        let cache = super::ProcessSnapshotCache::new(std::time::Duration::from_secs(10));
+        let pids = [srv_a.id(), srv_b.id(), agent.id()];
+        let before = super::OS_SCAN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+
+        #[cfg(target_os = "macos")]
+        let first = super::macos::listening_ports_batch(&pids, &cache);
+        #[cfg(target_os = "linux")]
+        let first = super::linux::listening_ports_batch(&pids, &cache);
+
+        let after_first = super::OS_SCAN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+
+        #[cfg(target_os = "macos")]
+        let second = super::macos::listening_ports_batch(&pids, &cache);
+        #[cfg(target_os = "linux")]
+        let second = super::linux::listening_ports_batch(&pids, &cache);
+
+        let after_second = super::OS_SCAN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+
+        let _ = srv_a.kill();
+        let _ = srv_b.kill();
+        let _ = agent.kill();
+        let _ = srv_a.wait();
+        let _ = srv_b.wait();
+        let _ = agent.wait();
+
+        assert_eq!(
+            after_first - before,
+            1,
+            "batched probe across 3 live sessions must perform exactly one OS process scan"
+        );
+        assert_eq!(
+            after_second - before,
+            1,
+            "second batched probe within the TTL window must reuse the cached snapshot"
+        );
+        assert_eq!(first.get(&srv_a.id()), Some(&vec![port_a]));
+        assert_eq!(first.get(&srv_b.id()), Some(&vec![port_b]));
+        assert!(
+            !first
+                .get(&agent.id())
+                .is_some_and(|ports| ports.contains(&agent_port)),
+            "agent-owned port {agent_port} must still be excluded in batched probes: {first:?}"
+        );
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn snapshot_cache_coalesces_concurrent_singleflight_and_refreshes_after_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let cache = Arc::new(super::ProcessSnapshotCache::new(Duration::from_millis(60)));
+        let scan_count = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let self_pid = i32::try_from(std::process::id()).unwrap();
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let scan_count = Arc::clone(&scan_count);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cache.get_or_refresh(&[self_pid], || {
+                        scan_count.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(25));
+                        let mut snap = super::ProcessSnapshot::default();
+                        snap.rows_by_pid.insert(
+                            self_pid,
+                            super::ProcRow {
+                                pid: self_pid,
+                                ppid: 1,
+                                pgid: self_pid,
+                                name: "test".to_owned(),
+                            },
+                        );
+                        Some(snap)
+                    })
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            let snap = handle.join().expect("thread finished").expect("snapshot");
+            assert!(snap.contains_pid(self_pid));
+        }
+        assert_eq!(
+            scan_count.load(Ordering::SeqCst),
+            1,
+            "four concurrent callers on a cold cache must coalesce into one scan"
+        );
+
+        std::thread::sleep(Duration::from_millis(80));
+        let refreshed = cache.get_or_refresh(&[self_pid], || {
+            scan_count.fetch_add(1, Ordering::SeqCst);
+            let mut snap = super::ProcessSnapshot::default();
+            snap.rows_by_pid.insert(
+                self_pid,
+                super::ProcRow {
+                    pid: self_pid,
+                    ppid: 1,
+                    pgid: self_pid,
+                    name: "test".to_owned(),
+                },
+            );
+            Some(snap)
+        });
+        assert!(refreshed.is_some());
+        assert_eq!(
+            scan_count.load(Ordering::SeqCst),
+            2,
+            "cache must rescan once TTL has expired"
+        );
+    }
+
+    #[test]
+    fn listening_loopback_ports_for_root_pids_handles_zero_and_deduplicates() {
+        let map = super::listening_loopback_ports_for_root_pids(&[0, 1, u32::MAX, 0]);
+        assert_eq!(map.get(&0), Some(&Vec::new()));
+        assert_eq!(map.get(&1), Some(&Vec::new()));
+        assert_eq!(map.get(&u32::MAX), Some(&Vec::new()));
+        assert_eq!(map.len(), 3);
     }
 }

@@ -6,9 +6,10 @@
    * (vite.config.ts). The loader is the shared one (lazyLoaders.ts), so the
    * after-first-paint warm-up and this mount fetch the same chunk.
    */
-  import { onMount, type ComponentProps } from "svelte";
+  import { onDestroy, onMount, type ComponentProps } from "svelte";
   import type ProductTour from "./ProductTour.svelte";
   import { productTour } from "../../tools/productTour";
+  import { onboardingCoordinator } from "../../tools/onboardingCoordinator";
   import LazyView from "../LazyView.svelte";
   import { loadProductTour } from "../lazyLoaders";
 
@@ -19,20 +20,35 @@
   // mounted, and `$tour` needs a plain store binding, not a reactive one.
   // svelte-ignore state_referenced_locally
   const tour = props.tour ?? productTour;
-  // The saved progress decides whether the tour opens at launch (first run, or
-  // left mid-way). ProductTour used to read it on its own mount, but it now
-  // mounts only once the tour is open, so the gate reads it, at launch. It is
-  // idempotent, so ProductTour's own call stays harmless. Reading it here also
-  // means Settings' replay resumes from the saved step rather than from step 0.
-  onMount(() => tour.initialize());
+  // The saved progress decides whether the tour opens at launch (only if left
+  // mid-way; fresh profiles start deferred). ProductTour used to read it on its
+  // own mount, but it now mounts only once the tour is open, so the gate reads
+  // it, at launch. It is idempotent, so ProductTour's own call stays harmless.
+  // Reading it here also means Settings' replay resumes from the saved step
+  // rather than from step 0.
+  // `autoOpen` keeps that mid-way resume: the store itself never opens on
+  // initialize unless asked, so a fresh (deferred) profile stays closed.
+  onMount(() => tour.initialize({ autoOpen: true }));
 
-  // Help → Guided Walkthrough… and the Command Palette trigger this custom
-  // window event so App.svelte never statically imports `productTour` or
-  // `ProductTour.svelte` into the entry chunk.
+  // Help → Guided Walkthrough…, the Welcome link, and the Command Palette
+  // trigger this custom window event so App.svelte never statically imports
+  // `productTour` or `ProductTour.svelte` into the entry chunk.
   onMount(() => {
     const openWalkthrough = () => tour.open();
     window.addEventListener("waylode:open-walkthrough", openWalkthrough);
     return () => window.removeEventListener("waylode:open-walkthrough", openWalkthrough);
+  });
+
+  $effect(() => {
+    if ($tour.open) {
+      onboardingCoordinator.claim("tour");
+    } else {
+      onboardingCoordinator.release("tour");
+    }
+  });
+
+  onDestroy(() => {
+    onboardingCoordinator.release("tour");
   });
 </script>
 

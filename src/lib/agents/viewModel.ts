@@ -7,11 +7,7 @@ import { displayName, identityKey, type PathIdentityOptions } from "../repos/pat
 import { agentKindLabel } from "../work/agentWorktree";
 import type { MaviAgentRow } from "../mavi/agentsRows";
 
-export type AgentGroupMode = "auto" | "repo" | "flat";
-
-export function isAgentGroupMode(value: unknown): value is AgentGroupMode {
-  return value === "auto" || value === "repo" || value === "flat";
-}
+export { isAgentGroupMode, type AgentGroupMode } from "./helpers";
 
 export interface AgentRepoGroup {
   readonly key: string;

@@ -1,3 +1,4 @@
+use super::common_hub::{CommonDirHub, CommonDirSubscription, SubscriptionMode};
 use super::filter::{EventFilter, ROOT_WATCH_MODE};
 use super::scope::{self, EntryKind, Plan, WatchScope};
 use super::{IgnoreRules, SCAN_COALESCE};
@@ -46,9 +47,31 @@ pub(crate) struct Forwarder {
 }
 
 impl Forwarder {
+    #[cfg(test)]
+    pub(crate) fn new(
+        tx: SyncSender<Result<Event, notify::Error>>,
+        overflow: Arc<AtomicBool>,
+        filter: Arc<EventFilter>,
+    ) -> Self {
+        Self {
+            tx,
+            overflow,
+            filter,
+        }
+    }
+
     fn deliver(&self, res: Result<Event, notify::Error>) {
         if self.filter.admit(&res) {
             forward_event(&self.tx, &self.overflow, res);
+        }
+    }
+
+    /// Delivers a shared `common_dir` event from [`CommonDirHub`] without
+    /// unconditionally bumping `PollSkip` (the hub applies path-scoped
+    /// `PollSkip` rules). Fails closed by bumping `PollSkip` on queue overflow.
+    pub(crate) fn deliver_from_common(&self, res: Result<Event, notify::Error>) {
+        if self.filter.admit_common(&res) && forward_event(&self.tx, &self.overflow, res) {
+            self.filter.skip().event();
         }
     }
 }
@@ -162,6 +185,10 @@ pub(crate) struct Registration {
     /// other's stale view. Never taken by [`Self::widen_for_evidence`].
     refresh_lock: Mutex<()>,
     state: Mutex<State>,
+    /// Shared `common_dir` subscription when `common_dir != git_dir`. Held in
+    /// its own mutex so shutdown can drop it outside `state` (and outside any
+    /// native watcher creation/teardown lock).
+    common_sub: Mutex<Option<CommonDirSubscription>>,
     reregistrations: AtomicU64,
 }
 
@@ -175,11 +202,6 @@ impl Registration {
     fn whole_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
         let target = &self.target;
         let mut paths = vec![(target.git_dir.clone(), RecursiveMode::Recursive)];
-        if let Some(common) = &target.common {
-            if *common != target.git_dir && common.exists() {
-                paths.push((common.clone(), RecursiveMode::Recursive));
-            }
-        }
         if let Some(root) = &target.root {
             paths.push((root.clone(), target.root_mode));
         }
@@ -340,6 +362,7 @@ impl Registration {
                 #[cfg(target_os = "macos")]
                 ancestors: None,
             }),
+            common_sub: Mutex::new(None),
             reregistrations: AtomicU64::new(0),
         });
         {
@@ -710,10 +733,20 @@ impl Registration {
         self.refresh(Mode::Recompute, true);
     }
 
+    /// Attaches the shared `common_dir` hub subscription for a linked worktree.
+    fn attach_common_subscription(&self, sub: CommonDirSubscription) {
+        let old = lock_or_recover(&self.common_sub).replace(sub);
+        drop(old);
+    }
+
     /// Stops the native watcher. True when this call released one. Waits no
     /// more than half a second for the kqueue thread.
     pub(crate) fn shutdown(&self) -> bool {
         let mut released = false;
+        // Release the shared common_dir subscription outside `state` so
+        // dropping the last subscriber's native watcher never holds `state`.
+        let common_sub = lock_or_recover(&self.common_sub).take();
+        drop(common_sub);
         let ancestors = {
             let mut state = lock_or_recover(&self.state);
             state.shut = true;
@@ -778,9 +811,15 @@ impl Registration {
             .collect()
     }
 
-    /// Current degradation diagnostic state, if the watch hit an OS ceiling.
+    /// Current degradation diagnostic state, if either this worktree's watch
+    /// or its shared `common_dir` hub watch hit an OS ceiling.
     pub(crate) fn degradation(&self) -> Option<WatchDegradation> {
-        lock_or_recover(&self.state).degradation.clone()
+        let own = lock_or_recover(&self.state).degradation.clone();
+        own.or_else(|| {
+            lock_or_recover(&self.common_sub)
+                .as_ref()
+                .and_then(CommonDirSubscription::degradation)
+        })
     }
 
     /// Records explicit diagnostic state when an `inotify` watch-limit error
@@ -933,7 +972,35 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         scope: WatchScope,
     ) -> Result<Self, String> {
-        Self::watch_repo_inner(git_dir, worktree_root, common_dir, ROOT_WATCH_MODE, scope)
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            ROOT_WATCH_MODE,
+            scope,
+            None,
+            SubscriptionMode::Tab,
+        )
+    }
+
+    /// [`Self::watch_repo_scoped`] attached to a shared [`CommonDirHub`].
+    pub(crate) fn watch_repo_in_hub(
+        git_dir: &Path,
+        worktree_root: Option<&Path>,
+        common_dir: Option<&Path>,
+        scope: WatchScope,
+        hub: Arc<CommonDirHub>,
+        mode: SubscriptionMode,
+    ) -> Result<Self, String> {
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            ROOT_WATCH_MODE,
+            scope,
+            Some(hub),
+            mode,
+        )
     }
 
     /// [`Self::watch_repo`] with the worktree root's mode named, so a test can
@@ -951,6 +1018,8 @@ impl RepoFileWatcher {
             common_dir,
             root_mode,
             WatchScope::default(),
+            None,
+            SubscriptionMode::Tab,
         )
     }
 
@@ -960,6 +1029,8 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         root_mode: RecursiveMode,
         scope: WatchScope,
+        hub: Option<Arc<CommonDirHub>>,
+        mode: SubscriptionMode,
     ) -> Result<Self, String> {
         if !git_dir.exists() {
             return Err(format!(
@@ -1007,7 +1078,26 @@ impl RepoFileWatcher {
                 && root_mode == RecursiveMode::Recursive
                 && root.is_some(),
         };
-        let registration = Registration::start(target, forwarder, lifetime, scope)?;
+        let registration = Registration::start(target, Arc::clone(&forwarder), lifetime, scope)?;
+
+        let distinct_common = common_dir.filter(|common| {
+            *common != git_dir
+                && common.exists()
+                && match (common.canonicalize(), git_dir.canonicalize()) {
+                    (Ok(c), Ok(g)) => c != g,
+                    _ => true,
+                }
+        });
+        if let Some(common) = distinct_common {
+            let hub = hub.unwrap_or_else(|| Arc::new(CommonDirHub::new()));
+            match hub.subscribe(common, git_dir, forwarder, Arc::clone(&filter), mode) {
+                Ok(sub) => registration.attach_common_subscription(sub),
+                Err(err) => {
+                    registration.shutdown();
+                    return Err(err);
+                }
+            }
+        }
 
         Ok(Self {
             registration,
@@ -1022,15 +1112,19 @@ impl RepoFileWatcher {
 
 /// Hands one native event to the debounce loop without ever blocking the
 /// backend's callback thread: a full queue records an overflow instead.
+/// Returns `true` when the queue was full and an overflow was recorded.
 fn forward_event(
     tx: &SyncSender<Result<Event, notify::Error>>,
     overflow: &AtomicBool,
     res: Result<Event, notify::Error>,
-) {
+) -> bool {
     match tx.try_send(res) {
-        Err(TrySendError::Full(_)) => overflow.store(true, Ordering::Release),
+        Err(TrySendError::Full(_)) => {
+            overflow.store(true, Ordering::Release);
+            true
+        }
         // The consumer is gone; the loop's own disconnect handling reports it.
-        Err(TrySendError::Disconnected(_)) | Ok(()) => {}
+        Err(TrySendError::Disconnected(_)) | Ok(()) => false,
     }
 }
 

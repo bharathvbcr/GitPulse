@@ -707,7 +707,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "external-tools",
     section: "agents",
     label: "DevMap and Manvi",
-    keywords: "devmap manvi install update cargo go checks harness code map cli binary toolchain",
+    keywords: "optional tools devcouncil devmap manvi install update cargo go checks harness code map cli binary toolchain",
   },
   {
     id: "permissions-environment",

@@ -68,6 +68,11 @@ not published upstream releases.
   `default_vbox` instead of `unimplemented!()`, because callers already treat an
   error as "no GTK window" and the panic aborted every Linux mock app that built
   a window with a menu.
+- `wry`, `tauri-runtime`, `tauri-runtime-wry`, and `tauri` wire WebKitGTK's
+  `web-process-terminated` signal through `WebViewBuilderExtUnix::with_on_web_content_process_terminate_handler`
+  and `tauri::Builder::on_web_content_process_terminate` on Linux/Unix targets so
+  `desktop::webcrash::on_terminated` handles WebKitGTK renderer crashes with
+  logged exponential backoff rather than leaving a blank window.
 - WRY keeps its GTK lint allows (`#![allow(deprecated)]` in `webkitgtk/mod.rs` and
   `synthetic_mouse_events.rs`, the two `check-cfg` entries in `Cargo.toml`), its
   `wkwebview/download.rs` `unused_variables` allow (a release build sees `error`

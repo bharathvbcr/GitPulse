@@ -10,7 +10,9 @@ describe("PulsePunchCard component", () => {
   });
 
   it("exposes the matrix to assistive tech as a grid", () => {
-    expect(source).toContain('role="gridcell"');
+    expect(source).toContain('import AccessibleDataGrid from "../a11y/AccessibleDataGrid.svelte"');
+    expect(source).toContain('ariaLabel="Commit punch card"');
+    expect(source).not.toContain('role="gridcell"');
   });
 
   it("renders an empty hour slot instead of collapsing it", () => {

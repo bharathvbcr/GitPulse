@@ -278,4 +278,15 @@ describe("StatusBar", () => {
     expect(right).toContain('class="hidden @min-[1080px]:inline text-textMuted group-hover:text-textPrimary transition-colors">Shortcuts</span>');
     expect(right).not.toContain("md:inline");
   });
+
+  it("enforces 24px target primitives on the DND toggle and sibling status bar buttons", () => {
+    const body = bar();
+    // DND toggle uses shared gp-icon-btn data-size="sm" (24x24px).
+    expect(body).toMatch(/data-testid="statusbar-dnd-toggle"[^>]*data-size="sm"/);
+    expect(body).toMatch(/data-testid="statusbar-dnd-toggle"[^>]*class="[^"]*gp-icon-btn/);
+    // Sibling buttons in StatusBar enforce min-h-6 (24px).
+    expect(source).toContain('onclick={openConflicts}\n        class="inline-flex min-h-6');
+    expect(source).toContain('onclick={() => void repoStore.previewUncommitted()}\n        class="inline-flex min-h-6');
+    expect(source).toContain('class="gp-chip group min-h-6 shrink-0 cursor-pointer gap-1.5 whitespace-nowrap px-2 text-micro"');
+  });
 });

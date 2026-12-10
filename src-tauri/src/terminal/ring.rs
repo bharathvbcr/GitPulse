@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Bytes a ring keeps.
 pub const RING_BYTES: usize = OUTPUT_WINDOW;
 
+/// Target `VecDeque` capacity an attached, quiet session compacts back toward.
+pub(super) const RING_IDLE_TARGET_BYTES: usize = 64 * 1024;
+
 /// Somewhere a session's every output chunk is also copied, before it is
 /// routed and whatever the route: the terminal host's durable transcript
 /// (`host::transcripts`). The ring is the one place that sees all of a
@@ -101,6 +104,19 @@ impl SizeMark {
     pub(super) fn all_drawn_at_current_size(&self) -> bool {
         self.changed_at.load(Ordering::Acquire) == 0
     }
+
+    /// No PTY resize happened after `offset`: every byte from `offset` onward
+    /// was drawn at the current size.
+    pub(super) fn no_resize_since(&self, offset: u64) -> bool {
+        self.changed_at.load(Ordering::Acquire) <= offset
+    }
+
+    /// Monotonic total bytes pushed to the ring so far, readable without the
+    /// ring's lock.
+    #[cfg(unix)]
+    pub(super) fn written(&self) -> u64 {
+        self.written.load(Ordering::Acquire)
+    }
 }
 
 pub(super) struct Ring {
@@ -122,10 +138,17 @@ pub(super) struct Replay {
     pub bytes: Vec<u8>,
     /// Bytes printed while no view held the session that are no longer kept.
     pub lost_while_detached: u64,
-    /// `bytes` is everything the session has printed since it started: the
-    /// ring never dropped a byte, so a screen rebuilt from it is the screen
-    /// the program drew.
+    /// `bytes` is everything the session has printed since it started (or since
+    /// the caller's `since_offset` when `delta` is true): no byte was dropped
+    /// in the gap, so a screen rebuilt from it is the screen the program drew.
     pub complete: bool,
+    /// The ring's monotonic total-bytes counter (`Ring::written`) at the end
+    /// of this replay.
+    pub written: u64,
+    /// True when the caller supplied a `since_offset` that fell within the
+    /// bytes currently retained in the ring, so `bytes` contains only the
+    /// unseen tail after `since_offset`.
+    pub delta: bool,
 }
 
 impl Default for Ring {
@@ -138,7 +161,7 @@ impl Ring {
     pub(super) fn with_capacity(capacity: usize) -> Self {
         Self {
             mark: Arc::default(),
-            bytes: VecDeque::with_capacity(capacity.min(64 * 1024)),
+            bytes: VecDeque::with_capacity(capacity.min(RING_IDLE_TARGET_BYTES)),
             capacity,
             written: 0,
             detached_at: None,
@@ -180,19 +203,93 @@ impl Ring {
 
     /// A view takes the session over: what it is shown first.
     pub(super) fn attached(&mut self) -> Replay {
+        self.attached_since(None)
+    }
+
+    /// A view takes the session over, optionally resuming from a persisted
+    /// snapshot taken at `since_offset`. When `since_offset` falls within the
+    /// bytes currently retained in the ring (`[ring_start, self.written]`),
+    /// only the unseen tail after `since_offset` is returned (`delta: true`).
+    /// When `since_offset` fell behind the ring (`since_offset < ring_start`),
+    /// the full ring tail is returned with `delta: false` and the gap reported
+    /// in `lost_while_detached`.
+    pub(super) fn attached_since(&mut self, since_offset: Option<u64>) -> Replay {
         let produced = self
             .detached_at
             .take()
             .map_or(0, |at| self.written.saturating_sub(at));
+        let ring_len = self.bytes.len() as u64;
+        let ring_start = self.written.saturating_sub(ring_len);
+        let detached_lost = produced.saturating_sub(ring_len);
+
+        if let Some(offset) = since_offset {
+            if offset >= ring_start && offset <= self.written {
+                let skip = (offset - ring_start) as usize;
+                return Replay {
+                    bytes: self.bytes.iter().skip(skip).copied().collect(),
+                    lost_while_detached: 0,
+                    complete: true,
+                    written: self.written,
+                    delta: true,
+                };
+            }
+            if offset < ring_start {
+                let gap = ring_start - offset;
+                return Replay {
+                    bytes: self.bytes.iter().copied().collect(),
+                    lost_while_detached: detached_lost.max(gap),
+                    complete: false,
+                    written: self.written,
+                    delta: false,
+                };
+            }
+            // `offset > self.written`: stale/invalid offset (e.g. reused id);
+            // fall through to full ring replay.
+        }
+
         Replay {
             bytes: self.bytes.iter().copied().collect(),
-            lost_while_detached: produced.saturating_sub(self.bytes.len() as u64),
-            complete: self.written <= self.capacity as u64,
+            lost_while_detached: detached_lost,
+            complete: self.written == ring_len,
+            written: self.written,
+            delta: false,
         }
     }
 
-    /// Every byte ever appended, kept or not.
+    /// Compacts `VecDeque` capacity back toward [`RING_IDLE_TARGET_BYTES`] when
+    /// an attached session stays quiet, keeping the newest bytes for replay.
+    /// Does nothing while detached so unseen output is never discarded.
+    pub(super) fn shrink_if_idle(&mut self) -> bool {
+        if self.detached_at.is_some() {
+            return false;
+        }
+        let target = self.capacity.min(RING_IDLE_TARGET_BYTES);
+        if self.bytes.capacity() <= target {
+            return false;
+        }
+        let drop_oldest = self.bytes.len().saturating_sub(target);
+        if drop_oldest > 0 {
+            self.bytes.drain(..drop_oldest);
+        }
+        self.bytes.shrink_to(target);
+        true
+    }
+
+    /// Read-only copy of the ring's buffered bytes without mutating attach state
+    /// (used for lazy in-process screen hydration on non-Unix targets).
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(super) fn snapshot_bytes(&self) -> Vec<u8> {
+        self.bytes.iter().copied().collect()
+    }
+
+    /// Current allocated capacity of the underlying buffer (for tests).
     #[cfg(test)]
+    pub(super) fn allocated_capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// Every byte ever appended, kept or not.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn written(&self) -> u64 {
         self.written
     }
@@ -321,5 +418,114 @@ mod tests {
         assert_eq!(RING_BYTES, OUTPUT_WINDOW);
         assert!(lost_notice(3 * 1024 * 1024).contains("3.0 MiB"));
         assert!(lost_notice(2048).contains("2 KiB"));
+    }
+
+    #[test]
+    fn idle_shrink_compacts_attached_ring_and_preserves_replay_correctness() {
+        let mut ring = Ring::with_capacity(RING_BYTES);
+        // Fill past the 64 KiB idle target to force VecDeque capacity growth.
+        let burst: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        ring.push(&burst);
+        let peak_cap = ring.allocated_capacity();
+        assert!(
+            peak_cap >= 256 * 1024,
+            "expected ring capacity to grow for 256 KiB burst, got {peak_cap}"
+        );
+
+        // While detached, idle shrink must not discard unseen output.
+        ring.detached();
+        assert!(!ring.shrink_if_idle());
+        assert_eq!(ring.allocated_capacity(), peak_cap);
+
+        // Once attached and quiet, idle shrink compacts back toward 64 KiB
+        // while keeping the newest tail bytes in order.
+        let _ = ring.attached();
+        assert!(ring.shrink_if_idle());
+        assert!(
+            ring.allocated_capacity() <= RING_IDLE_TARGET_BYTES * 2,
+            "expected ring capacity to compact toward 64 KiB, got {}",
+            ring.allocated_capacity()
+        );
+        // A second shrink when already compacted is a no-op (or already at target).
+        let replay = ring.attached();
+        assert_eq!(replay.bytes.len(), RING_IDLE_TARGET_BYTES);
+        assert_eq!(replay.bytes, &burst[burst.len() - RING_IDLE_TARGET_BYTES..]);
+        assert!(
+            !replay.complete,
+            "dropped oldest bytes during idle compaction"
+        );
+        assert_eq!(replay.lost_while_detached, 0);
+    }
+
+    #[test]
+    fn attached_since_replays_only_unseen_delta_when_offset_is_inside_ring() {
+        let mut ring = Ring::with_capacity(8);
+        ring.push(b"0123456789"); // written = 10, ring holds "23456789" [2..10)
+        ring.detached();
+        ring.push(b"ab"); // written = 12, ring holds "456789ab" [4..12)
+
+        // Exact end offset: 0 delta bytes, complete, no loss.
+        let at_end = ring.attached_since(Some(12));
+        assert_eq!(at_end.bytes, b"");
+        assert!(at_end.delta);
+        assert!(at_end.complete);
+        assert_eq!(at_end.lost_while_detached, 0);
+        assert_eq!(at_end.written, 12);
+
+        // Offset inside ring (10): replays only "ab".
+        let mid = ring.attached_since(Some(10));
+        assert_eq!(mid.bytes, b"ab");
+        assert!(mid.delta);
+        assert!(mid.complete);
+        assert_eq!(mid.lost_while_detached, 0);
+        assert_eq!(mid.written, 12);
+
+        // Offset at exact ring_start (4): replays full ring as valid delta.
+        let at_start = ring.attached_since(Some(4));
+        assert_eq!(at_start.bytes, b"456789ab");
+        assert!(at_start.delta);
+        assert!(at_start.complete);
+        assert_eq!(at_start.lost_while_detached, 0);
+    }
+
+    #[test]
+    fn attached_since_detects_gap_and_falls_back_to_full_ring_when_offset_evicted() {
+        let mut ring = Ring::with_capacity(8);
+        ring.push(b"0123456789"); // written = 10
+        ring.detached();
+        ring.push(b"abcdefghij"); // written = 20, ring holds "cdefghij" [12..20)
+
+        // Snapshot was at offset 10, which is < ring_start (12): gap of 2 bytes.
+        let replay = ring.attached_since(Some(10));
+        assert_eq!(replay.bytes, b"cdefghij");
+        assert!(!replay.delta);
+        assert!(!replay.complete);
+        assert_eq!(replay.lost_while_detached, 2);
+        assert_eq!(replay.written, 20);
+    }
+
+    #[test]
+    fn attached_since_ignores_future_offset_and_falls_back_to_full_ring() {
+        let mut ring = Ring::with_capacity(8);
+        ring.push(b"hello");
+        let replay = ring.attached_since(Some(999));
+        assert_eq!(replay.bytes, b"hello");
+        assert!(!replay.delta);
+        assert!(replay.complete);
+        assert_eq!(replay.lost_while_detached, 0);
+        assert_eq!(replay.written, 5);
+    }
+
+    #[test]
+    fn size_mark_tracks_resizes_relative_to_offset() {
+        let mut ring = Ring::with_capacity(16);
+        let mark = ring.size_mark();
+        ring.push(b"hello"); // written = 5
+        mark.note_resize(); // changed_at = 5
+        ring.push(b"world"); // written = 10
+        assert!(!mark.all_drawn_at_current_size());
+        assert!(mark.no_resize_since(5));
+        assert!(mark.no_resize_since(10));
+        assert!(!mark.no_resize_since(4));
     }
 }

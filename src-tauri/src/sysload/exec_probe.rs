@@ -58,7 +58,7 @@ use super::sensor::{Reading, Why};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A median at or above this many milliseconds is slow start-up. The median of
@@ -210,6 +210,7 @@ pub(super) fn probe_once(
 pub struct ExecProbe {
     window: Arc<Mutex<Window>>,
     stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -224,6 +225,12 @@ impl ExecProbe {
     /// bounded by [`DEADLINE`].
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.wake;
+            let mut gen = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *gen = gen.wrapping_add(1);
+            cvar.notify_all();
+        }
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
@@ -252,31 +259,70 @@ fn probe_program() -> Option<std::path::PathBuf> {
 }
 
 /// Starts the probe on its own supervised thread, or `None` when this
-/// platform has no program to start. The first probe runs at once.
-pub fn start() -> Option<ExecProbe> {
+/// platform has no program to start. Parks with zero spawns while `enabled` is
+/// false or `hibernated_idle` is true, waking immediately via `wake` when
+/// activity resumes.
+pub fn start(
+    enabled: Arc<AtomicBool>,
+    hibernated_idle: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+) -> Option<ExecProbe> {
     let program = probe_program()?;
+    start_with(enabled, hibernated_idle, wake, CADENCE, move || {
+        use crate::engine::process::ExecProbeRun;
+        match crate::engine::process::time_exec_probe(&program, DEADLINE) {
+            ExecProbeRun::Ran(took) => Outcome::Sample(took),
+            ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
+            ExecProbeRun::Failed => Outcome::Failed,
+        }
+    })
+}
+
+pub(super) fn start_with<F>(
+    enabled: Arc<AtomicBool>,
+    hibernated_idle: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+    cadence: Duration,
+    mut run: F,
+) -> Option<ExecProbe>
+where
+    F: FnMut() -> Outcome + Send + 'static,
+{
     let window = Arc::new(Mutex::new(Window::default()));
     let stop = Arc::new(AtomicBool::new(false));
-    let (body_window, body_stop) = (window.clone(), stop.clone());
+    let (body_window, body_stop, body_wake) = (window.clone(), stop.clone(), wake.clone());
     let thread = crate::supervisor::spawn_service(SUBSYSTEM, move || {
         while !body_stop.load(Ordering::Acquire) {
-            let began = Instant::now();
-            probe_once(&body_window, &Instant::now, &mut || {
-                use crate::engine::process::ExecProbeRun;
-                match crate::engine::process::time_exec_probe(&program, DEADLINE) {
-                    ExecProbeRun::Ran(took) => Outcome::Sample(took),
-                    ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
-                    ExecProbeRun::Failed => Outcome::Failed,
+            // Park with zero spawns while monitoring is disabled or the app is
+            // hidden/hibernated and idle.
+            if !enabled.load(Ordering::Acquire) || hibernated_idle.load(Ordering::Acquire) {
+                let (lock, cvar) = &*body_wake;
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !body_stop.load(Ordering::Acquire)
+                    && (!enabled.load(Ordering::Acquire) || hibernated_idle.load(Ordering::Acquire))
+                {
+                    guard = cvar.wait(guard).unwrap_or_else(PoisonError::into_inner);
                 }
-            });
-            // Parked rather than slept so a stop wakes it; spurious wakeups
-            // just re-check the clock.
-            while !body_stop.load(Ordering::Acquire) {
-                let left = CADENCE.saturating_sub(began.elapsed());
+                continue;
+            }
+            let began = Instant::now();
+            probe_once(&body_window, &Instant::now, &mut run);
+            // Wait for the next cadence slot on the shared condvar so stop or
+            // transitions into idle/disabled wake immediately.
+            let (lock, cvar) = &*body_wake;
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !body_stop.load(Ordering::Acquire)
+                && enabled.load(Ordering::Acquire)
+                && !hibernated_idle.load(Ordering::Acquire)
+            {
+                let left = cadence.saturating_sub(began.elapsed());
                 if left.is_zero() {
                     break;
                 }
-                std::thread::park_timeout(left);
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, left)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
             }
         }
     })
@@ -284,6 +330,7 @@ pub fn start() -> Option<ExecProbe> {
     Some(ExecProbe {
         window,
         stop,
+        wake,
         thread: Some(thread),
     })
 }

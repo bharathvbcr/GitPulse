@@ -30,6 +30,8 @@ fn realistic(tag: &str, i: usize, ts: u64) -> FileClaim {
         path: format!("src-tauri/src/insights/{tag}_{i:05}.rs"),
         worktree: "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/b1106w9-claims".into(),
         ts_ms: ts,
+        boot_id: None,
+        mono_ms: None,
         cwd: Some(
             "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/b1106w9-claims".into(),
         ),

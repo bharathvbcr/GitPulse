@@ -114,22 +114,38 @@ describe("persist workspace", () => {
     if (!second.ok) throw new Error("open");
     const persisted = workspaceToPersisted(second.workspace, {
       [first.id]: {
+        name: "alpha",
+        commonDir: "/r/a/.git",
         activeTab: "history",
         viewSections: { history: "diff" },
         searchQuery: "author:ada",
         selectedBranch: "main",
       },
-      [second.id]: { activeTab: "insights", searchQuery: "", selectedBranch: null },
+      [second.id]: {
+        name: "beta.git",
+        isBare: true,
+        commonDir: "/r/b",
+        activeTab: "insights",
+        searchQuery: "",
+        selectedBranch: null,
+      },
     });
     const storage = memoryStorage();
     savePersistedWorkspace(storage, persisted);
     const loaded = loadPersistedWorkspace(storage, opts);
+    expect(loaded.version).toBe(WORKSPACE_VERSION);
     expect(loaded.tabs.map((tab) => tab.path)).toEqual(["/r/a", "/r/b"]);
+    expect(loaded.tabs[0].name).toBe("alpha");
+    expect(loaded.tabs[0].isBare).toBeUndefined();
+    expect(loaded.tabs[0].commonDir).toBe("/r/a/.git");
     expect(loaded.tabs[0].viewTab).toBe("history");
     // The lens survives the round trip too; a view restored without its
     // section shows the wrong pane, which reads as lost work.
     expect(loaded.tabs[0].viewSections).toEqual({ history: "diff" });
     expect(loaded.tabs[0].searchQuery).toBe("author:ada");
+    expect(loaded.tabs[1].name).toBe("beta.git");
+    expect(loaded.tabs[1].isBare).toBe(true);
+    expect(loaded.tabs[1].commonDir).toBe("/r/b");
     expect(loaded.tabs[1].viewTab).toBe("insights");
     expect(loaded.activePath).toBe("/r/b");
     expect(JSON.parse(storage.getItem(STORAGE_KEY_RECENT) ?? "[]")).toEqual(["/r/b", "/r/a"]);

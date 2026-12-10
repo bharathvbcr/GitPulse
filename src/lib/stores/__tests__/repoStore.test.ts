@@ -4802,7 +4802,7 @@ describe("repoStore tab grouping", () => {
     const invoke = makeInvoke({
       cmd_resolve_repo: async (_cmd, args) => {
         resolves += 1;
-        if (resolves === 3) await gate.promise;
+        if (resolves === 1) await gate.promise;
         const path = String(args?.repoPath ?? "");
         return { path, name: path.split("/").pop(), is_bare: false } as never;
       },
@@ -4815,7 +4815,7 @@ describe("repoStore tab grouping", () => {
       filter: makeFilter(),
     });
     const restoring = store.restoreWorkspace();
-    await vi.waitFor(() => expect(resolves).toBe(3));
+    await vi.waitFor(() => expect(resolves).toBe(1));
     store.flushPersistedWorkspace();
     const during = JSON.parse(storage.getItem(STORAGE_KEY_WORKSPACE) ?? "{}") as {
       tabs?: Array<{ path: string; group?: string; color?: string }>;
@@ -4879,7 +4879,7 @@ describe("repoStore tab grouping", () => {
     await store.restoreWorkspace();
     expect(get(promptState)).toBeNull();
     const gitCalls = calls.filter((command) => command !== "cmd_set_recent_menu");
-    expect(gitCalls).toEqual(["cmd_resolve_repo", "cmd_resolve_repo"]);
+    expect(gitCalls).toEqual(["cmd_resolve_repo"]);
     expect(get(store).openTabs.map((tab) => [tab.path, tab.group])).toEqual([
       ["/r/one", "devtools"],
       ["/r/two", "web"],

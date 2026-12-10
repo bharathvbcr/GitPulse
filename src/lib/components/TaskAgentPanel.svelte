@@ -108,6 +108,7 @@
   let gate = $state<HandoffGate>({ ok: false, reason: "" });
   let launching = $state(false);
   let preparePending = $state(false);
+  let waiting = $state(false);
   let form = $state<{ launch: () => Promise<void> }>();
 
   let detail = $state<TaskRun | null>(null);
@@ -763,12 +764,13 @@
       onGate={(next) => { gate = next; }}
       onBusy={(next) => { launching = next; }}
       onPending={(next) => { preparePending = next; }}
+      onWaiting={(next) => { waiting = next; }}
     />
     <div class="launch-row">
       <button class="gp-btn" data-variant="primary" data-size="md" type="button" onclick={() => void form?.launch()} disabled={!gate.ok}>
-        {launching ? "Preparing…" : preparePending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
+        {launching ? "Preparing…" : waiting ? "Waiting…" : preparePending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
       </button>
-      {#if !gate.ok && gate.reason}<span class="meta gate">{gate.reason}</span>{/if}
+      {#if waiting}<span class="meta gate">Waiting for host load to clear…</span>{:else if !gate.ok && gate.reason}<span class="meta gate">{gate.reason}</span>{/if}
     </div>
     <p class="meta">The agent starts in the background and you stay on this task; it is listed above with a Show terminal button. An agent with the Waylode MCP server moves this task to Done — or to Review, saying what remains — when it finishes. Its process ending never does.</p>
   </div>

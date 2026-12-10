@@ -8,37 +8,17 @@
 //! cell finds that watch and asks it; every rule it asks by is
 //! [`super::skip::PollSkip`]'s, unchanged (see that module).
 //!
-//! Only watcher states the app installed are consulted ([`install`]): the tab
-//! watches and the scan watches ([`super::scan_watch`]). A process with none
+//! Only watcher states registered in [`super::lifecycle`] are consulted: the
+//! tab watches and the scan watches ([`super::scan_watch`]). A process with none
 //! (`waylode-mcp`, hooks, headless, every unit test that installs nothing)
 //! finds no voucher and reads exactly as before. A session is found only once
 //! its native stream was registered (its filter is published after the stream
 //! starts), so no read is kept under a watch that could not yet see an event.
 
 use super::filter::EventFilter;
-use super::WatcherState;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::Arc;
 use std::time::Instant;
-
-/// The watcher states whose sessions may vouch: at most the app's tab watches
-/// and its scan watches.
-fn installed() -> &'static Mutex<Vec<WatcherState>> {
-    static INSTALLED: OnceLock<Mutex<Vec<WatcherState>>> = OnceLock::new();
-    INSTALLED.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-/// Lets `state`'s live watches vouch for the worktrees they cover. Installing
-/// the same state twice is a no-op.
-pub(crate) fn install(state: &WatcherState) {
-    let mut installed = installed().lock().unwrap_or_else(PoisonError::into_inner);
-    if !installed
-        .iter()
-        .any(|known| Arc::ptr_eq(&known.sessions, &state.sessions))
-    {
-        installed.push(state.clone());
-    }
-}
 
 /// The live watch on one worktree root, as the status cell holds it.
 #[derive(Clone)]
@@ -58,10 +38,7 @@ pub(crate) fn voucher_for(canonical: &Path) -> Option<Voucher> {
         return Some(Voucher(filter));
     }
     let key = canonical.to_string_lossy();
-    let states = installed()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let states = super::lifecycle::installed_states();
     states
         .iter()
         .find_map(|state| state.filter_for(&key).filter(|filter| filter.recursive()))
@@ -184,8 +161,17 @@ pub(crate) mod test_seam {
 
     #[cfg(unix)]
     pub(crate) fn arm(root: &Path) -> Armed {
+        arm_with_internal_roots(root, Vec::new())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn arm_with_internal_roots(root: &Path, internal_roots: Vec<PathBuf>) -> Armed {
         let root = root.canonicalize().expect("an armed root exists");
-        let filter = EventFilter::new(Some(&root), Vec::new(), notify::RecursiveMode::Recursive);
+        let filter = EventFilter::new(
+            Some(&root),
+            internal_roots,
+            notify::RecursiveMode::Recursive,
+        );
         armed_map()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

@@ -103,27 +103,83 @@ describe("DockHeader section switcher", () => {
     expect(source).toContain("onclick={() => onSection(entry.id)}");
   });
 
-  it("shows the attention dot and a spoken count only when an agent needs the reader", () => {
+  it("shows a severity-toned attention count badge and spoken count only when an agent needs the reader", () => {
     expect(html()).not.toContain("dock-agents-attention");
     const one = html({ agentAttention: 1 });
-    expect(one).toContain("dock-agents-attention");
+    expect(one).toContain('data-testid="dock-agents-attention"');
+    expect(one).toContain('data-tone="warn"');
+    expect(one).toContain("bg-warn/20 text-warn");
+    expect(one).toContain("1 waiting");
     expect(one).toContain("1 agent needs you");
-    expect(html({ agentAttention: 3 })).toContain("3 agents need you");
+
+    const three = html({ agentAttention: 3, agentAttentionTone: "warn" });
+    expect(three).toContain("3 waiting");
+    expect(three).toContain("3 agents need you");
+
+    const failed = html({ agentAttention: 2, agentAttentionTone: "danger", agentErrorCount: 1 });
+    expect(failed).toContain('data-tone="danger"');
+    expect(failed).toContain("bg-danger/20 text-danger");
+    expect(failed).toContain("1 failed");
+    expect(failed).toContain("1 agent failed, 1 waiting");
+    expect(tagOf(failed, 'data-testid="dock-section-agents"')).toContain("1 failed, 1 waiting");
   });
 
-  it("shows a running spinner on Agents when agents are running and none need attention", () => {
+  it("shows the running spinner alongside failure and waiting counts without hiding the running indicator", () => {
     expect(html({ agentsRunning: 0 })).not.toContain("dock-agents-running");
     const running = html({ agentsRunning: 2, agentAttention: 0 });
     expect(running).toContain("dock-agents-running");
     expect(running).toContain('data-testid="dock-agents-running-count">2<');
     expect(running).toContain("2 agents running");
     expect(tagOf(running, 'data-testid="dock-section-agents"')).toContain("2 running");
-    // Attention dot takes precedence over the running indicator.
+
+    // Attention count badge and running spinner/count render side by side.
+    const bothWarn = html({ agentsRunning: 2, agentAttention: 1, agentAttentionTone: "warn" });
+    expect(bothWarn).toContain('data-testid="dock-agents-attention"');
+    expect(bothWarn).toContain('data-tone="warn"');
+    expect(bothWarn).toContain("dock-agents-running");
+    expect(bothWarn).toContain('data-testid="dock-agents-running-count">2<');
+    expect(bothWarn).toContain("1 agent needs you");
+    expect(bothWarn).toContain("1 agent needs you, 2 running");
+    expect(tagOf(bothWarn, 'data-testid="dock-section-agents"')).toContain("1 needs you, 2 running");
+
+    const bothDanger = html({ agentsRunning: 3, agentAttention: 2, agentAttentionTone: "danger", agentErrorCount: 2 });
+    expect(bothDanger).toContain('data-tone="danger"');
+    expect(bothDanger).toContain("bg-danger/20 text-danger");
+    expect(bothDanger).toContain("dock-agents-running");
+    expect(bothDanger).toContain('data-testid="dock-agents-running-count">3<');
+    expect(bothDanger).toContain("2 agents failed");
+    expect(bothDanger).toContain("2 agents failed, 3 running");
+    expect(tagOf(bothDanger, 'data-testid="dock-section-agents"')).toContain("2 failed, 3 running");
+
+    // Alert badges and running indicator render side by side.
     const both = html({ agentsRunning: 2, agentAttention: 1 });
     expect(both).toContain("dock-agents-attention");
-    expect(both).not.toContain("dock-agents-running");
+    expect(both).toContain('data-testid="dock-agents-waiting"');
+    expect(both).toContain("1 waiting");
+    expect(both).toContain("dock-agents-running");
+    expect(both).toContain('data-testid="dock-agents-running-count">2<');
     expect(both).toContain("1 agent needs you, 2 running");
     expect(tagOf(both, 'data-testid="dock-section-agents"')).toContain("1 needs you, 2 running");
+
+    // Failed + waiting + running all render together with distinct severity tones.
+    const mixed = html({ agentsRunning: 3, agentFailed: 1, agentWaiting: 2, agentAttention: 3 });
+    expect(tagOf(mixed, 'data-testid="dock-agents-failed"')).toContain('data-tone="danger"');
+    expect(mixed).toContain("1 failed");
+    expect(tagOf(mixed, 'data-testid="dock-agents-waiting"')).toContain('data-tone="warn"');
+    expect(mixed).toContain("2 waiting");
+    expect(mixed).toContain('data-testid="dock-agents-running-count">3<');
+  });
+
+  it("renders a Next alert jump control when an alert exists in another tab", () => {
+    expect(html()).not.toContain("dock-next-alert");
+    const body = html({
+      nextAlert: { label: "Claude (Failed)", repository: "alpha", severity: "danger" },
+      onNextAlert: () => {},
+    });
+    const chip = tagOf(body, 'data-testid="dock-next-alert"');
+    expect(chip).toContain('data-tone="danger"');
+    expect(chip).toContain("Jump to Claude (Failed) in alpha");
+    expect(body).toContain("Next alert");
   });
 });
 
@@ -305,5 +361,65 @@ describe("DockHeader overflow menu", () => {
     expect(source).toContain('"ArrowDown"');
     expect(source).toContain('"ArrowUp"');
     expect(source).toContain("use:portal={\"body\"}");
+  });
+});
+
+describe("DockHeader right-docked two-tier layout and placement toggle", () => {
+  it("renders a two-row header in right placement with always-visible repository context and section labels", () => {
+    const body = html({ dockPosition: "right", onClose: () => {} });
+    expect(tagOf(body, 'data-testid="dock-header"')).toContain('data-dock-header-layout="two-tier"');
+    expect(body).toContain('data-testid="dock-header-context-row"');
+    expect(body).toContain('data-testid="dock-header-sections-row"');
+    // Repository context and all four section labels stay visible (no @max-[34rem] collapse).
+    expect(tagOf(body, 'data-testid="terminal-checkout-pill"')).not.toContain("@max-[34rem]:hidden");
+    expect(body).toContain("gitpulse · feature-x · main");
+    for (const label of ["Shell", "Agents", "Console", "Explorer"]) {
+      expect(body).toContain(`<span>${label}</span>`);
+    }
+    expect(body).not.toContain("@max-[34rem]:sr-only");
+    // Hide button uses ChevronRight in right placement instead of ChevronDown.
+    expect(body).toContain("lucide-chevron-right");
+    expect(body).not.toContain("lucide-chevron-down");
+  });
+
+  it("shows column-oriented overlay tooltip copy in right placement", () => {
+    const rightOverlay = html({
+      dockPosition: "right",
+      dockMode: "overlay",
+      menuOpen: true,
+      onToggleDockMode: () => {},
+    });
+    expect(tagOf(rightOverlay, "data-terminal-dock-mode-toggle")).toContain(
+      "Give the dock its own column beside the view",
+    );
+    const bottomOverlay = html({
+      dockPosition: "bottom",
+      dockMode: "overlay",
+      menuOpen: true,
+      onToggleDockMode: () => {},
+    });
+    expect(tagOf(bottomOverlay, "data-terminal-dock-mode-toggle")).toContain(
+      "Give the dock its own row under the view",
+    );
+  });
+
+  it("offers Dock to right when at bottom and Dock to bottom when on the right", () => {
+    const bottomMenu = html({
+      dockPosition: "bottom",
+      menuOpen: true,
+      onToggleDockPosition: () => {},
+    });
+    expect(bottomMenu).toContain('data-testid="dock-menu-position-toggle"');
+    expect(bottomMenu).toContain("Dock to right");
+    expect(bottomMenu).not.toContain("Dock to bottom");
+
+    const rightMenu = html({
+      dockPosition: "right",
+      menuOpen: true,
+      onToggleDockPosition: () => {},
+    });
+    expect(rightMenu).toContain('data-testid="dock-menu-position-toggle"');
+    expect(rightMenu).toContain("Dock to bottom");
+    expect(rightMenu).not.toContain("Dock to right");
   });
 });

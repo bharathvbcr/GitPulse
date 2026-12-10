@@ -8,6 +8,7 @@ import {
   dismissFirstRun,
   ensureToolsStatus,
   finishSetup,
+  initToolsOnLaunch,
   markOnboardingComplete,
   onboardingStore,
   openSetupWizard,
@@ -179,8 +180,8 @@ describe("onboardingStore", () => {
       estimate: "seconds",
     });
     openSetupWizard("devmap");
-    setWizardStep("preflight");
-    expect(get(onboardingStore.wizard).step).toBe("preflight");
+    setWizardStep("install");
+    expect(get(onboardingStore.wizard).step).toBe("install");
     setWizardTool("manvi");
     expect(get(onboardingStore.wizard).tool).toBe("manvi");
     await Promise.resolve();
@@ -197,7 +198,8 @@ describe("onboardingStore", () => {
       manvi: { tool: "manvi", installed: false },
     });
     await refreshToolsStatus();
-    expect(invoke).toHaveBeenCalledWith("cmd_external_tools_status");
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_capability_refresh");
+    expect(invoke).toHaveBeenCalledWith("cmd_external_tools_status", { forceRefresh: true });
     await runVerify("devmap");
     expect(invoke).toHaveBeenCalledWith("cmd_tool_verify", { tool: "devmap" });
     expect(get(onboardingStore.verify)?.ok).toBe(true);
@@ -535,5 +537,130 @@ describe("bestInstallRung & stack install", () => {
     const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toHaveLength(1);
     expect(get(onboardingStore.stackInstall).failed).toEqual({ tool: "devmap", reason: "cargo failed" });
+  });
+});
+
+describe("cold-start tool status gating and lightweight mode", () => {
+  beforeEach(() => {
+    onboardingStore.status.set(null);
+    onboardingStore.config.set(null);
+    onboardingStore.loadError.set(null);
+    resetEnsureToolsStatus();
+  });
+
+  it("returning launch (dismissed) makes zero calls to cmd_tool_capability_refresh or cmd_external_tools_status", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_tool_config_get") {
+        return {
+          config: {
+            version: 1,
+            devmap: {},
+            manvi: {},
+            onboarding: { skipped_tools: [], dismissed: true },
+          },
+          path: "/tmp/tools.json",
+          stale: [],
+        };
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+    await initToolsOnLaunch();
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_config_get");
+    expect(invoke).not.toHaveBeenCalledWith("cmd_tool_capability_refresh");
+    expect(invoke).not.toHaveBeenCalledWith("cmd_external_tools_status", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("cmd_external_tools_status");
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
+  });
+
+  it("returning launch (completed_at) makes zero calls to cmd_tool_capability_refresh or cmd_external_tools_status", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_tool_config_get") {
+        return {
+          config: {
+            version: 1,
+            devmap: {},
+            manvi: {},
+            onboarding: {
+              skipped_tools: [],
+              dismissed: false,
+              completed_at: "2026-01-01T00:00:00.000Z",
+            },
+          },
+          path: "/tmp/tools.json",
+          stale: [],
+        };
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+    await initToolsOnLaunch();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_config_get");
+  });
+
+  it("first-run launch uses lightweight status without calling cmd_tool_capability_refresh", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_tool_config_get") {
+        return {
+          config: {
+            version: 1,
+            devmap: {},
+            manvi: {},
+            onboarding: { skipped_tools: [], dismissed: false },
+          },
+          path: "/tmp/tools.json",
+          stale: [],
+        };
+      }
+      if (cmd === "cmd_external_tools_status") {
+        return {
+          devmap: { tool: "devmap", installed: true, version: null, lookup: "path_search" },
+          manvi: { tool: "manvi", installed: true, version: null, lookup: "path_search" },
+        };
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+    await initToolsOnLaunch();
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_config_get");
+    expect(invoke).toHaveBeenCalledWith("cmd_external_tools_status", { forceRefresh: false });
+    expect(invoke).not.toHaveBeenCalledWith("cmd_tool_capability_refresh");
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
+  });
+
+  it("ensureToolsStatus uses lightweight mode without invalidating tool_capability", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_external_tools_status") {
+        return {
+          devmap: { tool: "devmap", installed: false, version: null, lookup: "missing" },
+          manvi: { tool: "manvi", installed: false, version: null, lookup: "missing" },
+        };
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+    await ensureToolsStatus();
+    expect(invoke).toHaveBeenCalledWith("cmd_external_tools_status", { forceRefresh: false });
+    expect(invoke).not.toHaveBeenCalledWith("cmd_tool_capability_refresh");
+  });
+
+  it("openSetupWizard and retryWizardLoad trigger full refresh with forceRefresh: true", async () => {
+    vi.mocked(invoke).mockResolvedValue({
+      devmap: { tool: "devmap", installed: true, version: "0.2.9" },
+      manvi: { tool: "manvi", installed: true, version: "1.0.0" },
+      tool: "devmap",
+      selected: null,
+      rungs: [],
+      ok: true,
+      requirements: [],
+      estimate: "s",
+    });
+    openSetupWizard("devmap");
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_capability_refresh");
+    expect(invoke).toHaveBeenCalledWith("cmd_external_tools_status", { forceRefresh: true });
+
+    vi.mocked(invoke).mockClear();
+    retryWizardLoad("devmap");
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_capability_refresh");
+    expect(invoke).toHaveBeenCalledWith("cmd_external_tools_status", { forceRefresh: true });
   });
 });

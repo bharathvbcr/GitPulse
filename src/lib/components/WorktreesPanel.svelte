@@ -1009,18 +1009,20 @@
     </span>
     <div class="flex items-center gap-1">
       <button
+        type="button"
         onclick={prune}
         title="Prune stale worktree metadata"
         aria-label="Prune stale worktree metadata"
-        class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
+        class="min-w-6 min-h-6 inline-flex items-center justify-center rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
       >
         <Eraser size={11} />
       </button>
       <button
+        type="button"
         onclick={() => (showAddForm = !showAddForm)}
         title="Create a linked worktree for a parallel task"
         aria-label="Create worktree"
-        class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
+        class="min-w-6 min-h-6 inline-flex items-center justify-center rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
       >
         <Plus size={12} />
       </button>
@@ -1461,7 +1463,7 @@
                 : "Remove?"}
             </span>
           {:else if (wt.dirty_files ?? 0) > 0}
-            <button type="button" class="shrink-0 rounded-full px-1.5 py-0.5 text-micro text-warn hover:bg-warn/15"
+            <button type="button" class="shrink-0 min-h-6 min-w-6 inline-flex items-center justify-center rounded-full px-1.5 py-0.5 text-micro text-warn hover:bg-warn/15"
               title="Preview {wt.dirty_files} uncommitted changes in {wt.path}"
               onclick={() => void repoStore.previewUncommitted(wt.path)}>{wt.dirty_files} changed</button>
           {/if}

@@ -76,7 +76,8 @@ describe("Codex peer-inbox push delivery", () => {
   // and `Stop` can add context. This package's shared hooks file already speaks
   // that format, so the manifest names it rather than relying on the default.
   const hooksFile = path.join(PLUGIN, "hooks", "hooks.json");
-  type Entry = { hooks: Array<{ command: string }> };
+  type HookItem = { type?: string; command: string; timeout?: number; async?: boolean };
+  type Entry = { matcher?: string; hooks: HookItem[] };
   const events = () => (readJson(hooksFile).hooks as Record<string, Entry[]>);
   const commands = (event: string) => events()[event].flatMap((entry) => entry.hooks.map((hook) => hook.command));
 
@@ -91,6 +92,26 @@ describe("Codex peer-inbox push delivery", () => {
       expect(commands(event), event).toContain("waylode-hook peer-inbox");
     }
     expect(commands("Stop")).toContain("waylode-hook deliver");
+  });
+
+  it("registers synchronous PreToolUse collision-guard and command-gate within the host timeout budget", () => {
+    const pre = events().PreToolUse;
+    expect(pre).toHaveLength(2);
+    const preCommands = commands("PreToolUse");
+    expect(preCommands).toContain("waylode-hook collision-guard");
+    expect(preCommands).toContain("waylode-hook command-gate");
+
+    for (const entry of pre) {
+      expect(entry.matcher).toBeTruthy();
+      for (const hook of entry.hooks) {
+        expect(hook.type).toBe("command");
+        // Deciding PreToolUse hooks must never be async and must leave
+        // TOTAL_BUDGET (8s) + HOST_TIMEOUT_MARGIN (2s) = 10s so fail-safe
+        // notices are never truncated by host timeout.
+        expect(hook.async).toBeUndefined();
+        expect(hook.timeout, hook.command).toBeGreaterThanOrEqual(10);
+      }
+    }
   });
 });
 

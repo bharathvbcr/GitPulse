@@ -11,13 +11,17 @@
    */
   import { tick, type Snippet } from "svelte";
   import {
+    BellRing,
     Bot,
     ChevronDown,
+    ChevronRight,
     ChevronsUpDown,
     FolderTree,
     ListChecks,
     Maximize2,
     Minimize2,
+    PanelBottom,
+    PanelRight,
     PictureInPicture2,
     Pin,
     Check,
@@ -56,10 +60,21 @@
     /** No checkout to show a tree for. */
     explorerDisabled?: boolean;
     os: HostOS;
-    /** Agents here that want the reader: drawn as a dot on the Agents button. */
+    /** Agents here that want the reader: total alert count, drawn as severity-toned failed/waiting chips on Agents. */
     agentAttention?: number;
-    /** Live running agents across repositories: shown on Agents when no agent needs attention. */
+    /** Highest severity tone among agents needing attention (`danger` over `warn`), or null. */
+    agentAttentionTone?: "danger" | "warn" | null;
+    /** Number of agents currently in a failed/error state (used when `agentFailed` is not given). */
+    agentErrorCount?: number;
+    /** Failed agents across repositories: rendered as a compact danger chip beside Agents. */
+    agentFailed?: number;
+    /** Waiting/blocked agents across repositories: rendered as a compact warn chip beside Agents. */
+    agentWaiting?: number;
+    /** Live running agents across repositories: kept visible alongside any alert counts. */
     agentsRunning?: number;
+    /** Highest-priority alert in another tab/repository/Mavi thread, for the Next alert jump control. */
+    nextAlert?: { label: string; repository: string; severity: "danger" | "warn" } | null;
+    onNextAlert?: () => void;
     repoName: string | null;
     repoPath: string | null;
     /** Tooltip for the context chip; the full repository, checkout and branch. */
@@ -90,6 +105,8 @@
     onToggleSessionList: () => void;
     dockMode?: "docked" | "overlay";
     onToggleDockMode?: () => void;
+    dockPosition?: "bottom" | "right";
+    onToggleDockPosition?: () => void;
     canTabOptions?: boolean;
     tabOptionsOpen?: boolean;
     onTabOptions?: () => void;
@@ -118,7 +135,13 @@
     explorerDisabled = false,
     os,
     agentAttention = 0,
+    agentAttentionTone = null,
+    agentErrorCount = 0,
+    agentFailed,
+    agentWaiting,
     agentsRunning = 0,
+    nextAlert = null,
+    onNextAlert,
     repoName,
     repoPath,
     contextTitle = null,
@@ -141,6 +164,8 @@
     onToggleSessionList,
     dockMode = "docked",
     onToggleDockMode,
+    dockPosition = "bottom",
+    onToggleDockPosition,
     canTabOptions = false,
     tabOptionsOpen = false,
     onTabOptions,
@@ -166,17 +191,53 @@
     return id === "files" ? explorerOpen : section === id;
   }
 
+  const effectiveFailed = $derived(Math.max(0, agentFailed ?? agentErrorCount));
+  const effectiveWaiting = $derived(
+    agentWaiting !== undefined
+      ? Math.max(0, agentWaiting)
+      : Math.max(0, agentAttention - effectiveFailed),
+  );
+  const totalAlerts = $derived(effectiveFailed + effectiveWaiting);
+  const effectiveAttentionTone = $derived<"danger" | "warn">(
+    agentAttentionTone ?? (effectiveFailed > 0 ? "danger" : "warn"),
+  );
+  const agentsSrLabel = $derived.by(() => {
+    const parts: string[] = [];
+    if (effectiveFailed > 0) {
+      parts.push(`${effectiveFailed} ${effectiveFailed === 1 ? "agent" : "agents"} failed`);
+    }
+    if (effectiveWaiting > 0) {
+      parts.push(
+        effectiveFailed > 0
+          ? `${effectiveWaiting} waiting`
+          : `${effectiveWaiting} ${effectiveWaiting === 1 ? "agent needs" : "agents need"} you`,
+      );
+    }
+    if (agentsRunning > 0) {
+      parts.push(
+        totalAlerts > 0
+          ? `${agentsRunning} running`
+          : `${agentsRunning} ${agentsRunning === 1 ? "agent" : "agents"} running`,
+      );
+    }
+    return parts.length > 0 ? `, ${parts.join(", ")}` : "";
+  });
+
   function sectionTitle(entry: (typeof DOCK_SECTIONS)[number]): string {
     const chord = dockSectionChordLabel(entry.id, os);
     if (entry.id === "agents") {
-      if (agentAttention > 0 && agentsRunning > 0) {
-        return `${entry.hint} — ${agentAttention} ${agentAttention === 1 ? "needs" : "need"} you, ${agentsRunning} running (${chord})`;
+      const parts: string[] = [];
+      if (effectiveFailed > 0) parts.push(`${effectiveFailed} failed`);
+      if (effectiveWaiting > 0) {
+        parts.push(
+          effectiveFailed > 0
+            ? `${effectiveWaiting} waiting`
+            : `${effectiveWaiting} ${effectiveWaiting === 1 ? "needs" : "need"} you`,
+        );
       }
-      if (agentAttention > 0) {
-        return `${entry.hint} — ${agentAttention} ${agentAttention === 1 ? "needs" : "need"} you (${chord})`;
-      }
-      if (agentsRunning > 0) {
-        return `${entry.hint} — ${agentsRunning} running (${chord})`;
+      if (agentsRunning > 0) parts.push(`${agentsRunning} running`);
+      if (parts.length > 0) {
+        return `${entry.hint} — ${parts.join(", ")} (${chord})`;
       }
     }
     return `${entry.hint} (${chord})`;
@@ -195,6 +256,7 @@
     return lines.join("\n");
   });
 
+  const isRight = $derived(dockPosition === "right");
   const hasClearItem = $derived(section === "shell" || (section === "console" && canClearOutput));
   const showReturnChip = $derived(
     Boolean(activeSession) && (section === "console" || (section === "agents" && !activeSessionListed)),
@@ -204,7 +266,7 @@
     anchor: { kind: "element" as const, element: overflowEl, gap: 6, align: "end" as const },
     estimate: { width: 248, height: 220 },
     inset: 8,
-    revision: `${section}:${canClearScrollback}:${canClearOutput}:${canFindSession}:${canTabOptions}:${Boolean(onToggleDockMode)}`,
+    revision: `${section}:${canClearScrollback}:${canClearOutput}:${canFindSession}:${canTabOptions}:${Boolean(onToggleDockMode)}:${dockPosition}:${Boolean(onToggleDockPosition)}`,
     dismiss: {
       // The ⋯ button counts as inside, or the pointerdown that closes the
       // menu reopens it on the click that follows. The menu wears `gp-menu`,
@@ -264,128 +326,47 @@
   }
 </script>
 
-{#snippet sectionButton(entry: (typeof DOCK_SECTIONS)[number], index: number)}
+{#snippet sectionButton(entry: (typeof DOCK_SECTIONS)[number], index: number, compact = false)}
   {@const Icon = SECTION_ICONS[entry.id]}
   <button
     type="button"
     aria-pressed={pressed(entry.id)}
     data-active={pressed(entry.id) ? "true" : "false"}
     data-testid="dock-section-{entry.id}"
-    class="gp-seg-btn text-meta! relative inline-flex items-center gap-1 {FOCUS_RING}"
+    class="gp-seg-btn text-meta! relative inline-flex items-center {compact ? 'flex-1 justify-center gap-1 px-1.5! py-0.5! min-w-0 whitespace-nowrap' : 'gap-1'} {FOCUS_RING}"
     aria-keyshortcuts={os === "macos" ? `Alt+Shift+Meta+${index + 1}` : `Control+Alt+Shift+${index + 1}`}
     title={sectionTitle(entry)}
     disabled={entry.id === "files" && explorerDisabled}
     onclick={() => onSection(entry.id)}
   >
-    <Icon size={13} class="shrink-0" /><span class="@max-[34rem]:sr-only">{entry.label}</span>
-    {#if entry.id === "agents" && agentAttention > 0}
-      <span class="inline-block h-1.5 w-1.5 rounded-full bg-warn shrink-0" aria-hidden="true" data-testid="dock-agents-attention"></span>
-      <span class="sr-only">, {agentAttention} {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0 ? `, ${agentsRunning} running` : ""}</span>
-    {:else if entry.id === "agents" && agentsRunning > 0}
+    <Icon size={compact ? 12 : 13} class="shrink-0" />{#if compact}<span>{entry.label}</span>{:else}<span class="@max-[34rem]:sr-only">{entry.label}</span>{/if}
+    {#if entry.id === "agents" && totalAlerts > 0}
+      <span
+        class="inline-flex items-center gap-1 shrink-0"
+        data-testid="dock-agents-attention"
+        data-tone={effectiveAttentionTone}
+        aria-hidden="true"
+      >
+        {#if effectiveFailed > 0}
+          <span class="inline-flex h-4 items-center rounded-full px-1 font-mono text-micro font-medium tabular-nums leading-none shrink-0 bg-danger/20 text-danger" data-tone="danger" data-testid="dock-agents-failed">{effectiveFailed} failed</span>
+        {/if}
+        {#if effectiveWaiting > 0}
+          <span class="inline-flex h-4 items-center rounded-full px-1 font-mono text-micro font-medium tabular-nums leading-none shrink-0 bg-warn/20 text-warn" data-tone="warn" data-testid="dock-agents-waiting">{effectiveWaiting} waiting</span>
+        {/if}
+      </span>
+    {/if}
+    {#if entry.id === "agents" && agentsRunning > 0}
       <LoaderCircle size={10} class="animate-spin text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running" />
       <span class="tabular-nums text-micro text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running-count">{agentsRunning}</span>
-      <span class="sr-only">, {agentsRunning} {agentsRunning === 1 ? "agent" : "agents"} running</span>
+    {/if}
+    {#if entry.id === "agents" && agentsSrLabel}
+      <span class="sr-only">{agentsSrLabel}</span>
     {/if}
   </button>
 {/snippet}
 
-<div class="@container px-3 py-1.5 flex flex-wrap gap-2 items-center shrink-0" data-testid="dock-header">
-  <div class="flex flex-1 items-center gap-2 min-w-0">
-    <!-- Shell is the workspace and Agents and Console are lenses over it: one
-         pressed-button track for where the dock is. Explorer is not a place
-         the dock goes but the file tree beside Shell's panes, so it is its
-         own toggle after the track; it keeps the third chord. -->
-    <div class="flex items-center gap-1.5 shrink-0" role="group" aria-label="Dock section">
-      <div class="gp-segmented shrink-0">
-        {#each DOCK_SECTIONS as entry, index (entry.id)}
-          {#if entry.id !== "files"}
-            {@render sectionButton(entry, index)}
-          {/if}
-        {/each}
-      </div>
-      <span class="h-4 w-px bg-edge shrink-0" aria-hidden="true"></span>
-      <div class="gp-segmented shrink-0">
-        {#each DOCK_SECTIONS as entry, index (entry.id)}
-          {#if entry.id === "files"}
-            {@render sectionButton(entry, index)}
-          {/if}
-        {/each}
-      </div>
-    </div>
-
-    <span
-      class="min-w-0 max-w-64 truncate font-mono text-micro text-textMuted @max-[34rem]:hidden"
-      data-testid="terminal-checkout-pill"
-      title={contextTitle ?? repoPath ?? "No repository"}
-    >{contextParts.join(" · ")}</span>
-
-    {#if status.primary}
-      <span
-        class="gp-chip min-w-0 max-w-48"
-        data-tone={status.primary.tone}
-        data-testid={STATUS_TESTID[status.primary.kind]}
-        title={statusTitle}
-      >
-        <span class="truncate">{status.primary.label}</span>{#if status.others.length > 0}<span class="ml-1 shrink-0 tabular-nums">+{status.others.length}</span>{/if}
-      </span>
-    {/if}
-
-    {#if sessionsAtLimit}
-      <button
-        type="button"
-        class="gp-chip shrink-0 cursor-pointer tabular-nums"
-        data-tone="warn"
-        data-testid="dock-session-limit"
-        aria-expanded={sessionListOpen}
-        aria-controls={sessionListOpen ? "terminal-session-list" : undefined}
-        title="Every session slot is in use — show all sessions to close one, or raise the limit in Settings"
-        onclick={onToggleSessionList}
-      >{sessionCountLabel}</button>
-    {/if}
-
-    {#if showReturnChip && activeSession}
-      <button
-        type="button"
-        class="gp-chip min-w-0 max-w-72 cursor-pointer {FOCUS_RING}"
-        data-tone="accent"
-        data-testid="terminal-active-session-summary"
-        title={`Show active ${activeSession.launcherLabel} session — ${activeSession.fullTitle}`}
-        onclick={onReturnToShell}
-      >
-        <LauncherIcon kind={activeSession.launcher} size={13} class="shrink-0" />
-        <span class="font-medium truncate">{activeSession.primary}</span>
-        {#if activeSession.secondary}
-          <span class="text-textMuted truncate max-w-28">· {activeSession.secondary}</span>
-        {/if}
-        {#if activeSession.badge}
-          <span class="shrink-0 {activeSession.badge.cls}">· {activeSession.badge.label}</span>
-        {/if}
-        <span class="text-accent shrink-0">→ Shell</span>
-      </button>
-    {/if}
-
-    {#if (terminalFocused || tabMovesFocus) && section === "shell" && focusShortcuts}
-      <span
-        class="gp-chip min-w-0 truncate shrink"
-        data-tone={tabMovesFocus ? "accent" : "neutral"}
-        data-testid="terminal-focus-hint"
-        data-tab-focus={tabMovesFocus ? "true" : "false"}
-        title={tabMovesFocus
-          ? `Tab moves focus out of the terminal · Press ${focusShortcuts.toggleTabFocus} for shell Tab · ${focusShortcuts.exitFocus} to exit to tabs`
-          : `Press ${focusShortcuts.exitFocus} to exit to tabs · ${focusShortcuts.toggleTabFocus} to toggle Tab focus · ${focusShortcuts.toggleDock} to hide dock`}
-      >
-        <span class="truncate">
-          {#if tabMovesFocus}
-            Tab moves focus · {focusShortcuts.toggleTabFocus} shell Tab · {focusShortcuts.exitFocus} exit
-          {:else}
-            {focusShortcuts.exitFocus} exit · {focusShortcuts.toggleTabFocus} Tab focus · {focusShortcuts.toggleDock} hide
-          {/if}
-        </span>
-      </span>
-    {/if}
-  </div>
-
-  <div class="flex items-center gap-1 shrink-0">
+{#snippet windowControls()}
+  <div class="flex items-center {isRight ? 'gap-0.5' : 'gap-1'} shrink-0">
     {#if section === "shell"}
       <button
         type="button"
@@ -439,10 +420,165 @@
         aria-label="Hide the dock"
         title="Hide the dock ({shortcutTextLabel('⌃`', os)}) — sessions keep running"
         onclick={onClose}
-      ><ChevronDown size={13} /></button>
+      >{#if isRight}<ChevronRight size={13} />{:else}<ChevronDown size={13} />{/if}</button>
     {/if}
   </div>
-</div>
+{/snippet}
+
+{#snippet nextAlertChip()}
+  {#if nextAlert && onNextAlert}
+    <button
+      type="button"
+      class="gp-chip shrink-0 cursor-pointer gap-1 {FOCUS_RING}"
+      data-tone={nextAlert.severity}
+      data-testid="dock-next-alert"
+      title={`Jump to ${nextAlert.label} in ${nextAlert.repository}`}
+      onclick={onNextAlert}
+    >
+      <BellRing size={11} class="shrink-0" aria-hidden="true" />
+      <span>Next alert</span>
+    </button>
+  {/if}
+{/snippet}
+
+{#snippet statusChips()}
+  {#if status.primary}
+    <span
+      class="gp-chip min-w-0 max-w-48"
+      data-tone={status.primary.tone}
+      data-testid={STATUS_TESTID[status.primary.kind]}
+      title={statusTitle}
+    >
+      <span class="truncate">{status.primary.label}</span>{#if status.others.length > 0}<span class="ml-1 shrink-0 tabular-nums">+{status.others.length}</span>{/if}
+    </span>
+  {/if}
+
+  {#if sessionsAtLimit}
+    <button
+      type="button"
+      class="gp-chip shrink-0 cursor-pointer tabular-nums"
+      data-tone="warn"
+      data-testid="dock-session-limit"
+      aria-expanded={sessionListOpen}
+      aria-controls={sessionListOpen ? "terminal-session-list" : undefined}
+      title="Every session slot is in use — show all sessions to close one, or raise the limit in Settings"
+      onclick={onToggleSessionList}
+    >{sessionCountLabel}</button>
+  {/if}
+
+  {#if showReturnChip && activeSession}
+    <button
+      type="button"
+      class="gp-chip min-w-0 max-w-72 cursor-pointer {FOCUS_RING}"
+      data-tone="accent"
+      data-testid="terminal-active-session-summary"
+      title={`Show active ${activeSession.launcherLabel} session — ${activeSession.fullTitle}`}
+      onclick={onReturnToShell}
+    >
+      <LauncherIcon kind={activeSession.launcher} size={13} class="shrink-0" />
+      <span class="font-medium truncate">{activeSession.primary}</span>
+      {#if activeSession.secondary}
+        <span class="text-textMuted truncate max-w-28">· {activeSession.secondary}</span>
+      {/if}
+      {#if activeSession.badge}
+        <span class="shrink-0 {activeSession.badge.cls}">· {activeSession.badge.label}</span>
+      {/if}
+      <span class="text-accent shrink-0">→ Shell</span>
+    </button>
+  {/if}
+
+  {#if (terminalFocused || tabMovesFocus) && section === "shell" && focusShortcuts}
+    <span
+      class="gp-chip min-w-0 truncate shrink"
+      data-tone={tabMovesFocus ? "accent" : "neutral"}
+      data-testid="terminal-focus-hint"
+      data-tab-focus={tabMovesFocus ? "true" : "false"}
+      title={tabMovesFocus
+        ? `Tab moves focus out of the terminal · Press ${focusShortcuts.toggleTabFocus} for shell Tab · ${focusShortcuts.exitFocus} to exit to tabs`
+        : `Press ${focusShortcuts.exitFocus} to exit to tabs · ${focusShortcuts.toggleTabFocus} to toggle Tab focus · ${focusShortcuts.toggleDock} to hide dock`}
+    >
+      <span class="truncate">
+        {#if tabMovesFocus}
+          Tab moves focus · {focusShortcuts.toggleTabFocus} shell Tab · {focusShortcuts.exitFocus} exit
+        {:else}
+          {focusShortcuts.exitFocus} exit · {focusShortcuts.toggleTabFocus} Tab focus · {focusShortcuts.toggleDock} hide
+        {/if}
+      </span>
+    </span>
+  {/if}
+{/snippet}
+
+{#if isRight}
+  <div class="px-2.5 pt-1.5 pb-1 flex flex-col gap-1 shrink-0" data-testid="dock-header" data-dock-header-layout="two-tier">
+    <div class="flex items-center gap-1.5 min-w-0" data-testid="dock-header-context-row">
+      <div class="flex flex-1 items-center gap-1.5 min-w-0">
+        {@render nextAlertChip()}
+        <span
+          class="min-w-0 truncate font-mono text-micro text-textMuted"
+          data-testid="terminal-checkout-pill"
+          title={contextTitle ?? repoPath ?? "No repository"}
+        >{contextParts.join(" · ")}</span>
+        {@render statusChips()}
+      </div>
+      {@render windowControls()}
+    </div>
+    <div class="flex items-center gap-1.5 min-w-0 h-8" role="group" aria-label="Dock section" data-testid="dock-header-sections-row">
+      <div class="gp-segmented flex-1 min-w-0">
+        {#each DOCK_SECTIONS as entry, index (entry.id)}
+          {#if entry.id !== "files"}
+            {@render sectionButton(entry, index, true)}
+          {/if}
+        {/each}
+      </div>
+      <span class="h-4 w-px bg-edge shrink-0" aria-hidden="true"></span>
+      <div class="gp-segmented shrink-0">
+        {#each DOCK_SECTIONS as entry, index (entry.id)}
+          {#if entry.id === "files"}
+            {@render sectionButton(entry, index, true)}
+          {/if}
+        {/each}
+      </div>
+    </div>
+  </div>
+{:else}
+  <div class="@container px-3 py-1.5 flex flex-wrap gap-2 items-center shrink-0" data-testid="dock-header">
+    <div class="flex flex-1 items-center gap-2 min-w-0">
+      <!-- Shell is the workspace and Agents and Console are lenses over it: one
+           pressed-button track for where the dock is. Explorer is not a place
+           the dock goes but the file tree beside Shell's panes, so it is its
+           own toggle after the track; it keeps the third chord. -->
+      <div class="flex items-center gap-1.5 shrink-0" role="group" aria-label="Dock section">
+        <div class="gp-segmented shrink-0">
+          {#each DOCK_SECTIONS as entry, index (entry.id)}
+            {#if entry.id !== "files"}
+              {@render sectionButton(entry, index)}
+            {/if}
+          {/each}
+        </div>
+        <span class="h-4 w-px bg-edge shrink-0" aria-hidden="true"></span>
+        <div class="gp-segmented shrink-0">
+          {#each DOCK_SECTIONS as entry, index (entry.id)}
+            {#if entry.id === "files"}
+              {@render sectionButton(entry, index)}
+            {/if}
+          {/each}
+        </div>
+      </div>
+
+      {@render nextAlertChip()}
+
+      <span
+        class="min-w-0 max-w-64 truncate font-mono text-micro text-textMuted @max-[34rem]:hidden"
+        data-testid="terminal-checkout-pill"
+        title={contextTitle ?? repoPath ?? "No repository"}
+      >{contextParts.join(" · ")}</span>
+
+      {@render statusChips()}
+    </div>
+
+    {@render windowControls()}
+  </div>
+{/if}
 
 {#if menuOpen}
   <div
@@ -493,21 +629,48 @@
         onclick={() => runItem(onTabOptions)}
       ><Settings2 size={13} class="shrink-0 text-textMuted" /><span>Tab options</span></button>
     {/if}
-    {#if onToggleDockMode}
+    {#if onToggleDockMode || onToggleDockPosition}
       <div class="gp-menu-sep" role="separator"></div>
-      <button
-        type="button"
-        role="menuitemcheckbox"
-        class="gp-menu-item"
-        aria-checked={dockMode === "overlay"}
-        data-terminal-dock-mode-toggle
-        title={dockMode === "overlay" ? "Give the dock its own row under the view" : "Let the dock float over the view"}
-        onclick={() => runItem(onToggleDockMode)}
-      >
-        <Pin size={13} class="shrink-0 text-textMuted" />
-        <span>Float over the view</span>
-        {#if dockMode === "overlay"}<Check size={13} class="ml-auto shrink-0 text-accent" />{/if}
-      </button>
+      {#if onToggleDockMode}
+        <button
+          type="button"
+          role="menuitemcheckbox"
+          class="gp-menu-item"
+          aria-checked={dockMode === "overlay"}
+          data-terminal-dock-mode-toggle
+          title={dockMode === "overlay"
+            ? isRight
+              ? "Give the dock its own column beside the view"
+              : "Give the dock its own row under the view"
+            : "Let the dock float over the view"}
+          onclick={() => runItem(onToggleDockMode)}
+        >
+          <Pin size={13} class="shrink-0 text-textMuted" />
+          <span>Float over the view</span>
+          {#if dockMode === "overlay"}<Check size={13} class="ml-auto shrink-0 text-accent" />{/if}
+        </button>
+      {/if}
+      {#if onToggleDockPosition}
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item"
+          data-terminal-dock-position-toggle
+          data-testid="dock-menu-position-toggle"
+          title={isRight
+            ? "Move the dock beneath the active workspace pane"
+            : "Move the dock beside the active workspace pane"}
+          onclick={() => runItem(onToggleDockPosition)}
+        >
+          {#if isRight}
+            <PanelBottom size={13} class="shrink-0 text-textMuted" />
+            <span>Dock to bottom</span>
+          {:else}
+            <PanelRight size={13} class="shrink-0 text-textMuted" />
+            <span>Dock to right</span>
+          {/if}
+        </button>
+      {/if}
     {/if}
     {#if hasClearItem}
       <div class="gp-menu-sep" role="separator"></div>

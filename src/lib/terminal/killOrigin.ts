@@ -15,6 +15,7 @@ export type KillOrigin =
   | "agent_close"
   | "agent_exec_cleanup"
   | "load_governor"
+  | "idle_reaper"
   | "quit_stop_all"
   | "unspecified";
 

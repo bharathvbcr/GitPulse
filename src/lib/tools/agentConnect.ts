@@ -9,7 +9,7 @@
 import { invoke } from "../ipc/invoke";
 import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
 
-export type ConnectActionKind = "link" | "register";
+export type ConnectActionKind = "link" | "register" | "plugin_install" | "resolve_conflict";
 export type ConnectActionState = "todo" | "done" | "blocked";
 
 export interface ConnectAction {
@@ -28,6 +28,17 @@ export interface ConnectAction {
   commands: string[];
 }
 
+export interface PathStatus {
+  local_bin_on_path: boolean;
+  probed: boolean;
+  shell: string;
+  profile_path: string;
+  export_line: string;
+  cargo_bin_shadows: boolean;
+  cargo_shadow_warning: string | null;
+  summary: string;
+}
+
 export interface AgentCommand {
   agent: string;
   label: string;
@@ -37,14 +48,28 @@ export interface AgentCommand {
   verify: string;
 }
 
+export type HostGuardStatus = "hook_gated" | "canary_gated" | "ungated";
+
+export interface HostGuardCoverage {
+  agent: string;
+  label: string;
+  status: HostGuardStatus;
+  badge: string;
+  gating_label: string;
+  gated: boolean;
+  reason: string;
+}
+
 export interface ConnectPlan {
   available: boolean;
   reason: string;
   mcp_path: string;
   hook_path: string;
+  path_status?: PathStatus;
   agents_found: string[];
   agent_commands: AgentCommand[];
   actions: ConnectAction[];
+  host_guards: HostGuardCoverage[];
 }
 
 export interface ConnectResult {
@@ -58,12 +83,20 @@ export interface ConnectOutcome {
   plan: ConnectPlan;
 }
 
-export function getAgentConnectPlan(): Promise<ConnectPlan> {
-  return invoke<ConnectPlan>("cmd_agent_connect_plan");
+export function getAgentConnectPlan(claudeMcpOnly = false): Promise<ConnectPlan> {
+  return claudeMcpOnly
+    ? invoke<ConnectPlan>("cmd_agent_connect_plan", { claudeMcpOnly: true })
+    : invoke<ConnectPlan>("cmd_agent_connect_plan");
 }
 
-export function applyAgentConnect(): Promise<ConnectOutcome> {
-  return invoke<ConnectOutcome>("cmd_agent_connect_apply");
+export function applyAgentConnect(claudeMcpOnly = false): Promise<ConnectOutcome> {
+  return claudeMcpOnly
+    ? invoke<ConnectOutcome>("cmd_agent_connect_apply", { claudeMcpOnly: true })
+    : invoke<ConnectOutcome>("cmd_agent_connect_apply");
+}
+
+export function resolveAgentConnectConflict(agent: string): Promise<ConnectOutcome> {
+  return invoke<ConnectOutcome>("cmd_agent_connect_resolve_conflict", { agent });
 }
 
 /** Applying is only offered when something would change. */
@@ -71,10 +104,15 @@ export function canConnect(plan: ConnectPlan): boolean {
   return plan.available && plan.actions.some((a) => a.state === "todo");
 }
 
+/** Count of pending changes Connect would apply. */
+export function pendingChangeCount(plan: ConnectPlan): number {
+  return plan.actions.filter((a) => a.state === "todo").length;
+}
+
 /** The one-line state under the card title. */
 export function connectSummary(plan: ConnectPlan): string {
   if (!plan.available) return plan.reason || "Waylode's agent binaries were not found.";
-  const todo = plan.actions.filter((a) => a.state === "todo").length;
+  const todo = pendingChangeCount(plan);
   if (todo > 0) return `${todo} change${todo === 1 ? "" : "s"} to make. Nothing is written until you confirm.`;
   const blocked = plan.actions.filter((a) => a.state === "blocked").length;
   if (blocked > 0) return "Nothing to change; some items were left alone (see below).";
@@ -90,10 +128,23 @@ export function connectConfirmText(plan: ConnectPlan, windows = false): string {
   lines.push(
     "",
     windows
-      ? "Binaries are placed in %USERPROFILE%\\.local\\bin; agents are registered through their own CLI or host config. Nothing else is touched."
-      : "Links go in ~/.local/bin; agents are registered through their own CLI or host config. Nothing else is touched.",
+      ? "Binaries are placed in %USERPROFILE%\\.local\\bin; agents are configured through their own CLI, plugin installer, or host config. Nothing else is touched."
+      : "Links go in ~/.local/bin; agents are configured through their own CLI, plugin installer, or host config. Nothing else is touched.",
   );
   return lines.join("\n");
+}
+
+/** Confirmation text for resolving a duplicate plugin + direct MCP server conflict. */
+export function resolveConflictConfirmText(action: ConnectAction): string {
+  const cmd = action.commands[0] ?? action.target;
+  return [
+    "Waylode will remove the duplicate direct MCP server registration so only the active plugin provides waylode:",
+    "",
+    `- ${action.title}`,
+    `  ${cmd}`,
+    "",
+    "Your plugin registration stays intact. Waylode will rescan immediately afterwards.",
+  ].join("\n");
 }
 
 /**
@@ -153,10 +204,12 @@ export function buildSetupPrompt(plan: ConnectPlan, windows = false): string {
       );
     }
     lines.push(
-      "2. Register the server with each agent host I have installed (Claude Code, Codex, Antigravity, Cursor), using the host's own command when available (do not overwrite existing configs). Check first, and register only what is missing:",
-      "   - Claude Code: run `claude plugin list --json`. If an enabled plugin lists a waylode (or legacy gitpulse) server under mcpServers (Waylode's plugin), skip Claude Code: the plugin already provides the server, and a second registration would duplicate every tool.",
-      "   - Antigravity: run `agy plugin list --json` (or check `%USERPROFILE%\\.gemini\\config\\plugins\\waylode\\plugin.json` and `%USERPROFILE%\\.gemini\\config\\mcp_config.json`). When Waylode syncs its Antigravity plugin bundle, it already provides `waylode` + A2A hooks.",
+      "2. Register the server with each agent host I have installed (Claude Code, Codex, Antigravity, Cursor, OpenCode, Grok), using the host's own command when available (do not overwrite existing configs). Check first, and register only what is missing:",
+      "   - Claude Code (plugin-first): run `claude plugin list --json`. If an enabled plugin lists a waylode (or legacy gitpulse) server under mcpServers (Waylode's plugin), skip Claude Code: the plugin already provides the server, and a second registration would duplicate every tool. Otherwise prefer installing the Waylode plugin first (`claude plugin marketplace add bharathvbcr/GitPulse` then `claude plugin install waylode@waylode`); fall back to bare `claude mcp add` only if I ask for MCP-only mode or marketplace install fails.",
+      "   - Antigravity: run `agy plugin list --json` (or check `%USERPROFILE%\\.gemini\\config\\plugins\\waylode\\plugin.json` and `%USERPROFILE%\\.gemini\\config\\mcp_config.json`). When Waylode syncs its Antigravity plugin bundle (managed via Settings > Agents > Connect your agent), it already provides `waylode` + A2A hooks.",
       "   - Cursor: check `%USERPROFILE%\\.cursor\\plugins\\local\\waylode\\.cursor-plugin\\plugin.json` or `%USERPROFILE%\\.cursor\\mcp.json` for a `waylode` entry.",
+      "   - OpenCode: configure using the OpenCode code map integration command listed below.",
+      "   - Grok: terminal launcher only (no MCP registration required yet).",
       "   - Run `<agent> mcp get waylode` (or `agy mcp list`; also check `gitpulse` for an older registration). If waylode is already registered with a different command (for example an older `cargo install` copy in %USERPROFILE%\\.cargo\\bin), stop and ask me before replacing it. To replace it: `claude mcp remove waylode -s <the scope it shows>` or `codex mcp remove waylode`, then the line below.",
     );
   } else {
@@ -169,10 +222,12 @@ export function buildSetupPrompt(plan: ConnectPlan, windows = false): string {
     );
     if (plan.hook_path) lines.push(`   ln -s ${sh(plan.hook_path)} ~/.local/bin/waylode-hook`);
     lines.push(
-      "2. Register the server with each agent host I have installed (Claude Code, Codex, Antigravity, Cursor), using the host's own command when available (do not overwrite existing configs). Check first, and register only what is missing:",
-      "   - Claude Code: run `claude plugin list --json`. If an enabled plugin lists a waylode (or legacy gitpulse) server under mcpServers (Waylode's plugin), skip Claude Code: the plugin already provides the server, and a second registration would duplicate every tool.",
-      "   - Antigravity: run `agy plugin list --json` (or check `~/.gemini/config/plugins/waylode/plugin.json` and `~/.gemini/config/mcp_config.json`). When Waylode syncs its Antigravity plugin bundle, it already provides `waylode` + A2A hooks.",
+      "2. Register the server with each agent host I have installed (Claude Code, Codex, Antigravity, Cursor, OpenCode, Grok), using the host's own command when available (do not overwrite existing configs). Check first, and register only what is missing:",
+      "   - Claude Code (plugin-first): run `claude plugin list --json`. If an enabled plugin lists a waylode (or legacy gitpulse) server under mcpServers (Waylode's plugin), skip Claude Code: the plugin already provides the server, and a second registration would duplicate every tool. Otherwise prefer installing the Waylode plugin first (`claude plugin marketplace add bharathvbcr/GitPulse` then `claude plugin install waylode@waylode`); fall back to bare `claude mcp add` only if I ask for MCP-only mode or marketplace install fails.",
+      "   - Antigravity: run `agy plugin list --json` (or check `~/.gemini/config/plugins/waylode/plugin.json` and `~/.gemini/config/mcp_config.json`). When Waylode syncs its Antigravity plugin bundle (managed via Settings > Agents > Connect your agent), it already provides `waylode` + A2A hooks.",
       "   - Cursor: check `~/.cursor/plugins/local/waylode/.cursor-plugin/plugin.json` or `~/.cursor/mcp.json` for a `waylode` entry.",
+      "   - OpenCode: configure using the OpenCode code map integration command listed below.",
+      "   - Grok: terminal launcher only (no MCP registration required yet).",
       "   - Run `<agent> mcp get waylode` (or `agy mcp list`; also check `gitpulse` for an older registration). If waylode is already registered with a different command (for example an older `cargo install` copy in ~/.cargo/bin), stop and ask me before replacing it. To replace it: `claude mcp remove waylode -s <the scope it shows>` or `codex mcp remove waylode`, then the line below.",
     );
   }
@@ -190,9 +245,16 @@ export function buildSetupPrompt(plan: ConnectPlan, windows = false): string {
       "5. Check for older copies: if $env:USERPROFILE\\.cargo\\bin\\waylode-mcp.exe or $env:USERPROFILE\\.cargo\\bin\\waylode-hook.exe (or legacy gitpulse-mcp.exe / gitpulse-hook.exe) exists, it is from an earlier source install and may come before $env:USERPROFILE\\.local\\bin on PATH. Tell me; `cargo uninstall waylode` (or `cargo uninstall gitpulse` for legacy builds) removes them, but ask me first (I may build Waylode from source on purpose).",
     );
   } else {
+    const pathLine = plan.path_status
+      ? plan.path_status.local_bin_on_path
+        ? `4. Live shell check: ~/.local/bin is on my ${plan.path_status.shell} PATH. Check that ~/.local/bin is on my shell's PATH (echo $PATH) if anything fails; do not edit my profile yourself.`
+        : `4. Live shell check: ~/.local/bin is not on my ${plan.path_status.shell} PATH (profile: ${plan.path_status.profile_path}, suggested line: \`${plan.path_status.export_line}\`). Check that ~/.local/bin is on my shell's PATH (echo $PATH). The registration above uses the full path, so the MCP server works either way, but Waylode's Claude Code and Antigravity plugins and hooks call waylode-mcp and waylode-hook by name. Tell me which shell profile line would add it; do not edit my profile yourself.`
+      : "4. Check that ~/.local/bin is on my shell's PATH (echo $PATH). The registration above uses the full path, so the MCP server works either way, but Waylode's Claude Code and Antigravity plugins and hooks call waylode-mcp and waylode-hook by name. If it is missing, tell me which shell profile line would add it; do not edit my profile yourself.";
     lines.push(
-      "4. Check that ~/.local/bin is on my shell's PATH (echo $PATH). The registration above uses the full path, so the MCP server works either way, but Waylode's Claude Code and Antigravity plugins and hooks call waylode-mcp and waylode-hook by name. If it is missing, tell me which shell profile line would add it; do not edit my profile yourself.",
-      "5. Check for older copies: if ~/.cargo/bin/waylode-mcp or ~/.cargo/bin/waylode-hook (or legacy gitpulse-mcp / gitpulse-hook) exists, it is from an earlier source install and may come before ~/.local/bin on PATH. Tell me; `cargo uninstall waylode` (or `cargo uninstall gitpulse` for legacy builds) removes them, but ask me first (I may build Waylode from source on purpose).",
+      pathLine,
+      plan.path_status?.cargo_bin_shadows && plan.path_status.cargo_shadow_warning
+        ? `5. Shadow warning detected: ${plan.path_status.cargo_shadow_warning} Check for older copies in ~/.cargo/bin/waylode-mcp or ~/.cargo/bin/waylode-hook (or legacy gitpulse-mcp / gitpulse-hook); \`cargo uninstall waylode\` (or \`cargo uninstall gitpulse\` for legacy builds) removes them, but ask me first (I may build Waylode from source on purpose).`
+        : "5. Check for older copies: if ~/.cargo/bin/waylode-mcp or ~/.cargo/bin/waylode-hook (or legacy gitpulse-mcp / gitpulse-hook) exists, it is from an earlier source install and may come before ~/.local/bin on PATH. Tell me; `cargo uninstall waylode` (or `cargo uninstall gitpulse` for legacy builds) removes them, but ask me first (I may build Waylode from source on purpose).",
     );
   }
 

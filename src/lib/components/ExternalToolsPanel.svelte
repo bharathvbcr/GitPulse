@@ -251,7 +251,7 @@
                     <button
                       type="button"
                       class="gp-btn px-2! text-micro" data-size="sm"
-                      onclick={() => openSetupWizard(row.tool, "source")}
+                      onclick={() => openSetupWizard(row.tool, "install")}
                     >
                       Source setup
                     </button>

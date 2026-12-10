@@ -338,9 +338,16 @@
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
   import { createPortRadarGate } from "../terminal/portRadarGate";
+  import { sharedPortRadarCoordinator } from "../terminal/portRadarCoordinator";
   import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
-  import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
+  import {
+    createOffsetTracker,
+    createSnapshotPersister,
+    scrollbackSnapshots,
+    type PersistedTerminalSnapshot,
+  } from "../terminal/scrollbackSnapshot";
+  import { flushOnPageHide } from "../async/deferredWrite";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
   import { terminalSessions } from "../terminal/sessionRegistry";
@@ -398,12 +405,11 @@
   import { isImeComposition } from "../keyboard/imeGuard";
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
-  import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_OBSERVER_DEFER_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
+  import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_OBSERVER_DEFER_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS, LAYOUT_HOLD_CAUSES } from "../terminal/fitSchedule";
   import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
   import { createCellSizeWatch, proposeGrid, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { pinCellAdvance } from "../terminal/cellAdvance";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
   import { createRevealPin } from "../terminal/revealPin";
@@ -456,8 +462,6 @@
     extractBlockCommand,
     extractBlockOutput,
     scanChunkForServerUrl,
-    chunkMayHoldUrlScheme,
-    SERVER_URL_SCAN_MAX_BYTES,
     formatFailedCommandForAgent,
     parseOsc133,
     parseOsc7501,
@@ -1758,6 +1762,10 @@
     term = created;
     appliedTheme = termTheme();
     if (!disposed) {
+      if (pendingSnapshotData) {
+        created.write(pendingSnapshotData);
+        pendingSnapshotData = null;
+      }
       for (const token of credit.flush()) paintOutput(token);
     }
     return term;
@@ -1765,14 +1773,22 @@
 
   /**
    * Released credit is owed here and sent once per frame (or at once past
-   * `ACK_FLUSH_THRESHOLD`), not as one IPC call per 4 KiB chunk. Teardown
-   * flushes it synchronously.
+   * `ACK_FLUSH_THRESHOLD`), not as one IPC call per 4 KiB chunk. Transient IPC
+   * failures re-queue with bounded backoff; exhausted retries surface a
+   * non-fatal warning so keyboard input stays open. Teardown flushes
+   * synchronously then drops any pending retries.
    */
-  const acks = createAckCoalescer((sessionId, bytes) => {
-    void invoke("cmd_terminal_ack", { sessionId, bytes }).catch((err: unknown) => {
-      if (lifecycle?.isCurrent(sessionId)) lifecycle.fail(`Output acknowledgement failed: ${describeError(err, "terminal")}`, true);
-    });
-  });
+  const acks = createAckCoalescer(
+    (sessionId, bytes) => invoke("cmd_terminal_ack", { sessionId, bytes }),
+    undefined,
+    {
+      onError(sessionId, err) {
+        if (lifecycle?.isCurrent(sessionId)) {
+          lifecycle.warn(`Output acknowledgement failed: ${describeError(err, "terminal")}`);
+        }
+      },
+    },
+  );
 
   /** Cancel (0x18): aborts an escape sequence a gap in the output cut short. */
   const CAN = Uint8Array.of(0x18);
@@ -1832,6 +1848,30 @@
     },
   });
 
+  const offsetTracker = createOffsetTracker();
+  let pendingSnapshotData: string | null = null;
+
+  const snapshotPersister = createSnapshotPersister({
+    sessionId: () => (!exited && !disposed && nativeSessionId ? nativeSessionId : null),
+    dimensions: () => (term ? { rows: term.rows, cols: term.cols } : null),
+    writtenOffset: () => offsetTracker.currentOffset(),
+    serialize: () => (serializeAddon ? serializeAddon.serialize() : null),
+    save: ({ sessionId, data, writtenOffset, rows, cols }) =>
+      invoke("cmd_terminal_save_snapshot", { sessionId, data, writtenOffset, rows, cols }),
+  });
+
+  function deletePersistedSnapshot(sessionId: string | null | undefined) {
+    if (!sessionId) return;
+    void invoke("cmd_terminal_delete_snapshot", { sessionId }).catch(() => {});
+  }
+
+  function flushPersistedSnapshot() {
+    if (disposed || exited || !nativeSessionId) return;
+    syncFrames.flush();
+    rafWrites.flushSync();
+    snapshotPersister.flush();
+  }
+
   function paintOutput(token: PaintToken) {
     const termNow = term;
     if (!termNow || disposed) {
@@ -1840,7 +1880,10 @@
     }
     try {
       syncFrames.push(token.bytes, () => {
-        acknowledgeOutput(token.sessionId, token.release());
+        const released = token.release();
+        offsetTracker.notePainted(released);
+        snapshotPersister.markDirty();
+        acknowledgeOutput(token.sessionId, released);
       });
     } catch (err) {
       acknowledgeOutput(token.sessionId, token.release());
@@ -2005,6 +2048,7 @@
    * "Resume N". Absent offers nothing; Unknown says it could not check.
    */
   function settleHosted(end: ExitFacts | "closed", terminalId: string | null) {
+    acks.drop(terminalId ?? undefined);
     const conversation = hostedId;
     hostedLive = false;
     if (!conversation) {
@@ -2083,16 +2127,22 @@
       taskRunId,
       continuesRunId: resume?.runId,
       transport: {
-        spawn: () => {
+        spawn: async () => {
           // A tab hidden before its shell starts measures as NaN; NaN becomes
           // `null` on the wire and the backend's u16 refuses the spawn.
           const boxed = hasRenderedBox(container);
-          const { rows, cols } = spawnGridSize(term ? proposeGrid(term) : undefined, boxed);
+          const hiddenAttach = !boxed && attachPending !== null;
+          // A hidden reattach preserves the emulator's existing grid instead of
+          // shrinking the live PTY to the 24x80 fallback and forcing a second resize on reveal.
+          const { rows, cols } = hiddenAttach && term
+            ? spawnGridSize({ rows: term.rows, cols: term.cols }, true)
+            : spawnGridSize(term ? proposeGrid(term) : undefined, boxed);
           // This grid supersedes a size queued while the lifecycle had no process: sent after the start, it
           // would leave the PTY at a grid the emulator has already left. Only a pane with a box is fitted to
           // it; a hidden start measures the 24x80 fallback while the emulator keeps the grid it was last
           // fitted to, so the queued size IS the emulator's grid and must still be sent.
           if (boxed) lifecycle?.startedAt(rows, cols);
+          else if (hiddenAttach) lifecycle?.startedAt(rows, cols);
           // The emulator holds the grid the PTY is started or taken over at. A pane warmed hidden is laid out
           // but unattended, so the renderer it took for this measurement (WebGL floors the cell, DOM does not)
           // never refitted it; the replay was then parsed at the old grid and reflowed on the first visible frame.
@@ -2131,7 +2181,31 @@
             spawnResume = decided.resume;
           }
           if (attachTo) {
-            return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId: attachTo, rows, cols, onOutput }));
+            const loaded = await invoke<PersistedTerminalSnapshot | null>("cmd_terminal_load_snapshot", {
+              sessionId: attachTo,
+            }).catch(() => null);
+            const usableSnapshot =
+              loaded && loaded.rows === rows && loaded.cols === cols && loaded.data.length > 0
+                ? loaded
+                : null;
+            const spawned = await withOutput((onOutput) =>
+              invoke<TerminalSpawned>("cmd_terminal_attach", {
+                sessionId: attachTo,
+                rows,
+                cols,
+                ...(usableSnapshot ? { sinceOffset: usableSnapshot.written_offset } : {}),
+                onOutput,
+              }),
+            );
+            offsetTracker.reset(spawned.written_offset ?? 0, spawned.replayed_bytes ?? 0);
+            snapshotPersister.reset();
+            if (usableSnapshot && spawned.delta_replayed === true) {
+              if (term && !disposed) term.write(usableSnapshot.data);
+              else pendingSnapshotData = usableSnapshot.data;
+            } else {
+              pendingSnapshotData = null;
+            }
+            return spawned;
           }
           if (taskRunId) return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_workbench_launch_terminal", {
             input: JSON.stringify({ id: taskRunId, expected_revision: 1, rows, cols }),
@@ -2156,7 +2230,10 @@
         },
         write: (sessionId, data, binary) => invoke("cmd_terminal_write", { sessionId, data, binary }),
         resize: (sessionId, rows, cols) => invoke("cmd_terminal_resize", { sessionId, rows, cols }),
-        kill: async (sessionId, origin) => settleKill(sessionId, await invoke<KillOutcome>("cmd_terminal_kill", origin ? { sessionId, origin } : { sessionId })),
+        kill: async (sessionId, origin) => {
+          deletePersistedSnapshot(sessionId);
+          return settleKill(sessionId, await invoke<KillOutcome>("cmd_terminal_kill", origin ? { sessionId, origin } : { sessionId }));
+        },
         detach: (sessionId) => invoke<boolean>("cmd_terminal_detach", { sessionId }),
       },
       // Only a plain shell positively at its prompt may end with its view.
@@ -2205,6 +2282,11 @@
           if (taskRunId) reportAttemptStart(taskRunId, status, message);
         },
         started(spawned) {
+          if (spawned.delta_replayed === undefined) {
+            offsetTracker.reset(spawned.written_offset ?? 0, spawned.replayed_bytes ?? 0);
+            snapshotPersister.reset();
+          }
+          snapshotPersister.start();
           shellPath = spawned.shell;
           onIsolation(spawned.isolation ?? null);
           // The backend's own id for this PTY, which is what a notification is
@@ -2279,10 +2361,6 @@
             lifecycle?.fail(decision.failure, true);
           }
           if (!disposed) {
-            if (
-              onscreen && !devServerUrl && $hostPlatform.browser_sessions &&
-              bytes.length > 0 && bytes.length <= SERVER_URL_SCAN_MAX_BYTES && chunkMayHoldUrlScheme(bytes)
-            ) portGate.hint(Date.now());
             // What a taken-over session printed before this view arrived is history,
             // not a server announcing itself now.
             const readyUrl = replay
@@ -2294,7 +2372,10 @@
                 );
             // Only a hint: the chip waits for the radar to find the port listening,
             // asked at once rather than at the radar's next backed-off tick.
+            // Only real loopback URLs open the radar's fast-probing hint window so
+            // non-loopback https:// links in agent output never trigger 60s bursts.
             if (readyUrl) {
+              portGate.hint(Date.now());
               devServer.hint(readyUrl);
               askDevServerRadar();
             }
@@ -2306,6 +2387,9 @@
           }
         },
         exit(event) {
+          acks.drop(event.id);
+          snapshotPersister.reset();
+          deletePersistedSnapshot(event.id);
           stopAgentMeta?.();
           stopAgentMeta = null;
           agentEvents.forgetAgentMeta(event.id);
@@ -2322,6 +2406,7 @@
         // The close was acknowledged; its exit event may not come at all.
         closed() { settleHosted("closed", null); },
         reset() {
+          acks.drop();
           return new Promise<void>((resolve) => {
             if (!term || disposed) { resolve(); return; }
             syncFrames.flush();
@@ -2338,6 +2423,7 @@
         // does nothing at all on the ground state. Queued behind what was
         // painted, ahead of what the resumed stream sends.
         skipped() {
+          offsetTracker.noteSkipped();
           if (!term || disposed) return;
           syncFrames.flush();
           rafWrites.flushSync();
@@ -2814,6 +2900,13 @@
   /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
   let revealingGpu = false;
 
+  /** Focuses this pane's active control without refitting or bypassing a layout hold. */
+  export function focus() {
+    if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });
+    else if (findOpen) findInput?.focus();
+    else term?.focus();
+  }
+
   export function reveal(cause: ResizeCause = "reveal", options: { focus?: boolean; preserveFocus?: boolean } = {}) {
     // Decide the renderer first, then measure: a pane shown after its GPU hold
     // ran out would otherwise be fitted at DOM metrics and again, a frame later,
@@ -2824,16 +2917,20 @@
       revealingGpu = true;
       try { gpu.sync(enabled, enabled); } finally { revealingGpu = false; }
     }
-    // Measure immediately if the pane already has a layout box so the first
-    // visible frame paints the real grid rather than a 1-frame stale size;
-    // `fits.settle()` then confirms on the next animation frame.
-    // `cause` names why the pane is being refitted: a pane that was just shown is a
-    // reveal, but a zoom or a panel toggle beside a pane that stayed on screen is not.
-    fitNow(cause);
-    // After the layout that shows this pane (next frame, before it paints),
-    // once: the box has its real size by then, and the observer's own fit for
-    // the same change finds the grid already right.
-    fits.settle(undefined, cause);
+    // Respect active layout holds (unzoom, split) so the hold timer owns the
+    // single post-layout fit; non-layout holds (e.g. window-resize) still fit now.
+    if (!fits.isHeld(LAYOUT_HOLD_CAUSES)) {
+      // Measure immediately if the pane already has a layout box so the first
+      // visible frame paints the real grid rather than a 1-frame stale size;
+      // `fits.settle()` then confirms on the next animation frame.
+      // `cause` names why the pane is being refitted: a pane that was just shown is a
+      // reveal, but a zoom or a panel toggle beside a pane that stayed on screen is not.
+      fitNow(cause);
+      // After the layout that shows this pane (next frame, before it paints),
+      // once: the box has its real size by then, and the observer's own fit for
+      // the same change finds the grid already right.
+      fits.settle(undefined, cause);
+    }
     if (!options.focus) return;
     const activeEl = typeof document !== "undefined" ? document.activeElement : null;
     // The grid has no PTY behind it while the bypass prompt waits, so every
@@ -3394,9 +3491,13 @@
         void spawnPty();
       });
     window.addEventListener("pagehide", flushBackendTitleSync);
+    const stopSnapshotUnload = flushOnPageHide(flushPersistedSnapshot);
     return () => {
       window.removeEventListener("pagehide", flushBackendTitleSync);
       flushBackendTitleSync();
+      stopSnapshotUnload();
+      flushPersistedSnapshot();
+      snapshotPersister.dispose();
       if (host) {
         for (const type of ERASE_CAPTURE_EVENTS) host.removeEventListener(type, onEraseCapture, true);
         host.removeEventListener("paste", onPasteCapture, true);
@@ -3436,8 +3537,9 @@
       rafWrites.discard();
       for (const owed of credit.releaseAll()) acknowledgeOutput(owed.sessionId, owed.bytes);
       // Before `lifecycle` goes: nothing owed waits for a frame this view
-      // will not see, and a failure is still reported against the session.
+      // will not see, and any pending retries are dropped before detaching.
       acks.flush();
+      acks.drop();
       if (nativeSessionId) { terminalAttendance.forget(nativeSessionId); sessionActivity.forget(nativeSessionId); }
       stopAgentMeta?.();
       stopAgentMeta = null;
@@ -3626,8 +3728,9 @@
   });
 
   /**
-   * Silent kernel socket-table radar (`cmd_terminal_listening_ports`): catches
-   * loopback dev servers that omit URL stdout lines while onscreen, and stops
+   * Silent kernel socket-table radar (`cmd_terminal_listening_ports_batch`):
+   * catches loopback dev servers that omit URL stdout lines while onscreen via
+   * one shared adaptive timer across all mounted panes, and unregisters
    * immediately once `devServerUrl` is populated or the pane hides/exits.
    */
   $effect(() => {
@@ -3642,26 +3745,24 @@
     const sessionId = nativeSessionId;
     return untrack(() => {
       let cancelled = false;
-      let inFlight = false;
-      const stopTimer = createAdaptiveTimer(() => {
-        if (cancelled || disposed || exited || devServerUrl || inFlight || nativeSessionId !== sessionId) return;
-        // A shell idle at its prompt has no server to find: see portRadarGate.
-        if (!portGate.due(Date.now())) return;
-        inFlight = true;
-        portGate.probed(Date.now());
-        void invoke<number[]>("cmd_terminal_listening_ports", { sessionId })
-          .then((ports) => {
-            if (cancelled || disposed || exited || devServerUrl || nativeSessionId !== sessionId) return;
-            if (Array.isArray(ports)) devServerUrl = devServer.answer(ports);
-          })
-          .catch(() => {})
-          .finally(() => {
-            inFlight = false;
-          });
-      }, 3_000);
+      const unregister = sharedPortRadarCoordinator.register({
+        sessionId,
+        isDue: (now) => {
+          if (cancelled || disposed || exited || devServerUrl || nativeSessionId !== sessionId) return false;
+          // A shell idle at its prompt has no server to find: see portRadarGate.
+          return portGate.due(now);
+        },
+        onDispatched: (now) => {
+          portGate.probed(now);
+        },
+        onPorts: (ports) => {
+          if (cancelled || disposed || exited || devServerUrl || nativeSessionId !== sessionId) return;
+          if (Array.isArray(ports)) devServerUrl = devServer.answer(ports);
+        },
+      });
       return () => {
         cancelled = true;
-        stopTimer();
+        unregister();
       };
     });
   });
@@ -3688,10 +3789,32 @@
       });
   }
 
-  /** While the chip is up, undismissed and on screen, its server is checked on a slow cadence of its own. */
+  /** While the chip is up, undismissed and on screen, its server is rechecked on the shared coordinator cadence. */
   $effect(() => {
     if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen || !nativeSessionId || !$hostPlatform.browser_sessions) return;
-    return untrack(() => createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS));
+    const sessionId = nativeSessionId;
+    return untrack(() => {
+      let cancelled = false;
+      let nextRecheckAt = Date.now() + DEV_SERVER_RECHECK_MS;
+      const unregister = sharedPortRadarCoordinator.register({
+        sessionId,
+        isDue: (now) => {
+          if (cancelled || disposed || exited || devServerAskInFlight || nativeSessionId !== sessionId) return false;
+          return now >= nextRecheckAt;
+        },
+        onDispatched: (now) => {
+          nextRecheckAt = now + DEV_SERVER_RECHECK_MS;
+        },
+        onPorts: (ports) => {
+          if (cancelled || disposed || exited || nativeSessionId !== sessionId) return;
+          if (Array.isArray(ports)) devServerUrl = devServer.answer(ports);
+        },
+      });
+      return () => {
+        cancelled = true;
+        unregister();
+      };
+    });
   });
 
   /**
@@ -3795,16 +3918,12 @@
   });
 
   /**
-   * A hidden container has no size, so xterm cannot lay out while inactive.
-   * Becoming active is therefore the moment to refit — the ResizeObserver
-   * fires too, but only once the browser has recomputed layout, and the
-   * terminal must not paint a stale grid in between.
+   * Tab activation reveals are owned by TerminalPanel's `revealedId` effect so
+   * one activation triggers one reveal; becoming inactive still clears any
+   * stale hover link left over from before the switch.
    */
   $effect(() => {
-    if (active) reveal();
-    // A hover label left over from before the switch names a link the pointer
-    // is no longer on, in a tab that may not even be visible.
-    else {
+    if (!active) {
       hoveredLink = null;
       hoveredLinkRaw = null;
       hoveredLinkRange = null;

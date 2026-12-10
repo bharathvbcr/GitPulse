@@ -7,6 +7,7 @@ import type { OperationState, RepoOperation } from "./operation";
 import type { createSessionBook } from "./sessionBook";
 import { parseStashList, type StashEntry } from "./stash";
 import type {
+  BatchResolveEntry,
   BranchStatsReport,
   FileStatus,
   RepoSession,
@@ -223,6 +224,15 @@ export function createHydrationController(deps: HydrationDeps) {
 
   async function resolvePath(path: string): Promise<ResolvedRepo> {
     return invokeFn<ResolvedRepo>("cmd_resolve_repo", { repoPath: path });
+  }
+
+  async function resolvePathsBatch(paths: readonly string[]): Promise<BatchResolveEntry[] | null> {
+    if (paths.length === 0) return [];
+    const result = await invokeFn<BatchResolveEntry[] | null | undefined>(
+      "cmd_resolve_repos_batch",
+      { repoPaths: [...paths] },
+    );
+    return Array.isArray(result) ? result : null;
   }
 
   function resolvedFields(id: string, resolved: ResolvedRepo) {
@@ -701,6 +711,7 @@ export function createHydrationController(deps: HydrationDeps) {
     loadMetadataFacet,
     loadSnapshot,
     resolvePath,
+    resolvePathsBatch,
     resolvedFields,
     withCarriedChurn,
     learnFamily,

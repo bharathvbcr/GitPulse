@@ -57,6 +57,7 @@ pub mod ipc_error;
 pub mod isolation;
 pub mod lappi;
 pub mod leak_scan;
+pub mod lease_clock;
 pub mod ledger;
 pub mod limits;
 pub mod listeners;
@@ -151,6 +152,58 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
+/// Verdict summary key used to suppress redundant `host-load-pulse` IPC when
+/// the main window is hidden or hibernated.
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PulseEmitKey {
+    enabled: bool,
+    pressure: sysload::PressureInput,
+    admit: bool,
+    shed_background: bool,
+    shed_reactive: bool,
+    binding: Option<sysload::Binding>,
+    notice: bool,
+    overridden: bool,
+}
+
+#[cfg(feature = "gui")]
+impl PulseEmitKey {
+    fn of(pulse: &sysload::HostLoadPulse) -> Self {
+        Self {
+            enabled: pulse.enabled,
+            pressure: pulse.pressure,
+            admit: pulse.governor.admit,
+            shed_background: pulse.governor.shed_background,
+            shed_reactive: pulse.governor.shed_reactive,
+            binding: pulse.governor.binding,
+            notice: pulse.governor.notice,
+            overridden: pulse.governor.overridden,
+        }
+    }
+}
+
+/// Returns whether `host-load-pulse` should be emitted to the WebView.
+/// Always emits while visible; while hidden or hibernated, emits only on a
+/// refusal notice or a verdict change.
+#[cfg(feature = "gui")]
+fn should_emit_host_load_pulse(
+    hidden_or_hibernated: bool,
+    last: &mut Option<PulseEmitKey>,
+    pulse: &sysload::HostLoadPulse,
+) -> bool {
+    let key = PulseEmitKey::of(pulse);
+    if !hidden_or_hibernated {
+        *last = Some(key);
+        return true;
+    }
+    if pulse.governor.notice || *last != Some(key) {
+        *last = Some(key);
+        return true;
+    }
+    false
+}
+
 /// Starts the app's host-load sampler, emitting each tick's pulse as
 /// `host-load-pulse`. A platform with no sensor, or no config directory,
 /// logs why and runs without one; Health then reports the sensor dead.
@@ -167,12 +220,29 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     options.profile_choice = Box::new(|| tool_config::host_load_settings().profile);
     options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
     let emitter = app.clone();
+    let last_emitted = std::sync::Mutex::new(None);
     options.on_tick = Some(Box::new(move |pulse| {
         harness::steward::notify_pulse(&pulse);
-        if let Err(error) = emitter.emit("host-load-pulse", pulse) {
-            log::debug!(target: "host_load", "pulse not delivered: {error}");
+        let hidden_or_hibernated = sysload::is_main_window_hidden_or_hibernated();
+        let should_emit = {
+            let mut guard = last_emitted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            should_emit_host_load_pulse(hidden_or_hibernated, &mut guard, &pulse)
+        };
+        if should_emit {
+            if let Err(error) = emitter.emit("host-load-pulse", pulse) {
+                log::debug!(target: "host_load", "pulse not delivered: {error}");
+            }
         }
     }));
+    let queue_emitter = app.clone();
+    sysload::launch_queue::set_on_change(Some(std::sync::Arc::new(move || {
+        let pulse = sysload::pulse_of(&sysload::status());
+        if let Err(error) = queue_emitter.emit("host-load-pulse", pulse) {
+            log::debug!(target: "host_load", "queue pulse not delivered: {error}");
+        }
+    })));
     match sysload::start_app(options) {
         // Runs for the life of the process; the handle is not needed to stop
         // it, because the process exiting is what stops it.
@@ -228,6 +298,54 @@ fn install_lease_links() {
     }
 }
 
+/// Makes the `pkill`, `killall`, `git`, `rm`, `chmod`, and `chown` links in
+/// `<config>/guard-bin`, pointing at the `waylode-hook` beside this executable.
+/// Non-Claude agent PTYs (`codex`, `agy`, `grok`) prepend this directory to
+/// `PATH` so high-risk commands pass through Signal Guard and Manvi's command
+/// gate before `exec`.
+#[cfg(feature = "gui")]
+#[cfg(unix)]
+fn install_guard_links() {
+    let Some(config) = tool_config::default_config_dir() else {
+        log::warn!(target: "hooks", "no per-user config directory; command-guard shim has no links");
+        return;
+    };
+    let hook = std::env::current_exe().ok().and_then(|exe| {
+        let dir = exe.parent()?;
+        let primary = dir.join("waylode-hook");
+        if primary.exists() {
+            Some(primary)
+        } else {
+            let legacy = dir.join("gitpulse-hook");
+            if legacy.exists() {
+                Some(legacy)
+            } else {
+                Some(primary)
+            }
+        }
+    });
+    let Some(hook) = hook else {
+        log::warn!(target: "hooks", "cannot locate waylode-hook; command-guard shim has no links");
+        return;
+    };
+    if desktop::launch_agent::is_ephemeral_mount(&hook) {
+        let kind = if desktop::launch_agent::is_appimage_mount(&hook) {
+            "a Linux AppImage temporary mount; install a package (.deb/.rpm) or standalone binaries for persistent command-guard shim links"
+        } else {
+            "a macOS App Translocation path; move Waylode.app into /Applications and reopen it"
+        };
+        log::warn!(
+            target: "hooks",
+            "skipping command-guard shim links: {} runs from {kind}",
+            hook.display()
+        );
+        return;
+    }
+    if let Err(error) = hooks::guard_shim::ensure_links(&config, &hook) {
+        log::warn!(target: "hooks", "command-guard shim links not installed: {error}");
+    }
+}
+
 #[cfg(feature = "gui")]
 fn prompt_blocked_profile_migration(reason: &str) -> bool {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -259,6 +377,8 @@ pub fn run() {
     // test processes never reach `run()`, so `Keychain::system()` refuses them.
     harness::claude_key::declare_key_owner();
     logging::init();
+    #[cfg(target_os = "linux")]
+    desktop::linux_graphics::log_startup_decision();
     // The app is one of the two processes that prune the log directory.
     #[cfg(not(test))]
     logging::start_log_pruner();
@@ -333,7 +453,7 @@ pub fn run() {
         desktop::handle_second_instance(app, &argv, &cwd);
     }));
     // Replaces Tauri's silent, unbounded reload of a crashed page.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let builder = builder.on_web_content_process_terminate(desktop::webcrash::on_terminated);
     builder
         .plugin(desktop::navigation_guard())
@@ -342,7 +462,11 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
         ))
-        .manage(crate::watcher::WatcherState::default())
+        .manage({
+            let watcher_state = crate::watcher::WatcherState::default();
+            crate::watcher::lifecycle::register(&watcher_state);
+            watcher_state
+        })
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(singleflight::IpcSingleFlight::default())
@@ -570,6 +694,14 @@ pub fn run() {
             {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
+            #[cfg(unix)]
+            if let Err(error) = supervisor::spawn_once(
+                "guard-links",
+                "command guard shim links",
+                install_guard_links,
+            ) {
+                log::warn!(target: "hooks", "command-guard shim links not installed: could not start: {error}");
+            }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
             workbench::agy_plugin::apply_from_settings();
             if !mods::is_safe_mode() {
@@ -643,6 +775,8 @@ pub fn run() {
                 }
                 if is_background && !skip_main_on_bg {
                     workbench::external_changes::note_main_window_on_screen(false);
+                    sysload::set_main_window_visible(false);
+                    sysload::set_main_window_focused(false);
                     #[cfg(target_os = "macos")]
                     {
                         let _ = app
@@ -672,6 +806,21 @@ pub fn run() {
             desktop::handle_menu_event(app, event.id().as_ref());
         })
         .on_window_event(|window, event| {
+            if window.label() == "main" {
+                match event {
+                    tauri::WindowEvent::Focused(focused) => {
+                        sysload::set_main_window_focused(*focused);
+                        if *focused {
+                            sysload::set_main_window_visible(true);
+                        }
+                    }
+                    tauri::WindowEvent::Destroyed => {
+                        sysload::set_main_window_visible(false);
+                        sysload::set_main_window_focused(false);
+                    }
+                    _ => {}
+                }
+            }
             desktop::handle_window_event(window, event);
         })
         // A reload replaces the page that acknowledged terminal output while
@@ -857,6 +1006,7 @@ pub fn run() {
             cmd_watch_repo,
             cmd_unwatch_repo,
             cmd_resolve_repo,
+            cmd_resolve_repos_batch,
             cmd_repository_trust,
             cmd_grant_repository_trust,
             cmd_revoke_repository_trust,
@@ -943,11 +1093,15 @@ pub fn run() {
             cmd_terminal_backend,
             cmd_terminal_context,
             cmd_terminal_listening_ports,
+            cmd_terminal_listening_ports_batch,
             cmd_terminal_local_hostnames,
             cmd_terminal_sessions,
             cmd_terminal_transcript,
             cmd_terminal_attach,
             cmd_terminal_detach,
+            cmd_terminal_save_snapshot,
+            cmd_terminal_load_snapshot,
+            cmd_terminal_delete_snapshot,
             cmd_terminal_run,
             cmd_terminal_console_context,
             cmd_terminal_policy_preview,
@@ -1044,6 +1198,7 @@ pub fn run() {
             cmd_mcp_info,
             cmd_agent_connect_plan,
             cmd_agent_connect_apply,
+            cmd_agent_connect_resolve_conflict,
             cmd_external_tools_status,
             cmd_external_tool_install,
             cmd_external_tool_install_cancel,
@@ -1071,6 +1226,7 @@ pub fn run() {
             cmd_host_load_park,
             cmd_host_load_terminate_orphan,
             cmd_host_load_admit_anyway,
+            cmd_host_load_cancel_queued_launch,
             cmd_host_load_settings,
             cmd_host_load_settings_save,
             cmd_attempt_review,
@@ -1171,4 +1327,72 @@ pub fn run() {
             }
             desktop::handle_run_event(app, &event);
         });
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod pulse_gate_tests {
+    use super::*;
+
+    fn sample_pulse(
+        admit: bool,
+        notice: bool,
+        pressure: sysload::PressureInput,
+    ) -> sysload::HostLoadPulse {
+        sysload::HostLoadPulse {
+            state: sysload::SensorState::Fresh,
+            pressure,
+            level: Some(sysload::Level::Normal),
+            age_ms: Some(100),
+            enabled: true,
+            compressor_thrash: false,
+            role: sysload::Role::Writer,
+            governor: sysload::GovernorPulse {
+                admit,
+                shed_background: !admit,
+                shed_reactive: false,
+                binding: (!admit).then_some(sysload::Binding::MemoryPressure),
+                refusing_for_s: (!admit).then_some(60),
+                notice,
+                overridden: false,
+                largest_foreign: None,
+            },
+            snapshot_seq: Some(1),
+            power: None,
+            thermal: None,
+            load_per_core: Some(0.5),
+            cpu_pct: Some(10.0),
+            gpu_pct: None,
+            mem_used_bytes: None,
+            mem_total_bytes: None,
+            swap_used_bytes: None,
+            thermal_temp_c: None,
+            disk_free_bytes: None,
+            disk_total_bytes: None,
+            disk_write_rate: None,
+            disk_fill_rate: None,
+        }
+    }
+
+    #[test]
+    fn should_emit_host_load_pulse_gates_calm_hidden_ticks_but_allows_notice_and_verdict_changes() {
+        let mut last = None;
+        let calm = sample_pulse(true, false, sysload::PressureInput::Normal);
+
+        // Visible: always emits even when identical.
+        assert!(should_emit_host_load_pulse(false, &mut last, &calm));
+        assert!(should_emit_host_load_pulse(false, &mut last, &calm));
+
+        // Hidden/hibernated with unchanged calm verdict: suppressed.
+        assert!(!should_emit_host_load_pulse(true, &mut last, &calm));
+
+        // Hidden/hibernated with verdict change: emitted once, then suppressed while unchanged.
+        let refusing = sample_pulse(false, false, sysload::PressureInput::Critical);
+        assert!(should_emit_host_load_pulse(true, &mut last, &refusing));
+        assert!(!should_emit_host_load_pulse(true, &mut last, &refusing));
+
+        // Hidden/hibernated with refusal notice: always emitted.
+        let notice = sample_pulse(false, true, sysload::PressureInput::Critical);
+        assert!(should_emit_host_load_pulse(true, &mut last, &notice));
+        assert!(should_emit_host_load_pulse(true, &mut last, &notice));
+    }
 }

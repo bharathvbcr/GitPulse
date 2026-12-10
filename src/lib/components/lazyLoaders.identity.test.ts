@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   loadBlastRadiusPanel,
+  loadGettingStartedChecklist,
   loadHostLoadSegment,
   loadInterruptedAgentsNotice,
   loadLanguageSegment,
@@ -30,6 +31,7 @@ const CASES = [
   ["LanguageSegment", loadLanguageSegment, () => import("./LanguageSegment.svelte")],
   ["SlotHost", loadSlotHost, () => import("./mods/SlotHost.svelte")],
   ["WorkspacePresetPicker", loadWorkspacePresetPicker, () => import("./onboarding/WorkspacePresetPicker.svelte")],
+  ["GettingStartedChecklist", loadGettingStartedChecklist, () => import("./onboarding/GettingStartedChecklist.svelte")],
 ] as const;
 
 describe("deferred component loaders", () => {

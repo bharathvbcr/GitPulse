@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   adjacentPane,
   clampSplitRatio,
+  computeConstrainedSplitLayout,
   computeSplitLayout,
   equalizeSplits,
   hasPane,
@@ -47,22 +48,95 @@ describe("minimumSplitHeight", () => {
     expect(minimumSplitHeight(nested, "p1")).toBe(2 * min);
   });
 
-  it("honours an uneven ratio, so the smaller side still gets its minimum", () => {
-    const uneven = splitPane(null, "p1", "p2", "col", "after", 0.25);
-    const total = minimumSplitHeight(uneven, "p1");
-    const boxes = computeSplitLayout(uneven, "p1").panes;
-    for (const id of ["p1", "p2"]) expect(boxes[id].height * total).toBeGreaterThanOrEqual(min - 1e-9);
-    expect(total).toBeCloseTo(min / 0.25);
+  it("stays additive for uneven vertical ratios across the full [SPLIT_RATIO_MIN, SPLIT_RATIO_MAX] range", () => {
+    for (const ratio of [SPLIT_RATIO_MIN, 0.25, 0.4, 0.5, 0.6, 0.75, SPLIT_RATIO_MAX]) {
+      const uneven = splitPane(null, "p1", "p2", "col", "after", ratio);
+      expect(minimumSplitHeight(uneven, "p1")).toBe(2 * min);
+    }
   });
 
-  it("gives every pane of a full grid at least its minimum at the returned height", () => {
+  it("sums stacked minimums without ratio inflation for nested mixed grids", () => {
     let root = splitPane(null, "p1", "p2", "col", "after", 0.3);
     root = splitPane(root, "p2", "p3", "col", "after", 0.6);
     root = splitPane(root, "p1", "p4", "row", "after", 0.5);
-    const total = minimumSplitHeight(root, "p1");
-    for (const box of Object.values(computeSplitLayout(root, "p1").panes)) {
-      expect(box.height * total).toBeGreaterThanOrEqual(min - 1e-9);
+    expect(minimumSplitHeight(root, "p1")).toBe(3 * min);
+  });
+});
+
+describe("computeConstrainedSplitLayout", () => {
+  const min = MIN_PANE_HEIGHT_PX;
+
+  it("keeps two stacked panes at 200px each on a 400px canvas in a 280px dock regardless of ratio", () => {
+    for (const ratio of [SPLIT_RATIO_MIN, 0.25, 0.5, 0.75, SPLIT_RATIO_MAX]) {
+      const root = splitPane(null, "p1", "p2", "col", "after", ratio);
+      const layout = computeConstrainedSplitLayout(root, "p1", null, 280);
+      expect(layout.canvasHeight).toBe(2 * min);
+      expect(layout.panes.p1.height * layout.canvasHeight).toBeCloseTo(min);
+      expect(layout.panes.p2.height * layout.canvasHeight).toBeCloseTo(min);
+      expect(layout.panes.p1.top).toBeCloseTo(0);
+      expect(layout.panes.p2.top).toBeCloseTo(0.5);
+      expect(layout.sashes).toHaveLength(1);
+      expect(layout.sashes[0].box.top).toBeCloseTo(0.5);
+      expect(layout.sashes[0].ratio).toBeCloseTo(0.5);
     }
+  });
+
+  it("clamps uneven splits when shrinking an 800px dock to 280px and restores the ratio when expanded", () => {
+    const root = splitPane(null, "p1", "p2", "col", "after", 0.25);
+
+    const tall = computeConstrainedSplitLayout(root, "p1", null, 800);
+    expect(tall.canvasHeight).toBe(800);
+    expect(tall.panes.p1.height * tall.canvasHeight).toBeCloseTo(200);
+    expect(tall.panes.p2.height * tall.canvasHeight).toBeCloseTo(600);
+    expect(tall.sashes[0].box.top).toBeCloseTo(0.25);
+    expect(tall.sashes[0].ratio).toBeCloseTo(0.25);
+
+    const medium = computeConstrainedSplitLayout(root, "p1", null, 600);
+    expect(medium.canvasHeight).toBe(600);
+    expect(medium.panes.p1.height * medium.canvasHeight).toBeCloseTo(200);
+    expect(medium.panes.p2.height * medium.canvasHeight).toBeCloseTo(400);
+    expect(medium.sashes[0].box.top).toBeCloseTo(200 / 600);
+    expect(medium.sashes[0].ratio).toBeCloseTo(200 / 600);
+
+    const compact = computeConstrainedSplitLayout(root, "p1", null, 280);
+    expect(compact.canvasHeight).toBe(400);
+    expect(compact.panes.p1.height * compact.canvasHeight).toBeCloseTo(200);
+    expect(compact.panes.p2.height * compact.canvasHeight).toBeCloseTo(200);
+
+    // Expanding back to 800px restores the untouched stored ratio.
+    const expandedAgain = computeConstrainedSplitLayout(root, "p1", null, 800);
+    expect(expandedAgain.panes.p1.height).toBeCloseTo(0.25);
+    expect(expandedAgain.panes.p2.height).toBeCloseTo(0.75);
+  });
+
+  it("guarantees every pane receives at least MIN_PANE_HEIGHT_PX across nested splits and viewports", () => {
+    let root = splitPane(null, "p1", "p2", "col", "after", 0.15);
+    root = splitPane(root, "p2", "p3", "col", "after", 0.85);
+    root = splitPane(root, "p1", "p4", "row", "after", 0.4);
+    root = splitPane(root, "p3", "p5", "row", "after", 0.6);
+
+    for (const viewportHeight of [0, 200, 280, 500, 600, 750, 1200]) {
+      const layout = computeConstrainedSplitLayout(root, "p1", null, viewportHeight);
+      expect(layout.canvasHeight).toBe(Math.max(viewportHeight, 3 * min));
+      for (const box of Object.values(layout.panes)) {
+        expect(box.height * layout.canvasHeight).toBeGreaterThanOrEqual(min - 1e-9);
+      }
+      // Total normalized area of all leaf boxes equals 1.
+      const totalArea = Object.values(layout.panes).reduce((sum, box) => sum + box.width * box.height, 0);
+      expect(totalArea).toBeCloseTo(1, 6);
+    }
+  });
+
+  it("handles zoomed pane and single leaf cleanly", () => {
+    const root = splitPane(null, "p1", "p2", "col", "after", 0.25);
+    const zoomed = computeConstrainedSplitLayout(root, "p1", "p2", 280);
+    expect(zoomed.canvasHeight).toBe(280);
+    expect(zoomed.sashes).toHaveLength(0);
+    expect(zoomed.panes).toEqual({ p2: { left: 0, top: 0, width: 1, height: 1 } });
+
+    const single = computeConstrainedSplitLayout(null, "p1", null, 150);
+    expect(single.canvasHeight).toBe(min);
+    expect(single.panes).toEqual({ p1: { left: 0, top: 0, width: 1, height: 1 } });
   });
 });
 

@@ -42,6 +42,8 @@
     activeRowIndex,
     buildRailRows,
     filterNote,
+    flattenPreparedRailTree,
+    prepareRailTree,
     type RailMode,
     type RailRow,
   } from "../diff/railRows";
@@ -50,9 +52,12 @@
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
   import { hostPlatform } from "../stores/platformStore";
+  import { densityStore } from "../stores/densityStore";
+  import { rowHeight } from "../ui/density";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
   import EmptyState from "./EmptyState.svelte";
+  import ListRowButton from "./ListRowButton.svelte";
   import VirtualList from "./VirtualList.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import PaneResizeMenu from "./PaneResizeMenu.svelte";
@@ -109,8 +114,8 @@
     commentCounts?: ReadonlyMap<string, number> | null;
   } = $props();
 
-  /** Row height for the windowed file list; must match the row's own height. */
-  const ROW_HEIGHT = 22;
+  /** Row height for the windowed file list; kept in sync with ListRowButton. */
+  const railRowHeight = $derived(rowHeight("diffFileRail", $densityStore));
   /**
    * Below this the list fits on screen and windowing only costs a wrapper.
    * Above it, every row is a DOM node and a tab stop.
@@ -147,13 +152,19 @@
       ? rail.entries.filter((entry) => !viewedPaths.has(entry.path))
       : rail.entries,
   );
+  // Keep tree construction independent of `collapsed` so toggling a folder
+  // only re-flattens rows without rebuilding the tree.
+  const preparedTree = $derived(
+    mode === "tree" ? prepareRailTree(visibleEntries, query) : null,
+  );
   const result = $derived(
-    buildRailRows({
-      entries: visibleEntries,
-      mode,
-      query,
-      isCollapsed: (dir) => collapsed.has(dir),
-    }),
+    preparedTree
+      ? flattenPreparedRailTree(preparedTree, (dir) => collapsed.has(dir))
+      : buildRailRows({
+          entries: visibleEntries,
+          mode,
+          query,
+        }),
   );
   const rows = $derived(result.rows);
   const activeIndex = $derived(
@@ -176,7 +187,7 @@
     if (index < 0 || index === lastFollowed) return;
     lastFollowed = index;
     if (!virtualize) return;
-    listScroll = Math.max(0, index * ROW_HEIGHT - ROW_HEIGHT * 4);
+    listScroll = Math.max(0, index * railRowHeight - railRowHeight * 4);
   });
 
   function toggleDir(path: string): void {
@@ -485,12 +496,12 @@
 
   {#snippet railRow(row: RailRow | undefined, index: number)}
     {#if row?.kind === "dir"}
-      <button
-        type="button"
-        class="flex w-full items-center gap-1 py-0.5 pr-2 text-left text-meta text-textMuted hover:bg-surfaceHover"
-        style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
-        aria-expanded={!collapsed.has(row.path)}
+      <ListRowButton
+        height={railRowHeight}
+        indentPx={8 + row.depth * 10}
+        expanded={!collapsed.has(row.path)}
         title={row.path}
+        class="min-h-6 gap-1! text-meta text-textMuted"
         onclick={() => toggleDir(row.path)}
       >
         {#if collapsed.has(row.path)}
@@ -500,22 +511,21 @@
         {/if}
         <span class="min-w-0 flex-1 truncate font-medium">{row.name}</span>
         <span class="shrink-0 font-mono text-micro opacity-70">{row.fileCount}</span>
-      </button>
+      </ListRowButton>
     {:else if row?.kind === "file"}
       {@const active = isActiveRow(row, index)}
       {@const churn = churnLabel(row.entry)}
       {@const marker = previewMarkers?.get(row.entry.path) ?? null}
       {@const isViewed = viewedPaths?.has(row.entry.path) ?? false}
       {@const commentCount = commentCounts?.get(row.entry.path) ?? 0}
-      <button
-        type="button"
-        class="flex w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
+      <ListRowButton
+        height={railRowHeight}
+        indentPx={8 + row.depth * 10}
+        {active}
+        title={marker ? `${row.title} — ${marker.title}` : row.title}
+        class="min-h-6 gap-1.5! text-meta {active
           ? 'gp-surface-tint text-accent'
           : isViewed ? 'text-faint' : 'text-textMuted'}"
-        style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
-        aria-current={active ? "true" : undefined}
-        data-selected={active ? "true" : undefined}
-        title={marker ? `${row.title} — ${marker.title}` : row.title}
         onclick={() => onOpen(row.entry)}
       >
         <span class="w-3 shrink-0 font-mono text-micro {statusTone(row.entry.statusCode)}">
@@ -564,7 +574,7 @@
         {#if churn}
           <span class="shrink-0 font-mono text-micro tabular-nums {active ? 'text-textPrimary' : 'text-textMuted'}">{churn}</span>
         {/if}
-      </button>
+      </ListRowButton>
     {/if}
   {/snippet}
 
@@ -575,11 +585,11 @@
   {:else if virtualize}
     <VirtualList
       items={rows}
-      rowHeight={ROW_HEIGHT}
+      rowHeight={railRowHeight}
       overscan={12}
       bind:scrollTop={listScroll}
       scrollCue
-      class="min-h-0 flex-1 py-1"
+      class="min-h-0 flex-1 px-1.5 py-1"
     >
       {#snippet row(item, index)}
         {@render railRow(item, index)}
@@ -587,7 +597,7 @@
     </VirtualList>
   {:else}
     <div class="relative min-h-0 flex-1">
-    <ul bind:this={fileListEl} class="min-h-0 h-full overflow-y-auto gp-scroll py-1">
+    <ul bind:this={fileListEl} class="min-h-0 h-full overflow-y-auto gp-scroll px-1.5 py-1 flex flex-col gap-0.5">
       {#each rows as row, index (row.key)}
         <li>{@render railRow(row, index)}</li>
       {/each}

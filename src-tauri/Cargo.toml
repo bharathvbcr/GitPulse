@@ -248,17 +248,22 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 libc = "0.2"
 
-# Windows' counterpart of the two Unix guarantees in `src/procguard`: a console
+# Windows' counterpart of the two Unix guarantees in `src/procguard` and the
+# native ConPTY terminal launcher (`src/terminal/win_conpty.rs`): a console
 # control handler (the console events this process can be delivered run the
-# same sweep SIGTERM does) and one kill-on-close Job Object per owned child
-# (its tree dies with a crashed or force-killed owner; no Waylode process is
-# itself put in a job). Already resolved in Cargo.lock at 0.61.2 (the version
-# most of the graph, including rusqlite, uses), so this adds a direct edge and
-# some feature flags, not a crate. Features are only what procguard calls:
-# Console (the handler, `GetConsoleProcessList`), JobObjects, Threading
-# (`ResumeThread`, the creation flags, and `IO_COUNTERS` inside
-# `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`), Foundation (`CloseHandle`), Security
-# (`CreateJobObjectW` takes `SECURITY_ATTRIBUTES`) and LibraryLoader
+# same sweep SIGTERM does), one kill-on-close Job Object per owned child and
+# per Windows PTY session (its tree dies with a crashed or force-killed owner;
+# no Waylode process is itself put in a job), and direct ConPTY pseudoconsole
+# launch with `CREATE_SUSPENDED`. Already resolved in Cargo.lock at 0.61.2 (the
+# version most of the graph, including rusqlite, uses), so this adds a direct
+# edge and minimal feature flags, not a crate. Features are only what procguard
+# and ConPTY call: Console (the handler, `GetConsoleProcessList`,
+# `CreatePseudoConsole`, `ResizePseudoConsole`, `ClosePseudoConsole`),
+# JobObjects, Pipes (`CreatePipe`), Threading (`ResumeThread`,
+# `CreateProcessW`, `InitializeProcThreadAttributeList`, the creation flags,
+# and `IO_COUNTERS` inside `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`), Foundation
+# (`CloseHandle`, `WAIT_OBJECT_0`), Security (`CreateJobObjectW` and
+# `CreatePipe` take `SECURITY_ATTRIBUTES`), and LibraryLoader
 # (`GetModuleHandleW`: whether user32 or gdi32 is loaded decides which console
 # events arrive).
 windows-sys = { version = "0.61.2", features = [
@@ -267,6 +272,7 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_Console",
   "Win32_System_JobObjects",
   "Win32_System_LibraryLoader",
+  "Win32_System_Pipes",
   "Win32_System_Threading",
 ] }
 

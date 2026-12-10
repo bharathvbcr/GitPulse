@@ -3472,15 +3472,21 @@ So the saving is CPU (one gix status walk per quiet worktree per app-served ask)
 
 **Not measured:** the skip rate and the CPU saved in the running app (needs an installed build: read `[scan-skip]` from the spawn-gate line); fseventsd CPU with the extra streams; a fixture with exclusions in force (where index writes re-check narrowing and do spawn). The post-gix `benches/git_inprocess_reads.rs` profile run was not repeated.
 
-## 2026-11-30: terminal output delivery, `Channel` eval versus fetch (J2): unmeasured
+## 2026-11-30 (updated 2026-12-09): terminal output delivery, `Channel` eval versus fetch (J2)
 
-**Nothing is measured for J2.** An earlier version of this section recorded 5.8 us and 29.7 us per frame from a JavaScriptCore micro-benchmark. That script is not in the repository, its history, or the lane scratch directory (`jsc_bench.js` and `jsc_full.js` there are an unrelated loopback-URL and output-hook benchmark, and neither builds a `Uint8Array` literal or calls `eval`), so the figures could not be reproduced and are struck. Nothing below stands on them.
+- **Runtime threshold wired:** `MAX_RAW_DIRECT_EXECUTE_THRESHOLD` in `src-tauri/framework/tauri/src/ipc/channel.rs` (lines 38, 302, 421) is now an `AtomicUsize` initialized to `DEFAULT_RAW_DIRECT_EXECUTE_THRESHOLD` (`1024` bytes), exposed via `tauri::ipc::raw_direct_execute_threshold` / `set_raw_direct_execute_threshold` and `terminal::sink::OutputSink::channel_with_eval_threshold` so tests and live benchmarks can toggle `eval` versus `fetch` without recompiling.
+- **Committed benchmark harness:** `scripts/j2-channel-bench.mjs` + `scripts/j2-channel-bench.swift` (with unit tests in `scripts/j2-channel-bench.test.ts`) measure `eval` (`new Uint8Array([...]).buffer`) versus loopback `fetch` (`arrayBuffer()`) across 64 B, 256 B, 512 B, 1,024 B, and 4,096 B frames at interactive (60 fps) and burst (500 fps) rates using ABBA interleaving.
+- **Harness verification run (Linux / Chrome CDP — not macOS WKWebView):** `docs/perf-data/j2-channel-bench-2026-12-09-linux-chrome.txt` (`node scripts/j2-channel-bench.mjs --engine chrome --frames 30 --sets 2`, Linux 6.18.65 x64, Intel Xeon 2.30 GHz, loadavg 2.71, n = 60 frames per arm per size):
 
-- **What the code does** (verified by reading `src-tauri/framework/tauri/src/ipc/channel.rs`, the local port of `tauri` 2.12.1, the version in `src-tauri/Cargo.lock`): a raw frame under `MAX_RAW_DIRECT_EXECUTE_THRESHOLD` (1024 bytes, line 38) is turned into a JSON number array by `serde_json::to_string` and delivered with `webview.eval(...)` (line 302 to 304, `JavaScriptChannelId::channel_on`; the same raw branch repeats at lines 421 to 427 in `Channel::from_callback_fn`). Larger frames go through the fetch path.
-- **Only external support:** upstream's comment at line 37 of the same file, that a 1024-byte payload runs roughly 30% faster through `eval` than through fetch on macOS. A comment in someone else's source, not our measurement, and no host, frame rate or method is given.
-- **Not measured, by anyone here:** the cost per frame of the `eval` path in WKWebView (including `evaluateJavaScript` dispatch across processes, the likely dominant cost); the fetch alternative end to end; either path at a stated frame rate in the live app.
+| size (B) | interactive eval p50 (us) | interactive fetch p50 (us) | burst eval p50 (us) | burst fetch p50 (us) | faster (Chrome CDP) |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 1581.8 | 3741.5 | 780.0 | 2479.5 | eval |
+| 256 | 1464.6 | 3660.1 | 899.4 | 2466.1 | eval |
+| 512 | 1514.7 | 3713.3 | 835.5 | 2484.1 | eval |
+| 1024 | 1545.2 | 3828.0 | 864.0 | 2557.9 | eval |
+| 4096 | 1997.2 | 3781.7 | 1275.7 | 2540.8 | eval |
 
-To decide: measure `eval` against fetch end to end in the live app, at a stated frame rate, with the script committed under `scripts/` and its output under `docs/perf-data/`.
+- **Not yet measured on macOS WKWebView:** This Linux sandbox cannot execute `WKWebView` / `xcrun swift`, so live macOS WKWebView numbers are still pending a macOS run of `node scripts/j2-channel-bench.mjs --engine wkwebview --out docs/perf-data/j2-channel-bench-macos-wkwebview.txt`. Until that macOS WKWebView run establishes a different crossover, `DEFAULT_RAW_DIRECT_EXECUTE_THRESHOLD` stays at `1024` bytes.
 
 ## 2026-11-30: terminal output acknowledgement cost, answered versus one-way (J1): re-measured
 
@@ -3504,3 +3510,40 @@ The first figures (10.5 us CPU per answered ack, 3.8 us one-way, p50 9.7 us) cam
 Reading it: the answered arm is steady except for set 0, the first after the null sets (15.5 and 25.6 us per block); the other four sets are 11.9 to 13.4 us. The one-way blocks are bimodal in time, not in arm order: the ten values sorted are 4.44 to 5.27 us for sets 0 to 2 and 6.15 to 7.08 us for sets 3 and 4, and the one-way null gap (3.0% to 3.4%) is larger than the answered one, so read one-way as "4.4 to 7.1 us, about half the answered cost", not a point value; its wall time is 1 to 2 us because the call returns before the host has finished. Per-block summaries (n = 10 each) are in the data file.
 
 What it supports (inferred products, not measured at those rates): 12.8 us answered at about 60 acks/s is 0.077% of a core. The 2026-10-28 flood (58 to 60 MiB/s) implies about 540 acks/s by the coalescer's bound: 0.69% of a core at the median, **1.45x under the 1% that would justify a wire change, and 1.1% at the slowest set (20.5 us), over it**; that flood rate comes from a Chrome benchmark (60.4 to 58.5 MiB/s), not WKWebView. The conclusion for frame-paced output is unchanged: the wire stays answered. For the flood the margin is thinner than the first run suggested (1.45x, not 1.7x) and one set crossed the line, so that case is undecided, not passed. **Not measured:** the Tauri invoke, the tokio await and the `control_async` pool hop; a WKWebView delivery rate; repeated process runs (the 5 sets share one process and one session, so this is n = 1 process run); a quiet host.
+
+## 2026-12-10: post-`gix` repository pool and in-process ref reads (`git_inprocess_reads`)
+
+Closes the open measurement gap from 2026-11-29 above ("The post-gix `benches/git_inprocess_reads.rs` profile run was not repeated") after introducing the bounded, trust-gated `gix::ThreadSafeRepository` pool (`engine::gix_pool`), switching `engine::gix_status` to borrow pooled handles, and migrating `symbolic-ref`, simple `rev-parse`, non-measured `for-each-ref`, `remote`, and `worktree list --porcelain -z` reads in-process via `engine::gix_refs` with `git_cli` fallback.
+
+**Method.** Same fixture and refresh loop as 2026-11-06: `cargo bench --manifest-path src-tauri/Cargo.toml --bench git_inprocess_reads` (600 files, 61 commits, 18 worktrees, 120 branches, 30 tags; 12 counted refreshes after warm-up in idle and active scenarios; `GIT_TRACE2_EVENT` counts every git child). Built with `CARGO_PROFILE_BENCH_CODEGEN_UNITS=16 CARGO_PROFILE_BENCH_LTO=off` on a 4-CPU Linux host (load avg 2.8 on 4 CPUs, 0.7x). Counts are exact; wall times are for ranking on this host.
+
+### Idle (115 processes, 9.6 per refresh, 1,200.8 ms git wall over 12 refreshes; down from 715 / 59.6 per refresh)
+
+| rank | by count | n | total wall | each |
+| --- | --- | --- | --- | --- |
+| 1 | `diff --no-ext-diff --no-textconv --shortstat` | 68 | 985.3 ms | 14.49 ms |
+| 2 | `config --list -z` | 29 | 35.2 ms | 1.22 ms |
+| 3 | `for-each-ref --format=%(HEAD)...` (with `%(ahead-behind:...)`) | 5 | 89.7 ms | 17.95 ms |
+| 4 | `tag -l --sort=-creatordate ...` (with `%(ahead-behind:...)`) | 5 | 40.6 ms | 8.12 ms |
+| 5 | `for-each-ref --format=%(refname)%00%(ahead-behind:...)` | 4 | 18.6 ms | 4.65 ms |
+
+Ref/HEAD/graph-read shapes (`symbolic-ref`, `rev-parse`, `for-each-ref`, `merge-base`, `rev-list`, `show-ref`, `remote`): **9 processes (7.8% of count, 108.3 ms / 9.0% of wall)**. `status`, `worktree`, `symbolic-ref`, `remote`, `rev-parse`, and non-measured `for-each-ref` are all **0**.
+
+### Active (205 processes, 17.1 per refresh, 1,913.3 ms git wall over 12 refreshes; down from 1,073 / 89.4 per refresh)
+
+| rank | by count | n | total wall | each |
+| --- | --- | --- | --- | --- |
+| 1 | `diff --no-ext-diff --no-textconv --shortstat` | 85 | 1,173.2 ms | 13.80 ms |
+| 2 | `config --list -z` | 36 | 42.6 ms | 1.18 ms |
+| 3 | `for-each-ref --format=%(HEAD)...` (with `%(ahead-behind:...)`) | 12 | 217.9 ms | 18.16 ms |
+| 4 | `log --no-ext-diff ... -n200 --skip=0 --topo-order ... --all` | 12 | 101.9 ms | 8.49 ms |
+| 5 | `merge-base --is-ancestor` | 12 | 43.2 ms | 3.60 ms |
+
+By total wall time, ranks 4 and 5 are `tag -l --sort=-creatordate ...` (12 x 92.6 ms) and `rev-list --left-right --count` (12 x 50.2 ms).
+
+### Comparison against 2026-11-06 active baseline
+
+- **Total active processes:** 1,073 -> **205** (-80.9%); git wall time 35.0 s -> **1.9 s**.
+- **Active ref/HEAD/graph-read shapes (`REF_READS`):** 349 -> **60** (-82.8%), and the 60 remaining spawns are commit-graph walks explicitly kept on `git_cli` (`%(ahead-behind:...)`, `merge-base --is-ancestor`, `rev-list --left-right --count`).
+- **Migrated shapes in active refreshes:** `status` (456 -> **0**), `symbolic-ref --quiet` (132 -> **0**), non-measured `for-each-ref` (73 -> **0**), `remote` (60 -> **0**), `worktree --porcelain -z` (36 -> **0**), and `rev-parse` (**0**).
+

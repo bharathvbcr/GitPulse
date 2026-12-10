@@ -138,10 +138,20 @@ impl Beacon {
 /// they hide it.
 static BEACON: Beacon = Beacon::new(true);
 
+/// Returns whether the main window is currently on screen according to the
+/// last window visibility event (or periodic verification).
+pub(crate) fn is_main_window_on_screen() -> bool {
+    BEACON.on_screen()
+}
+
 /// Records that the main window was shown, focused or hidden, and wakes the
-/// loop if it is waiting out a hidden window.
+/// loop if it is waiting out a hidden window. Also wakes the notification
+/// worker when the main window returns on screen.
 pub(crate) fn note_main_window_on_screen(on_screen: bool) {
     BEACON.set_on_screen(on_screen);
+    if on_screen {
+        super::notifications::wake_installed();
+    }
 }
 
 /// Wakes the loop so it sees that the host closed.

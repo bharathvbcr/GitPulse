@@ -278,6 +278,16 @@ describe("TerminalSession PTY contracts", () => {
     expect(flushed, "while the lifecycle can still report a failure").toBeLessThan(
       source.indexOf("lifecycle?.dispose()", cleanupIdx),
     );
+    expect(source.indexOf("acks.drop();", flushed)).toBeGreaterThan(flushed);
+  });
+
+  it("reports exhausted ack errors via non-fatal lifecycle.warn and drops retries on exit", () => {
+    const ackIdx = source.indexOf("const acks = createAckCoalescer(");
+    expect(ackIdx).toBeGreaterThan(-1);
+    const ackBlock = source.slice(ackIdx, source.indexOf("const CAN =", ackIdx));
+    expect(ackBlock).toContain("lifecycle.warn(");
+    expect(ackBlock).not.toContain("lifecycle.fail(");
+    expect(source).toContain("acks.drop(event.id);");
   });
   // Backspace, held Backspace, an ordinary letter, the helper textarea's
   // writing-tool refusal and the keyCode 229 resend are rendered in
@@ -537,9 +547,9 @@ describe("TerminalSession bypass prompt and status announcements", () => {
   });
 
   it("keeps each effect's comment on the effect it describes", () => {
-    // The refit comment sits directly on the effect that reveals the tab.
+    // Tab activation reveals are owned by TerminalPanel; TerminalSession's active effect clears hover state on deactivation.
     expect(source).toMatch(
-      /terminal must not paint a stale grid in between\.\n   \*\/\n  \$effect\(\(\) => \{\n    if \(active\) reveal\(\);/,
+      /stale hover link left over from before the switch\.\n   \*\/\n  \$effect\(\(\) => \{\n    if \(!active\) \{/,
     );
   });
 
@@ -598,18 +608,18 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain("commandDecorations.clear()");
   });
 
-  it("polls cmd_terminal_listening_ports via createAdaptiveTimer only while onscreen with no devServerUrl yet", () => {
-    expect(source).toContain("createAdaptiveTimer(");
+  it("polls listening ports via sharedPortRadarCoordinator only while onscreen with no devServerUrl yet", () => {
+    expect(source).toContain("sharedPortRadarCoordinator.register(");
     expect(source).toContain('invoke<number[]>("cmd_terminal_listening_ports"');
     expect(source).toContain("if (Array.isArray(ports)) devServerUrl = devServer.answer(ports);");
   });
 
   it("shows the Preview chip only for a port the session listens on, and takes it down when the server stops", () => {
-    // A URL in the output is a hint; it never sets the chip by itself.
-    expect(source).toMatch(/if \(readyUrl\) \{\s*devServer\.hint\(readyUrl\);\s*askDevServerRadar\(\);/);
+    // A URL in the output is a hint; it never sets the chip by itself, and only loopback URLs open the radar hint window.
+    expect(source).toMatch(/if \(readyUrl\) \{\s*portGate\.hint\(Date\.now\(\)\);\s*devServer\.hint\(readyUrl\);\s*askDevServerRadar\(\);/);
     expect(source).not.toContain("devServerUrl = readyUrl");
-    // A shown chip is asked about again on its own cadence and when a command finishes.
-    expect(source).toContain("createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS)");
+    // A shown chip is asked about again on its own cadence via the shared coordinator and when a command finishes.
+    expect(source).toContain("nextRecheckAt = Date.now() + DEV_SERVER_RECHECK_MS;");
     expect(source).toContain("devServerUrl = devServer.answer(ports, options);");
     expect(source).toContain("if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen");
     // Replayed history names no server running now.

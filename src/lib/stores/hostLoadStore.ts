@@ -434,6 +434,28 @@ export interface ResourceProfile {
 
 /** The error code a refused agent launch carries (`sysload::REFUSAL_CODE`). */
 export const HOST_PRESSURE_REFUSAL = "host_pressure";
+/** The error code a cancelled queued launch carries (`sysload::CANCELLED_CODE`). */
+export const LAUNCH_QUEUE_CANCELLED = "launch_cancelled";
+
+/** `sysload::LaunchPriority`: interactive task handoffs before orchestrated subagent spawns. */
+export type LaunchPriority = "interactive" | "orchestrated";
+
+/** `sysload::QueuedLaunch`: one launch waiting in the Host-Load Governor's admission queue. */
+export interface QueuedLaunch {
+  ticket_id: string;
+  position: number;
+  priority: LaunchPriority;
+  site: string;
+  repo_path: string;
+  label: string;
+  task_id?: string | null;
+  run_id?: string | null;
+  binding: Binding | null;
+  reason: string;
+  message: string;
+  enqueued_wall_ms: number;
+  waited_s: number;
+}
 
 /** `sysload::TraceRecord`: one sample of the pre-crash ring; null is unreadable, never zero. */
 export interface TraceRecord {
@@ -507,6 +529,8 @@ export interface HostLoadStatus {
   problems: string[];
   /** The tail of the previous boot's trace; null when there is none. */
   previous_boot: PreviousBoot | null;
+  /** Agent launches waiting in the Host-Load Governor's in-process admission queue. */
+  launch_queue?: QueuedLaunch[];
 }
 
 export interface HostLoadPulse {
@@ -538,6 +562,8 @@ export interface HostLoadPulse {
   disk_write_rate?: number | null;
   disk_fill_rate?: number | null;
   snapshot_seq?: number;
+  /** Agent launches waiting in the Host-Load Governor's in-process admission queue. */
+  launch_queue?: QueuedLaunch[];
 }
 
 /** Mirrors `sysload::room_of`: each reading only when it was read. */
@@ -813,6 +839,9 @@ export function pulseOf(status: HostLoadStatus): HostLoadPulse {
     ...(status.snapshot && typeof status.snapshot.seq === "number"
       ? { snapshot_seq: status.snapshot.seq }
       : {}),
+    ...(status.launch_queue && status.launch_queue.length > 0
+      ? { launch_queue: status.launch_queue }
+      : {}),
   };
 }
 
@@ -897,6 +926,14 @@ function announceRefusal(pulse: HostLoadPulse): void {
  * promise kept as "already listening" would leave the bar without pulses for
  * the rest of the run while looking attached.
  */
+let visibilityListenerAttached = false;
+
+function handleVisibilityChange(): void {
+  if (typeof document !== "undefined" && document.visibilityState === "visible") {
+    void refreshHostLoad().catch(() => undefined);
+  }
+}
+
 export function startHostLoad(): void {
   if (listening || !isTauri()) return;
   const attempt: Promise<UnlistenFn | null> = listen<HostLoadPulse>(HOST_LOAD_PULSE_EVENT, (event) => {
@@ -911,6 +948,10 @@ export function startHostLoad(): void {
     return null;
   });
   listening = attempt;
+  if (typeof document !== "undefined" && !visibilityListenerAttached) {
+    visibilityListenerAttached = true;
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+  }
   profileRetryNotBefore = Date.now() + PROFILE_RETRY_BASE_MS;
   void refreshHostLoad().catch(() => undefined);
 }
@@ -1001,6 +1042,18 @@ export async function admitAnyway(): Promise<string> {
   return message;
 }
 
+/**
+ * Cancels a queued agent launch ticket in the Host-Load Governor before any
+ * worktree or PTY is created. Returns `true` if the ticket was removed.
+ */
+export async function cancelQueuedLaunch(ticketId: string): Promise<boolean> {
+  const cancelled = await invoke<boolean>("cmd_host_load_cancel_queued_launch", {
+    ticketId,
+  });
+  refreshAfterChange();
+  return cancelled;
+}
+
 /** `sysload::lease::Record`: what a slot or a ticket says about its build. */
 /** `sysload::lease::Priority`: terminals first, then task runs, then sessions only observed. */
 export type Priority = "terminal" | "run" | "observed";
@@ -1063,14 +1116,34 @@ export interface LeaseStatus {
   now_mono_ns: number;
 }
 
+/** The lease reads in flight, keyed by `queueOnly` so full and queue-only reads stay isolated. */
+const loadingLeaseStatus: {
+  full: Promise<LeaseStatus | null> | null;
+  queueOnly: Promise<LeaseStatus | null> | null;
+} = {
+  full: null,
+  queueOnly: null,
+};
+
 /**
  * Reads the build leases; never writes. `queueOnly` skips the process-table
  * read and the miss count (what the terminal pill needs is the queue), and
- * the fields it skipped say so instead of reading zero.
+ * the fields it skipped say so instead of reading zero. Single-flight per
+ * `queueOnly` mode so slow scans do not stack while full and queue-only reads
+ * never cross-contaminate.
  */
 export function loadLeaseStatus(queueOnly = false): Promise<LeaseStatus | null> {
   if (!isTauri()) return Promise.resolve(null);
-  return invoke<LeaseStatus>("cmd_host_load_leases", { queueOnly });
+  const key = queueOnly ? "queueOnly" : "full";
+  const pending = loadingLeaseStatus[key];
+  if (pending) return pending;
+  const flight: Promise<LeaseStatus | null> = invoke<LeaseStatus>("cmd_host_load_leases", {
+    queueOnly,
+  }).finally(() => {
+    if (loadingLeaseStatus[key] === flight) loadingLeaseStatus[key] = null;
+  });
+  loadingLeaseStatus[key] = flight;
+  return flight;
 }
 
 /** `sysload::activity::SessionActivity`. */
@@ -1101,9 +1174,17 @@ export interface IdleReport {
   error: string | null;
 }
 
+/** The one idle-session report read in flight; a caller that arrives during it shares it. */
+let loadingIdleReport: Promise<IdleReport | null> | null = null;
+
 export function loadIdleReport(): Promise<IdleReport | null> {
   if (!isTauri()) return Promise.resolve(null);
-  return invoke<IdleReport>("cmd_host_load_idle");
+  if (loadingIdleReport) return loadingIdleReport;
+  const flight: Promise<IdleReport | null> = invoke<IdleReport>("cmd_host_load_idle").finally(() => {
+    if (loadingIdleReport === flight) loadingIdleReport = null;
+  });
+  loadingIdleReport = flight;
+  return flight;
 }
 
 /**
@@ -1226,8 +1307,15 @@ export function publishHostLoadPulseForTests(pulse: HostLoadPulse | null): void 
 
 /** Test seam: resets the module state between tests. */
 export function resetHostLoadForTests(): void {
+  if (typeof document !== "undefined" && visibilityListenerAttached) {
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
+    visibilityListenerAttached = false;
+  }
   listening = null;
   refreshing = null;
+  loadingLeaseStatus.full = null;
+  loadingLeaseStatus.queueOnly = null;
+  loadingIdleReport = null;
   noticeShown = false;
   lastReaderSeq = null;
   profileRetries = 0;

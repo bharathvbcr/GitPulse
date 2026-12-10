@@ -15,16 +15,15 @@
 //! should keep being sampled; a tick that runs late just leaves a longer gap,
 //! which the dump shows as its own `T-` offsets.
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::collections::VecDeque;
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
 use std::time::Duration;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::time::Instant;
 
 /// Executable-path marker of a WebKit content process.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) const MARKER: &str = "com.apple.WebKit.WebContent";
 /// Samples kept: 20 x 5 s is the last 100 s.
 #[cfg(any(target_os = "macos", test))]
@@ -37,11 +36,10 @@ pub(crate) const MAX_PROCS: usize = 64;
 /// Gap between samples.
 pub(crate) const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 /// Lines a dump carries.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) const MAX_DUMP_LINES: usize = 40;
 
 /// One content process at one sample. `None` where the OS would not say.
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProcSample {
     pub pid: i32,
@@ -49,7 +47,7 @@ pub(crate) struct ProcSample {
     pub cpu_ns: Option<u64>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Debug, Clone)]
 struct Tick {
     at: Instant,
@@ -59,7 +57,7 @@ struct Tick {
 }
 
 /// The ring and its health counters.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Clone)]
 pub(crate) struct Ring {
     ticks: VecDeque<Tick>,
@@ -71,14 +69,15 @@ pub(crate) struct Ring {
 }
 
 /// A formatted dump: lines oldest first, and what to know about them.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Dump {
     pub lines: Vec<String>,
     pub note: String,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg_attr(all(target_os = "linux", not(feature = "gui")), allow(dead_code))]
 impl Ring {
     pub(crate) const fn new() -> Self {
         Self {
@@ -89,6 +88,7 @@ impl Ring {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn record(&mut self, at: Instant, mut procs: Vec<ProcSample>) {
         let unrecorded = procs.len().saturating_sub(MAX_PROCS);
         procs.truncate(MAX_PROCS);
@@ -103,6 +103,7 @@ impl Ring {
         self.taken += 1;
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn record_failure(&mut self, reason: String) {
         self.failed += 1;
         self.last_failure = Some(reason);
@@ -209,9 +210,17 @@ pub(crate) fn snapshot() -> Ring {
     ring().clone()
 }
 
+/// Linux does not run the macOS XPC WebContent footprint sampler; return an
+/// empty ring so termination evidence still formats uniformly.
+#[cfg(target_os = "linux")]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub(crate) fn snapshot() -> Ring {
+    Ring::new()
+}
+
 /// Content processes among `pids`, each read with `usage`. A process `usage`
 /// cannot read is kept as a sample with `None` readings, never dropped.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 pub(crate) fn collect(
     pids: &[i32],
     path_of: impl Fn(i32) -> Option<String>,
@@ -232,25 +241,23 @@ pub(crate) fn collect(
         .collect()
 }
 
-/// Reads every WebContent process now and adds the sample to the ring.
+/// Records WebContent process samples derived from [`super::procscan::Scanner::scan`].
 #[cfg(target_os = "macos")]
-pub(crate) fn sample_now() {
-    let sample = super::procscan::all_pids().map(|pids| {
-        collect(
-            &pids,
-            super::procscan::exec_path_of,
-            super::procscan::footprint_cpu_of,
-        )
-    });
-    let mut ring = ring();
-    match sample {
-        Ok(procs) => ring.record(Instant::now(), procs),
-        Err(reason) => ring.record_failure(reason),
-    }
+pub(crate) fn record_samples(procs: Vec<ProcSample>) {
+    ring().record(Instant::now(), procs);
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn sample_now() {}
+pub(crate) fn record_samples(_procs: Vec<ProcSample>) {}
+
+/// Records a failed process-table scan in the WebContent ring.
+#[cfg(target_os = "macos")]
+pub(crate) fn record_failure(reason: String) {
+    ring().record_failure(reason);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn record_failure(_reason: String) {}
 
 #[cfg(test)]
 mod tests {
@@ -390,7 +397,13 @@ mod tests {
             let ring = ring();
             (ring.taken, ring.failed)
         };
-        sample_now();
+        let mut scanner = super::super::procscan::Scanner::os();
+        let view = scanner.scan(&super::super::procscan::ScanContext::here());
+        if view.ok {
+            record_samples(scanner.webcontent_samples());
+        } else if let Some(err) = view.error {
+            record_failure(err);
+        }
         let ring = ring();
         assert_eq!(
             (ring.taken + ring.failed),

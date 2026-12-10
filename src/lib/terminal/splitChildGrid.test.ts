@@ -17,11 +17,12 @@ import {
   MAX_SPLIT_SEQ_PARENTS,
 } from "./splitChildGrid";
 import {
-  computeSplitLayout,
+  computeConstrainedSplitLayout,
   leafPaneIds,
   MAX_SPLIT_PANES,
   minimumSplitHeight,
   planChildSplit,
+  splitPane,
   type SplitNode,
 } from "./splitTree";
 
@@ -47,7 +48,7 @@ function canvasOf(tree: SplitNode | null, shown: Shown) {
 function terminalIn(tree: SplitNode | null, id: string, shown: Shown): FitMetrics {
   const canvas = canvasOf(tree, shown);
   const canvasHeight = canvas.height;
-  const box = computeSplitLayout(tree, id, null).panes[id]!;
+  const box = computeConstrainedSplitLayout(tree, id, null, shown.areaHeight).panes[id]!;
   const hostWidth = box.width * canvas.width - PANE_PADDING;
   const hostHeight = box.height * canvasHeight - (tree ? SPLIT_PANE_HEADER_PX : 0) - PANE_PADDING;
   const metrics: FitMetrics = {
@@ -178,6 +179,14 @@ describe("nextSplitChildGrids", () => {
       metrics: terminalIn(tree, "p", { ...narrow, canvas: { width: 1920, height: 0 } }),
     }, 3);
     expect(grids).toHaveLength(1);
+  });
+
+  it("predicts constrained child heights in an unevenly split compact vertical dock", () => {
+    const compact: Shown = { canvas: { width: 1200, height: 0 }, areaHeight: 280 };
+    const uneven = splitPane(null, "p", "other", "col", "after", 0.25)!;
+    const { hint, actual } = hintAndActual(uneven, "p", "c1", compact);
+    expect(actual).not.toBeNull();
+    expect(hint).toEqual(actual);
   });
 
   it("answers none while the parent is zoomed: the zoomed box is not the pane box the prediction starts from", () => {

@@ -5411,6 +5411,22 @@ You may have it installed on another user account, but it is not available for t
     }
   }
 
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+  ))]
+  {
+    if let Some(on_web_content_process_terminate_handler) =
+      pending.on_web_content_process_terminate_handler
+    {
+      webview_builder = webview_builder
+        .with_on_web_content_process_terminate_handler(on_web_content_process_terminate_handler);
+    }
+  }
+
   #[cfg(target_os = "ios")]
   {
     webview_builder = webview_builder.with_limit_navigations_to_app_bound_domains(

@@ -70,7 +70,7 @@
   const canResume = $derived(rows.length > 0 || outcome?.state === "unreadable");
 </script>
 
-<div class="mt-4 space-y-2 text-meta" data-testid="host-relief" data-state={outcome?.state ?? "loading"}>
+<div class="rounded-2xl border border-edge bg-surface p-3 shadow-card space-y-2 text-meta" data-testid="host-relief" data-state={outcome?.state ?? "loading"}>
   <h4 class="gp-label">Memory protection</h4>
   <div
     class="gp-notice"

@@ -16,14 +16,12 @@
 import { identityKey, type PathIdentityOptions } from "../repos/paths";
 import type { AttentionKind, SessionAttentionUrgency } from "../terminal/sessionActivity";
 import type { AgentRepoTarget } from "./store";
-import {
-  ATTENTION_REASONS,
-  scopeToRepository,
-  type AgentPlane,
-  type AgentRow,
-  type AttentionReason,
-  type PlaneProbe,
-  type PlaneTerminal,
+import { ATTENTION_REASONS, scopeToRepository, type AttentionReason } from "./helpers";
+import type {
+  AgentPlane,
+  AgentRow,
+  PlaneProbe,
+  PlaneTerminal,
 } from "./plane";
 
 /** Reasons that mean "this repository's agents are waiting on the reader". */

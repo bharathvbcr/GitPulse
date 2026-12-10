@@ -75,6 +75,12 @@ const RECONNECT_DELAYS: [Duration; 7] = [
     Duration::from_secs(8),
     Duration::from_secs(15),
 ];
+/// Capped slow polling interval used after the initial `RECONNECT_DELAYS`
+/// backoff window is exhausted.
+const RECONNECT_SLOW_INTERVAL: Duration = Duration::from_secs(30);
+/// Trouble message recorded when the initial fast reconnect backoff is
+/// exhausted and background slow polling begins.
+const RECONNECT_TROUBLE: &str = "Lost connection to the terminal host; retrying in the background.";
 
 /// Bounded +/-20% jitter applied to non-zero reconnect delays.
 fn jittered_reconnect_delay(base: Duration, attempt: usize) -> Duration {
@@ -110,6 +116,9 @@ pub struct HostConfig {
     pub binary: Option<PathBuf>,
     /// Passed to a host this app starts; `None` is the host's default.
     pub idle_exit: Option<Duration>,
+    /// Passed to a host this app starts as `--detached-shell-ttl-ms`; `None`
+    /// uses the host's 15-minute default.
+    pub detached_shell_ttl: Option<Duration>,
     /// Where a host this app starts writes its durable log
     /// (`logging::LOG_DIR_ENV`). `None` is the user's log directory, as for
     /// every other GitPulse binary; a test names its own, so a test host
@@ -124,6 +133,7 @@ impl HostConfig {
             dir: super::default_dir().ok_or("Application config directory unavailable")?,
             binary: None,
             idle_exit: None,
+            detached_shell_ttl: None,
             log_dir: None,
         })
     }
@@ -625,6 +635,7 @@ impl HostClient {
                     dir: PathBuf::new(),
                     binary: None,
                     idle_exit: None,
+                    detached_shell_ttl: None,
                     log_dir: None,
                 },
                 vouched: Mutex::default(),
@@ -1134,6 +1145,36 @@ impl HostClient {
         )
     }
 
+    /// Reads live loopback TCP `LISTEN` ports for multiple sessions in one RPC
+    /// round trip, falling back cleanly to per-session `Request::ListeningPorts`
+    /// on protocol-6 hosts that do not implement `Request::ListeningPortsBatch`.
+    pub fn listening_ports_batch(
+        &self,
+        sessions: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<u16>>, String> {
+        if sessions.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        match self.call::<std::collections::HashMap<String, Vec<u16>>>(
+            Request::ListeningPortsBatch {
+                sessions: sessions.to_vec(),
+            },
+            CALL_DEADLINE,
+        ) {
+            Ok(ports_by_session) => Ok(ports_by_session),
+            Err(_) => {
+                let mut fallback = std::collections::HashMap::with_capacity(sessions.len());
+                for session in sessions {
+                    if fallback.contains_key(session) {
+                        continue;
+                    }
+                    fallback.insert(session.clone(), self.listening_ports(session)?);
+                }
+                Ok(fallback)
+            }
+        }
+    }
+
     /// Reads `session`'s authoritative OSC 7 / 133 / 7501 + loopback telemetry
     /// from `gitpulse-ptyd`'s `SessionWatcher`.
     pub fn telemetry(
@@ -1192,6 +1233,7 @@ impl HostClient {
         session: &str,
         rows: u16,
         cols: u16,
+        since_offset: Option<u64>,
         output: OutputSink,
     ) -> Result<TerminalSpawned, String> {
         let conn = self.conn()?;
@@ -1208,15 +1250,18 @@ impl HostClient {
         };
         let previous = slot.current();
         slot.replace(output);
-        self.inner
-            .orchestration
-            .reset_parser_for_attach_replay(session, rows, cols);
+        if since_offset.is_none() {
+            self.inner
+                .orchestration
+                .reset_parser_for_attach_replay(session, rows, cols);
+        }
         let attached = conn
             .call_in_order(
                 Request::Attach {
                     session: session.to_owned(),
                     rows,
                     cols,
+                    since_offset,
                 },
                 &[],
                 CALL_DEADLINE,
@@ -1242,13 +1287,14 @@ impl HostClient {
         output: OutputSink,
     ) -> Option<TerminalSpawned> {
         let conn = self.conn().ok()?;
-        let (session, slot) = {
+        let (session, slot, was_viewed) = {
             let mut proxies = lock(&self.inner.proxies);
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
+            let was_viewed = proxy.viewed;
             proxy.viewed = true;
-            (id.clone(), proxy.output.clone())
+            (id.clone(), proxy.output.clone(), was_viewed)
         };
         let previous = slot.current();
         slot.replace(output);
@@ -1272,10 +1318,22 @@ impl HostClient {
             Ok(Some(spawned)) if spawned.id == session => Some(spawned),
             Ok(other) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = was_viewed;
+                }
+                self.inner
+                    .orchestration
+                    .mark_needs_transcript_refresh(&session);
                 other
             }
             Err(error) => {
                 slot.replace(previous);
+                if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                    proxy.viewed = was_viewed;
+                }
+                self.inner
+                    .orchestration
+                    .mark_needs_transcript_refresh(&session);
                 log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
                 None
             }
@@ -1426,6 +1484,18 @@ impl HostClient {
         }
     }
 
+    /// Syncs a session's `protected` flag to the terminal host so the host
+    /// spares it from detached idle-shell reaping even when no app is connected.
+    pub fn set_protected(&self, session: &str, protected: bool) -> Result<bool, String> {
+        self.call(
+            Request::SetProtected {
+                session: session.to_owned(),
+                protected,
+            },
+            CALL_DEADLINE,
+        )
+    }
+
     /// Sessions this app holds a proxy for.
     pub fn known_sessions(&self) -> usize {
         lock(&self.inner.proxies).len()
@@ -1474,6 +1544,11 @@ impl Inner {
                 list.remove(0);
             }
         }
+    }
+
+    fn clear_trouble(&self, trouble: &str) {
+        let mut list = lock(&self.trouble);
+        list.retain(|entry| entry != trouble);
     }
 
     /// Waits until `done` holds of the proxies, or `within` passes.
@@ -1635,6 +1710,7 @@ impl Inner {
             }
             return Err(trouble);
         }
+        self.clear_trouble(RECONNECT_TROUBLE);
         self.probe_other_protocols();
         if let Some(events) = self.events() {
             events.host_adopted();
@@ -1874,6 +1950,7 @@ impl Inner {
                 program: String::new(),
                 cwd: String::new(),
                 run_id,
+                kill_origin: None,
             });
         }
         for id in reattach {
@@ -1966,6 +2043,7 @@ impl Inner {
                 session: session.to_owned(),
                 rows,
                 cols,
+                since_offset: None,
             },
             &[],
             CALL_DEADLINE,
@@ -2030,6 +2108,11 @@ impl Inner {
     fn record_exit(&self, ended: WireEnded) {
         let id = ended.payload.id.clone();
         self.note_ended(&id);
+        let snapshots =
+            crate::terminal::snapshots::SnapshotStore::new(self.config.dir.join("snapshots"));
+        if let Err(error) = snapshots.delete(&id) {
+            log::debug!(target: "terminal", "could not remove persisted snapshot on session exit: {error}");
+        }
         {
             let mut proxies = lock(&self.proxies);
             if let Some(proxy) = proxies.get_mut(&id).filter(|p| p.starting) {
@@ -2086,6 +2169,7 @@ impl Inner {
                     ended_by_gitpulse: ended.ended_by_gitpulse,
                     program: ended.program,
                     cwd: ended.cwd,
+                    kill_origin: ended.kill_origin,
                 }),
                 None => {
                     log::warn!(target: "terminal", "a terminal exit had nowhere to be announced")
@@ -2190,7 +2274,10 @@ impl Inner {
     /// One frame a session sent, on the delivery thread, in the order sent.
     fn deliver(self: &Arc<Self>, conn: &Connection, frame: HostFrame, payload: &[u8]) {
         match frame {
-            HostFrame::Output { session } => self.output(conn, &session, payload),
+            HostFrame::Output {
+                session,
+                written: _,
+            } => self.output(conn, &session, payload),
             HostFrame::End { session } => self.end(&session),
             HostFrame::Loss { loss } => {
                 if let Some(events) = self.events() {
@@ -2220,6 +2307,10 @@ impl Inner {
             }
             HostFrame::Reply { id, .. } => {
                 log::warn!(target: "terminal", "reply {id} reached delivery; it is answered on the reader");
+            }
+            HostFrame::TranscriptAdvanced { .. } => {
+                // Desktop controllers stream live PTY output via attached views
+                // and do not subscribe to transcript advance pushes.
             }
         }
     }
@@ -2267,9 +2358,27 @@ impl Inner {
     }
 
     /// One attempt after each of `delays`, until one connects and adopts.
-    /// `retry`: an attempt whose listing fails starts the adoption retry.
+    /// `retry`: an attempt whose listing fails starts the adoption retry, and
+    /// exhausting `delays` records trouble and continues slow-interval polling
+    /// until reconnected or the app is leaving.
     fn reconnect(self: &Arc<Self>, delays: &[Duration], retry: bool) {
+        self.reconnect_with_slow_interval(delays, retry, RECONNECT_SLOW_INTERVAL);
+    }
+
+    fn is_vouched_live(&self) -> bool {
+        self.current().is_some() && lock(&self.vouched).live
+    }
+
+    fn reconnect_with_slow_interval(
+        self: &Arc<Self>,
+        delays: &[Duration],
+        retry: bool,
+        slow_interval: Duration,
+    ) {
         for (attempt, delay) in delays.iter().enumerate() {
+            if self.is_vouched_live() {
+                return;
+            }
             let wait = if retry {
                 jittered_reconnect_delay(*delay, attempt)
             } else {
@@ -2278,12 +2387,47 @@ impl Inner {
             if !self.sleep_unless_leaving(wait) {
                 return;
             }
+            if self.is_vouched_live() {
+                return;
+            }
             match self.connect(retry) {
                 Ok(_) => return,
                 Err(error) => {
                     log::warn!(target: "terminal", "terminal host reconnect failed: {error}")
                 }
             }
+        }
+        if !retry || self.leaving.load(Ordering::Acquire) || self.is_vouched_live() {
+            return;
+        }
+        self.note_trouble(RECONNECT_TROUBLE.to_owned());
+        let mut attempt = delays.len();
+        loop {
+            if self.leaving.load(Ordering::Acquire) {
+                return;
+            }
+            if self.is_vouched_live() {
+                self.clear_trouble(RECONNECT_TROUBLE);
+                return;
+            }
+            let wait = jittered_reconnect_delay(slow_interval, attempt);
+            if !self.sleep_unless_leaving(wait) {
+                return;
+            }
+            if self.is_vouched_live() {
+                self.clear_trouble(RECONNECT_TROUBLE);
+                return;
+            }
+            match self.connect(true) {
+                Ok(_) => {
+                    self.clear_trouble(RECONNECT_TROUBLE);
+                    return;
+                }
+                Err(error) => {
+                    log::warn!(target: "terminal", "terminal host reconnect failed: {error}");
+                }
+            }
+            attempt = attempt.wrapping_add(1);
         }
     }
 
@@ -2371,6 +2515,11 @@ impl Inner {
             command
                 .arg("--idle-exit-ms")
                 .arg(idle.as_millis().to_string());
+        }
+        if let Some(ttl) = self.config.detached_shell_ttl {
+            command
+                .arg("--detached-shell-ttl-ms")
+                .arg(ttl.as_millis().to_string());
         }
         command
             .stdin(std::process::Stdio::null())

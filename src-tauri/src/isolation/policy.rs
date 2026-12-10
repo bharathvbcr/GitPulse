@@ -300,20 +300,119 @@ impl ResourceLimits {
     }
 }
 
-/// Recommends container lane resource limits given available host memory and active lanes.
-pub fn recommend_container_limits(
-    available_ram_mib: u64,
-    active_container_lanes: usize,
-    requested: &ResourceLimits,
-) -> ResourceLimits {
-    let base = requested.sanitized();
-    let lanes = (active_container_lanes.max(1)) as u64;
-    let budget_per_lane = (available_ram_mib.saturating_mul(3) / 4 / lanes).max(512);
-    ResourceLimits {
-        memory_mib: base.memory_mib.min(budget_per_lane).max(256),
-        cpus: base.cpus,
-        pids_limit: base.pids_limit,
+/// Minimum safe memory floor (MiB) required to admit a container lane.
+pub const MIN_CONTAINER_MEMORY_MIB: u64 = 256;
+/// Minimum safe logical CPU floor required to admit a container lane.
+pub const MIN_CONTAINER_CPUS: u32 = 1;
+
+/// Live host resource pool available across all concurrent container lanes.
+///
+/// Computed from host load telemetry (or static physical RAM/core fallbacks) so
+/// admission budgeting bounds total committed container resources without
+/// overcommitting the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerPoolCapacity {
+    /// Maximum combined memory (MiB) all concurrent container lanes may commit.
+    pub memory_mib: u64,
+    /// Maximum combined vCPUs all concurrent container lanes may commit.
+    pub cpus: u32,
+}
+
+/// Sum of resources currently committed by active and in-flight container lanes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommittedContainerResources {
+    pub memory_mib: u64,
+    pub cpus: u32,
+    pub active_lanes: usize,
+}
+
+/// Reason a container lane cannot be admitted against the remaining host pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerCapacityError {
+    /// Remaining uncommitted pool memory is below [`MIN_CONTAINER_MEMORY_MIB`].
+    InsufficientMemory {
+        pool_memory_mib: u64,
+        committed_memory_mib: u64,
+        remaining_memory_mib: u64,
+    },
+    /// Remaining uncommitted pool CPUs are below [`MIN_CONTAINER_CPUS`].
+    InsufficientCpus {
+        pool_cpus: u32,
+        committed_cpus: u32,
+        remaining_cpus: u32,
+    },
+}
+
+impl std::fmt::Display for ContainerCapacityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InsufficientMemory {
+                pool_memory_mib,
+                committed_memory_mib,
+                remaining_memory_mib,
+            } => write!(
+                f,
+                "insufficient container memory headroom: {remaining_memory_mib} MiB remaining ({committed_memory_mib}/{pool_memory_mib} MiB committed; minimum {MIN_CONTAINER_MEMORY_MIB} MiB required)"
+            ),
+            Self::InsufficientCpus {
+                pool_cpus,
+                committed_cpus,
+                remaining_cpus,
+            } => write!(
+                f,
+                "insufficient container CPU headroom: {remaining_cpus} CPU(s) remaining ({committed_cpus}/{pool_cpus} CPUs committed; minimum {MIN_CONTAINER_CPUS} CPU required)"
+            ),
+        }
     }
+}
+
+impl std::error::Error for ContainerCapacityError {}
+
+/// Recommends container lane resource limits against remaining uncommitted host pool capacity.
+///
+/// Subtracts already committed active and in-flight lanes from `pool` before sizing the new
+/// lane, clamping both `memory_mib` and `cpus` to a bounded share of the remaining headroom
+/// so sequential or concurrent launches cannot overcommit the host pool. Refuses admission
+/// when remaining memory drops below [`MIN_CONTAINER_MEMORY_MIB`] or remaining CPUs drop
+/// below [`MIN_CONTAINER_CPUS`].
+pub fn recommend_container_limits(
+    pool: ContainerPoolCapacity,
+    committed: CommittedContainerResources,
+    requested: &ResourceLimits,
+) -> Result<ResourceLimits, ContainerCapacityError> {
+    let base = requested.sanitized();
+    let remaining_memory_mib = pool.memory_mib.saturating_sub(committed.memory_mib);
+    if remaining_memory_mib < MIN_CONTAINER_MEMORY_MIB {
+        return Err(ContainerCapacityError::InsufficientMemory {
+            pool_memory_mib: pool.memory_mib,
+            committed_memory_mib: committed.memory_mib,
+            remaining_memory_mib,
+        });
+    }
+
+    let remaining_cpus = pool.cpus.saturating_sub(committed.cpus);
+    if remaining_cpus < MIN_CONTAINER_CPUS {
+        return Err(ContainerCapacityError::InsufficientCpus {
+            pool_cpus: pool.cpus,
+            committed_cpus: committed.cpus,
+            remaining_cpus,
+        });
+    }
+
+    let divisor = (committed.active_lanes.saturating_add(1)) as u64;
+    let memory_share = (remaining_memory_mib / divisor)
+        .max(MIN_CONTAINER_MEMORY_MIB)
+        .min(remaining_memory_mib);
+    let cpu_divisor = u32::try_from(divisor).unwrap_or(u32::MAX);
+    let cpu_share = (remaining_cpus / cpu_divisor)
+        .max(MIN_CONTAINER_CPUS)
+        .min(remaining_cpus);
+
+    Ok(ResourceLimits {
+        memory_mib: base.memory_mib.min(memory_share),
+        cpus: base.cpus.min(cpu_share),
+        pids_limit: base.pids_limit,
+    })
 }
 
 /// User- or workspace-configured isolation policy.
@@ -930,6 +1029,58 @@ pub fn expand_protected_home_paths(home_dir: &Path) -> Vec<PathBuf> {
         .iter()
         .map(|rel| home_dir.join(rel))
         .collect()
+}
+
+/// Whether `name` is a repository dotenv file (`.env` or `.env.*`) that may
+/// hold secrets and should be blocked from reads in `Contained` mode.
+///
+/// Template/documentation files (`.env.example`, `.env.sample`, `.env.template`)
+/// are intentionally excluded so agents can inspect schema placeholders.
+pub fn is_protected_dotenv_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" {
+        return true;
+    }
+    if !lower.starts_with(".env.") {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        ".env.example" | ".env.sample" | ".env.template"
+    )
+}
+
+/// Discovers repository `.env` and `.env.*` files under `repo_root` (and its
+/// resolved git toplevel when `repo_root` is a subdirectory) that should be
+/// denied for reads in `Contained` mode, excluding `.env.example`,
+/// `.env.sample`, and `.env.template`.
+///
+/// Returned paths are deduplicated and sorted for deterministic sandbox rules.
+pub fn expand_protected_repo_dotenv_paths(repo_root: &Path) -> Vec<PathBuf> {
+    let toplevel = resolve_git_toplevel(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
+    let mut dirs = vec![toplevel.clone()];
+    if repo_root != toplevel {
+        dirs.push(repo_root.to_path_buf());
+    }
+    let mut paths = BTreeSet::new();
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(is_protected_dotenv_filename)
+                {
+                    paths.insert(path);
+                }
+            }
+        }
+    }
+    paths.into_iter().collect()
 }
 
 /// Resolves the write-protected git administrative paths for a checkout (or subdir) and optional common-dir.
@@ -1624,5 +1775,104 @@ mod tests {
 
         bundle.floor.min_posture = IsolationPosture::Native;
         assert!(bundle.verify(&vk, 1_500).is_err());
+    }
+
+    #[test]
+    fn recommend_container_limits_subtracts_committed_and_clamps_ram_and_cpus() {
+        let pool = ContainerPoolCapacity {
+            memory_mib: 8192,
+            cpus: 6,
+        };
+        let requested = ResourceLimits {
+            memory_mib: 4096,
+            cpus: 4,
+            pids_limit: 512,
+        };
+        // First lane sees full pool and gets requested limits.
+        let first =
+            recommend_container_limits(pool, CommittedContainerResources::default(), &requested)
+                .unwrap();
+        assert_eq!(first.memory_mib, 4096);
+        assert_eq!(first.cpus, 4);
+
+        // Second lane subtracts first lane's commitment (4096 MiB / 4 CPUs), leaving 4096 MiB / 2 CPUs.
+        let committed_after_first = CommittedContainerResources {
+            memory_mib: first.memory_mib,
+            cpus: first.cpus,
+            active_lanes: 1,
+        };
+        let second = recommend_container_limits(pool, committed_after_first, &requested).unwrap();
+        assert!(second.memory_mib < requested.memory_mib);
+        assert!(second.cpus < requested.cpus);
+        assert!(first.memory_mib + second.memory_mib <= pool.memory_mib);
+        assert!(first.cpus + second.cpus <= pool.cpus);
+    }
+
+    #[test]
+    fn recommend_container_limits_four_sequential_launches_never_exceed_pool() {
+        let pool = ContainerPoolCapacity {
+            memory_mib: 12288,
+            cpus: 8,
+        };
+        let requested = ResourceLimits {
+            memory_mib: 4096,
+            cpus: 4,
+            pids_limit: 512,
+        };
+        let mut committed = CommittedContainerResources::default();
+        for _ in 0..4 {
+            let admitted = recommend_container_limits(pool, committed, &requested).unwrap();
+            assert!(admitted.memory_mib >= MIN_CONTAINER_MEMORY_MIB);
+            assert!(admitted.cpus >= MIN_CONTAINER_CPUS);
+            committed.memory_mib += admitted.memory_mib;
+            committed.cpus += admitted.cpus;
+            committed.active_lanes += 1;
+            assert!(committed.memory_mib <= pool.memory_mib);
+            assert!(committed.cpus <= pool.cpus);
+        }
+        // Fifth launch exceeds remaining CPUs (8/8 committed) and is refused.
+        assert!(matches!(
+            recommend_container_limits(pool, committed, &requested),
+            Err(ContainerCapacityError::InsufficientCpus { .. })
+        ));
+    }
+
+    #[test]
+    fn recommend_container_limits_refuses_when_memory_or_cpu_below_floor() {
+        let pool = ContainerPoolCapacity {
+            memory_mib: 2048,
+            cpus: 4,
+        };
+        let requested = ResourceLimits::default();
+        assert!(matches!(
+            recommend_container_limits(
+                pool,
+                CommittedContainerResources {
+                    memory_mib: 1850,
+                    cpus: 1,
+                    active_lanes: 1,
+                },
+                &requested,
+            ),
+            Err(ContainerCapacityError::InsufficientMemory {
+                remaining_memory_mib: 198,
+                ..
+            })
+        ));
+        assert!(matches!(
+            recommend_container_limits(
+                pool,
+                CommittedContainerResources {
+                    memory_mib: 1024,
+                    cpus: 4,
+                    active_lanes: 2,
+                },
+                &requested,
+            ),
+            Err(ContainerCapacityError::InsufficientCpus {
+                remaining_cpus: 0,
+                ..
+            })
+        ));
     }
 }

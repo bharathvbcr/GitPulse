@@ -1061,6 +1061,8 @@ USAGE:
     waylode-mcp call <tool> [key=value ...] [--json <object|-|@file>] [--write]
                      [--compact] [--timeout-ms N]
     waylode-mcp read <uri> [--compact] [--timeout-ms N]
+    waylode-mcp collisions [--repo <path>] [--path <rel>] [--radar] [--merge]
+                           [--json] [--compact] [--timeout-ms N]
 {TRUST_FORMS}
 
 With no arguments it speaks JSON-RPC (MCP) over stdin and stdout until stdin
@@ -1078,6 +1080,7 @@ deferred under load is deferred here too.
     waylode-mcp call waylode_list_tasks repo_path=/abs/repo limit=20
     echo '{\"repo_path\":\"/abs/repo\",\"title\":\"...\"}' | waylode-mcp call waylode_add_task --json - --write
     waylode-mcp read waylode://server/manifest
+    waylode-mcp collisions --repo /abs/repo --json
 
 {TRUST_PARAGRAPH}
 
@@ -1087,15 +1090,18 @@ it is, any other type takes JSON (limit=20, include=true, paths='[\"a\"]').
 a key given twice, in either form, is refused. A tool that changes state (its
 readOnlyHint is false) runs only with --write.
 
-EXIT STATUS (call, read):
+EXIT STATUS (call, read, collisions):
     0  the tool answered and no part of the answer says it is incomplete
-       (still read each facet: this checks the flags below, nothing more)
+       (and for collisions, no active conflicts were found; still read each
+       facet: this checks the flags below, nothing more)
     1  the tool reported an error, including an argument it refused, or it
        panicked
     2  the command line was wrong: unknown command, tool, option, key or
        resource, or a write without --write
     3  the answer says it is incomplete: ok: false, <facet>_ok: false,
-       available: false, a non-empty error string, deferred: true,
+       available: false, a non-empty error or claims_error string,
+       claims_truncated: true, nonzero worktrees_unscanned or
+       unscanned_worktrees, a non-empty scan_errors array, deferred: true,
        truncated: true, deadline_expired: true or a walk_incomplete reason
        on any object in it (including objects inside lists, where a row's
        own ok: false, available: false or error is data and is not read), the
@@ -1109,6 +1115,10 @@ EXIT STATUS (call, read):
        done). The tool is stopped and its git children taken
        down; nothing is printed on stdout, and a write's outcome is unknown:
        read the state back before retrying
+    5  active conflicts found (collisions): overlapping_files > 0,
+       shared_worktree_files > 0, non-empty claim_conflicts,
+       semantic_conflicts or odb_merge_conflicts, or a merge pair with
+       verdict.state == \"conflict\"
 
 Stdout carries only the answer; warnings go to stderr. A terminal tool
 (waylode_terminal_*) acts for the Waylode terminal it runs in
@@ -1371,7 +1381,7 @@ fn exit_reaping(code: i32) -> ! {
 // ---------------------------------------------------------------------------
 
 /// The first arguments that select a one-shot command instead of serving.
-const CLI_COMMANDS: [&str; 5] = ["tools", "describe", "call", "read", "trust"];
+const CLI_COMMANDS: [&str; 6] = ["tools", "describe", "call", "read", "trust", "collisions"];
 
 /// Exit statuses of the one-shot commands. Distinct, so a caller chaining
 /// `&&` never reads "could not look" as "looked and found nothing".
@@ -1389,6 +1399,9 @@ mod exit_status {
     /// No answer within the deadline. The tool was stopped, so a write's
     /// outcome is unknown.
     pub const TIMED_OUT: i32 = 4;
+    /// Active file, claim, semantic, or merge conflicts were detected by
+    /// `waylode-mcp collisions`.
+    pub const CONFLICTS_FOUND: i32 = 5;
 }
 
 #[derive(Debug, PartialEq)]
@@ -1407,6 +1420,15 @@ enum CliCommand {
     },
     Read {
         uri: String,
+        compact: bool,
+        timeout: Duration,
+    },
+    Collisions {
+        repo: Option<String>,
+        path: Option<String>,
+        radar: bool,
+        merge: bool,
+        json: bool,
         compact: bool,
         timeout: Duration,
     },
@@ -1650,6 +1672,7 @@ fn parse_command(
         },
         "call" => parse_call(rest, catalog, read),
         "read" => parse_read(rest),
+        "collisions" => parse_collisions(rest),
         other => Err(format!("unknown command {other:?}")),
     }
 }
@@ -1783,6 +1806,72 @@ fn parse_read(rest: &[String]) -> Result<CliCommand, String> {
     })
 }
 
+/// `collisions [--repo <path>] [--path <rel>] [--radar] [--merge] [--json] [--compact] [--timeout-ms N]`.
+/// Strictly read-only: checks active worktree, claim, semantic, and merge
+/// collisions and distinguishes conflicts (exit 5) from incomplete scans (exit 3).
+fn parse_collisions(rest: &[String]) -> Result<CliCommand, String> {
+    let mut repo = None;
+    let mut path = None;
+    let mut radar = false;
+    let mut merge = false;
+    let mut json = false;
+    let mut compact = false;
+    let mut timeout = None;
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--repo" => {
+                if repo.is_some() {
+                    return Err("--repo given twice".into());
+                }
+                let value = rest
+                    .next()
+                    .ok_or("--repo needs a repository path")?
+                    .to_owned();
+                if value.is_empty() {
+                    return Err("--repo must not be empty".into());
+                }
+                repo = Some(value);
+            }
+            "--path" => {
+                if path.is_some() {
+                    return Err("--path given twice".into());
+                }
+                let value = rest
+                    .next()
+                    .ok_or("--path needs a repository-relative file path")?
+                    .to_owned();
+                if value.is_empty() {
+                    return Err("--path must not be empty".into());
+                }
+                path = Some(value);
+            }
+            "--radar" => radar = true,
+            "--merge" => merge = true,
+            "--json" => json = true,
+            "--compact" => compact = true,
+            "--timeout-ms" => set_timeout(&mut timeout, rest.next())?,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option {flag:?} for `collisions`"));
+            }
+            extra => {
+                return Err(format!(
+                    "`collisions` takes options only, got positional argument {extra:?}"
+                ));
+            }
+        }
+    }
+    Ok(CliCommand::Collisions {
+        repo,
+        path,
+        radar,
+        merge,
+        json,
+        compact,
+        timeout: timeout.unwrap_or_else(call_budget),
+    })
+}
+
 /// `--timeout-ms N`: a positive whole number of milliseconds, at most
 /// [`MAX_ENV_WINDOW`], given once. Refused rather than clamped, so the
 /// deadline a caller asked for is the one that runs.
@@ -1889,7 +1978,487 @@ fn execute(command: CliCommand, catalog: &[Value]) -> CliOutput {
                 Bounded::TimedOut => timed_out_outcome(&uri, timeout),
             }
         }
+        CliCommand::Collisions {
+            repo,
+            path,
+            radar,
+            merge,
+            json,
+            compact,
+            timeout,
+        } => execute_collisions(
+            repo.as_deref(),
+            path.as_deref(),
+            radar,
+            merge,
+            json,
+            compact,
+            timeout,
+            mcp::run,
+        ),
     }
+}
+
+/// Resolves `--repo` (or the current working directory when omitted) to its
+/// canonical git root.
+fn resolve_collisions_repo(repo: Option<&str>) -> Result<String, String> {
+    match repo {
+        Some(raw) => waylode_lib::engine::find_git_root(std::path::Path::new(raw))
+            .map(|root| root.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("not a git repository: {raw}")),
+        None => {
+            let cwd = std::env::current_dir()
+                .map_err(|e| format!("could not determine current directory: {e}"))?;
+            waylode_lib::engine::find_git_root(&cwd)
+                .map(|root| root.to_string_lossy().into_owned())
+                .ok_or_else(|| {
+                    "could not find a git repository from the current directory; pass --repo <path>"
+                        .to_string()
+                })
+        }
+    }
+}
+
+/// Runs the read-only collision layers (`waylode_collision_risk`, and optionally
+/// `waylode_worktree_radar` and `waylode_merge_conflicts`) under a shared
+/// deadline and formats the outcome with exit `5` for active conflicts and exit
+/// `3` for incomplete scans.
+#[allow(clippy::too_many_arguments)]
+fn execute_collisions<F>(
+    repo: Option<&str>,
+    path: Option<&str>,
+    include_radar: bool,
+    include_merge: bool,
+    json_output: bool,
+    compact: bool,
+    timeout: Duration,
+    mut run: F,
+) -> CliOutput
+where
+    F: FnMut(Ready) -> JsonRpcResponse + Clone + Send + 'static,
+{
+    let repo_path = match resolve_collisions_repo(repo) {
+        Ok(root) => root,
+        Err(message) => {
+            return CliOutput {
+                code: exit_status::TOOL_ERROR,
+                stdout: String::new(),
+                stderr: format!("waylode-mcp collisions: {message}\n"),
+            };
+        }
+    };
+    let deadline = Instant::now() + timeout;
+
+    let mut risk_args = serde_json::Map::new();
+    risk_args.insert("repo_path".into(), json!(repo_path));
+    if let Some(rel) = path {
+        risk_args.insert("path".into(), json!(rel));
+    }
+    let collision_risk = match run_collision_tool(
+        "waylode_collision_risk",
+        Value::Object(risk_args),
+        deadline,
+        timeout,
+        run.clone(),
+    ) {
+        Ok(payload) => payload,
+        Err(output) => return output,
+    };
+
+    let radar = if include_radar {
+        match run_collision_tool(
+            "waylode_worktree_radar",
+            json!({ "repo_path": repo_path }),
+            deadline,
+            timeout,
+            run.clone(),
+        ) {
+            Ok(payload) => Some(payload),
+            Err(output) => return output,
+        }
+    } else {
+        None
+    };
+
+    let merge_conflicts = if include_merge {
+        match run_collision_tool(
+            "waylode_merge_conflicts",
+            json!({ "repo_path": repo_path }),
+            deadline,
+            timeout,
+            move |ready| run(ready),
+        ) {
+            Ok(payload) => Some(payload),
+            Err(output) => return output,
+        }
+    } else {
+        None
+    };
+
+    collisions_outcome(
+        &repo_path,
+        path,
+        collision_risk,
+        radar,
+        merge_conflicts,
+        json_output,
+        compact,
+    )
+}
+
+fn run_collision_tool<F>(
+    tool: &str,
+    arguments: Value,
+    deadline: Instant,
+    total_timeout: Duration,
+    mut run: F,
+) -> Result<Value, CliOutput>
+where
+    F: FnMut(Ready) -> JsonRpcResponse + Send + 'static,
+{
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(timed_out_outcome(tool, total_timeout));
+    }
+    let request = cli_request(
+        "tools/call",
+        json!({ "name": tool, "arguments": arguments }),
+    );
+    let response = match run_bounded(request, remaining, move |ready| run(ready)) {
+        Bounded::Answered(response) => response,
+        Bounded::TimedOut => return Err(timed_out_outcome(tool, total_timeout)),
+    };
+    if let Some(error) = &response.error {
+        return Err(protocol_error_outcome(error, "collisions"));
+    }
+    let result = response.result.as_ref().unwrap_or(&Value::Null);
+    let text = result["content"][0]["text"].as_str().unwrap_or("");
+    if result["isError"] == true {
+        return Err(CliOutput {
+            code: exit_status::TOOL_ERROR,
+            stdout: String::new(),
+            stderr: format!("waylode-mcp collisions: {text}\n"),
+        });
+    }
+    serde_json::from_str::<Value>(text).map_err(|err| CliOutput {
+        code: exit_status::TOOL_ERROR,
+        stdout: String::new(),
+        stderr: format!("waylode-mcp collisions: {tool} returned non-JSON payload: {err}\n"),
+    })
+}
+
+/// Evaluates whether a collision payload (or combined `collisions` envelope)
+/// confirms any active conflict across worktree dirty files, shared worktrees,
+/// claims, semantic graph overlaps, ODB merge checks, or pairwise merge verdicts.
+fn has_conflicts(payload: &Value) -> bool {
+    fn check_object(obj: &serde_json::Map<String, Value>) -> bool {
+        if obj
+            .get("overlapping_files")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+        {
+            return true;
+        }
+        if obj
+            .get("shared_worktree_files")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+        {
+            return true;
+        }
+        for key in [
+            "claim_conflicts",
+            "semantic_conflicts",
+            "odb_merge_conflicts",
+        ] {
+            if obj
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                return true;
+            }
+        }
+        if obj
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item["verdict"]["state"].as_str() == Some("conflict"))
+            })
+        {
+            return true;
+        }
+        false
+    }
+
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+    if check_object(obj) {
+        return true;
+    }
+    for facet in ["collision_risk", "radar", "merge_conflicts"] {
+        if let Some(sub) = obj.get(facet).and_then(Value::as_object) {
+            if check_object(sub) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Builds the final `CliOutput` for `waylode-mcp collisions`: exit `5` when
+/// conflicts are confirmed, exit `3` when no conflicts are confirmed but the
+/// scan is incomplete, and exit `0` when clean and complete.
+fn collisions_outcome(
+    repo_path: &str,
+    path: Option<&str>,
+    collision_risk: Value,
+    radar: Option<Value>,
+    merge_conflicts: Option<Value>,
+    json_output: bool,
+    compact: bool,
+) -> CliOutput {
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("repo_path".into(), json!(repo_path));
+    if let Some(rel) = path {
+        envelope.insert("path".into(), json!(rel));
+    }
+    envelope.insert("collision_risk".into(), collision_risk);
+    if let Some(r) = radar {
+        envelope.insert("radar".into(), r);
+    }
+    if let Some(m) = merge_conflicts {
+        envelope.insert("merge_conflicts".into(), m);
+    }
+    let payload_without_summary = Value::Object(envelope);
+    let incomplete = incomplete_parts(&payload_without_summary);
+    let conflicts = has_conflicts(&payload_without_summary);
+
+    let mut final_map = match payload_without_summary {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    final_map.insert("conflicts_found".into(), json!(conflicts));
+    final_map.insert("incomplete".into(), json!(!incomplete.is_empty()));
+    let envelope = Value::Object(final_map);
+
+    let code = if conflicts {
+        exit_status::CONFLICTS_FOUND
+    } else if !incomplete.is_empty() {
+        exit_status::INCOMPLETE
+    } else {
+        exit_status::OK
+    };
+
+    let stdout = if compact {
+        format!("{envelope}\n")
+    } else if json_output {
+        pretty(&envelope)
+    } else {
+        format_collisions_summary(repo_path, path, &envelope, &incomplete)
+    };
+
+    let stderr = if incomplete.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "waylode-mcp collisions: the answer is incomplete ({}); read its error fields before relying on it\n",
+            incomplete.join(", ")
+        )
+    };
+
+    CliOutput {
+        code,
+        stdout,
+        stderr,
+    }
+}
+
+/// Concise human-readable summary for `waylode-mcp collisions` when neither
+/// `--json` nor `--compact` is passed.
+fn format_collisions_summary(
+    repo_path: &str,
+    path: Option<&str>,
+    envelope: &Value,
+    incomplete: &[String],
+) -> String {
+    let conflicts = envelope["conflicts_found"].as_bool().unwrap_or(false);
+    let risk = &envelope["collision_risk"];
+    let scanned = risk["scanned_worktrees"].as_u64().unwrap_or(0);
+    let scope = match path {
+        Some(rel) => format!("{repo_path} (path: {rel})"),
+        None => repo_path.to_owned(),
+    };
+
+    if !conflicts {
+        if !incomplete.is_empty() {
+            return format!(
+                "No confirmed collisions in {scope}, but scan was incomplete ({}).\n",
+                incomplete.join(", ")
+            );
+        }
+        return format!("No collisions detected in {scope} (scanned {scanned} worktree(s)).\n");
+    }
+
+    let mut out = format!("Collisions detected in {scope}:\n");
+
+    let overlapping = risk["overlapping_files"].as_u64().unwrap_or(0);
+    if overlapping > 0 {
+        out.push_str(&format!("  Overlapping dirty files ({overlapping}):\n"));
+        if let Some(items) = risk["items"].as_array() {
+            for item in items.iter().take(20) {
+                let file = item["path"].as_str().unwrap_or("?");
+                let parties: Vec<String> = item["worktrees"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|wt| {
+                        wt["branch"]
+                            .as_str()
+                            .filter(|b| !b.is_empty())
+                            .or_else(|| wt["path"].as_str())
+                            .unwrap_or("?")
+                            .to_owned()
+                    })
+                    .collect();
+                if parties.is_empty() {
+                    out.push_str(&format!("    - {file}\n"));
+                } else {
+                    out.push_str(&format!("    - {file} ({})\n", parties.join(", ")));
+                }
+            }
+        }
+    }
+
+    let shared_files = risk["shared_worktree_files"].as_u64().unwrap_or(0);
+    if shared_files > 0 {
+        out.push_str(&format!(
+            "  Shared-worktree dirty files ({shared_files}):\n"
+        ));
+        if let Some(shared) = risk["shared_worktrees"].as_array() {
+            for wt in shared.iter().take(10) {
+                let wt_path = wt["path"].as_str().unwrap_or("?");
+                let files: Vec<&str> = wt["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .take(10)
+                    .collect();
+                if files.is_empty() {
+                    out.push_str(&format!("    - {wt_path}\n"));
+                } else {
+                    out.push_str(&format!("    - {wt_path}: {}\n", files.join(", ")));
+                }
+            }
+        }
+    }
+
+    if let Some(radar) = envelope.get("radar") {
+        if let Some(claims) = radar["claim_conflicts"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+        {
+            out.push_str(&format!("  Claim conflicts ({}):\n", claims.len()));
+            for item in claims.iter().take(10) {
+                let a = item["agent_a"].as_str().unwrap_or("?");
+                let b = item["agent_b"].as_str().unwrap_or("?");
+                let files: Vec<&str> = item["overlapping_files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .take(5)
+                    .collect();
+                out.push_str(&format!("    - {a} <-> {b}: {}\n", files.join(", ")));
+            }
+        }
+        if let Some(sem) = radar["semantic_conflicts"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+        {
+            out.push_str(&format!("  Semantic conflicts ({}):\n", sem.len()));
+            for item in sem.iter().take(10) {
+                let a = item["branch_a"]
+                    .as_str()
+                    .or_else(|| item["worktree_a"].as_str())
+                    .unwrap_or("?");
+                let b = item["branch_b"]
+                    .as_str()
+                    .or_else(|| item["worktree_b"].as_str())
+                    .unwrap_or("?");
+                let rel = item["relation"].as_str().unwrap_or("overlap");
+                out.push_str(&format!("    - {a} <-> {b} ({rel})\n"));
+            }
+        }
+        if let Some(odb) = radar["odb_merge_conflicts"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+        {
+            out.push_str(&format!("  ODB merge conflicts ({}):\n", odb.len()));
+            for item in odb.iter().take(10) {
+                let a = item["branch_a"]
+                    .as_str()
+                    .or_else(|| item["worktree_a"].as_str())
+                    .unwrap_or("?");
+                let b = item["branch_b"]
+                    .as_str()
+                    .or_else(|| item["worktree_b"].as_str())
+                    .unwrap_or("?");
+                let paths: Vec<&str> = item["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .take(5)
+                    .collect();
+                if paths.is_empty() {
+                    out.push_str(&format!("    - {a} <-> {b}\n"));
+                } else {
+                    out.push_str(&format!("    - {a} <-> {b}: {}\n", paths.join(", ")));
+                }
+            }
+        }
+    }
+
+    if let Some(merge) = envelope.get("merge_conflicts") {
+        let conflict_pairs: Vec<&Value> = merge["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["verdict"]["state"].as_str() == Some("conflict"))
+            .collect();
+        if !conflict_pairs.is_empty() {
+            out.push_str(&format!("  Merge conflicts ({}):\n", conflict_pairs.len()));
+            for pair in conflict_pairs.iter().take(10) {
+                let a = pair["a_path"].as_str().unwrap_or("?");
+                let b = pair["b_path"].as_str().unwrap_or("?");
+                let paths: Vec<&str> = pair["verdict"]["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .take(5)
+                    .collect();
+                if paths.is_empty() {
+                    out.push_str(&format!("    - {a} <-> {b}\n"));
+                } else {
+                    out.push_str(&format!("    - {a} <-> {b}: {}\n", paths.join(", ")));
+                }
+            }
+        }
+    }
+
+    if !incomplete.is_empty() {
+        out.push_str(&format!(
+            "  Note: scan was also incomplete ({}).\n",
+            incomplete.join(", ")
+        ));
+    }
+    out
 }
 
 /// One line per tool: name, `read` or `write`, and the first line of its
@@ -2115,7 +2684,7 @@ fn incomplete_parts(payload: &Value) -> Vec<String> {
     /// that say the *answer* is cut are read there.
     fn says_partial(key: &str, field: &Value, in_row: bool) -> bool {
         match key {
-            "deferred" | "truncated" | "deadline_expired" => *field == true,
+            "deferred" | "truncated" | "deadline_expired" | "claims_truncated" => *field == true,
             resources::RESULT_TRUNCATION_KEY => !field.is_null(),
             "walk_incomplete" => *field == true || field.as_str().is_some_and(|s| !s.is_empty()),
             "ok" => !in_row && *field == false,
@@ -2124,7 +2693,11 @@ fn incomplete_parts(payload: &Value) -> Vec<String> {
             // `error`. `error: ""` is the success form of some tools and
             // `null` is none, so only a non-empty string counts.
             "available" => !in_row && *field == false,
-            "error" => !in_row && field.as_str().is_some_and(|s| !s.is_empty()),
+            "error" | "claims_error" => !in_row && field.as_str().is_some_and(|s| !s.is_empty()),
+            "worktrees_unscanned" | "unscanned_worktrees" => {
+                !in_row && field.as_u64().is_some_and(|n| n > 0)
+            }
+            "scan_errors" => !in_row && field.as_array().is_some_and(|a| !a.is_empty()),
             other => !in_row && other.ends_with("_ok") && *field == false,
         }
     }
@@ -3362,7 +3935,7 @@ mod cli_tests {
         );
         assert_eq!(
             lines.next(),
-            Some("commands: tools, describe, call, read, trust")
+            Some("commands: tools, describe, call, read, trust, collisions")
         );
         assert_eq!(lines.next(), None);
     }
@@ -3606,5 +4179,417 @@ mod cli_tests {
         };
         assert_eq!(eof_input.read(&mut buf).unwrap(), 0);
         drop(sender);
+    }
+
+    #[test]
+    fn collisions_is_routed_and_parses_all_options() {
+        assert_eq!(
+            invocation(&args(&["collisions"])),
+            Invocation::Command(args(&["collisions"]))
+        );
+        assert_eq!(
+            parse(&["collisions"]),
+            Ok(CliCommand::Collisions {
+                repo: None,
+                path: None,
+                radar: false,
+                merge: false,
+                json: false,
+                compact: false,
+                timeout: call_budget(),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "collisions",
+                "--repo",
+                "/abs/repo",
+                "--path",
+                "src/lib.rs",
+                "--radar",
+                "--merge",
+                "--json",
+                "--compact",
+                "--timeout-ms",
+                "2500",
+            ]),
+            Ok(CliCommand::Collisions {
+                repo: Some("/abs/repo".into()),
+                path: Some("src/lib.rs".into()),
+                radar: true,
+                merge: true,
+                json: true,
+                compact: true,
+                timeout: Duration::from_millis(2500),
+            })
+        );
+        for (bad, wanted) in [
+            (&["collisions", "--repo"][..], "--repo needs"),
+            (&["collisions", "--repo", ""][..], "must not be empty"),
+            (
+                &["collisions", "--repo", "/a", "--repo", "/b"][..],
+                "given twice",
+            ),
+            (&["collisions", "--path"][..], "--path needs"),
+            (&["collisions", "--path", ""][..], "must not be empty"),
+            (
+                &["collisions", "--path", "a", "--path", "b"][..],
+                "given twice",
+            ),
+            (&["collisions", "--unknown"][..], "unknown option"),
+            (&["collisions", "/abs/repo"][..], "positional argument"),
+            (&["collisions", "--timeout-ms", "0"][..], "--timeout-ms"),
+        ] {
+            let refused = parse(bad).unwrap_err();
+            assert!(refused.contains(wanted), "{bad:?}: {refused}");
+        }
+    }
+
+    #[test]
+    fn incomplete_parts_flags_claims_and_radar_partial_fields() {
+        for (payload, named) in [
+            (
+                json!({ "ok": true, "claims_error": "unreadable claims.json" }),
+                "claims_error",
+            ),
+            (
+                json!({ "ok": true, "claims_truncated": true }),
+                "claims_truncated",
+            ),
+            (
+                json!({ "ok": true, "worktrees_unscanned": 2 }),
+                "worktrees_unscanned",
+            ),
+            (
+                json!({ "ok": true, "unscanned_worktrees": 1 }),
+                "unscanned_worktrees",
+            ),
+            (
+                json!({
+                    "ok": true,
+                    "scan_errors": [{ "worktree": "/wt", "error": "git status failed" }]
+                }),
+                "scan_errors",
+            ),
+            (
+                json!({
+                    "collisions": { "ok": true, "claims_error": "corrupt line" }
+                }),
+                "collisions.claims_error",
+            ),
+        ] {
+            let call_out = call_outcome(&text_result(&payload), true);
+            assert_eq!(call_out.code, exit_status::INCOMPLETE, "{payload}");
+            assert!(
+                call_out.stderr.contains(named),
+                "{payload}: {}",
+                call_out.stderr
+            );
+
+            let read_resp = response(json!({
+                "contents": [{
+                    "uri": "waylode://radar/repo",
+                    "mimeType": "application/json",
+                    "text": payload.to_string()
+                }]
+            }));
+            let read_out = read_outcome(&read_resp, true);
+            assert_eq!(read_out.code, exit_status::INCOMPLETE, "{payload}");
+            assert!(
+                read_out.stderr.contains(named),
+                "{payload}: {}",
+                read_out.stderr
+            );
+        }
+
+        // Clean zero/empty/false values must not trigger exit 3.
+        for clean in [
+            json!({
+                "ok": true,
+                "claims_error": "",
+                "claims_truncated": false,
+                "worktrees_unscanned": 0,
+                "unscanned_worktrees": 0,
+                "scan_errors": []
+            }),
+            json!({
+                "ok": true,
+                "claims_error": null,
+                "scan_errors": []
+            }),
+        ] {
+            let out = call_outcome(&text_result(&clean), true);
+            assert_eq!(out.code, exit_status::OK, "{clean}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn has_conflicts_detects_all_conflict_signals() {
+        assert!(!has_conflicts(&json!({
+            "overlapping_files": 0,
+            "shared_worktree_files": 0,
+            "claim_conflicts": [],
+            "semantic_conflicts": [],
+            "odb_merge_conflicts": [],
+            "items": [
+                { "verdict": { "state": "clean" } },
+                { "verdict": { "state": "unknown", "reason": "timeout" } }
+            ]
+        })));
+        for conflicting in [
+            json!({ "overlapping_files": 1 }),
+            json!({ "shared_worktree_files": 2 }),
+            json!({ "claim_conflicts": [{ "agent_a": "a", "agent_b": "b" }] }),
+            json!({ "semantic_conflicts": [{ "relation": "same_csr_node" }] }),
+            json!({ "odb_merge_conflicts": [{ "state": "conflict", "paths": ["a.rs"] }] }),
+            json!({ "items": [{ "verdict": { "state": "conflict", "paths": ["a.rs"] } }] }),
+            json!({ "radar": { "claim_conflicts": [{ "agent_a": "a" }] } }),
+            json!({ "merge_conflicts": { "items": [{ "verdict": { "state": "conflict" } }] } }),
+        ] {
+            assert!(has_conflicts(&conflicting), "{conflicting}");
+        }
+    }
+
+    #[test]
+    fn collisions_exit_codes_cover_zero_through_five() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        // Exit 0: clean scan (default human-readable and --json / --compact).
+        let clean_risk = json!({
+            "ok": true,
+            "error": "",
+            "overlapping_files": 0,
+            "shared_worktree_files": 0,
+            "scanned_worktrees": 2,
+            "unscanned_worktrees": 0,
+            "truncated": false,
+            "items": []
+        });
+        let ok_human = collisions_outcome(
+            &repo_str,
+            None,
+            clean_risk.clone(),
+            None,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(ok_human.code, exit_status::OK);
+        assert!(
+            ok_human.stdout.contains("No collisions detected"),
+            "{}",
+            ok_human.stdout
+        );
+        assert!(ok_human.stderr.is_empty());
+
+        let ok_json =
+            collisions_outcome(&repo_str, None, clean_risk.clone(), None, None, true, false);
+        assert_eq!(ok_json.code, exit_status::OK);
+        let parsed: Value = serde_json::from_str(&ok_json.stdout).expect("valid pretty JSON");
+        assert_eq!(parsed["conflicts_found"], false);
+        assert_eq!(parsed["incomplete"], false);
+
+        let ok_compact =
+            collisions_outcome(&repo_str, None, clean_risk.clone(), None, None, false, true);
+        assert_eq!(ok_compact.code, exit_status::OK);
+        assert_eq!(ok_compact.stdout.lines().count(), 1);
+        let _: Value = serde_json::from_str(&ok_compact.stdout).expect("valid compact JSON");
+
+        // Exit 1: tool error (isError: true) or non-git repository.
+        let non_git = execute_collisions(
+            Some(dir.path().to_str().unwrap()),
+            None,
+            false,
+            false,
+            false,
+            false,
+            Duration::from_secs(5),
+            |_| panic!("should fail before calling tool"),
+        );
+        assert_eq!(non_git.code, exit_status::TOOL_ERROR, "{non_git:?}");
+
+        let tool_err = execute_collisions(
+            Some(&repo_str),
+            None,
+            false,
+            false,
+            false,
+            false,
+            Duration::from_secs(5),
+            |_| {
+                response(json!({
+                    "content": [{ "type": "text", "text": "boom" }],
+                    "isError": true
+                }))
+            },
+        );
+        assert_eq!(tool_err.code, exit_status::TOOL_ERROR, "{tool_err:?}");
+        assert!(tool_err.stderr.contains("boom"), "{}", tool_err.stderr);
+
+        // Exit 2: bad CLI usage.
+        let usage_code = run_one_shot(&args(&["collisions", "--bogus"]));
+        assert_eq!(usage_code, exit_status::USAGE);
+
+        // Exit 3: incomplete scan with no confirmed conflicts.
+        let partial_risk = json!({
+            "ok": true,
+            "error": "",
+            "overlapping_files": 0,
+            "shared_worktree_files": 0,
+            "scanned_worktrees": 1,
+            "unscanned_worktrees": 1,
+            "claims_error": "corrupt claims",
+            "truncated": false,
+            "items": []
+        });
+        let incomplete_out =
+            collisions_outcome(&repo_str, None, partial_risk, None, None, false, false);
+        assert_eq!(incomplete_out.code, exit_status::INCOMPLETE);
+        assert!(
+            incomplete_out.stderr.contains("unscanned_worktrees"),
+            "{}",
+            incomplete_out.stderr
+        );
+        assert!(
+            incomplete_out.stderr.contains("claims_error"),
+            "{}",
+            incomplete_out.stderr
+        );
+
+        // Exit 4: timeout.
+        let timed_out = execute_collisions(
+            Some(&repo_str),
+            None,
+            false,
+            false,
+            false,
+            false,
+            Duration::from_millis(25),
+            |ready| {
+                std::thread::sleep(Duration::from_secs(3));
+                ready.panicked()
+            },
+        );
+        assert_eq!(timed_out.code, exit_status::TIMED_OUT, "{timed_out:?}");
+
+        // Exit 5: confirmed conflicts (even if scan is also incomplete, conflicts win with stderr warning).
+        let conflict_risk = json!({
+            "ok": true,
+            "error": "",
+            "overlapping_files": 1,
+            "shared_worktree_files": 0,
+            "scanned_worktrees": 2,
+            "unscanned_worktrees": 1,
+            "truncated": false,
+            "items": [{
+                "path": "src/lib.rs",
+                "worktrees": [
+                    { "path": "/repo", "branch": "main" },
+                    { "path": "/repo-wt", "branch": "feat" }
+                ]
+            }]
+        });
+        let conflict_out =
+            collisions_outcome(&repo_str, None, conflict_risk, None, None, false, false);
+        assert_eq!(conflict_out.code, exit_status::CONFLICTS_FOUND);
+        assert!(
+            conflict_out.stdout.contains("src/lib.rs"),
+            "{}",
+            conflict_out.stdout
+        );
+        assert!(
+            conflict_out.stderr.contains("unscanned_worktrees"),
+            "{}",
+            conflict_out.stderr
+        );
+    }
+
+    #[test]
+    fn collisions_against_two_worktrees_exits_five_and_clears_to_zero() {
+        use waylode_lib::procguard::LockedSpawn;
+
+        let dir = tempfile::tempdir().unwrap();
+        let main_wt = dir.path().join("main");
+        let feat_wt = dir.path().join("feat");
+        std::fs::create_dir_all(&main_wt).unwrap();
+
+        let git = |cwd: &std::path::Path, argv: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(argv)
+                .status_locked()
+                .expect("spawn git");
+            assert!(status.success(), "git {argv:?} failed in {}", cwd.display());
+        };
+
+        git(&main_wt, &["init", "-q", "-b", "main"]);
+        std::fs::write(main_wt.join("shared.txt"), "base\n").unwrap();
+        git(&main_wt, &["add", "shared.txt"]);
+        git(
+            &main_wt,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        git(
+            &main_wt,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                feat_wt.to_str().unwrap(),
+            ],
+        );
+
+        // Edit the same file in both worktrees -> exit 5.
+        std::fs::write(main_wt.join("shared.txt"), "main edit\n").unwrap();
+        std::fs::write(feat_wt.join("shared.txt"), "feat edit\n").unwrap();
+
+        let catalog = mcp::tools();
+        let overlap = execute(
+            CliCommand::Collisions {
+                repo: Some(main_wt.to_string_lossy().into_owned()),
+                path: None,
+                radar: false,
+                merge: false,
+                json: false,
+                compact: false,
+                timeout: Duration::from_secs(60),
+            },
+            &catalog,
+        );
+        assert_eq!(overlap.code, exit_status::CONFLICTS_FOUND, "{overlap:?}");
+        assert!(overlap.stdout.contains("shared.txt"), "{}", overlap.stdout);
+
+        // Clear the overlap in feat worktree -> exit 0.
+        std::fs::write(feat_wt.join("shared.txt"), "base\n").unwrap();
+        let clean = execute(
+            CliCommand::Collisions {
+                repo: Some(main_wt.to_string_lossy().into_owned()),
+                path: None,
+                radar: false,
+                merge: false,
+                json: true,
+                compact: false,
+                timeout: Duration::from_secs(60),
+            },
+            &catalog,
+        );
+        assert_eq!(clean.code, exit_status::OK, "{clean:?}");
+        let parsed: Value = serde_json::from_str(&clean.stdout).expect("JSON output");
+        assert_eq!(parsed["conflicts_found"], false);
+        assert_eq!(parsed["incomplete"], false);
     }
 }

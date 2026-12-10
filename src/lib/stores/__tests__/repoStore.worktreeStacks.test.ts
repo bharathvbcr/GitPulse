@@ -134,18 +134,20 @@ describe("repository family on open tabs", () => {
 });
 
 describe("a family learned after the first open", () => {
-  /** A store restored from storage that already holds MAIN and one worktree. */
+  /** A store restored from a persisted workspace lacking cached commonDir. */
   async function restoredWith(invoke: InvokeFn) {
-    const storage = memoryStorage();
-    const seed = createRepoStore({
-      invoke: makeInvoke(),
-      storage,
-      caseInsensitive: true,
-      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-      filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    const storage = memoryStorage({
+      gitpulse_workspace_v1: JSON.stringify({
+        version: 1,
+        tabs: [
+          { path: MAIN, pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+          { path: wt("a"), pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+        ],
+        activePath: wt("a"),
+        recents: [wt("a"), MAIN],
+        lastClosed: [],
+      }),
     });
-    await seed.openRepo(MAIN);
-    await seed.openRepo(wt("a"));
     const store = createRepoStore({
       invoke,
       storage,
@@ -252,7 +254,7 @@ describe("a family learned after the first open", () => {
     expect(atFirstRead!.families[0]).toBeTruthy();
     expect(atFirstRead!.families[0]).toBe(atFirstRead!.families[2]);
     expect(reads[0]).toBe(MAIN);
-    expect(new Set(reads)).toEqual(new Set([MAIN, wt("a"), OTHER]));
+    expect(new Set(reads)).toEqual(new Set([MAIN]));
     expect(get(store).openTabs.find((t) => t.isActive)?.path).toBe(MAIN);
   });
 

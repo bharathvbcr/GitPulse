@@ -68,4 +68,16 @@ describe("onboarding integration and native permission purposes", () => {
       /function replayWalkthrough\(\) \{\s*onClose\?\.\(\);\s*productTour\.open\(\);\s*\}/,
     );
   });
+
+  it("offers opt-in walkthrough entry on Welcome, omits the global first-run card, and keeps CoachMark clear of toasts", () => {
+    const app = read("src/App.svelte");
+    expect(app).toContain('data-testid="welcome-walkthrough-trigger"');
+    expect(app).toContain('new CustomEvent("waylode:open-walkthrough")');
+    expect(app).not.toContain("showFirstRunCard");
+    expect(app).not.toContain("bottom-10 right-6");
+    // The palette coach mark is no longer mounted (the Getting started checklist's
+    // "Try Command Palette" item replaced it); if it ever returns it must sit
+    // below the header, clear of ToastContainer.
+    if (app.includes("<CoachMark")) expect(app).toContain('class="top-14 right-6"');
+  });
 });

@@ -58,6 +58,9 @@ use crate::insights::{self, same_path, CollisionRisk, InsightsSnapshot};
 
 pub mod advisory_once;
 pub mod deliver;
+pub mod guard_env;
+#[cfg(unix)]
+pub mod guard_shim;
 mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]
@@ -77,7 +80,7 @@ mod notify_input;
 mod notify_outcome;
 use notify_drops::{DropSnapshot, NotifyDrops};
 pub use notify_input::SESSION_END_HOST_TIMEOUT;
-#[cfg(not(unix))]
+#[cfg(all(not(unix), test))]
 use notify_outcome::send_unsupported as notify_send;
 pub use notify_outcome::{diagnostic, Diagnostic, HookError, SendError};
 pub mod signal_guard;
@@ -173,10 +176,131 @@ pub fn read_input(reader: impl std::io::Read + Send + 'static) -> Result<HookInp
     read_input_within(reader, BUDGET)
 }
 
-fn read_input_within(
-    reader: impl std::io::Read + Send + 'static,
+/// Non-blocking `poll(2)` reader over a raw Unix file descriptor clamped to
+/// [`TOTAL_BUDGET`]. Restores the descriptor's original status flags on drop.
+#[cfg(unix)]
+pub(super) struct PollFdReader {
+    fd: std::os::fd::RawFd,
+    deadline: std::time::Instant,
+    _guard: crate::output::NonBlockingGuard,
+}
+
+#[cfg(unix)]
+impl PollFdReader {
+    pub(super) fn new(fd: std::os::fd::RawFd, budget: Duration) -> std::io::Result<Self> {
+        let budget = clamp_to_total(budget, STARTED.get().copied());
+        if budget.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "hook stdin deadline exceeded",
+            ));
+        }
+        let guard = crate::output::NonBlockingGuard::enter(fd)?;
+        Ok(Self {
+            fd,
+            deadline: std::time::Instant::now() + budget,
+            _guard: guard,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Read for PollFdReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let left = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "hook stdin deadline exceeded",
+                ));
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid stack-allocated `pollfd` for one descriptor.
+            let rc = unsafe { libc::poll(&mut pfd, 1, crate::output::poll_timeout_ms(left)) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "hook stdin deadline exceeded",
+                ));
+            }
+            if (pfd.revents & libc::POLLNVAL) != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+            }
+
+            // SAFETY: `buf` is a valid mutable slice and `self.fd` is open.
+            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_input_from_fd(fd: std::os::fd::RawFd, budget: Duration) -> Result<HookInput, String> {
+    let reader = match PollFdReader::new(fd, budget) {
+        Ok(reader) => reader,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(
+                "hook stdin deadline exceeded or reader could not run; no decision".to_string(),
+            );
+        }
+        Err(e) => return Err(format!("could not read hook stdin: {e}")),
+    };
+    let mut bytes = Vec::new();
+    match reader
+        .take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(
+                "hook stdin deadline exceeded or reader could not run; no decision".to_string(),
+            );
+        }
+        Err(e) => return Err(format!("could not read hook stdin: {e}")),
+    }
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err("hook stdin exceeded its 4 MiB limit".into());
+    }
+    let input = std::str::from_utf8(&bytes).map_err(|e| format!("hook stdin is not UTF-8: {e}"))?;
+    parse_input(input)
+}
+
+fn read_input_within<R: std::io::Read + Send + 'static>(
+    reader: R,
     budget: Duration,
 ) -> Result<HookInput, String> {
+    #[cfg(unix)]
+    if std::any::TypeId::of::<R>() == std::any::TypeId::of::<std::io::Stdin>() {
+        drop(reader);
+        return read_input_from_fd(libc::STDIN_FILENO, budget);
+    }
     within_budget(budget, move || {
         let mut bytes = Vec::new();
         reader
@@ -451,10 +575,12 @@ impl HookInput {
         // is the safe direction.
         let file_path = first_non_empty([
             string_at(tool_input, "file_path"),
+            string_at(tool_input, "path"),
             string_at(tool_input, "notebook_path"),
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
             string_at(tool_args, "file_path"),
+            string_at(Some(value), "file_path"),
         ]);
         let cwd = first_non_empty([string_at(Some(value), "cwd"), first_workspace_root(value)]);
         let hook_event_name = first_non_empty([
@@ -551,7 +677,7 @@ fn incoming_edit(value: &Value) -> Option<insights::IncomingEdit> {
         "Write" | "NotebookEdit" | "write_file" | "write_to_file" | "notebook_edit" => {
             Some(insights::IncomingEdit::WholeFile)
         }
-        "Edit" => Some(insights::IncomingEdit::Replacing(vec![string_at(
+        "Edit" | "StrReplace" => Some(insights::IncomingEdit::Replacing(vec![string_at(
             input,
             "old_string",
         )])),
@@ -2404,7 +2530,8 @@ fn write_op(tool_name: &str, file: &Path) -> &'static str {
         | "replace_file_content"
         | "multi_edit"
         | "multi_replace_file_content"
-        | "notebook_edit" => "modify",
+        | "notebook_edit"
+        | "StrReplace" => "modify",
         t if FILE_WRITE_TOOLS.contains(&t) => "modify",
         _ => "write",
     }
@@ -2826,20 +2953,27 @@ fn judged_by_app_in(dir: PathBuf, cwd: &str, command: &str) -> Option<ScopedVerd
         cwd: cwd.to_string(),
         command: command.to_string(),
     };
-    // Detached at the deadline, like every other wait on another process here.
-    let answer = within_budget(GATE_APP_DEADLINE + Duration::from_millis(100), move || {
-        reach_owner(&dir, GATE_APP_DEADLINE)
-            .ok_or_else(|| "no GitPulse is answering".to_string())?
-            .gate(&request, GATE_APP_DEADLINE)
-    });
+    // Socket timeouts bound the exchange directly on the calling thread without
+    // spawning a redundant worker thread.
+    let budget = clamp_to_total(GATE_APP_DEADLINE, STARTED.get().copied());
+    let deadline = std::time::Instant::now() + budget;
+    let answer = if budget.is_zero() {
+        Err("the app missed its deadline".to_string())
+    } else {
+        reach_owner(&dir, budget)
+            .ok_or_else(|| "no GitPulse is answering".to_string())
+            .and_then(|owner| {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("the app missed its deadline".to_string());
+                }
+                owner.gate(&request, remaining)
+            })
+    };
     let reply = match answer {
-        Some(Ok(reply)) => reply,
-        Some(Err(why)) => {
+        Ok(reply) => reply,
+        Err(why) => {
             log::debug!(target: "hooks", "command gate: judging it here, the app did not: {why}");
-            return None;
-        }
-        None => {
-            log::debug!(target: "hooks", "command gate: judging it here, the app missed its deadline");
             return None;
         }
     };
@@ -5497,12 +5631,8 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
 fn report_agent_session_meta(_repo_root: &str, _input: &HookInput) {}
 
 /// Repo-relative edit or Antigravity plan artifact extracted from a successful
-/// file-modifying `PostToolUse` hook payload for live "Follow Agent" split panes.
-///
-/// Only `report_agent_touched_file` (macOS) sends it, and the tests read it on
-/// every host, so it exists on macOS and under `cfg(test)`.
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
+/// file-modifying `PostToolUse` hook payload for observed claim recording and
+/// live "Follow Agent" split panes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TouchedFileReport {
     pub repo: String,
@@ -5510,8 +5640,6 @@ pub(crate) struct TouchedFileReport {
     pub artifact: bool,
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 fn normalize_normal_relative(rel: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -5533,8 +5661,6 @@ fn normalize_normal_relative(rel: &Path) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFileReport> {
     if input.incoming.is_none()
         || input.hook_event_name == "PostToolUseFailure"
@@ -5591,6 +5717,36 @@ pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFi
             ..
         } => None,
     }
+}
+
+/// Records an observed file claim after a successful file-editing tool call on
+/// `notify tool_finished`. Bounded in time and silent on failure so a slow or
+/// unwritable claim store never interrupts an agent turn.
+fn record_post_tool_claim(input: &HookInput) {
+    let sid = input.session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let Some(report) = extract_touched_file_report(input) else {
+        return;
+    };
+    if report.artifact {
+        return;
+    }
+    let repo = PathBuf::from(report.repo);
+    let sid = sid.to_string();
+    let path = report.path;
+    let cwd = input.cwd.clone();
+    let _ = within_budget(Duration::from_millis(200), move || {
+        let _ = crate::insights::claims::record_observed_with(
+            &repo,
+            &sid,
+            &path,
+            &cwd,
+            crate::insights::claims::now_ms(),
+            false,
+        );
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -5678,6 +5834,7 @@ fn summary(name: &str) -> &'static str {
         }
         "worktree-remove" => "WorktreeRemove: remove the worktree",
         "lease" => "lease -- <program> [args]: run a build once a build slot is free",
+        "guard-shim" => "guard-shim -- <program> [args]: gate a command through Signal Guard and command policy before exec",
         _ => "",
     }
 }
@@ -5734,10 +5891,12 @@ pub fn identity() -> String {
 }
 
 /// What this binary does besides answer a hook: it is the build-lease wrapper
-/// (`gitpulse-hook lease -- cargo build`, `lease_wrapper`). Advertised on the
-/// `--version` line so `mcp:doctor` can tell a binary that has it from an older
-/// one, but not a hook subcommand: no host sends it and `dispatch` refuses it.
-pub const BINARY_MODES: [&str; 1] = ["lease"];
+/// (`waylode-hook lease -- cargo build`, `lease_wrapper`) and the PATH
+/// command-guard shim (`waylode-hook guard-shim -- pkill ...`, `guard_shim`).
+/// Advertised on the `--version` line so `mcp:doctor` and symlink validators
+/// can tell a binary that serves them from an older one, but not hook
+/// subcommands: no host sends them and `dispatch` refuses them.
+pub const BINARY_MODES: [&str; 2] = ["lease", "guard-shim"];
 
 /// Routes one parsed payload to its handler.
 ///
@@ -5753,7 +5912,7 @@ pub fn dispatch(
         "collision-guard" => Ok(run_collision_guard(input)),
         "command-gate" => Ok(run_command_gate(input)),
         "session-brief" => Ok(run_session_brief(input)),
-        "notify" => run_notify(argument, input, notify_send, notify_outcome::TRANSPORT_AVAILABLE),
+        "notify" => run_notify_direct(argument, input),
         "deliver" => deliver::run(input),
         "peer-inbox" => Ok(run_peer_inbox(input)),
         "stop-or-notify" => run_stop_or_notify(input),
@@ -6305,13 +6464,11 @@ fn deliver_within(
 
 fn peer_inbox_in_default(input: &HookInput) -> Option<PeerInboxReady> {
     peer_inbox_in_default_with(input, |active| {
-        let _ = run_notify_within(
+        let _ = run_notify_direct_within(
             Some("prompt_submitted"),
             active,
-            notify_send,
             &notify_drops::PROCESS_DROPS,
             Some(Duration::from_millis(300)),
-            notify_outcome::TRANSPORT_AVAILABLE,
         );
     })
 }
@@ -6555,13 +6712,11 @@ pub fn run_stop_or_notify(input: &HookInput) -> Result<HookOutput, HookError> {
         }
     }
     let (event, notify_input) = stop_notify_target(input);
-    run_notify_within(
+    run_notify_direct_within(
         Some(event),
         &notify_input,
-        notify_send,
         &notify_drops::PROCESS_DROPS,
         Some(Duration::from_millis(800)),
-        notify_outcome::TRANSPORT_AVAILABLE,
     )
 }
 
@@ -6677,6 +6832,68 @@ pub(crate) const SESSION_END_NOTIFY_BUDGET: Duration = Duration::from_millis(300
 /// own notification settings, which report whether the socket is listening and
 /// how many reports it has accepted — a place the user looks when they wonder
 /// why nothing arrives, rather than one that interrupts them when they do not.
+/// Production `notify` path: runs the deadline-bounded socket exchange directly
+/// on the calling thread via [`crate::deadline::DeadlineStream`] without
+/// spawning a redundant `within_budget_typed` worker thread.
+fn run_notify_direct(argument: Option<&str>, input: &HookInput) -> Result<HookOutput, HookError> {
+    if argument == Some("turn_finished") {
+        if let Some(root) = trusted_hook_root(input) {
+            let _ = upsert_hook_peers_fanout(&root, input, "idle");
+        }
+    } else if argument == Some("session_ended") {
+        if let Some(root) = trusted_hook_root(input) {
+            let owned_input = input.clone();
+            let _ = within_budget(Duration::from_millis(200), move || {
+                let _ = upsert_hook_peers_fanout(&root, &owned_input, "exited");
+            });
+        }
+    }
+    let out = run_notify_direct_within(argument, input, &notify_drops::PROCESS_DROPS, None);
+    if argument == Some("tool_finished") {
+        report_agent_touched_file(input);
+    }
+    out
+}
+
+fn run_notify_direct_within(
+    argument: Option<&str>,
+    input: &HookInput,
+    drops: &NotifyDrops,
+    send_budget: Option<Duration>,
+) -> Result<HookOutput, HookError> {
+    let Some(event) = argument.and_then(crate::alerts::bridge::event) else {
+        return Err(format!(
+            "unknown notify event '{}'; expected one of {}",
+            argument.unwrap_or_default(),
+            crate::alerts::bridge::EVENTS
+                .iter()
+                .map(|event| event.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into());
+    };
+    if event.role != crate::alerts::bridge::Role::Banner && session_env().is_none() {
+        return Ok(HookOutput::silent());
+    }
+    let path =
+        notify_outcome::socket_for_send(notify_outcome::TRANSPORT_AVAILABLE, socket_path_from_env)?;
+    let payload = notify_payload(event, input);
+    let send_budget = send_budget.unwrap_or_else(|| notify_input::budgets_for(event.name).1);
+    let send_budget = clamp_to_total(send_budget, STARTED.get().copied());
+    match notify_send_within(&path, &payload, send_budget) {
+        Ok(()) => Ok(HookOutput::silent()),
+        Err(SendError::NoReply) => Err(missed_reply(
+            event.name,
+            drops,
+            &path,
+            session_env().as_deref(),
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
 fn run_notify(
     argument: Option<&str>,
     input: &HookInput,
@@ -6707,6 +6924,7 @@ fn run_notify(
         transport_available,
     );
     if argument == Some("tool_finished") {
+        record_post_tool_claim(input);
         report_agent_touched_file(input);
     }
     out
@@ -6725,6 +6943,7 @@ fn run_notify(
 /// every platform. Taking the platform constant here instead made every
 /// injected-sender test on Windows answer "unsupported" before reaching the
 /// closure it was written to observe.
+#[cfg(test)]
 fn run_notify_within(
     argument: Option<&str>,
     input: &HookInput,
@@ -6766,6 +6985,7 @@ fn socket_path_from_env() -> Option<std::path::PathBuf> {
 /// [`run_notify_within`] with the transport's availability and the path lookup
 /// passed in, so a macOS test can drive the order that matters on Windows: the
 /// transport is checked before the path is resolved.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_notify_with(
     argument: Option<&str>,
@@ -7100,16 +7320,37 @@ fn notify_payload(event: &crate::alerts::bridge::Event, input: &HookInput) -> St
     Value::Object(report).to_string()
 }
 
-/// Sends one report down the notification socket. On a platform with no such
-/// transport the stand-in is [`notify_outcome::send_unsupported`], which says so
-/// instead of failing.
+/// Sends one report down the notification socket within `budget`, bounding the
+/// exchange directly with [`crate::deadline::DeadlineStream`].
 #[cfg(unix)]
-fn notify_send(path: &std::path::Path, payload: &str) -> Result<(), SendError> {
+fn notify_send_within(
+    path: &std::path::Path,
+    payload: &str,
+    budget: Duration,
+) -> Result<(), SendError> {
+    if budget.is_zero() {
+        return Err(SendError::NoReply);
+    }
     let stream = std::os::unix::net::UnixStream::connect(path)
         // A connect that fails is a failure, never a missed reply: nothing was
         // sent, and `EAGAIN` here is a full accept backlog, not a timeout.
         .map_err(|e| SendError::Failed(format!("{}: {e}", path.display())))?;
-    exchange(stream, payload, NOTIFY_BUDGET)
+    exchange(stream, payload, budget)
+}
+
+#[cfg(not(unix))]
+fn notify_send_within(
+    path: &std::path::Path,
+    payload: &str,
+    _budget: Duration,
+) -> Result<(), SendError> {
+    notify_outcome::send_unsupported(path, payload)
+}
+
+/// Sends one report down the notification socket using [`NOTIFY_BUDGET`].
+#[cfg(all(unix, test))]
+fn notify_send(path: &std::path::Path, payload: &str) -> Result<(), SendError> {
+    notify_send_within(path, payload, NOTIFY_BUDGET)
 }
 
 /// One report and its answer over a connected socket, inside one deadline.
@@ -7788,6 +8029,77 @@ mod tests {
             input.is_cursor,
             "cursor_version must select the Cursor stdout schema"
         );
+    }
+
+    #[test]
+    fn cursor_pre_tool_use_renders_deny_and_ask_and_never_emits_allow() {
+        let edit_input = parse_input(
+            &json!({
+                "hook_event_name": "preToolUse",
+                "cursor_version": "3.20.7",
+                "tool_name": "StrReplace",
+                "tool_input": { "path": "/repo/src/lib.rs" },
+                "workspace_roots": ["/repo"],
+            })
+            .to_string(),
+        )
+        .expect("Cursor preToolUse edit payload parses");
+        assert_eq!(edit_input.host, HostKind::Cursor);
+        assert_eq!(edit_input.file_path, "/repo/src/lib.rs");
+        assert_eq!(
+            write_op(&edit_input.tool_name, Path::new("/repo/src/lib.rs")),
+            "modify"
+        );
+
+        let ask_out = HookOutput {
+            hook_specific_output: Some(decision(
+                PRE_TOOL_USE,
+                PermissionDecision::Ask,
+                "Another worktree holds src/lib.rs dirty.".to_string(),
+            )),
+            system_message: None,
+        };
+        let rendered_ask: Value = serde_json::from_str(
+            &ask_out
+                .render_for_host(HostKind::Cursor, PRE_TOOL_USE)
+                .expect("Cursor ask renders JSON"),
+        )
+        .unwrap();
+        assert_eq!(rendered_ask["permission"], "ask");
+        assert!(rendered_ask["user_message"]
+            .as_str()
+            .unwrap()
+            .contains("src/lib.rs"));
+        assert!(rendered_ask["agent_message"]
+            .as_str()
+            .unwrap()
+            .contains("src/lib.rs"));
+
+        let deny_out = HookOutput {
+            hook_specific_output: Some(decision(
+                PRE_TOOL_USE,
+                PermissionDecision::Deny,
+                "Command blocked by Manvi policy.".to_string(),
+            )),
+            system_message: None,
+        };
+        let rendered_deny: Value = serde_json::from_str(
+            &deny_out
+                .render_for_host(HostKind::Cursor, PRE_TOOL_USE)
+                .expect("Cursor deny renders JSON"),
+        )
+        .unwrap();
+        assert_eq!(rendered_deny["permission"], "deny");
+        assert!(rendered_deny["agent_message"]
+            .as_str()
+            .unwrap()
+            .contains("Manvi policy"));
+
+        // Fail-safe invariant: clean / no-decision outputs never emit "allow".
+        let clean = HookOutput::default();
+        assert!(clean
+            .render_for_host(HostKind::Cursor, PRE_TOOL_USE)
+            .is_none());
     }
 
     /// `cwd` is the documented Claude field and must still win when both land.
@@ -13196,8 +13508,15 @@ done
         expected.extend(BINARY_MODES);
         assert_eq!(served, expected);
         assert!(served.contains(&"lease"), "the lease wrapper is advertised");
+        assert!(
+            served.contains(&"guard-shim"),
+            "the command-guard shim is advertised"
+        );
         #[cfg(unix)]
-        assert_eq!(BINARY_MODES, [lease_wrapper::SUBCOMMAND]);
+        assert_eq!(
+            BINARY_MODES,
+            [lease_wrapper::SUBCOMMAND, guard_shim::SUBCOMMAND]
+        );
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 
@@ -14257,6 +14576,210 @@ done
                 }
             }));
             assert_eq!(extract_touched_file_report(&failed_edit), None);
+        }
+
+        #[test]
+        fn run_notify_tool_finished_records_observed_claims_for_antigravity_and_cursor() {
+            let repo = crate::test_support::git_repo();
+            let canon_repo = std::fs::canonicalize(repo.path()).unwrap();
+            std::fs::create_dir_all(canon_repo.join("src")).unwrap();
+            let agy_file = canon_repo.join("src/agy.rs");
+            let cursor_file = canon_repo.join("src/cursor.rs");
+            std::fs::write(&agy_file, "pub fn a() {}\n").unwrap();
+            std::fs::write(&cursor_file, "pub fn c() {}\n").unwrap();
+
+            let agy_sid = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+            let cursor_sid = "7d1f3b52-44aa-4c0e-9d21-6a0b8e5c1f77";
+
+            // Antigravity PostToolUse payload (camelCase toolCall.args.Path)
+            let agy_input = HookInput::from_value(&json!({
+                "hookEventName": "PostToolUse",
+                "cwd": canon_repo.to_string_lossy(),
+                "conversationId": agy_sid,
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": agy_file.to_string_lossy(),
+                        "Content": "pub fn a() { 1 }\n"
+                    }
+                }
+            }));
+            let agy_out = run_notify(
+                Some("tool_finished"),
+                &agy_input,
+                |_, _| Ok(()),
+                INJECTED_TRANSPORT,
+            )
+            .unwrap();
+            assert!(
+                agy_out.is_silent(),
+                "run_notify must stay silent on stdout: {agy_out:?}"
+            );
+
+            // Cursor postToolUse payload (conversation_id + top-level file_path + StrReplace)
+            let cursor_input = HookInput::from_value(&json!({
+                "hook_event_name": "postToolUse",
+                "cursor_version": "2.0.0",
+                "conversation_id": cursor_sid,
+                "workspace_roots": [canon_repo.to_string_lossy()],
+                "tool_name": "StrReplace",
+                "file_path": cursor_file.to_string_lossy(),
+                "tool_input": {
+                    "old_string": "pub fn c() {}",
+                    "new_string": "pub fn c() { 2 }"
+                }
+            }));
+            assert_eq!(cursor_input.file_path, cursor_file.to_string_lossy());
+            let cursor_out = run_notify(
+                Some("tool_finished"),
+                &cursor_input,
+                |_, _| Ok(()),
+                INJECTED_TRANSPORT,
+            )
+            .unwrap();
+            assert!(
+                cursor_out.is_silent(),
+                "run_notify must stay silent on stdout: {cursor_out:?}"
+            );
+
+            let read = crate::insights::claims::read_for_worktree(
+                &canon_repo,
+                crate::insights::claims::now_ms(),
+            )
+            .expect("read_for_worktree should succeed");
+            assert!(
+                read.rows.iter().any(|c| {
+                    c.source == crate::insights::claims::ClaimSource::Observed
+                        && c.session_id.as_deref() == Some(agy_sid)
+                        && c.path == "src/agy.rs"
+                }),
+                "Antigravity edit should append an observed claim: {:?}",
+                read.rows
+            );
+            assert!(
+                read.rows.iter().any(|c| {
+                    c.source == crate::insights::claims::ClaimSource::Observed
+                        && c.session_id.as_deref() == Some(cursor_sid)
+                        && c.path == "src/cursor.rs"
+                }),
+                "Cursor edit should append an observed claim: {:?}",
+                read.rows
+            );
+        }
+
+        #[test]
+        fn run_notify_tool_finished_skips_claims_on_error_or_failure_event() {
+            let repo = crate::test_support::git_repo();
+            let canon_repo = std::fs::canonicalize(repo.path()).unwrap();
+            std::fs::create_dir_all(canon_repo.join("src")).unwrap();
+            let target = canon_repo.join("src/fail.rs");
+            std::fs::write(&target, "pub fn f() {}\n").unwrap();
+
+            // 1. PostToolUseFailure with empty error string -> skipped.
+            let failure_event = HookInput::from_value(&json!({
+                "hook_event_name": "PostToolUseFailure",
+                "session_id": "sess-failure-event",
+                "cwd": canon_repo.to_string_lossy(),
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": target.to_string_lossy(),
+                    "old_string": "a",
+                    "new_string": "b"
+                }
+            }));
+            run_notify(
+                Some("tool_finished"),
+                &failure_event,
+                |_, _| Ok(()),
+                INJECTED_TRANSPORT,
+            )
+            .unwrap();
+
+            // 2. Non-empty input.error on PostToolUse -> skipped.
+            let errored_tool = HookInput::from_value(&json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "sess-error-field",
+                "cwd": canon_repo.to_string_lossy(),
+                "tool_name": "Write",
+                "error": "permission denied",
+                "tool_input": {
+                    "file_path": target.to_string_lossy()
+                }
+            }));
+            run_notify(
+                Some("tool_finished"),
+                &errored_tool,
+                |_, _| Ok(()),
+                INJECTED_TRANSPORT,
+            )
+            .unwrap();
+
+            let read = crate::insights::claims::read_for_worktree(
+                &canon_repo,
+                crate::insights::claims::now_ms(),
+            )
+            .expect("read_for_worktree should succeed");
+            assert!(
+                read.rows.is_empty(),
+                "failed tool calls must not append observed claims: {:?}",
+                read.rows
+            );
+        }
+
+        #[test]
+        fn is_session_live_in_shared_recognizes_hydrated_codex_cursor_and_manvi_sessions() {
+            let repo = crate::test_support::git_repo();
+            let repo_str = repo.path().to_string_lossy().into_owned();
+            let make_session = |kind: &str, pid: u32, sid: &str| insights::LiveSession {
+                kind: kind.to_string(),
+                pid,
+                entrypoint: "cli".to_string(),
+                status: "running".to_string(),
+                cwd: repo_str.clone(),
+                tree: None,
+                run_id: None,
+                parent_pid: None,
+                session_id: Some(sid.to_string()),
+                proc_start: None,
+                registry_cwd: Some(repo_str.clone()),
+                start_us: Some(1_000),
+                is_caller: false,
+                ide_hosted: kind == "cursor",
+                terminal_session_id: None,
+            };
+            let shared = insights::SharedWorktree {
+                path: repo_str.clone(),
+                branch: Some("main".to_string()),
+                sessions: vec![
+                    make_session("codex", 101, "codex-sid-live"),
+                    make_session("cursor", 102, "cursor-sid-live"),
+                    make_session("manvi", 103, "manvi-sid-live"),
+                ],
+                files: Vec::new(),
+                scanned: true,
+                truncated: false,
+            };
+            let mut peers = None;
+            let mut agy_homes = None;
+            for sid in ["codex-sid-live", "cursor-sid-live", "manvi-sid-live"] {
+                assert!(
+                    is_session_live_in_shared(
+                        &shared,
+                        &mut peers,
+                        &mut agy_homes,
+                        repo.path(),
+                        sid,
+                    ),
+                    "hydrated session {sid} must be recognized as live in shared checkout"
+                );
+            }
+            assert!(!is_session_live_in_shared(
+                &shared,
+                &mut peers,
+                &mut agy_homes,
+                repo.path(),
+                "unknown-sid",
+            ));
         }
     }
 
@@ -16758,5 +17281,74 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod poll_fd_reader_tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    #[test]
+    fn stalled_pipe_times_out_within_budget_without_worker_thread_and_restores_flags() {
+        let (reader, _writer) = crate::procguard::with_inheritance_lock(|| {
+            let mut fds = [-1; 2];
+            // SAFETY: pipe initializes two owned descriptors on success.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+        });
+
+        let flags_before = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags_before & libc::O_NONBLOCK, 0);
+
+        LAST_WORKER_CPU.set(None);
+        let started = std::time::Instant::now();
+        let err = read_input_from_fd(reader.as_raw_fd(), Duration::from_millis(60))
+            .expect_err("stalled pipe must time out");
+        assert!(err.contains("deadline exceeded"), "{err}");
+        assert!(started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(1)));
+        assert_eq!(
+            LAST_WORKER_CPU.get(),
+            None,
+            "Unix poll(2) stdin read must not spawn a within_budget worker thread"
+        );
+
+        let flags_after = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            flags_after & libc::O_NONBLOCK,
+            0,
+            "PollFdReader must restore original blocking flag on drop"
+        );
+    }
+
+    #[test]
+    fn ready_pipe_parses_json_without_worker_thread_and_restores_flags() {
+        let (reader, mut writer) = crate::procguard::with_inheritance_lock(|| {
+            let mut fds = [-1; 2];
+            // SAFETY: pipe initializes two owned descriptors on success.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+        });
+
+        writer
+            .write_all(br#"{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"Bash"}"#)
+            .unwrap();
+        drop(writer);
+
+        LAST_WORKER_CPU.set(None);
+        let input = read_input_from_fd(reader.as_raw_fd(), Duration::from_secs(1))
+            .expect("ready pipe should parse");
+        assert_eq!(input.session_id, "s1");
+        assert_eq!(input.tool_name, "Bash");
+        assert_eq!(
+            LAST_WORKER_CPU.get(),
+            None,
+            "Unix poll(2) stdin read must not spawn a within_budget worker thread"
+        );
+
+        let flags_after = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags_after & libc::O_NONBLOCK, 0);
     }
 }

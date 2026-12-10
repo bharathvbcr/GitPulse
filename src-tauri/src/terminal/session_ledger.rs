@@ -25,8 +25,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// `reason` of a `running` row whose session an older-protocol terminal host holds.
 pub const OLDER_HOST_REASON: &str =
@@ -50,6 +51,11 @@ pub const REOPEN_SURVIVAL_MS: u64 = 20_000;
 /// How many times a host that connects later may re-run the startup reconcile
 /// that its first attempt could not complete.
 pub const MAX_RECONCILE_RETRIES: u32 = 6;
+/// Quiet window before coalesced metadata updates (titles, lazy settle writes)
+/// are flushed to disk by the background ledger writer.
+const DEBOUNCE_QUIET_WINDOW: Duration = Duration::from_millis(500);
+/// Maximum hold before a continuous burst of metadata updates is flushed.
+const DEBOUNCE_MAX_HOLD: Duration = Duration::from_millis(2_000);
 
 /// Durable JSONL filename inside GitPulse's config directory.
 pub const SESSION_LEDGER_FILE: &str = "terminal-sessions.v1.jsonl";
@@ -322,12 +328,239 @@ struct LedgerState {
     /// Exits for sessions with no row yet, oldest first, at most
     /// [`MAX_EARLY_EXITS`]. In memory only: a restart reconciles instead.
     early_exits: std::collections::VecDeque<EarlyExit>,
+    /// Monotonic counter incremented under `state.lock()` on every persisted
+    /// mutation so out-of-order snapshot handoffs after lock release never
+    /// overwrite a newer state.
+    generation: u64,
+}
+
+struct LedgerSnapshot {
+    generation: u64,
+    entries: Vec<Entry>,
+}
+
+struct WriterState {
+    pending: Option<LedgerSnapshot>,
+    latest_submitted_gen: u64,
+    flushed_gen: u64,
+    first_dirty_at: Option<Instant>,
+    last_dirty_at: Option<Instant>,
+    urgent_gen: u64,
+    shutdown: bool,
+    exited: bool,
+}
+
+struct LedgerWriter {
+    path: PathBuf,
+    shared: Arc<(Mutex<WriterState>, Condvar)>,
+    write_count: Arc<AtomicUsize>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl LedgerWriter {
+    fn spawn(path: PathBuf) -> Self {
+        let shared = Arc::new((
+            Mutex::new(WriterState {
+                pending: None,
+                latest_submitted_gen: 0,
+                flushed_gen: 0,
+                first_dirty_at: None,
+                last_dirty_at: None,
+                urgent_gen: 0,
+                shutdown: false,
+                exited: false,
+            }),
+            Condvar::new(),
+        ));
+        let write_count = Arc::new(AtomicUsize::new(0));
+        let thread_shared = shared.clone();
+        let thread_count = write_count.clone();
+        let thread_path = path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("session-ledger-writer".into())
+            .spawn(move || {
+                run_ledger_writer(thread_path, thread_shared, thread_count);
+            });
+        let handle = match spawned {
+            Ok(h) => Some(h),
+            Err(error) => {
+                log::warn!(
+                    target: "terminal",
+                    "could not spawn session-ledger-writer thread; falling back to inline writes: {error}"
+                );
+                let (lock, _) = &*shared;
+                lock.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .exited = true;
+                None
+            }
+        };
+        Self {
+            path,
+            shared,
+            write_count,
+            handle: Mutex::new(handle),
+        }
+    }
+
+    fn submit(&self, snapshot: LedgerSnapshot, immediate: bool) {
+        let target_gen = snapshot.generation;
+        let (lock, cvar) = &*self.shared;
+        let mut ws = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ws.exited {
+            let entries = snapshot.entries;
+            drop(ws);
+            self.write_inline(&entries);
+            return;
+        }
+        let now = Instant::now();
+        if snapshot.generation > ws.latest_submitted_gen {
+            ws.latest_submitted_gen = snapshot.generation;
+            ws.pending = Some(snapshot);
+            if ws.first_dirty_at.is_none() {
+                ws.first_dirty_at = Some(now);
+            }
+            ws.last_dirty_at = Some(now);
+        }
+        if immediate {
+            ws.urgent_gen = ws.urgent_gen.max(target_gen);
+            cvar.notify_all();
+            while ws.flushed_gen < target_gen && !ws.exited {
+                ws = cvar
+                    .wait(ws)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        } else {
+            cvar.notify_all();
+        }
+    }
+
+    fn flush_pending(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut ws = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target_gen = ws.latest_submitted_gen;
+        if ws.flushed_gen >= target_gen || ws.exited {
+            return;
+        }
+        ws.urgent_gen = ws.urgent_gen.max(target_gen);
+        cvar.notify_all();
+        while ws.flushed_gen < target_gen && !ws.exited {
+            ws = cvar
+                .wait(ws)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn write_inline(&self, entries: &[Entry]) {
+        if let Err(error) = write_entries_atomically(&self.path, entries) {
+            log::warn!(
+                target: "terminal",
+                "could not persist session ledger to {}: {error}",
+                self.path.display()
+            );
+        } else {
+            self.write_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn shutdown_and_join(&self) {
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut ws = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ws.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_ledger_writer(
+    path: PathBuf,
+    shared: Arc<(Mutex<WriterState>, Condvar)>,
+    write_count: Arc<AtomicUsize>,
+) {
+    let (lock, cvar) = &*shared;
+    let mut ws = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if ws.pending.is_some() {
+            let now = Instant::now();
+            let urgent = ws.urgent_gen > ws.flushed_gen || ws.shutdown;
+            let quiet_deadline = ws
+                .last_dirty_at
+                .map(|t| t + DEBOUNCE_QUIET_WINDOW)
+                .unwrap_or(now);
+            let max_deadline = ws
+                .first_dirty_at
+                .map(|t| t + DEBOUNCE_MAX_HOLD)
+                .unwrap_or(now);
+            let deadline = quiet_deadline.min(max_deadline);
+
+            if urgent || now >= deadline {
+                let snap = ws.pending.take().unwrap();
+                ws.first_dirty_at = None;
+                ws.last_dirty_at = None;
+                drop(ws);
+
+                if let Err(error) = write_entries_atomically(&path, &snap.entries) {
+                    log::warn!(
+                        target: "terminal",
+                        "could not persist session ledger to {}: {error}",
+                        path.display()
+                    );
+                } else {
+                    write_count.fetch_add(1, Ordering::Relaxed);
+                }
+
+                ws = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ws.flushed_gen = ws.flushed_gen.max(snap.generation);
+                cvar.notify_all();
+                continue;
+            }
+
+            let wait_for = deadline.saturating_duration_since(now);
+            let (guard, _) = cvar
+                .wait_timeout(ws, wait_for)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ws = guard;
+            continue;
+        }
+
+        if ws.shutdown {
+            break;
+        }
+
+        ws = cvar
+            .wait(ws)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    ws.exited = true;
+    cvar.notify_all();
 }
 
 /// Thread-safe, bounded durable store for hosted terminal tab recovery rows.
 pub struct SessionLedger {
     path: Option<PathBuf>,
     state: Mutex<LedgerState>,
+    /// Dedicated background writer for durable ledgers; `None` for in-memory
+    /// ledgers so unit tests spawn no background threads.
+    writer: Option<LedgerWriter>,
     /// Append-only record of every spawn, attach, detach, close request and
     /// exit, beside the ledger. `None` for an in-memory ledger.
     lifecycle: Option<RotatingJsonl>,
@@ -349,6 +582,14 @@ pub struct SessionLedger {
     elsewhere: Mutex<HashMap<String, &'static str>>,
 }
 
+impl Drop for SessionLedger {
+    fn drop(&mut self) {
+        if let Some(writer) = &self.writer {
+            writer.shutdown_and_join();
+        }
+    }
+}
+
 /// What a close needs to know about a session, from its ledger row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionBrief {
@@ -367,7 +608,9 @@ impl SessionLedger {
                 entries: Vec::new(),
                 load_error: None,
                 early_exits: std::collections::VecDeque::new(),
+                generation: 0,
             }),
+            writer: None,
             lifecycle: None,
             archive: None,
             repaired_on_open: AtomicUsize::new(0),
@@ -412,13 +655,16 @@ impl SessionLedger {
                 (Vec::new(), Some(error))
             }
         };
+        let writer = LedgerWriter::spawn(path.clone());
         let ledger = Self {
             path: Some(path),
             state: Mutex::new(LedgerState {
                 entries,
                 load_error,
                 early_exits: std::collections::VecDeque::new(),
+                generation: 0,
             }),
+            writer: Some(writer),
             lifecycle,
             archive,
             repaired_on_open: AtomicUsize::new(0),
@@ -434,11 +680,14 @@ impl SessionLedger {
         if trimmed_on_load {
             // The evicted rows are archived now; rewriting the file keeps the
             // next open from archiving them a second time.
-            let guard = ledger
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ledger.persist_locked(&guard.entries);
+            let snapshot = {
+                let mut guard = ledger
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ledger.snapshot_locked(&mut guard)
+            };
+            ledger.persist_immediate(snapshot);
         }
         ledger
     }
@@ -511,6 +760,29 @@ impl SessionLedger {
         self.brief(terminal_id).is_some_and(|brief| brief.protected)
     }
 
+    /// Terminal IDs of all live, unwithdrawn rows currently marked protected.
+    pub fn protected_terminal_ids(&self) -> Vec<String> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        for entry in guard.entries.iter().rev() {
+            let Entry::Valid(row) = entry else { continue };
+            let Some(tid) = row.terminal_id.as_deref() else {
+                continue;
+            };
+            if !seen.insert(tid.to_owned()) {
+                continue;
+            }
+            if row.protected && !row.withdrawn && row.end_state == SessionEndState::Running {
+                ids.push(tid.to_owned());
+            }
+        }
+        ids
+    }
+
     /// Sets or clears the protected flag on the newest row for `terminal_id`.
     /// Returns whether the flag changed (false for an unknown session).
     pub fn set_protected(&self, terminal_id: &str, protected: bool) -> bool {
@@ -530,9 +802,13 @@ impl SessionLedger {
             }
             break;
         }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if changed {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_immediate(snapshot);
         changed
     }
 
@@ -562,9 +838,13 @@ impl SessionLedger {
                 }
             }
         }
-        if changed > 0 {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if changed > 0 {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_immediate(snapshot);
         changed
     }
 
@@ -587,9 +867,13 @@ impl SessionLedger {
             }
             break;
         }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if changed {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_immediate(snapshot);
         changed
     }
 
@@ -675,12 +959,13 @@ impl SessionLedger {
         let spawned_terminal = row.terminal_id.clone();
         guard.entries.push(Entry::Valid(Box::new(row)));
         let evicted = enforce_bound(&mut guard.entries);
-        self.persist_locked(&guard.entries);
+        let snapshot = self.snapshot_locked(&mut guard);
         let early = spawned_terminal.as_deref().and_then(|id| {
             let at = guard.early_exits.iter().position(|e| e.terminal_id == id)?;
             guard.early_exits.remove(at)
         });
         drop(guard);
+        self.persist_immediate(snapshot);
         if let (Some(early), Some(id)) = (early, spawned_terminal.as_deref()) {
             // The session already ended: record it now, as if in order.
             self.record_exit(id, early.facts());
@@ -733,9 +1018,13 @@ impl SessionLedger {
             }
             break;
         }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if changed {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_debounced(snapshot);
         (changed, offer_changed)
     }
 
@@ -774,9 +1063,13 @@ impl SessionLedger {
             }
             break;
         }
-        if persist {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if persist {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_debounced(snapshot);
         resolved.or(live_clean)
     }
 
@@ -814,9 +1107,13 @@ impl SessionLedger {
         if let Some(id) = confirmed {
             changed |= confirm_reopen(&mut guard.entries, &id);
         }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if changed {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_immediate(snapshot);
         changed
     }
 
@@ -851,9 +1148,13 @@ impl SessionLedger {
         if let Some(id) = confirmed {
             changed |= confirm_reopen(&mut guard.entries, &id);
         }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if changed {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_immediate(snapshot);
         changed
     }
 
@@ -889,9 +1190,13 @@ impl SessionLedger {
         if let Some(id) = confirmed {
             confirm_reopen(&mut guard.entries, &id);
         }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if changed {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_immediate(snapshot);
         changed
     }
 
@@ -935,8 +1240,18 @@ impl SessionLedger {
             ensure_agy_fallback(row);
             count += 1;
         }
-        if count > 0 || settled {
-            self.persist_locked(&guard.entries);
+        let snapshot = if count > 0 || settled {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        if snapshot.is_some() {
+            self.persist_immediate(snapshot);
+        } else {
+            // Ensure any queued debounced metadata updates (such as recent
+            // title changes) are durably flushed before teardown sends SIGHUP.
+            self.flush_pending();
         }
         count
     }
@@ -973,9 +1288,13 @@ impl SessionLedger {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let changed = settle_reopens(&mut guard.entries, now);
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if changed {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_immediate(snapshot);
         changed
     }
 
@@ -1008,9 +1327,13 @@ impl SessionLedger {
                 repaired += 1;
             }
         }
-        if repaired > 0 {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if repaired > 0 {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_immediate(snapshot);
         repaired
     }
 
@@ -1124,9 +1447,13 @@ impl SessionLedger {
                 fail_reopen(&mut guard.entries, &id, &why)
             };
         }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if changed {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_immediate(snapshot);
         changed
     }
 
@@ -1189,15 +1516,19 @@ impl SessionLedger {
         if settle_reopens(&mut guard.entries, now) {
             count += 1;
         }
-        if count > 0 {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if count > 0 {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
         *self
             .elsewhere
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = elsewhere;
         self.reconcile_pending.store(false, Ordering::Release);
         self.reconcile_attempts.store(0, Ordering::Release);
+        drop(guard);
+        self.persist_immediate(snapshot);
         // Rows repaired while opening count as changed the first time, so the
         // caller emits the view for them too.
         count + self.repaired_on_open.swap(0, Ordering::Relaxed)
@@ -1235,9 +1566,13 @@ impl SessionLedger {
                 }
             }
         }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if changed {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_immediate(snapshot);
         changed
     }
 
@@ -1258,7 +1593,9 @@ impl SessionLedger {
             }
         }
         let row = updated?;
-        self.persist_locked(&guard.entries);
+        let snapshot = self.snapshot_locked(&mut guard);
+        drop(guard);
+        self.persist_immediate(snapshot);
         Some(project_valid_row(&row, |prov, sid| {
             conversation::check_session_resumability(prov, Some(sid), Path::new(&row.cwd))
         }))
@@ -1312,9 +1649,13 @@ impl SessionLedger {
                 _ => {}
             }
         }
-        if dirty {
-            self.persist_locked(&guard.entries);
-        }
+        let snapshot = if dirty {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
+        drop(guard);
+        self.persist_immediate(snapshot);
         found
             .map(|offer| SessionReopenCheck { offer })
             .ok_or_else(|| format!("Session ledger row {row_id:?} was not found."))
@@ -1339,9 +1680,11 @@ impl SessionLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if settle_reopens(&mut guard.entries, now_ms()) {
-            self.persist_locked(&guard.entries);
-        }
+        let settle_snapshot = if settle_reopens(&mut guard.entries, now_ms()) {
+            self.snapshot_locked(&mut guard)
+        } else {
+            None
+        };
         // Rows an unconfirmed reopen is standing in for: hidden while it runs
         // even when they name no conversation (agy's continue sentinel).
         let reopening: HashSet<&str> = guard
@@ -1442,12 +1785,15 @@ impl SessionLedger {
             .iter()
             .filter(|o| o.end_state == SessionEndState::Unreadable)
             .count();
-        SessionLedgerView {
+        let view = SessionLedgerView {
             offers,
             reopenable_count,
             unreadable_count,
             reconcile_pending: self.reconcile_pending(),
-        }
+        };
+        drop(guard);
+        self.persist_debounced(settle_snapshot);
+        view
     }
 
     /// Projects the durable ledger against live transcript directories on disk.
@@ -1486,17 +1832,39 @@ impl SessionLedger {
             .collect()
     }
 
-    fn persist_locked(&self, entries: &[Entry]) {
-        let Some(path) = &self.path else {
-            return;
-        };
-        if let Err(error) = write_entries_atomically(path, entries) {
-            log::warn!(
-                target: "terminal",
-                "could not persist session ledger to {}: {error}",
-                path.display()
-            );
+    fn snapshot_locked(&self, state: &mut LedgerState) -> Option<LedgerSnapshot> {
+        self.writer.as_ref()?;
+        state.generation = state.generation.wrapping_add(1);
+        Some(LedgerSnapshot {
+            generation: state.generation,
+            entries: state.entries.clone(),
+        })
+    }
+
+    fn persist_debounced(&self, snapshot: Option<LedgerSnapshot>) {
+        if let (Some(writer), Some(snap)) = (&self.writer, snapshot) {
+            writer.submit(snap, false);
         }
+    }
+
+    fn persist_immediate(&self, snapshot: Option<LedgerSnapshot>) {
+        if let (Some(writer), Some(snap)) = (&self.writer, snapshot) {
+            writer.submit(snap, true);
+        }
+    }
+
+    fn flush_pending(&self) {
+        if let Some(writer) = &self.writer {
+            writer.flush_pending();
+        }
+    }
+
+    /// Number of completed atomic writes by the background writer (for tests).
+    #[cfg(test)]
+    fn disk_write_count(&self) -> usize {
+        self.writer
+            .as_ref()
+            .map_or(0, |w| w.write_count.load(Ordering::Acquire))
     }
 }
 
@@ -3566,5 +3934,161 @@ mod tests {
             serde_json::from_str(line).expect("preserved v2 row must remain valid JSON");
         assert_eq!(reparsed["v"], 2);
         assert_eq!(reparsed["payload"], padding);
+    }
+
+    #[test]
+    fn rapid_set_title_burst_coalesces_into_at_most_two_atomic_disk_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_LEDGER_FILE);
+        let ledger = SessionLedger::open(&path);
+        ledger.record_spawn(spawn_spec(
+            "term-burst",
+            "claude",
+            Some(UUID_1),
+            Path::new("/repo"),
+            None,
+        ));
+        let writes_before_burst = ledger.disk_write_count();
+        assert_eq!(writes_before_burst, 1);
+
+        for i in 0..100 {
+            let title = format!("Agent working step {i}");
+            let (changed, _) = ledger.set_title("term-burst", Some(&title), false);
+            assert!(changed);
+        }
+
+        // Wait for the 500 ms debounce quiet window to flush the coalesced snapshot.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while ledger.disk_write_count() == writes_before_burst && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let burst_writes = ledger.disk_write_count() - writes_before_burst;
+        assert!(
+            (1..=2).contains(&burst_writes),
+            "expected 100 rapid set_title calls to coalesce into 1..=2 atomic disk writes, got {burst_writes}"
+        );
+
+        let reopened = SessionLedger::open(&path);
+        assert_eq!(
+            reopened
+                .resolved_title_for_terminal("term-burst", None)
+                .as_deref(),
+            Some("Agent working step 99")
+        );
+    }
+
+    #[test]
+    fn lifecycle_writes_are_immediately_visible_on_disk_upon_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_LEDGER_FILE);
+        let ledger = SessionLedger::open(&path);
+
+        // record_spawn is immediately durable on return.
+        ledger.record_spawn(spawn_spec(
+            "term-life-1",
+            "claude",
+            Some(UUID_1),
+            Path::new("/repo"),
+            None,
+        ));
+        let on_disk = fs::read_to_string(&path).expect("ledger file written by record_spawn");
+        assert!(on_disk.contains("term-life-1"));
+        assert!(on_disk.contains("\"running\""));
+
+        // Debounced title followed by record_exit: both are immediately visible on disk.
+        ledger.set_title("term-life-1", Some("Before exit"), false);
+        assert!(ledger.record_exit("term-life-1", ExitFacts::reaped(false, Some(0), None)));
+        let on_disk = fs::read_to_string(&path).expect("ledger file written by record_exit");
+        assert!(on_disk.contains("\"exited_clean\""));
+        assert!(on_disk.contains("Before exit"));
+
+        // Debounced title on a running session followed by mark_app_quit: immediately durable.
+        ledger.record_spawn(spawn_spec(
+            "term-life-2",
+            "codex",
+            Some(UUID_2),
+            Path::new("/repo"),
+            None,
+        ));
+        ledger.set_title("term-life-2", Some("Before quit"), false);
+        assert_eq!(ledger.mark_app_quit(), 1);
+        let on_disk = fs::read_to_string(&path).expect("ledger file written by mark_app_quit");
+        assert!(on_disk.contains("\"app_quit\""));
+        assert!(on_disk.contains("Before quit"));
+
+        // Even when mark_app_quit transitions 0 running rows, it flushes queued metadata writes.
+        ledger.set_title("term-life-2", Some("Renamed while quit"), true);
+        assert_eq!(ledger.mark_app_quit(), 0);
+        let on_disk = fs::read_to_string(&path).expect("ledger file flushed by mark_app_quit");
+        assert!(on_disk.contains("Renamed while quit"));
+    }
+
+    #[test]
+    fn concurrent_title_bursts_and_lifecycle_writes_preserve_durability() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_LEDGER_FILE);
+        let ledger = Arc::new(SessionLedger::open(&path));
+        ledger.record_spawn(spawn_spec(
+            "term-conc-0",
+            "shell",
+            None,
+            Path::new("/repo"),
+            None,
+        ));
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let l = ledger.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..50 {
+                    let title = format!("t{t}-{i}");
+                    l.set_title("term-conc-0", Some(&title), false);
+                    let _ = l.resolved_title_for_terminal("term-conc-0", Some(&title));
+                }
+            }));
+        }
+
+        ledger.record_spawn(spawn_spec(
+            "term-conc-1",
+            "claude",
+            None,
+            Path::new("/repo"),
+            None,
+        ));
+        assert!(ledger.bind_native_id("term-conc-1", "claude", UUID_3));
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(ledger.mark_app_quit(), 2);
+
+        let reopened = SessionLedger::open(&path);
+        let view = reopened.view_with(|_, _| Transcript::Found);
+        let offer = view
+            .offers
+            .iter()
+            .find(|o| o.terminal_id.as_deref() == Some("term-conc-1"))
+            .expect("concurrently spawned session must survive on disk");
+        assert_eq!(offer.end_state, SessionEndState::AppQuit);
+        assert_eq!(offer.native_id.as_deref(), Some(UUID_3));
+    }
+
+    #[test]
+    fn in_memory_ledger_spawns_no_background_writer() {
+        let ledger = SessionLedger::in_memory();
+        assert!(ledger.writer.is_none());
+        ledger.record_spawn(spawn_spec(
+            "term-mem",
+            "shell",
+            None,
+            Path::new("/repo"),
+            None,
+        ));
+        assert_eq!(
+            ledger.set_title("term-mem", Some("Quick"), false),
+            (true, false)
+        );
+        assert_eq!(ledger.mark_app_quit(), 1);
     }
 }

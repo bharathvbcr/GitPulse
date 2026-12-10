@@ -29,6 +29,23 @@ export const VIEW_TABS: readonly ViewTab[] = ["work", "mavi", "code", "history",
 
 export interface PersistedTab {
   path: string;
+  /**
+   * Cached repository display name from the last successful resolve.
+   * Additive on v1: an older build ignores it and derives a fallback name
+   * from `path` until resolution completes.
+   */
+  name?: string;
+  /**
+   * Cached bare-repository flag from the last successful resolve.
+   * Additive on v1; omitted when false so older builds ignore it.
+   */
+  isBare?: boolean;
+  /**
+   * Cached canonical common Git directory shared by worktrees of the same
+   * repository, enabling frame-one worktree family grouping before any IPC
+   * runs. Additive on v1; omitted when absent.
+   */
+  commonDir?: string | null;
   pinned: boolean;
   group?: string | null;
   /** Own tab color. Omitted when unset so an older build ignores it. */
@@ -381,6 +398,15 @@ export function coalescePersistedWorkspace(
     const next: PersistedTab = { ...tab, group };
     if (color) next.color = color;
     else delete next.color;
+    if (next.name === undefined && prior?.name !== undefined) {
+      next.name = prior.name;
+      if (next.isBare === undefined && prior.isBare !== undefined) {
+        next.isBare = prior.isBare;
+      }
+    }
+    if (next.commonDir === undefined && prior?.commonDir !== undefined) {
+      next.commonDir = prior.commonDir;
+    }
     merged.push(next);
   };
 
@@ -544,6 +570,9 @@ export function workspaceToPersisted(
   sessions: Record<
     string,
     {
+      name?: string;
+      isBare?: boolean;
+      commonDir?: string | null;
       activeTab?: ViewTab;
       viewSections?: Record<string, string>;
       searchQuery?: string;
@@ -561,8 +590,19 @@ export function workspaceToPersisted(
     tabs: ws.tabs.map((tab) => {
       const session = sessions[tab.id];
       const color = normalizeTabColor(tab.color);
+      const name =
+        typeof session?.name === "string" && session.name.length > 0 && !session.name.includes("\0")
+          ? session.name
+          : undefined;
+      const commonDir =
+        typeof session?.commonDir === "string"
+          ? normalizeRepoPath(session.commonDir) ?? undefined
+          : undefined;
       return {
         path: tab.path,
+        ...(name ? { name } : {}),
+        ...(session?.isBare === true ? { isBare: true } : {}),
+        ...(commonDir ? { commonDir } : {}),
         pinned: tab.pinned,
         group: tab.group ? (normalizeGroupName(tab.group) ?? undefined) : undefined,
         ...(color ? { color } : {}),
@@ -599,8 +639,20 @@ function sanitizePersisted(raw: Record<string, unknown>, options: PathIdentityOp
     if (seen.has(id)) continue;
     seen.add(id);
     const color = normalizeTabColor(record.color);
+    const name =
+      typeof record.name === "string" && record.name.length > 0 && !record.name.includes("\0")
+        ? record.name
+        : undefined;
+    const isBare = record.isBare === true;
+    const commonDir =
+      typeof record.commonDir === "string"
+        ? normalizeRepoPath(record.commonDir) ?? undefined
+        : undefined;
     tabs.push({
       path,
+      ...(name ? { name } : {}),
+      ...(isBare ? { isBare: true } : {}),
+      ...(commonDir ? { commonDir } : {}),
       pinned: record.pinned === true,
       group: normalizeGroupName(record.group) ?? undefined,
       ...(color ? { color } : {}),

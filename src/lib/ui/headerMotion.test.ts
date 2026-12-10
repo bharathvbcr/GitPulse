@@ -100,12 +100,12 @@ describe("where the header uses it", () => {
 
   it("opens and closes repository tabs and stacks", () => {
     // On the keyed item's own wrapper: a transition on the shell, inside an {#if} of the each, would be local to that {#if} and not play.
-    expect(tabBar).toMatch(/<div class="flex shrink-0 items-center" data-tab-motion in:tabEnter out:tabExit>/);
+    expect(tabBar).toMatch(/<div role="presentation" class="flex shrink-0 items-center" data-tab-motion in:tabEnter out:tabExit>/);
     expect(tabBar.match(/in:tabEnter/g)).toHaveLength(1);
   });
 
-  it("moves the attention mark in and out on a tab and on a stack head", () => {
-    expect(tabBar.match(/in:markEnter\s+out:markExit/g)).toHaveLength(2);
+  it("moves the attention mark in and out on a tab, a stack head, and a group head", () => {
+    expect(tabBar.match(/in:markEnter\s+out:markExit/g)).toHaveLength(3);
   });
 
   it("opens and closes the overflow menu and the hover card with the popup motion, not the unrelated pop", () => {

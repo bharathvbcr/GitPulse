@@ -57,8 +57,17 @@ fn main() {
     gtk::init().expect("GTK runtime test requires a display (use xvfb-run)");
     let evaluated = Arc::new(AtomicBool::new(false));
     let observed = evaluated.clone();
+    let terminated = Arc::new(AtomicBool::new(false));
+    let observed_terminated = terminated.clone();
     let app = tauri::Builder::default()
         .manage(DesktopState::default())
+        .on_web_content_process_terminate(move |webview| {
+            println!("gtk_runtime: web-process-terminated for '{}'", webview.label());
+            if webview.label() == "gtk-migration" {
+                observed_terminated.store(true, Ordering::SeqCst);
+                let _ = webview.window().close();
+            }
+        })
         .register_uri_scheme_protocol("gtk-migration", |_, _| {
             tauri::http::Response::builder()
                 .header("Content-Type", "text/html; charset=utf-8")
@@ -81,9 +90,24 @@ fn main() {
             })
             .on_document_title_changed(move |window, title| {
                 println!("gtk_runtime: title {title:?}");
-                if title == "GTK migration: λ / 日本語" {
-                    observed.store(true, Ordering::SeqCst);
-                    window.close().expect("close the WebKit window");
+                if title == "GTK migration: λ / 日本語" && !observed.swap(true, Ordering::SeqCst) {
+                    // Terminate the real WebKitGTK web process to verify that
+                    // `Builder::on_web_content_process_terminate` receives the
+                    // `web-process-terminated` signal.
+                    window
+                        .with_webview(|wv| {
+                            use gtk::glib::object::ObjectType;
+                            extern "C" {
+                                fn webkit_web_view_terminate_web_process(
+                                    web_view: *mut std::ffi::c_void,
+                                );
+                            }
+                            let ptr = wv.inner().as_ptr().cast::<std::ffi::c_void>();
+                            unsafe {
+                                webkit_web_view_terminate_web_process(ptr);
+                            }
+                        })
+                        .expect("trigger WebKitGTK web-process termination");
                 }
             })
             .build()?;
@@ -142,10 +166,14 @@ fn main() {
         "WebKit executed JavaScript"
     );
     assert!(
+        terminated.load(Ordering::SeqCst),
+        "WebKitGTK web-process-terminated handler fired"
+    );
+    assert!(
         destroyed.load(Ordering::SeqCst),
         "native window was destroyed"
     );
-    println!("gtk_runtime: GLib iterators, WebKit JavaScript, menus, transient window and lifecycle passed");
+    println!("gtk_runtime: GLib iterators, WebKit JavaScript, web-process termination, menus, transient window and lifecycle passed");
 }
 
 #[cfg(not(target_os = "linux"))]

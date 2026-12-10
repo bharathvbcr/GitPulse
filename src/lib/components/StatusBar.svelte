@@ -116,12 +116,13 @@
   let hostLoadRefusing = $derived(
     Boolean(
       $hostLoadPulse &&
-        $hostLoadPulse.enabled &&
-        ($hostLoadPulse.state === "fresh" || $hostLoadPulse.state === "stale_recent") &&
-        $hostLoadPulse.role !== "unsupported" &&
-        $hostLoadPulse.role !== "not_sampling" &&
-        !$hostLoadPulse.governor.admit &&
-        !$hostLoadPulse.governor.overridden,
+        (($hostLoadPulse.launch_queue?.length ?? 0) > 0 ||
+          ($hostLoadPulse.enabled &&
+            ($hostLoadPulse.state === "fresh" || $hostLoadPulse.state === "stale_recent") &&
+            $hostLoadPulse.role !== "unsupported" &&
+            $hostLoadPulse.role !== "not_sampling" &&
+            !$hostLoadPulse.governor.admit &&
+            !$hostLoadPulse.governor.overridden)),
     ),
   );
   let resolved = $derived(
@@ -238,7 +239,7 @@
         data-waylode-protected="true"
         data-tone={operationState.probeFailed ? "warn" : "accent"}
         onclick={openConflicts}
-        class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap px-1.5 py-0.2 rounded border font-medium transition-colors {operationState.probeFailed
+        class="inline-flex min-h-6 min-w-6 shrink-0 items-center gap-1 whitespace-nowrap px-1.5 rounded border font-medium transition-colors {operationState.probeFailed
           ? 'border-warn/65 bg-warn/10 text-warn hover:bg-warn/20'
           : 'border-accent/35 bg-accent/10 text-accent hover:bg-accent/20'}"
         title={operationTip}
@@ -282,7 +283,7 @@
       <button
         type="button"
         onclick={() => void repoStore.previewUncommitted()}
-        class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-textMuted hover:text-textPrimary transition-colors"
+        class="inline-flex min-h-6 min-w-6 shrink-0 items-center gap-1 whitespace-nowrap px-1.5 rounded-md text-textMuted hover:bg-surfaceHover hover:text-textPrimary transition-colors"
         title="View {dirtyCount} changed file{dirtyCount === 1 ? '' : 's'} ({stagedCount} staged)"
       >
         <FileDiff size={12} class="text-warn shrink-0" />
@@ -305,7 +306,7 @@
       <button
         type="button"
         onclick={openConflicts}
-        class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-semibold text-danger hover:brightness-110 transition-colors animate-pulse"
+        class="inline-flex min-h-6 min-w-6 shrink-0 items-center gap-1 whitespace-nowrap px-1.5 rounded-md font-semibold text-danger hover:brightness-110 transition-colors animate-pulse"
         title="{conflictedCount} unresolved conflict{conflictedCount === 1 ? '' : 's'}"
       >
         <TriangleAlert size={12} class="shrink-0" />
@@ -345,7 +346,8 @@
       onclick={() => notificationRoutingStore.toggleFocusDnd()}
       aria-pressed={$notificationRoutingStore.focusDnd}
       data-testid="statusbar-dnd-toggle"
-      class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap transition-colors text-micro {$notificationRoutingStore.focusDnd ? 'text-warn font-semibold' : 'text-textMuted hover:text-textPrimary'}"
+      data-size="sm"
+      class="gp-icon-btn shrink-0 gap-1 whitespace-nowrap text-micro {$notificationRoutingStore.focusDnd ? 'px-1.5! text-warn! font-semibold' : ''}"
       title={$notificationRoutingStore.focusDnd ? "Focus / DND active — click to resume notifications" : "Enable Focus / Do Not Disturb mode"}
     >
       {#if $notificationRoutingStore.focusDnd}
@@ -368,7 +370,7 @@
       data-tour="palette"
       data-waylode-protected="true"
       onclick={openCommandPalette}
-      class="gp-chip group shrink-0 cursor-pointer gap-1.5 whitespace-nowrap text-micro"
+      class="gp-chip group min-h-6 shrink-0 cursor-pointer gap-1.5 whitespace-nowrap px-2 text-micro"
       title="Open command palette"
     >
       <span class="font-mono text-textMuted">{shortcutTextLabel("⌘K", $hostPlatform.os)}</span>
@@ -381,7 +383,7 @@
       type="button"
       data-waylode-protected="true"
       onclick={openShortcuts}
-      class="gp-chip group shrink-0 cursor-pointer gap-1.5 whitespace-nowrap text-micro"
+      class="gp-chip group min-h-6 shrink-0 cursor-pointer gap-1.5 whitespace-nowrap px-2 text-micro"
       title="Open keyboard shortcuts"
     >
       <span class="font-mono text-textMuted">?</span>

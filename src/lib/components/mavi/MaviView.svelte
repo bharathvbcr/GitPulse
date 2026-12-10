@@ -39,6 +39,7 @@
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
   import MaviErrorNotice from "./MaviErrorNotice.svelte";
   import PaneResizeMenu from "../PaneResizeMenu.svelte";
+  import OptionalToolsSetupBanner from "../onboarding/OptionalToolsSetupBanner.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -405,6 +406,7 @@
         />
       </div>
     {/if}
+    <OptionalToolsSetupBanner class="mx-3 mt-2" />
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}
         <MaviPane

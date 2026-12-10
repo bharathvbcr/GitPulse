@@ -4245,7 +4245,7 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
     if let Some(problem) = next.leases.problem().or_else(|| next.idle.problem()) {
         return Err(problem);
     }
-    update(|cfg| {
+    let result = update(|cfg| {
         cfg.host_load_thresholds = next.thresholds.clone();
         cfg.host_load_disk_guard = next.thresholds.disk_guard;
         cfg.host_load_hook_mode = next.hook_mode;
@@ -4256,7 +4256,11 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
         cfg.host_load_supervisor_terminate = next.supervisor_terminate;
         cfg.host_load = next;
         Ok(())
-    })
+    });
+    if result.is_ok() {
+        crate::sysload::sampler::notify_wake();
+    }
+    result
 }
 
 pub fn set_lappi_settings(next: LappiSettings) -> Result<(), String> {

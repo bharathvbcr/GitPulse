@@ -6,6 +6,7 @@ import { toastStore } from "./toastStore";
 import { diagnostics } from "../diagnostics/diagnostics";
 import {
   admitAnyway,
+  cancelQueuedLaunch,
   DEFAULT_IDLE,
   DEFAULT_LEASES,
   DEFAULT_THRESHOLDS,
@@ -481,6 +482,70 @@ describe("hostLoadStore", () => {
     expect(vi.mocked(invoke)).toHaveBeenCalledWith("cmd_host_load_leases", { queueOnly: false });
   });
 
+  it("deduplicates concurrent loadLeaseStatus(false) calls and isolates queueOnly: true from queueOnly: false", async () => {
+    const fullResolvers: Array<(value: unknown) => void> = [];
+    const queueResolvers: Array<(value: unknown) => void> = [];
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd !== "cmd_host_load_leases") return Promise.resolve(undefined);
+      const { queueOnly } = args as { queueOnly: boolean };
+      return new Promise((resolve) => {
+        if (queueOnly) queueResolvers.push(resolve);
+        else fullResolvers.push(resolve);
+      });
+    });
+
+    const fullA = loadLeaseStatus(false);
+    const fullB = loadLeaseStatus();
+    const queueA = loadLeaseStatus(true);
+    const queueB = loadLeaseStatus(true);
+
+    expect(fullA).toBe(fullB);
+    expect(queueA).toBe(queueB);
+    expect(fullA).not.toBe(queueA);
+    expect(fullResolvers).toHaveLength(1);
+    expect(queueResolvers).toHaveLength(1);
+    expect(vi.mocked(invoke)).toHaveBeenCalledTimes(2);
+
+    const fullPayload = { on: true, configured: 2, holders: [{ slot: 0, pid: 10, record: null }] };
+    const queuePayload = { on: true, configured: 2, holders: [], queue: [{ name: "q1" }] };
+    queueResolvers[0](queuePayload);
+    fullResolvers[0](fullPayload);
+
+    await expect(queueA).resolves.toBe(queuePayload);
+    await expect(queueB).resolves.toBe(queuePayload);
+    await expect(fullA).resolves.toBe(fullPayload);
+    await expect(fullB).resolves.toBe(fullPayload);
+
+    // After settlement, a new call starts a fresh IPC request.
+    const fullC = loadLeaseStatus(false);
+    expect(fullResolvers).toHaveLength(2);
+    fullResolvers[1](fullPayload);
+    await expect(fullC).resolves.toBe(fullPayload);
+  });
+
+  it("deduplicates concurrent loadIdleReport calls and clears the slot on error", async () => {
+    const resolvers: Array<{ resolve: (value: unknown) => void; reject: (err: unknown) => void }> = [];
+    vi.mocked(invoke).mockImplementation(
+      () => new Promise((resolve, reject) => { resolvers.push({ resolve, reject }); }),
+    );
+
+    const first = loadIdleReport();
+    const second = loadIdleReport();
+    expect(first).toBe(second);
+    expect(resolvers).toHaveLength(1);
+
+    resolvers[0].reject(new Error("scan failed"));
+    await expect(first).rejects.toThrow("scan failed");
+    await expect(second).rejects.toThrow("scan failed");
+
+    // Cleared after failure: next call issues a fresh request.
+    const retry = loadIdleReport();
+    expect(resolvers).toHaveLength(2);
+    const report = { sessions: [], idle: 1, unknown: 0, idle_after_s: 60, park_after_s: 300, error: null };
+    resolvers[1].resolve(report);
+    await expect(retry).resolves.toBe(report);
+  });
+
   it("does not swallow a refused park: a No or a changed session rejects", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "cmd_host_load_park") throw new Error("not confirmed");
@@ -912,6 +977,110 @@ describe("hostLoadStore", () => {
       // The waits start again from the first one: several reads in twelve seconds,
       // where the leveled-off cadence would allow at most one in a minute.
       expect(reads.length - leveled, "retries resumed after the change").toBeGreaterThanOrEqual(3);
+    });
+  });
+
+  describe("launch admission queue", () => {
+    it("propagates launch_queue through pulseOf", () => {
+      const queued = [
+        {
+          ticket_id: "q-1",
+          position: 1,
+          priority: "interactive" as const,
+          label: "Task handoff",
+          task_id: "task-1",
+          run_id: "run-1",
+          binding: "memory_pressure" as const,
+          message: "memory pressure critical",
+          waited_s: 12,
+          enqueued_wall_ms: 1_700_000_000_000,
+        },
+      ];
+      const status = {
+        sensor: {
+          state: "fresh",
+          age_ms: 1000,
+          role: "writer",
+          enabled: true,
+          path: "/tmp/sensor.json",
+          last_error: null,
+        },
+        snapshot: null,
+        governor: {
+          verdict: {
+            admit: false,
+            shed: { background: true, reactive: true, cause: null },
+            reason: "pressure",
+            tier: "severe",
+            binding: "memory_pressure",
+            sensor: "fresh",
+            age_ms: 1000,
+            message: "memory pressure critical",
+            warnings: [],
+          },
+          refusing_for_s: 20,
+          notice: true,
+          largest_foreign: null,
+          override_remaining_s: null,
+        },
+        launch_queue: queued,
+      } as unknown as HostLoadStatus;
+      expect(pulseOf(status).launch_queue).toEqual(queued);
+    });
+
+    it("cancels a queued launch via cmd_host_load_cancel_queued_launch", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce(true);
+      const cancelled = await cancelQueuedLaunch("q-1");
+      expect(cancelled).toBe(true);
+      expect(invoke).toHaveBeenCalledWith("cmd_host_load_cancel_queued_launch", { ticketId: "q-1" });
+    });
+  });
+
+  describe("visibility refresh", () => {
+    it("triggers refreshHostLoad when document becomes visible and ignores hidden", async () => {
+      const target = new EventTarget();
+      let visibilityState = "visible";
+      Object.defineProperty(target, "visibilityState", {
+        configurable: true,
+        get: () => visibilityState,
+      });
+      const fakeDocument = target as EventTarget & { readonly visibilityState: string };
+      const prevDocument = (globalThis as { document?: unknown }).document;
+      (globalThis as { document?: unknown }).document = fakeDocument;
+      try {
+        vi.mocked(invoke).mockResolvedValue(status() as never);
+        startHostLoad();
+        await vi.waitFor(() => expect(get(hostLoadPulse)).not.toBeNull());
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const callsAfterStart = vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === "cmd_host_load_status").length;
+        expect(callsAfterStart).toBeGreaterThanOrEqual(1);
+
+        visibilityState = "hidden";
+        fakeDocument.dispatchEvent(new Event("visibilitychange"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const callsAfterHidden = vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === "cmd_host_load_status").length;
+        expect(callsAfterHidden).toBe(callsAfterStart);
+
+        visibilityState = "visible";
+        fakeDocument.dispatchEvent(new Event("visibilitychange"));
+        await vi.waitFor(() => {
+          const count = vi
+            .mocked(invoke)
+            .mock.calls.filter(([cmd]) => cmd === "cmd_host_load_status").length;
+          expect(count).toBe(callsAfterStart + 1);
+        });
+      } finally {
+        resetHostLoadForTests();
+        if (prevDocument === undefined) {
+          delete (globalThis as { document?: unknown }).document;
+        } else {
+          (globalThis as { document?: unknown }).document = prevDocument;
+        }
+      }
     });
   });
 });

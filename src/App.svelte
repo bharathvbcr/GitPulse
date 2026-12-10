@@ -75,7 +75,6 @@
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
-  import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
   import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
   // The mods store (and the palette-action table it brings) is not needed for
@@ -98,14 +97,12 @@
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
-    dismissFirstRun,
+    initToolsOnLaunch,
     onboardingStore,
     openSetupWizard,
-    refreshToolConfig,
-    refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
+  import { markChecklistItem } from "./lib/tools/gettingStartedStore";
 
-  const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
 
   // Keep visited `work` and `history` panes mounted behind `hidden` and `inert`
@@ -204,6 +201,7 @@
   import ViewBar from "./lib/components/ViewBar.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
   import {
+    ArrowRight,
     FolderOpen,
     Download,
     Clock,
@@ -333,7 +331,14 @@
   function openCommandPalette() {
     paletteMounted = true;
     paletteOpenSignal += 1;
+    markChecklistItem("tryPalette");
   }
+
+  $effect(() => {
+    if ($repoStore.currentPath) {
+      markChecklistItem("openRepo");
+    }
+  });
 
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
   async function openSettingsSection(section: SettingsSectionId) {
@@ -910,8 +915,9 @@
     const openToolsSetup = () => openSetupWizard("devmap", "explain");
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
-    void refreshToolsStatus();
-    void refreshToolConfig();
+    window.addEventListener("waylode:open-palette", openCommandPalette);
+    track(() => window.removeEventListener("waylode:open-palette", openCommandPalette));
+    void initToolsOnLaunch();
 
     let appBracketPrefix: "[" | "]" | null = null;
     let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1976,31 +1982,37 @@
         class="pointer-events-none absolute -top-32 left-1/2 h-96 w-xl -translate-x-1/2 rounded-full opacity-25 blur-3xl"
         style="background: var(--brand-gradient);"
       ></div>
-      <div class="gp-welcome-card gp-glass gp-view max-w-md w-full flex flex-col items-center text-center space-y-6 relative">
-        <Logo size={68} variant="badge" animated />
-
-        <div>
-          <h1 class="text-lg font-semibold text-textPrimary">Welcome to Waylode</h1>
-          <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust & Svelte</p>
+      <div class="gp-welcome-card gp-glass gp-view max-w-2xl w-full rounded-2xl border border-edge bg-surface p-8 shadow-float flex flex-col items-center text-center gap-6 relative">
+        <div class="flex flex-col items-center text-center gap-2">
+          <Logo size={48} variant="badge" animated />
+          <h1 class="text-lg font-semibold tracking-tight text-textPrimary mt-2">Welcome to Waylode</h1>
+          <p class="text-sm text-textMuted max-w-md leading-relaxed">
+            Open a local Git repository or clone one to start working, then pick your workspace mode.
+          </p>
         </div>
 
-        <div class="w-full flex gap-3">
+        <div class="w-full grid grid-cols-1 sm:grid-cols-2 gap-3">
           <button
+            type="button"
             onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn flex-1 py-2.5! px-4!"
+            class="gp-btn w-full justify-center py-2.5! px-5! text-sm! font-semibold!"
             data-variant="primary"
           >
             <FolderOpen size={15} />
             <span>Open repository</span>
           </button>
-          <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
+          <button
+            type="button"
+            onclick={openCloneDialog}
+            class="gp-btn w-full justify-center py-2.5! px-5! text-sm!"
+          >
             <Download size={15} />
             <span>Clone repository</span>
           </button>
         </div>
 
         {#if $repoStore.recentRepos.length > 0}
-          <div class="w-full text-left pt-4">
+          <div class="w-full text-left pt-2">
             <div class="flex items-center gap-1.5 gp-label mb-2">
               <Clock size={12} />
               <span>Recent repositories</span>
@@ -2008,6 +2020,7 @@
             <div class="space-y-1.5">
               {#each $repoStore.recentRepos as repo}
                 <button
+                  type="button"
                   onclick={() => repoStore.openRepo(repo)}
                   class="w-full px-3.5 py-2 rounded-full bg-surface border border-edge hover:border-accent/65 shadow-xs hover:shadow-card flex items-center justify-between text-xs text-textPrimary transition-colors text-left"
                 >
@@ -2018,6 +2031,23 @@
             </div>
           </div>
         {/if}
+
+        <div class="w-full h-px bg-edge/60" role="separator"></div>
+
+        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
+
+        <div class="w-full flex items-center justify-between gap-3 text-xs">
+          <span class="text-textMuted">New to Waylode?</span>
+          <button
+            type="button"
+            data-testid="welcome-walkthrough-trigger"
+            onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"))}
+            class="inline-flex items-center gap-1 font-medium text-accent hover:underline transition-colors"
+          >
+            <span>Take the guided walkthrough</span>
+            <ArrowRight size={13} aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </div>
   {:else}
@@ -2123,51 +2153,6 @@
       <StatusBar onOpenShortcuts={() => (isShortcutsOpen = true)} bind:shown={statusBarShown} />
       </svelte:boundary>
       {/if}
-
-    <!-- First-run coach mark onboarding tip -->
-    <CoachMark
-      id="coach-palette"
-      title="Command palette"
-      description="Press ⌘K anytime to search files, switch branches, run git commands, or jump to commits."
-      shortcut="⌘K"
-      class="bottom-10 right-6"
-    />
-
-    {#if $showFirstRunCard}
-      <div
-        style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
-        role="status"
-      >
-        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
-        <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
-        </p>
-        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
-        <div class="flex items-center gap-2 mt-2">
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "explain")}
-          >
-            Install DevCouncil &amp; Manvi
-          </button>
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "connect")}
-          >
-            Connect agent
-          </button>
-          <button
-            type="button"
-            class="text-meta text-textMuted hover:text-textPrimary"
-            onclick={() => void dismissFirstRun()}
-          >
-            Dismiss
-          </button>
-        </div>
-      </div>
-    {/if}
   {/if}
   </div>
 

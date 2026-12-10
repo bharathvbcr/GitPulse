@@ -4,7 +4,14 @@ import { render } from "svelte/server";
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import HostLoadSection from "./HostLoadSection.svelte";
-import { hostLoadStatusFixture } from "../../../../harness/hostLoadFixture";
+import {
+  hostLoadStatusFixture,
+  idleReportFixture,
+  leaseStatusFixture,
+  previousBootFixture,
+  procViewFixture,
+} from "../../../../harness/hostLoadFixture";
+import type { IdleReport, LeaseStatus, Reading } from "../../stores/hostLoadStore";
 import { bytes, execLatencyLine } from "../../health/hostLoad";
 import { hostLoadStatus, refreshHostLoad, resetHostLoadForTests } from "../../stores/hostLoadStore";
 import {
@@ -314,6 +321,285 @@ describe("HostLoadSection", () => {
     expect(saved.settings.interval_secs).toBe(300);
     expect(get(manviSteward).settings.interval_secs).toBe(300);
   });
+
+  it("promotes operational controls above the 6-item headline strip and folds low-level diagnostics into a collapsed disclosure", async () => {
+    const val = <T>(value: T): Reading<T> => ({ status: "value", value });
+    const status = hostLoadStatusFixture();
+    status.governor.verdict.admit = false;
+    status.governor.verdict.message = "memory pressure critical";
+    status.procs = {
+      ...procViewFixture([val(2 << 20), val(0), val(0)]),
+      foreign_top: [{ pid: 9001, name: "qemu-system", footprint: 4 * 2 ** 30, session: null }],
+    };
+    status.previous_boot = previousBootFixture(0);
+    vi.mocked(invoke).mockResolvedValueOnce(status);
+    await refreshHostLoad();
+
+    const leases = leaseStatusFixture();
+    const idle = idleReportFixture();
+    const body = render(HostLoadSection, {
+      props: { initialLeases: leases, initialIdle: idle },
+    }).body;
+
+    // Order: operational summary -> headline strip -> Agent sessions -> collapsed System diagnostics
+    const summaryIdx = body.indexOf('data-testid="host-load-summary"');
+    const admitIdx = body.indexOf('data-testid="host-load-admit-anyway"');
+    const stewardIdx = body.indexOf('data-testid="host-load-steward"');
+    const readingsIdx = body.indexOf('data-testid="host-load-readings"');
+    const sessionsIdx = body.indexOf('data-testid="host-load-sessions"');
+    const diagnosticsIdx = body.indexOf('data-testid="host-load-diagnostics"');
+
+    expect(summaryIdx).toBeGreaterThan(-1);
+    expect(admitIdx).toBeGreaterThan(summaryIdx);
+    expect(stewardIdx).toBeGreaterThan(admitIdx);
+    expect(readingsIdx).toBeGreaterThan(stewardIdx);
+    expect(sessionsIdx).toBeGreaterThan(readingsIdx);
+    expect(diagnosticsIdx).toBeGreaterThan(sessionsIdx);
+
+    // 6-item headline strip has the 6 headline metrics and excludes low-level readings
+    const readingsBlock = body.slice(readingsIdx, body.indexOf("</dl>", readingsIdx));
+    for (const label of ["Memory used", "Swap used", "Free disk", "CPU usage", "Agent sessions", "Build slots"]) {
+      expect(readingsBlock).toContain(label);
+    }
+    expect(readingsBlock).not.toContain("Compressor segments");
+    expect(readingsBlock).not.toContain("Open files");
+
+    // System diagnostics disclosure is collapsed by default (no `open` attribute)
+    const detailsTag = body.slice(body.lastIndexOf("<details", diagnosticsIdx), body.indexOf(">", diagnosticsIdx) + 1);
+    expect(detailsTag).not.toMatch(/\bopen\b/);
+
+    // Low-level diagnostics live inside the collapsed disclosure
+    const diagnosticsBlock = body.slice(diagnosticsIdx);
+    for (const expected of [
+      "System diagnostics",
+      "GPU",
+      "Compressor",
+      "Compressor segments",
+      "Load (1 / 5 / 15 min)",
+      "CPUs",
+      "Open files",
+      "Thermal · power",
+      "Processes",
+      "Started by Waylode",
+      "Other agent sessions",
+      'data-testid="host-load-writer"',
+      status.snapshot_path!,
+      "Replay-verified; no real memory-pressure event has been observed by this sensor yet.",
+      'data-testid="host-load-memguard"',
+      "qemu-system",
+      'data-testid="host-load-lease-misses"',
+      'data-testid="host-load-lease-unleased"',
+      'data-testid="host-load-previous-boot"',
+      'data-testid="host-load-sampler"',
+    ]) {
+      expect(diagnosticsBlock).toContain(expected);
+    }
+
+    // Actionable exception tables are hidden when empty
+    expect(body).not.toContain('data-testid="host-load-orphans"');
+    expect(body).not.toContain('data-testid="host-load-leases"');
+  });
+
+  it("merges procs.sessions, procs.trees, and idle.sessions into one Agent sessions table with Park, Checking idle state, unmatched trees, and truncated/empty states", async () => {
+    const val = <T>(value: T): Reading<T> => ({ status: "value", value });
+    const status = hostLoadStatusFixture();
+    status.procs = {
+      ...procViewFixture([val(4 << 20), val(0), val(0)], true),
+      trees: [
+        {
+          tree: "session:term-1",
+          run_id: null,
+          session_id: "term-1",
+          members: 5,
+          unreadable_members: 0,
+          footprint: val(600 << 20),
+          write_rate: val(4 << 20),
+          cpu_rate: val(0),
+        },
+        {
+          tree: "run:task-42",
+          run_id: "task-42",
+          session_id: null,
+          members: 2,
+          unreadable_members: 0,
+          footprint: val(200 << 20),
+          write_rate: val(0),
+          cpu_rate: val(0),
+        },
+      ],
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(status);
+    await refreshHostLoad();
+
+    const idle: IdleReport = {
+      ...idleReportFixture(),
+      idle: 1,
+      sessions: [
+        {
+          terminal_session: "term-1",
+          kind: "claude",
+          pid: 1201,
+          start_us: 1_760_000_000_001_201,
+          cwd: "/Users/fixture/code/alpha",
+          footprint: val(600 << 20),
+          activity: { state: "idle", since_ms: 4_000_000, why: "waiting for input" },
+          park_blocked: null,
+        },
+      ],
+    };
+
+    const body = render(HostLoadSection, {
+      props: { initialLeases: leaseStatusFixture(), initialIdle: idle },
+    }).body;
+
+    expect(body).toContain('data-testid="host-load-park"');
+    expect(body).toContain("5 processes");
+    expect(body).toContain("Checking idle state");
+    expect(body).toContain("More sessions are running than one scan describes");
+    expect(body).toContain('data-testid="host-load-unmatched-trees"');
+    expect(body).toContain("task task-42");
+
+    // Empty session state omits the table and unmatched trees sub-list
+    const emptyStatus = hostLoadStatusFixture();
+    emptyStatus.procs = { ...procViewFixture([val(0), val(0), val(0)]), sessions: [], trees: [] };
+    vi.mocked(invoke).mockResolvedValueOnce(emptyStatus);
+    await refreshHostLoad();
+    const emptyBody = render(HostLoadSection, {
+      props: { initialLeases: leaseStatusFixture(), initialIdle: idleReportFixture() },
+    }).body;
+    expect(emptyBody).not.toContain('data-testid="host-load-park"');
+    expect(emptyBody).not.toContain('data-testid="host-load-unmatched-trees"');
+  });
+
+  it("surfaces all active warnings and non-empty exception tables above the collapsed System diagnostics disclosure", async () => {
+    const val = <T>(value: T): Reading<T> => ({ status: "value", value });
+    const status = hostLoadStatusFixture();
+    status.sensor.state = "stale_old";
+    status.sensor.age_ms = 65_000;
+    status.problems = ["trace: 2 reading(s) dropped"];
+    status.procs = {
+      ...procViewFixture([val(0), val(0), val(0)]),
+      memguard: {
+        present: true,
+        pid: 888,
+        start_us: 1,
+        exec: "/usr/local/bin/memguard",
+        flags: [],
+        log_path: val("/tmp/memguard.log"),
+        heartbeat_age_s: val(120),
+        heartbeat_interval_s: 10,
+        warn: true,
+        warnings: ["memguard heartbeat is stale"],
+      },
+      orphans: [
+        {
+          pid: 7777,
+          start_us: 99,
+          name: "cargo",
+          exec: "/usr/bin/cargo",
+          cwd: "/repo/wt",
+          checkout: "/repo/wt",
+          age_s: 300,
+          cpu_ratio: 0.9,
+          footprint: val(512 << 20),
+        },
+      ],
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(status);
+    await refreshHostLoad();
+
+    setManviStewardForTest({
+      settings: DEFAULT_MANVI_STEWARD_SETTINGS,
+      effective: resolveEffectiveStewardPolicy(DEFAULT_MANVI_STEWARD_SETTINGS, null, null),
+      repo_common_dir: null,
+      env_override: null,
+      env_forced: null,
+      manvi_state: "ready",
+      manvi_mode: "cloud",
+      manvi_model: "claude-sonnet-4-6",
+      manvi_detail: "",
+      running: false,
+      critical_throttle_active: true,
+      throttled_count: 1,
+      last_check_ms: null,
+      next_check_ms: null,
+      history: [],
+    });
+
+    const leases: LeaseStatus = {
+      ...leaseStatusFixture(),
+      error: "permission denied",
+      overflow: {
+        slot: 99,
+        pid: 4444,
+        record: {
+          pid: 4444,
+          start_us: 1,
+          session_key: "sess-1",
+          priority: "terminal",
+          terminal_session: "term-1",
+          run_id: null,
+          cwd: "/repo/a",
+          label: "cargo test",
+          enqueued_mono_ns: 4_000_000_000_000,
+          granted_mono_ns: 4_100_000_000_000,
+          tier_at_grant: "clear",
+          verdict_unavailable_reason: null,
+          overflow: true,
+        },
+      },
+      holders: [
+        {
+          slot: 1,
+          pid: 3333,
+          record: {
+            pid: 3333,
+            start_us: 1,
+            session_key: "sess-1",
+            priority: "terminal",
+            terminal_session: "term-1",
+            run_id: null,
+            cwd: "/repo/a",
+            label: "cargo build",
+            enqueued_mono_ns: 4_000_000_000_000,
+            granted_mono_ns: 4_100_000_000_000,
+            tier_at_grant: "clear",
+            verdict_unavailable_reason: null,
+            overflow: false,
+          },
+        },
+      ],
+    };
+    const idle: IdleReport = {
+      ...idleReportFixture(),
+      error: "activity scan failed",
+    };
+
+    const body = render(HostLoadSection, {
+      props: { initialLeases: leases, initialIdle: idle },
+    }).body;
+
+    const diagnosticsIdx = body.indexOf('data-testid="host-load-diagnostics"');
+    expect(diagnosticsIdx).toBeGreaterThan(-1);
+    const aboveFold = body.slice(0, diagnosticsIdx);
+
+    for (const expected of [
+      "trace: 2 reading(s) dropped",
+      'data-testid="host-load-memguard-warn"',
+      "memguard heartbeat is stale",
+      'data-testid="host-load-lease-error"',
+      'data-testid="host-load-lease-overflow"',
+      'data-testid="host-load-idle-error"',
+      'data-testid="host-load-steward-throttle"',
+      'data-testid="host-load-orphans"',
+      'data-testid="host-load-terminate"',
+      'data-testid="host-load-leases"',
+      "cargo build",
+      "stale 65 s",
+    ]) {
+      expect(aboveFold).toContain(expected);
+    }
+  });
 });
 
 const source = readFileSync(new URL("./HostLoadSection.svelte", import.meta.url), "utf8");
@@ -423,5 +709,34 @@ describe("HostLoadSection refresh while a read is slow", () => {
     } finally {
       stop();
     }
+  });
+
+  it("renders queued launches with position, priority, reason, and cancel action", async () => {
+    const withQueue = {
+      ...hostLoadStatusFixture(),
+      launch_queue: [
+        {
+          ticket_id: "ticket-1",
+          position: 1,
+          priority: "interactive" as const,
+          label: "Task handoff: Fix race",
+          task_id: "task-1",
+          run_id: "run-1",
+          binding: "memory_pressure" as const,
+          message: "memory pressure critical (kernel level 4)",
+          waited_s: 21,
+          enqueued_wall_ms: 1_700_000_000_000,
+        },
+      ],
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(withQueue);
+    await refreshHostLoad();
+    const html = render(HostLoadSection).body;
+    expect(html).toContain('data-testid="host-load-launch-queue"');
+    expect(html).toContain("Queued launches");
+    expect(html).toContain("1st");
+    expect(html).toContain("Task handoff: Fix race");
+    expect(html).toContain("Interactive");
+    expect(html).toContain("Cancel");
   });
 });

@@ -199,6 +199,22 @@ export interface PlaneProbe {
   skipReason: "" | "deadline" | "cap";
 }
 
+/** One live subagent reported under a session via desktop hook `subagent` + `agent_id`. */
+export interface PlaneSubagent {
+  agentId: string;
+  state: string;
+  event: string | null;
+  detail: string | null;
+  changedMs: number | null;
+}
+
+/** Either a promoted wire `SubagentSummary` or a desktop hook-reported `PlaneSubagent`. */
+export type PlaneSubagentRecord = SubagentSummary | PlaneSubagent;
+
+function isSubagentSummary(sub: PlaneSubagentRecord): sub is SubagentSummary {
+  return "agent_id" in sub;
+}
+
 export interface PlaneTerminal {
   key: string;
   repoPath: string;
@@ -219,8 +235,10 @@ export interface PlaneTerminal {
   attentionAt?: number | null;
   fullyIdle?: boolean;
   providerSessionId?: string | null;
-  /** Active sub-agents / swarm workers promoted from `HubSessionState`. */
-  activeSubagents?: readonly SubagentSummary[];
+  /** Option A parent PTY session id when spawned/granted as a child. */
+  parentSessionId?: string | null;
+  /** Active sub-agents / swarm workers (`SubagentSummary` promoted to child rows, or desktop `PlaneSubagent`). */
+  activeSubagents?: readonly PlaneSubagentRecord[];
   /** Runtime approval channel for this session. */
   approvalChannel?: ApprovalChannel;
   /** Explicit host-reported runtime capability matrix. */
@@ -320,8 +338,8 @@ export interface AgentRow {
   liveKey: string | null;
   taskRunId: string | null;
   outsideSessions: number;
-  /** Promoted active sub-agents belonging directly to this session. */
-  activeSubagents: SubagentSummary[];
+  /** Active sub-agents belonging directly to this session. */
+  activeSubagents: PlaneSubagentRecord[];
   /** Per-session runtime approval channel. */
   approvalChannel: ApprovalChannel;
   /** Per-session runtime capability matrix. */
@@ -389,9 +407,10 @@ interface Draft {
   parallelFloor: boolean;
   diskSessions: number | null;
   sessionId: string | null;
+  parentSessionId: string | null;
   runRole: "attempt" | "continuation" | null;
   parent: Draft | null;
-  activeSubagents: SubagentSummary[];
+  activeSubagents: PlaneSubagentRecord[];
   approvalChannel: ApprovalChannel | null;
   capabilities: CapabilitySet | null;
   queuedSteeringCount: number;
@@ -423,8 +442,29 @@ function clean(value: string, max = MAX_TEXT): string {
   return `${text.slice(0, max - 1)}…`;
 }
 
+let resolveKey: typeof identityKey = identityKey;
+
+function lookupContaining<V>(
+  index: ReadonlyMap<string, V>,
+  path: string,
+  paths: PathIdentityOptions,
+): V | undefined {
+  if (resolveKey === identityKey) {
+    return nearestContaining(index, path, paths);
+  }
+  let key = resolveKey(path, paths);
+  while (key) {
+    const found = index.get(key);
+    if (found !== undefined) return found;
+    const cut = key.lastIndexOf("/");
+    if (cut <= 0) return undefined;
+    key = key.slice(0, cut);
+  }
+  return undefined;
+}
+
 function keyOf(path: string, paths: PathIdentityOptions): string {
-  return identityKey(path, paths) || path;
+  return resolveKey(path, paths) || path;
 }
 
 function knownCwd(
@@ -433,7 +473,7 @@ function knownCwd(
 ): string | null {
   const cwd = terminal.cwd?.trim() ?? "";
   if (!cwd) return null;
-  if (paths && !identityKey(cwd, paths)) return null;
+  if (paths && !resolveKey(cwd, paths)) return null;
   return cwd;
 }
 
@@ -713,8 +753,26 @@ function attach(draft: Draft, terminal: PlaneTerminal, bellAsks: boolean): void 
   }
   draft.fullyIdle = Boolean(terminal.fullyIdle);
   draft.providerSessionId = terminal.providerSessionId ?? null;
+  draft.parentSessionId = terminal.parentSessionId ?? null;
   if (terminal.activeSubagents && terminal.activeSubagents.length > 0) {
-    draft.activeSubagents = [...terminal.activeSubagents];
+    const nextSubagents: PlaneSubagentRecord[] = [];
+    for (const sub of terminal.activeSubagents) {
+      if (isSubagentSummary(sub)) {
+        nextSubagents.push(sub);
+      } else if (sub.agentId?.trim()) {
+        nextSubagents.push({
+          agentId: clean(sub.agentId, 96),
+          state: clean(sub.state || "working", 32),
+          event: sub.event ? clean(sub.event, 64) : null,
+          detail: sub.detail ? clean(sub.detail, 240) : null,
+          changedMs:
+            typeof sub.changedMs === "number" && Number.isFinite(sub.changedMs)
+              ? sub.changedMs
+              : null,
+        });
+      }
+    }
+    draft.activeSubagents = nextSubagents;
   }
   if (terminal.capabilities) {
     draft.capabilities = { ...terminal.capabilities };
@@ -766,6 +824,7 @@ function fromCheckout(
     parallelFloor: family.floor,
     diskSessions: family.diskSessions,
     sessionId: null,
+    parentSessionId: null,
     runRole: null,
     parent: null,
     activeSubagents: [],
@@ -782,9 +841,9 @@ function fromTerminal(
   paths: PathIdentityOptions,
 ): Draft {
   const where = cwd ?? terminal.repoPath;
-  const place = nearestContaining(places, where, paths);
+  const place = lookupContaining(places, where, paths);
   const family =
-    place?.family ?? nearestContaining(places, terminal.repoPath, paths)?.family;
+    place?.family ?? lookupContaining(places, terminal.repoPath, paths)?.family;
   const kind = agentKind(where);
   const checkout = kind
     ? "Agent checkout"
@@ -823,6 +882,7 @@ function fromTerminal(
     parallelFloor: false,
     diskSessions: null,
     sessionId: null,
+    parentSessionId: null,
     runRole: null,
     parent: null,
     activeSubagents: [],
@@ -867,8 +927,8 @@ function fromTask(
   bellAsks: boolean,
 ): Draft {
   const family =
-    nearestContaining(places, task.repoPath, paths)?.family ??
-    nearestContaining(places, task.cwd, paths)?.family;
+    lookupContaining(places, task.repoPath, paths)?.family ??
+    lookupContaining(places, task.cwd, paths)?.family;
   const repoPath = family?.repoPath || task.repoPath;
   const kind = clean(task.provider, 40);
   return {
@@ -902,6 +962,7 @@ function fromTask(
     parallelFloor: false,
     diskSessions: null,
     sessionId: null,
+    parentSessionId: null,
     runRole: null,
     parent: null,
     activeSubagents: [],
@@ -1113,7 +1174,7 @@ function placeSessions(
   const ownerOf = (process: LiveProcess): AgentRow | null => {
     const launched = process.tree ? byTree.get(process.tree) : undefined;
     if (launched) return launched;
-    const host = nearestContaining(checkouts, process.cwd, paths);
+    const host = lookupContaining(checkouts, process.cwd, paths);
     const row = host ? rowOf.get(host) : undefined;
     return row && kept.has(row) ? row : null;
   };
@@ -1167,7 +1228,7 @@ function countOutsideSessions(
 ): void {
   for (const process of processes.values()) {
     if (process.parentPid !== null || process.tree !== null) continue;
-    const host = nearestContaining(checkouts, process.cwd, paths);
+    const host = lookupContaining(checkouts, process.cwd, paths);
     const row = host ? rowOf.get(host) : undefined;
     if (!row || !kept.has(row)) continue;
     row.outsideSessions += 1;
@@ -1189,6 +1250,13 @@ function settleRollups(row: AgentRow): AgentRollup {
   let subagents = 0;
   let liveSubagents = 0;
   const reasons = new Set<AttentionReason>();
+  for (const sub of row.activeSubagents) {
+    if (isSubagentSummary(sub)) continue;
+    subagents += 1;
+    if (sub.state === "blocked") {
+      reasons.add(sub.event === "error" ? "error" : "needs-you");
+    }
+  }
   for (const child of row.children) {
     const below = settleRollups(child);
     descendants += 1 + below.descendants;
@@ -1202,7 +1270,7 @@ function settleRollups(row: AgentRow): AgentRollup {
     for (const reason of below.attention) reasons.add(reason);
   }
   row.rollup =
-    descendants === 0
+    descendants === 0 && subagents === 0
       ? EMPTY_ROLLUP
       : {
           descendants,
@@ -1215,7 +1283,21 @@ function settleRollups(row: AgentRow): AgentRollup {
   return row.rollup;
 }
 
-export function projectAgentPlane(input: PlaneInput): AgentPlane {
+export interface PlaneDeps {
+  readonly identityKey?: typeof identityKey;
+}
+
+export function projectAgentPlane(input: PlaneInput, deps?: PlaneDeps): AgentPlane {
+  const prevResolveKey = resolveKey;
+  if (deps?.identityKey) resolveKey = deps.identityKey;
+  try {
+    return projectAgentPlaneImpl(input);
+  } finally {
+    resolveKey = prevResolveKey;
+  }
+}
+
+function projectAgentPlaneImpl(input: PlaneInput): AgentPlane {
   const paths = input.paths;
   const bellAsks = Boolean(input.bellAsks);
   const probes = collapseProbes(input.probes, paths);
@@ -1390,7 +1472,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
   for (const terminal of chosen.values()) {
     if (LIVE_STATUS.has(terminal.status)) live += 1;
     const cwd = knownCwd(terminal, paths);
-    const host = nearestContaining(checkouts, cwd ?? terminal.repoPath, paths);
+    const host = lookupContaining(checkouts, cwd ?? terminal.repoPath, paths);
     if (host && host.liveKey === null) {
       checkoutAttention.set(host, new Set(host.attention));
       attach(host, terminal, bellAsks);
@@ -1413,6 +1495,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
           liveKey: null,
           taskRunId: null,
           sessionId: null,
+          parentSessionId: null,
           runRole: null,
           parent: null,
           activeSubagents: [],
@@ -1470,7 +1553,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
         foldTask(existing, task, bellAsks);
         continue;
       }
-      const host = nearestContaining(checkouts, task.cwd, paths);
+      const host = lookupContaining(checkouts, task.cwd, paths);
       if (host && host.liveKey === null && host.taskRunId === null) {
         foldTask(host, task, bellAsks);
         byRun.set(task.runId, host);
@@ -1638,10 +1721,39 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     parentRow.children.push(row);
   }
 
-  // Attach promoted active sub-agents directly beneath their parent session row.
+  // Nest Option A child terminals under their parentSessionId with cycle protection.
+  const rowBySessionId = new Map<string, AgentRow>();
+  for (const row of rows) {
+    if (row.sessionId && !rowBySessionId.has(row.sessionId)) {
+      rowBySessionId.set(row.sessionId, row);
+    }
+  }
+  const rowById = new Map(rows.map((row) => [row.id, row]));
+  for (const row of rows) {
+    if (row.parentId !== null) continue;
+    const parentSid = draftOf.get(row)?.parentSessionId;
+    if (!parentSid) continue;
+    const parentRow = rowBySessionId.get(parentSid);
+    if (!parentRow || parentRow === row) continue;
+    let cursor: AgentRow | undefined = parentRow;
+    let cyclic = false;
+    while (cursor?.parentId) {
+      if (cursor.parentId === row.id) {
+        cyclic = true;
+        break;
+      }
+      cursor = rowById.get(cursor.parentId);
+    }
+    if (cyclic) continue;
+    row.parentId = parentRow.id;
+    parentRow.children.push(row);
+  }
+
+  // Attach promoted active sub-agents (`SubagentSummary`) directly beneath their parent session row.
   let activeSubagentsCount = 0;
   for (const row of rows) {
     for (const sub of row.activeSubagents) {
+      if (!isSubagentSummary(sub)) continue;
       const subId = uniqueRowId(`${row.id}|subagent|${sub.agent_id}`, used);
       used.add(subId);
       row.children.push(subagentRow(subId, sub, row));
@@ -1776,21 +1888,35 @@ export function flattenAgentTree(
   return entries;
 }
 
+function hasPromotedSubagent(row: AgentRow): boolean {
+  for (const child of row.children) {
+    if (child.origin === "subagent" || hasPromotedSubagent(child)) return true;
+  }
+  return false;
+}
+
 export function rollupSummary(row: AgentRow): {
   presence: string;
   attention: string;
 } {
   const { descendants, live, attention, unobserved, subagents, liveSubagents } =
     row.rollup;
-  if (descendants === 0) return { presence: "", attention: "" };
+  if (descendants === 0 && subagents === 0) return { presence: "", attention: "" };
   const parts: string[] = [];
   if (attention.length > 0) parts.push(`Under it: ${attentionText(attention)}`);
   if (unobserved > 0) parts.push(`${unobserved} not observed`);
-  const presenceParts = [`${live} of ${plural(descendants, "nested row", "nested rows")} live`];
+  const presenceParts: string[] = [];
+  if (descendants > 0) {
+    presenceParts.push(`${live} of ${plural(descendants, "nested row", "nested rows")} live`);
+  }
   if (subagents > 0) {
-    presenceParts.push(
-      `${liveSubagents}/${plural(subagents, "sub-agent", "sub-agents")} active`,
-    );
+    if (hasPromotedSubagent(row)) {
+      presenceParts.push(
+        `${liveSubagents}/${plural(subagents, "sub-agent", "sub-agents")} active`,
+      );
+    } else {
+      presenceParts.push(plural(subagents, "active subagent", "active subagents"));
+    }
   }
   return {
     presence: presenceParts.join(" · "),

@@ -8,10 +8,12 @@
  * when the host said the foreground is busy.
  */
 
+import { formatPillAlertSummary, type AgentAlertSeverity } from "../agents/alerts";
 import { displayName, isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { describeCheckout, groupSessionsByRepository, type CheckoutTab } from "./checkoutLabel";
 import { waitingLabel } from "../health/leases";
-import type { LeaseWaiter } from "../stores/hostLoadStore";
+import { launchQueuePillLabel } from "../health/hostLoad";
+import type { LeaseWaiter, QueuedLaunch } from "../stores/hostLoadStore";
 import { isProvablyIdle, type TerminalContext } from "./sessionContext";
 import {
   cleanTabName,
@@ -22,6 +24,8 @@ import {
   stripTitleSpinner,
   type TabKind,
 } from "./tabs";
+
+export type PillAttentionTone = "danger" | "warn";
 
 export interface PillSession {
   key: string;
@@ -43,6 +47,8 @@ export interface PillSession {
   splitSlot?: number | null;
   /** Urgent agent attention phrase (e.g. "Needs input", "Error"), or null. */
   attention?: string | null;
+  /** Semantic severity tone for `attention` (`danger` over `warn`), or null. */
+  attentionTone?: PillAttentionTone | null;
   /** Option A parent PTY session id when spawned/granted as a child. */
   parentSessionId?: string | null;
   /** Optional parent-scoped alias assigned at spawn/grant time. */
@@ -71,16 +77,39 @@ export interface PillSessionView extends PillSession {
   cwd: string | null;
   /** Short label for `cwd` (preferring repo-relative `repo_dir`), or null when there is no directory to show. */
   where: string | null;
+  /** Resolved severity tone when `attention` is set, or null. */
+  attentionTone: PillAttentionTone | null;
+}
+
+export interface TerminalPillAlerts {
+  total: number;
+  failed: number;
+  waiting: number;
+  highestSeverity: AgentAlertSeverity | null;
 }
 
 export interface TerminalPillView {
   /**
    * Text after the Dock label. Null when the dock is closed and no
    * session is published — the pill stays a control, not a status fiction.
+   * When an urgent session is highlighted, stays focused on the session name
+   * so `attentionLabel` renders separately without clipping.
    */
   summary: string | null;
+  /** Compact high-contrast alert counter ("1 failed", "2 alerts") when urgent alerts exist, or null. */
+  alertSummary: string | null;
+  /** Total deduplicated urgent alerts across PTY sessions, agent plane, and Mavi threads. */
+  alertCount: number;
+  /** Highest urgency tone across active alerts, or null when no alerts exist. */
+  alertTone: AgentAlertSeverity | null;
   /** Launcher kind of the single or highlighted session shown in `summary`, or null. */
   highlightedLauncher: TabKind | null;
+  /** Highest severity tone among urgent sessions (`danger` over `warn`), or null. */
+  attentionTone: PillAttentionTone | null;
+  /** Number of sessions currently requesting attention. */
+  attentionCount: number;
+  /** Concise status chip label for the highlighted urgent session (e.g. "Failed", "Needs input"), or null. */
+  attentionLabel: string | null;
   /** Lead line in the hover menu. */
   detail: string;
   alive: number;
@@ -195,6 +224,19 @@ function placeOf(
   return { cwd, where: where && where !== "repo" ? clip(where, NAME_LIMIT) : null };
 }
 
+const DANGER_ATTENTION_RE = /fail|error/i;
+
+function resolveAttentionTone(
+  attention: string | null,
+  explicit: PillAttentionTone | null | undefined,
+  status: string,
+): PillAttentionTone | null {
+  if (!attention) return null;
+  if (explicit === "danger" || explicit === "warn") return explicit;
+  if (status === "error" || DANGER_ATTENTION_RE.test(attention)) return "danger";
+  return "warn";
+}
+
 function line(name: string, phrase: string | null): string {
   return phrase ? `${name} · ${phrase}` : name;
 }
@@ -207,11 +249,15 @@ export function terminalPillView(
     activity?: Readonly<Record<string, TerminalContext | null | undefined>>;
     /** Builds waiting for a lease slot; a session at its head of one says so. Absent says nothing. */
     buildQueue?: readonly LeaseWaiter[];
+    /** Agent launches waiting in the Host-Load Governor admission queue. */
+    launchQueue?: readonly QueuedLaunch[];
     identity?: PathIdentityOptions;
     /** Open dock tab count in the current repository (including Browser/File tabs). */
     openTabs?: number;
     /** Open repository tabs, used to resolve canonical repository & worktree names. */
     checkouts?: readonly CheckoutTab[];
+    /** Unified urgent alert counts from `agentAlertStore`. */
+    alerts?: TerminalPillAlerts | null;
   },
 ): TerminalPillView {
   const identity = input.identity ?? { caseInsensitive: isCaseInsensitiveFs() };
@@ -283,9 +329,11 @@ export function terminalPillView(
       ? session.repoPath
       : (groupPrimaryPathBySessionKey.get(session.key) ?? session.repoPath);
     const cleanedAttention = cleanTabName(session.attention ?? "", 48) || null;
+    const attentionTone = resolveAttentionTone(cleanedAttention, session.attentionTone, session.status);
     return {
       ...session,
       attention: cleanedAttention,
+      attentionTone,
       name: sessionName(session),
       displayTitle,
       agentLabel,
@@ -298,14 +346,73 @@ export function terminalPillView(
       ...place,
     };
   });
+  const alertCount = Math.max(0, Math.trunc(input.alerts?.total ?? 0));
+  const alertFailed = Math.max(0, Math.trunc(input.alerts?.failed ?? 0));
+  const alertTone: AgentAlertSeverity | null =
+    alertCount > 0
+      ? (input.alerts?.highestSeverity ?? (alertFailed > 0 ? "danger" : "warn"))
+      : null;
+  const alertSummary =
+    alertCount > 0 ? formatPillAlertSummary({ total: alertCount, failedCount: alertFailed }) : null;
+
+  const urgentViews = views.filter((view) => Boolean(view.attention));
+  const attentionCount = urgentViews.length;
+  const urgent =
+    urgentViews.find((view) => view.attentionTone === "danger") ??
+    urgentViews[0] ??
+    null;
+  const attentionTone: PillAttentionTone | null = urgent?.attentionTone ?? null;
+  const attentionLabel: string | null = urgent?.attention ?? null;
+
   const focusKey = views.length === 1 && views[0].canReveal ? views[0].key : null;
+  const hostQueueLabel = launchQueuePillLabel(input.launchQueue);
+  if (alertSummary && alertTone) {
+    const sessionPart =
+      views.length > 0 ? ` · ${views.length} ${views.length === 1 ? "session" : "sessions"}` : "";
+    return {
+      summary: alertSummary,
+      alertSummary,
+      alertCount,
+      alertTone,
+      highlightedLauncher: null,
+      attentionTone,
+      attentionCount,
+      attentionLabel,
+      detail: `${alertSummary}${sessionPart}${hostQueueLabel ? ` · ${hostQueueLabel}` : ""}`,
+      alive: views.length,
+      sessions: views,
+      focusKey,
+    };
+  }
   if (views.length === 0) {
+    if (hostQueueLabel) {
+      return {
+        summary: hostQueueLabel,
+        alertSummary: null,
+        alertCount: 0,
+        alertTone: null,
+        highlightedLauncher: null,
+        attentionTone: null,
+        attentionCount: 0,
+        attentionLabel: null,
+        detail: hostQueueLabel,
+        alive: 0,
+        sessions: [],
+        focusKey: null,
+      };
+    }
     const openCount = Math.max(0, Math.trunc(input.openTabs ?? 0));
     if (openCount > 0) {
       const tabsLabel = openCount === 1 ? "1 tab" : `${openCount} tabs`;
       return {
         summary: input.open ? tabsLabel : null,
+        alertSummary: null,
+        alertCount: 0,
+        alertTone: null,
         highlightedLauncher: null,
+        attentionTone: null,
+        attentionCount: 0,
+        attentionLabel: null,
         detail: input.open ? tabsLabel : `${tabsLabel} · dock closed`,
         alive: 0,
         sessions: [],
@@ -314,7 +421,13 @@ export function terminalPillView(
     }
     return {
       summary: input.open ? "No shell" : null,
+      alertSummary: null,
+      alertCount: 0,
+      alertTone: null,
       highlightedLauncher: null,
+      attentionTone: null,
+      attentionCount: 0,
+      attentionLabel: null,
       detail: input.open ? "No shell" : "No shell · dock closed",
       alive: 0,
       sessions: [],
@@ -323,30 +436,55 @@ export function terminalPillView(
   }
   if (views.length === 1) {
     const only = views[0];
-    const summary = line(only.name, only.attention || only.phrase);
+    const ownDetail = line(only.name, only.attention || only.phrase);
+    const summary =
+      hostQueueLabel && !only.attention
+        ? hostQueueLabel
+        : only.attention
+          ? only.name
+          : line(only.name, only.phrase);
+    const detail = hostQueueLabel ? `${ownDetail} · ${hostQueueLabel}` : ownDetail;
     return {
       summary,
+      alertSummary: null,
+      alertCount: 0,
+      alertTone: null,
       highlightedLauncher: only.launcherKind,
-      detail: summary,
+      attentionTone,
+      attentionCount,
+      attentionLabel,
+      detail,
       alive: 1,
       sessions: views,
       focusKey,
     };
   }
-  const urgent = views.find((view) => Boolean(view.attention));
   const activeHere = input.repoPath
     ? views.find((view) => Boolean(view.isActive) && view.isCurrentRepo)
     : undefined;
   const highlighted = urgent ?? activeHere ?? null;
-  const summary = highlighted
-    ? line(highlighted.name, highlighted.attention || highlighted.phrase)
-    : null;
+  const summary = urgent
+    ? urgent.name
+    : hostQueueLabel ??
+      (highlighted
+        ? highlighted.attention
+          ? highlighted.name
+          : line(highlighted.name, highlighted.phrase)
+        : null);
   const detail = urgent
     ? `${views.length} sessions · ${line(urgent.name, urgent.attention || null)}`
-    : `${views.length} sessions`;
+    : hostQueueLabel
+      ? `${views.length} sessions · ${hostQueueLabel}`
+      : `${views.length} sessions`;
   return {
     summary,
+    alertSummary: null,
+    alertCount: 0,
+    alertTone: null,
     highlightedLauncher: highlighted?.launcherKind ?? null,
+    attentionTone,
+    attentionCount,
+    attentionLabel,
     detail,
     alive: views.length,
     sessions: views,

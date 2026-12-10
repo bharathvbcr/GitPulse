@@ -48,7 +48,7 @@
   import { get } from "svelte/store";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import { ChevronDown, PanelBottom } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, PanelBottom, PanelRight } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import type { MutationTarget } from "../repos/storeTypes";
@@ -63,12 +63,20 @@
   import {
     TERMINAL_DOCK_BOUNDS,
     TERMINAL_DOCK_DEFAULT_HEIGHT,
+    TERMINAL_DOCK_DEFAULT_WIDTH,
     TERMINAL_DOCK_MAX_HEIGHT,
+    TERMINAL_DOCK_MAX_WIDTH,
     TERMINAL_DOCK_MIN_HEIGHT,
+    TERMINAL_DOCK_MIN_VIEW_WIDTH,
+    TERMINAL_DOCK_MIN_WIDTH,
     TERMINAL_DOCK_RESIZE_STEP,
+    TERMINAL_DOCK_WIDTH_BOUNDS,
     clampTerminalDockHeight,
+    clampTerminalDockWidth,
     fitTerminalDockHeight,
+    fitTerminalDockWidth,
     renderedTerminalDockCssHeight,
+    renderedTerminalDockCssWidth,
   } from "../terminal/dockMetrics";
   import { nextHostedTerminals } from "../terminal/repoHosts";
   import { awaitedTabIds, taskTerminalRequests } from "../terminal/taskLaunches";
@@ -79,7 +87,7 @@
   import { requestReveal } from "../files/revealRequests";
   import { observeResize } from "../dom/observeResize";
   import { motionMs } from "../motion/tokens";
-  import { nudgedPaneHeight, startPaneDrag } from "../ui/paneHeight";
+  import { nudgedPaneHeight, nudgedPaneWidth, startPaneDrag, startPaneWidthDrag } from "../ui/paneHeight";
   import { panelModes } from "../ui/panelMode";
   import { LAYERS } from "../ui/layers";
   import { floatingPanelDismiss, isWindowDragDoubleClick, pageDoubleClickHidesPanel } from "../ui/panelDismiss";
@@ -216,6 +224,7 @@
    * and only then hidden.
    */
   let overlay = $derived($panelModes.dock === "overlay");
+  let isRight = $derived($interfaceStore.terminalDockPosition === "right");
   let leaving = $state(false);
   let leaveTimer: ReturnType<typeof setTimeout> | null = null;
   // svelte-ignore state_referenced_locally
@@ -249,7 +258,12 @@
     const el = sheet;
     if (!el || !el.getClientRects().length) return null;
     if (!el.getAnimations().some((animation) => animation.playState === "running")) return null;
-    const y = new DOMMatrixReadOnly(getComputedStyle(el).transform).m42;
+    const matrix = new DOMMatrixReadOnly(getComputedStyle(el).transform);
+    if (isRight) {
+      const x = matrix.m41;
+      return x > 0.5 && x < el.offsetWidth - 0.5 ? Math.round(x) : null;
+    }
+    const y = matrix.m42;
     return y > 0.5 && y < el.offsetHeight - 0.5 ? Math.round(y) : null;
   }
 
@@ -419,8 +433,9 @@
 
   let host: HTMLDivElement | undefined = $state();
   let dragging = $state(false);
-  /** Height of the column the dock shares with the view, for the ceiling. */
+  /** Dimensions of the workspace container the dock shares with the view, for ceilings. */
   let containerHeight = $state(0);
+  let containerWidth = $state(0);
   /**
    * The height a pointer drag is asking for, held locally until the drag ends.
    *
@@ -431,6 +446,7 @@
    * Null whenever no drag is in flight; the keyboard path never uses it.
    */
   let dragHeight = $state<number | null>(null);
+  let dragWidth = $state<number | null>(null);
 
   // The stored height is a request; what renders also respects the room the
   // window actually has, so a dock sized on a large display cannot swallow
@@ -450,6 +466,20 @@
   // the layout pass, so a window resize moves its height with its width (one fit).
   let cssHeight = $derived(
     renderedTerminalDockCssHeight(expanded, dragHeight, $interfaceStore.terminalDockHeight),
+  );
+
+  let widthCeiling = $derived(
+    fitTerminalDockWidth(TERMINAL_DOCK_MAX_WIDTH, containerWidth, expanded ? 0 : TERMINAL_DOCK_MIN_VIEW_WIDTH),
+  );
+  let width = $derived(
+    expanded
+      ? fitTerminalDockWidth(TERMINAL_DOCK_MAX_WIDTH, containerWidth, 0)
+      : dragWidth !== null
+        ? fitTerminalDockWidth(dragWidth, containerWidth)
+        : fitTerminalDockWidth($interfaceStore.terminalDockWidth, containerWidth),
+  );
+  let cssWidth = $derived(
+    renderedTerminalDockCssWidth(expanded, dragWidth, $interfaceStore.terminalDockWidth),
   );
 
   /*
@@ -480,6 +510,7 @@
     if (!parent || typeof ResizeObserver === "undefined") return;
     return observeResize(parent, ([entry]) => {
       containerHeight = entry.contentRect.height;
+      containerWidth = entry.contentRect.width;
     });
   });
 
@@ -518,10 +549,41 @@
     interfaceStore.setTerminalDockHeight(next);
   }
 
+  function startWidthDrag(event: PointerEvent) {
+    const startWidth = width;
+    const started = startPaneWidthDrag(event, startWidth, TERMINAL_DOCK_WIDTH_BOUNDS, {
+      onWidth: (px) => (dragWidth = px),
+      onEnd: () => {
+        commitDragWidth();
+        dragging = false;
+      },
+    });
+    if (!started) return;
+    dragWidth = expanded ? clampTerminalDockWidth(startWidth) : null;
+    expanded = false;
+    dragging = true;
+  }
+
+  function commitDragWidth() {
+    if (dragWidth === null) return;
+    interfaceStore.setTerminalDockWidth(dragWidth);
+    dragWidth = null;
+  }
+
+  function handleWidthSeparatorKey(event: KeyboardEvent) {
+    const currentWidth = width;
+    const next = nudgedPaneWidth(event.key, currentWidth, TERMINAL_DOCK_RESIZE_STEP);
+    if (next === null) return;
+    if (expanded) expanded = false;
+    event.preventDefault();
+    interfaceStore.setTerminalDockWidth(next);
+  }
+
   onDestroy(() => {
     if (leaveTimer) clearTimeout(leaveTimer);
-    // A dock torn down mid-drag still keeps the height the reader chose.
+    // A dock torn down mid-drag still keeps the size the reader chose.
     commitDragHeight();
+    commitDragWidth();
     dragging = false;
   });
 </script>
@@ -536,11 +598,11 @@
   <div
     bind:this={host}
     use:popover={dockDismissOptions}
-    class="flex flex-col {overlay ? 'absolute inset-x-0 bottom-0' : 'shrink-0'}"
-    class:h-full={!overlay && $interfaceStore.terminalDockPosition === 'right'}
-    class:gp-pane={!overlay && $interfaceStore.terminalDockPosition === 'right'}
+    class="flex flex-col {overlay ? (isRight ? 'absolute inset-y-0 right-0' : 'absolute inset-x-0 bottom-0') : 'shrink-0'}"
+    class:h-full={!overlay && isRight}
+    class:gp-pane={!overlay && isRight}
     class:hidden={!open && !leaving}
-    style="{!overlay && $interfaceStore.terminalDockPosition === 'right' ? `width: ${expanded ? '100%' : 'clamp(300px, 38vw, 720px)'}` : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
+    style="{isRight ? `width: ${cssWidth}` : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
     data-waylode-moddable="true"
     data-waylode-region="terminal-dock"
     data-terminal-dock
@@ -549,36 +611,75 @@
   >
   <div
     bind:this={sheet}
-    class="gp-dock-motion flex flex-col flex-1 min-h-0 overflow-hidden rounded-t-lg bg-surfaceHover {overlay ? 'shadow-float' : ''}"
+    class="gp-dock-motion flex {isRight ? 'flex-row rounded-l-lg' : 'flex-col rounded-t-lg'} flex-1 min-h-0 min-w-0 overflow-hidden bg-surfaceHover {overlay ? 'shadow-float' : ''}"
     style:--gp-dock-from={slideFrom === null ? undefined : `${slideFrom}px`}
     data-dock-sheet
+    data-dock-edge={isRight ? "right" : "bottom"}
     data-phase={phase}
   >
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: the WAI-ARIA window-splitter pattern, the same one the
-         sidebar's resize handle uses — a focusable `separator` carrying
-         aria-valuenow/min/max, which the spec defines as interactive
-         precisely because it is focusable. The rule treats every `separator`
-         as non-interactive. -->
-    <div
-      role="separator"
-      aria-orientation="horizontal"
-      aria-label="Resize the dock"
-      aria-valuenow={height}
-      aria-valuemin={TERMINAL_DOCK_MIN_HEIGHT}
-      aria-valuemax={heightCeiling}
-      title="Drag to resize · ↑/↓ to nudge"
-      tabindex="0"
-      onpointerdown={startDrag}
-      onkeydown={handleSeparatorKey}
-      class="h-1.5 shrink-0 cursor-row-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
-        ? 'bg-accent/50'
-        : ''}"
-    ></div>
+    {#if isRight}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <!-- Justified: the WAI-ARIA window-splitter pattern — a focusable
+           `separator` carrying aria-valuenow/min/max. -->
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize the dock"
+        aria-valuenow={width}
+        aria-valuemin={TERMINAL_DOCK_MIN_WIDTH}
+        aria-valuemax={widthCeiling}
+        title="Drag to resize · ←/→ to nudge"
+        tabindex="0"
+        onpointerdown={startWidthDrag}
+        onkeydown={handleWidthSeparatorKey}
+        class="w-1.5 shrink-0 cursor-col-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
+          ? 'bg-accent/50'
+          : ''}"
+      ></div>
+    {:else}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <!-- Justified: the WAI-ARIA window-splitter pattern, the same one the
+           sidebar's resize handle uses — a focusable `separator` carrying
+           aria-valuenow/min/max, which the spec defines as interactive
+           precisely because it is focusable. The rule treats every `separator`
+           as non-interactive. -->
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize the dock"
+        aria-valuenow={height}
+        aria-valuemin={TERMINAL_DOCK_MIN_HEIGHT}
+        aria-valuemax={heightCeiling}
+        title="Drag to resize · ↑/↓ to nudge"
+        tabindex="0"
+        onpointerdown={startDrag}
+        onkeydown={handleSeparatorKey}
+        class="h-1.5 shrink-0 cursor-row-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
+          ? 'bg-accent/50'
+          : ''}"
+      ></div>
+    {/if}
 
     {#snippet dockResizeAction()}
-      {#if overlay || $interfaceStore.terminalDockPosition !== "right"}
+      {#if isRight}
+        <PaneResizeMenu
+          label="Resize the dock"
+          value={width}
+          min={TERMINAL_DOCK_MIN_WIDTH}
+          max={widthCeiling}
+          defaultValue={TERMINAL_DOCK_DEFAULT_WIDTH}
+          step={TERMINAL_DOCK_RESIZE_STEP}
+          orientation="horizontal"
+          align="end"
+          testid="terminal-dock-resize-menu"
+          onChange={(next) => {
+            if (expanded) expanded = false;
+            interfaceStore.setTerminalDockWidth(clampTerminalDockWidth(next));
+          }}
+        />
+      {:else}
         <PaneResizeMenu
           label="Resize the dock"
           value={height}
@@ -597,9 +698,14 @@
       {/if}
     {/snippet}
 
+    <div class="flex-1 min-h-0 min-w-0 flex flex-col">
     {#if hostedTabs.length === 0}
     <div class="h-7 shrink-0 px-2.5 flex items-center gap-2 select-none">
-      <PanelBottom size={12} class="text-accent shrink-0" />
+      {#if isRight}
+        <PanelRight size={12} class="text-accent shrink-0" />
+      {:else}
+        <PanelBottom size={12} class="text-accent shrink-0" />
+      {/if}
       <span class="text-meta font-medium text-textPrimary">Dock</span>
       <div class="flex-1"></div>
       {@render dockResizeAction()}
@@ -610,7 +716,7 @@
         title="Hide the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)}) — sessions keep running"
         aria-label="Hide the dock"
       >
-        <ChevronDown size={13} />
+        {#if isRight}<ChevronRight size={13} />{:else}<ChevronDown size={13} />{/if}
       </button>
     </div>
     {/if}
@@ -648,6 +754,7 @@
           />
         </div>
       {/each}
+    </div>
     </div>
   </div>
   </div>

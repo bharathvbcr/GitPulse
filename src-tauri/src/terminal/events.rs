@@ -29,6 +29,10 @@ pub struct SessionEnded {
     pub program: String,
     /// Where it started.
     pub cwd: String,
+    /// Origin recorded by the terminal host when the host itself ended the
+    /// session (e.g. `KillOrigin::IdleReaper`), so the app logs and attributes
+    /// it on reconnect.
+    pub kill_origin: Option<super::KillOrigin>,
 }
 
 /// Where the engine reports a session's events. Called from its reader thread;
@@ -95,9 +99,7 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
     }
 
     fn host_adopted(&self) {
-        if !self.session_ledger.reconcile_pending() {
-            return;
-        }
+        let should_reconcile = self.session_ledger.reconcile_pending();
         let app = self.app.clone();
         let spawned = crate::supervisor::spawn_one_of_many(
             "terminal-ledger-reconcile",
@@ -107,7 +109,8 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
                 let Some(terminals) = app.try_state::<super::TerminalSessions>() else {
                     return;
                 };
-                if terminals.retry_session_ledger_reconcile().is_some() {
+                terminals.sync_protected_to_host();
+                if should_reconcile && terminals.retry_session_ledger_reconcile().is_some() {
                     terminals.session_ledger().emit_view(&app);
                 }
             },
@@ -118,6 +121,9 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
     }
 
     fn exit(&self, ended: SessionEnded) {
+        if let Some(origin) = ended.kill_origin {
+            self.session_ledger.set_closed_by(&ended.payload.id, origin);
+        }
         self.session_ledger.record_lifecycle(
             "exit",
             serde_json::json!({
@@ -127,6 +133,7 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
                 "error": ended.payload.error,
                 "reaped": ended.payload.reaped,
                 "ended_by_gitpulse": ended.ended_by_gitpulse,
+                "origin": ended.kill_origin,
                 "program": ended.program,
                 "cwd": ended.cwd,
             }),

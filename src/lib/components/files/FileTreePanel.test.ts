@@ -252,4 +252,16 @@ describe("FileTreePanel source contracts", () => {
     expect(pin).toContain("if (isBrowseFolder && !supportsBrowseFolder)");
     expect(pin).toContain("requestPin(effectiveRepoPath, path)");
   });
+
+  it("stabilizes listedPaths via statusMembership and splits flattenedRows/baseFileRows from statusMap sorts", () => {
+    // Status-only paths come from the statusMembership key and are overlaid on
+    // the listing's base tree (PR #256) rather than merged into a new listing.
+    expect(source).toContain("extraPathsFromMembership(statusMembership, listedFileSet)");
+    expect(source).toContain("overlayPathsOnTree(baseTree, extraFilterResult.paths)");
+    expect(source).not.toMatch(/mergeListedAndStatusPaths\(\s*files,\s*effectiveStatuses\.map/);
+    expect(source).toContain("let flattenedRows = $derived.by");
+    expect(source).toContain("let baseFileRows = $derived.by");
+    expect(source).toContain("sortFileRowsByStatus(baseFileRows, statusMap)");
+    expect(source).toContain("sortFileRowsByChurn(baseFileRows, statusMap)");
+  });
 });

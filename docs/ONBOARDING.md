@@ -11,15 +11,28 @@ repository trust revocation, and capabilities Waylode does not request in one pl
 
 ## 9-step interactive walkthrough
 
-The guided walkthrough opens automatically the first time Waylode runs in a webview profile
-(and introduces itself to existing profiles without saved tour progress). You can replay or
-resume it at any time from:
+New profiles land directly on the unblocked **Welcome to Waylode** screen with **Open repository**
+and **Clone repository** actions, so you can open or clone a repository immediately and choose a
+workspace mode there. The guided walkthrough is opt-in, so nothing interrupts you with a modal: new
+profiles start with the walkthrough deferred (`status: "deferred"`), while existing profiles with an
+active in-progress tour still resume where they left off. You can start, resume, or replay it at any
+time from:
 
+- **Welcome screen → Take the guided walkthrough**
 - **Help → Guided Walkthrough…** (native menu bar)
+- **Command Palette → Open Guided Walkthrough**
 - **Settings → Appearance → Guided walkthrough → Replay Tour**
 
 When opened from Settings, the Settings dialog closes automatically so the walkthrough's live
 spotlights can point at header and workspace controls underneath.
+
+### Contextual optional tool setup
+
+Core Git workflows work without installing DevCouncil (`devmap`) or Manvi (`manvi`), and opening a
+repository never pops up a global floating setup card. When optional CLIs are missing, setup
+prompts appear contextually inside agent and code-intelligence surfaces (Agents, Mavi, Code → Map,
+Health, Suspects, Blast Radius, and Command Palette symbol search) as well as **Help → Set Up
+Optional Tools** and **Settings → Agents**, linking directly into the setup wizard.
 
 ### Walkthrough chapters & clickable pills
 

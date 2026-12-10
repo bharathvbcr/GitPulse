@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ResizeCause } from "./resizeLog";
 import {
-  createFitScheduler, createMoveCoalescer, FIT_FONT_SETTLE_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS,
+  createFitScheduler, createMoveCoalescer, FIT_FONT_SETTLE_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS, LAYOUT_HOLD_CAUSES,
 } from "./fitSchedule";
 
 function rig() {
@@ -89,9 +89,43 @@ describe("fit scheduler: trailing gestures", () => {
   it("does not hold a reveal: showing a pane still fits on the next frame", () => {
     const r = rig();
     r.scheduler.hold("window-resize");
+    expect(r.scheduler.isHeld()).toBe(true);
+    expect(r.scheduler.isHeld(LAYOUT_HOLD_CAUSES)).toBe(false);
     r.scheduler.settle(undefined, "reveal");
     r.advance(20);
     expect(r.fits.map((fit) => fit.cause)).toEqual(["reveal"]);
+  });
+
+  it("blocks intermediate settle() during an unzoom hold and runs queued afterFit callbacks when it settles", () => {
+    const r = rig();
+    let afterCalls = 0;
+    r.scheduler.hold("unzoom", FIT_UNZOOM_SETTLE_MS);
+    expect(r.scheduler.isHeld()).toBe(true);
+    expect(r.scheduler.isHeld(LAYOUT_HOLD_CAUSES)).toBe(true);
+    r.scheduler.settle(() => { afterCalls += 1; }, "reveal");
+    r.advance(40);
+    expect(r.fits).toEqual([]);
+    expect(afterCalls).toBe(0);
+    r.advance(FIT_UNZOOM_SETTLE_MS);
+    expect(r.fits.map((fit) => fit.cause)).toEqual(["unzoom"]);
+    expect(afterCalls).toBe(1);
+    expect(r.scheduler.isHeld()).toBe(false);
+  });
+
+  it("blocks intermediate settle() during a split hold and fits once with cause=split after settle", () => {
+    const r = rig();
+    let afterCalls = 0;
+    r.scheduler.hold("split", FIT_UNZOOM_SETTLE_MS);
+    expect(r.scheduler.isHeld(LAYOUT_HOLD_CAUSES)).toBe(true);
+    r.scheduler.request("observer");
+    r.scheduler.settle(() => { afterCalls += 1; }, "reveal");
+    r.advance(50);
+    expect(r.fits).toEqual([]);
+    expect(afterCalls).toBe(0);
+    r.advance(FIT_UNZOOM_SETTLE_MS);
+    expect(r.fits.map((fit) => fit.cause)).toEqual(["split"]);
+    expect(afterCalls).toBe(1);
+    expect(r.scheduler.isHeld()).toBe(false);
   });
 
   it("cancels a hold with the scheduler", () => {

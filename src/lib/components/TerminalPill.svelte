@@ -1,16 +1,19 @@
 <script lang="ts">
   import { repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
+  import { maviStore } from "../mavi/store.svelte";
+  import { STATUS_LABEL, STATUS_PRIORITY } from "../mavi/threads";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { accessibleName } from "../ui/accessibleName";
-  import { PanelBottom } from "@lucide/svelte";
+  import { BellRing, PanelBottom } from "@lucide/svelte";
   import { onDestroy, untrack } from "svelte";
-  import type { LeaseWaiter } from "../stores/hostLoadStore";
+  import { agentAlertStore } from "../agents/alertStore.svelte";
+  import { hostLoadPulse, type LeaseWaiter } from "../stores/hostLoadStore";
   import type { TerminalContext } from "../terminal/sessionContext";
   import { panelTabCounts } from "../terminal/panelTabCounts";
-  import { activityAttentionLabel, sessionActivity } from "../terminal/sessionActivity";
+  import { activityAttentionLabel, classifyAttentionUrgency, sessionActivity } from "../terminal/sessionActivity";
   import { terminalSessions } from "../terminal/sessionRegistry";
-  import { terminalPillView } from "../terminal/statusPill";
+  import { terminalPillView, type PillAttentionTone, type PillSession } from "../terminal/statusPill";
   import { isGenericLauncherTitle } from "../terminal/tabs";
   import { requestTerminalDockFocus } from "../terminal/dockFocus";
   import { diagnostics } from "../diagnostics/diagnostics";
@@ -51,8 +54,30 @@
     );
   }
 
-  let pillSessions = $derived(
-    $terminalSessions.map((session) => {
+  let maviUrgentSessions = $derived(
+    maviStore.records
+      .filter((record) => {
+        const phase = maviStore.summaryOf(record)?.phase;
+        return !!phase && phase !== "ended";
+      })
+      .map((record) => ({ record, status: maviStore.status(record) }))
+      .filter((entry) => entry.status === "needs_you" || entry.status === "failed")
+      .sort((a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status))
+      .map(({ record, status }): PillSession => ({
+        key: `mavi:${record.key}`,
+        repoPath: record.target.kind === "local" ? record.target.root : record.target.dir,
+        label: "Mavi",
+        launcher: "manvi",
+        status: status === "failed" ? "error" : "running",
+        title: record.title,
+        canReveal: true,
+        attention: STATUS_LABEL[status],
+        attentionTone: status === "failed" ? "danger" : "warn",
+      })),
+  );
+
+  let pillSessions = $derived<PillSession[]>([
+    ...$terminalSessions.map((session): PillSession => {
       const launcher = session.launcher ?? "shell";
       const liveAct = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined;
       const registryTitle =
@@ -63,6 +88,13 @@
         liveAct?.title && !isGenericLauncherTitle(liveAct.title, launcher)
           ? liveAct.title
           : undefined;
+      const attention = session.attention ?? activityAttentionLabel(liveAct);
+      const liveUrgency = classifyAttentionUrgency(liveAct?.attention);
+      const attentionTone: PillAttentionTone | null = attention
+        ? session.status === "error" || liveUrgency === "error" || /fail|error/i.test(attention)
+          ? "danger"
+          : "warn"
+        : null;
       return {
         key: session.key,
         repoPath: session.repoPath,
@@ -75,13 +107,17 @@
         canReveal: typeof session.reveal === "function",
         isActive: session.isActive,
         splitSlot: session.splitSlot,
-        attention: session.attention ?? activityAttentionLabel(liveAct),
+        attention,
+        attentionTone,
         parentSessionId: session.parentSessionId ?? null,
         childAlias: session.childAlias ?? null,
       };
     }),
-  );
+    ...maviUrgentSessions,
+  ]);
   let openDockTabs = $derived(panelTabCounts.countFor($panelTabCounts, $repoStore.currentPath));
+  let alertSnapshot = $derived(agentAlertStore.snapshot);
+  let hasQueuedLaunch = $derived(($hostLoadPulse?.launch_queue?.length ?? 0) > 0);
   let terminalPill = $derived(
     terminalPillView(pillSessions, {
       open: $repoStore.terminalOpen,
@@ -90,16 +126,49 @@
       openTabs: openDockTabs,
       checkouts: $repoStore.openTabs ?? [],
       buildQueue,
+      alerts: {
+        total: alertSnapshot.total,
+        failed: alertSnapshot.failedCount,
+        waiting: alertSnapshot.waitingCount,
+        highestSeverity: alertSnapshot.highestSeverity,
+      },
+      launchQueue: $hostLoadPulse?.launch_queue ?? [],
     }),
   );
+  // Label in name (WCAG 2.5.3): the visible tokens lead, in the order the pill
+  // renders them; the alert view shows only the bell and its summary.
   let pillLabel = $derived(
-    accessibleName(
-      ["Dock", terminalPill.summary, terminalPill.alive > 0 ? terminalPill.alive : null],
-      terminalPill.alive > 0
-        ? `${terminalPill.alive} ${terminalPill.alive === 1 ? "session" : "sessions"}`
-        : undefined,
-    ),
+    terminalPill.alertSummary
+      ? accessibleName(terminalPill.alertSummary, "Dock")
+      : accessibleName(
+          [
+            "Dock",
+            terminalPill.summary,
+            terminalPill.attentionLabel,
+            terminalPill.alive > 0 ? terminalPill.alive : null,
+          ],
+          terminalPill.alive > 0
+            ? `${terminalPill.alive} ${terminalPill.alive === 1 ? "session" : "sessions"}`
+            : undefined,
+        ),
   );
+  /** Unified alerts (agentAlertStore) tone the pill first; otherwise the highlighted session's attention does. */
+  let pillTone = $derived(terminalPill.alertTone ?? terminalPill.attentionTone);
+  let pillChrome = $derived.by(() => {
+    if (pillTone === "danger") {
+      return "border-danger/65 bg-danger/15 text-danger hover:border-danger hover:bg-danger/20";
+    }
+    if (pillTone === "warn") {
+      return "border-warn/65 bg-warn/15 text-warn hover:border-warn hover:bg-warn/20";
+    }
+    if (hasQueuedLaunch) {
+      return "border-warn/35 bg-warn/10 text-warn";
+    }
+    if ($repoStore.terminalOpen) {
+      return "border-accent bg-accent/10 text-accent";
+    }
+    return "border-edge bg-surfaceHover text-textPrimary hover:border-edgeStrong hover:bg-accent/10";
+  });
 
   /**
    * Keep the hover menu pinned while focus is inside the menu (e.g. typing in
@@ -210,30 +279,51 @@
       type="button"
       {@attach trackPill}
       data-testid="terminal-pill"
+      data-alert-tone={terminalPill.alertTone ?? undefined}
+      data-alert-count={terminalPill.alertCount > 0 ? terminalPill.alertCount : undefined}
       aria-pressed={$repoStore.terminalOpen}
       aria-expanded={menuOpen}
       aria-controls={menuOpen && Menu ? "terminal-pill-menu" : undefined}
       aria-label={pillLabel}
       onclick={toggleDock}
       onkeydown={onPillKeydown}
-      title="Toggle the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)})"
-      class="inline-flex h-6 max-w-[16rem] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-meta font-medium leading-none transition-colors {$repoStore.terminalOpen
-        ? 'border-accent bg-accent/10 text-accent'
-        : 'border-edge bg-surfaceHover text-textPrimary hover:border-edgeStrong hover:bg-accent/10'}"
+      data-attention-tone={pillTone ?? undefined}
+      title={terminalPill.alertSummary
+        ? `${terminalPill.alertSummary} — hover or press ↓ to triage urgent alerts; click to toggle the dock (${shortcutTextLabel('⌃`', $hostPlatform.os)})`
+        : `Toggle the dock (${shortcutTextLabel('⌃`', $hostPlatform.os)})`}
+      class="inline-flex h-6 {hasQueuedLaunch ? 'max-w-[20rem]' : 'max-w-[16rem]'} shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-meta font-medium leading-none transition-colors {pillChrome}"
     >
-      <PanelBottom size={12} class="shrink-0" />
-      <span>Dock</span>
-      {#if terminalPill.summary}
-        {#if terminalPill.highlightedLauncher}
-          <LauncherIcon kind={terminalPill.highlightedLauncher} size={11} class="shrink-0" />
+      {#if terminalPill.alertSummary}
+        <BellRing size={12} class="shrink-0" aria-hidden="true" />
+        <span class="font-semibold tabular-nums" data-testid="terminal-pill-alert-summary">{terminalPill.alertSummary}</span>
+      {:else}
+        <PanelBottom size={12} class="shrink-0" />
+        <span>Dock</span>
+        {#if terminalPill.summary}
+          {#if terminalPill.highlightedLauncher}
+            <LauncherIcon kind={terminalPill.highlightedLauncher} size={11} class="shrink-0" />
+          {/if}
+          <span class="min-w-0 {hasQueuedLaunch ? 'max-w-[14rem]' : 'max-w-[8rem]'} truncate font-mono opacity-80" data-testid="terminal-pill-summary">{terminalPill.summary}</span>
         {/if}
-        <span class="min-w-0 max-w-[8rem] truncate font-mono opacity-80" data-testid="terminal-pill-summary">{terminalPill.summary}</span>
-      {/if}
-      {#if terminalPill.alive > 0}
-        <span
-          class="inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent/25 px-1 font-mono leading-none text-accent"
-          data-testid="terminal-pill-count"
-        >{terminalPill.alive}</span>
+        {#if terminalPill.attentionLabel}
+          <span
+            class="inline-flex h-4 shrink-0 items-center rounded-full px-1.5 text-micro font-medium leading-none {terminalPill.attentionTone === 'danger'
+              ? 'bg-danger/20 text-danger'
+              : 'bg-warn/20 text-warn'}"
+            data-testid="terminal-pill-attention"
+            data-tone={terminalPill.attentionTone ?? "warn"}
+          >{terminalPill.attentionLabel}</span>
+        {/if}
+        {#if terminalPill.alive > 0}
+          <span
+            class="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full px-1 font-mono leading-none {terminalPill.attentionTone === 'danger'
+              ? 'bg-danger/25 text-danger'
+              : terminalPill.attentionTone === 'warn'
+                ? 'bg-warn/25 text-warn'
+                : 'bg-accent/25 text-accent'}"
+            data-testid="terminal-pill-count"
+          >{terminalPill.alive}</span>
+        {/if}
       {/if}
     </button>
   </div>

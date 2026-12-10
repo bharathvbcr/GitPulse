@@ -1226,6 +1226,144 @@ pub fn status_all() -> ToolsStatus {
     })
 }
 
+/// Lightweight status check backed by [`tool_capability`] and filesystem
+/// existence checks only.
+///
+/// Does not invalidate [`tool_capability`], does not evaluate install ladders,
+/// and does not spawn `probe_version` subprocesses (`devmap --version` /
+/// `manvi --help`). Used on cold start for first-run detection and inline
+/// notices that only need to know whether a tool binary is installed.
+pub fn resolve_status_lightweight(tool: ExternalTool) -> ToolStatus {
+    if let Some((var, explicit)) = tool.env_bin_override() {
+        let path = PathBuf::from(&explicit);
+        if path.is_file() {
+            return ToolStatus {
+                tool,
+                installed: true,
+                path: Some(explicit),
+                lookup: ToolLookup::ExplicitEnv,
+                version: None,
+                reason: None,
+                source_checkout: None,
+                install_ready: false,
+                install_block: None,
+                install_command: String::new(),
+                selected_rung: Some(InstallRung::AlreadyOnPath),
+                ladder: Vec::new(),
+                stale_config: None,
+                disabled: false,
+            };
+        }
+        return ToolStatus {
+            tool,
+            installed: false,
+            path: None,
+            lookup: ToolLookup::ExplicitMissing,
+            version: None,
+            reason: Some(format!(
+                "{var} is set to {explicit}, but that path is not a file",
+            )),
+            source_checkout: None,
+            install_ready: false,
+            install_block: None,
+            install_command: String::new(),
+            selected_rung: None,
+            ladder: Vec::new(),
+            stale_config: None,
+            disabled: false,
+        };
+    }
+
+    if tool_config::is_disabled(tool) {
+        return ToolStatus {
+            tool,
+            installed: false,
+            path: None,
+            lookup: ToolLookup::Missing,
+            version: None,
+            reason: Some(format!("{} is disabled in Waylode settings", tool.as_str())),
+            source_checkout: None,
+            install_ready: false,
+            install_block: None,
+            install_command: String::new(),
+            selected_rung: None,
+            ladder: Vec::new(),
+            stale_config: None,
+            disabled: true,
+        };
+    }
+
+    let resolved = match tool {
+        ExternalTool::Devmap => crate::devmap::cli::resolve_binary().ok().map(|r| {
+            let lookup = match r.lookup {
+                crate::devmap::DevmapLookup::ExplicitEnv => ToolLookup::ExplicitEnv,
+                crate::devmap::DevmapLookup::SavedConfig => ToolLookup::SavedConfig,
+                _ => ToolLookup::PathSearch,
+            };
+            (r.path, lookup)
+        }),
+        ExternalTool::Manvi => crate::harness::sidecar::resolve_binary().map(|path| {
+            let lookup = if tool_config::saved_binary(ExternalTool::Manvi).as_deref()
+                == Some(path.as_str())
+            {
+                ToolLookup::SavedConfig
+            } else {
+                ToolLookup::PathSearch
+            };
+            (path, lookup)
+        }),
+    };
+
+    if let Some((path, lookup)) = resolved {
+        return ToolStatus {
+            tool,
+            installed: true,
+            path: Some(path),
+            lookup,
+            version: None,
+            reason: None,
+            source_checkout: None,
+            install_ready: false,
+            install_block: None,
+            install_command: String::new(),
+            selected_rung: Some(InstallRung::AlreadyOnPath),
+            ladder: Vec::new(),
+            stale_config: None,
+            disabled: false,
+        };
+    }
+
+    ToolStatus {
+        tool,
+        installed: false,
+        path: None,
+        lookup: ToolLookup::Missing,
+        version: None,
+        reason: Some(format!(
+            "{} is not installed (searched env, saved config, PATH; set {} or run setup)",
+            tool.as_str(),
+            tool.env_bin()
+        )),
+        source_checkout: None,
+        install_ready: false,
+        install_block: None,
+        install_command: String::new(),
+        selected_rung: None,
+        ladder: Vec::new(),
+        stale_config: None,
+        disabled: false,
+    }
+}
+
+/// Lightweight status for both external tools without invalidating
+/// [`tool_capability`], evaluating install ladders, or spawning subprocesses.
+pub fn status_all_lightweight() -> ToolsStatus {
+    ToolsStatus {
+        devmap: resolve_status_lightweight(ExternalTool::Devmap),
+        manvi: resolve_status_lightweight(ExternalTool::Manvi),
+    }
+}
+
 fn bytes_to_string(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -3741,5 +3879,106 @@ esac"#,
 
         write_executable(&non_exec, "#!/bin/sh\necho ok\n");
         assert_eq!(bundled_sidecar_in_dir(dir.path(), "devmap"), Some(non_exec));
+    }
+
+    #[test]
+    fn lightweight_status_uses_capability_cache_without_spawning_version_probes() {
+        let tmp = TempDir::new().unwrap();
+        let fake_devmap = tmp.path().join("devmap");
+        let fake_manvi = tmp.path().join("manvi");
+        fs::write(&fake_devmap, "not-an-executable").unwrap();
+        fs::write(&fake_manvi, "not-an-executable").unwrap();
+
+        let _env = crate::test_support::EnvGuard::new()
+            .remove("WAYLODE_DEVMAP_BIN")
+            .remove("GITPULSE_DEVMAP_BIN")
+            .remove("WAYLODE_MANVI_BIN")
+            .remove("GITPULSE_MANVI_BIN")
+            .set(
+                "WAYLODE_TOOL_CONFIG_PATH",
+                tmp.path().join("tools.json").to_str().unwrap(),
+            )
+            .invalidating(crate::tool_config::invalidate_cache)
+            .invalidating(tool_capability::invalidate_all);
+
+        tool_capability::set(
+            ExternalTool::Devmap,
+            tool_capability::CapabilityAnswer::Present {
+                path: fake_devmap.display().to_string(),
+            },
+        );
+        tool_capability::set(
+            ExternalTool::Manvi,
+            tool_capability::CapabilityAnswer::Present {
+                path: fake_manvi.display().to_string(),
+            },
+        );
+
+        let status = crate::engine::process::with_forced_spawn_failure(status_all_lightweight);
+
+        assert!(status.devmap.installed);
+        assert_eq!(
+            status.devmap.path.as_deref(),
+            Some(fake_devmap.to_str().unwrap())
+        );
+        assert!(status.devmap.version.is_none());
+        assert!(status.devmap.ladder.is_empty());
+
+        assert!(status.manvi.installed);
+        assert_eq!(
+            status.manvi.path.as_deref(),
+            Some(fake_manvi.to_str().unwrap())
+        );
+        assert!(status.manvi.version.is_none());
+        assert!(status.manvi.ladder.is_empty());
+
+        // Capability cache entries remain intact after lightweight status.
+        assert_eq!(
+            tool_capability::get(ExternalTool::Devmap),
+            Some(tool_capability::CapabilityAnswer::Present {
+                path: fake_devmap.display().to_string(),
+            })
+        );
+        assert_eq!(
+            tool_capability::get(ExternalTool::Manvi),
+            Some(tool_capability::CapabilityAnswer::Present {
+                path: fake_manvi.display().to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn lightweight_status_respects_cached_absence_and_explicit_missing_env() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("does-not-exist");
+
+        let _env = crate::test_support::EnvGuard::new()
+            .set("WAYLODE_DEVMAP_BIN", missing.to_str().unwrap())
+            .remove("GITPULSE_DEVMAP_BIN")
+            .remove("WAYLODE_MANVI_BIN")
+            .remove("GITPULSE_MANVI_BIN")
+            .set(
+                "WAYLODE_TOOL_CONFIG_PATH",
+                tmp.path().join("tools.json").to_str().unwrap(),
+            )
+            .invalidating(crate::tool_config::invalidate_cache)
+            .invalidating(tool_capability::invalidate_all);
+
+        tool_capability::set(
+            ExternalTool::Manvi,
+            tool_capability::CapabilityAnswer::Absent {
+                reason: "cached absent".into(),
+            },
+        );
+
+        let status = crate::engine::process::with_forced_spawn_failure(status_all_lightweight);
+        assert!(!status.devmap.installed);
+        assert_eq!(status.devmap.lookup, ToolLookup::ExplicitMissing);
+        assert!(!status.manvi.installed);
+        assert_eq!(status.manvi.lookup, ToolLookup::Missing);
+        assert!(matches!(
+            tool_capability::get(ExternalTool::Manvi),
+            Some(tool_capability::CapabilityAnswer::Absent { .. })
+        ));
     }
 }

@@ -43,6 +43,7 @@ mod diskrate;
 mod exec_probe;
 mod governor;
 pub mod isolation;
+pub mod launch_queue;
 pub mod lease;
 mod probe;
 pub(crate) mod procscan;
@@ -58,7 +59,10 @@ pub(crate) mod webcontent;
 pub(crate) mod winproc;
 
 pub use exec_probe::ExecLatency;
-pub use isolation::container_lane_memory_budget;
+pub use isolation::{
+    container_lane_budget_from_status, container_lane_memory_budget, ContainerAdmissionError,
+    ContainerBudgetDecision,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use probe::boot_session_uuid;
 pub(crate) use thresholds::format_latency;
@@ -79,6 +83,12 @@ pub use governor::{
     Input as GovernorInput, Observation, Reason, Refused, Shed, Site, Tier, ENTER_SAMPLES,
     EXIT_SAMPLES, OVERRIDE_WINDOW, REFUSAL_CODE, REFUSAL_NOTICE_AFTER,
 };
+pub use launch_queue::{
+    admit_or_queue, cancel_ticket as cancel_queued_launch, snapshot as queued_launches,
+    AdmitOrQueueError, CancellationToken, LaunchPriority, LaunchQueue, LaunchQueueOutcome,
+    LaunchQueueRequest, QueuedLaunch, WaitOptions, CANCELLED_CODE, DEFAULT_WAIT_TIMEOUT,
+    MAX_QUEUE_DEPTH, MIN_WAKE_PACING,
+};
 #[cfg(test)]
 pub(crate) use governor::{
     inject as inject_governor, inject_with_history as inject_governor_with_history,
@@ -94,8 +104,10 @@ pub use profile::{
     ResourceBudgets, ResourceProfile, COMPACT_MAX_BYTES, STANDARD_MAX_BYTES,
 };
 pub use sampler::{
-    profile, pulse_of, set_app_hibernated, start, start_app, status, HostLoadPulse, HostLoadStatus,
-    PressureInput, Role, SamplerOptions, StopHandle,
+    is_app_hibernated, is_main_window_hidden_or_hibernated, is_main_window_hidden_or_unfocused,
+    notify_wake, profile, pulse_of, set_app_hibernated, set_main_window_focused,
+    set_main_window_visible, start, start_app, status, HostLoadPulse, HostLoadStatus,
+    PressureInput, Role, SamplerOptions, StopHandle, HIBERNATED_CADENCE_MS, HIDDEN_CADENCE_MS,
 };
 pub use sensor::{
     Compressor, CompressorDelta, CompressorSegments, CompressorTrend, Cores, CpuUsage, GpuSample,

@@ -25,7 +25,17 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added `Request::SetProtected` and `WireEnded.kill_origin` so `waylode-ptyd`
+/// enforces protection during detached idle-shell reaping and attributes reaped
+/// exits durably across restarts.
+/// 8 added optional `since_offset` on `Request::Attach`, monotonic `written`
+/// byte offset on `HostFrame::Output`, and delta-replay metadata on attach
+/// replies (`TerminalSpawned`).
+/// 9 added multi-client `HelloPeer` / `SetRole` (`ClientRole`), observer
+/// transcript progress subscriptions (`SubscribeTranscript` /
+/// `UnsubscribeTranscript` / `HostFrame::TranscriptAdvanced`), and offset-based
+/// redacted reads (`Request::TranscriptRange`).
+pub const PROTOCOL: u32 = 9;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -35,6 +45,22 @@ pub const MAX_HEADER_BYTES: usize = 512 * 1024;
 /// Longest payload: one output message (`OUTPUT_CHUNK_BYTES`), one write's
 /// worth of keystrokes (`MAX_PTY_INPUT_BYTES`), whichever is larger.
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Connection role in multi-client `waylode-ptyd`.
+///
+/// - [`ClientRole::Controller`]: interactive desktop or primary controller; may
+///   resize PTYs, spawn/kill sessions, and type into them.
+/// - [`ClientRole::Observer`]: concurrent observer (e.g. mobile relay daemon or
+///   read-only CLI watcher); subscribes to transcript progress and fetches
+///   host-redacted ranges without stealing PTY dimensions or competing with a
+///   connected desktop controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRole {
+    #[default]
+    Controller,
+    Observer,
+}
 
 /// App → host. Every request gets exactly one reply.
 ///
@@ -46,10 +72,22 @@ pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
-    /// Frozen. Answered with [`Hello`].
+    /// Frozen. Answered with [`Hello`]. Introduces a [`ClientRole::Controller`] peer.
     Hello {
         protocol: u32,
         build: String,
+    },
+    /// Multi-client peer handshake with an explicit [`ClientRole`]. Answered
+    /// with [`Hello`].
+    HelloPeer {
+        protocol: u32,
+        build: String,
+        #[serde(default)]
+        role: ClientRole,
+    },
+    /// Switches the current connection's role (`Controller` <-> `Observer`).
+    SetRole {
+        role: ClientRole,
     },
     /// Frozen. A host with no sessions exits; one with sessions stays and
     /// says how many. Answered with [`Retired`].
@@ -80,6 +118,8 @@ pub enum Request {
         session: String,
         rows: u16,
         cols: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_offset: Option<u64>,
     },
     AttachTracked {
         run_id: String,
@@ -101,6 +141,10 @@ pub enum Request {
     },
     ListeningPorts {
         session: String,
+    },
+    /// Batched listening-ports probe for multiple sessions using one shared process snapshot.
+    ListeningPortsBatch {
+        sessions: Vec<String>,
     },
     Background {
         sessions: Vec<String>,
@@ -144,6 +188,32 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_id: Option<String>,
     },
+    /// Subscribes this connection to coalesced [`HostFrame::TranscriptAdvanced`]
+    /// push notifications for `session`. Answered with
+    /// [`TranscriptSubscriptionAck`].
+    SubscribeTranscript {
+        session: String,
+    },
+    /// Unsubscribes this connection from [`HostFrame::TranscriptAdvanced`]
+    /// notifications for `session`.
+    UnsubscribeTranscript {
+        session: String,
+    },
+    /// Reads up to `max_bytes` of `session`'s transcript strictly after
+    /// `from_offset` (or the newest `max_bytes` tail when `from_offset` is
+    /// `None`), returning [`TranscriptRangeRead`] with the updated monotonic
+    /// cursor offset. When `redact` is true, secrets are masked in the host
+    /// before bytes leave it.
+    TranscriptRange {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_offset: Option<u64>,
+        max_bytes: usize,
+        #[serde(default)]
+        redact: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
     /// Current OSC 7 / 133 / 7501 + loopback readiness snapshot for `session`.
     Telemetry {
         session: String,
@@ -157,6 +227,11 @@ pub enum Request {
     /// Returns orchestration lineage, session token hashes (RAM-only), telemetry,
     /// and `AgentSessionMeta` for live sessions held by `gitpulse-ptyd`.
     OrchestrationSnapshot,
+    /// Syncs whether `session` is protected from automated reaping in the host.
+    SetProtected {
+        session: String,
+        protected: bool,
+    },
 }
 
 /// A request with the id its reply will carry.
@@ -182,6 +257,9 @@ pub enum HostFrame {
     /// The payload is output for `session`'s current view.
     Output {
         session: String,
+        /// Monotonic `Ring::written` byte counter after this chunk, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        written: Option<u64>,
     },
     /// `session` will send nothing more; its exit follows.
     End {
@@ -199,6 +277,65 @@ pub enum HostFrame {
     Exit {
         ended: WireEnded,
     },
+    /// Coalesced push notification that `session`'s saved transcript advanced
+    /// to monotonic byte `offset`. Emitted only to peers subscribed via
+    /// [`Request::SubscribeTranscript`].
+    TranscriptAdvanced {
+        session: String,
+        offset: u64,
+    },
+}
+
+/// Answer to [`Request::SubscribeTranscript`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptSubscriptionAck {
+    pub session: String,
+    /// Current monotonic byte offset already recorded for `session`.
+    pub offset: u64,
+}
+
+/// One offset-indexed slice of a session's transcript, returned inside
+/// [`TranscriptRangeRead::Found`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptRangeChunk {
+    /// Base64-encoded bytes (host-redacted when `redacted` is true).
+    pub data_b64: String,
+    /// Raw byte offset where this slice began (before redaction).
+    pub from_offset: u64,
+    /// Updated monotonic cursor offset to pass on the next
+    /// [`Request::TranscriptRange`] call.
+    pub next_offset: u64,
+    /// Latest total monotonic byte offset currently recorded for this session.
+    pub total_bytes: u64,
+    /// True when the viewer must reset its screen before rendering `data_b64`
+    /// (initial seed, or the requested offset fell behind segment rotation).
+    pub reset: bool,
+    /// True when older bytes before `from_offset` exist or were rotated off
+    /// disk (used to trim a partial leading line on reset).
+    pub truncated: bool,
+    /// True when `data_b64` was host-redacted before leaving `waylode-ptyd`.
+    pub redacted: bool,
+    /// Whether the session is still live and recording.
+    pub live: bool,
+    /// Whether the transcript writer had flushed all queued bytes before reading.
+    pub settled: bool,
+    /// Recording failure reason or unclosed-session warning, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_error: Option<String>,
+    /// Run ID recorded for this session, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+/// Answer to [`Request::TranscriptRange`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TranscriptRangeRead {
+    Found(TranscriptRangeChunk),
+    Missing,
+    Unreadable { reason: String },
+    Reused { reason: String },
+    Unavailable { reason: String },
 }
 
 /// Answer to [`Request::Hello`]. Frozen.
@@ -334,6 +471,11 @@ pub struct WireEnded {
     /// The task run the session belonged to, so an exit the app hears about
     /// after a restart can still be filed under it.
     pub run_id: Option<String>,
+    /// Origin set by the host when it closed the session itself (for example,
+    /// [`crate::terminal::KillOrigin::IdleReaper`]). Left off the wire and
+    /// receipt JSON when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_origin: Option<crate::terminal::KillOrigin>,
 }
 
 /// Answer to [`Request::Spawn`]: the session, and the identity of the process
@@ -520,7 +662,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 9);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
@@ -798,5 +940,66 @@ mod tests {
         .unwrap();
         let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
         assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
+    }
+
+    #[test]
+    fn protocol_eight_attach_since_offset_and_output_written_round_trip() {
+        assert_eq!(PROTOCOL, 9);
+
+        // Request::Attach omits since_offset when None and carries it when Some.
+        let attach_none = Envelope {
+            id: 10,
+            request: Request::Attach {
+                session: "term-1-a".into(),
+                rows: 24,
+                cols: 80,
+                since_offset: None,
+            },
+        };
+        let wire_none = serde_json::to_value(&attach_none).unwrap();
+        assert!(wire_none.get("since_offset").is_none());
+        assert_eq!(
+            serde_json::from_value::<Envelope>(wire_none).unwrap(),
+            attach_none
+        );
+
+        let attach_some = Envelope {
+            id: 11,
+            request: Request::Attach {
+                session: "term-1-a".into(),
+                rows: 24,
+                cols: 80,
+                since_offset: Some(12345),
+            },
+        };
+        let wire_some = serde_json::to_value(&attach_some).unwrap();
+        assert_eq!(wire_some["since_offset"], 12345);
+        assert_eq!(
+            serde_json::from_value::<Envelope>(wire_some).unwrap(),
+            attach_some
+        );
+
+        // HostFrame::Output omits written when None and carries it when Some.
+        let out_none = HostFrame::Output {
+            session: "term-1-a".into(),
+            written: None,
+        };
+        let wire_out_none = serde_json::to_value(&out_none).unwrap();
+        assert!(wire_out_none.get("written").is_none());
+        assert_eq!(
+            serde_json::from_value::<HostFrame>(wire_out_none).unwrap(),
+            out_none
+        );
+
+        let out_some = HostFrame::Output {
+            session: "term-1-a".into(),
+            written: Some(98765),
+        };
+        let wire_out_some = serde_json::to_value(&out_some).unwrap();
+        assert_eq!(wire_out_some["written"], 98765);
+        assert_eq!(
+            serde_json::from_value::<HostFrame>(wire_out_some).unwrap(),
+            out_some
+        );
     }
 }

@@ -123,6 +123,19 @@ export interface ResolvedRepo {
   common_dir?: string | null;
 }
 
+export interface BatchResolveError {
+  kind: string;
+  message: string;
+  /** True when the path does not exist on disk (deleted or moved checkout). */
+  missing: boolean;
+}
+
+export interface BatchResolveEntry {
+  input_path: string;
+  resolved?: ResolvedRepo | null;
+  error?: BatchResolveError | null;
+}
+
 
 /** Wire shape of `cmd_branch_stats`; snake_case like every other command. */
 interface BranchStatsUpdate {

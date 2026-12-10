@@ -446,14 +446,16 @@ if(params.has("check")) {
     // checked-out branch is at the far end.
     current = "team-09/topic-3";
     branches = manyBranches();await repoStore.refresh();await settle();
-    const scroller = document.querySelector('[role="tree"] .will-change-scroll');
+    const scroller = document.querySelector('[role="tree"].will-change-scroll, [role="tree"] .will-change-scroll');
     const inView = el => {const e = el.getBoundingClientRect(), s = scroller.getBoundingClientRect();return e.top >= s.top - 0.5 && e.bottom <= s.bottom + 0.5;};
     // The keyboard-selected row: headers, tags and branch rows all take
     // `bg-surfaceHover` when selected (the hover tint is the distinct
     // `hover:bg-surfaceHover` token).
     const selectedRow = () => scroller.querySelector(".bg-surfaceHover");
-    const tree = document.querySelector('[role="tree"]');
+    check("the Branches panel is a labelled region", !!document.querySelector('[role="region"][aria-label="Branches"]'));
+    const tree = document.querySelector('[role="tree"][aria-label="Branches"]');
     tree.focus();
+    check("the Branches tree can receive keyboard focus", document.activeElement === tree);
     // The scroll that reveals a row may animate, so "in view" is awaited with
     // a bound rather than read once: a row that never arrives is the failure.
     const arrives = async () => {
@@ -645,7 +647,7 @@ if(params.has("check")) {
     check("copy preserves full branch path",copies.at(-1)==="feature/branch-selection");
     check("copy success is announced",get(toastStore).some(t=>t.message==="Copied feature/branch-selection"));
     check("copy leaves history filter unchanged",get(filterStore).selectedBranch===null);
-    document.querySelector('[role="tree"]').dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true}));
+    document.querySelector('[role="tree"][aria-label="Branches"]').dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true}));
     const copyKey=new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true});
     button("Copy branch name main").dispatchEvent(copyKey);
     check("row navigation does not consume copy button activation",!copyKey.defaultPrevented);

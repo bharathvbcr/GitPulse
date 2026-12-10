@@ -19,8 +19,12 @@ import {
   fillRateLabel,
   fillRateLine,
   formatAge,
+  formatOrdinal,
+  formatQueueWait,
   governorLine,
+  launchQueuePillLabel,
   memguardLine,
+  queuedBindingDescription,
   refusalNotice,
   sensorStateLabel,
   statusChip,
@@ -467,3 +471,53 @@ describe("execLatencyLine", () => {
     }
   });
 });
+
+describe("launch admission queue copy", () => {
+  it("formats ordinals and mm:ss wait timers accurately", () => {
+    expect(formatOrdinal(1)).toBe("1st");
+    expect(formatOrdinal(2)).toBe("2nd");
+    expect(formatOrdinal(3)).toBe("3rd");
+    expect(formatOrdinal(4)).toBe("4th");
+    expect(formatOrdinal(11)).toBe("11th");
+    expect(formatOrdinal(12)).toBe("12th");
+    expect(formatOrdinal(13)).toBe("13th");
+    expect(formatOrdinal(21)).toBe("21st");
+    expect(formatQueueWait(0)).toBe("0:00");
+    expect(formatQueueWait(21)).toBe("0:21");
+    expect(formatQueueWait(125)).toBe("2:05");
+  });
+
+  it("describes binding reasons and status pill labels for queued launches", () => {
+    const ticket = {
+      ticket_id: "t-1",
+      position: 1,
+      priority: "interactive" as const,
+      label: "Task handoff",
+      task_id: "task-1",
+      run_id: "run-1",
+      binding: "memory_pressure" as const,
+      message: "memory pressure critical (kernel level 4)",
+      waited_s: 21,
+      enqueued_wall_ms: 1_700_000_000_000,
+    };
+    expect(queuedBindingDescription(ticket)).toContain("Memory pressure is critical.");
+    expect(queuedBindingDescription({ ...ticket, binding: null, message: "session cap reached (4/4)" })).toBe(
+      "session cap reached (4/4).",
+    );
+    expect(launchQueuePillLabel([])).toBeNull();
+    expect(launchQueuePillLabel([ticket])).toBe("Waiting for host load (1st)");
+    expect(launchQueuePillLabel([ticket, { ...ticket, ticket_id: "t-2", position: 2 }])).toBe(
+      "Waiting for host load (1st)",
+    );
+  });
+
+  it("includes queued launch count in admissionLine when launches are waiting", () => {
+    const refusing = report(
+      { admit: false, reason: "pressure", message: "memory pressure critical" },
+      { refusing_for_s: 40 },
+    );
+    expect(admissionLine(refusing, 1)).toContain("(1 launch queued)");
+    expect(admissionLine(refusing, 3)).toContain("(3 launches queued)");
+  });
+});
+

@@ -27,8 +27,14 @@
 //! use this gate's listing to decide that; see the exception in [`super::skip`].)
 //!
 //! The poll's "nothing happened since the read I kept" fact ([`super::skip`])
-//! does not use this gate's verdict either: the callback counts every
-//! invocation, before any filtering, so an event dropped here still ends it.
+//! does not use this gate's ignore-rule verdict either: every worktree-root
+//! callback, backend error, rescan flag, pathless event, and own-`git_dir`
+//! event moves the epoch unconditionally. The only events that do not move the
+//! epoch are those whose every path lies strictly under a fixed,
+//! status-irrelevant subtree of the shared common git directory (sibling
+//! worktrees, objects, reflogs, turn checkpoints, Waylode metadata, fsmonitor
+//! daemon state, and — for linked worktrees — the main checkout's `HEAD` and
+//! `index`).
 //!
 //! Ignored FILES that the listing prints one by one (a nested
 //! `.claude/settings.local.json`, `lcov.info`, `.DS_Store`) are dropped too
@@ -54,10 +60,10 @@
 
 use super::debouncer::Registration;
 use super::skip::PollSkip;
-use super::{event_has_signal, is_worktree_root, IgnoreRules};
+use super::{event_has_signal, is_git_internal_noise, is_worktree_root, IgnoreRules};
 use crate::engine::git_reader::FileStatus;
-use notify::{Event, RecursiveMode};
-use std::path::{Path, PathBuf};
+use notify::{Event, EventKind, RecursiveMode};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 /// How the worktree root is registered. Recursive only where the backend's
@@ -76,8 +82,9 @@ pub(crate) struct EventFilter {
     /// The rule set the debounce loop classifies with, published by it after
     /// every load: one load serves both.
     rules: RwLock<Arc<IgnoreRules>>,
-    /// Counts every callback invocation, before any filtering, so the poll can
-    /// tell that nothing at all happened (see [`super::skip`]).
+    /// Counts every status-relevant callback invocation, before ignore-rule
+    /// filtering, so the poll can tell that nothing affecting this worktree's
+    /// status happened (see [`super::skip`]).
     skip: PollSkip,
     /// The directories a narrowed registration leaves out of its stream,
     /// worktree-relative and `/`-separated (empty when the whole root is
@@ -262,15 +269,44 @@ impl EventFilter {
         })
     }
 
+    /// Whether `res` can affect this worktree's `git status` output and must
+    /// therefore advance [`PollSkip`].
+    ///
+    /// Structural, fail-open, and zero-I/O (runs on the native FSEvents
+    /// callback thread). Never consults `.gitignore` or [`IgnoreRules`]: every
+    /// backend error, `need_rescan()` event, pathless event, path outside
+    /// `common_dir`, and path inside this checkout's own `git_dir`
+    /// (`internal_roots[0]`) advances the epoch unconditionally.
+    fn event_may_affect_status(&self, res: &Result<Event, notify::Error>) -> bool {
+        let Ok(event) = res else {
+            return true;
+        };
+        if event.need_rescan() || event.paths.is_empty() {
+            return true;
+        }
+        let Some(own_git_dir) = self.internal_roots.first() else {
+            return true;
+        };
+        let common_dir = self.internal_roots.get(1).unwrap_or(own_git_dir);
+        let is_linked = common_dir != own_git_dir;
+        !event
+            .paths
+            .iter()
+            .all(|path| is_status_irrelevant_common_path(path, own_git_dir, common_dir, is_linked))
+    }
+
     /// Whether `res` is handed to the debounce loop. Runs on the backend's
     /// thread: it spawns nothing and takes only the rule set's read lock.
     pub(crate) fn admit(&self, res: &Result<Event, notify::Error>) -> bool {
         if !self.recursive {
             return true;
         }
-        // Whatever this is, the poll may not skip on the strength of a read
-        // that began before it. Nothing below may influence that.
-        self.skip.event();
+        // Any event that could affect this worktree's status advances the
+        // epoch before ignore-rule filtering runs. Only proven status-irrelevant
+        // subtrees under the shared common git directory are skipped.
+        if self.event_may_affect_status(res) {
+            self.skip.event();
+        }
         let Ok(event) = res else {
             return true;
         };
@@ -298,6 +334,93 @@ impl EventFilter {
             root_canonical,
             &rules,
         )
+    }
+
+    /// Whether a shared `common_dir` event from [`super::common_hub::CommonDirHub`]
+    /// should be forwarded to this subscriber's debounce loop.
+    ///
+    /// Unlike [`Self::admit`], this does NOT bump `self.skip`: the hub owns
+    /// path-scoped `PollSkip` invalidation for shared `common_dir` events while
+    /// [`Self::admit`] retains the unconditional `PollSkip::event()` invariant
+    /// for events from this worktree's own root and private `git_dir` stream.
+    pub(crate) fn admit_common(&self, res: &Result<Event, notify::Error>) -> bool {
+        let Ok(event) = res else {
+            return true;
+        };
+        if event.need_rescan() || event.paths.is_empty() {
+            return true;
+        }
+        if matches!(event.kind, EventKind::Access(_)) {
+            return false;
+        }
+        event
+            .paths
+            .iter()
+            .any(|path| !is_git_internal_noise(path, &self.internal_roots))
+    }
+}
+
+/// Returns `true` only when `path` lies strictly under a fixed,
+/// status-irrelevant subtree of `common_dir` that does not belong to this
+/// checkout's own `git_dir` (`own_git_dir`).
+///
+/// Purely structural (no filesystem I/O or canonicalization) and fail-open:
+/// any unrecognized path, non-normal component, or path outside `common_dir`
+/// returns `false` so [`EventFilter::admit`] advances `PollSkip`.
+fn is_status_irrelevant_common_path(
+    path: &Path,
+    own_git_dir: &Path,
+    common_dir: &Path,
+    is_linked: bool,
+) -> bool {
+    if is_linked && path.starts_with(own_git_dir) {
+        return false;
+    }
+    let Ok(relative) = path.strip_prefix(common_dir) else {
+        return false;
+    };
+    let mut components = relative.components().map(|c| match c {
+        Component::Normal(part) => Some(part),
+        _ => None,
+    });
+    let first = match components.next() {
+        Some(Some(part)) => part,
+        _ => return false,
+    };
+    let second = match components.next() {
+        None => None,
+        Some(Some(part)) => Some(part),
+        Some(None) => return false,
+    };
+    let third = match components.next() {
+        None => None,
+        Some(Some(part)) => Some(part),
+        Some(None) => return false,
+    };
+    if components.any(|c| c.is_none()) {
+        return false;
+    }
+    match (
+        first.to_str(),
+        second.and_then(std::ffi::OsStr::to_str),
+        third.and_then(std::ffi::OsStr::to_str),
+    ) {
+        // Sibling worktree private directories: `worktrees/<other>/**`.
+        // For linked worktrees `own_git_dir` was already rejected above.
+        (Some("worktrees"), _, _) if second.is_some() => true,
+        // Waylode metadata and worktree teardown staging under `<common>`.
+        (Some("gitpulse"), _, _) => true,
+        (Some(dir), _, _) if dir == crate::engine::worktree::TEARDOWN_DIR => true,
+        // Turn checkpoint refs under `<common>/refs/gitpulse/turns/**`.
+        (Some("refs"), Some("gitpulse"), Some("turns")) => true,
+        // Reflogs and object database under `<common>`.
+        (Some("logs" | "objects"), _, _) => true,
+        // Git's built-in fsmonitor daemon state and IPC socket.
+        (Some("fsmonitor--daemon"), _, _) => true,
+        (Some("fsmonitor--daemon.ipc"), None, None) if second.is_none() => true,
+        // Main checkout's own HEAD and index do not affect a linked worktree.
+        (Some("HEAD" | "index"), None, None) if is_linked && second.is_none() => true,
+        _ => false,
     }
 }
 
@@ -504,5 +627,215 @@ mod tests {
         assert!(!filter.admit(&write(root.join("gen/.gitignore"))));
         assert!(!filter.admit(&write(root.join("node_modules/pkg/.gitignore"))));
         assert!(filter.admit(&write(root.join("src/.gitignore"))));
+    }
+
+    /// Status-irrelevant subtrees under the shared common git directory do not
+    /// move `PollSkip::epoch_now()` for a linked worktree, allowing both
+    /// `PollSkip::begin` (`serve_kept`) and `PollSkip::vouch_for_cell` to skip.
+    #[test]
+    fn status_irrelevant_common_dir_paths_do_not_advance_linked_worktree_epoch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let common = base.join("main/.git");
+        let own_git_dir = common.join("worktrees/idle");
+        let linked_root = base.join("idle");
+        std::fs::create_dir_all(&own_git_dir).unwrap();
+        std::fs::create_dir_all(&linked_root).unwrap();
+
+        let filter = EventFilter::new(
+            Some(&linked_root),
+            vec![own_git_dir.clone(), common.clone()],
+            RecursiveMode::Recursive,
+        );
+        #[cfg(unix)]
+        let (t0, epoch) = {
+            let t0 = std::time::Instant::now();
+            let begun = filter.skip().begin(t0, true);
+            let ep = begun.keep_under.expect("armed recursive filter");
+            filter.skip().settle(ep, &[], t0);
+            (t0, ep)
+        };
+
+        let irrelevant_paths = [
+            common.join("worktrees/active/index"),
+            common.join("worktrees/active/HEAD"),
+            common.join("worktrees/active/logs/HEAD"),
+            common.join("objects/ab/cdef0123456789"),
+            common.join("objects/pack/pack-123.pack"),
+            common.join("logs/HEAD"),
+            common.join("logs/refs/heads/main"),
+            common.join("refs/gitpulse/turns/0123456789abcdef/0001"),
+            common.join("gitpulse/file-claims.jsonl"),
+            common.join("gitpulse/live-sessions/sess-1.json"),
+            common.join("gitpulse/campaigns/dag.json"),
+            common.join("gitpulse-teardown/1-2-3/file.rs"),
+            common.join("fsmonitor--daemon/cookies/4242-1"),
+            common.join("fsmonitor--daemon.ipc"),
+            common.join("HEAD"),
+            common.join("index"),
+        ];
+
+        for path in &irrelevant_paths {
+            let before = filter.skip().epoch_now();
+            let _ = filter.admit(&write(path.clone()));
+            assert_eq!(
+                filter.skip().epoch_now(),
+                before,
+                "{} must not advance linked worktree epoch",
+                path.display()
+            );
+        }
+
+        // Multi-path event naming only status-irrelevant common paths.
+        let multi = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(common.join("worktrees/active/index"))
+            .add_path(common.join("objects/ab/cdef"));
+        let before = filter.skip().epoch_now();
+        let _ = filter.admit(&Ok(multi));
+        assert_eq!(filter.skip().epoch_now(), before);
+
+        #[cfg(unix)]
+        {
+            assert!(
+                filter.skip().begin(t0, true).served.is_some(),
+                "PollSkip::serve_kept must skip after sibling common-dir noise"
+            );
+            assert!(
+                filter.skip().vouch_for_cell(epoch, t0, t0),
+                "PollSkip::vouch_for_cell must vouch after sibling common-dir noise"
+            );
+        }
+    }
+
+    /// Any event that can affect a linked worktree's status — worktree-root
+    /// edits (including ignored dirs), own `git_dir` writes, shared rules/refs,
+    /// unrecognized common files, rescan flags, pathless events, and backend
+    /// errors — must still advance `PollSkip::epoch_now()`.
+    #[test]
+    fn status_relevant_and_fail_open_events_advance_linked_worktree_epoch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let common = base.join("main/.git");
+        let own_git_dir = common.join("worktrees/idle");
+        let linked_root = base.join("idle");
+        std::fs::create_dir_all(&own_git_dir).unwrap();
+        std::fs::create_dir_all(&linked_root).unwrap();
+
+        let filter = EventFilter::new(
+            Some(&linked_root),
+            vec![own_git_dir.clone(), common.clone()],
+            RecursiveMode::Recursive,
+        );
+        with_rules(&filter, &["gen"]);
+
+        let rescan_with_irrelevant = Event::new(EventKind::Other)
+            .add_path(common.join("objects/ab/cdef"))
+            .set_flag(notify::event::Flag::Rescan);
+        let mixed = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(common.join("objects/ab/cdef"))
+            .add_path(common.join("refs/heads/main"));
+
+        let cases: Vec<(&str, Result<Event, notify::Error>)> = vec![
+            ("worktree source edit", write(linked_root.join("src/a.rs"))),
+            (
+                "worktree ignored dir edit",
+                write(linked_root.join("gen/out.o")),
+            ),
+            (
+                "worktree build dir edit",
+                write(linked_root.join("target/debug/bin")),
+            ),
+            ("own git_dir index", write(own_git_dir.join("index"))),
+            ("own git_dir HEAD", write(own_git_dir.join("HEAD"))),
+            ("own git_dir logs", write(own_git_dir.join("logs/HEAD"))),
+            ("common config", write(common.join("config"))),
+            ("common info/exclude", write(common.join("info/exclude"))),
+            ("common packed-refs", write(common.join("packed-refs"))),
+            (
+                "common refs/heads/main",
+                write(common.join("refs/heads/main")),
+            ),
+            (
+                "common refs/gitpulse/ops",
+                write(common.join("refs/gitpulse/ops/1")),
+            ),
+            ("common dir itself", write(common.clone())),
+            (
+                "common worktrees dir itself",
+                write(common.join("worktrees")),
+            ),
+            ("common unrecognized file", write(common.join("shallow"))),
+            (
+                "common traversal path",
+                write(common.join("objects/../index")),
+            ),
+            ("mixed irrelevant + ref", Ok(mixed)),
+            ("rescan flag", Ok(rescan_with_irrelevant)),
+            ("pathless event", Ok(Event::new(EventKind::Other))),
+            ("backend error", Err(notify::Error::generic("lost"))),
+        ];
+
+        for (what, event) in cases {
+            let before = filter.skip().epoch_now();
+            let _ = filter.admit(&event);
+            assert_eq!(
+                filter.skip().epoch_now(),
+                before + 1,
+                "{what} must advance linked worktree epoch"
+            );
+        }
+    }
+
+    /// For the main worktree (`git_dir == common_dir`), `<common>/HEAD`,
+    /// `<common>/index`, `<common>/config`, `<common>/info/**`, and
+    /// `<common>/refs/**` (except `refs/gitpulse/turns/**`) still advance the
+    /// epoch, while sibling worktree and common metadata subtrees do not.
+    #[test]
+    fn main_worktree_advances_on_own_head_and_index_but_skips_sibling_and_metadata_subtrees() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let common = root.join(".git");
+        std::fs::create_dir_all(&common).unwrap();
+        let filter = filter(&root, RecursiveMode::Recursive);
+
+        for path in [
+            common.join("HEAD"),
+            common.join("index"),
+            common.join("config"),
+            common.join("info/exclude"),
+            common.join("packed-refs"),
+            common.join("refs/heads/main"),
+            common.join("refs/gitpulse/ops/1"),
+        ] {
+            let before = filter.skip().epoch_now();
+            let _ = filter.admit(&write(path.clone()));
+            assert_eq!(
+                filter.skip().epoch_now(),
+                before + 1,
+                "main worktree must advance epoch on {}",
+                path.display()
+            );
+        }
+
+        for path in [
+            common.join("worktrees/agent-1/index"),
+            common.join("worktrees/agent-1/HEAD"),
+            common.join("objects/ab/cdef"),
+            common.join("logs/HEAD"),
+            common.join("refs/gitpulse/turns/0123456789abcdef/0001"),
+            common.join("gitpulse/file-claims.jsonl"),
+            common.join("gitpulse-teardown/1-2-3"),
+            common.join("fsmonitor--daemon/cookies/1"),
+            common.join("fsmonitor--daemon.ipc"),
+        ] {
+            let before = filter.skip().epoch_now();
+            let _ = filter.admit(&write(path.clone()));
+            assert_eq!(
+                filter.skip().epoch_now(),
+                before,
+                "main worktree must skip epoch on {}",
+                path.display()
+            );
+        }
     }
 }

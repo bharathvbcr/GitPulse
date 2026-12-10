@@ -497,12 +497,13 @@ fn role_detacher() {
     std::thread::sleep(HOLD);
 }
 
-/// Owns a pseudoconsole with `role_pty_child` attached, the way a terminal
-/// session owns its shell, and holds.
+/// Owns a native ConPTY pseudoconsole with `role_pty_child` attached and
+/// contained in a strict kill-on-close Job Object, the way a terminal session
+/// owns its shell, and holds.
 #[test]
 fn role_pty_owner() {
     let Some(dir) = fixture_dir() else { return };
-    let pair = match portable_pty::native_pty_system().openpty(portable_pty::PtySize {
+    let pair = match waylode_lib::terminal::win_conpty::open(portable_pty::PtySize {
         rows: 24,
         cols: 80,
         pixel_width: 0,
@@ -510,14 +511,14 @@ fn role_pty_owner() {
     }) {
         Ok(pair) => pair,
         Err(error) => {
-            publish(&dir, "error", &format!("openpty failed: {error}"));
+            publish(&dir, "error", &format!("win_conpty::open failed: {error}"));
             return;
         }
     };
     let mut command =
         portable_pty::CommandBuilder::new(std::env::current_exe().expect("current exe"));
     command.args(["--exact", "role_pty_child", "--nocapture"]);
-    let spawned = procguard::with_inheritance_lock(|| pair.slave.spawn_command(command));
+    let spawned = pair.slave.spawn(command, "jobs fixture pty");
     let _child = match spawned {
         Ok(child) => child,
         Err(error) => {
@@ -525,6 +526,7 @@ fn role_pty_owner() {
             return;
         }
     };
+    drop(pair.slave);
     // A pseudoconsole nobody reads fills its pipe and stalls its clients, and
     // one nobody answers stalls them too: ConPTY asks the terminal where its
     // cursor is (DSR 6, `ESC [ 6 n`) once, when its console starts, and holds
@@ -855,11 +857,13 @@ fn spawn_detached_escapes_a_job_that_allows_it_and_still_starts_in_one_that_does
     }
 }
 
-/// The PTY policy the owner accepted rests on this: a terminal session is in
-/// no job, and when its owner dies the pseudoconsole goes with it, which ends
-/// the processes attached to that console and leaves one that detached.
+/// Native ConPTY starts the shell with `CREATE_SUSPENDED` and assigns it to a
+/// kill-on-close Job Object (without `JOB_OBJECT_LIMIT_BREAKAWAY_OK`) before
+/// `ResumeThread` runs. When the PTY owner crashes, the shell, console-attached
+/// grandchildren, and detached grandchildren spawned immediately at startup all
+/// terminate with the Job Object.
 #[test]
-fn conpty_owner_death_ends_console_clients_and_spares_a_detached_one() {
+fn conpty_owner_death_ends_console_clients_and_detached_grandchildren() {
     let fixture = Fixture::new();
     let mut owner = fixture.start("role_pty_owner", "", "");
     let pids = fixture.pids("pty-pids");
@@ -870,8 +874,11 @@ fn conpty_owner_death_ends_console_clients_and_spares_a_detached_one() {
     crash(&mut owner);
     shell.must_die("the pseudoconsole's owner was killed", &fixture);
     attached.must_die(
-        "it shared the pseudoconsole whose owner was killed",
+        "it shared the pseudoconsole and Job Object whose owner was killed",
         &fixture,
     );
-    detached.must_survive("it had left the console before the owner died", &fixture);
+    detached.must_die(
+        "the PTY shell started suspended and entered a kill-on-close Job Object without breakaway before spawning it",
+        &fixture,
+    );
 }

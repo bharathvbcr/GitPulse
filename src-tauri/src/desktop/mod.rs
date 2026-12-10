@@ -12,6 +12,7 @@ pub mod instance;
 #[cfg(target_os = "macos")]
 pub mod launch;
 pub mod launch_agent;
+pub mod linux_graphics;
 mod menu;
 pub mod peer_wake;
 pub mod permissions;
@@ -22,7 +23,7 @@ pub mod state;
 #[cfg(target_os = "macos")]
 pub mod terminate;
 mod tray;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod webcrash;
 pub mod webview_perf;
 
@@ -157,6 +158,8 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
     // nothing: the window may still be showing.)
     if matches!(event, WindowEvent::Focused(true)) && window.label() == "main" {
         crate::workbench::external_changes::note_main_window_on_screen(true);
+        crate::sysload::set_main_window_visible(true);
+        crate::sysload::set_main_window_focused(true);
         if let Some(desktop) = window.app_handle().try_state::<DesktopState>() {
             if !desktop.hibernation.is_hibernated_or_absent() {
                 desktop
@@ -164,6 +167,9 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
                     .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
             }
         }
+    }
+    if matches!(event, WindowEvent::Focused(false)) && window.label() == "main" {
+        crate::sysload::set_main_window_focused(false);
     }
     if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
         let app = window.app_handle();
@@ -179,6 +185,8 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
                     .hibernation
                     .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
                 crate::workbench::external_changes::note_main_window_on_screen(false);
+                crate::sysload::set_main_window_visible(false);
+                crate::sysload::set_main_window_focused(false);
             }
             if desktop.hibernation.take_wake_after_destroy() {
                 let wake_app = app.clone();
@@ -219,6 +227,8 @@ fn request_window_close<R: Runtime>(window: &Window<R>) -> bool {
         match window.hide() {
             Ok(()) => {
                 crate::workbench::external_changes::note_main_window_on_screen(false);
+                crate::sysload::set_main_window_visible(false);
+                crate::sysload::set_main_window_focused(false);
                 if let Some(desktop) = app.try_state::<DesktopState>() {
                     desktop
                         .hibernation
@@ -1344,6 +1354,8 @@ pub fn apply_background_boot_tray<R: Runtime>(
             .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
     }
     crate::workbench::external_changes::note_main_window_on_screen(false);
+    crate::sysload::set_main_window_visible(false);
+    crate::sysload::set_main_window_focused(false);
     crate::sysload::sampler::set_app_hibernated(true);
     #[cfg(target_os = "macos")]
     apply_dock_policy(
@@ -1470,6 +1482,7 @@ pub fn reveal_main<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     crate::sysload::sampler::set_app_hibernated(false);
     if kept_off_screen() {
         crate::workbench::external_changes::note_main_window_on_screen(true);
+        crate::sysload::set_main_window_visible(true);
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -1480,6 +1493,8 @@ pub fn reveal_main<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     window.show().map_err(|error| error.to_string())?;
     window.unminimize().map_err(|error| error.to_string())?;
     crate::workbench::external_changes::note_main_window_on_screen(true);
+    crate::sysload::set_main_window_visible(true);
+    crate::sysload::set_main_window_focused(true);
     window.set_focus().map_err(|error| error.to_string())
 }
 

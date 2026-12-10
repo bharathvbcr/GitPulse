@@ -80,6 +80,7 @@
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-autostart": "^2.7.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
+    "@waylode/core": "file:./packages/waylode-core",
     "@xterm/addon-search": "0.17.0-beta.334",
     "@xterm/addon-serialize": "0.15.0-beta.334",
     "@xterm/addon-unicode11": "0.10.0-beta.334",

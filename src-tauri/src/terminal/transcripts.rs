@@ -50,6 +50,8 @@
 //! the marker nor a note says its end may be missing (the host that wrote it
 //! died, or was killed, mid-session) instead of answering as if it were whole.
 
+#[cfg(unix)]
+use crate::terminal::host::proto::{TranscriptRangeChunk, TranscriptRangeRead};
 use crate::terminal::ring::Tap;
 use crate::terminal::{TranscriptRead, TranscriptTail, MAX_TRANSCRIPT_TAIL_BYTES};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -263,6 +265,9 @@ struct Inner {
     failures: Mutex<HashMap<String, String>>,
     /// Monotonic content bytes written per session stem during this host's life.
     written: Mutex<HashMap<String, u64>>,
+    /// Optional callback invoked after new bytes are appended to a session's
+    /// log, passing `(session_id, new_monotonic_offset)`.
+    on_advance: Option<AdvanceCallback>,
     /// A session whose next data write panics, for the test of what that costs.
     #[cfg(test)]
     panic_on: Mutex<Option<String>>,
@@ -275,6 +280,9 @@ struct Inner {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// Callback invoked whenever a session's monotonic byte offset advances on disk.
+pub(in crate::terminal) type AdvanceCallback = Arc<dyn Fn(&str, u64) + Send + Sync>;
 
 /// The transcript store.
 pub(in crate::terminal) struct Transcripts {
@@ -305,6 +313,16 @@ impl Transcripts {
     /// The store in `dir`, created private and refused if it is a link, with
     /// what the limits no longer allow already deleted.
     pub(in crate::terminal) fn open(dir: PathBuf, limits: Limits) -> Result<Self, String> {
+        Self::open_with_observer(dir, limits, None)
+    }
+
+    /// Same as [`Self::open`], registering an optional observer callback invoked
+    /// whenever a session's monotonic byte offset advances on disk.
+    pub(in crate::terminal) fn open_with_observer(
+        dir: PathBuf,
+        limits: Limits,
+        on_advance: Option<AdvanceCallback>,
+    ) -> Result<Self, String> {
         private_dir(&dir)?;
         let limits = Limits {
             segment_bytes: limits.segment_bytes.max(MIN_SEGMENT_BYTES),
@@ -319,6 +337,7 @@ impl Transcripts {
             files: Mutex::default(),
             failures: Mutex::default(),
             written: Mutex::default(),
+            on_advance,
             #[cfg(test)]
             panic_on: Mutex::default(),
             #[cfg(test)]
@@ -396,6 +415,30 @@ impl Transcripts {
         run_id: Option<&str>,
     ) -> TranscriptRead {
         self.inner.read(session, max_bytes, redact, run_id)
+    }
+
+    /// Current monotonic byte offset recorded for `session` in this host's life.
+    pub(in crate::terminal) fn current_offset(&self, session: &str) -> u64 {
+        lock(&self.inner.written).get(session).copied().unwrap_or(0)
+    }
+
+    /// Reads up to `max_bytes` of `session`'s output strictly after
+    /// `from_offset` (or the newest `max_bytes` tail when `from_offset` is
+    /// `None`), returning the updated monotonic cursor offset.
+    ///
+    /// Unix only: the range reply types live in the host protocol
+    /// (`host::proto`), which only the out-of-process host compiles.
+    #[cfg(unix)]
+    pub(in crate::terminal) fn read_range(
+        &self,
+        session: &str,
+        from_offset: Option<u64>,
+        max_bytes: usize,
+        redact: bool,
+        run_id: Option<&str>,
+    ) -> TranscriptRangeRead {
+        self.inner
+            .read_range(session, from_offset, max_bytes, redact, run_id)
     }
 
     /// Writes out what is queued and stops the writer.
@@ -976,9 +1019,7 @@ impl Inner {
                         Err(error) => {
                             drop(files);
                             if appended > 0 {
-                                let mut w = lock(&self.written);
-                                let entry = w.entry(session.to_owned()).or_insert(0);
-                                *entry = entry.saturating_add(appended);
+                                self.record_written(session, appended);
                             }
                             self.fail(session, error);
                             return;
@@ -995,9 +1036,7 @@ impl Inner {
                     let path = self.path(session);
                     drop(files);
                     if appended > 0 {
-                        let mut w = lock(&self.written);
-                        let entry = w.entry(session.to_owned()).or_insert(0);
-                        *entry = entry.saturating_add(appended);
+                        self.record_written(session, appended);
                     }
                     self.fail(session, format!("{}: {error}", path.display()));
                     return;
@@ -1009,12 +1048,22 @@ impl Inner {
             }
         }
         if appended > 0 {
-            let mut w = lock(&self.written);
-            let entry = w.entry(session.to_owned()).or_insert(0);
-            *entry = entry.saturating_add(appended);
+            self.record_written(session, appended);
         }
         if rotated {
             self.enforce();
+        }
+    }
+
+    fn record_written(&self, session: &str, appended: u64) {
+        let new_offset = {
+            let mut w = lock(&self.written);
+            let entry = w.entry(session.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(appended);
+            *entry
+        };
+        if let Some(cb) = &self.on_advance {
+            cb(session, new_offset);
         }
     }
 
@@ -1346,6 +1395,238 @@ impl Inner {
             clipped,
             gap_markers,
             unrecorded_bytes,
+            redacted: redact,
+            live,
+            settled,
+            recording_error,
+            run_id,
+        })
+    }
+
+    #[cfg(unix)]
+    fn open_segments(&self, session: &str) -> Result<Vec<Segment>, String> {
+        let (previous_path, current_path) = (self.previous(session), self.path(session));
+        for _ in 0..READ_ATTEMPTS {
+            let previous = Segment::open(&previous_path)?;
+            let current = Segment::open(&current_path)?;
+            if Segment::is_current(&previous, &previous_path)?
+                && Segment::is_current(&current, &current_path)?
+            {
+                return Ok(previous.into_iter().chain(current).collect());
+            }
+        }
+        Err(format!(
+            "{} was rotated again and again while it was being read",
+            current_path.display()
+        ))
+    }
+
+    /// Reads raw content bytes in `[from, to)` where `segments` collectively
+    /// cover `[retained_start, retained_start + sum(effective))`.
+    #[cfg(unix)]
+    fn slice_of(
+        segments: &[Segment],
+        retained_start: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<u8>, String> {
+        if from >= to {
+            return Ok(Vec::new());
+        }
+        let mut bytes = Vec::with_capacity((to - from) as usize);
+        let mut at = retained_start;
+        for segment in segments {
+            let seg_end = at.saturating_add(segment.effective);
+            let seg_from = at.max(from);
+            let seg_to = seg_end.min(to);
+            if seg_from < seg_to {
+                let mut part = vec![0u8; (seg_to - seg_from) as usize];
+                read_exact_at(&segment.file, &mut part, segment.skip + (seg_from - at))
+                    .map_err(|e| format!("{}: {e}", segment.path.display()))?;
+                bytes.extend_from_slice(&part);
+            }
+            at = seg_end;
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(unix)]
+    fn read_range(
+        &self,
+        session: &str,
+        from_offset: Option<u64>,
+        max_bytes: usize,
+        redact: bool,
+        expected: Option<&str>,
+    ) -> TranscriptRangeRead {
+        if !crate::terminal::is_session_id(session) {
+            return TranscriptRangeRead::Unreadable {
+                reason: format!("{session:?} is not a session id"),
+            };
+        }
+        let settled = self.settle(SETTLE_DEADLINE);
+        let (stem, run_id) = match self.choose(session, expected, settled) {
+            Ok(chosen) => chosen,
+            Err(TranscriptRead::Unreadable { reason }) => {
+                return TranscriptRangeRead::Unreadable { reason };
+            }
+            Err(TranscriptRead::Reused { reason }) => {
+                return TranscriptRangeRead::Reused { reason };
+            }
+            Err(TranscriptRead::Unavailable { reason }) => {
+                return TranscriptRangeRead::Unavailable { reason };
+            }
+            Err(TranscriptRead::Missing) | Err(TranscriptRead::Found(_)) => {
+                return TranscriptRangeRead::Missing;
+            }
+        };
+        let session = stem.as_str();
+        let live = lock(&self.queue).recording.contains(session);
+        let remembered = lock(&self.failures).get(session).cloned();
+        let failure = match remembered {
+            Some(error) => Some(error),
+            None if live => None,
+            None => self.read_note(session),
+        };
+        let segments = match self.open_segments(session) {
+            Ok(segments) => segments,
+            Err(reason) => return TranscriptRangeRead::Unreadable { reason },
+        };
+        if segments.is_empty() {
+            return match failure {
+                Some(error) => TranscriptRangeRead::Unreadable {
+                    reason: format!("this session's output could not be recorded: {error}"),
+                },
+                None => TranscriptRangeRead::Missing,
+            };
+        }
+        let max = max_bytes.clamp(1, MAX_TRANSCRIPT_TAIL_BYTES);
+        let retained: u64 = segments.iter().map(|s| s.effective).sum();
+        let rotated = segments[0].continued;
+        let ended = segments.last().is_some_and(|s| s.ended);
+        let total_bytes = lock(&self.written)
+            .get(session)
+            .copied()
+            .unwrap_or(retained)
+            .max(retained);
+        let retained_start = total_bytes.saturating_sub(retained);
+
+        let (bytes, actual_from, next_offset, reset, truncated) = match from_offset {
+            // Initial seed, session offset moved backwards, or caller fell behind rotation.
+            None => {
+                let want = if redact {
+                    max.saturating_add(REDACT_LOOKBACK)
+                } else {
+                    max
+                };
+                let raw = match Self::tail_of(&segments, want) {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return TranscriptRangeRead::Missing,
+                    Err(reason) => return TranscriptRangeRead::Unreadable { reason },
+                };
+                let mut clipped = raw.clipped;
+                let out = if redact {
+                    let (out, cut) = redacted(&raw.bytes, max);
+                    clipped |= cut;
+                    out
+                } else {
+                    raw.bytes
+                };
+                let start = if clipped {
+                    total_bytes.saturating_sub(max as u64).max(retained_start)
+                } else {
+                    retained_start
+                };
+                (out, start, total_bytes, true, raw.rotated || clipped)
+            }
+            Some(cursor) if cursor < retained_start || cursor > total_bytes => {
+                let want = if redact {
+                    max.saturating_add(REDACT_LOOKBACK)
+                } else {
+                    max
+                };
+                let raw = match Self::tail_of(&segments, want) {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return TranscriptRangeRead::Missing,
+                    Err(reason) => return TranscriptRangeRead::Unreadable { reason },
+                };
+                let mut clipped = raw.clipped;
+                let out = if redact {
+                    let (out, cut) = redacted(&raw.bytes, max);
+                    clipped |= cut;
+                    out
+                } else {
+                    raw.bytes
+                };
+                let start = if clipped {
+                    total_bytes.saturating_sub(max as u64).max(retained_start)
+                } else {
+                    retained_start
+                };
+                (
+                    out,
+                    start,
+                    total_bytes,
+                    true,
+                    rotated || clipped || cursor < retained_start,
+                )
+            }
+            Some(cursor) if cursor == total_bytes => (Vec::new(), cursor, cursor, false, false),
+            Some(cursor) => {
+                let avail = usize::try_from(total_bytes - cursor).unwrap_or(usize::MAX);
+                let take = avail.min(max);
+                let slice_end = cursor.saturating_add(take as u64);
+                let out = if redact {
+                    let lookback_start = cursor
+                        .saturating_sub(REDACT_LOOKBACK as u64)
+                        .max(retained_start);
+                    let combined = match Self::slice_of(
+                        &segments,
+                        retained_start,
+                        lookback_start,
+                        slice_end,
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(reason) => return TranscriptRangeRead::Unreadable { reason },
+                    };
+                    let prefix_len = usize::try_from(cursor - lookback_start).unwrap_or(0);
+                    redacted_delta(&combined, prefix_len)
+                } else {
+                    match Self::slice_of(&segments, retained_start, cursor, slice_end) {
+                        Ok(bytes) => bytes,
+                        Err(reason) => return TranscriptRangeRead::Unreadable { reason },
+                    }
+                };
+                (out, cursor, slice_end, false, false)
+            }
+        };
+
+        if let Some(want) = expected.map(clip_run_id) {
+            match self.read_meta(session) {
+                Ok(now) if now.as_deref() == Some(want) => {}
+                Ok(_) => {
+                    return TranscriptRangeRead::Reused {
+                        reason: "a later session took this terminal id while its output was being read, so what was read is not shown as this run's".to_owned(),
+                    };
+                }
+                Err(reason) => {
+                    return TranscriptRangeRead::Unreadable {
+                        reason: format!(
+                            "which run this transcript belongs to could not be read: {reason}"
+                        ),
+                    };
+                }
+            }
+        }
+
+        let recording_error = failure.or_else(|| (!live && !ended).then(|| UNCLOSED.to_owned()));
+        TranscriptRangeRead::Found(TranscriptRangeChunk {
+            data_b64: BASE64.encode(&bytes),
+            from_offset: actual_from,
+            next_offset,
+            total_bytes,
+            reset,
+            truncated,
             redacted: redact,
             live,
             settled,
@@ -1804,6 +2085,38 @@ fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
         cut += 1;
     }
     (text.as_bytes()[cut..].to_vec(), true)
+}
+
+/// Redacts `combined` (where `&combined[..prefix_len]` is lookback context
+/// already seen by the caller and `&combined[prefix_len..]` is the new slice)
+/// and returns only the redacted bytes corresponding to the new slice.
+///
+/// If a secret or multi-byte UTF-8 sequence straddled `prefix_len`, the
+/// returned bytes start at the longest common UTF-8 char boundary between the
+/// redacted prefix and redacted combined text so no unredacted secret bytes
+/// ever escape.
+fn redacted_delta(combined: &[u8], prefix_len: usize) -> Vec<u8> {
+    let prefix_len = prefix_len.min(combined.len());
+    if prefix_len == 0 {
+        let lossy = String::from_utf8_lossy(combined);
+        return crate::ledger::redact::text(&mask_leading_key_body(&lossy)).into_bytes();
+    }
+    let prefix_lossy = String::from_utf8_lossy(&combined[..prefix_len]);
+    let redacted_prefix = crate::ledger::redact::text(&mask_leading_key_body(&prefix_lossy));
+    let combined_lossy = String::from_utf8_lossy(combined);
+    let redacted_combined = crate::ledger::redact::text(&mask_leading_key_body(&combined_lossy));
+
+    if let Some(delta) = redacted_combined.strip_prefix(&redacted_prefix) {
+        return delta.as_bytes().to_vec();
+    }
+    let mut lcp = 0usize;
+    for (a, b) in redacted_prefix.chars().zip(redacted_combined.chars()) {
+        if a != b {
+            break;
+        }
+        lcp += a.len_utf8();
+    }
+    redacted_combined.as_bytes()[lcp..].to_vec()
 }
 
 #[cfg(test)]

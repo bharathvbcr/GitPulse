@@ -164,6 +164,7 @@ impl Receipts {
                 program: spawned.program,
                 cwd: spawned.cwd,
                 run_id: spawned.run_id,
+                kill_origin: None,
             };
             match self.exited(&ended) {
                 Ok(()) => closed += 1,
@@ -258,6 +259,7 @@ mod tests {
             program: "claude".into(),
             cwd: "/w".into(),
             run_id: run.map(str::to_owned),
+            kill_origin: None,
         }
     }
 

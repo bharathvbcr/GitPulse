@@ -1233,7 +1233,7 @@ impl OrchestrationRegistry {
                 None,
             ),
         };
-        let track_screen = parent_session_id.is_some() || effective_launcher == "shell";
+        let track_screen = parent_session_id.is_some();
         let parser = track_screen.then(|| {
             vt100::Parser::new(nz_u16(size.rows), nz_u16(size.cols), PARSER_SCROLLBACK_ROWS)
         });
@@ -1410,7 +1410,7 @@ impl OrchestrationRegistry {
                 .clone()
                 .unwrap_or_else(|| snap.launcher.clone());
             let is_child = snap.parent_session_id.is_some();
-            let track_screen = is_child || effective_launcher == "shell";
+            let track_screen = is_child;
             if track_screen {
                 self.feed.register(&snap.session_id);
                 tracked = true;
@@ -1722,11 +1722,42 @@ impl OrchestrationRegistry {
     /// Marks `session_id` so the next reader refreshes its screen from the host
     /// transcript even if the session was re-attached mid-session.
     #[cfg_attr(not(unix), allow(dead_code))]
+    /// Marks a session as needing a transcript refresh on the next `Read`/`Wait`.
     pub(crate) fn mark_needs_transcript_refresh(&self, session_id: &str) {
         let mut inner = self.lock();
         if let Some(rec) = inner.sessions.get_mut(session_id) {
             rec.needs_transcript_refresh = true;
         }
+    }
+
+    /// Lazily materializes `vt100::Parser`, `host_scanner`, `CommandBlockRecorder`,
+    /// and `ScreenFeed` registration for a session whose screen was deferred
+    /// (such as a plain user shell) when orchestration first needs screen state.
+    pub(crate) fn ensure_screen_tracked(&self, session_id: &str) -> bool {
+        let newly_tracked = {
+            let mut inner = self.lock();
+            let Some(rec) = inner.sessions.get_mut(session_id) else {
+                return false;
+            };
+            if rec.parser.is_some() {
+                return false;
+            }
+            let size = bounded_pty_size(rec.rows, rec.cols);
+            rec.parser = Some(vt100::Parser::new(
+                nz_u16(size.rows),
+                nz_u16(size.cols),
+                PARSER_SCROLLBACK_ROWS,
+            ));
+            rec.host_scanner = Some(host_scanner());
+            rec.blocks = Some(CommandBlockRecorder::default());
+            rec.needs_transcript_refresh = true;
+            self.feed.register(session_id);
+            true
+        };
+        if newly_tracked {
+            self.ensure_worker();
+        }
+        newly_tracked
     }
 
     /// Where `mavi-child-state` events go. Called once, when the app exists.
@@ -3374,9 +3405,11 @@ fn build_agent_child_args(
 }
 
 /// Brings `session_id`'s screen up to what has been delivered (waiting at most
-/// `budget` for the screen worker) and, for a detached host session, refreshes
-/// it from the host's transcript. Every reader calls this before it looks.
+/// `budget` for the screen worker) and, for a detached host session (or a
+/// lazily materialized plain shell), hydrates it from the host's transcript
+/// or the in-process output ring. Every reader calls this before it looks.
 fn settle_screen(state: &TerminalSessions, session_id: &str, budget: Duration) -> ScreenSync {
+    state.orchestration.ensure_screen_tracked(session_id);
     let sync = state.orchestration.sync_screen(session_id, budget);
     // A refresh applies transcript bytes on top of the screen (or rebuilds it
     // and drops what is queued): done while bytes are still queued it would
@@ -3387,7 +3420,65 @@ fn settle_screen(state: &TerminalSessions, session_id: &str, budget: Duration) -
             refresh_detached_host_screen(state, session_id);
         }
     }
+    #[cfg(not(unix))]
+    {
+        if sync.caught_up {
+            hydrate_in_process_screen_if_needed(state, session_id);
+        }
+    }
     sync
+}
+
+/// Hydrates a lazily materialized in-process session screen from its output
+/// ring on platforms without `waylode-ptyd`.
+#[cfg(not(unix))]
+fn hydrate_in_process_screen_if_needed(state: &TerminalSessions, session_id: &str) {
+    let needs_hydrate = {
+        let inner = state.orchestration.lock();
+        inner
+            .sessions
+            .get(session_id)
+            .is_some_and(|rec| rec.needs_transcript_refresh && rec.observed_bytes == 0)
+    };
+    if !needs_hydrate {
+        return;
+    }
+    let ring_arc = {
+        let sessions = state
+            .engine
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.get(session_id).map(|entry| entry.ring.clone())
+    };
+    let Some(ring_arc) = ring_arc else {
+        return;
+    };
+    let raw = ring_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot_bytes();
+    let mut inner = state.orchestration.lock();
+    let Some(rec) = inner.sessions.get_mut(session_id) else {
+        return;
+    };
+    rec.needs_transcript_refresh = false;
+    if raw.is_empty() || rec.observed_bytes > 0 {
+        return;
+    }
+    state.orchestration.feed.reset(session_id);
+    let size = bounded_pty_size(rec.rows, rec.cols);
+    let mut parser =
+        vt100::Parser::new(nz_u16(size.rows), nz_u16(size.cols), PARSER_SCROLLBACK_ROWS);
+    parser.process(&raw);
+    rec.parser = Some(parser);
+    let mut blocks = CommandBlockRecorder::default();
+    blocks.feed(&raw, size.cols);
+    rec.blocks = Some(blocks);
+    let mut scanner = host_scanner();
+    apply_scanner_telemetry(&mut scanner, &rec.telemetry, &raw);
+    rec.host_scanner = Some(scanner);
+    rec.observed_bytes = raw.len() as u64;
 }
 
 #[cfg(unix)]
@@ -8986,9 +9077,32 @@ pub(crate) mod tests {
         )
         .expect("user shell");
 
-        state
-            .orchestration
-            .observe_output(&user_shell.id, b"USER_SHELL_OUTPUT_55\r\n");
+        // Plain shells defer vt100::Parser allocation until Read, Wait, or adopt.
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner
+                .sessions
+                .get(&user_shell.id)
+                .expect("user shell record");
+            assert!(
+                rec.parser.is_none(),
+                "plain shell should not eagerly allocate vt100::Parser at spawn"
+            );
+            assert!(rec.host_scanner.is_none());
+            assert!(rec.blocks.is_none());
+        }
+        // Push output through the session's ring (which taps into waylode-ptyd's
+        // transcript) so lazy hydration on Read recovers it without losing lines.
+        {
+            let sessions = state.test_engine.sessions.lock().unwrap();
+            sessions
+                .get(&user_shell.id)
+                .expect("hosted plain shell session")
+                .ring
+                .lock()
+                .unwrap()
+                .push(b"USER_SHELL_OUTPUT_55\r\n");
+        }
 
         let ext = Some("mcp-9999".to_string());
 
@@ -9234,9 +9348,9 @@ pub(crate) mod tests {
         let child = "term-201-b";
         tracked_child(&state, &repo, child);
 
-        // 40_000 rows of 12 bytes is under the bound, so nothing can be dropped
-        // however far behind the worker is.
-        let rows = 40_000usize;
+        // 20_000 rows of 12 bytes (240_000 B) is under the 256 KiB per-session
+        // bound, so nothing can be dropped however far behind the worker is.
+        let rows = 20_000usize;
         let stream: String = (1..=rows).map(|n| format!("ROW{n:07}\r\n")).collect();
         let bytes = stream.as_bytes();
         let (mut at, mut size) = (0usize, 1usize);
@@ -10349,5 +10463,153 @@ pub(crate) mod tests {
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_shell_defers_parser_on_spawn_and_restore_and_hydrates_lazily_on_read_or_adopt() {
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+
+        // 1. Spawning a plain shell leaves parser, host_scanner, blocks, and ScreenFeed unallocated.
+        let shell = spawn_at_with_isolation(
+            &state,
+            Place::Repo {
+                repo_path: repo.clone(),
+                start_dir: None,
+            },
+            24,
+            80,
+            None,
+            None,
+            None,
+            discard_sink(),
+            Arc::new(RecordingEvents),
+            None,
+            None,
+            crate::terminal::session_ledger::SpawnHints::default(),
+            None,
+        )
+        .expect("plain shell");
+
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&shell.id).expect("plain shell record");
+            assert!(
+                rec.parser.is_none(),
+                "plain shell parser must be None at spawn"
+            );
+            assert!(rec.host_scanner.is_none());
+            assert!(rec.blocks.is_none());
+        }
+        assert!(
+            state.orchestration.feed.lag(&shell.id).is_none(),
+            "plain shell must not register in ScreenFeed at spawn"
+        );
+
+        // 2. Restoring a plain shell via adopt_hosted_sessions also defers parser allocation.
+        let restored_id = "term-98001-2";
+        state
+            .orchestration
+            .adopt_hosted_sessions(&[crate::terminal::HostedSessionMeta {
+                session_id: restored_id.into(),
+                repo: repo.clone(),
+                cwd: repo.clone(),
+                launcher: "shell".into(),
+                rows: 24,
+                cols: 80,
+                token_hash_hex: None,
+                parent_session_id: None,
+                child_launcher: None,
+                child_title: None,
+                agent_meta: None,
+                telemetry: crate::terminal::SessionTelemetry::default(),
+                isolation_posture: crate::isolation::policy::IsolationPosture::Native,
+            }]);
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner
+                .sessions
+                .get(restored_id)
+                .expect("restored plain shell");
+            assert!(
+                rec.parser.is_none(),
+                "restored plain shell parser must remain None"
+            );
+            assert!(rec.host_scanner.is_none());
+            assert!(rec.blocks.is_none());
+        }
+        assert!(state.orchestration.feed.lag(restored_id).is_none());
+
+        // 3. Adopting (grant_session_to_parent) materializes parser, scanner, blocks, and ScreenFeed.
+        let parent_id = "term-98001-1";
+        let parent_tok = state
+            .orchestration
+            .register_test_parent(parent_id, Path::new(&repo));
+        let canonical_repo = std::fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        state
+            .orchestration
+            .grant_session_to_parent(
+                restored_id,
+                parent_id,
+                &canonical_repo,
+                Some("adopted-shell"),
+            )
+            .expect("adopt restored plain shell");
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(restored_id).expect("adopted shell");
+            assert!(rec.parser.is_some(), "adopt must materialize parser");
+            assert!(rec.host_scanner.is_some());
+            assert!(rec.blocks.is_some());
+            assert!(rec.needs_transcript_refresh);
+        }
+        assert!(state.orchestration.feed.lag(restored_id).is_some());
+
+        // 4. Calling Read on the un-adopted plain shell lazily hydrates from waylode-ptyd's transcript.
+        {
+            let sessions = state.test_engine.sessions.lock().unwrap();
+            sessions
+                .get(&shell.id)
+                .expect("hosted plain shell")
+                .ring
+                .lock()
+                .unwrap()
+                .push(b"LAZY_LINE_ONE\r\nLAZY_LINE_TWO\r\n");
+        }
+        let read_out = execute_with_shell_reads(
+            &state,
+            &ui,
+            OrchestrateCall::Read {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(parent_tok),
+                external_caller_id: None,
+                child_session_id: shell.id.clone(),
+                max_lines: Some(40),
+                offset_lines: None,
+                grep: None,
+                last_command_only: None,
+            },
+            true,
+        )
+        .expect("lazy read of plain shell");
+        let text = read_out["text"].as_str().unwrap_or_default();
+        assert!(text.contains("LAZY_LINE_ONE"), "missing first line: {text}");
+        assert!(
+            text.contains("LAZY_LINE_TWO"),
+            "missing second line: {text}"
+        );
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&shell.id).expect("shell after read");
+            assert!(rec.parser.is_some(), "Read must lazily materialize parser");
+        }
+
+        let _ = crate::terminal::kill_session(&state, &shell.id, KillOrigin::Unspecified);
     }
 }

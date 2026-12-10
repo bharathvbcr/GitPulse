@@ -67,9 +67,27 @@ export function nudgedPaneHeight(key: string, current: number, step: number): nu
   return null;
 }
 
+/**
+ * The width an ArrowLeft / ArrowRight asks for on a right-docked pane, or null
+ * for any other key. Left grows the pane, matching a drag leftward from its
+ * left-edge separator.
+ */
+export function nudgedPaneWidth(key: string, current: number, step: number): number | null {
+  if (key === "ArrowLeft") return current + step;
+  if (key === "ArrowRight") return current - step;
+  return null;
+}
+
 export interface PaneDragHandlers {
   /** The clamped height the pointer is asking for; called per pointermove. */
   onHeight: (px: number) => void;
+  /** The drag finished (pointerup or pointercancel); commit what was shown. */
+  onEnd: () => void;
+}
+
+export interface PaneWidthDragHandlers {
+  /** The clamped width the pointer is asking for; called per pointermove. */
+  onWidth: (px: number) => void;
   /** The drag finished (pointerup or pointercancel); commit what was shown. */
   onEnd: () => void;
 }
@@ -97,6 +115,40 @@ export function startPaneDrag(
 
   const move = (moveEvent: PointerEvent) => {
     handlers.onHeight(clampPaneHeight(startHeight + (startY - moveEvent.clientY), bounds));
+  };
+  const end = () => {
+    handle.removeEventListener("pointermove", move);
+    handle.removeEventListener("pointerup", end);
+    handle.removeEventListener("pointercancel", end);
+    handle.releasePointerCapture(event.pointerId);
+    handlers.onEnd();
+  };
+  handle.addEventListener("pointermove", move);
+  handle.addEventListener("pointerup", end);
+  handle.addEventListener("pointercancel", end);
+  return true;
+}
+
+/**
+ * Begin dragging a right-docked pane's left-edge handle from a pointerdown.
+ *
+ * Dragging left grows the pane, so the horizontal delta is inverted
+ * (`startX - moveEvent.clientX`), mirroring `startPaneDrag` on the vertical axis.
+ */
+export function startPaneWidthDrag(
+  event: PointerEvent,
+  startWidth: number,
+  bounds: PaneBounds,
+  handlers: PaneWidthDragHandlers,
+): boolean {
+  if (event.button !== 0) return false;
+  event.preventDefault();
+  const startX = event.clientX;
+  const handle = event.currentTarget as HTMLElement;
+  handle.setPointerCapture(event.pointerId);
+
+  const move = (moveEvent: PointerEvent) => {
+    handlers.onWidth(clampPaneHeight(startWidth + (startX - moveEvent.clientX), bounds));
   };
   const end = () => {
     handle.removeEventListener("pointermove", move);

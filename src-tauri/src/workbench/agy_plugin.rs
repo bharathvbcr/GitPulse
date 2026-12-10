@@ -42,7 +42,10 @@
 //!    its edits through `PostToolUse`.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 const PLUGIN_JSON: &str = include_str!("../../../plugins/waylode/plugin.json");
 const HOOKS_JSON: &str = include_str!("../../../plugins/waylode/hooks.json");
@@ -214,6 +217,260 @@ pub fn runtime_capabilities(
         queued_steering_ttl_sec: crate::agent_mailbox::PENDING_TTL.as_secs(),
         max_stop_continuations: crate::agent_mailbox::MAX_CONTINUATIONS,
         pre_tool_use_canary: canary,
+    }
+}
+
+/// Disk cache filename for the one-shot Antigravity `PreToolUse` `{}` passthrough
+/// canary, stored under `<gemini_config>/`.
+const CANARY_CACHE_FILE: &str = ".waylode-agy-canary.json";
+
+/// In-memory cache of `(config_dir, detected_version) -> passthrough_probe_passed`
+/// so repeated syncs within one app session never re-run the live probe.
+static CANARY_MEM_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), bool>>> = OnceLock::new();
+
+/// Extracts `CFBundleShortVersionString` from a macOS `Info.plist` XML document.
+pub(crate) fn parse_plist_short_version(plist_xml: &str) -> Option<String> {
+    let key = "<key>CFBundleShortVersionString</key>";
+    let after_key = plist_xml.split_once(key)?.1;
+    let after_open = after_key.split_once("<string>")?.1;
+    let value = after_open.split_once("</string>")?.0.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Reads an Antigravity IDE version from a macOS `Info.plist` file, if present.
+pub(crate) fn detect_agy_version_from_plist(plist_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(plist_path).ok()?;
+    parse_plist_short_version(&raw)
+}
+
+/// Detects the installed Antigravity version, preferring the IDE (`major >= 2`)
+/// bundle version over the `agy` CLI `1.x` version.
+pub(crate) fn detect_installed_agy_version() -> Option<String> {
+    let mut ide_version: Option<String> = None;
+    let mut plist_candidates = vec![PathBuf::from(
+        "/Applications/Antigravity.app/Contents/Info.plist",
+    )];
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        plist_candidates
+            .push(PathBuf::from(home).join("Applications/Antigravity.app/Contents/Info.plist"));
+    }
+    for plist in plist_candidates {
+        if let Some(ver) = detect_agy_version_from_plist(&plist) {
+            if parse_agy_semver(&ver).is_some_and(|(maj, _, _)| maj >= 2) {
+                return Some(ver);
+            }
+            if ide_version.is_none() {
+                ide_version = Some(ver);
+            }
+        }
+    }
+
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let path = crate::engine::process::extended_child_path(
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+    );
+    let resolved =
+        crate::engine::process::resolve_spawn_program_with("agy", path.as_deref(), home.as_deref());
+    let agy_path = Path::new(&resolved);
+    if agy_path.is_absolute() && agy_path.is_file() {
+        if let Ok(output) = crate::engine::process::capture_command(
+            &resolved,
+            &["--version"],
+            None,
+            Duration::from_secs(3),
+            &[],
+        ) {
+            if output.success {
+                let text = if !output.stdout.is_empty() {
+                    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+                } else {
+                    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+                };
+                if !text.is_empty() {
+                    if parse_agy_semver(&text).is_some_and(|(maj, _, _)| maj >= 2) {
+                        return Some(text);
+                    }
+                    if ide_version.is_none() {
+                        ide_version = Some(text);
+                    }
+                }
+            }
+        }
+    }
+    ide_version
+}
+
+fn read_canary_cache(config_dir: &Path) -> Option<(String, bool)> {
+    let path = config_dir.join(CANARY_CACHE_FILE);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let version = val.get("version")?.as_str()?.trim().to_owned();
+    let passed = val.get("passthrough_probe_passed")?.as_bool()?;
+    (!version.is_empty()).then_some((version, passed))
+}
+
+fn write_canary_cache(config_dir: &Path, version: &str, passed: bool) {
+    let Ok(meta) = std::fs::symlink_metadata(config_dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let payload = json!({
+        "version": version,
+        "passthrough_probe_passed": passed,
+    });
+    if let Ok(mut body) = serde_json::to_string_pretty(&payload) {
+        body.push('\n');
+        let _ = write_regular_file(&config_dir.join(CANARY_CACHE_FILE), body.as_bytes(), false);
+    }
+}
+
+/// Evaluates the cached `PreToolUse` `{}` passthrough canary using `live_probe`.
+///
+/// Never runs `live_probe` when `detected_version` is unknown, CLI `1.x`, or
+/// Antigravity IDE `<= 2.32.1`. Caches results per `(config_dir, version)` in
+/// memory and on disk so each eligible IDE version is probed at most once.
+pub(crate) fn probe_pre_tool_use_passthrough_with<F>(
+    detected_version: Option<&str>,
+    config_dir: Option<&Path>,
+    live_probe: F,
+) -> bool
+where
+    F: FnOnce(&str) -> bool,
+{
+    let eligible = evaluate_pre_tool_use_canary(detected_version, true);
+    if !eligible.enabled {
+        return false;
+    }
+    let Some(version) = eligible.detected_version.as_deref() else {
+        return false;
+    };
+    let cache_dir = config_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("<no-config-dir>"));
+    let cache_key = (cache_dir.clone(), version.to_owned());
+
+    if let Some(hit) = CANARY_MEM_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&cache_key).copied())
+    {
+        return hit;
+    }
+
+    if let Some(dir) = config_dir {
+        if let Some((cached_ver, cached_passed)) = read_canary_cache(dir) {
+            if cached_ver == version {
+                if let Ok(mut map) = CANARY_MEM_CACHE
+                    .get_or_init(|| Mutex::new(HashMap::new()))
+                    .lock()
+                {
+                    map.insert(cache_key, cached_passed);
+                }
+                return cached_passed;
+            }
+        }
+    }
+
+    let passed = live_probe(version);
+    if let Ok(mut map) = CANARY_MEM_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        map.insert(cache_key, passed);
+    }
+    if let Some(dir) = config_dir {
+        write_canary_cache(dir, version, passed);
+    }
+    passed
+}
+
+/// Live one-shot passthrough canary against the installed `agy` binary.
+///
+/// Fails closed (`false`) if `agy` is unavailable, times out, exits non-zero,
+/// or reports that an empty `{}` `PreToolUse` response denies/blocks the call.
+fn run_live_passthrough_probe(_version: &str) -> bool {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let path = crate::engine::process::extended_child_path(
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+    );
+    let resolved =
+        crate::engine::process::resolve_spawn_program_with("agy", path.as_deref(), home.as_deref());
+    let agy_path = Path::new(&resolved);
+    if !agy_path.is_absolute() || !agy_path.is_file() {
+        return false;
+    }
+    let Ok(output) = crate::engine::process::capture_command(
+        &resolved,
+        &["hook", "test", "--event", "PreToolUse", "--response", "{}"],
+        None,
+        Duration::from_secs(3),
+        &[],
+    ) else {
+        return false;
+    };
+    if !output.success {
+        return false;
+    }
+    let mut combined = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+    combined.push('\n');
+    combined.push_str(&String::from_utf8_lossy(&output.stderr).to_ascii_lowercase());
+    !combined.contains("denied")
+        && !combined.contains("blocked")
+        && !combined.contains("unknown command")
+        && !combined.contains("unknown flag")
+}
+
+/// Evaluates live Antigravity runtime capabilities by detecting the installed
+/// IDE version and running the cached `{}` passthrough canary when eligible.
+pub fn live_runtime_capabilities(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+) -> AgyRuntimeCapabilities {
+    let config_dir = resolve_antigravity_config_dir(home_root, agy_home).ok();
+    let detected = detect_installed_agy_version();
+    let probe_passed = probe_pre_tool_use_passthrough_with(
+        detected.as_deref(),
+        config_dir.as_deref(),
+        run_live_passthrough_probe,
+    );
+    runtime_capabilities(detected.as_deref(), probe_passed)
+}
+
+/// Non-spawning runtime capability read for Settings / `ConnectPlan`: checks
+/// the cached canary file under `<gemini_config>` and macOS IDE `Info.plist`
+/// without invoking external subprocesses.
+pub fn cached_runtime_capabilities(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+) -> AgyRuntimeCapabilities {
+    let config_dir = resolve_antigravity_config_dir(home_root, agy_home).ok();
+    let cached = config_dir.as_deref().and_then(read_canary_cache);
+    let mut plist_version = detect_agy_version_from_plist(Path::new(
+        "/Applications/Antigravity.app/Contents/Info.plist",
+    ));
+    if plist_version.is_none() {
+        if let Some(home) = home_root {
+            plist_version = detect_agy_version_from_plist(
+                &home.join("Applications/Antigravity.app/Contents/Info.plist"),
+            );
+        }
+    }
+    match (plist_version, cached) {
+        (Some(ver), Some((cached_ver, passed))) if cached_ver == ver => {
+            runtime_capabilities(Some(&ver), passed)
+        }
+        (Some(ver), _) => runtime_capabilities(Some(&ver), false),
+        (None, Some((cached_ver, passed))) => runtime_capabilities(Some(&cached_ver), passed),
+        (None, None) => runtime_capabilities(None, false),
     }
 }
 
@@ -404,7 +661,22 @@ fn check_existing_ancestors_no_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<(), String> {
+fn read_regular_file_bytes(path: &Path, expected_len: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path).ok()?;
+    let mut buf = Vec::with_capacity(expected_len);
+    file.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<bool, String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -416,6 +688,23 @@ fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<
                 "refusing to overwrite non-regular entry at {}",
                 path.display()
             ));
+        }
+        if meta.is_file() && meta.len() == contents.len() as u64 {
+            #[cfg(unix)]
+            let mode_matches = {
+                use std::os::unix::fs::PermissionsExt;
+                let expected_mode = if executable { 0o755 } else { 0o644 };
+                (meta.permissions().mode() & 0o777) == expected_mode
+            };
+            #[cfg(not(unix))]
+            let mode_matches = true;
+
+            if mode_matches
+                && read_regular_file_bytes(path, contents.len())
+                    .is_some_and(|existing| existing == contents)
+            {
+                return Ok(false);
+            }
         }
     }
     let parent = path
@@ -462,13 +751,22 @@ fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("could not replace {}: {e}", path.display()));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn rewrite_agy_hooks_for(
     raw_hooks_json: &str,
     wrapper_hook_path: &Path,
     windows: bool,
+) -> Result<String, String> {
+    rewrite_agy_hooks_for_with_pre_tool_use(raw_hooks_json, wrapper_hook_path, windows, false)
+}
+
+fn rewrite_agy_hooks_for_with_pre_tool_use(
+    raw_hooks_json: &str,
+    wrapper_hook_path: &Path,
+    windows: bool,
+    enable_pre_tool_use: bool,
 ) -> Result<String, String> {
     let mut parsed: Value = serde_json::from_str(raw_hooks_json)
         .map_err(|e| format!("plugins/waylode/hooks.json is invalid JSON: {e}"))?;
@@ -485,6 +783,36 @@ fn rewrite_agy_hooks_for(
         .ok_or_else(|| {
             "plugins/waylode/hooks.json missing top-level 'waylode' object".to_owned()
         })?;
+
+    if enable_pre_tool_use {
+        root.insert(
+            "PreToolUse".to_owned(),
+            json!([
+                {
+                    "matcher": "^(write_file|edit_file|multi_edit|replace_file_content|multi_replace_file_content|write_to_file|Edit|MultiEdit|NotebookEdit|Write)$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "waylode-hook --host=agy collision-guard",
+                            "timeout": 10
+                        }
+                    ]
+                },
+                {
+                    "matcher": "^(run_command|Bash)$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "waylode-hook --host=agy command-gate",
+                            "timeout": 10
+                        }
+                    ]
+                }
+            ]),
+        );
+    } else {
+        root.remove("PreToolUse");
+    }
 
     for (_event, entries) in root.iter_mut() {
         let Some(arr) = entries.as_array_mut() else {
@@ -725,6 +1053,53 @@ pub(crate) fn resolve_antigravity_config_dir(
     Ok(home.join(".gemini").join("config"))
 }
 
+fn compute_sync_digest(plugin_dir: &Path, mcp_bin: &Path, hook_bin: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"waylode-agy-plugin-v1\0");
+    hasher.update(if cfg!(windows) {
+        b"windows\0".as_slice()
+    } else {
+        b"unix\0".as_slice()
+    });
+    hasher.update(plugin_dir.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    hasher.update(mcp_bin.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    hasher.update(hook_bin.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    hasher.update(PLUGIN_JSON.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(HOOKS_JSON.as_bytes());
+    hasher.update(b"\0");
+    for (skill_name, skill_body) in SKILLS {
+        hasher.update(skill_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(skill_body.as_bytes());
+        hasher.update(b"\0");
+    }
+    for (skill_name, rel_path, contents) in SKILL_SUBFILES {
+        hasher.update(skill_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(rel_path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(contents.as_bytes());
+        hasher.update(b"\0");
+    }
+    let bytes = hasher.finalize();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn format_producer_marker(digest: &str) -> String {
+    format!("{PRODUCER_MARKER_BODY}digest={digest}\n")
+}
+
 /// Synchronizes `<gemini_config>/plugins/waylode` deterministically, honoring
 /// `ANTIGRAVITY_HOME` when provided, and removes any legacy managed
 /// `<gemini_config>/plugins/gitpulse` directory marked with `.gitpulse-managed`.
@@ -735,6 +1110,41 @@ pub(crate) fn sync_under_home_with(
     mcp_bin: Option<&Path>,
     hook_bin: Option<&Path>,
 ) -> Result<(), String> {
+    sync_under_home_with_canary(home_root, agy_home, enabled, mcp_bin, hook_bin, false)
+}
+
+/// Synchronizes `<gemini_config>/plugins/waylode` deterministically, honoring
+/// `ANTIGRAVITY_HOME` and emitting `PreToolUse` hooks only when
+/// `pre_tool_use_enabled` is true (verified by [`evaluate_pre_tool_use_canary`]).
+pub(crate) fn sync_under_home_with_canary(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+    enabled: bool,
+    mcp_bin: Option<&Path>,
+    hook_bin: Option<&Path>,
+    pre_tool_use_enabled: bool,
+) -> Result<(), String> {
+    sync_under_home_with_stats(
+        home_root,
+        agy_home,
+        enabled,
+        mcp_bin,
+        hook_bin,
+        pre_tool_use_enabled,
+    )
+    .map(|_| ())
+}
+
+/// Same as [`sync_under_home_with_canary`], returning how many files were
+/// actually (re)written so steady-state syncs can be proven write-free.
+fn sync_under_home_with_stats(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+    enabled: bool,
+    mcp_bin: Option<&Path>,
+    hook_bin: Option<&Path>,
+    pre_tool_use_enabled: bool,
+) -> Result<usize, String> {
     let config_dir = resolve_antigravity_config_dir(home_root, agy_home)?;
     let plugins_dir = config_dir.join("plugins");
     let plugin_dir = plugins_dir.join("waylode");
@@ -743,7 +1153,8 @@ pub(crate) fn sync_under_home_with(
     cleanup_legacy_gitpulse_plugin(&plugins_dir);
 
     if !enabled {
-        return remove_managed_plugin(&plugin_dir);
+        remove_managed_plugin(&plugin_dir)?;
+        return Ok(0);
     }
 
     let (Some(mcp_bin), Some(hook_bin)) = (mcp_bin, hook_bin) else {
@@ -769,11 +1180,15 @@ pub(crate) fn sync_under_home_with(
     ensure_non_symlink_dir(&plugins_dir)?;
     ensure_non_symlink_dir(&plugin_dir)?;
 
-    write_regular_file(
+    let mut written = 0usize;
+    let marker_body = format_producer_marker(&compute_sync_digest(&plugin_dir, mcp_bin, hook_bin));
+    if write_regular_file(
         &plugin_dir.join(PRODUCER_MARKER),
-        PRODUCER_MARKER_BODY.as_bytes(),
+        marker_body.as_bytes(),
         false,
-    )?;
+    )? {
+        written += 1;
+    }
 
     let bin_dir = plugin_dir.join("bin");
     ensure_non_symlink_dir(&bin_dir)?;
@@ -788,14 +1203,20 @@ pub(crate) fn sync_under_home_with(
     };
     let wrapper_mcp = bin_dir.join(mcp_wrapper_name);
     let wrapper_hook = bin_dir.join(hook_wrapper_name);
-    write_regular_file(&wrapper_mcp, build_mcp_wrapper(mcp_bin).as_bytes(), true)?;
-    write_regular_file(&wrapper_hook, build_hook_wrapper(hook_bin).as_bytes(), true)?;
+    if write_regular_file(&wrapper_mcp, build_mcp_wrapper(mcp_bin).as_bytes(), true)? {
+        written += 1;
+    }
+    if write_regular_file(&wrapper_hook, build_hook_wrapper(hook_bin).as_bytes(), true)? {
+        written += 1;
+    }
 
-    write_regular_file(
+    if write_regular_file(
         &plugin_dir.join("plugin.json"),
         PLUGIN_JSON.as_bytes(),
         false,
-    )?;
+    )? {
+        written += 1;
+    }
 
     let mut mcp_json = serde_json::to_string_pretty(&json!({
         "mcpServers": {
@@ -807,7 +1228,9 @@ pub(crate) fn sync_under_home_with(
     }))
     .map_err(|e| e.to_string())?;
     mcp_json.push('\n');
-    write_regular_file(&plugin_dir.join("mcp.json"), mcp_json.as_bytes(), false)?;
+    if write_regular_file(&plugin_dir.join("mcp.json"), mcp_json.as_bytes(), false)? {
+        written += 1;
+    }
 
     let mut mcp_config_json = serde_json::to_string_pretty(&json!({
         "mcpServers": {
@@ -818,18 +1241,27 @@ pub(crate) fn sync_under_home_with(
     }))
     .map_err(|e| e.to_string())?;
     mcp_config_json.push('\n');
-    write_regular_file(
+    if write_regular_file(
         &plugin_dir.join("mcp_config.json"),
         mcp_config_json.as_bytes(),
         false,
-    )?;
+    )? {
+        written += 1;
+    }
 
-    let rewritten_hooks = rewrite_agy_hooks_for(HOOKS_JSON, &wrapper_hook, cfg!(windows))?;
-    write_regular_file(
+    let rewritten_hooks = rewrite_agy_hooks_for_with_pre_tool_use(
+        HOOKS_JSON,
+        &wrapper_hook,
+        cfg!(windows),
+        pre_tool_use_enabled,
+    )?;
+    if write_regular_file(
         &plugin_dir.join("hooks.json"),
         rewritten_hooks.as_bytes(),
         false,
-    )?;
+    )? {
+        written += 1;
+    }
 
     let skills_root = plugin_dir.join("skills");
     ensure_non_symlink_dir(&skills_root)?;
@@ -855,11 +1287,13 @@ pub(crate) fn sync_under_home_with(
     for (skill_name, skill_body) in SKILLS {
         let skill_dir = skills_root.join(skill_name);
         ensure_non_symlink_dir(&skill_dir)?;
-        write_regular_file(
+        if write_regular_file(
             &skill_dir.join("SKILL.md"),
             for_antigravity(skill_name, skill_body).as_bytes(),
             false,
-        )?;
+        )? {
+            written += 1;
+        }
     }
     for (skill_name, rel_path, contents) in SKILL_SUBFILES {
         let skill_dir = skills_root.join(skill_name);
@@ -869,10 +1303,12 @@ pub(crate) fn sync_under_home_with(
                 ensure_non_symlink_dir(parent)?;
             }
         }
-        write_regular_file(&subfile, contents.as_bytes(), false)?;
+        if write_regular_file(&subfile, contents.as_bytes(), false)? {
+            written += 1;
+        }
     }
 
-    Ok(())
+    Ok(written)
 }
 
 /// Whether Waylode's Antigravity plugin is staged, read without touching the disk's state.
@@ -997,20 +1433,22 @@ pub(crate) fn apply_from_settings() {
             return;
         }
     };
-    let caps = runtime_capabilities(None, false);
+    let caps = live_runtime_capabilities(home.as_deref(), agy_home.as_deref());
     log::debug!(
         target: "workbench",
-        "Antigravity plugin sync active (gating={}, idle_wake={}, pre_tool_use_canary={})",
+        "Antigravity plugin sync active (gating={}, idle_wake={}, pre_tool_use_canary={}, version={:?})",
         caps.gating_label,
         caps.idle_wake_label,
-        caps.pre_tool_use_canary.enabled
+        caps.pre_tool_use_canary.enabled,
+        caps.pre_tool_use_canary.detected_version,
     );
-    if let Err(error) = sync_under_home_with(
+    if let Err(error) = sync_under_home_with_canary(
         home.as_deref(),
         agy_home.as_deref(),
         true,
         Some(&mcp),
         Some(&hook),
+        caps.pre_tool_use_canary.enabled,
     ) {
         log::warn!(target: "workbench", "Antigravity plugin sync did not complete: {error}");
     }
@@ -1670,5 +2108,180 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".waylode-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn sync_is_idempotent_and_rewrites_only_changed_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let bin_dir = tmp.path().join("bins");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mcp = make_dummy_bin(&bin_dir, "waylode-mcp");
+        let hook = make_dummy_bin(&bin_dir, "waylode-hook");
+
+        let first_writes =
+            sync_under_home_with_stats(Some(&home), None, true, Some(&mcp), Some(&hook), false)
+                .expect("initial sync");
+        assert_eq!(first_writes, 22, "initial sync must stage all 22 files");
+
+        let plugin_dir = home.join(".gemini/config/plugins/waylode");
+        let marker = std::fs::read_to_string(plugin_dir.join(PRODUCER_MARKER)).unwrap();
+        assert!(
+            marker.starts_with(PRODUCER_MARKER_BODY) && marker.contains("digest="),
+            "producer marker must include deterministic digest: {marker:?}"
+        );
+
+        // Second call with unchanged inputs must perform zero writes.
+        let second_writes =
+            sync_under_home_with_stats(Some(&home), None, true, Some(&mcp), Some(&hook), false)
+                .expect("steady-state sync");
+        assert_eq!(
+            second_writes, 0,
+            "unchanged steady-state sync must skip rewriting all 22 files"
+        );
+
+        // Modifying one file on disk must rewrite only that file.
+        let plugin_json_path = plugin_dir.join("plugin.json");
+        std::fs::write(&plugin_json_path, b"{\"tampered\":true}\n").unwrap();
+        let repaired_writes =
+            sync_under_home_with_stats(Some(&home), None, true, Some(&mcp), Some(&hook), false)
+                .expect("repair modified file");
+        assert_eq!(
+            repaired_writes, 1,
+            "modifying one file on disk must rewrite only that file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&plugin_json_path).unwrap(),
+            PLUGIN_JSON
+        );
+
+        // Changing permissions on an executable wrapper on Unix must rewrite only that wrapper.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mcp_wrapper = plugin_dir.join("bin/waylode-mcp");
+            std::fs::set_permissions(&mcp_wrapper, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let chmod_writes =
+                sync_under_home_with_stats(Some(&home), None, true, Some(&mcp), Some(&hook), false)
+                    .expect("repair wrapper permissions");
+            assert_eq!(
+                chmod_writes, 1,
+                "changing mode on one wrapper must rewrite only that wrapper"
+            );
+            assert_eq!(
+                std::fs::metadata(&mcp_wrapper)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+
+        // Changing a binary path must update the digest marker and only the affected wrapper.
+        let bin_dir_v2 = tmp.path().join("bins-v2");
+        std::fs::create_dir_all(&bin_dir_v2).unwrap();
+        let mcp_v2 = make_dummy_bin(&bin_dir_v2, "waylode-mcp");
+        let upgrade_writes =
+            sync_under_home_with_stats(Some(&home), None, true, Some(&mcp_v2), Some(&hook), false)
+                .expect("upgrade mcp binary path");
+        assert_eq!(
+            upgrade_writes, 2,
+            "changing mcp_bin must rewrite only .waylode-managed and the mcp wrapper"
+        );
+        let updated_marker = std::fs::read_to_string(plugin_dir.join(PRODUCER_MARKER)).unwrap();
+        assert_ne!(
+            marker, updated_marker,
+            "digest must change when binary paths change"
+        );
+    }
+
+    #[test]
+    fn plist_version_parsing_and_cached_canary_emit_pre_tool_use_only_when_unlocked() {
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleShortVersionString</key>
+  <string>2.33.0</string>
+</dict></plist>"#;
+        assert_eq!(parse_plist_short_version(plist).as_deref(), Some("2.33.0"));
+        assert_eq!(parse_plist_short_version("<plist></plist>"), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cfg_dir = home.join(".gemini/config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        // Ineligible versions (<= 2.32.1 and CLI 1.x) must NEVER invoke the probe.
+        let mut probe_calls = 0usize;
+        for ver in [None, Some("2.32.1"), Some("agy 1.5.17")] {
+            let passed = probe_pre_tool_use_passthrough_with(ver, Some(&cfg_dir), |_| {
+                probe_calls += 1;
+                true
+            });
+            assert!(!passed, "{ver:?}");
+        }
+        assert_eq!(probe_calls, 0, "ineligible versions must not run probe");
+
+        // Eligible IDE > 2.32.1 runs the probe once and caches the result on disk & in memory.
+        let passed_first =
+            probe_pre_tool_use_passthrough_with(Some("2.33.0"), Some(&cfg_dir), |_| {
+                probe_calls += 1;
+                true
+            });
+        assert!(passed_first);
+        assert_eq!(probe_calls, 1);
+
+        let passed_cached =
+            probe_pre_tool_use_passthrough_with(Some("2.33.0"), Some(&cfg_dir), |_| {
+                probe_calls += 1;
+                false
+            });
+        assert!(passed_cached, "cached canary result must be reused");
+        assert_eq!(probe_calls, 1);
+
+        // Syncing with canary enabled emits PreToolUse collision-guard and command-gate (timeout 10).
+        let bin_dir = tmp.path().join("bins");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mcp = make_dummy_bin(&bin_dir, "waylode-mcp");
+        let hook = make_dummy_bin(&bin_dir, "waylode-hook");
+
+        let canary = evaluate_pre_tool_use_canary(Some("2.33.0"), passed_cached);
+        assert!(canary.enabled);
+        sync_under_home_with_canary(
+            Some(&home),
+            None,
+            true,
+            Some(&mcp),
+            Some(&hook),
+            canary.enabled,
+        )
+        .unwrap();
+        let hooks_raw =
+            std::fs::read_to_string(cfg_dir.join("plugins/waylode/hooks.json")).unwrap();
+        let hooks: Value = serde_json::from_str(&hooks_raw).unwrap();
+        let pre = hooks["waylode"]["PreToolUse"]
+            .as_array()
+            .expect("PreToolUse must be emitted when canary is enabled");
+        assert_eq!(pre.len(), 2);
+        let cmds: Vec<&str> = pre
+            .iter()
+            .map(|g| g["hooks"][0]["command"].as_str().unwrap())
+            .collect();
+        assert!(cmds
+            .iter()
+            .any(|c| c.contains("--host=agy collision-guard")));
+        assert!(cmds.iter().any(|c| c.contains("--host=agy command-gate")));
+        for group in pre {
+            assert_eq!(group["hooks"][0]["timeout"], json!(10));
+        }
+
+        // Syncing with canary disabled removes PreToolUse cleanly.
+        sync_under_home_with_canary(Some(&home), None, true, Some(&mcp), Some(&hook), false)
+            .unwrap();
+        let disabled_raw =
+            std::fs::read_to_string(cfg_dir.join("plugins/waylode/hooks.json")).unwrap();
+        let disabled: Value = serde_json::from_str(&disabled_raw).unwrap();
+        assert!(disabled["waylode"].get("PreToolUse").is_none());
     }
 }
