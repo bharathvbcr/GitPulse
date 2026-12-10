@@ -100,10 +100,13 @@ describe("the radar in TerminalSession.svelte", () => {
     join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalSession.svelte"),
     "utf8",
   );
-  it("asks the gate before every probe and feeds it the shell's marks and server-looking output", () => {
-    expect(source).toMatch(/if \(!portGate\.due\(Date\.now\(\)\)\) return;\s*inFlight = true;/);
+  it("asks the gate before every coordinated probe and feeds it the shell's marks and loopback server URLs only", () => {
+    expect(source).toContain("sharedPortRadarCoordinator.register(");
+    expect(source).toContain("return portGate.due(now);");
+    expect(source).toContain("portGate.probed(now);");
     expect(source).toContain("portGate.mark(mark.kind, Date.now())");
-    expect(source).toContain("portGate.hint(Date.now())");
+    expect(source).toMatch(/if \(readyUrl\) \{\s*portGate\.hint\(Date\.now\(\)\);\s*devServer\.hint\(readyUrl\);\s*askDevServerRadar\(\);/);
+    expect(source).not.toContain("chunkMayHoldUrlScheme(bytes)\n            ) portGate.hint");
     expect(source).toContain("portGate.reset()");
   });
 });

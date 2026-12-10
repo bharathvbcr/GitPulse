@@ -338,6 +338,7 @@
     "allow-cmd-terminal-legacy-kill",
     "allow-cmd-terminal-legacy-transcript",
     "allow-cmd-terminal-listening-ports",
+    "allow-cmd-terminal-listening-ports-batch",
     "allow-cmd-terminal-read-agent-artifact",
     "allow-cmd-terminal-resize",
     "allow-cmd-terminal-run",

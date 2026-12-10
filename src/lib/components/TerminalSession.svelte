@@ -337,6 +337,7 @@
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
   import { createPortRadarGate } from "../terminal/portRadarGate";
+  import { sharedPortRadarCoordinator } from "../terminal/portRadarCoordinator";
   import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
@@ -402,7 +403,6 @@
   import { createCellSizeWatch, proposeGrid, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { pinCellAdvance } from "../terminal/cellAdvance";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
   import { createRevealPin } from "../terminal/revealPin";
@@ -455,8 +455,6 @@
     extractBlockCommand,
     extractBlockOutput,
     scanChunkForServerUrl,
-    chunkMayHoldUrlScheme,
-    SERVER_URL_SCAN_MAX_BYTES,
     formatFailedCommandForAgent,
     parseOsc133,
     parseOsc7501,
@@ -2249,10 +2247,6 @@
             lifecycle?.fail(decision.failure, true);
           }
           if (!disposed) {
-            if (
-              onscreen && !devServerUrl && $hostPlatform.browser_sessions &&
-              bytes.length > 0 && bytes.length <= SERVER_URL_SCAN_MAX_BYTES && chunkMayHoldUrlScheme(bytes)
-            ) portGate.hint(Date.now());
             // What a taken-over session printed before this view arrived is history,
             // not a server announcing itself now.
             const readyUrl = replay
@@ -2264,7 +2258,10 @@
                 );
             // Only a hint: the chip waits for the radar to find the port listening,
             // asked at once rather than at the radar's next backed-off tick.
+            // Only real loopback URLs open the radar's fast-probing hint window so
+            // non-loopback https:// links in agent output never trigger 60s bursts.
             if (readyUrl) {
+              portGate.hint(Date.now());
               devServer.hint(readyUrl);
               askDevServerRadar();
             }
@@ -3486,8 +3483,9 @@
   });
 
   /**
-   * Silent kernel socket-table radar (`cmd_terminal_listening_ports`): catches
-   * loopback dev servers that omit URL stdout lines while onscreen, and stops
+   * Silent kernel socket-table radar (`cmd_terminal_listening_ports_batch`):
+   * catches loopback dev servers that omit URL stdout lines while onscreen via
+   * one shared adaptive timer across all mounted panes, and unregisters
    * immediately once `devServerUrl` is populated or the pane hides/exits.
    */
   $effect(() => {
@@ -3502,26 +3500,24 @@
     const sessionId = nativeSessionId;
     return untrack(() => {
       let cancelled = false;
-      let inFlight = false;
-      const stopTimer = createAdaptiveTimer(() => {
-        if (cancelled || disposed || exited || devServerUrl || inFlight || nativeSessionId !== sessionId) return;
-        // A shell idle at its prompt has no server to find: see portRadarGate.
-        if (!portGate.due(Date.now())) return;
-        inFlight = true;
-        portGate.probed(Date.now());
-        void invoke<number[]>("cmd_terminal_listening_ports", { sessionId })
-          .then((ports) => {
-            if (cancelled || disposed || exited || devServerUrl || nativeSessionId !== sessionId) return;
-            if (Array.isArray(ports)) devServerUrl = devServer.answer(ports);
-          })
-          .catch(() => {})
-          .finally(() => {
-            inFlight = false;
-          });
-      }, 3_000);
+      const unregister = sharedPortRadarCoordinator.register({
+        sessionId,
+        isDue: (now) => {
+          if (cancelled || disposed || exited || devServerUrl || nativeSessionId !== sessionId) return false;
+          // A shell idle at its prompt has no server to find: see portRadarGate.
+          return portGate.due(now);
+        },
+        onDispatched: (now) => {
+          portGate.probed(now);
+        },
+        onPorts: (ports) => {
+          if (cancelled || disposed || exited || devServerUrl || nativeSessionId !== sessionId) return;
+          if (Array.isArray(ports)) devServerUrl = devServer.answer(ports);
+        },
+      });
       return () => {
         cancelled = true;
-        stopTimer();
+        unregister();
       };
     });
   });
@@ -3548,10 +3544,32 @@
       });
   }
 
-  /** While the chip is up, undismissed and on screen, its server is checked on a slow cadence of its own. */
+  /** While the chip is up, undismissed and on screen, its server is rechecked on the shared coordinator cadence. */
   $effect(() => {
     if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen || !nativeSessionId || !$hostPlatform.browser_sessions) return;
-    return untrack(() => createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS));
+    const sessionId = nativeSessionId;
+    return untrack(() => {
+      let cancelled = false;
+      let nextRecheckAt = Date.now() + DEV_SERVER_RECHECK_MS;
+      const unregister = sharedPortRadarCoordinator.register({
+        sessionId,
+        isDue: (now) => {
+          if (cancelled || disposed || exited || devServerAskInFlight || nativeSessionId !== sessionId) return false;
+          return now >= nextRecheckAt;
+        },
+        onDispatched: (now) => {
+          nextRecheckAt = now + DEV_SERVER_RECHECK_MS;
+        },
+        onPorts: (ports) => {
+          if (cancelled || disposed || exited || nativeSessionId !== sessionId) return;
+          if (Array.isArray(ports)) devServerUrl = devServer.answer(ports);
+        },
+      });
+      return () => {
+        cancelled = true;
+        unregister();
+      };
+    });
   });
 
   /**

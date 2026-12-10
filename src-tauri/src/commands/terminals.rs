@@ -199,6 +199,19 @@ pub async fn cmd_terminal_listening_ports(
     .await
 }
 
+/// Batched loopback TCP `LISTEN` port probe for multiple terminal sessions,
+/// sharing one host RPC round trip and one cached host process-table snapshot.
+#[tauri::command(async)]
+pub async fn cmd_terminal_listening_ports_batch(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_ids: Vec<String>,
+) -> Result<std::collections::HashMap<String, Vec<u16>>, String> {
+    crate::terminal::control_async(&state, "terminal_listening_ports_batch", move |state| {
+        crate::terminal::session_listening_ports_batch(state, &session_ids)
+    })
+    .await
+}
+
 /// The newest `max_bytes` of a session's saved output (default and ceiling:
 /// `MAX_TRANSCRIPT_TAIL_BYTES`), for a session still running or one that has
 /// ended, including one that ended before the app or the terminal host
