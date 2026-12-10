@@ -2,7 +2,16 @@ import { describe, expect, it } from "vitest";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
-import { CARGO_ARGS, cargoEnv, executedHeadlessTests, headlessTargetDir, judge, main } from "./check-headless-tests.mjs";
+import {
+  BUILD_CARGO_ARGS,
+  CARGO_ARGS,
+  cargoEnv,
+  executedHeadlessTests,
+  headlessBinaryPaths,
+  headlessTargetDir,
+  judge,
+  main,
+} from "./check-headless-tests.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_TARGET = path.join(REPO_ROOT, "src-tauri", "target");
@@ -54,10 +63,20 @@ describe("check-headless-tests", () => {
     expect(judge({ status: null, output: PASSING }).code).toBe(1);
   });
 
-  it("builds the test target without the gui feature, locked", () => {
-    expect(CARGO_ARGS).toContain("--no-default-features");
+  it("builds the headless binaries without the gui feature and tests them from the standalone headless crate, locked", () => {
+    expect(BUILD_CARGO_ARGS).toContain("build");
+    expect(BUILD_CARGO_ARGS).toContain("src-tauri/Cargo.toml");
+    expect(BUILD_CARGO_ARGS).toContain("--no-default-features");
+    expect(BUILD_CARGO_ARGS).toContain("--locked");
+    for (const bin of ["waylode-hook", "waylode-mcp", "wayloded", "waylode-ptyd"]) {
+      expect(BUILD_CARGO_ARGS.join(" ")).toContain(`--bin ${bin}`);
+    }
+    expect(CARGO_ARGS).toContain("test");
+    expect(CARGO_ARGS).toContain("crates/waylode-headless-tests/Cargo.toml");
     expect(CARGO_ARGS).toContain("--locked");
     expect(CARGO_ARGS.join(" ")).toContain("--test trust_cli_process");
+    expect(CARGO_ARGS.join(" ")).toContain("--test headless_wiring_process");
+    expect(CARGO_ARGS.join(" ")).toContain("--test mcp_stdio");
   });
 
   it("builds into its own target dir, never the one a default-feature cargo test uses", () => {
@@ -78,14 +97,22 @@ describe("check-headless-tests", () => {
     expect(headlessTargetDir({ CARGO_TARGET_DIR: "" })).toBe(path.join(DEFAULT_TARGET, "headless"));
   });
 
-  it("spawns cargo with the headless target dir, keeping the rest of the caller's environment", () => {
+  it("spawns cargo with the headless target dir and explicit binary paths, keeping the rest of the caller's environment", () => {
     const env = cargoEnv({ PATH: "/bin", CARGO_TARGET_DIR: "/tmp/t" });
-    expect(env.CARGO_TARGET_DIR).toBe(path.join(path.resolve("/tmp/t"), "headless"));
+    const targetDir = path.join(path.resolve("/tmp/t"), "headless");
+    expect(env.CARGO_TARGET_DIR).toBe(targetDir);
     expect(env.PATH).toBe("/bin");
-    // The spawn itself must use this environment, or the isolation is a function nobody calls.
+    const bins = headlessBinaryPaths(targetDir);
+    expect(env.WAYLODE_TEST_MCP_BIN).toBe(bins.WAYLODE_TEST_MCP_BIN);
+    expect(env.WAYLODE_TEST_HOOK_BIN).toBe(bins.WAYLODE_TEST_HOOK_BIN);
+    expect(env.WAYLODE_TEST_WAYLODED_BIN).toBe(bins.WAYLODE_TEST_WAYLODED_BIN);
+    expect(env.WAYLODE_TEST_PTYD_BIN).toBe(bins.WAYLODE_TEST_PTYD_BIN);
+    expect(headlessBinaryPaths("/t", "win32").WAYLODE_TEST_MCP_BIN.endsWith("waylode-mcp.exe")).toBe(true);
+    // The runner itself must use this environment, or the isolation is a function nobody calls.
     const source = readFileSync(path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"), "utf8");
-    const spawnCall = /spawn\("cargo", CARGO_ARGS, \{[\s\S]*?\}\);/.exec(source)?.[0] ?? "";
-    expect(spawnCall).toMatch(/env: cargoEnv\(\)/);
+    expect(source).toContain("const env = cargoEnv();");
+    expect(source).toContain("runCargo(BUILD_CARGO_ARGS, env,");
+    expect(source).toContain("runCargo(CARGO_ARGS, env,");
   });
 
   it("answers --help with 0 and refuses an unknown argument with 2", async () => {
