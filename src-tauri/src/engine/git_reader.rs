@@ -641,6 +641,12 @@ pub struct GitReader;
 /// that must not race the machine sets its own with [`with_deadline`].
 const OWNERSHIP_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Maximum worker threads one ownership scan uses to run `git blame` in
+/// parallel, including the calling thread. Kept well below
+/// `SPAWN_LIMIT_CEILING` (16) so an ownership scan cannot starve interactive
+/// or reactive git reads behind the process spawn gate.
+const OWNERSHIP_BLAME_WORKERS: usize = 6;
+
 fn ownership_deadline() -> Duration {
     deadline_for(Bound::Ownership, OWNERSHIP_DEADLINE)
 }
@@ -2679,6 +2685,26 @@ impl GitReader {
         blame_cap: usize,
         started: Instant,
     ) -> Result<(KnowledgeReport, bool), CommandError> {
+        Self::measure_ownership_with_workers(
+            repo,
+            head,
+            cap,
+            blame_cap,
+            started,
+            OWNERSHIP_BLAME_WORKERS,
+        )
+    }
+
+    /// [`Self::measure_ownership`] with the worker ceiling injected so tests
+    /// can compare a parallel pool against a single-worker run.
+    fn measure_ownership_with_workers(
+        repo: &Path,
+        head: &str,
+        cap: usize,
+        blame_cap: usize,
+        started: Instant,
+        max_workers: usize,
+    ) -> Result<(KnowledgeReport, bool), CommandError> {
         let stdout = git_text(repo, &["ls-tree", "-r", "-z", head])?;
         let entries = parse_ls_tree_z(stdout.as_bytes())?;
         // A gitlink is a pointer into another repository: blame cannot read
@@ -2734,6 +2760,10 @@ impl GitReader {
             .unwrap_or(0);
 
         let deadline = started + ownership_deadline();
+        let outcomes = run_ownership_workers(&selected_files, deadline, max_workers, |file_path| {
+            blame_ownership_file(repo, head, file_path, blame_cap)
+        });
+
         let mut author_lines: HashMap<(String, String), usize> = HashMap::new();
         let mut author_last_seen: HashMap<String, i64> = HashMap::new();
         let mut line_ages_days: Vec<u32> = Vec::new();
@@ -2747,36 +2777,25 @@ impl GitReader {
         let mut deadline_hit = false;
         let mut blame_failed = false;
 
-        for file_path in selected_files {
-            if Instant::now() > deadline {
+        for (file_path, outcome) in selected_files.into_iter().zip(outcomes) {
+            let Some(outcome) = outcome else {
                 deadline_hit = true;
-                break;
-            }
-
-            let mut args = vec!["blame", "--porcelain", "-w"];
-            args.extend(mailmap_flag("blame"));
-            args.extend([head, "--", file_path.as_str()]);
-
-            let (stdout, cut) = match git_text_capped(repo, &args, blame_cap) {
-                Ok((out, incomplete)) => {
-                    blame_cut_short |= incomplete.is_some();
-                    (out, incomplete.is_some())
+                continue;
+            };
+            let lines = match outcome {
+                OwnershipBlameOutcome::Blamed { lines, cut_short } => {
+                    blame_cut_short |= cut_short;
+                    if lines.is_empty() {
+                        continue;
+                    }
+                    lines
                 }
-                Err(_) => {
+                OwnershipBlameOutcome::Failed { cut_short } => {
+                    blame_cut_short |= cut_short;
                     blame_failed = true;
                     continue;
                 }
             };
-
-            // A prefix is kept as a lower bound (flagged above); anything else
-            // the parser refuses is a failed blame, never a partial one.
-            let Ok(lines) = parse_blame_porcelain(&stdout, cut) else {
-                blame_failed = true;
-                continue;
-            };
-            if lines.is_empty() {
-                continue;
-            }
 
             scanned_files += 1;
             scanned_lines += lines.len();
@@ -7739,6 +7758,107 @@ impl<'a> ScanSandbox<'a> {
             .insert(rel_dir.to_string(), resolved.clone());
         resolved
     }
+}
+
+/// Result of blaming one sampled file for [`GitReader::measure_ownership`].
+enum OwnershipBlameOutcome {
+    Blamed {
+        lines: Vec<BlameLine>,
+        cut_short: bool,
+    },
+    Failed {
+        cut_short: bool,
+    },
+}
+
+/// Blames a single sampled file through [`git_text_capped`] and parses its
+/// porcelain output so workers can run independently before folding in order.
+fn blame_ownership_file(
+    repo: &Path,
+    head: &str,
+    file_path: &str,
+    blame_cap: usize,
+) -> OwnershipBlameOutcome {
+    let mut args = vec!["blame", "--porcelain", "-w"];
+    args.extend(mailmap_flag("blame"));
+    args.extend([head, "--", file_path]);
+
+    let (stdout, cut_short) = match git_text_capped(repo, &args, blame_cap) {
+        Ok((out, incomplete)) => (out, incomplete.is_some()),
+        Err(_) => {
+            return OwnershipBlameOutcome::Failed { cut_short: false };
+        }
+    };
+
+    // A prefix is kept as a lower bound (flagged above); anything else
+    // the parser refuses is a failed blame, never a partial one.
+    match parse_blame_porcelain(&stdout, cut_short) {
+        Ok(lines) => OwnershipBlameOutcome::Blamed { lines, cut_short },
+        Err(_) => OwnershipBlameOutcome::Failed { cut_short },
+    }
+}
+
+/// Runs `blame_one` over `selected_files` on up to `max_workers` threads,
+/// returning results in `selected_files` order. `None` marks a file that was
+/// not started because `deadline` expired first.
+fn run_ownership_workers<T: Send>(
+    selected_files: &[String],
+    deadline: Instant,
+    max_workers: usize,
+    blame_one: impl Fn(&str) -> T + Sync,
+) -> Vec<Option<T>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let admission = process::current_admission();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        process::with_admission(admission, || {
+            let mut done = Vec::new();
+            loop {
+                if Instant::now() > deadline {
+                    break;
+                }
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(file_path) = selected_files.get(index) else {
+                    break;
+                };
+                done.push((index, blame_one(file_path)));
+            }
+            done
+        })
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(max_workers.max(1))
+        .min(selected_files.len());
+    let batches: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
+        // The caller is one of the workers. A helper the host refuses to
+        // start only means fewer of them: the shared counter hands its share
+        // to the threads that did start.
+        let helpers: Vec<_> = (1..workers)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("gitpulse-ownership-blame".into())
+                    .spawn_scoped(scope, work)
+                    .ok()
+            })
+            .collect();
+        let mut batches = vec![work()];
+        for helper in helpers {
+            batches.push(
+                helper
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        batches
+    });
+    let mut outcomes: Vec<Option<T>> = std::iter::repeat_with(|| None)
+        .take(selected_files.len())
+        .collect();
+    for (index, outcome) in batches.into_iter().flatten() {
+        outcomes[index] = Some(outcome);
+    }
+    outcomes
 }
 
 /// Scans `selected` on up to [`LANG_SCAN_WORKERS`] threads. The result is in
@@ -19203,6 +19323,234 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                 assert_eq!(report.candidate_files, 2000);
                 assert!(cold_n <= 136, "cold spawns {cold_n}");
                 assert!(warm_n <= 6, "warm spawns {warm_n}");
+            });
+        }
+
+        /// Parallel blame workers must produce the exact same ownership report
+        /// values as a single-worker sequential run on a multi-author repo.
+        #[test]
+        fn parallel_measure_ownership_matches_single_worker_on_multi_author_repo() {
+            let dir = init_repo_with_remotes(&[], "main");
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let old_ts = format!("{} +0000", now_secs - 220 * 86_400 - 43_200);
+            let recent_ts = format!("{} +0000", now_secs - 10 * 86_400 - 43_200);
+
+            // Seed old (>180d) orphaned files with distinct line counts per
+            // author so ordering is fully deterministic.
+            for n in 0..6 {
+                write(
+                    dir.path(),
+                    &format!("legacy/old_{n:02}.rs"),
+                    &lines(10 + n, &format!("old_{n}")),
+                );
+            }
+            git_in(dir.path(), &["add", "-A"]);
+            git_in(
+                dir.path(),
+                &[
+                    "commit",
+                    "-m",
+                    "feat: legacy files",
+                    "--author",
+                    "Alice <alice@example.com>",
+                    "--date",
+                    &old_ts,
+                ],
+            );
+
+            for n in 0..8 {
+                write(
+                    dir.path(),
+                    &format!("src/mod_{n:02}.rs"),
+                    &lines(5 + n, &format!("bob_{n}")),
+                );
+            }
+            git_in(dir.path(), &["add", "-A"]);
+            git_in(
+                dir.path(),
+                &[
+                    "commit",
+                    "-m",
+                    "feat: bob files",
+                    "--author",
+                    "Bob <bob@example.com>",
+                    "--date",
+                    &recent_ts,
+                ],
+            );
+
+            for n in 0..4 {
+                write(
+                    dir.path(),
+                    &format!("src/carol_{n:02}.rs"),
+                    &lines(3 + n, &format!("carol_{n}")),
+                );
+            }
+            git_in(dir.path(), &["add", "-A"]);
+            git_in(
+                dir.path(),
+                &[
+                    "commit",
+                    "-m",
+                    "feat: carol files",
+                    "--author",
+                    "Carol <carol@example.com>",
+                    "--date",
+                    &recent_ts,
+                ],
+            );
+
+            let root = dir.path().canonicalize().unwrap();
+            let head = git_text(&root, &["rev-parse", "HEAD"])
+                .expect("head")
+                .trim()
+                .to_string();
+
+            let (single, single_complete) = unhurried(|| {
+                GitReader::measure_ownership_with_workers(
+                    &root,
+                    &head,
+                    128,
+                    budget::MAX_BLAME_BYTES,
+                    Instant::now(),
+                    1,
+                )
+                .expect("single-worker")
+            });
+            let (parallel, parallel_complete) = unhurried(|| {
+                GitReader::measure_ownership_with_workers(
+                    &root,
+                    &head,
+                    128,
+                    budget::MAX_BLAME_BYTES,
+                    Instant::now(),
+                    OWNERSHIP_BLAME_WORKERS,
+                )
+                .expect("parallel")
+            });
+
+            assert!(single_complete);
+            assert!(parallel_complete);
+            assert_eq!(parallel.scanned_files, single.scanned_files);
+            assert_eq!(parallel.scanned_lines, single.scanned_lines);
+            assert_eq!(parallel.bus_factor, single.bus_factor);
+            assert_eq!(parallel.half_life_days, single.half_life_days);
+            assert_eq!(
+                serde_json::to_value(&parallel.primary_authors).unwrap(),
+                serde_json::to_value(&single.primary_authors).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&parallel.orphaned_files).unwrap(),
+                serde_json::to_value(&single.orphaned_files).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&parallel.age_distribution).unwrap(),
+                serde_json::to_value(&single.age_distribution).unwrap()
+            );
+            assert_eq!(parallel.orphaned_files.len(), 6);
+        }
+
+        /// Worker threads must inherit the caller's `process::Admission` class
+        /// and respect a zero `Bound::Ownership` deadline captured on the
+        /// calling thread.
+        #[test]
+        fn ownership_blame_workers_preserve_deadline_and_admission() {
+            let files: Vec<String> = (0..16).map(|n| format!("src/f{n:02}.rs")).collect();
+            let caller_tid = std::thread::current().id();
+
+            for class in [
+                process::Admission::Background,
+                process::Admission::Interactive,
+            ] {
+                let observed = process::with_admission(class, || {
+                    run_ownership_workers(
+                        &files,
+                        Instant::now() + Duration::from_secs(30),
+                        OWNERSHIP_BLAME_WORKERS,
+                        |_| {
+                            std::thread::sleep(Duration::from_millis(5));
+                            (std::thread::current().id(), process::current_admission())
+                        },
+                    )
+                });
+                assert_eq!(observed.len(), files.len());
+                assert!(
+                    observed
+                        .iter()
+                        .all(|slot| { slot.as_ref().is_some_and(|(_, seen)| *seen == class) }),
+                    "every worker must preserve {class:?}: {observed:?}"
+                );
+                if std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) > 1 {
+                    assert!(
+                        observed.iter().any(|slot| {
+                            slot.as_ref().is_some_and(|(tid, _)| *tid != caller_tid)
+                        }),
+                        "helper threads should participate in the pool"
+                    );
+                }
+            }
+
+            let _kept = ref_cache::retention();
+            ref_cache::eager(|| {
+                let _stable_env = crate::test_support::env::env_serial();
+                let dir = init_repo_with_remotes(&[], "main");
+                for n in 0..8 {
+                    write(dir.path(), &format!("src/f{n}.rs"), "fn f() {}\n");
+                }
+                commit_as(dir.path(), "feat: seed", "A <a@example.com>");
+                let root = dir.path().canonicalize().unwrap();
+                let path = root.to_str().unwrap();
+                let before = blame_spawns(&root);
+                let cut = with_deadline(Bound::Ownership, Duration::ZERO, || {
+                    GitReader::knowledge_report(path, None).expect("cut")
+                });
+                assert!(cut.truncated, "{cut:?}");
+                assert_eq!(cut.scanned_files, 0, "{cut:?}");
+                assert_eq!(
+                    blame_spawns(&root),
+                    before,
+                    "zero deadline must spawn no git blame processes"
+                );
+            });
+        }
+
+        /// Once the parallel blame pool finishes within `OWNERSHIP_DEADLINE`,
+        /// a second `knowledge_report` call at the same `HEAD` hits `ref_cache`
+        /// with zero additional `git blame` spawns.
+        #[test]
+        fn parallel_knowledge_report_caches_after_completing_within_deadline() {
+            let _kept = ref_cache::retention();
+            ref_cache::eager(|| {
+                let _stable_env = crate::test_support::env::env_serial();
+                let dir = init_repo_with_remotes(&[], "main");
+                for n in 0..24 {
+                    write(
+                        dir.path(),
+                        &format!("src/f{n:02}.rs"),
+                        &lines(10, &format!("f{n}")),
+                    );
+                }
+                commit_as(dir.path(), "feat: seed", "A <a@example.com>");
+                let root = dir.path().canonicalize().unwrap();
+                let path = root.to_str().unwrap();
+
+                let first = GitReader::knowledge_report(path, None).expect("first");
+                assert_eq!(first.scanned_files, 24);
+                assert!(!first.truncated);
+                let cold_blames = blame_spawns(&root);
+                assert_eq!(cold_blames, 24);
+
+                let second = GitReader::knowledge_report(path, None).expect("second");
+                assert_eq!(second.scanned_files, first.scanned_files);
+                assert_eq!(second.scanned_lines, first.scanned_lines);
+                assert_eq!(
+                    blame_spawns(&root),
+                    cold_blames,
+                    "second call at same HEAD must hit ref_cache with zero new git blame spawns"
+                );
             });
         }
     }
