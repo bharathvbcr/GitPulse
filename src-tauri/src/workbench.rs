@@ -307,6 +307,7 @@ impl WorkbenchState {
         // Startup only, not every capacity sweep: each candidate costs an
         // open-file scan, and a launch must not wait on that.
         reconcile::reclaim_expired(self);
+        reconcile::reclaim_finished_lanes(self);
         github_sync::sweep_delivering_on_startup(self);
         queue_driver::sweep_expired_queues(self);
         released
