@@ -50,12 +50,15 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
+  import type { MaviModeId } from "../../mavi/client";
   import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
 
   let {
     thread,
     root,
     working,
+    mode = null,
+    remote = false,
     autoScroll = true,
     showThinking = true,
     expandTools = false,
@@ -66,6 +69,7 @@
     summarizing = false,
     summaryError = null,
     onAnswer,
+    onSwitchMode,
     onShowTurn,
     onOpenFile,
     onOpenAttachment,
@@ -75,6 +79,8 @@
     thread: ThreadState;
     root: string | null;
     working: boolean;
+    mode?: MaviModeId | string | null;
+    remote?: boolean;
     autoScroll?: boolean;
     showThinking?: boolean;
     expandTools?: boolean;
@@ -85,6 +91,7 @@
     summarizing?: boolean;
     summaryError?: string | null;
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
+    onSwitchMode?: (mode: MaviModeId) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
@@ -339,8 +346,11 @@
               <MaviApproval
                 tool={row.tool}
                 {root}
+                mode={mode ?? thread.permissionMode}
+                {remote}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
                 onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
+                {onSwitchMode}
               />
             {/if}
           </div>

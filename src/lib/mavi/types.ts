@@ -3,6 +3,8 @@
  * format (Claude Code stream-json) stays inside `reduce.ts`.
  */
 
+import type { MaviModeId } from "./client";
+
 /** Where a thread's agent runs (`Target` in src-tauri/src/mavi/session.rs). */
 export type MaviTarget =
   | { readonly kind: "local"; readonly root: string }
@@ -196,6 +198,8 @@ export interface ToolItem {
     reason: string | null;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
+    /** Read-only mode-switch hints parsed from `permission_suggestions`. */
+    suggestedModes?: readonly MaviModeId[];
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;
