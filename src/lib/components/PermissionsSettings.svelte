@@ -10,7 +10,6 @@
     ShieldCheck,
     ShieldOff,
   } from "@lucide/svelte";
-  import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { askConfirm } from "../stores/modalStore";
   import { formatError } from "../ui/formatError";
