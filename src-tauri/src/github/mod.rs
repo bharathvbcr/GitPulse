@@ -9,7 +9,9 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pr_feedback;
 pub mod pr_worktree;
+pub use pr_feedback::{fetch_pull_request_feedback, PullRequestFeedback};
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) mod upstream;
@@ -1726,12 +1728,25 @@ fn capture_gh_api(
 /// Argv of a read-only `gh api graphql` call for this remote. Variables go in
 /// as `-f` (raw strings), never `-F`, which reads `@file` and guesses types.
 pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String> {
+    gh_graphql_args_with_vars(remote, query, &[])
+}
+
+/// Argv of a read-only `gh api graphql` call with additional raw string
+/// variables (`-f key=value`), pinned to this remote's host via `api_host_flags`.
+pub fn gh_graphql_args_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["api".to_string(), "graphql".to_string()];
     for (key, value) in [
         ("owner", remote.owner.as_str()),
         ("name", remote.name.as_str()),
         ("query", query),
-    ] {
+    ]
+    .into_iter()
+    .chain(extra_vars.iter().copied())
+    {
         args.push("-f".to_string());
         args.push(format!("{key}={value}"));
     }
@@ -1746,6 +1761,20 @@ fn capture_gh_graphql(
     timeout: Duration,
 ) -> Result<CapturedOutput, CommandError> {
     capture_gh_args(&gh_graphql_args(remote, query), timeout)
+}
+
+/// Runs one read-only `gh api graphql` call with additional raw `-f` variables
+/// pinned to this remote's host.
+pub(crate) fn capture_gh_graphql_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
+    capture_gh_args(
+        &gh_graphql_args_with_vars(remote, query, extra_vars),
+        timeout,
+    )
 }
 
 fn capture_gh_args(args: &[String], timeout: Duration) -> Result<CapturedOutput, CommandError> {
@@ -2217,7 +2246,7 @@ fn is_unsafe_gh_control_or_bidi(c: char, preserve_body_whitespace: bool) -> bool
 
 /// Strips Unicode bidirectional-override/hidden format characters and control
 /// characters from inbound GitHub issue/PR titles.
-fn sanitize_gh_title(title: &str) -> String {
+pub(crate) fn sanitize_gh_title(title: &str) -> String {
     title
         .chars()
         .filter(|&c| !is_unsafe_gh_control_or_bidi(c, false))
@@ -2226,7 +2255,7 @@ fn sanitize_gh_title(title: &str) -> String {
 
 /// Strips Unicode bidirectional-override/hidden format characters and unsafe
 /// control characters (keeping `\n`, `\r`, `\t`) from inbound GitHub issue/PR bodies.
-fn sanitize_gh_body(body: &str) -> String {
+pub(crate) fn sanitize_gh_body(body: &str) -> String {
     body.chars()
         .filter(|&c| !is_unsafe_gh_control_or_bidi(c, true))
         .collect()

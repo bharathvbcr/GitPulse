@@ -235,6 +235,103 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PrThreadComment` in src-tauri/src/github/pr_feedback.rs. */
+export interface PrThreadComment {
+  id: string;
+  author: string;
+  body: string;
+  diff_hunk: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PrReviewThread` in src-tauri/src/github/pr_feedback.rs. */
+export interface PrReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  start_line: number | null;
+  original_start_line: number | null;
+  diff_side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PrThreadComment[];
+  comments_truncated: boolean;
+}
+
+/** Mirrors `PrTopLevelComment` in src-tauri/src/github/pr_feedback.rs. */
+export interface PrTopLevelComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PrReviewSummary` in src-tauri/src/github/pr_feedback.rs. */
+export interface PrReviewSummary {
+  id: string;
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+  url: string;
+}
+
+/** Mirrors `PrStatusCheck` in src-tauri/src/github/pr_feedback.rs. */
+export interface PrStatusCheck {
+  name: string;
+  status: string;
+  conclusion: string;
+  details_url: string;
+  app_name: string;
+}
+
+/** Mirrors `PullRequestFeedback` in src-tauri/src/github/pr_feedback.rs. */
+export interface PullRequestFeedback {
+  number: number;
+  review_threads: PrReviewThread[];
+  threads_truncated: boolean;
+  comments: PrTopLevelComment[];
+  comments_truncated: boolean;
+  reviews: PrReviewSummary[];
+  reviews_truncated: boolean;
+  checks: PrStatusCheck[];
+  checks_truncated: boolean;
+  redacted_secrets: number;
+  partial_data_notice: string | null;
+}
+
+/** Mirrors `FramedCiLogSnippet` in src-tauri/src/github/ci_watch_playbook.rs. */
+export interface FramedCiLogSnippet {
+  framed_text: string;
+  stripped_bidi_and_control: number;
+  redacted_secrets: number;
+  truncated: boolean;
+  kept_lines: number;
+}
+
+/** Mirrors `WorkflowJobInfo` in src-tauri/src/github/actions.rs. */
+export interface WorkflowJobInfo {
+  name: string;
+  status: string;
+  conclusion: string;
+  url: string;
+  failed_steps: string[];
+}
+
+/** Mirrors `WorkflowRunDiagnostics` in src-tauri/src/github/actions.rs. */
+export interface WorkflowRunDiagnostics {
+  run_id: number;
+  jobs: WorkflowJobInfo[];
+  jobs_truncated: boolean;
+  failed_job_count: number;
+  log_snippet: FramedCiLogSnippet | null;
+  jobs_error: string | null;
+  log_error: string | null;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 

@@ -46,8 +46,29 @@
     Search,
     X,
     ChevronDown,
+    CheckCircle2,
+    ListPlus,
+    Send,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
+  import { isTauri } from "../platform";
+  import { toastStore } from "../stores/toastStore";
+  import { sendToAgentFromPage } from "../terminal/sendFromPage";
+  import { composeMaviThread } from "../mavi/navigate";
+  import {
+    registerRepository,
+    subscribeWorkbenchChanges,
+    type TaskCard,
+  } from "../workbench/client";
+  import { listAllRepositoryTasks } from "../workbench/issueTask";
+  import {
+    createTaskFromPr,
+    createTaskFromRun,
+    findTaskForPr,
+    findTaskForRun,
+    formatPrPromptForAgent,
+    formatRunPromptForAgent,
+  } from "../workbench/githubTask";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
@@ -61,7 +82,9 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { harnessStore, verdictLabel, type Guarded } from "../stores/harnessStore";
   import type {
+    PullRequestInfo,
     WorkflowInfo,
+    WorkflowRunDiagnostics,
     WorkflowRunInfo,
     CiLocalReport,
   } from "../github/types";
@@ -192,8 +215,166 @@
   /** Selector of the one trigger in flight; non-null disables every action. */
   let triggering = $state(false);
 
-  // --- Run actions (re-run / cancel) ---
+  // --- Run actions (re-run / cancel / diagnostics) ---
   let busyRunAction = $state<string | null>(null);
+  let expandedRunId = $state<number | null>(null);
+  let runDiagnosticsById = $state<Record<number, WorkflowRunDiagnostics>>({});
+  let runDiagnosticsLoading = $state<Record<number, boolean>>({});
+  let runDiagnosticsError = $state<Record<number, string | null>>({});
+
+  // --- Unified workbench tasks for PR & failed CI deduplication ---
+  let repoTasks = $state<TaskCard[] | null>(null);
+  let repoTasksGen = 0;
+  let creatingPrTask = $state<number | null>(null);
+  let creatingRunTask = $state<number | null>(null);
+
+  function openTasksView() {
+    repoStore.setViewSection("work", "tasks");
+  }
+
+  function recordCreatedTask(saved: TaskCard) {
+    repoTasks = [saved, ...(repoTasks ?? []).filter((t) => t.id !== saved.id)];
+  }
+
+  async function loadRepoTasks(repoPath: string = $repoStore.currentPath ?? "") {
+    if (!repoPath) {
+      repoTasks = null;
+      return;
+    }
+    const gen = ++repoTasksGen;
+    try {
+      const registered = await registerRepository(repoPath);
+      if ($repoStore.currentPath !== repoPath || !registered?.id || gen !== repoTasksGen) return;
+      const tasks = await listAllRepositoryTasks(registered.id);
+      if ($repoStore.currentPath === repoPath && gen === repoTasksGen) {
+        repoTasks = tasks;
+      }
+    } catch {
+      if ($repoStore.currentPath === repoPath && gen === repoTasksGen) {
+        repoTasks = null;
+      }
+    }
+  }
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    untrack(() => {
+      repoTasks = null;
+      expandedRunId = null;
+      runDiagnosticsById = {};
+      runDiagnosticsLoading = {};
+      runDiagnosticsError = {};
+      if (repo) void loadRepoTasks(repo);
+    });
+  });
+
+  $effect(() => {
+    if (!isTauri()) return;
+    const unsub = subscribeWorkbenchChanges({
+      changed: () => {
+        const repo = $repoStore.currentPath;
+        if (repo) void loadRepoTasks(repo);
+      },
+      unavailable: () => {},
+    });
+    return () => {
+      void Promise.resolve(unsub).then((fn) => fn?.());
+    };
+  });
+
+  async function addPrToTasks(pr: PullRequestInfo) {
+    const repo = $repoStore.currentPath;
+    if (!repo || repoTasks === null || creatingPrTask !== null) return;
+    creatingPrTask = pr.number;
+    actionError = null;
+    try {
+      const { task, existed } = await createTaskFromPr(pr, repo, repoTasks);
+      recordCreatedTask(task);
+      toastStore.success(existed ? `PR #${pr.number} is already in tasks.` : `Created task for PR #${pr.number}.`);
+    } catch (error) {
+      actionError = failure("create", `task for PR #${pr.number}`, error);
+    } finally {
+      creatingPrTask = null;
+    }
+  }
+
+  async function sendPrRowToAgent(pr: PullRequestInfo) {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const prompt = formatPrPromptForAgent(pr);
+    const ok = await sendToAgentFromPage(prompt, repo);
+    if (ok) toastStore.success(`Sent PR #${pr.number} to agent.`);
+  }
+
+  async function loadRunDiagnostics(runId: number, force = false) {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    if (!force && runDiagnosticsById[runId]) return;
+    runDiagnosticsLoading = { ...runDiagnosticsLoading, [runId]: true };
+    runDiagnosticsError = { ...runDiagnosticsError, [runId]: null };
+    try {
+      const diag = await invoke<WorkflowRunDiagnostics>("cmd_github_run_diagnostics", {
+        repoPath: repo,
+        runId,
+      });
+      if ($repoStore.currentPath === repo) {
+        runDiagnosticsById = { ...runDiagnosticsById, [runId]: diag };
+      }
+    } catch (error) {
+      if ($repoStore.currentPath === repo) {
+        runDiagnosticsError = {
+          ...runDiagnosticsError,
+          [runId]: failure("load", `diagnostics for run #${runId}`, error),
+        };
+      }
+    } finally {
+      if ($repoStore.currentPath === repo) {
+        runDiagnosticsLoading = { ...runDiagnosticsLoading, [runId]: false };
+      }
+    }
+  }
+
+  function toggleRunDiagnostics(run: WorkflowRunInfo) {
+    if (expandedRunId === run.id) {
+      expandedRunId = null;
+      return;
+    }
+    expandedRunId = run.id;
+    void loadRunDiagnostics(run.id);
+  }
+
+  async function addRunToTasks(run: WorkflowRunInfo) {
+    const repo = $repoStore.currentPath;
+    if (!repo || repoTasks === null || creatingRunTask !== null) return;
+    creatingRunTask = run.id;
+    actionError = null;
+    try {
+      const diag = runDiagnosticsById[run.id] ?? null;
+      const { task, existed } = await createTaskFromRun(run, repo, repoTasks, diag);
+      recordCreatedTask(task);
+      toastStore.success(
+        existed ? `CI run #${run.id} is already in tasks.` : `Created fix task for CI run #${run.id}.`,
+      );
+    } catch (error) {
+      actionError = failure("create", `task for run #${run.id}`, error);
+    } finally {
+      creatingRunTask = null;
+    }
+  }
+
+  async function dispatchRunToAgent(run: WorkflowRunInfo, target: "terminal" | "mavi") {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const diag = runDiagnosticsById[run.id] ?? null;
+    const prompt = formatRunPromptForAgent(run, diag);
+    if (target === "mavi") {
+      composeMaviThread(prompt);
+      toastStore.success(`Opened Mavi composer for CI run #${run.id}.`);
+      return;
+    }
+    const ok = await sendToAgentFromPage(prompt, repo);
+    if (ok) toastStore.success(`Sent CI run #${run.id} diagnostics to agent.`);
+  }
 
   // --- CI:local ---
   let ciRunning = $state(false);
@@ -1277,6 +1458,7 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
+                  {@const prTask = findTaskForPr(repoTasks, pr.number)}
                   <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
@@ -1304,6 +1486,46 @@
                       </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
+                      {#if prTask}
+                        <button
+                          type="button"
+                          class="gp-chip cursor-pointer gap-1"
+                          data-tone="accent"
+                          data-testid="pr-row-in-tasks"
+                          onclick={openTasksView}
+                          title={`PR #${pr.number} is in tasks. Open the Tasks board.`}
+                        >
+                          <CheckCircle2 size={11} class="text-ok" />
+                          <span>In tasks</span>
+                        </button>
+                      {:else}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          data-testid="pr-row-add-task"
+                          disabled={repoTasks === null || creatingPrTask !== null}
+                          onclick={() => void addPrToTasks(pr)}
+                          title={`Create a workbench task from PR #${pr.number}`}
+                        >
+                          {#if creatingPrTask === pr.number}
+                            <LoaderCircle size={11} class="animate-spin text-accent" />
+                            <span>Adding…</span>
+                          {:else}
+                            <ListPlus size={11} class="text-accent" />
+                            <span>Add to tasks</span>
+                          {/if}
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        onclick={() => void sendPrRowToAgent(pr)}
+                        class="gp-icon-btn hover:text-accent"
+                        title={`Send PR #${pr.number} to agent`}
+                        aria-label={`Send PR #${pr.number} to agent`}
+                      >
+                        <Send size={13} />
+                      </button>
                       <button
                         type="button"
                         onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
@@ -1351,10 +1573,13 @@
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
                       locked={prActionsLocked}
+                      {repoTasks}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
                       onWorktreeOpened={(message) => openedInWorktree(message)}
                       onBusyChange={(busy) => (detailBusy = busy)}
+                      onTaskCreated={recordCreatedTask}
+                      onOpenTasks={openTasksView}
                     />
                   {/if}
                   </div>
@@ -1616,57 +1841,224 @@
           {:else}
             <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
               {#each previewedRuns as run (run.id)}
-                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
-                      <Play size={14} class="text-accent shrink-0" />
-                      <span class="truncate">{run.title || run.name}</span>
+                {@const isFailedRun = run.outcome === "failed"}
+                {@const runTask = isFailedRun ? findTaskForRun(repoTasks, run.id) : undefined}
+                {@const runDiag = runDiagnosticsById[run.id]}
+                {@const runDiagLoading = runDiagnosticsLoading[run.id] ?? false}
+                {@const runDiagError = runDiagnosticsError[run.id] ?? null}
+                <div
+                  class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card transition-colors hover:border-accent/35"
+                  data-workflow-run={run.id}
+                >
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
+                        <Play size={14} class="text-accent shrink-0" />
+                        <span class="truncate">{run.title || run.name}</span>
+                      </div>
+                      <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono">
+                        {run.name}
+                        {#if run.head_branch}
+                          · {run.head_branch}
+                        {/if}
+                        {#if relativeAge(run.created_at, clockTick)}
+                          · {relativeAge(run.created_at, clockTick)}
+                        {/if}
+                        <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
+                      </div>
                     </div>
-                    <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono">
-                      {run.name}
-                      {#if run.head_branch}
-                        · {run.head_branch}
+                    <div class="flex items-center gap-1 shrink-0">
+                      {#if isFailedRun}
+                        {#if runTask}
+                          <button
+                            type="button"
+                            class="gp-chip cursor-pointer gap-1"
+                            data-tone="accent"
+                            data-testid="run-row-in-tasks"
+                            onclick={openTasksView}
+                            title={`CI run #${run.id} is in tasks. Open the Tasks board.`}
+                          >
+                            <CheckCircle2 size={11} class="text-ok" />
+                            <span>In tasks</span>
+                          </button>
+                        {:else}
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            data-testid="run-row-add-task"
+                            disabled={repoTasks === null || creatingRunTask !== null}
+                            onclick={() => void addRunToTasks(run)}
+                            title={`Create a fix task from failed CI run #${run.id}`}
+                          >
+                            {#if creatingRunTask === run.id}
+                              <LoaderCircle size={11} class="animate-spin text-accent" />
+                              <span>Adding…</span>
+                            {:else}
+                              <ListPlus size={11} class="text-accent" />
+                              <span>Add to tasks</span>
+                            {/if}
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          onclick={() => toggleRunDiagnostics(run)}
+                          class="gp-icon-btn hover:text-accent"
+                          aria-expanded={expandedRunId === run.id}
+                          data-testid="run-expand-diagnostics"
+                          title={expandedRunId === run.id ? "Hide failure logs" : "Inspect failing jobs and logs"}
+                          aria-label={`${expandedRunId === run.id ? "Hide" : "Inspect"} failure diagnostics for run ${run.title || run.name}`}
+                        >
+                          {#if expandedRunId === run.id}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
+                        </button>
                       {/if}
-                      {#if relativeAge(run.created_at, clockTick)}
-                        · {relativeAge(run.created_at, clockTick)}
+                      {#if canCancelRun(run)}
+                        <button
+                          type="button"
+                          onclick={() => void cancelRun(run)}
+                          disabled={busyRunAction !== null || triggering}
+                          class="gp-icon-btn" data-tone="danger"
+                          title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
+                          aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
+                        >
+                          <Square size={13} />
+                        </button>
+                      {:else if canRerunRun(run)}
+                        <button
+                          type="button"
+                          onclick={() => void rerunRun(run)}
+                          disabled={busyRunAction !== null || triggering}
+                          class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
+                          aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
+                        >
+                          <RotateCcw size={13} />
+                        </button>
                       {/if}
-                      <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
+                      <button
+                        type="button"
+                        onclick={() => openExternal(run.url)}
+                        class="gp-icon-btn"
+                        title="Open workflow run"
+                        aria-label={`Open workflow run ${run.title || run.name}`}
+                      >
+                        <ExternalLink size={14} />
+                      </button>
                     </div>
                   </div>
-                  <div class="flex items-center gap-1 shrink-0">
-                    {#if canCancelRun(run)}
-                      <button
-                        type="button"
-                        onclick={() => void cancelRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn" data-tone="danger"
-                        title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
-                        aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
-                      >
-                        <Square size={13} />
-                      </button>
-                    {:else if canRerunRun(run)}
-                      <button
-                        type="button"
-                        onclick={() => void rerunRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
-                        aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
-                      >
-                        <RotateCcw size={13} />
-                      </button>
-                    {/if}
-                    <button
-                      type="button"
-                      onclick={() => openExternal(run.url)}
-                      class="gp-icon-btn"
-                      title="Open workflow run"
-                      aria-label={`Open workflow run ${run.title || run.name}`}
+                  {#if isFailedRun && expandedRunId === run.id}
+                    <div
+                      class="mt-2.5 rounded-xl border border-danger/35 bg-background/70 p-2.5 text-micro space-y-2"
+                      data-testid="run-diagnostics-panel"
                     >
-                      <ExternalLink size={14} />
-                    </button>
-                  </div>
+                      {#if runDiagLoading && !runDiag}
+                        <Skeleton variant="text" count={3} />
+                      {:else if runDiagError}
+                        <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+                          <span class="min-w-0 flex-1">{runDiagError}</span>
+                          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadRunDiagnostics(run.id, true)}>
+                            Try again
+                          </button>
+                        </div>
+                      {:else if runDiag}
+                        {#if runDiag.jobs_error}
+                          <div class="gp-notice" data-tone="unknown" role="status">
+                            Jobs unavailable: {runDiag.jobs_error}
+                          </div>
+                        {:else if runDiag.jobs.length > 0}
+                          <div class="space-y-1" data-testid="run-diagnostics-jobs">
+                            <div class="font-mono text-textMuted">
+                              Jobs ({runDiag.failed_job_count} failed / {runDiag.jobs.length}{runDiag.jobs_truncated ? "+" : ""})
+                            </div>
+                            <div class="flex flex-wrap gap-1.5">
+                              {#each runDiag.jobs as job (job.name + ":" + job.url)}
+                                {@const jobFailed = ["failure", "timed_out", "startup_failure", "action_required"].includes((job.conclusion || "").toLowerCase())}
+                                <span class="gp-chip" data-tone={jobFailed ? "danger" : job.conclusion === "success" ? "ok" : "neutral"}>
+                                  <span>{job.name}</span>
+                                  <span class="opacity-75">· {(job.conclusion || job.status || "unknown").toLowerCase()}</span>
+                                  {#if job.failed_steps.length > 0}
+                                    <span class="opacity-90">({job.failed_steps.join(", ")})</span>
+                                  {/if}
+                                </span>
+                              {/each}
+                            </div>
+                          </div>
+                        {/if}
+
+                        {#if runDiag.log_error}
+                          <div class="gp-notice" data-tone="unknown" role="status">
+                            Failed logs unavailable: {runDiag.log_error}
+                          </div>
+                        {:else if runDiag.log_snippet}
+                          <div class="space-y-1">
+                            <div class="flex flex-wrap items-center gap-1.5 font-mono text-textMuted">
+                              <span>Failing log snippet ({runDiag.log_snippet.kept_lines} lines)</span>
+                              {#if runDiag.log_snippet.redacted_secrets > 0}
+                                <span class="gp-chip" data-tone="warn" data-testid="run-log-redacted-badge">
+                                  {runDiag.log_snippet.redacted_secrets} secret{runDiag.log_snippet.redacted_secrets === 1 ? "" : "s"} redacted
+                                </span>
+                              {/if}
+                              {#if runDiag.log_snippet.truncated}
+                                <span class="gp-chip" data-tone="neutral">truncated</span>
+                              {/if}
+                            </div>
+                            <pre
+                              class="max-h-56 overflow-auto rounded border border-border bg-surface p-2 font-mono text-micro text-textPrimary whitespace-pre"
+                              data-testid="run-diagnostics-log"
+                            >{runDiag.log_snippet.framed_text}</pre>
+                          </div>
+                        {:else}
+                          <div class="text-textMuted italic">No failed log lines returned for this run.</div>
+                        {/if}
+
+                        <div class="flex flex-wrap items-center gap-1.5 pt-1">
+                          {#if runTask}
+                            <button
+                              type="button"
+                              class="gp-chip cursor-pointer gap-1"
+                              data-tone="accent"
+                              onclick={openTasksView}
+                            >
+                              <CheckCircle2 size={11} class="text-ok" />
+                              <span>In tasks</span>
+                            </button>
+                          {:else}
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-size="sm"
+                              data-testid="run-diag-add-task"
+                              disabled={repoTasks === null || creatingRunTask !== null}
+                              onclick={() => void addRunToTasks(run)}
+                            >
+                              <ListPlus size={11} class="text-accent" />
+                              <span>{creatingRunTask === run.id ? "Adding…" : "Add to tasks"}</span>
+                            </button>
+                          {/if}
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-variant="primary"
+                            data-size="sm"
+                            data-testid="run-diag-send-agent"
+                            onclick={() => void dispatchRunToAgent(run, "terminal")}
+                          >
+                            <Send size={11} />
+                            <span>Send to agent</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            data-testid="run-diag-send-mavi"
+                            onclick={() => void dispatchRunToAgent(run, "mavi")}
+                          >
+                            <span>Send to Mavi</span>
+                          </button>
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
                 </div>
               {/each}
             </div>

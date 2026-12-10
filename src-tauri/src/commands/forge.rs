@@ -198,6 +198,16 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Line-anchored PR review threads, top-level comments, reviews, and per-check
+/// `statusCheckRollup` nodes via read-only GraphQL.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_feedback(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestFeedback, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_feedback(&repo_path, number)).await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.
@@ -294,6 +304,16 @@ pub async fn cmd_github_cancel_run(
         Ok(Guarded { policy, output })
     })
     .await
+}
+
+/// Fetches per-job status and redacted failing logs for a workflow run
+/// (`gh run view <id> --json jobs` + `--log-failed`). Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_run_diagnostics(
+    repo_path: String,
+    run_id: u64,
+) -> Result<crate::github::actions::WorkflowRunDiagnostics, IpcError> {
+    off_thread(move || crate::github::actions::fetch_run_diagnostics(&repo_path, run_id)).await
 }
 
 /// What the working tree says about this repository's Firebase setup.

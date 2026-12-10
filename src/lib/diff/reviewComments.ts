@@ -12,6 +12,19 @@ import { safeText } from "../terminal/agentPromptText";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 
 export type ReviewCommentSide = "old" | "new" | "ctx";
+export type ReviewCommentSource = "local" | "remote";
+
+/** Explicit delimiters framing untrusted remote comments, diff hunks, and CI logs. */
+export const UNTRUSTED_CI_LOG_BEGIN = "<<<UNTRUSTED_CI_LOG_BEGIN>>>";
+export const UNTRUSTED_CI_LOG_END = "<<<UNTRUSTED_CI_LOG_END>>>";
+
+export interface ReviewThreadReply {
+  readonly id: string;
+  readonly author: string;
+  readonly body: string;
+  readonly createdAt: string;
+  readonly url: string;
+}
 
 export interface ReviewComment {
   readonly id: string;
@@ -23,6 +36,23 @@ export interface ReviewComment {
   readonly snippet: string;
   readonly note: string;
   readonly createdAt: number;
+  /** `"local"` (default) for in-memory notes, `"remote"` for GitHub GraphQL review threads. */
+  readonly source?: ReviewCommentSource;
+  readonly threadId?: string;
+  readonly author?: string;
+  readonly isResolved?: boolean;
+  readonly isOutdated?: boolean;
+  readonly url?: string;
+  readonly diffHunk?: string;
+  readonly threadComments?: readonly ReviewThreadReply[];
+}
+
+/** Neutralizes spoofed untrusted-block delimiters and wraps text in explicit boundaries. */
+export function frameUntrustedBlock(raw: string): string {
+  const cleaned = safeText(raw)
+    .replaceAll(UNTRUSTED_CI_LOG_BEGIN, "[UNTRUSTED_DELIMITER_STRIPPED]")
+    .replaceAll(UNTRUSTED_CI_LOG_END, "[UNTRUSTED_DELIMITER_STRIPPED]");
+  return `${UNTRUSTED_CI_LOG_BEGIN}\n${cleaned}\n${UNTRUSTED_CI_LOG_END}`;
 }
 
 export interface AddReviewCommentInput {
@@ -137,12 +167,35 @@ export function formatReviewCommentsForAgent(
 
   const blocks = comments.map((comment, idx) => {
     const anchor = formatLineAnchor(comment);
-    const lines = [`${idx + 1}. ${anchor}`];
-    if (comment.snippet) {
-      const snippetLines = comment.snippet.split(/\r?\n/).slice(0, 12).map((l) => safeText(l));
-      lines.push("```diff", ...snippetLines, "```");
+    const metaTags: string[] = [];
+    if (comment.source === "remote") {
+      metaTags.push(comment.author ? `remote @${safeText(comment.author)}` : "remote");
     }
-    lines.push(`Note: ${safeText(comment.note)}`);
+    if (comment.isResolved) metaTags.push("resolved");
+    if (comment.isOutdated) metaTags.push("outdated");
+    const tagSuffix = metaTags.length > 0 ? ` [${metaTags.join(", ")}]` : "";
+    const lines = [`${idx + 1}. ${anchor}${tagSuffix}`];
+    if (comment.source === "remote") {
+      const remoteParts: string[] = [];
+      if (comment.snippet) {
+        const snippetLines = comment.snippet.split(/\r?\n/).slice(0, 12);
+        remoteParts.push("```diff", ...snippetLines, "```");
+      }
+      if (comment.threadComments && comment.threadComments.length > 1) {
+        for (const reply of comment.threadComments) {
+          remoteParts.push(`@${reply.author || "reviewer"}: ${reply.body}`);
+        }
+      } else {
+        remoteParts.push(`Note: ${comment.note}`);
+      }
+      lines.push(frameUntrustedBlock(remoteParts.join("\n")));
+    } else {
+      if (comment.snippet) {
+        const snippetLines = comment.snippet.split(/\r?\n/).slice(0, 12).map((l) => safeText(l));
+        lines.push("```diff", ...snippetLines, "```");
+      }
+      lines.push(`Note: ${safeText(comment.note)}`);
+    }
     return lines.join("\n");
   });
 

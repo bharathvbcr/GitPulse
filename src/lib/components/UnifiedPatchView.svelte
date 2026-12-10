@@ -1,7 +1,9 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import Checkbox from "./Checkbox.svelte";
+  import { splitUnifiedPatch, type UnifiedDiffLine, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import { partitionCommentsForDiff } from "../workbench/githubTask";
 
   interface Props {
     patch: string;
@@ -11,6 +13,8 @@
     emptyMessage?: string;
     defaultExpandLimit?: number;
     comments?: readonly ReviewComment[];
+    selectedCommentIds?: ReadonlySet<string>;
+    onToggleSelectComment?: (id: string) => void;
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
   }
@@ -23,6 +27,8 @@
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
     comments = [],
+    selectedCommentIds,
+    onToggleSelectComment,
     onAddComment,
     onRemoveComment,
   }: Props = $props();
@@ -50,17 +56,39 @@
     draftNote = "";
   }
 
-  function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
-    return comments.filter(
-      (c) => c.filePath === filePath && c.side === side && lineNumber >= c.startLine && lineNumber <= c.endLine,
-    );
+  const files = $derived(splitUnifiedPatch(patch));
+  const partitionedComments = $derived(partitionCommentsForDiff(comments, files));
+  const anchoredComments = $derived(partitionedComments.anchored);
+  const unanchoredComments = $derived(partitionedComments.unanchored);
+
+  function commentsForLine(filePath: string, line: UnifiedDiffLine): ReviewComment[] {
+    if (line.kind === "meta") return [];
+    return anchoredComments.filter((c) => {
+      if (c.filePath !== filePath) return false;
+      if (line.kind === "del") {
+        const n = line.oldLine ?? 0;
+        return n > 0 && c.side === "old" && n >= c.startLine && n <= c.endLine;
+      }
+      if (line.kind === "add") {
+        const n = line.newLine ?? 0;
+        return n > 0 && c.side === "new" && n >= c.startLine && n <= c.endLine;
+      }
+      const newNum = line.newLine ?? 0;
+      const oldNum = line.oldLine ?? 0;
+      if (c.side === "ctx") {
+        const n = newNum || oldNum;
+        return n > 0 && n >= c.startLine && n <= c.endLine;
+      }
+      if (c.side === "new") return newNum > 0 && newNum >= c.startLine && newNum <= c.endLine;
+      if (c.side === "old") return oldNum > 0 && oldNum >= c.startLine && oldNum <= c.endLine;
+      return false;
+    });
   }
 
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
   }
 
-  const files = $derived(splitUnifiedPatch(patch));
   let fileFilter = $state("");
   const indexedFiles = $derived.by(() => {
     const query = fileFilter.trim().toLowerCase();
@@ -266,7 +294,7 @@
                       {@const side = line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx"}
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
-                      {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineComments = commentsForLine(file.path, line)}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -303,12 +331,34 @@
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
                       {#each lineComments as c (c.id)}
-                        <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
+                        <div
+                          class="mx-4 my-1 flex items-start justify-between gap-2 rounded border {c.isResolved ? 'border-border bg-surface/80 opacity-80' : 'border-accent/35 bg-accent/10'} px-2.5 py-1.5 font-sans text-micro text-textPrimary"
+                          data-testid="unified-inline-comment"
+                          data-source={c.source ?? "local"}
+                        >
+                          {#if onToggleSelectComment}
+                            <Checkbox
+                              ariaLabel={`Select review comment at ${c.filePath}:${c.startLine}`}
+                              checked={!selectedCommentIds || selectedCommentIds.has(c.id)}
+                              onchange={() => onToggleSelectComment?.(c.id)}
+                            />
+                          {/if}
                           <div class="min-w-0 flex-1">
-                            <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                              {#if c.source === "remote"}
+                                <span class="font-mono text-textMuted">@{c.author || "reviewer"}</span>
+                                {#if c.isResolved}
+                                  <span class="gp-chip" data-tone="ok" data-testid="comment-resolved-badge">resolved</span>
+                                {/if}
+                                {#if c.isOutdated}
+                                  <span class="gp-chip" data-tone="warn" data-testid="comment-outdated-badge">outdated</span>
+                                {/if}
+                              {/if}
+                            </div>
                             <p class="mt-0.5 whitespace-pre-wrap break-words">{c.note}</p>
                           </div>
-                          {#if onRemoveComment}
+                          {#if onRemoveComment && c.source !== "remote"}
                             <button
                               type="button"
                               class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
@@ -370,6 +420,46 @@
               </div>
             {/if}
           {/if}
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  {#if unanchoredComments.length > 0}
+    <div class="rounded border border-warn/35 bg-surface p-2.5 space-y-2" data-testid="unified-outdated-threads">
+      <div class="flex items-center justify-between gap-2 text-micro font-mono text-textMuted">
+        <span>Outdated or unanchored review threads ({unanchoredComments.length})</span>
+      </div>
+      {#each unanchoredComments as c (c.id)}
+        <div
+          class="rounded border {c.isResolved ? 'border-border bg-background/60 opacity-80' : 'border-warn/35 bg-warn/10'} px-2.5 py-2 font-sans text-micro text-textPrimary space-y-1"
+          data-testid="unified-outdated-comment"
+        >
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#if onToggleSelectComment}
+              <Checkbox
+                ariaLabel={`Select outdated thread at ${c.filePath}`}
+                checked={!selectedCommentIds || selectedCommentIds.has(c.id)}
+                onchange={() => onToggleSelectComment?.(c.id)}
+              />
+            {/if}
+            <span class="font-mono text-accent">
+              {c.filePath}{c.startLine > 0 ? `:${c.startLine}${c.endLine > c.startLine ? `-${c.endLine}` : ""}` : ""}
+            </span>
+            {#if c.author}
+              <span class="font-mono text-textMuted">@{c.author}</span>
+            {/if}
+            {#if c.isOutdated}
+              <span class="gp-chip" data-tone="warn" data-testid="comment-outdated-badge">outdated</span>
+            {/if}
+            {#if c.isResolved}
+              <span class="gp-chip" data-tone="ok" data-testid="comment-resolved-badge">resolved</span>
+            {/if}
+          </div>
+          {#if c.diffHunk}
+            <pre class="overflow-x-auto rounded bg-background/80 p-1.5 font-mono text-micro text-textMuted whitespace-pre">{c.diffHunk}</pre>
+          {/if}
+          <p class="whitespace-pre-wrap break-words">{c.note}</p>
         </div>
       {/each}
     </div>

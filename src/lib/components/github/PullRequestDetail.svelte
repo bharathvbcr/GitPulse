@@ -22,7 +22,14 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PrStatusCheck,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestFeedback,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -30,12 +37,20 @@
     reviewCommentsStore,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
+  import {
+    createTaskFromPr,
+    findTaskForPr,
+    remoteThreadsToReviewComments,
+  } from "../../workbench/githubTask";
+  import type { TaskCard } from "../../workbench/client";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
+  import { SvelteSet } from "svelte/reactivity";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
+  import { openExternal as openExternalUrl } from "../../desktop/openExternal";
 
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
@@ -45,16 +60,21 @@
     number,
     slug,
     locked = false,
+    repoTasks = null,
     onChanged,
     onCheckedOut,
     onWorktreeOpened,
     onBusyChange,
+    onTaskCreated,
+    onOpenTasks,
   }: {
     repoPath: string;
     number: number;
     slug: string;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
+    /** Existing workbench tasks for deduplication; `null` while unread. */
+    repoTasks?: readonly TaskCard[] | null;
     /**
      * Called after an action succeeded, so the list can reload, with what the
      * action reported. The confirmation is the caller's to show: a merged pull
@@ -68,16 +88,24 @@
     onWorktreeOpened?: (message: string) => void;
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
+    /** Called when a workbench task is created from this PR. */
+    onTaskCreated?: (task: TaskCard) => void;
+    /** Navigates to the workbench Tasks board. */
+    onOpenTasks?: () => void;
   } = $props();
 
   let detail = $state<PullRequestDetail | null>(null);
+  let feedback = $state<PullRequestFeedback | null>(null);
+  let feedbackError = $state<string | null>(null);
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
   let busy = $state(false);
+  let addingTask = $state(false);
   let reviewBody = $state("");
   let mergeMethod = $state<PrMergeMethod>("squash");
   let deleteBranch = $state(false);
   let inflight: AsyncGuard | null = null;
+  let feedbackInflight: AsyncGuard | null = null;
 
   /** "Couldn't <verb> <object>. <Reason>" for an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
@@ -90,11 +118,25 @@
     return () => onBusyChange?.(false);
   });
 
+  async function loadFeedback() {
+    feedbackInflight?.cancel();
+    const guard = createAsyncGuard();
+    feedbackInflight = guard;
+    feedbackError = null;
+    try {
+      const next = await invoke<PullRequestFeedback>("cmd_github_pr_feedback", { repoPath, number });
+      if (guard.isLive()) feedback = next;
+    } catch (error) {
+      if (guard.isLive()) feedbackError = failure("load", `#${number} review threads and checks`, error);
+    }
+  }
+
   async function load() {
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
     loadError = null;
+    void loadFeedback();
     try {
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) detail = next;
@@ -106,7 +148,10 @@
   $effect(() => {
     void number;
     void load();
-    return () => inflight?.cancel();
+    return () => {
+      inflight?.cancel();
+      feedbackInflight?.cancel();
+    };
   });
 
   const open = $derived(detail?.state === "OPEN");
@@ -180,7 +225,45 @@
   let sendingComments = $state(false);
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
-  const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const localComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  let unresolvedOnly = $state(true);
+  const deselectedCommentIds = new SvelteSet<string>();
+
+  const remoteComments = $derived(
+    remoteThreadsToReviewComments(feedback?.review_threads ?? [], reviewScopeKey, { unresolvedOnly }),
+  );
+  const totalRemoteThreads = $derived(feedback?.review_threads.length ?? 0);
+  const unresolvedRemoteCount = $derived(
+    (feedback?.review_threads ?? []).filter((t) => !t.is_resolved).length,
+  );
+  const mergedComments = $derived([...remoteComments, ...localComments]);
+  const selectedCommentIds = $derived(
+    new Set(mergedComments.filter((c) => !deselectedCommentIds.has(c.id)).map((c) => c.id)),
+  );
+  const selectedComments = $derived(
+    mergedComments.filter((c) => selectedCommentIds.has(c.id)),
+  );
+  const linkedPrTask = $derived(findTaskForPr(repoTasks ?? null, number));
+
+  function toggleSelectComment(id: string) {
+    if (deselectedCommentIds.has(id)) deselectedCommentIds.delete(id);
+    else deselectedCommentIds.add(id);
+  }
+
+  function setAllCommentsSelected(selected: boolean) {
+    deselectedCommentIds.clear();
+    if (!selected) {
+      for (const c of mergedComments) deselectedCommentIds.add(c.id);
+    }
+  }
+
+  function checkTone(check: PrStatusCheck): "ok" | "danger" | "warn" | "neutral" {
+    const state = (check.conclusion || check.status || "").toUpperCase();
+    if (["FAILURE", "TIMED_OUT", "ERROR", "STARTUP_FAILURE", "ACTION_REQUIRED"].includes(state)) return "danger";
+    if (["SUCCESS", "NEUTRAL", "SKIPPED"].includes(state)) return "ok";
+    if (["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED", "WAITING"].includes(state)) return "warn";
+    return "neutral";
+  }
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -191,11 +274,11 @@
   }
 
   async function sendPrCommentsToAgent(target: "terminal" | "mavi") {
-    if (prComments.length === 0 || sendingComments) return;
+    if (selectedComments.length === 0 || sendingComments) return;
     sendingComments = true;
     try {
       const res = await dispatchReviewCommentsToAgent(
-        prComments,
+        selectedComments,
         { target, checkout: repoPath, prNumber: number },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
@@ -205,12 +288,31 @@
       if (res.sent) {
         toastStore.success(
           target === "mavi"
-            ? `Opened Mavi composer with ${prComments.length} review comment${prComments.length === 1 ? "" : "s"}.`
-            : `Sent ${prComments.length} review comment${prComments.length === 1 ? "" : "s"} to agent.`,
+            ? `Opened Mavi composer with ${selectedComments.length} review comment${selectedComments.length === 1 ? "" : "s"}.`
+            : `Sent ${selectedComments.length} review comment${selectedComments.length === 1 ? "" : "s"} to agent.`,
         );
       }
     } finally {
       sendingComments = false;
+    }
+  }
+
+  async function addSelectedToTasks() {
+    if (!detail || addingTask || repoTasks === null) return;
+    addingTask = true;
+    actionError = null;
+    try {
+      const { task, existed } = await createTaskFromPr(detail, repoPath, repoTasks, selectedComments);
+      onTaskCreated?.(task);
+      toastStore.success(
+        existed
+          ? `PR #${number} is already tracked on the Tasks board.`
+          : `Created task for PR #${number} (${selectedComments.length} review comment${selectedComments.length === 1 ? "" : "s"}).`,
+      );
+    } catch (error) {
+      actionError = failure("create", `task for PR #${number}`, error);
+    } finally {
+      addingTask = false;
     }
   }
 
@@ -318,6 +420,17 @@
       </button>
     </div>
     {#if activeTab === "files"}
+      {#if feedback?.partial_data_notice}
+        <div class="gp-notice" data-tone="unknown" role="status" data-testid="pr-feedback-partial-notice">
+          <span class="min-w-0 flex-1">{feedback.partial_data_notice}</span>
+        </div>
+      {/if}
+      {#if feedbackError}
+        <div class="gp-notice flex items-center justify-between gap-2" data-tone="unknown" role="status">
+          <span class="min-w-0 flex-1">{feedbackError}</span>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadFeedback()}>Try again</button>
+        </div>
+      {/if}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -326,41 +439,87 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
-        {#if prComments.length > 0}
+        {#if totalRemoteThreads > 0 || localComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+              {selectedComments.length}/{mergedComments.length} selected
             </span>
+            {#if totalRemoteThreads > 0}
+              <label class="flex items-center gap-1 text-micro text-textMuted cursor-pointer" data-testid="pr-unresolved-filter">
+                <Checkbox
+                  ariaLabel="Show unresolved review threads only"
+                  checked={unresolvedOnly}
+                  onchange={(next) => (unresolvedOnly = next)}
+                />
+                <span>Unresolved only ({unresolvedRemoteCount}/{totalRemoteThreads})</span>
+              </label>
+            {/if}
+            {#if mergedComments.length > 1}
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                onclick={() => setAllCommentsSelected(selectedComments.length < mergedComments.length)}
+              >
+                {selectedComments.length < mergedComments.length ? "Select all" : "Deselect all"}
+              </button>
+            {/if}
             <button
               type="button"
               class="gp-btn"
               data-variant="primary"
               data-size="sm"
-              disabled={sendingComments}
+              disabled={sendingComments || selectedComments.length === 0}
               data-testid="pr-send-review-comments"
               onclick={() => void sendPrCommentsToAgent("terminal")}
             >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+              Send {selectedComments.length} review comment{selectedComments.length === 1 ? "" : "s"} to agent
             </button>
             <button
               type="button"
               class="gp-btn"
               data-size="sm"
-              disabled={sendingComments}
+              disabled={sendingComments || selectedComments.length === 0}
               data-testid="pr-send-review-comments-mavi"
               onclick={() => void sendPrCommentsToAgent("mavi")}
             >
               Send to Mavi
             </button>
-            <button
-              type="button"
-              class="gp-btn ml-auto"
-              data-variant="ghost"
-              data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-            >
-              Clear
-            </button>
+            {#if linkedPrTask}
+              <button
+                type="button"
+                class="gp-chip cursor-pointer"
+                data-tone="accent"
+                data-testid="pr-in-tasks-chip"
+                onclick={() => onOpenTasks?.()}
+                title={`PR #${number} is already in tasks`}
+              >
+                In tasks
+              </button>
+            {:else if repoTasks !== null}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={addingTask}
+                data-testid="pr-add-threads-to-tasks"
+                onclick={() => void addSelectedToTasks()}
+              >
+                {addingTask ? "Adding…" : "Add to tasks"}
+              </button>
+            {/if}
+            {#if localComments.length > 0}
+              <button
+                type="button"
+                class="gp-btn ml-auto"
+                data-variant="ghost"
+                data-size="sm"
+                onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+              >
+                Clear local
+              </button>
+            {/if}
           </div>
         {/if}
         <UnifiedPatchView
@@ -368,12 +527,63 @@
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}
           emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
+          comments={mergedComments}
+          {selectedCommentIds}
+          onToggleSelectComment={toggleSelectComment}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
         />
       {/if}
     {:else}
+      {#if feedback?.partial_data_notice}
+        <div class="gp-notice" data-tone="unknown" role="status" data-testid="pr-feedback-partial-notice">
+          <span class="min-w-0 flex-1">{feedback.partial_data_notice}</span>
+        </div>
+      {/if}
+      {#if feedbackError}
+        <div class="gp-notice flex items-center justify-between gap-2" data-tone="unknown" role="status">
+          <span class="min-w-0 flex-1">{feedbackError}</span>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadFeedback()}>Try again</button>
+        </div>
+      {/if}
+      {#if feedback && feedback.checks.length > 0}
+        <div class="rounded-lg border border-border bg-surface/60 p-2 space-y-1" data-testid="pr-checks-list">
+          <div class="text-micro font-mono text-textMuted">
+            Checks ({feedback.checks.length}{feedback.checks_truncated ? "+" : ""})
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            {#each feedback.checks as chk (chk.name + ":" + chk.details_url)}
+              {#if chk.details_url}
+                <button
+                  type="button"
+                  class="gp-chip cursor-pointer"
+                  data-tone={checkTone(chk)}
+                  onclick={() => void openExternalUrl(chk.details_url)}
+                  title={`${chk.name}${chk.app_name ? ` (${chk.app_name})` : ""}: ${(chk.conclusion || chk.status || "unknown").toLowerCase()}`}
+                >
+                  <span>{chk.name}</span>
+                  <span class="opacity-75">· {(chk.conclusion || chk.status || "unknown").toLowerCase()}</span>
+                </button>
+              {:else}
+                <span class="gp-chip" data-tone={checkTone(chk)}>
+                  <span>{chk.name}</span>
+                  <span class="opacity-75">· {(chk.conclusion || chk.status || "unknown").toLowerCase()}</span>
+                </span>
+              {/if}
+            {/each}
+          </div>
+        </div>
+      {/if}
+      {#if totalRemoteThreads > 0}
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface/60 px-2.5 py-1.5 text-micro">
+          <span class="text-textMuted">
+            Review threads: <strong class="text-textPrimary">{unresolvedRemoteCount} unresolved</strong> of {totalRemoteThreads}{feedback?.threads_truncated ? "+" : ""}
+          </span>
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => selectTab("files")}>
+            Inspect in Files
+          </button>
+        </div>
+      {/if}
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
       {#if detail.body_truncated}
