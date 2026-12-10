@@ -239,8 +239,8 @@
     aria-label={bar.summaryLabel}
     title={bar.summaryLabel}
     class={bar.items.length === 0 && bar.alertChip
-      ? `inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.2 font-medium transition-colors ${chipToneClass(bar.alertChip.tone)}`
-      : "inline-flex shrink-0 items-center gap-2 rounded px-1.5 py-0.5 text-micro transition-colors hover:bg-surfaceHover hover:text-textPrimary cursor-pointer"}
+      ? `inline-flex min-h-6 min-w-6 shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 font-medium transition-colors ${chipToneClass(bar.alertChip.tone)}`
+      : "inline-flex min-h-6 min-w-6 shrink-0 items-center gap-2 rounded px-1.5 text-micro transition-colors hover:bg-surfaceHover hover:text-textPrimary cursor-pointer"}
   >
     {#if bar.items.length === 0 && bar.alertChip}
       <Gauge size={11} class="shrink-0" aria-hidden="true" />

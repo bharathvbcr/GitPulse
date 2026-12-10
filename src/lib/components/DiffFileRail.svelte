@@ -50,6 +50,8 @@
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
   import { hostPlatform } from "../stores/platformStore";
+  import { densityStore } from "../stores/densityStore";
+  import { rowHeight } from "../ui/density";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
   import EmptyState from "./EmptyState.svelte";
@@ -109,7 +111,7 @@
   } = $props();
 
   /** Row height for the windowed file list; must match the row's own height. */
-  const ROW_HEIGHT = 22;
+  const ROW_HEIGHT = $derived(rowHeight("fileTree", $densityStore));
   /**
    * Below this the list fits on screen and windowing only costs a wrapper.
    * Above it, every row is a DOM node and a tab stop.
