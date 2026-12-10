@@ -1,6 +1,40 @@
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
+import type { CodeScanningAlertInfo, DependabotAlertInfo } from "../health/types";
 
 export type { ReleaseInfo };
+
+/**
+ * Shared pagination metadata mirroring `PageMeta` in `src-tauri/src/github/mod.rs`.
+ * `total_count` is `null` when a forge omits it (for example GitLab above 10,000 items).
+ */
+export interface PageMeta {
+  total_count: number | null;
+  has_next_page: boolean;
+  next_cursor: string | null;
+}
+
+/** Sections supported by `cmd_github_load_page`. */
+export type GitHubPageSection =
+  | "pull_requests"
+  | "issues"
+  | "workflows"
+  | "workflow_runs"
+  | "releases"
+  | "dependabot_alerts"
+  | "code_scanning_alerts";
+
+/** Wire shape of `cmd_github_load_page`. */
+export interface GitHubSectionPage {
+  section: GitHubPageSection;
+  pull_requests: PullRequestInfo[];
+  issues: IssueInfo[];
+  workflows: WorkflowInfo[];
+  workflow_runs: WorkflowRunInfo[];
+  releases: ReleaseInfo[];
+  dependabot_alerts: DependabotAlertInfo[];
+  code_scanning_alerts: CodeScanningAlertInfo[];
+  page: PageMeta;
+}
 
 /**
  * Wire types for GitHub payloads returned by the Tauri commands. These are
@@ -70,6 +104,7 @@ export interface GitHubRunsReport {
   repo: string;
   runs: WorkflowRunInfo[];
   truncated: boolean;
+  page?: PageMeta;
   error: string | null;
   /**
    * Runs that finished red (`outcome: "failed"`) since the previous look at
@@ -96,6 +131,7 @@ export interface WorkflowsReport {
   cli_present: boolean;
   workflows: WorkflowInfo[];
   truncated: boolean;
+  page?: PageMeta;
   error: string | null;
 }
 
@@ -169,12 +205,14 @@ export interface GitHubContextBase {
   workflow_runs: WorkflowRunInfo[];
   releases: ReleaseInfo[];
   releases_truncated?: boolean;
+  releases_page?: PageMeta;
   releases_error?: string | null;
   error?: string | null;
   /** Set when the workflow-run listing could not run or be parsed. */
   runs_error?: string | null;
   /** True when more workflow runs exist than the display cap kept. */
   runs_truncated?: boolean;
+  runs_page?: PageMeta;
   /**
    * Section-level degradations that did not fail the whole context (e.g. a
    * PR-listing parse failure). Empty while everything fetched cleanly.
@@ -256,10 +294,12 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  prs_page?: PageMeta;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
+  issues_page?: PageMeta;
   issues_error?: string | null;
 }

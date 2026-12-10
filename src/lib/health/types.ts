@@ -3,6 +3,7 @@
  * report formatter. Field names mirror the Rust `DepsHealthReport` wire type.
  */
 import { isRecord } from "../record";
+import type { PageMeta } from "../github/types";
 
 export interface HealthIssue {
   severity: string;
@@ -164,6 +165,7 @@ export interface DependabotReport {
   slug: string;
   alerts: DependabotAlertInfo[];
   truncated: boolean;
+  page?: PageMeta;
   /**
    * Severity tiers whose alerts are missing because that tier's request failed
    * or the fetch deadline cut it off. Non-empty means `alerts` is a lower
@@ -208,6 +210,7 @@ export interface CodeScanningReport {
   slug: string;
   alerts: CodeScanningAlertInfo[];
   truncated: boolean;
+  page?: PageMeta;
   /** Same contract as {@link DependabotReport.partial_tiers}. */
   partial_tiers?: string[];
   error?: string | null;
@@ -251,6 +254,7 @@ function parseGithubSecurityEnvelope<TAlert>(
   slug: string;
   alerts: TAlert[];
   truncated: boolean;
+  page?: PageMeta;
   partial_tiers: string[];
   error?: string | null;
   unavailable_reason?: GithubUnavailableReason;
@@ -275,6 +279,18 @@ function parseGithubSecurityEnvelope<TAlert>(
   if (error !== undefined && error !== null && typeof error !== "string") {
     throw new Error(`${kind} returned a corrupt error`);
   }
+  const rawPage = value.page;
+  const page: PageMeta | undefined =
+    isRecord(rawPage) && typeof rawPage.has_next_page === "boolean"
+      ? {
+          total_count:
+            typeof rawPage.total_count === "number" && Number.isFinite(rawPage.total_count)
+              ? rawPage.total_count
+              : null,
+          has_next_page: rawPage.has_next_page,
+          next_cursor: typeof rawPage.next_cursor === "string" ? rawPage.next_cursor : null,
+        }
+      : undefined;
   return {
     available: value.available,
     cli_present: value.cli_present === true,
@@ -282,6 +298,7 @@ function parseGithubSecurityEnvelope<TAlert>(
     slug: typeof value.slug === "string" ? value.slug : "",
     alerts: Array.isArray(value.alerts) ? (value.alerts as TAlert[]) : [],
     truncated: value.truncated === true,
+    page,
     partial_tiers: stringArray(value.partial_tiers, `${kind} partial_tiers`),
     error: typeof error === "string" ? error : error === null ? null : undefined,
     unavailable_reason: parseUnavailableReason(value.unavailable_reason),

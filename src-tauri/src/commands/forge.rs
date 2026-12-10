@@ -20,19 +20,38 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             html_url: String::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_page: crate::github::PageMeta::default(),
             prs_error: None,
             workflow_runs: Vec::new(),
             runs_error: None,
             runs_truncated: false,
+            runs_page: crate::github::PageMeta::default(),
             error: Some(e),
             issues: Vec::new(),
             issues_error: None,
             issues_truncated: false,
+            issues_page: crate::github::PageMeta::default(),
             releases: Vec::new(),
             releases_error: None,
             releases_truncated: false,
+            releases_page: crate::github::PageMeta::default(),
             warnings: Vec::new(),
         })
+}
+
+/// On-demand cursor pagination for a single GitHub section (pull requests,
+/// issues, workflows, workflow runs, releases, or security alerts).
+#[tauri::command(async)]
+pub async fn cmd_github_load_page(
+    repo_path: String,
+    section: crate::github::GitHubPageSection,
+    page_size: Option<usize>,
+    cursor: Option<String>,
+) -> Result<crate::github::GitHubSectionPage, IpcError> {
+    off_thread(move || {
+        crate::github::load_github_section_page(&repo_path, section, page_size, cursor.as_deref())
+    })
+    .await
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
@@ -56,6 +75,7 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         repo: String::new(),
         runs: Vec::new(),
         truncated: false,
+        page: crate::github::PageMeta::default(),
         error: Some(e),
         went_red: Vec::new(),
     })

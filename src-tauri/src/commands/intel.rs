@@ -571,6 +571,20 @@ pub async fn cmd_forge_load_context(
     off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
 }
 
+/// Fetch one on-demand page for a single GitLab or Bitbucket section.
+#[tauri::command(async)]
+pub async fn cmd_forge_load_page(
+    repo: crate::github::forge::ForgeRepoRef,
+    section: crate::github::forge::ForgePageSection,
+    page_size: Option<usize>,
+    cursor: Option<String>,
+) -> Result<crate::github::forge::ForgeSectionPage, IpcError> {
+    off_thread(move || {
+        crate::github::forge::load_forge_section_page(&repo, section, page_size, cursor.as_deref())
+    })
+    .await
+}
+
 /// Post a note/comment on a GitLab MR or Bitbucket PR.
 #[tauri::command(async)]
 pub async fn cmd_forge_post_note(

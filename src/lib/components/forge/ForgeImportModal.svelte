@@ -9,6 +9,7 @@
     importLinearIssues,
     importTasksToWorkbench,
     loadForgeContext,
+    loadForgePage,
     postForgeNote,
     type ForgeKind,
     type ForgeNoteReceipt,
@@ -16,6 +17,13 @@
     type WorkbenchImportedTask,
   } from "../../forge/client";
   import type { GitHubContext } from "../../github/types";
+  import {
+    appendUniqueByKey,
+    formatLoadedCount,
+    formatLoadMoreLabel,
+    hasMoreRemoteItems,
+    MAX_PAGE_SIZE,
+  } from "../../github/pagination";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
@@ -51,6 +59,7 @@
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
   let forgeContext = $state<GitHubContext | null>(null);
+  let loadingMorePrs = $state(false);
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
@@ -126,11 +135,55 @@
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      notice = `Loaded ${formatLoadedCount(
+        forgeContext.pull_requests.length,
+        forgeContext.prs_page,
+        forgeContext.prs_truncated,
+        `${forgePrNoun(ref.kind)}(s)`,
+      )} and ${formatLoadedCount(
+        forgeContext.workflow_runs.length,
+        forgeContext.runs_page,
+        forgeContext.runs_truncated,
+        "pipeline(s)",
+      )} from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleLoadMorePrs() {
+    const ref = currentForgeRef();
+    const current = forgeContext;
+    const cursor = current?.prs_page?.next_cursor ?? null;
+    if (!ref || !current || !cursor || loadingMorePrs || busy) return;
+    loadingMorePrs = true;
+    error = null;
+    try {
+      const next = await loadForgePage(ref, "pull_requests", MAX_PAGE_SIZE, cursor);
+      if (forgeContext !== current) return;
+      const merged = appendUniqueByKey(
+        current.pull_requests,
+        next.pull_requests,
+        (pr) => pr.number,
+      );
+      forgeContext = {
+        ...current,
+        pull_requests: merged,
+        prs_page: next.page,
+        prs_truncated: next.page.has_next_page,
+      };
+      notice = `Loaded ${formatLoadedCount(
+        merged.length,
+        next.page,
+        next.page.has_next_page,
+        `${forgePrNoun(ref.kind)}(s)`,
+      )} from ${forgeKindLabel(ref.kind)}.`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      loadingMorePrs = false;
     }
   }
 
@@ -314,7 +367,22 @@
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
               <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+                {forgeContext.owner}/{forgeContext.repo} · {formatLoadedCount(
+                  forgeContext.pull_requests.length,
+                  forgeContext.prs_page,
+                  forgeContext.prs_truncated,
+                  "open",
+                )} · {formatLoadedCount(
+                  forgeContext.issues.length,
+                  forgeContext.issues_page,
+                  forgeContext.issues_truncated,
+                  "issue(s)",
+                )} · {formatLoadedCount(
+                  forgeContext.workflow_runs.length,
+                  forgeContext.runs_page,
+                  forgeContext.runs_truncated,
+                  "pipeline(s)",
+                )}
               </div>
 
               {#if forgeContext.pull_requests.length > 0}
@@ -341,6 +409,24 @@
                     </li>
                   {/each}
                 </ul>
+                {#if hasMoreRemoteItems(forgeContext.prs_page, forgeContext.prs_truncated)}
+                  <button
+                    type="button"
+                    class="gp-btn w-full"
+                    data-size="sm"
+                    disabled={loadingMorePrs || busy || !forgeContext.prs_page?.next_cursor}
+                    onclick={() => void handleLoadMorePrs()}
+                    data-testid="forge-load-more-prs-btn"
+                  >
+                    {#if loadingMorePrs}<LoaderCircle size={12} class="animate-spin" />{/if}
+                    <span>{formatLoadMoreLabel(
+                      forgeContext.pull_requests.length,
+                      forgeContext.prs_page,
+                      MAX_PAGE_SIZE,
+                      `${forgePrNoun(manualKind).toLowerCase()}s`,
+                    )}</span>
+                  </button>
+                {/if}
               {/if}
 
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
