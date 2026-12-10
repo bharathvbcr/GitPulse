@@ -32,10 +32,10 @@
     error = null;
     try {
       profiles = await listCustomLaunchers();
-      loaded = true;
     } catch (err) {
       error = formatError(err);
     } finally {
+      loaded = true;
       loading = false;
     }
   }

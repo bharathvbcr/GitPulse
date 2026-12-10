@@ -18,31 +18,23 @@
   import { LAYERS } from "../ui/layers";
   import {
     Settings,
-    ShieldCheck,
+    SlidersHorizontal,
     Palette,
-    PanelsTopLeft,
     Eye,
-    ToggleRight,
-    GitBranch,
-    FileCode,
-    FlaskConical,
     RefreshCw,
     Plug,
-    Lock,
     Copy,
     Check,
     AlertTriangle,
     RotateCcw,
     Search,
-    Keyboard,
     X,
-    Puzzle,
     SquareTerminal,
-    Sliders,
     ArrowUp,
     ArrowDown,
     EyeOff,
-    Moon,
+    Bot,
+    Power,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
@@ -71,7 +63,7 @@
   import { productTour } from "../tools/productTour";
   import {
     SETTINGS_SECTIONS,
-    isSettingsSectionId,
+    resolveSettingsSectionId,
     type SettingsSectionId,
   } from "../ui/settingsSections";
   import {
@@ -81,10 +73,8 @@
     isSectionModified,
   } from "../ui/settingsCatalog";
   import {
-    groupTooltip,
     sectionTooltip,
     visibleGroups,
-    type VisibleGroup,
   } from "../ui/settingsGroups";
   import { hostPlatform } from "../stores/platformStore";
   import { escapeClearsSearch, isDialogEscape } from "../keyboard/dialogEscape";
@@ -164,6 +154,7 @@
     if (workspaceImporterOpen) workspaceImporterMounted = true;
   });
   import AwakeSettings from "./AwakeSettings.svelte";
+  import SettingsAdvancedDrawer from "./settings/SettingsAdvancedDrawer.svelte";
 
   let {
     isOpen = false,
@@ -171,7 +162,7 @@
     onClose,
   }: {
     isOpen?: boolean;
-    requestedSection?: SettingsSectionId | null;
+    requestedSection?: SettingsSectionId | string | null;
     onClose?: () => void;
   } = $props();
 
@@ -195,24 +186,88 @@
   const COMPRESSOR_INPUT = "compressor_segments" as const;
   const CLI_NAMES = { codeMap: "devmap", policy: "manvi" } as const;
 
-  let activeSection = $state<SettingsSectionId>("appearance");
+  const GENERAL_ADVANCED_IDS = [
+    "repo-tabs",
+    "stack-worktree-tabs",
+    "collapse-inactive-group-tabs",
+    "collapse-inactive-include-shells",
+    "workspace-chrome",
+    "view-sections",
+    "features-views",
+    "features-sections",
+    "features-surfaces",
+    "features-hide",
+    "features-background",
+  ] as const;
+
+  const GIT_TERMINAL_ADVANCED_IDS = [
+    "terminal-input",
+    "auto-github-alerts",
+    "auto-coverage",
+    "hygiene-defaults",
+    "global-cleaner",
+  ] as const;
+
+  const AGENTS_ADVANCED_IDS = [
+    "custom-launchers",
+    "manvi-policy",
+    "local-model-servers",
+    "manvi-steward",
+    "apple-intelligence",
+    "lappi",
+    "host-load",
+    "idle-memory",
+    ...HOST_LOAD_INPUT_ROWS,
+    "watch-scope",
+    "trusted-folders",
+    "mcp-plugin",
+    "external-tools",
+  ] as const;
+
+  const SYSTEM_POWER_ADVANCED_IDS = [
+    "config-portability",
+    "mods-manager",
+    "awake-session-control",
+    "awake-setup",
+    "awake-default-duration",
+    "awake-auto-agents",
+    "awake-keep-screen",
+    "awake-tray-countdown",
+    "awake-darken-display",
+    "awake-lock-screen",
+    "awake-mute-audio",
+    "awake-low-power",
+    "awake-freeze-apps",
+    "awake-docker-rule",
+    "awake-app-nap",
+    "awake-battery-floors",
+    "awake-thermal-rules",
+    "awake-browser-throttling",
+    "awake-hotspot",
+  ] as const;
+
+  let activeSection = $state<SettingsSectionId>("general");
+  let agentsAdvancedForcedOpen = $state(false);
 
   $effect(() => {
     const onOpenSettings = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (!isSettingsSectionId(section)) return;
+      const resolved = resolveSettingsSectionId(
+        (event as CustomEvent<{ section?: unknown }>).detail?.section,
+      );
+      if (!resolved) return;
       query = "";
-      activeSection = section;
+      activeSection = resolved;
     };
     window.addEventListener("waylode:open-settings", onOpenSettings);
     return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
   });
 
   $effect(() => {
-    if (isOpen && requestedSection && isSettingsSectionId(requestedSection)) {
+    const resolved = isOpen ? resolveSettingsSectionId(requestedSection) : null;
+    if (resolved) {
       untrack(() => {
         query = "";
-        activeSection = requestedSection;
+        activeSection = resolved;
       });
     }
   });
@@ -384,14 +439,11 @@
 
   /**
    * What each page holds, by group, after the filter and host support: the
-   * pills across the top of a page and the lines of its rail tooltip. A long
-   * page told the reader what was on it only by being scrolled through.
+   * lines of its rail tooltip.
    */
   const groupsBySection = $derived(
     new Map(SETTINGS_SECTIONS.map((entry) => [entry.id, visibleGroups(entry.id, shown)])),
   );
-  /** The open page's groups, for the pill bar; none while nothing matches. */
-  const activeGroups = $derived(noMatches ? [] : (groupsBySection.get(activeSection) ?? []));
 
   // A filter that leaves the open panel behind would show an empty pane and
   // read as "no results" while results sit one category away.
@@ -467,111 +519,14 @@
     // A query that hides the card would leave the reader on an empty pane.
     query = "";
     activeSection = destination.section;
+    if (destination.section === "agents") {
+      agentsAdvancedForcedOpen = true;
+    }
     await tick();
     // The card carries tabindex="-1", so it can take the focus.
     const card = document.getElementById(manviSectionId(id));
     if (card) revealCard(card);
   }
-
-  /**
-   * The card holding a group's first visible setting: what its pill jumps to,
-   * and what the scroll position is measured against.
-   *
-   * The card rather than the row, so the group's heading is in view too. The
-   * row is looked up by its dataset rather than by an attribute selector, and
-   * the card search stops at the panel: the dialog itself is a `gp-card`.
-   */
-  function groupTarget(section: SettingsSectionId, group: VisibleGroup): HTMLElement | null {
-    const panelEl = document.getElementById(`settings-panel-${section}`);
-    const first = group.settings[0]?.id;
-    if (!panelEl || !first) return null;
-    const row = Array.from(panelEl.querySelectorAll<HTMLElement>("[data-setting]")).find(
-      (el) => el.dataset.setting === first,
-    );
-    if (!row) return null;
-    const card = row.closest<HTMLElement>(".gp-card");
-    return card && card !== panelEl && panelEl.contains(card) ? card : row;
-  }
-
-  /** A group pill: bring its card to the top, and mark the pill current. */
-  function jumpToGroup(section: SettingsSectionId, group: VisibleGroup) {
-    const target = groupTarget(section, group);
-    if (!target) return;
-    // A programmatic focus target only, never a tab stop.
-    if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
-    // The reader picked this group: it stays current until they scroll by
-    // hand, even where the page cannot scroll it all the way to the top.
-    currentGroup = group.label;
-    spyHeld = true;
-    revealCard(target);
-  }
-
-  // --- where the reader is -------------------------------------------------
-  let bodyEl = $state<HTMLElement>();
-  /** Label of the group under the top of the view; its pill reads as current. */
-  let currentGroup = $state<string | null>(null);
-  /** Set by a pill click, cleared by the reader's own scroll gesture. */
-  let spyHeld = false;
-  /** How far below the scroller's top edge a card may start and still be "here". */
-  const SPY_OFFSET_PX = 48;
-  const SPY_RELEASE_EVENTS = ["wheel", "touchstart", "keydown", "pointerdown"] as const;
-
-  /**
-   * Marks the last group whose card starts at or above the top of the view,
-   * or the last group of all once the page is scrolled to its end (a short
-   * final card can never reach the top).
-   */
-  function syncCurrentGroup() {
-    if (spyHeld) return;
-    const body = bodyEl;
-    const groups = activeGroups;
-    if (!body || groups.length < 2) {
-      currentGroup = null;
-      return;
-    }
-    const top = body.getBoundingClientRect().top + SPY_OFFSET_PX;
-    const atEnd = body.scrollTop > 0 && body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
-    let next = groups[0].label;
-    for (const group of groups) {
-      const target = groupTarget(activeSection, group);
-      if (!target) continue;
-      if (atEnd || target.getBoundingClientRect().top <= top) next = group.label;
-    }
-    currentGroup = next;
-  }
-
-  $effect(() => {
-    const body = bodyEl;
-    if (!body) return;
-    let frame = 0;
-    const onScroll = () => {
-      if (frame) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        syncCurrentGroup();
-      });
-    };
-    const release = () => {
-      spyHeld = false;
-    };
-    body.addEventListener("scroll", onScroll, { passive: true });
-    for (const event of SPY_RELEASE_EVENTS) body.addEventListener(event, release, { passive: true });
-    return () => {
-      cancelAnimationFrame(frame);
-      body.removeEventListener("scroll", onScroll);
-      for (const event of SPY_RELEASE_EVENTS) body.removeEventListener(event, release);
-    };
-  });
-
-  // A new page, or a search that changes the page's groups, re-reads the
-  // position once the panel has rendered.
-  $effect(() => {
-    void activeSection;
-    void activeGroups;
-    if (!isOpen) return;
-    spyHeld = false;
-    void tick().then(syncCurrentGroup);
-  });
 
   $effect(() => {
     // Reading the store is what re-runs this for a request that arrives later.
@@ -593,10 +548,13 @@
     clearRealign();
   });
 
-  // Closing clears the query, so reopening starts on the whole page rather
-  // than on whatever was being hunted for last time.
+  // Closing clears the query and any deep-link drawer expansion, so reopening
+  // starts on the concise Essential view.
   $effect(() => {
-    if (!isOpen) query = "";
+    if (!isOpen) {
+      query = "";
+      agentsAdvancedForcedOpen = false;
+    }
   });
 
   // The theme preference is a snapshot, and ⌘-shortcuts and the native View
@@ -796,22 +754,11 @@
   }
 
   const SECTION_ICONS: Record<SettingsSectionId, typeof Settings> = {
+    general: SlidersHorizontal,
     appearance: Palette,
-    layout: PanelsTopLeft,
-    views: Eye,
-    features: ToggleRight,
-    mods: Puzzle,
-    terminal: SquareTerminal,
-    profiles: Sliders,
-    graph: GitBranch,
-    diff: FileCode,
-    analysis: FlaskConical,
-    keybindings: Keyboard,
-    agents: Plug,
-    permissions: Lock,
-    hygiene: ShieldCheck,
-    awake: Moon,
-    updates: RefreshCw,
+    git_terminal: SquareTerminal,
+    agents: Bot,
+    system_power: Power,
   };
 
   const SIDEBAR_SIDE_OPTIONS = [
@@ -1078,33 +1025,12 @@
         </div>
 
         <div class="flex min-h-0 min-w-0 flex-1 flex-col">
-        <!-- What the open page holds, outside the scroller so it stays in view
-             (a sticky bar would sit under the scroller's edge fade). The pill
-             for the group under the top of the view is marked current. One
-             group alone is the whole page, so it gets no bar. -->
-        {#if activeGroups.length > 1}
-          <nav
-            aria-label="On this page"
-            class="shrink-0 px-8 pt-4 pb-1 flex flex-wrap items-center gap-1.5"
-            data-settings-groups={activeSection}
-          >
-            {#each activeGroups as group (group.label)}
-              {@const current = currentGroup === group.label}
-              <button
-                type="button"
-                class="gp-chip cursor-pointer {current ? '' : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'}"
-                data-kind="label"
-                data-tone={current ? "accent" : undefined}
-                aria-current={current ? "true" : undefined}
-                title={groupTooltip(group)}
-                onclick={() => jumpToGroup(activeSection, group)}
-              >
-                <span class="truncate">{group.label}</span>
-              </button>
-            {/each}
-          </nav>
-        {/if}
-        <div bind:this={bodyEl} class="min-h-0 flex-1 overflow-y-auto min-w-0 px-8 pt-6 pb-8 scroll-py-8" data-dialog-body use:scrollEdgeFade>
+        <div
+          class="min-h-0 flex-1 overflow-y-auto min-w-0 px-8 pt-6 pb-8 scroll-py-8"
+          data-dialog-body
+          data-settings-filtering={!filter.all ? "true" : "false"}
+          use:scrollEdgeFade
+        >
           {#if noMatches}
             <p class="text-textMuted text-meta" role="status">
               Nothing on this page matches <span class="text-textPrimary">“{query}”</span>.
@@ -1136,17 +1062,7 @@
                 {/if}
               </div>
 
-              {#if entry.id === "appearance"}
-                <AppearanceSettings
-                  {shown}
-                  filtering={!filter.all}
-                  {themePreference}
-                  onTheme={setTheme}
-                  {tipsStatus}
-                  onResetTips={resetTips}
-                  onReplayTour={replayWalkthrough}
-                />
-              {:else if entry.id === "layout"}
+              {#if entry.id === "general"}
                 <div class="flex flex-col gap-4">
                   <section
                     class="gp-card p-4 flex flex-col gap-1"
@@ -1291,245 +1207,228 @@
                     </div>
                   </section>
 
-                  <section
-                    class="gp-card p-4 flex flex-col gap-1"
-                    hidden={!any(["repo-tabs", "stack-worktree-tabs", "collapse-inactive-group-tabs", "collapse-inactive-include-shells"])}
-                  >
-                    <h3 class="gp-label mb-1">Repository tabs</h3>
-                    <div data-setting="repo-tabs" hidden={!shown("repo-tabs")}>
-                      <SettingToggle
-                        label="Hide repository tabs when alone"
-                        description="Drops the tab strip while only one repository is open."
-                        ariaLabel="Hide the repository tab strip while a single repository is open"
-                        checked={$interfaceStore.autoHideRepoTabs}
-                        onchange={(next) => interfaceStore.setAutoHideRepoTabs(next)}
-                      />
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility" hidden={!shown("view-visibility")}>
+                    <p class="text-textMuted text-micro leading-relaxed">
+                      Unchecking a view removes it from the header only. It stays reachable from
+                      the command palette ({shortcutTextLabel("⌘K", $hostPlatform.os)}) and the View menu, the view you are currently in
+                      always shows, and Work reappears on its own while conflicts are
+                      unresolved — its Overview leads with the conflict editor until they are.
+                    </p>
+
+                    <!-- One flat list: the header is four tabs, so grouping
+                         them under "header tabs" / "header menu" headings would
+                         be describing a distinction that no longer exists. -->
+                    <div class="grid grid-cols-2 gap-x-6 gap-y-1">
+                      {#each VIEW_NAV as item (item.id)}
+                        {@const isShown = !hiddenViews.includes(item.id)}
+                        <Checkbox
+                          label={item.label}
+                          ariaLabel="Show {item.label} in the header"
+                          checked={isShown}
+                          onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
+                        />
+                      {/each}
                     </div>
-                    <div data-setting="stack-worktree-tabs" hidden={!shown("stack-worktree-tabs")}>
-                      <SettingToggle
-                        label="Stack worktree tabs"
-                        description="Worktrees of one repository share a tab with a switcher, instead of a tab each."
-                        ariaLabel="Stack the worktrees of one repository into a single tab"
-                        checked={$interfaceStore.stackWorktreeTabs}
-                        onchange={(next) => interfaceStore.setStackWorktreeTabs(next)}
-                      />
+
+                    <div class="flex items-center justify-between gap-3">
+                      <span class="text-textMuted text-micro">
+                        {hiddenViews.length === 0
+                          ? "Every view is listed in the header."
+                          : `${hiddenViews.length} view${hiddenViews.length === 1 ? "" : "s"} hidden from the header.`}
+                      </span>
+                      <button
+                        type="button"
+                        onclick={() => interfaceStore.showAllViews()}
+                        disabled={hiddenViews.length === 0}
+                        class="gp-btn shrink-0" data-size="sm"
+                      >
+                        Show all
+                      </button>
                     </div>
-                    <div data-setting="collapse-inactive-group-tabs" hidden={!shown("collapse-inactive-group-tabs")}>
-                      <SettingToggle
-                        label="Collapse inactive tabs in groups"
-                        description="In tab groups, collapses inactive tabs into the group header to focus on active tabs."
-                        ariaLabel="Collapse inactive tabs in tab groups to focus on active tabs"
-                        checked={$interfaceStore.collapseInactiveGroupTabs}
-                        onchange={(next) => interfaceStore.setCollapseInactiveGroupTabs(next)}
-                      />
-                    </div>
-                    <div data-setting="collapse-inactive-include-shells" hidden={!shown("collapse-inactive-include-shells")}>
-                      <SettingToggle
-                        label="Collapse tabs with active shells"
-                        description="When collapsing inactive tabs in groups, also collapse tabs running background terminal shells."
-                        ariaLabel="Collapse inactive tabs with active terminal shells"
-                        checked={$interfaceStore.collapseInactiveIncludeShells}
-                        onchange={(next) => interfaceStore.setCollapseInactiveIncludeShells(next)}
-                      />
+                  </div>
+
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
+                    <div data-setting="keybindings-editor" hidden={!shown("keybindings-editor")}>
+                      <KeybindingsSettings mode="editor" />
                     </div>
                   </section>
 
-                  <section
-                    class="gp-card p-4 flex flex-col gap-3"
-                    hidden={!shown("workspace-chrome")}
+                  <SettingsAdvancedDrawer
+                    id="general"
+                    title="Advanced & Layout Controls"
+                    summary="Repository tabs, workspace chrome, view ordering, and feature flags"
+                    count={GENERAL_ADVANCED_IDS.filter(shown).length}
+                    visible={any(GENERAL_ADVANCED_IDS)}
+                    filtering={!filter.all}
                   >
-                    <h3 class="gp-label">Workspace frame &amp; status bar widgets</h3>
-                    <div data-setting="workspace-chrome" hidden={!shown("workspace-chrome")} class="flex flex-col gap-3">
-                      <div class="flex items-center justify-between gap-4">
-                        <div>
-                          <div class="text-xs font-medium text-textPrimary">Sidebar placement</div>
-                          <p class="text-micro text-textMuted">Dock the primary sidebar on the left or right side.</p>
-                        </div>
-                        <SettingSegment
-                          ariaLabel="Sidebar placement"
-                          options={SIDEBAR_SIDE_OPTIONS}
-                          value={$interfaceStore.sidebarSide}
-                          onselect={(side) => interfaceStore.setSidebarSide(side)}
+                    <section
+                      class="gp-card p-4 flex flex-col gap-1"
+                      hidden={!any(["repo-tabs", "stack-worktree-tabs", "collapse-inactive-group-tabs", "collapse-inactive-include-shells"])}
+                    >
+                      <h3 class="gp-label mb-1">Repository tabs</h3>
+                      <div data-setting="repo-tabs" hidden={!shown("repo-tabs")}>
+                        <SettingToggle
+                          label="Hide repository tabs when alone"
+                          description="Drops the tab strip while only one repository is open."
+                          ariaLabel="Hide the repository tab strip while a single repository is open"
+                          checked={$interfaceStore.autoHideRepoTabs}
+                          onchange={(next) => interfaceStore.setAutoHideRepoTabs(next)}
                         />
                       </div>
-                      <SettingToggle
-                        label="Zen focus mode"
-                        description={`Hide header, sidebar, and status bar chrome for focused code or diff reading ${shortcutTextLabel("(⌥⇧Z)", $hostPlatform.os)}.`}
-                        ariaLabel="Toggle Zen focus mode"
-                        checked={$interfaceStore.zenMode}
-                        onchange={(next) => interfaceStore.setZenMode(next)}
-                      />
+                      <div data-setting="stack-worktree-tabs" hidden={!shown("stack-worktree-tabs")}>
+                        <SettingToggle
+                          label="Stack worktree tabs"
+                          description="Worktrees of one repository share a tab with a switcher, instead of a tab each."
+                          ariaLabel="Stack the worktrees of one repository into a single tab"
+                          checked={$interfaceStore.stackWorktreeTabs}
+                          onchange={(next) => interfaceStore.setStackWorktreeTabs(next)}
+                        />
+                      </div>
+                      <div data-setting="collapse-inactive-group-tabs" hidden={!shown("collapse-inactive-group-tabs")}>
+                        <SettingToggle
+                          label="Collapse inactive tabs in groups"
+                          description="In tab groups, collapses inactive tabs into the group header to focus on active tabs."
+                          ariaLabel="Collapse inactive tabs in tab groups to focus on active tabs"
+                          checked={$interfaceStore.collapseInactiveGroupTabs}
+                          onchange={(next) => interfaceStore.setCollapseInactiveGroupTabs(next)}
+                        />
+                      </div>
+                      <div data-setting="collapse-inactive-include-shells" hidden={!shown("collapse-inactive-include-shells")}>
+                        <SettingToggle
+                          label="Collapse tabs with active shells"
+                          description="When collapsing inactive tabs in groups, also collapse tabs running background terminal shells."
+                          ariaLabel="Collapse inactive tabs with active terminal shells"
+                          checked={$interfaceStore.collapseInactiveIncludeShells}
+                          onchange={(next) => interfaceStore.setCollapseInactiveIncludeShells(next)}
+                        />
+                      </div>
+                    </section>
+
+                    <section
+                      class="gp-card p-4 flex flex-col gap-3"
+                      hidden={!shown("workspace-chrome")}
+                    >
+                      <h3 class="gp-label">Workspace frame &amp; status bar widgets</h3>
+                      <div data-setting="workspace-chrome" hidden={!shown("workspace-chrome")} class="flex flex-col gap-3">
+                        <div class="flex items-center justify-between gap-4">
+                          <div>
+                            <div class="text-xs font-medium text-textPrimary">Sidebar placement</div>
+                            <p class="text-micro text-textMuted">Dock the primary sidebar on the left or right side.</p>
+                          </div>
+                          <SettingSegment
+                            ariaLabel="Sidebar placement"
+                            options={SIDEBAR_SIDE_OPTIONS}
+                            value={$interfaceStore.sidebarSide}
+                            onselect={(side) => interfaceStore.setSidebarSide(side)}
+                          />
+                        </div>
+                        <SettingToggle
+                          label="Zen focus mode"
+                          description={`Hide header, sidebar, and status bar chrome for focused code or diff reading ${shortcutTextLabel("(⌥⇧Z)", $hostPlatform.os)}.`}
+                          ariaLabel="Toggle Zen focus mode"
+                          checked={$interfaceStore.zenMode}
+                          onchange={(next) => interfaceStore.setZenMode(next)}
+                        />
+                        <div>
+                          <div class="text-textPrimary text-meta font-medium mb-1.5">Status bar widgets</div>
+                          <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1">
+                            {#each STATUS_WIDGET_LABELS as w (w.id)}
+                              <Checkbox
+                                label={w.label}
+                                ariaLabel="Show {w.label} in status bar"
+                                checked={$interfaceStore.statusBarWidgets[w.id]}
+                                onchange={(next) => interfaceStore.setStatusBarWidget(w.id, next)}
+                              />
+                            {/each}
+                          </div>
+                        </div>
+                      </div>
+                    </section>
+
+                    <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-sections" hidden={!shown("view-sections")}>
                       <div>
-                        <div class="text-textPrimary text-meta font-medium mb-1.5">Status bar widgets</div>
-                        <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1">
-                          {#each STATUS_WIDGET_LABELS as w (w.id)}
+                        <h3 class="gp-label mb-1">Header view order</h3>
+                        <div class="flex flex-col gap-1">
+                          {#each $interfaceStore.viewOrder as tab, idx (tab)}
+                            {@const label = VIEW_NAV.find((v) => v.id === tab)?.label ?? tab}
+                            <div class="flex items-center justify-between py-1 px-2 rounded-lg bg-background/40 border border-edge">
+                              <span class="text-xs text-textPrimary">{label}</span>
+                              <div class="flex items-center gap-1">
+                                <button type="button" class="gp-icon-btn" disabled={idx === 0} onclick={() => moveViewOrder(idx, -1)} aria-label="Move {label} earlier">
+                                  <ArrowUp size={12} />
+                                </button>
+                                <button type="button" class="gp-icon-btn" disabled={idx === $interfaceStore.viewOrder.length - 1} onclick={() => moveViewOrder(idx, 1)} aria-label="Move {label} later">
+                                  <ArrowDown size={12} />
+                                </button>
+                              </div>
+                            </div>
+                          {/each}
+                        </div>
+                      </div>
+                      <div>
+                        <h3 class="gp-label mb-1">Global surfaces in header</h3>
+                        <div class="grid grid-cols-3 gap-2">
+                          {#each SURFACE_VISIBILITY_OPTIONS as surf (surf.id)}
                             <Checkbox
-                              label={w.label}
-                              ariaLabel="Show {w.label} in status bar"
-                              checked={$interfaceStore.statusBarWidgets[w.id]}
-                              onchange={(next) => interfaceStore.setStatusBarWidget(w.id, next)}
+                              label={surf.label}
+                              ariaLabel="Show {surf.label} in header"
+                              checked={!$interfaceStore.hiddenSurfaces.includes(surf.id)}
+                              onchange={(picked) => interfaceStore.setSurfaceHidden(surf.id, !picked)}
                             />
                           {/each}
                         </div>
                       </div>
-                    </div>
-                  </section>
-                </div>
-              {:else if entry.id === "views"}
-                <div class="flex flex-col gap-4">
-                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility" hidden={!shown("view-visibility")}>
-                  <p class="text-textMuted text-micro leading-relaxed">
-                    Unchecking a view removes it from the header only. It stays reachable from
-                    the command palette ({shortcutTextLabel("⌘K", $hostPlatform.os)}) and the View menu, the view you are currently in
-                    always shows, and Work reappears on its own while conflicts are
-                    unresolved — its Overview leads with the conflict editor until they are.
-                  </p>
-
-                  <!-- One flat list: the header is four tabs, so grouping
-                       them under "header tabs" / "header menu" headings would
-                       be describing a distinction that no longer exists. -->
-                  <div class="grid grid-cols-2 gap-x-6 gap-y-1">
-                    {#each VIEW_NAV as item (item.id)}
-                      {@const isShown = !hiddenViews.includes(item.id)}
-                      <Checkbox
-                        label={item.label}
-                        ariaLabel="Show {item.label} in the header"
-                        checked={isShown}
-                        onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
-                      />
-                    {/each}
-                  </div>
-
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-textMuted text-micro">
-                      {hiddenViews.length === 0
-                        ? "Every view is listed in the header."
-                        : `${hiddenViews.length} view${hiddenViews.length === 1 ? "" : "s"} hidden from the header.`}
-                    </span>
-                    <button
-                      type="button"
-                      onclick={() => interfaceStore.showAllViews()}
-                      disabled={hiddenViews.length === 0}
-                      class="gp-btn shrink-0" data-size="sm"
-                    >
-                      Show all
-                    </button>
-                  </div>
-                </div>
-                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-sections" hidden={!shown("view-sections")}>
-                  <div>
-                    <h3 class="gp-label mb-1">Header view order</h3>
-                    <div class="flex flex-col gap-1">
-                      {#each $interfaceStore.viewOrder as tab, idx (tab)}
-                        {@const label = VIEW_NAV.find((v) => v.id === tab)?.label ?? tab}
-                        <div class="flex items-center justify-between py-1 px-2 rounded-lg bg-background/40 border border-edge">
-                          <span class="text-xs text-textPrimary">{label}</span>
-                          <div class="flex items-center gap-1">
-                            <button type="button" class="gp-icon-btn" disabled={idx === 0} onclick={() => moveViewOrder(idx, -1)} aria-label="Move {label} earlier">
-                              <ArrowUp size={12} />
-                            </button>
-                            <button type="button" class="gp-icon-btn" disabled={idx === $interfaceStore.viewOrder.length - 1} onclick={() => moveViewOrder(idx, 1)} aria-label="Move {label} later">
-                              <ArrowDown size={12} />
-                            </button>
-                          </div>
+                      <div>
+                        <div class="flex items-center justify-between mb-1">
+                          <h3 class="gp-label">Hidden view sections</h3>
+                          {#if $interfaceStore.hiddenSections.length > 0}
+                            <button type="button" class="gp-btn" data-size="sm" onclick={() => interfaceStore.showAllSections()}>Show all sections</button>
+                          {/if}
                         </div>
-                      {/each}
+                        <div class="grid grid-cols-2 gap-x-6 gap-y-1">
+                          {#each Object.values(REGISTERED_VIEWS) as view (view.id)}
+                            {#each view.sections ?? [] as section (section.id)}
+                              {@const key = `${view.id}:${section.id}`}
+                              <Checkbox
+                                label="{view.label} → {section.label}"
+                                ariaLabel="Show {view.label} {section.label}"
+                                checked={!$interfaceStore.hiddenSections.includes(key)}
+                                onchange={(picked) => interfaceStore.setSectionHidden(view.id, section.id, !picked)}
+                              />
+                            {/each}
+                          {/each}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                  <div>
-                    <h3 class="gp-label mb-1">Global surfaces in header</h3>
-                    <div class="grid grid-cols-3 gap-2">
-                      {#each SURFACE_VISIBILITY_OPTIONS as surf (surf.id)}
-                        <Checkbox
-                          label={surf.label}
-                          ariaLabel="Show {surf.label} in header"
-                          checked={!$interfaceStore.hiddenSurfaces.includes(surf.id)}
-                          onchange={(picked) => interfaceStore.setSurfaceHidden(surf.id, !picked)}
-                        />
-                      {/each}
+
+                    <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
+                      <FeatureSettings group="views" />
                     </div>
-                  </div>
-                  <div>
-                    <div class="flex items-center justify-between mb-1">
-                      <h3 class="gp-label">Hidden view sections</h3>
-                      {#if $interfaceStore.hiddenSections.length > 0}
-                        <button type="button" class="gp-btn" data-size="sm" onclick={() => interfaceStore.showAllSections()}>Show all sections</button>
-                      {/if}
+                    <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-sections" hidden={!shown("features-sections")}>
+                      <FeatureSettings group="sections" />
                     </div>
-                    <div class="grid grid-cols-2 gap-x-6 gap-y-1">
-                      {#each Object.values(REGISTERED_VIEWS) as view (view.id)}
-                        {#each view.sections ?? [] as section (section.id)}
-                          {@const key = `${view.id}:${section.id}`}
-                          <Checkbox
-                            label="{view.label} → {section.label}"
-                            ariaLabel="Show {view.label} {section.label}"
-                            checked={!$interfaceStore.hiddenSections.includes(key)}
-                            onchange={(picked) => interfaceStore.setSectionHidden(view.id, section.id, !picked)}
-                          />
-                        {/each}
-                      {/each}
+                    <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-surfaces" hidden={!shown("features-surfaces")}>
+                      <FeatureSettings group="surfaces" />
                     </div>
-                  </div>
+                    <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-hide" hidden={!shown("features-hide")}>
+                      <FeatureSettings group="hide" />
+                    </div>
+                    <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-background" hidden={!shown("features-background")}>
+                      <FeatureSettings group="background" />
+                    </div>
+                  </SettingsAdvancedDrawer>
                 </div>
-                </div>
-              {:else if entry.id === "features"}
-                <div class="flex flex-col gap-4">
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
-                    <FeatureSettings group="views" />
-                  </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-sections" hidden={!shown("features-sections")}>
-                    <FeatureSettings group="sections" />
-                  </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-surfaces" hidden={!shown("features-surfaces")}>
-                    <FeatureSettings group="surfaces" />
-                  </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-hide" hidden={!shown("features-hide")}>
-                    <FeatureSettings group="hide" />
-                  </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-background" hidden={!shown("features-background")}>
-                    <FeatureSettings group="background" />
-                  </div>
-                </div>
-              {:else if entry.id === "mods"}
-                <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
-                  {#if isOpen && activeSection === "mods"}
-                    <LazyMount load={loadModsSection} name="Mods manager" />
-                  {/if}
-                </div>
-              {:else if entry.id === "terminal"}
-                <!-- One row per card, all from one lazily loaded chunk, so a
-                     search and a pill each land on the card they name. -->
-                <div class="flex flex-col gap-4">
-                  <div data-setting="terminal-dock" hidden={!shown("terminal-dock")}>
-                    {#if isOpen && activeSection === "terminal"}
-                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "dock" }} />
-                    {/if}
-                  </div>
-                  <div data-setting="terminal-type" hidden={!shown("terminal-type")}>
-                    {#if isOpen && activeSection === "terminal"}
-                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "type" }} />
-                    {/if}
-                  </div>
-                  <div data-setting="terminal-input" hidden={!shown("terminal-input")}>
-                    {#if isOpen && activeSection === "terminal"}
-                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "input" }} />
-                    {/if}
-                  </div>
-                </div>
-              {:else if entry.id === "profiles"}
-                <div class="flex flex-col gap-4">
-                  <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
-                    {#if isOpen && activeSection === "profiles"}
-                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
-                    {/if}
-                  </div>
-                  <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>
-                    {#if isOpen && activeSection === "profiles"}
-                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
-                    {/if}
-                  </div>
-                </div>
-              {:else if entry.id === "graph"}
+              {:else if entry.id === "appearance"}
+                <AppearanceSettings
+                  {shown}
+                  filtering={!filter.all}
+                  {themePreference}
+                  onTheme={setTheme}
+                  {tipsStatus}
+                  onResetTips={resetTips}
+                  onReplayTour={replayWalkthrough}
+                />
+              {:else if entry.id === "git_terminal"}
                 <div class="flex flex-col gap-4">
                   <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope"])}>
                     <h3 class="gp-label">Graph</h3>
@@ -1580,9 +1479,7 @@
                     />
                   </div>
                   </section>
-                </div>
-              {:else if entry.id === "diff"}
-                <div class="flex flex-col gap-4">
+
                   <section
                     class="gp-card p-4 flex flex-col gap-3"
                     hidden={!any(["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"])}
@@ -1690,44 +1587,60 @@
                     </p>
                   </div>
                   </section>
-                </div>
-              {:else if entry.id === "analysis"}
-                <section
-                  class="gp-card p-4 flex flex-col gap-1"
-                  hidden={!any(["auto-github-alerts", "auto-coverage"])}
-                >
-                  <h3 class="gp-label mb-1">When a repository opens</h3>
-                  <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
-                    <SettingToggle
-                      label="Check GitHub alerts on launch"
-                      description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
-                      ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
-                      checked={$interfaceStore.autoScanGithubAlerts}
-                      onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
-                    />
+
+                  <div data-setting="terminal-dock" hidden={!shown("terminal-dock")}>
+                    {#if isOpen && activeSection === "git_terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "dock" }} />
+                    {/if}
                   </div>
-                  <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
-                    <SettingToggle
-                      label="Generate coverage automatically"
-                      description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
-                      ariaLabel="Automatically generate coverage for repositories that have none"
-                      checked={$interfaceStore.autoRunCoverage}
-                      onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
-                    />
+                  <div data-setting="terminal-type" hidden={!shown("terminal-type")}>
+                    {#if isOpen && activeSection === "git_terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "type" }} />
+                    {/if}
                   </div>
-                </section>
-              {:else if entry.id === "keybindings"}
-                <div class="flex flex-col gap-4">
-                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
-                    <div data-setting="keybindings-editor" hidden={!shown("keybindings-editor")}>
-                      <KeybindingsSettings mode="editor" />
+
+                  <SettingsAdvancedDrawer
+                    id="git_terminal"
+                    title="Advanced Git, Analysis & Hygiene Controls"
+                    summary="Terminal input & rendering, repository launch scans, hygiene defaults, and build cleaner"
+                    count={GIT_TERMINAL_ADVANCED_IDS.filter(shown).length}
+                    visible={any(GIT_TERMINAL_ADVANCED_IDS)}
+                    filtering={!filter.all}
+                  >
+                    <div data-setting="terminal-input" hidden={!shown("terminal-input")}>
+                      {#if isOpen && activeSection === "git_terminal"}
+                        <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "input" }} />
+                      {/if}
                     </div>
-                  </section>
-                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
-                    <div data-setting="config-portability" hidden={!shown("config-portability")}>
-                      <KeybindingsSettings mode="portability" />
+                    <section
+                      class="gp-card p-4 flex flex-col gap-1"
+                      hidden={!any(["auto-github-alerts", "auto-coverage"])}
+                    >
+                      <h3 class="gp-label mb-1">When a repository opens</h3>
+                      <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
+                        <SettingToggle
+                          label="Check GitHub alerts on launch"
+                          description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
+                          ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
+                          checked={$interfaceStore.autoScanGithubAlerts}
+                          onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
+                        />
+                      </div>
+                      <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
+                        <SettingToggle
+                          label="Generate coverage automatically"
+                          description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
+                          ariaLabel="Automatically generate coverage for repositories that have none"
+                          checked={$interfaceStore.autoRunCoverage}
+                          onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
+                        />
+                      </div>
+                    </section>
+                    <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
+                      {#if isOpen && activeSection === "git_terminal"}<HygieneDefaultsPanel />{/if}
                     </div>
-                  </section>
+                    <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "git_terminal"} /></div>
+                  </SettingsAdvancedDrawer>
                 </div>
               {:else if entry.id === "agents"}
                 <div class="flex flex-col gap-4">
@@ -1806,484 +1719,522 @@
                     <AgentModelSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["custom-launchers"])}>
-                  <div data-setting="custom-launchers" hidden={!shown("custom-launchers")}>
-                    <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
+
+                <SettingsAdvancedDrawer
+                  id="agents"
+                  title="Advanced & Host Load Controls"
+                  summary="Custom launchers, Manvi, on-device models, host load governor, and MCP plugins"
+                  count={AGENTS_ADVANCED_IDS.filter(shown).length}
+                  visible={any(AGENTS_ADVANCED_IDS)}
+                  filtering={!filter.all}
+                  forcedOpen={agentsAdvancedForcedOpen}
+                >
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["custom-launchers"])}>
+                    <div data-setting="custom-launchers" hidden={!shown("custom-launchers")}>
+                      <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
+                    </div>
+                  </section>
+                  <div data-setting="manvi-policy" hidden={!shown("manvi-policy")}>
+                    <ManviConnection onNavigate={() => onClose?.()} />
                   </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
-                  <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
-                    <div>
-                      <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
-                      <p class="text-micro text-textMuted">
-                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
+                  <div data-setting="local-model-servers" hidden={!shown("local-model-servers")}>
+                    <LocalModelServers />
+                  </div>
+                  <div data-setting="manvi-steward" hidden={!shown("manvi-steward")}>
+                    <ManviStewardSettings active={isOpen && activeSection === "agents"} repoPath={$repoStore.currentPath} />
+                  </div>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["apple-intelligence"])}>
+                    <h3 class="gp-label">Apple Intelligence</h3>
+                    <div data-setting="apple-intelligence" hidden={!shown("apple-intelligence")}>
+                      <p class="text-textMuted text-micro mb-2">
+                        Drafts task titles and descriptions with the on-device model. Nothing leaves
+                        this computer, and no local model server is needed. Choose it per task in
+                        the enhancement panel.
                       </p>
-                    </div>
-                    <button
-                      type="button"
-                      class="gp-btn"
-                      data-size="sm"
-                      onclick={() => (workspaceImporterOpen = true)}
-                      data-testid="open-workspace-importer-btn"
-                    >
-                      Import from Cursor / VS Code / GitKraken…
-                    </button>
-                  </div>
-                  <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
-                    <DiagnosticsBundleCard />
-                  </div>
-                  <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
-                    <SettingToggle
-                      label="Offer to report crashes"
-                      description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
-                      ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
-                      checked={$interfaceStore.offerCrashReports}
-                      onchange={(next) => interfaceStore.setOfferCrashReports(next)}
-                    />
-                  </div>
-                </section>
-                <div data-setting="manvi-policy" hidden={!shown("manvi-policy")}>
-                  <ManviConnection onNavigate={() => onClose?.()} />
-                </div>
-                <div data-setting="local-model-servers" hidden={!shown("local-model-servers")}>
-                  <LocalModelServers />
-                </div>
-                <div data-setting="manvi-steward" hidden={!shown("manvi-steward")}>
-                  <ManviStewardSettings active={isOpen && activeSection === "agents"} repoPath={$repoStore.currentPath} />
-                </div>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["apple-intelligence"])}>
-                  <h3 class="gp-label">Apple Intelligence</h3>
-                  <div data-setting="apple-intelligence" hidden={!shown("apple-intelligence")}>
-                    <p class="text-textMuted text-micro mb-2">
-                      Drafts task titles and descriptions with the on-device model. Nothing leaves
-                      this computer, and no local model server is needed. Choose it per task in
-                      the enhancement panel.
-                    </p>
-                    <div class="flex items-start gap-1.5 text-micro"
-                      class:text-warn={apple !== null && !appleReady(apple)}
-                      class:text-textMuted={apple === null || appleReady(apple)}>
-                      {#if apple !== null && !appleReady(apple)}
-                        <AlertTriangle size={12} class="shrink-0 mt-px" />
-                      {/if}
-                      <!-- Already specific to the cause. A build compiled without
-                           the bridge says exactly that, and never blames the Mac:
-                           this row is the only place that answer is ever shown,
-                           because the per-task control hides an option nothing in
-                           the app can enable. -->
-                      <span data-testid="apple-intelligence-status">
-                        {apple?.detail ?? "Checking whether Apple Intelligence is available…"}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onclick={() => void loadApple()}
-                      class="gp-btn mt-2" data-size="sm"
-                    >
-                      Refresh
-                    </button>
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["lappi"])}>
-                  <div data-setting="lappi" hidden={!shown("lappi")}>
-                    <LappiSettings active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>
-                  <div data-setting="host-load" hidden={!shown("host-load")}>
-                    <HostLoadSetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["idle-memory"])}>
-                  <div data-setting="idle-memory" hidden={!shown("idle-memory")}>
-                    <IdleMemorySetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(HOST_LOAD_INPUT_ROWS)}>
-                  <h3 class="gp-label">Host load inputs</h3>
-                  <div data-setting="host-load-swap" hidden={!shown("host-load-swap")}>
-                    <HostLoadInputSetting input="swap" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-compressor" hidden={!shown("host-load-compressor")}>
-                    <HostLoadInputSetting input={COMPRESSOR_INPUT} active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-cpu" hidden={!shown("host-load-cpu")}>
-                    <HostLoadInputSetting input="load" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-thermal" hidden={!shown("host-load-thermal")}>
-                    <HostLoadInputSetting input="thermal" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-battery" hidden={!shown("host-load-battery")}>
-                    <HostLoadInputSetting input="battery" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk" hidden={!shown("host-load-disk")}>
-                    <HostLoadInputSetting input="disk" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk-fill" hidden={!shown("host-load-disk-fill")}>
-                    <HostLoadDiskGuardSetting guard="fill" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk-coverage" hidden={!shown("host-load-disk-coverage")}>
-                    <HostLoadDiskGuardSetting guard="coverage" active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
-                  <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
-                    <WatchScopeSetting />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
-                  <div data-setting="trusted-folders" hidden={!shown("trusted-folders")}>
-                    <TrustedFoldersSetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin"])}>
-                  <h3 class="gp-label">MCP plugin</h3>
-                  <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
-                    <p class="text-textMuted text-micro mb-2">
-                      Claude Code, Codex, Cursor, Antigravity, and OpenCode connect through the unified
-                      Waylode plugin package, which ships a manifest for each. The default copy below
-                      includes <code class="font-mono">.codex-plugin/plugin.json</code> +
-                      <code class="font-mono">.mcp.json</code> plus host configs; all of them speak
-                      MCP 2026-07-28. The Insights discovery surface is read-only by default (mutating
-                      tools require explicit invocation).
-                    </p>
-                    {#if mcpError}
-                      <div
-                        class="flex items-start gap-1.5 text-warn text-micro mb-2"
-                      >
-                        <AlertTriangle size={12} class="shrink-0 mt-px" />
-                        <span>{mcpError}</span>
+                      <div class="flex items-start gap-1.5 text-micro"
+                        class:text-warn={apple !== null && !appleReady(apple)}
+                        class:text-textMuted={apple === null || appleReady(apple)}>
+                        {#if apple !== null && !appleReady(apple)}
+                          <AlertTriangle size={12} class="shrink-0 mt-px" />
+                        {/if}
+                        <!-- Already specific to the cause. A build compiled without
+                             the bridge says exactly that, and never blames the Mac:
+                             this row is the only place that answer is ever shown,
+                             because the per-task control hides an option nothing in
+                             the app can enable. -->
+                        <span data-testid="apple-intelligence-status">
+                          {apple?.detail ?? "Checking whether Apple Intelligence is available…"}
+                        </span>
                       </div>
-                    {:else if !mcpInfo}
-                      <p class="text-textMuted text-micro mb-2" data-testid="mcp-info-pending">Reading plugin info…</p>
-                    {:else}
-                      <div class="space-y-1.5 rounded-xl border border-edge bg-surfaceHover/40 p-2.5">
-                        <div class="flex items-start gap-2">
-                          <Plug size={13} class="text-accent shrink-0 mt-0.5" />
-                          <div class="min-w-0">
-                            <div class="text-textPrimary text-meta font-medium">
-                              {mcpInfo.server_name} · MCP {mcpInfo.protocol_version}
-                            </div>
-                            <div class="text-textMuted text-micro font-mono break-all">
-                              {#if mcpInfo.binary_found}
-                                {mcpInfo.binary_path}
-                              {:else}
-                                {mcpInfo.binary_error}
-                              {/if}
-                            </div>
-                            <div class="text-textMuted text-micro font-mono break-all" data-testid="hook-binary-status">
-                              waylode-hook:
-                              {#if mcpInfo.hook_found}
-                                {mcpInfo.hook_path}
-                              {:else}
-                                not reachable. {mcpInfo.hook_error}
-                              {/if}
-                            </div>
-                            {#if !mcpInfo.binary_on_path || !mcpInfo.hook_on_path}
-                              <div class="text-warn text-micro mt-1" data-testid="path-status">
-                                {#if !mcpInfo.binary_on_path && !mcpInfo.hook_on_path}
-                                  <code class="font-mono">waylode-mcp</code> and <code class="font-mono">waylode-hook</code> are not on PATH, so the plugin's own manifests cannot start them.
-                                {:else if !mcpInfo.binary_on_path}
-                                  <code class="font-mono">waylode-mcp</code> is not on PATH, so the plugin's own manifest cannot start it.
-                                {:else}
-                                  <code class="font-mono">waylode-hook</code> is not on PATH, so the plugin's own hooks cannot start it and the collision guard and command gate are off.
-                                {/if}
-                                Copy the manifests below instead: they name the binaries by absolute path.
+                      <button
+                        type="button"
+                        onclick={() => void loadApple()}
+                        class="gp-btn mt-2" data-size="sm"
+                      >
+                        Refresh
+                      </button>
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["lappi"])}>
+                    <div data-setting="lappi" hidden={!shown("lappi")}>
+                      <LappiSettings active={isOpen && activeSection === "agents"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>
+                    <div data-setting="host-load" hidden={!shown("host-load")}>
+                      <HostLoadSetting active={isOpen && activeSection === "agents"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["idle-memory"])}>
+                    <div data-setting="idle-memory" hidden={!shown("idle-memory")}>
+                      <IdleMemorySetting active={isOpen && activeSection === "agents"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(HOST_LOAD_INPUT_ROWS)}>
+                    <h3 class="gp-label">Host load inputs</h3>
+                    <div data-setting="host-load-swap" hidden={!shown("host-load-swap")}>
+                      <HostLoadInputSetting input="swap" active={isOpen && activeSection === "agents"} />
+                    </div>
+                    <div data-setting="host-load-compressor" hidden={!shown("host-load-compressor")}>
+                      <HostLoadInputSetting input={COMPRESSOR_INPUT} active={isOpen && activeSection === "agents"} />
+                    </div>
+                    <div data-setting="host-load-cpu" hidden={!shown("host-load-cpu")}>
+                      <HostLoadInputSetting input="load" active={isOpen && activeSection === "agents"} />
+                    </div>
+                    <div data-setting="host-load-thermal" hidden={!shown("host-load-thermal")}>
+                      <HostLoadInputSetting input="thermal" active={isOpen && activeSection === "agents"} />
+                    </div>
+                    <div data-setting="host-load-battery" hidden={!shown("host-load-battery")}>
+                      <HostLoadInputSetting input="battery" active={isOpen && activeSection === "agents"} />
+                    </div>
+                    <div data-setting="host-load-disk" hidden={!shown("host-load-disk")}>
+                      <HostLoadInputSetting input="disk" active={isOpen && activeSection === "agents"} />
+                    </div>
+                    <div data-setting="host-load-disk-fill" hidden={!shown("host-load-disk-fill")}>
+                      <HostLoadDiskGuardSetting guard="fill" active={isOpen && activeSection === "agents"} />
+                    </div>
+                    <div data-setting="host-load-disk-coverage" hidden={!shown("host-load-disk-coverage")}>
+                      <HostLoadDiskGuardSetting guard="coverage" active={isOpen && activeSection === "agents"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
+                    <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
+                      <WatchScopeSetting />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
+                    <div data-setting="trusted-folders" hidden={!shown("trusted-folders")}>
+                      <TrustedFoldersSetting active={isOpen && activeSection === "agents"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin"])}>
+                    <h3 class="gp-label">MCP plugin</h3>
+                    <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
+                      <p class="text-textMuted text-micro mb-2">
+                        Claude Code, Codex, Cursor, Antigravity, and OpenCode connect through the unified
+                        Waylode plugin package, which ships a manifest for each. The default copy below
+                        includes <code class="font-mono">.codex-plugin/plugin.json</code> +
+                        <code class="font-mono">.mcp.json</code> plus host configs; all of them speak
+                        MCP 2026-07-28. The Insights discovery surface is read-only by default (mutating
+                        tools require explicit invocation).
+                      </p>
+                      {#if mcpError}
+                        <div
+                          class="flex items-start gap-1.5 text-warn text-micro mb-2"
+                        >
+                          <AlertTriangle size={12} class="shrink-0 mt-px" />
+                          <span>{mcpError}</span>
+                        </div>
+                      {:else if !mcpInfo}
+                        <p class="text-textMuted text-micro mb-2" data-testid="mcp-info-pending">Reading plugin info…</p>
+                      {:else}
+                        <div class="space-y-1.5 rounded-xl border border-edge bg-surfaceHover/40 p-2.5">
+                          <div class="flex items-start gap-2">
+                            <Plug size={13} class="text-accent shrink-0 mt-0.5" />
+                            <div class="min-w-0">
+                              <div class="text-textPrimary text-meta font-medium">
+                                {mcpInfo.server_name} · MCP {mcpInfo.protocol_version}
                               </div>
-                            {/if}
-                            <div class="text-textMuted text-micro mt-1">
-                              {#if mcpInfo.plugin_found}
-                                Plugin: {mcpInfo.plugin_path}
-                                {#if mcpInfo.plugin_error.trim()}
-                                  <span class="text-warn break-all" data-testid="plugin-error">{mcpInfo.plugin_error.trim()}</span>
+                              <div class="text-textMuted text-micro font-mono break-all">
+                                {#if mcpInfo.binary_found}
+                                  {mcpInfo.binary_path}
+                                {:else}
+                                  {mcpInfo.binary_error}
                                 {/if}
-                              {:else}
-                                {mcpInfo.plugin_error}
+                              </div>
+                              <div class="text-textMuted text-micro font-mono break-all" data-testid="hook-binary-status">
+                                waylode-hook:
+                                {#if mcpInfo.hook_found}
+                                  {mcpInfo.hook_path}
+                                {:else}
+                                  not reachable. {mcpInfo.hook_error}
+                                {/if}
+                              </div>
+                              {#if !mcpInfo.binary_on_path || !mcpInfo.hook_on_path}
+                                <div class="text-warn text-micro mt-1" data-testid="path-status">
+                                  {#if !mcpInfo.binary_on_path && !mcpInfo.hook_on_path}
+                                    <code class="font-mono">waylode-mcp</code> and <code class="font-mono">waylode-hook</code> are not on PATH, so the plugin's own manifests cannot start them.
+                                  {:else if !mcpInfo.binary_on_path}
+                                    <code class="font-mono">waylode-mcp</code> is not on PATH, so the plugin's own manifest cannot start it.
+                                  {:else}
+                                    <code class="font-mono">waylode-hook</code> is not on PATH, so the plugin's own hooks cannot start it and the collision guard and command gate are off.
+                                  {/if}
+                                  Copy the manifests below instead: they name the binaries by absolute path.
+                                </div>
                               {/if}
+                              <div class="text-textMuted text-micro mt-1">
+                                {#if mcpInfo.plugin_found}
+                                  Plugin: {mcpInfo.plugin_path}
+                                  {#if mcpInfo.plugin_error.trim()}
+                                    <span class="text-warn break-all" data-testid="plugin-error">{mcpInfo.plugin_error.trim()}</span>
+                                  {/if}
+                                {:else}
+                                  {mcpInfo.plugin_error}
+                                {/if}
+                              </div>
                             </div>
                           </div>
+                          <div class="flex flex-wrap gap-1.5 pt-1">
+                            <button
+                              type="button"
+                              class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                              disabled={!mcpInfo.plugin_manifest_json}
+                              onclick={() => void copyMcp("plugin", mcpInfo?.plugin_manifest_json ?? "")}
+                            >
+                              {#if mcpCopied === "plugin"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                              .codex-plugin/plugin.json
+                            </button>
+                            <button
+                              type="button"
+                              class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                              disabled={!mcpInfo.mcp_config_json}
+                              onclick={() => void copyMcp("mcp", mcpInfo?.mcp_config_json ?? "")}
+                            >
+                              {#if mcpCopied === "mcp"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                              .mcp.json
+                            </button>
+                            <button
+                              type="button"
+                              class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                              disabled={!mcpInfo.hooks_config_json}
+                              onclick={() => void copyMcp("hooks", mcpInfo?.hooks_config_json ?? "")}
+                            >
+                              {#if mcpCopied === "hooks"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                              hooks.json
+                            </button>
+                            <button
+                              type="button"
+                              class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                              disabled={!mcpInfo.binary_found}
+                              onclick={() => void copyMcp("cursor", buildHostMcpConfig("cursor", mcpInfo?.binary_path ?? ""))}
+                            >
+                              {#if mcpCopied === "cursor"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                              Cursor mcp.json
+                            </button>
+                            <button
+                              type="button"
+                              class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                              disabled={!mcpInfo.binary_found}
+                              onclick={() => void copyMcp("antigravity", buildHostMcpConfig("antigravity", mcpInfo?.binary_path ?? ""))}
+                            >
+                              {#if mcpCopied === "antigravity"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                              Antigravity MCP config
+                            </button>
+                            <button
+                              type="button"
+                              class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                              disabled={!mcpInfo.binary_found}
+                              onclick={() => void copyMcp("opencode", buildHostMcpConfig("opencode", mcpInfo?.binary_path ?? ""))}
+                            >
+                              {#if mcpCopied === "opencode"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                              OpenCode opencode.json
+                            </button>
+                          </div>
+                          {#if mcpInfo.hooks_config_json}
+                            <p class="text-micro text-textMuted" data-testid="hooks-version-floor">
+                              On Windows the copied safety hooks block a call when waylode-hook cannot start only on Claude Code 2.1.295 or later; older versions let it through.
+                            </p>
+                          {/if}
+                          {#if mcpInfo.tools.length > 0}
+                            <details class="pt-1">
+                              <summary class="cursor-pointer text-micro text-textMuted">
+                                {mcpInfo.tools.length} tools (start with {FIRST_AGENT_TOOL})
+                              </summary>
+                              <ul class="mt-1 space-y-0.5 max-h-32 overflow-y-auto">
+                                {#each mcpInfo.tools as tool, i (`${tool.name}#${i}`)}
+                                  <li class="font-mono text-micro text-textPrimary">
+                                    {tool.name}
+                                    <span class="text-textMuted font-sans"> — {tool.title}</span>
+                                  </li>
+                                {/each}
+                              </ul>
+                            </details>
+                          {/if}
                         </div>
-                        <div class="flex flex-wrap gap-1.5 pt-1">
+                      {/if}
+                      <div class="pt-3">
+                        <AgentConnectPanel active={isOpen && activeSection === "agents"} />
+                      </div>
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>
+                    <div data-setting="external-tools" hidden={!shown("external-tools")} class="flex flex-col gap-2">
+                      <h4 class="gp-label">
+                        External CLIs
+                      </h4>
+                      <p class="text-textMuted text-micro">
+                        Install or update <span class="font-mono">{CLI_NAMES.codeMap}</span> (the code map) and
+                        <span class="font-mono">{CLI_NAMES.policy}</span> (policy checks) via the install ladder:
+                        PATH → prebuilt release → cargo/go install → local checkout. Env vars still win
+                        over saved config.
+                      </p>
+                      <button
+                        type="button"
+                        class="gp-btn" data-size="sm"
+                        onclick={runToolsSetup}
+                      >
+                        Run setup
+                      </button>
+                      <ExternalToolsPanel onInstalled={(tool) => { if (tool === "manvi") void harnessStore.reconnect(); }} />
+                      <div class="pt-3">
+                        <DevcouncilSuitePanel
+                          repoPath={$repoStore.currentPath}
+                          active={isOpen && activeSection === "agents"}
+                        />
+                      </div>
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>
+                    <!-- Part of the external-tools entry (it has no catalog row of
+                         its own), so it follows that entry's visibility. -->
+                    <div hidden={!shown("external-tools")}>
+                      <AgentIntegrationPanel
+                        repoPath={isOpen && activeSection === "agents"
+                          ? $repoStore.currentPath
+                          : null}
+                      />
+                    </div>
+                  </section>
+                </SettingsAdvancedDrawer>
+                </div>
+              {:else if entry.id === "system_power"}
+                <div class="flex flex-col gap-4">
+                  <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
+                    {#if isOpen && activeSection === "system_power"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>
+                    {#if isOpen && activeSection === "system_power"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
+                    {/if}
+                  </div>
+
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
+                    <h3 class="gp-label">Import and support</h3>
+                    <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
+                      <div>
+                        <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
+                        <p class="text-micro text-textMuted">
+                          Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        onclick={() => (workspaceImporterOpen = true)}
+                        data-testid="open-workspace-importer-btn"
+                      >
+                        Import from Cursor / VS Code / GitKraken…
+                      </button>
+                    </div>
+                    <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
+                      <DiagnosticsBundleCard />
+                    </div>
+                    <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
+                      <SettingToggle
+                        label="Offer to report crashes"
+                        description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
+                        ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
+                        checked={$interfaceStore.offerCrashReports}
+                        onchange={(next) => interfaceStore.setOfferCrashReports(next)}
+                      />
+                    </div>
+                  </section>
+
+                  <section
+                    class="gp-card p-4 flex flex-col gap-2"
+                    hidden={!any(["update-check", "update-betas", "update-now"])}
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <h3 class="gp-label">Releases</h3>
+                      <div class="flex items-center gap-2 text-micro text-textMuted">
+                        <span class="font-mono text-textPrimary" data-installed-version>v{APP_VERSION}</span>
+                        <span class="px-1.5 py-0.5 rounded bg-surfaceHover capitalize">{installedBuildChannel}</span>
+                        <span>Last checked: {lastCheckedLabel}</span>
+                      </div>
+                    </div>
+                    <div data-setting="update-check" hidden={!shown("update-check")}>
+                      <SettingToggle
+                        label="Check for new releases"
+                        description="Off by default. When on, Waylode contacts its own public repository at most once a day to compare release tags. It never downloads or installs anything."
+                        ariaLabel="Automatically check for new Waylode releases"
+                        checked={$interfaceStore.checkForUpdates}
+                        onchange={(next) => interfaceStore.setCheckForUpdates(next)}
+                      />
+                    </div>
+
+                    <div data-setting="update-betas" hidden={!shown("update-betas")}>
+                      <SettingToggle
+                        label="Include beta releases"
+                        description="Off by default. When on, a check also tells you about betas, which come before each stable release and get less testing. Applies to automatic checks and Check now."
+                        ariaLabel="Include beta releases in update checks"
+                        checked={$interfaceStore.includeBetaUpdates}
+                        onchange={(next) => interfaceStore.setIncludeBetaUpdates(next)}
+                      />
+                    </div>
+
+                    <div
+                      data-setting="update-now"
+                      hidden={!shown("update-now")}
+                      class="py-1.5 flex items-center justify-between gap-3"
+                    >
+                      <span class="text-textPrimary text-meta font-medium">Check now</span>
+                      <button
+                        type="button"
+                        onclick={runManualUpdateCheck}
+                        disabled={updateBusy}
+                        class="gp-btn flex items-center gap-1.5" data-size="sm"
+                      >
+                        <RefreshCw size={11} class={updateBusy ? "animate-spin" : ""} />
+                        {updateBusy ? "Checking…" : "Check"}
+                      </button>
+                    </div>
+
+                    {#if updateStatus}
+                      <div
+                        class="text-micro {updateStatus.kind === 'available'
+                          ? 'text-accent'
+                          : updateStatus.kind === 'failed'
+                            ? 'text-danger'
+                            : 'text-textMuted'}"
+                        role="status"
+                      >
+                        {updateStatus.message}
+                        {#if updateStatus.kind === "available" && updateUrl}
                           <button
                             type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.plugin_manifest_json}
-                            onclick={() => void copyMcp("plugin", mcpInfo?.plugin_manifest_json ?? "")}
+                            onclick={() => openExternalUrl(updateUrl)}
+                            class="underline underline-offset-2 hover:text-textPrimary ml-1"
                           >
-                            {#if mcpCopied === "plugin"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            .codex-plugin/plugin.json
+                            View release
                           </button>
+                          {#if !updateAlreadySkipped}
+                            <button
+                              type="button"
+                              onclick={skipAvailableUpdate}
+                              class="underline underline-offset-2 text-textMuted hover:text-textPrimary ml-2"
+                            >
+                              Skip this version
+                            </button>
+                          {:else}
+                            <span class="ml-2 text-textMuted">(Skipped)</span>
+                          {/if}
+                        {:else if updateStatus.kind === "failed" && updateUrl}
                           <button
                             type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.mcp_config_json}
-                            onclick={() => void copyMcp("mcp", mcpInfo?.mcp_config_json ?? "")}
+                            onclick={() => openExternalUrl(updateUrl)}
+                            class="underline underline-offset-2 hover:text-textPrimary ml-1"
                           >
-                            {#if mcpCopied === "mcp"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            .mcp.json
+                            Open releases page
                           </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.hooks_config_json}
-                            onclick={() => void copyMcp("hooks", mcpInfo?.hooks_config_json ?? "")}
-                          >
-                            {#if mcpCopied === "hooks"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            hooks.json
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.binary_found}
-                            onclick={() => void copyMcp("cursor", buildHostMcpConfig("cursor", mcpInfo?.binary_path ?? ""))}
-                          >
-                            {#if mcpCopied === "cursor"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            Cursor mcp.json
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.binary_found}
-                            onclick={() => void copyMcp("antigravity", buildHostMcpConfig("antigravity", mcpInfo?.binary_path ?? ""))}
-                          >
-                            {#if mcpCopied === "antigravity"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            Antigravity MCP config
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.binary_found}
-                            onclick={() => void copyMcp("opencode", buildHostMcpConfig("opencode", mcpInfo?.binary_path ?? ""))}
-                          >
-                            {#if mcpCopied === "opencode"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            OpenCode opencode.json
-                          </button>
-                        </div>
-                        {#if mcpInfo.hooks_config_json}
-                          <p class="text-micro text-textMuted" data-testid="hooks-version-floor">
-                            On Windows the copied safety hooks block a call when waylode-hook cannot start only on Claude Code 2.1.295 or later; older versions let it through.
-                          </p>
-                        {/if}
-                        {#if mcpInfo.tools.length > 0}
-                          <details class="pt-1">
-                            <summary class="cursor-pointer text-micro text-textMuted">
-                              {mcpInfo.tools.length} tools (start with {FIRST_AGENT_TOOL})
-                            </summary>
-                            <ul class="mt-1 space-y-0.5 max-h-32 overflow-y-auto">
-                              {#each mcpInfo.tools as tool, i (`${tool.name}#${i}`)}
-                                <li class="font-mono text-micro text-textPrimary">
-                                  {tool.name}
-                                  <span class="text-textMuted font-sans"> — {tool.title}</span>
-                                </li>
-                              {/each}
-                            </ul>
-                          </details>
                         {/if}
                       </div>
                     {/if}
-                    <div class="pt-3">
-                      <AgentConnectPanel active={isOpen && activeSection === "agents"} />
-                    </div>
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>
-                  <div data-setting="external-tools" hidden={!shown("external-tools")} class="flex flex-col gap-2">
-                    <h4 class="gp-label">
-                      External CLIs
-                    </h4>
-                    <p class="text-textMuted text-micro">
-                      Install or update <span class="font-mono">{CLI_NAMES.codeMap}</span> (the code map) and
-                      <span class="font-mono">{CLI_NAMES.policy}</span> (policy checks) via the install ladder:
-                      PATH → prebuilt release → cargo/go install → local checkout. Env vars still win
-                      over saved config.
-                    </p>
-                    <button
-                      type="button"
-                      class="gp-btn" data-size="sm"
-                      onclick={runToolsSetup}
-                    >
-                      Run setup
-                    </button>
-                    <ExternalToolsPanel onInstalled={(tool) => { if (tool === "manvi") void harnessStore.reconnect(); }} />
-                    <div class="pt-3">
-                      <DevcouncilSuitePanel
-                        repoPath={$repoStore.currentPath}
-                        active={isOpen && activeSection === "agents"}
-                      />
-                    </div>
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>
-                  <!-- Part of the external-tools entry (it has no catalog row of
-                       its own), so it follows that entry's visibility. -->
-                  <div hidden={!shown("external-tools")}>
-                    <AgentIntegrationPanel
-                      repoPath={isOpen && activeSection === "agents"
-                        ? $repoStore.currentPath
-                        : null}
-                    />
-                  </div>
-                </section>
-                </div>
-              {:else if entry.id === "permissions"}
-                <PermissionsSettings
-                  active={isOpen && activeSection === "permissions"}
-                  {shown}
-                  filtering={!filter.all}
-                />
-              {:else if entry.id === "hygiene"}
-                <div class="flex flex-col gap-4">
-                  <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
-                    {#if isOpen && activeSection === "hygiene"}<HygieneDefaultsPanel />{/if}
-                  </div>
-                  <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
-                </div>
-              {:else if entry.id === "awake"}
-                <AwakeSettings
-                  {shown}
-                  filtering={!filter.all}
-                  active={isOpen && activeSection === "awake"}
-                />
-              {:else if entry.id === "updates"}
-                <section
-                  class="gp-card p-4 flex flex-col gap-2"
-                  hidden={!any(["update-check", "update-betas", "update-now"])}
-                >
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <h3 class="gp-label">Releases</h3>
-                    <div class="flex items-center gap-2 text-micro text-textMuted">
-                      <span class="font-mono text-textPrimary" data-installed-version>v{APP_VERSION}</span>
-                      <span class="px-1.5 py-0.5 rounded bg-surfaceHover capitalize">{installedBuildChannel}</span>
-                      <span>Last checked: {lastCheckedLabel}</span>
-                    </div>
-                  </div>
-                  <div data-setting="update-check" hidden={!shown("update-check")}>
-                    <SettingToggle
-                      label="Check for new releases"
-                      description="Off by default. When on, Waylode contacts its own public repository at most once a day to compare release tags. It never downloads or installs anything."
-                      ariaLabel="Automatically check for new Waylode releases"
-                      checked={$interfaceStore.checkForUpdates}
-                      onchange={(next) => interfaceStore.setCheckForUpdates(next)}
-                    />
-                  </div>
 
-                  <div data-setting="update-betas" hidden={!shown("update-betas")}>
-                    <SettingToggle
-                      label="Include beta releases"
-                      description="Off by default. When on, a check also tells you about betas, which come before each stable release and get less testing. Applies to automatic checks and Check now."
-                      ariaLabel="Include beta releases in update checks"
-                      checked={$interfaceStore.includeBetaUpdates}
-                      onchange={(next) => interfaceStore.setIncludeBetaUpdates(next)}
-                    />
-                  </div>
+                    {#if updateOpenError}
+                      <div class="text-micro text-danger" role="alert">
+                        {updateOpenError}
+                      </div>
+                    {/if}
 
-                  <div
-                    data-setting="update-now"
-                    hidden={!shown("update-now")}
-                    class="py-1.5 flex items-center justify-between gap-3"
-                  >
-                    <span class="text-textPrimary text-meta font-medium">Check now</span>
-                    <button
-                      type="button"
-                      onclick={runManualUpdateCheck}
-                      disabled={updateBusy}
-                      class="gp-btn flex items-center gap-1.5" data-size="sm"
-                    >
-                      <RefreshCw size={11} class={updateBusy ? "animate-spin" : ""} />
-                      {updateBusy ? "Checking…" : "Check"}
-                    </button>
-                  </div>
-
-                  {#if updateStatus}
-                    <div
-                      class="text-micro {updateStatus.kind === 'available'
-                        ? 'text-accent'
-                        : updateStatus.kind === 'failed'
-                          ? 'text-danger'
-                          : 'text-textMuted'}"
-                      role="status"
-                    >
-                      {updateStatus.message}
-                      {#if updateStatus.kind === "available" && updateUrl}
-                        <button
-                          type="button"
-                          onclick={() => openExternalUrl(updateUrl)}
-                          class="underline underline-offset-2 hover:text-textPrimary ml-1"
-                        >
-                          View release
-                        </button>
-                        {#if !updateAlreadySkipped}
-                          <button
-                            type="button"
-                            onclick={skipAvailableUpdate}
-                            class="underline underline-offset-2 text-textMuted hover:text-textPrimary ml-2"
-                          >
-                            Skip this version
-                          </button>
-                        {:else}
-                          <span class="ml-2 text-textMuted">(Skipped)</span>
+                    {#if installGuidance && displayedUpdate}
+                      <div class="mt-1 rounded-lg border border-edge bg-background/60 p-3 flex flex-col gap-2 text-micro">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="font-medium text-textPrimary">{installGuidance.title}</span>
+                          {#if displayedUpdate.checksumsUrl}
+                            <button
+                              type="button"
+                              onclick={() => openExternalUrl(displayedUpdate.checksumsUrl ?? "")}
+                              class="underline underline-offset-2 text-textMuted hover:text-textPrimary"
+                            >
+                              SHA256SUMS.txt
+                            </button>
+                          {/if}
+                        </div>
+                        <p class="text-textMuted leading-relaxed">{installGuidance.steps}</p>
+                        {#if checksumsCommand}
+                          <div class="flex items-center justify-between gap-2 rounded border border-edge bg-surface px-2 py-1.5 font-mono text-meta text-textPrimary">
+                            <code class="truncate">{checksumsCommand}</code>
+                            <button
+                              type="button"
+                              onclick={() => copyMcp("update-checksum", checksumsCommand)}
+                              class="gp-btn shrink-0 flex items-center gap-1"
+                              data-size="sm"
+                              aria-label="Copy SHA-256 verification command"
+                            >
+                              {#if mcpCopied === "update-checksum"}
+                                <Check size={11} />
+                                Copied
+                              {:else}
+                                <Copy size={11} />
+                                Copy
+                              {/if}
+                            </button>
+                          </div>
                         {/if}
-                      {:else if updateStatus.kind === "failed" && updateUrl}
-                        <button
-                          type="button"
-                          onclick={() => openExternalUrl(updateUrl)}
-                          class="underline underline-offset-2 hover:text-textPrimary ml-1"
-                        >
-                          Open releases page
-                        </button>
-                      {/if}
-                    </div>
-                  {/if}
-
-                  {#if updateOpenError}
-                    <div class="text-micro text-danger" role="alert">
-                      {updateOpenError}
-                    </div>
-                  {/if}
-
-                  {#if installGuidance && displayedUpdate}
-                    <div class="mt-1 rounded-lg border border-edge bg-background/60 p-3 flex flex-col gap-2 text-micro">
-                      <div class="flex items-center justify-between gap-2">
-                        <span class="font-medium text-textPrimary">{installGuidance.title}</span>
-                        {#if displayedUpdate.checksumsUrl}
-                          <button
-                            type="button"
-                            onclick={() => openExternalUrl(displayedUpdate.checksumsUrl ?? "")}
-                            class="underline underline-offset-2 text-textMuted hover:text-textPrimary"
-                          >
-                            SHA256SUMS.txt
-                          </button>
+                        {#if installGuidance.warning}
+                          <p class="flex items-start gap-1.5 text-warn leading-relaxed">
+                            <AlertTriangle size={12} class="shrink-0 mt-0.5" />
+                            <span>{installGuidance.warning}</span>
+                          </p>
                         {/if}
                       </div>
-                      <p class="text-textMuted leading-relaxed">{installGuidance.steps}</p>
-                      {#if checksumsCommand}
-                        <div class="flex items-center justify-between gap-2 rounded border border-edge bg-surface px-2 py-1.5 font-mono text-meta text-textPrimary">
-                          <code class="truncate">{checksumsCommand}</code>
-                          <button
-                            type="button"
-                            onclick={() => copyMcp("update-checksum", checksumsCommand)}
-                            class="gp-btn shrink-0 flex items-center gap-1"
-                            data-size="sm"
-                            aria-label="Copy SHA-256 verification command"
-                          >
-                            {#if mcpCopied === "update-checksum"}
-                              <Check size={11} />
-                              Copied
-                            {:else}
-                              <Copy size={11} />
-                              Copy
-                            {/if}
-                          </button>
-                        </div>
-                      {/if}
-                      {#if installGuidance.warning}
-                        <p class="flex items-start gap-1.5 text-warn leading-relaxed">
-                          <AlertTriangle size={12} class="shrink-0 mt-0.5" />
-                          <span>{installGuidance.warning}</span>
-                        </p>
+                    {/if}
+                  </section>
+
+                  <PermissionsSettings
+                    active={isOpen && activeSection === "system_power"}
+                    {shown}
+                    filtering={!filter.all}
+                  />
+
+                  <SettingsAdvancedDrawer
+                    id="system_power"
+                    title="Advanced Power, Mods & Dotfile Controls"
+                    summary="Raw JSON dotfile export, installed mods, and macOS Keep Awake lid-closed rules"
+                    count={SYSTEM_POWER_ADVANCED_IDS.filter(shown).length}
+                    visible={any(SYSTEM_POWER_ADVANCED_IDS)}
+                    filtering={!filter.all}
+                  >
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
+                      <div data-setting="config-portability" hidden={!shown("config-portability")}>
+                        <KeybindingsSettings mode="portability" />
+                      </div>
+                    </section>
+                    <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
+                      {#if isOpen && activeSection === "system_power"}
+                        <LazyMount load={loadModsSection} name="Mods manager" />
                       {/if}
                     </div>
-                  {/if}
-                </section>
+                    <AwakeSettings
+                      {shown}
+                      filtering={!filter.all}
+                      active={isOpen && activeSection === "system_power"}
+                    />
+                  </SettingsAdvancedDrawer>
+                </div>
               {/if}
             </div>
           {/each}
@@ -2315,3 +2266,11 @@
     />
   {/if}
 {/if}
+
+<style>
+  [data-settings-filtering="true"] :global([data-setting]:not([hidden])) {
+    border-radius: var(--gp-r-md);
+    outline: 1px solid color-mix(in srgb, var(--accent, currentColor) 45%, transparent);
+    outline-offset: 3px;
+  }
+</style>

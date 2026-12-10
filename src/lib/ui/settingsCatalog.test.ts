@@ -238,7 +238,7 @@ describe("search on a host missing a capability", () => {
       }),
     );
     expect(result.settings).toContain("hide-dock");
-    expect(result.sections).toContain("layout");
+    expect(result.sections).toContain("general");
   });
 
   it("keeps a whole-section match free of unsupported controls", () => {

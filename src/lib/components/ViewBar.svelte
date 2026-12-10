@@ -38,6 +38,7 @@
   import { swapRow } from "../ui/headerMotion";
   import { registerContextSlot, reportViewBarWidth } from "../ui/headerSlots";
   import ScrollCue from "./ScrollCue.svelte";
+  import HeaderDisplayPopover from "./HeaderDisplayPopover.svelte";
   import PageSearch from "./PageSearch.svelte";
   import TerminalPill from "./TerminalPill.svelte";
   import ViewTabBar from "./ViewTabBar.svelte";
@@ -292,6 +293,8 @@
         <span class="hidden @min-[1100px]:inline" aria-hidden="true">uncommitted</span>
       </button>
     {/if}
+
+    <HeaderDisplayPopover />
 
     <button
       type="button"

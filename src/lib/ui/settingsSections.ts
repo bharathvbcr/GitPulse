@@ -1,33 +1,46 @@
-import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
-
 /**
- * The Settings modal's category rail.
+ * The Settings modal's 5-domain category rail.
  *
- * One catalog so the rail, the panel switch and the contract test all derive
- * from the same list: adding a category here and its panel branch is the whole
- * change, and a category without a panel fails the test rather than rendering
- * an empty pane.
+ * One catalog so the rail, the panel switch, legacy deep-link aliases, and the
+ * contract tests all derive from the same list: adding a category here and its
+ * panel branch is the whole change, and a category without a panel fails the
+ * test rather than rendering an empty pane.
  */
 export const SETTINGS_SECTION_IDS = [
+  "general",
   "appearance",
-  "layout",
-  "views",
-  "features",
-  "mods",
-  "terminal",
-  "profiles",
-  "graph",
-  "diff",
-  "analysis",
-  "keybindings",
+  "git_terminal",
   "agents",
-  "permissions",
-  "hygiene",
-  "awake",
-  "updates",
+  "system_power",
 ] as const;
 
 export type SettingsSectionId = (typeof SETTINGS_SECTION_IDS)[number];
+
+/**
+ * All 16 legacy Settings section IDs mapped onto the 5 canonical domains so
+ * existing `waylode:open-settings` deep links, palette entries, and native
+ * events resolve cleanly without losing their destination.
+ */
+export const LEGACY_SETTINGS_SECTION_ALIASES = {
+  appearance: "appearance",
+  layout: "general",
+  views: "general",
+  features: "general",
+  keybindings: "general",
+  graph: "git_terminal",
+  diff: "git_terminal",
+  analysis: "git_terminal",
+  hygiene: "git_terminal",
+  terminal: "git_terminal",
+  agents: "agents",
+  profiles: "system_power",
+  mods: "system_power",
+  permissions: "system_power",
+  awake: "system_power",
+  updates: "system_power",
+} as const satisfies Record<string, SettingsSectionId>;
+
+export type LegacySettingsSectionId = keyof typeof LEGACY_SETTINGS_SECTION_ALIASES;
 
 export interface SettingsSection {
   readonly id: SettingsSectionId;
@@ -39,86 +52,29 @@ export interface SettingsSection {
 
 export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   {
+    id: "general",
+    label: "General",
+    summary: "Window layout, header views, keybindings, and feature visibility.",
+  },
+  {
     id: "appearance",
     label: "Appearance",
-    summary: "Theme, colors, type, shape, material, motion and density.",
+    summary: "Theme, colors, typography, shape, material, motion, and density.",
   },
   {
-    id: "layout",
-    label: "Layout",
-    summary: "Which parts of the window frame stay on screen.",
-  },
-  {
-    id: "views",
-    label: "Views",
-    summary: "Which views the header lists. Hidden ones stay in the command palette.",
-  },
-  {
-    id: "features",
-    label: "Features",
-    summary: "Turn views, sections and background work off. Unlike Views, this closes every door.",
-  },
-  {
-    id: "mods",
-    label: "Mods",
-    summary: "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
-  },
-  {
-    id: "terminal",
-    label: "Terminal",
-    summary: "Dock placement, fonts, scrollback buffers, input, and WebGL rendering.",
-  },
-  {
-    id: "profiles",
-    label: "Profiles & Sync",
-    summary: "Switch workspace presets or export and import portable settings.",
-  },
-  {
-    id: "graph",
-    label: "Commit graph",
-    summary: "Graph width, which refs are drawn and the author gutter.",
-  },
-  {
-    id: "diff",
-    label: "Diff & code",
-    summary: "How a diff opens, and how code is drawn everywhere.",
-  },
-  {
-    id: "analysis",
-    label: "Analysis",
-    summary: "Work Waylode may run against the repository itself.",
-  },
-  {
-    id: "keybindings",
-    label: "Keybindings",
-    summary: "Custom keymaps, Vim triage preset, tmux leader key, and dotfile config export/import.",
+    id: "git_terminal",
+    label: "Git & Terminal",
+    summary: "Commit graph, diff defaults, repository analysis, hygiene, and terminal.",
   },
   {
     id: "agents",
     label: "Agents",
-    summary:
-      "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
+    summary: "Core agent defaults, session limits, model routing, and host load.",
   },
   {
-    id: "permissions",
-    label: "Privacy & Permissions",
-    summary: PRIVACY_PERMISSIONS_SUMMARY,
-  },
-  {
-    id: "hygiene",
-    label: "Repository hygiene",
-    summary:
-      "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
-  },
-  {
-    id: "awake",
-    label: "Keep Awake",
-    summary: KEEP_AWAKE_SUMMARY,
-  },
-  {
-    id: "updates",
-    label: "Updates",
-    summary: "Whether Waylode checks its own repository for releases.",
+    id: "system_power",
+    label: "System & Power",
+    summary: "Profiles, mods, privacy permissions, Keep Awake, diagnostics, and updates.",
   },
 ];
 
@@ -127,4 +83,16 @@ export function isSettingsSectionId(value: unknown): value is SettingsSectionId 
     typeof value === "string" &&
     (SETTINGS_SECTION_IDS as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Resolves either a canonical 5-tab section ID or any of the 16 legacy section
+ * IDs to its canonical `SettingsSectionId`, returning `null` for unknown values.
+ */
+export function resolveSettingsSectionId(value: unknown): SettingsSectionId | null {
+  if (isSettingsSectionId(value)) return value;
+  if (typeof value === "string" && Object.prototype.hasOwnProperty.call(LEGACY_SETTINGS_SECTION_ALIASES, value)) {
+    return LEGACY_SETTINGS_SECTION_ALIASES[value as LegacySettingsSectionId];
+  }
+  return null;
 }

@@ -31,6 +31,27 @@
   import ThemeFileSettings from "./ThemeFileSettings.svelte";
   import ThemeGallery from "./ThemeGallery.svelte";
   import WallpaperSettings from "./WallpaperSettings.svelte";
+  import SettingsAdvancedDrawer from "./settings/SettingsAdvancedDrawer.svelte";
+
+  const APPEARANCE_ADVANCED_IDS = [
+    "appearance.logoStyle",
+    "appearance.logoPalette",
+    "corner-style",
+    "material-intensity",
+    "float-blur",
+    "background-field",
+    "transparency",
+    "native-glass",
+    "motion",
+    "high-refresh",
+    "terminal-screen-reader",
+    "terminal-gpu",
+    "terminal-option-as-meta",
+    "terminal-smooth-wheel",
+    "terminal-copy-on-select",
+    "terminal-agent-composer",
+    "terminal-scrollback",
+  ] as const;
 
   /**
    * Settings -> Appearance, in the seven groups of the design language (§11):
@@ -326,66 +347,6 @@
     </div>
   </section>
 
-  <!-- Brand -->
-  <section
-    class="gp-card p-4 flex flex-col gap-3"
-    hidden={!any(["appearance.logoStyle", "appearance.logoPalette"])}
-    data-group="brand"
-  >
-    <h3 class="gp-label">Brand mark</h3>
-    <div data-setting="appearance.logoStyle" hidden={!shown("appearance.logoStyle")} class="flex flex-col gap-2">
-      <div class="text-meta font-medium text-textPrimary">Logo mark</div>
-      <div class="grid grid-cols-1 gap-2 sm:grid-cols-3" role="group" aria-label="Logo mark">
-        {#each BRAND_LOGO_STYLES as style (style.id)}
-          {@const picked = prefs.logoStyle === style.id}
-          <button
-            type="button"
-            aria-pressed={picked}
-            data-logo-style={style.id}
-            title={style.description}
-            onclick={() => interfaceStore.setLogoStyle(style.id)}
-            class="flex items-center gap-2.5 rounded-lg border p-2 text-left transition-colors {picked
-              ? 'border-accent bg-accent/10'
-              : 'border-edge hover:bg-surfaceHover'}"
-          >
-            <Logo size={24} variant="badge" logoStyle={style.id} logoPalette={prefs.logoPalette} />
-            <span class="min-w-0 flex-1">
-              <span class="block truncate text-meta font-medium text-textPrimary">{style.label}</span>
-              <span class="block truncate text-micro text-textMuted">{style.description}</span>
-            </span>
-          </button>
-        {/each}
-      </div>
-    </div>
-
-    <div data-setting="appearance.logoPalette" hidden={!shown("appearance.logoPalette")} class="flex flex-col gap-2">
-      <div class="text-meta font-medium text-textPrimary">Logo palette</div>
-      <div class="flex flex-wrap items-center gap-2" role="group" aria-label="Logo palette">
-        {#each BRAND_LOGO_PALETTES as palette (palette.id)}
-          {@const picked = prefs.logoPalette === palette.id}
-          <button
-            type="button"
-            aria-pressed={picked}
-            aria-label="{palette.label} logo palette"
-            title="{palette.label} logo palette"
-            data-logo-palette={palette.id}
-            onclick={() => interfaceStore.setLogoPalette(palette.id)}
-            class="inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-meta transition-colors {picked
-              ? 'border-accent bg-accent/10 text-textPrimary'
-              : 'border-edge text-textMuted hover:bg-surfaceHover hover:text-textPrimary'}"
-          >
-            <span
-              aria-hidden="true"
-              class="size-3.5 shrink-0 rounded-full border border-edge"
-              style="background-image: {brandGradientCss(palette.id, theme)};"
-            ></span>
-            <span>{palette.label}</span>
-          </button>
-        {/each}
-      </div>
-    </div>
-  </section>
-
   <!-- Colors -->
   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["accent"])} data-group="colors">
     <h3 class="gp-label">Colors</h3>
@@ -546,6 +507,167 @@
     {/if}
   </section>
 
+  <!-- Density -->
+  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["density"])} data-group="density">
+    <h3 class="gp-label">Density</h3>
+    <div data-setting="density" hidden={!shown("density")} class="flex flex-col gap-1.5">
+      <SettingSegment
+        ariaLabel="Density"
+        options={DENSITY_OPTIONS}
+        value={prefs.density}
+        onselect={(density) => interfaceStore.setDensity(density)}
+      />
+      <p class="text-micro text-textMuted">
+        Sets row height, header height and padding everywhere, and how tightly the commit graph, branch list, diff
+        and file tree pack their rows.
+      </p>
+    </div>
+  </section>
+
+  <!-- Interface -->
+  <section
+    class="gp-card p-4 flex flex-col gap-3"
+    hidden={!any(["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"])}
+    data-group="interface"
+  >
+    <h3 class="gp-label">Interface</h3>
+    <div data-setting="timestamps" hidden={!shown("timestamps")} class="flex flex-col gap-1.5">
+      <div class="flex items-center justify-between">
+        <span class="text-meta text-textMuted">Timestamps</span>
+        <span class="font-mono text-meta text-textMuted">
+          {formatTimestamp(TIMESTAMP_SAMPLE, prefs.timestampStyle, TIMESTAMP_SAMPLE_NOW)}
+        </span>
+      </div>
+      <SettingSegment
+        ariaLabel="Timestamp style"
+        options={TIMESTAMP_OPTIONS}
+        value={prefs.timestampStyle}
+        onselect={(style) => interfaceStore.setTimestampStyle(style)}
+      />
+      <p class="text-micro text-textMuted">
+        Applies to the commit list, branch tooltips, the diff's change picker, Work and the stack. Hovering a commit
+        time in the list shows the other form, and the graph's node card keeps showing both whichever way this is
+        set.
+      </p>
+    </div>
+
+    <div data-setting="branch-rows" hidden={!shown("branch-rows")} class="flex flex-col gap-1.5">
+      <div class="text-meta text-textMuted">Sidebar branch rows</div>
+      <SettingSegment
+        ariaLabel="Sidebar branch row layout"
+        options={BRANCH_ROW_OPTIONS}
+        value={prefs.branchRowLayout}
+        onselect={(layout) => interfaceStore.setBranchRowLayout(layout)}
+      />
+      <p class="text-micro text-textMuted">
+        On one line the branch name is the only thing that can shrink, so a row of counters and buttons squeezes it
+        down to a few characters. Two lines give the name the full width and move every number — lines changed,
+        ahead and behind, files, age and author — underneath it. Three lines also give the age and author a line of
+        their own, so a branch with many numbers never loses the author to them. Density still sets how tall each
+        line is.
+      </p>
+    </div>
+
+    <div
+      data-setting="coach-marks"
+      hidden={!shown("coach-marks")}
+      class="flex items-center justify-between gap-3"
+    >
+      <div class="min-w-0">
+        <div class="text-meta font-medium text-textPrimary">First-run coach marks</div>
+        <div class="text-micro text-textMuted">Bring back the one-time tips shown on a fresh install.</div>
+      </div>
+      <button type="button" onclick={onResetTips} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">
+        Reset tips
+      </button>
+      {#if tipsStatus}<span class="text-micro text-textMuted" role="status">{tipsStatus}</span>{/if}
+    </div>
+
+    <div
+      data-setting="walkthrough-replay"
+      hidden={!shown("walkthrough-replay")}
+      class="flex items-center justify-between gap-3"
+    >
+      <div class="min-w-0">
+        <div class="text-meta font-medium text-textPrimary">Guided walkthrough</div>
+        <div class="text-micro text-textMuted">
+          Replay the six-step tour. It starts from where you left off, or from the beginning once finished.
+        </div>
+      </div>
+      <button type="button" onclick={onReplayTour} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">
+        Replay tour
+      </button>
+    </div>
+  </section>
+
+  <SettingsAdvancedDrawer
+    id="appearance"
+    title="Advanced Material, Motion &amp; Terminal Controls"
+    summary="Brand mark, corner radius, glass materials, 120 Hz, and terminal rendering"
+    count={APPEARANCE_ADVANCED_IDS.filter(shown).length}
+    visible={any(APPEARANCE_ADVANCED_IDS) || (!nativeMaterial && !filtering)}
+    {filtering}
+  >
+  <!-- Brand -->
+  <section
+    class="gp-card p-4 flex flex-col gap-3"
+    hidden={!any(["appearance.logoStyle", "appearance.logoPalette"])}
+    data-group="brand"
+  >
+    <h3 class="gp-label">Brand mark</h3>
+    <div data-setting="appearance.logoStyle" hidden={!shown("appearance.logoStyle")} class="flex flex-col gap-2">
+      <div class="text-meta font-medium text-textPrimary">Logo mark</div>
+      <div class="grid grid-cols-1 gap-2 sm:grid-cols-3" role="group" aria-label="Logo mark">
+        {#each BRAND_LOGO_STYLES as style (style.id)}
+          {@const picked = prefs.logoStyle === style.id}
+          <button
+            type="button"
+            aria-pressed={picked}
+            data-logo-style={style.id}
+            title={style.description}
+            onclick={() => interfaceStore.setLogoStyle(style.id)}
+            class="flex items-center gap-2.5 rounded-lg border p-2 text-left transition-colors {picked
+              ? 'border-accent bg-accent/10'
+              : 'border-edge hover:bg-surfaceHover'}"
+          >
+            <Logo size={24} variant="badge" logoStyle={style.id} logoPalette={prefs.logoPalette} />
+            <span class="min-w-0 flex-1">
+              <span class="block truncate text-meta font-medium text-textPrimary">{style.label}</span>
+              <span class="block truncate text-micro text-textMuted">{style.description}</span>
+            </span>
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div data-setting="appearance.logoPalette" hidden={!shown("appearance.logoPalette")} class="flex flex-col gap-2">
+      <div class="text-meta font-medium text-textPrimary">Logo palette</div>
+      <div class="flex flex-wrap items-center gap-2" role="group" aria-label="Logo palette">
+        {#each BRAND_LOGO_PALETTES as palette (palette.id)}
+          {@const picked = prefs.logoPalette === palette.id}
+          <button
+            type="button"
+            aria-pressed={picked}
+            aria-label="{palette.label} logo palette"
+            title="{palette.label} logo palette"
+            data-logo-palette={palette.id}
+            onclick={() => interfaceStore.setLogoPalette(palette.id)}
+            class="inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-meta transition-colors {picked
+              ? 'border-accent bg-accent/10 text-textPrimary'
+              : 'border-edge text-textMuted hover:bg-surfaceHover hover:text-textPrimary'}"
+          >
+            <span
+              aria-hidden="true"
+              class="size-3.5 shrink-0 rounded-full border border-edge"
+              style="background-image: {brandGradientCss(palette.id, theme)};"
+            ></span>
+            <span>{palette.label}</span>
+          </button>
+        {/each}
+      </div>
+    </div>
+  </section>
+
   <!-- Shape -->
   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["corner-style"])} data-group="shape">
     <h3 class="gp-label">Shape</h3>
@@ -695,23 +817,6 @@
     </div>
   </section>
 
-  <!-- Density -->
-  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["density"])} data-group="density">
-    <h3 class="gp-label">Density</h3>
-    <div data-setting="density" hidden={!shown("density")} class="flex flex-col gap-1.5">
-      <SettingSegment
-        ariaLabel="Density"
-        options={DENSITY_OPTIONS}
-        value={prefs.density}
-        onselect={(density) => interfaceStore.setDensity(density)}
-      />
-      <p class="text-micro text-textMuted">
-        Sets row height, header height and padding everywhere, and how tightly the commit graph, branch list, diff
-        and file tree pack their rows.
-      </p>
-    </div>
-  </section>
-
   <!-- Terminal -->
   <section
     class="gp-card p-4 flex flex-col gap-3"
@@ -836,82 +941,7 @@
       </p>
     </div>
   </section>
-
-  <!-- Interface -->
-  <section
-    class="gp-card p-4 flex flex-col gap-3"
-    hidden={!any(["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"])}
-    data-group="interface"
-  >
-    <h3 class="gp-label">Interface</h3>
-    <div data-setting="timestamps" hidden={!shown("timestamps")} class="flex flex-col gap-1.5">
-      <div class="flex items-center justify-between">
-        <span class="text-meta text-textMuted">Timestamps</span>
-        <span class="font-mono text-meta text-textMuted">
-          {formatTimestamp(TIMESTAMP_SAMPLE, prefs.timestampStyle, TIMESTAMP_SAMPLE_NOW)}
-        </span>
-      </div>
-      <SettingSegment
-        ariaLabel="Timestamp style"
-        options={TIMESTAMP_OPTIONS}
-        value={prefs.timestampStyle}
-        onselect={(style) => interfaceStore.setTimestampStyle(style)}
-      />
-      <p class="text-micro text-textMuted">
-        Applies to the commit list, branch tooltips, the diff's change picker, Work and the stack. Hovering a commit
-        time in the list shows the other form, and the graph's node card keeps showing both whichever way this is
-        set.
-      </p>
-    </div>
-
-    <div data-setting="branch-rows" hidden={!shown("branch-rows")} class="flex flex-col gap-1.5">
-      <div class="text-meta text-textMuted">Sidebar branch rows</div>
-      <SettingSegment
-        ariaLabel="Sidebar branch row layout"
-        options={BRANCH_ROW_OPTIONS}
-        value={prefs.branchRowLayout}
-        onselect={(layout) => interfaceStore.setBranchRowLayout(layout)}
-      />
-      <p class="text-micro text-textMuted">
-        On one line the branch name is the only thing that can shrink, so a row of counters and buttons squeezes it
-        down to a few characters. Two lines give the name the full width and move every number — lines changed,
-        ahead and behind, files, age and author — underneath it. Three lines also give the age and author a line of
-        their own, so a branch with many numbers never loses the author to them. Density still sets how tall each
-        line is.
-      </p>
-    </div>
-
-    <div
-      data-setting="coach-marks"
-      hidden={!shown("coach-marks")}
-      class="flex items-center justify-between gap-3"
-    >
-      <div class="min-w-0">
-        <div class="text-meta font-medium text-textPrimary">First-run coach marks</div>
-        <div class="text-micro text-textMuted">Bring back the one-time tips shown on a fresh install.</div>
-      </div>
-      <button type="button" onclick={onResetTips} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">
-        Reset tips
-      </button>
-      {#if tipsStatus}<span class="text-micro text-textMuted" role="status">{tipsStatus}</span>{/if}
-    </div>
-
-    <div
-      data-setting="walkthrough-replay"
-      hidden={!shown("walkthrough-replay")}
-      class="flex items-center justify-between gap-3"
-    >
-      <div class="min-w-0">
-        <div class="text-meta font-medium text-textPrimary">Guided walkthrough</div>
-        <div class="text-micro text-textMuted">
-          Replay the six-step tour. It starts from where you left off, or from the beginning once finished.
-        </div>
-      </div>
-      <button type="button" onclick={onReplayTour} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">
-        Replay tour
-      </button>
-    </div>
-  </section>
+  </SettingsAdvancedDrawer>
 
   <div class="flex justify-end">
     <button
