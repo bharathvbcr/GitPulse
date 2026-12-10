@@ -22,7 +22,12 @@
  * window needs a flat list with a fixed row height.
  */
 
-import { buildFileTree, flattenFileTree, isValidRelativePath } from "../files/fileTree";
+import {
+  buildFileTree,
+  flattenFileTree,
+  isValidRelativePath,
+  type FileTree,
+} from "../files/fileTree";
 import { disambiguateLabels } from "../repos/paths";
 import { entryKey, type RailEntry } from "./fileRail";
 
@@ -172,17 +177,63 @@ function buildListRows(entries: readonly RailEntry[]): RailRow[] {
   }));
 }
 
-function buildTreeRows(
+export interface RailDirStat {
+  files: number;
+  additions: number;
+  deletions: number;
+}
+
+/**
+ * Collapse-independent tree state for tree mode. Built once per `(entries, query)`
+ * pair so toggling a folder only re-flattens rows instead of rebuilding the tree
+ * and recomputing directory churn totals.
+ */
+export interface PreparedRailTree {
+  tree: FileTree;
+  byPath: ReadonlyMap<string, readonly RailEntry[]>;
+  stats: ReadonlyMap<string, RailDirStat>;
+  rejected: readonly RailEntry[];
+  matched: number;
+  total: number;
+}
+
+function filterEntries(entries: readonly RailEntry[], query: string): readonly RailEntry[] {
+  const needle = query.trim().toLowerCase();
+  return needle
+    ? entries.filter((entry) => entryMatchesQuery(entry, needle))
+    : entries;
+}
+
+/**
+ * Prepares the filtered file tree and directory churn stats for tree mode
+ * without depending on which directories are collapsed.
+ */
+export function prepareRailTree(
   entries: readonly RailEntry[],
-  isCollapsed: (dirPath: string) => boolean,
-): RailRow[] {
+  query: string,
+): PreparedRailTree {
+  const total = entries.length;
+  const matchedEntries = filterEntries(entries, query);
+  const byPath = new Map<string, RailEntry[]>();
+  const stats = new Map<string, RailDirStat>();
+  const rejected: RailEntry[] = [];
+
+  if (matchedEntries.length === 0) {
+    return {
+      tree: { dirs: [], files: [] },
+      byPath,
+      stats,
+      rejected,
+      matched: 0,
+      total,
+    };
+  }
+
   // Entries whose path the shared tree builder rejects (absolute, `..`, a
   // Windows drive) would vanish from a tree silently. They keep their own
   // flat rows at the root so the tree can never show fewer files than the
   // list does.
-  const byPath = new Map<string, RailEntry[]>();
-  const rejected: RailEntry[] = [];
-  for (const entry of entries) {
+  for (const entry of matchedEntries) {
     if (!isValidRelativePath(entry.path)) {
       rejected.push(entry);
       continue;
@@ -192,31 +243,58 @@ function buildTreeRows(
     else byPath.set(entry.path, [entry]);
   }
 
-  const stats = new Map<string, { files: number; additions: number; deletions: number }>();
   for (const [path, group] of byPath) {
-    const parts = path.split("/");
-    for (let i = 0; i < parts.length - 1; i += 1) {
-      const dirPath = parts.slice(0, i + 1).join("/");
+    let groupAdditions = 0;
+    let groupDeletions = 0;
+    for (const entry of group) {
+      groupAdditions += entry.additions;
+      groupDeletions += entry.deletions;
+    }
+    const groupFiles = group.length;
+    let slash = path.indexOf("/");
+    while (slash > 0) {
+      const dirPath = path.slice(0, slash);
       let stat = stats.get(dirPath);
       if (!stat) {
         stat = { files: 0, additions: 0, deletions: 0 };
         stats.set(dirPath, stat);
       }
-      for (const entry of group) {
-        stat.files += 1;
-        stat.additions += entry.additions;
-        stat.deletions += entry.deletions;
-      }
+      stat.files += groupFiles;
+      stat.additions += groupAdditions;
+      stat.deletions += groupDeletions;
+      slash = path.indexOf("/", slash + 1);
     }
   }
 
   const tree = buildFileTree([...byPath.keys()]);
-  const flat = flattenFileTree(tree, isCollapsed);
+  return {
+    tree,
+    byPath,
+    stats,
+    rejected,
+    matched: matchedEntries.length,
+    total,
+  };
+}
+
+/**
+ * Flattens a prepared rail tree for the current collapse state without
+ * rebuilding the underlying `FileTree`.
+ */
+export function flattenPreparedRailTree(
+  prepared: PreparedRailTree,
+  isCollapsed: (dirPath: string) => boolean = () => false,
+): RailRowsResult {
+  if (prepared.matched === 0) {
+    return { rows: [], matched: 0, total: prepared.total };
+  }
+
+  const flat = flattenFileTree(prepared.tree, isCollapsed);
   const rows: RailRow[] = [];
   const key = uniqueKeys();
   for (const row of flat) {
     if (row.kind === "dir") {
-      const stat = stats.get(row.path);
+      const stat = prepared.stats.get(row.path);
       rows.push({
         kind: "dir",
         key: row.key,
@@ -229,7 +307,7 @@ function buildTreeRows(
       });
       continue;
     }
-    for (const entry of byPath.get(row.path) ?? []) {
+    for (const entry of prepared.byPath.get(row.path) ?? []) {
       rows.push({
         kind: "file",
         key: key(entryKey(entry)),
@@ -241,7 +319,7 @@ function buildTreeRows(
       });
     }
   }
-  for (const entry of rejected) {
+  for (const entry of prepared.rejected) {
     rows.push({
       kind: "file",
       key: key(entryKey(entry)),
@@ -252,7 +330,7 @@ function buildTreeRows(
       depth: 0,
     });
   }
-  return rows;
+  return { rows, matched: prepared.matched, total: prepared.total };
 }
 
 /**
@@ -263,17 +341,16 @@ function buildTreeRows(
  * search with the shape of the repository rather than with its matches.
  */
 export function buildRailRows(input: RailRowsInput): RailRowsResult {
+  if (input.mode === "tree") {
+    return flattenPreparedRailTree(
+      prepareRailTree(input.entries, input.query),
+      input.isCollapsed ?? (() => false),
+    );
+  }
   const total = input.entries.length;
-  const needle = input.query.trim().toLowerCase();
-  const entries = needle
-    ? input.entries.filter((entry) => entryMatchesQuery(entry, needle))
-    : input.entries;
+  const entries = filterEntries(input.entries, input.query);
   if (entries.length === 0) return { rows: [], matched: 0, total };
-  const rows =
-    input.mode === "tree"
-      ? buildTreeRows(entries, input.isCollapsed ?? (() => false))
-      : buildListRows(entries);
-  return { rows, matched: entries.length, total };
+  return { rows: buildListRows(entries), matched: entries.length, total };
 }
 
 /** Index of the row for the file on screen, or -1 when it is filtered out. */

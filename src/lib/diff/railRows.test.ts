@@ -5,8 +5,11 @@ import {
   disambiguatePaths,
   entryMatchesQuery,
   filterNote,
+  flattenPreparedRailTree,
+  prepareRailTree,
   type RailFileRow,
 } from "./railRows";
+import { fileTreeBuildCount } from "../files/fileTree";
 import type { RailEntry } from "./fileRail";
 import { wallClockBudget } from "../testing/wallClock";
 
@@ -260,6 +263,43 @@ describe("buildRailRows tree mode", () => {
       query: "",
     });
     expect(result.rows.every((row) => row.kind === "file")).toBe(true);
+  });
+
+  it("prepares the tree once and does not rebuild it across folder toggles", () => {
+    const entries = [
+      entry("src/a.ts", { additions: 3, deletions: 1 }),
+      entry("src/nested/b.ts", { additions: 5, deletions: 2 }),
+      entry("docs/guide.md", { additions: 1, deletions: 0 }),
+      entry("../escape.ts"),
+    ];
+    const beforePrepare = fileTreeBuildCount();
+    const prepared = prepareRailTree(entries, "");
+    const afterPrepare = fileTreeBuildCount();
+    expect(afterPrepare - beforePrepare).toBe(1);
+
+    const expanded = flattenPreparedRailTree(prepared, () => false);
+    const collapsedSrc = flattenPreparedRailTree(prepared, (dir) => dir === "src");
+    const collapsedDocs = flattenPreparedRailTree(prepared, (dir) => dir === "docs");
+
+    // Toggling collapse state must never rebuild the underlying FileTree.
+    expect(fileTreeBuildCount()).toBe(afterPrepare);
+
+    expect(expanded).toEqual(
+      buildRailRows({ entries, mode: "tree", query: "", isCollapsed: () => false }),
+    );
+    expect(collapsedSrc).toEqual(
+      buildRailRows({ entries, mode: "tree", query: "", isCollapsed: (dir) => dir === "src" }),
+    );
+    expect(collapsedDocs.rows.map((r) => (r.kind === "dir" ? r.path : r.entry.path))).not.toContain(
+      "docs/guide.md",
+    );
+  });
+
+  it("skips building a FileTree when the filter matches zero entries", () => {
+    const before = fileTreeBuildCount();
+    const prepared = prepareRailTree([entry("src/a.ts")], "nomatch");
+    expect(fileTreeBuildCount()).toBe(before);
+    expect(flattenPreparedRailTree(prepared)).toEqual({ rows: [], matched: 0, total: 1 });
   });
 });
 

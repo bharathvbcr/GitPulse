@@ -177,6 +177,109 @@ describe("flattenFileTree", () => {
       "file:foo",
     ]);
   });
+
+  it("flattens hand-constructed FileTree values via the two-pointer merge fallback", () => {
+    // Hand-constructed trees are absent from the internal WeakMap cache and
+    // must still interleave dirs and files identically (with dir winning ties).
+    const handBuilt = {
+      dirs: [
+        { name: "alpha", path: "alpha", dirs: [], files: ["alpha/z.ts"] },
+        { name: "same", path: "same", dirs: [], files: ["same/inside.ts"] },
+        { name: "zeta", path: "zeta", dirs: [], files: [] },
+      ],
+      files: ["a.ts", "beta.ts", "same", "zz.ts"],
+    };
+    const expanded = flattenFileTree(handBuilt, () => false);
+    expect(expanded.map((r) => `${r.kind}:${r.path}@${r.depth}`)).toEqual([
+      "file:a.ts@0",
+      "dir:alpha@0",
+      "file:alpha/z.ts@1",
+      "file:beta.ts@0",
+      "dir:same@0",
+      "file:same/inside.ts@1",
+      "file:same@0",
+      "dir:zeta@0",
+      "file:zz.ts@0",
+    ]);
+    const collapsed = flattenFileTree(handBuilt, (p) => p === "alpha");
+    expect(collapsed.map((r) => r.path)).not.toContain("alpha/z.ts");
+    expect(collapsed.map((r) => r.path)).toContain("alpha");
+  });
+
+  it("matches Intl.Collator ordering across ASCII, numeric runs, punctuation, and Unicode", () => {
+    const reference = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+    const names = [
+      "a",
+      "A",
+      "a.ts",
+      "a-1.ts",
+      "a-2.ts",
+      "a-10.ts",
+      "a-01.ts",
+      "a-001.ts",
+      "a_1.ts",
+      "a 1.ts",
+      "a1.ts",
+      "a100000000000000000001.ts",
+      "a100000000000000000002.ts",
+      "file0.ts",
+      "file00.ts",
+      "file1.ts",
+      "file2.ts",
+      "file10.ts",
+      "File20.ts",
+      "file-a.ts",
+      "file.ts",
+      "file_a.ts",
+      "0index.ts",
+      "9index.ts",
+      "10index.ts",
+      "a\u0301",
+      "a\u0301b",
+      "ab",
+      "b",
+      "café",
+      "cafe",
+      "cafe\u0301",
+      "données",
+      "日本語",
+      "README.md",
+      "readme.txt",
+      ".env",
+      "..hidden",
+      "z-dir",
+    ];
+    // Deduplicate case/base-equal pairs for strict sort comparison, and test
+    // pairwise ordering on distinct names inside a nested directory and at root.
+    const uniqueForTree = names.filter((n) => n !== "A" && n !== "a-01.ts" && n !== "a-001.ts" && n !== "file00.ts" && n !== "a\u0301" && n !== "cafe\u0301");
+    const expected = [...uniqueForTree].sort(reference.compare);
+
+    const rootTree = buildFileTree(uniqueForTree);
+    expect(rootTree.files).toEqual(expected);
+
+    const nestedTree = buildFileTree(uniqueForTree.map((n) => `dir/${n}`));
+    expect(nestedTree.dirs[0].files).toEqual(expected.map((n) => `dir/${n}`));
+
+    // Also verify every name with combining marks / leading zeros / case ties
+    // sorts identically to reference when placed in a directory with siblings.
+    const combiningSet = ["a\u0301b.txt", "aa.txt", "ab.txt", "b.txt", "café.txt", "cafe.txt", "file01a.ts", "file1b.ts"];
+    const combiningExpected = [...combiningSet].sort(reference.compare);
+    expect(buildFileTree(combiningSet).files).toEqual(combiningExpected);
+  });
+
+  it("validates single-pass path edge cases identically", () => {
+    expect(isValidRelativePath(".gitignore")).toBe(true);
+    expect(isValidRelativePath("src/.env")).toBe(true);
+    expect(isValidRelativePath("src/..hidden")).toBe(true);
+    expect(isValidRelativePath("src\\nested\\file.ts")).toBe(true);
+    expect(isValidRelativePath("日本語/café.txt")).toBe(true);
+    expect(isValidRelativePath("\u00a0\t\n")).toBe(false);
+    expect(isValidRelativePath("C:\\Windows\\System32")).toBe(false);
+    expect(isValidRelativePath("a/b/")).toBe(false);
+    expect(isValidRelativePath("a\\b\\")).toBe(false);
+    expect(isValidRelativePath("a/./b")).toBe(false);
+    expect(isValidRelativePath("a\\..\\b")).toBe(false);
+  });
 });
 
 describe("overlayPathsOnTree", () => {
