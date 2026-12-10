@@ -450,6 +450,14 @@ impl<T> ForgePage<T> {
     }
 }
 
+/// Structured result returned by [`crate::commands::cmd_forge_pr_action`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgePrActionResult {
+    pub number: Option<u64>,
+    pub url: Option<String>,
+    pub output: String,
+}
+
 /// Full provider contract implemented by GitHub, GitLab, Bitbucket, Gitea, and Forgejo.
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
@@ -529,6 +537,130 @@ pub trait ForgeProvider: Send + Sync {
     ) -> Result<String, CommandError>;
     /// Verifies live credentials for `host`, returning the authenticated username if available.
     fn verify_auth(&self, host: &str) -> Result<Option<String>, CommandError>;
+    fn get_pull_request_body(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<String, CommandError> {
+        let _ = (repo, pr_number);
+        Err(CommandError::plain(format!(
+            "{} does not support reading pull request bodies through forge PR actions yet.",
+            self.kind().label()
+        )))
+    }
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        head: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<ForgePrActionResult, CommandError> {
+        let _ = (repo, head, base, title, body, draft);
+        Err(CommandError::plain(format!(
+            "{} does not support creating pull requests through forge PR actions yet.",
+            self.kind().label()
+        )))
+    }
+    fn edit_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        base: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<ForgePrActionResult, CommandError> {
+        let _ = (repo, pr_number, base, body);
+        Err(CommandError::plain(format!(
+            "{} does not support editing pull requests through forge PR actions yet.",
+            self.kind().label()
+        )))
+    }
+}
+
+/// Builds a canonical synthetic argv for harness policy gating of non-GitHub
+/// forge PR/MR mutations so every forge action is judged before executing.
+pub fn forge_pr_action_argv(
+    repo: &ForgeRepoRef,
+    action: &crate::github::PrAction,
+    head_branch: Option<&str>,
+) -> Result<Vec<String>, CommandError> {
+    let forge_name = match repo.kind {
+        ForgeKind::GitHub => "github",
+        ForgeKind::GitLab => "gitlab",
+        ForgeKind::Bitbucket => "bitbucket",
+        ForgeKind::Gitea => "gitea",
+        ForgeKind::Forgejo => "forgejo",
+    };
+    let noun = match repo.kind {
+        ForgeKind::GitLab => "mr",
+        ForgeKind::GitHub | ForgeKind::Bitbucket | ForgeKind::Gitea | ForgeKind::Forgejo => "pr",
+    };
+    let mut args = vec![
+        "forge".to_string(),
+        forge_name.to_string(),
+        noun.to_string(),
+    ];
+    match action {
+        crate::github::PrAction::Create {
+            title, base, draft, ..
+        } => {
+            if title.trim().is_empty() {
+                return Err(CommandError::from("Pull request title must not be empty"));
+            }
+            crate::engine::git_writer::validate_ref_name(base)
+                .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+            let head = head_branch.ok_or_else(|| {
+                CommandError::from("A pull request is opened from a branch; HEAD is detached")
+            })?;
+            crate::engine::git_writer::validate_ref_name(head)
+                .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
+            if head == base {
+                return Err(CommandError::from(format!(
+                    "The head and base branch are both {head}"
+                )));
+            }
+            args.extend([
+                "create".to_string(),
+                "--head".to_string(),
+                head.to_string(),
+                "--base".to_string(),
+                base.clone(),
+                "--repo".to_string(),
+                repo.full_path.clone(),
+            ]);
+            if *draft {
+                args.push("--draft".to_string());
+            }
+        }
+        crate::github::PrAction::Edit { number, base, body } => {
+            if *number == 0 {
+                return Err(CommandError::from("Invalid pull request number"));
+            }
+            if base.is_none() && body.is_none() {
+                return Err(CommandError::from(
+                    "Pull request edit needs a base branch or body to update",
+                ));
+            }
+            args.extend(["edit".to_string(), number.to_string()]);
+            if let Some(base_ref) = base {
+                crate::engine::git_writer::validate_ref_name(base_ref)
+                    .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+                args.extend(["--base".to_string(), base_ref.clone()]);
+            }
+            if body.is_some() {
+                args.push("--body".to_string());
+            }
+            args.extend(["--repo".to_string(), repo.full_path.clone()]);
+        }
+        crate::github::PrAction::Review { .. } | crate::github::PrAction::Merge { .. } => {
+            return Err(CommandError::from(format!(
+                "{} only supports create and edit through forge PR actions.",
+                repo.kind.label()
+            )));
+        }
+    }
+    Ok(args)
 }
 
 /// Central registry owning all five forge providers and coordinating remote dispatch.
@@ -808,6 +940,10 @@ impl ForgeRegistry {
                 repo.kind.pr_noun(),
                 repo.html_url()
             ))),
+            PrAction::Edit { .. } => Err(CommandError::plain(format!(
+                "Editing a {} goes through the forge PR action command, not this gate.",
+                repo.kind.pr_noun()
+            ))),
         }
     }
 
@@ -849,6 +985,10 @@ impl ForgeRegistry {
             } => provider.merge_pull_request(repo, *number, *method, *delete_branch, head_oid),
             PrAction::Create { .. } => Err(CommandError::plain(format!(
                 "Creating a {} directly is currently supported for GitHub remotes.",
+                repo.kind.pr_noun()
+            ))),
+            PrAction::Edit { .. } => Err(CommandError::plain(format!(
+                "Editing a {} goes through the forge PR action command, not this path.",
                 repo.kind.pr_noun()
             ))),
         }
@@ -1777,6 +1917,67 @@ origin\thttps://github.com/attacker/fake.git (push)
                 "--repo",
                 "gitlab.acme.org/core/api",
                 "--delete-branch"
+            ]
+        );
+    }
+
+    #[test]
+    fn forge_pr_action_argv_builds_gated_lines_for_gitlab_and_bitbucket() {
+        let gl = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".into(),
+            owner: "acme/team".into(),
+            name: "app".into(),
+            full_path: "acme/team/app".into(),
+        };
+        let create = crate::github::PrAction::Create {
+            title: "Add stack sync".into(),
+            body: "Details".into(),
+            base: "main".into(),
+            draft: true,
+        };
+        assert_eq!(
+            forge_pr_action_argv(&gl, &create, Some("feat/b1")).unwrap(),
+            vec![
+                "forge",
+                "gitlab",
+                "mr",
+                "create",
+                "--head",
+                "feat/b1",
+                "--base",
+                "main",
+                "--repo",
+                "acme/team/app",
+                "--draft",
+            ]
+        );
+
+        let bb = ForgeRepoRef {
+            kind: ForgeKind::Bitbucket,
+            host: "bitbucket.org".into(),
+            owner: "acme".into(),
+            name: "web".into(),
+            full_path: "acme/web".into(),
+        };
+        let edit = crate::github::PrAction::Edit {
+            number: 9,
+            base: Some("feat/b1".into()),
+            body: Some("Table".into()),
+        };
+        assert_eq!(
+            forge_pr_action_argv(&bb, &edit, None).unwrap(),
+            vec![
+                "forge",
+                "bitbucket",
+                "pr",
+                "edit",
+                "9",
+                "--base",
+                "feat/b1",
+                "--body",
+                "--repo",
+                "acme/web",
             ]
         );
     }

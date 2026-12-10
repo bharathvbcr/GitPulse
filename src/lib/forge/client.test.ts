@@ -10,16 +10,20 @@ import {
   forgeKindLabel,
   forgePrNoun,
   forgePrPrefix,
+  forgePrShortNoun,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
   listForgeAccounts,
   lookupExistingTaskRevisions,
+  readForgePrBody,
   removeForgeAccount,
   revokeForgeAccountToken,
+  runForgePrAction,
   saveForgeAccount,
   saveTrackerToken,
   testForgeAccount,
+  type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
 import { WorkbenchError } from "../workbench/client";
@@ -43,6 +47,9 @@ describe("forge/client — multi-forge account store & tracker IPCs", () => {
     expect(forgePrPrefix("git_hub")).toBe("#");
     expect(forgePrPrefix("gitea")).toBe("#");
     expect(forgePrPrefix("forgejo")).toBe("#");
+    expect(forgePrShortNoun("git_lab")).toBe("MR");
+    expect(forgePrShortNoun("git_hub")).toBe("PR");
+    expect(forgePrShortNoun("bitbucket")).toBe("PR");
   });
 
   it("invokes forge account store, linear, and jira commands with exact Rust arg names", async () => {
@@ -71,6 +78,34 @@ describe("forge/client — multi-forge account store & tracker IPCs", () => {
       label: "Corp GitLab",
       hostUrl: "https://gitlab.corp.internal",
       token: "glpat-secret",
+    });
+
+    const repo: ForgeRepoRef = {
+      kind: "git_lab",
+      host: "gitlab.com",
+      owner: "acme/core",
+      name: "app",
+      full_path: "acme/core/app",
+    };
+
+    invokeMock.mockResolvedValueOnce({
+      policy: null,
+      output: { number: 42, url: "https://gitlab.com/acme/core/app/-/merge_requests/42", output: "ok" },
+    });
+    await runForgePrAction("/repo", repo, { kind: "edit", number: 42, base: "main", body: null });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_action", {
+      repoPath: "/repo",
+      repo,
+      action: { kind: "edit", number: 42, base: "main", body: null },
+      headBranch: null,
+    });
+
+    invokeMock.mockResolvedValueOnce("Existing MR body");
+    expect(await readForgePrBody("/repo", repo, 42)).toBe("Existing MR body");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_body", {
+      repoPath: "/repo",
+      repo,
+      number: 42,
     });
 
     invokeMock.mockResolvedValueOnce({ ok: true, username: "ada", message: "Authenticated as ada" });

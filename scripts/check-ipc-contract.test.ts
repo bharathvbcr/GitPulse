@@ -421,8 +421,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_github_pr_review_threads and cmd_github_pr_thread_action.
     // 479 with cmd_github_pr_files and cmd_github_pr_file_patch.
     // 480 with cmd_tracker_save_token for storing Linear/Jira API tokens in OS Keychain.
+    // 482 with the forge-agnostic stack sync commands cmd_forge_pr_action and cmd_forge_pr_body.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(480);
+    expect(found.size).toBe(482);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

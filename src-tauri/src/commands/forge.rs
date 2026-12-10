@@ -416,6 +416,151 @@ pub async fn cmd_github_pr_action(
     .await
 }
 
+/// Forge-agnostic pull/merge request create and edit command routing across
+/// GitHub, GitLab, and Bitbucket via [`crate::github::forge::ForgeKind`].
+/// Every mutation passes through the harness command gate (`guard`) first.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_action(
+    repo_path: String,
+    repo: Option<crate::github::forge::ForgeRepoRef>,
+    action: crate::github::PrAction,
+    head_branch: Option<String>,
+) -> Result<Guarded<crate::github::forge::ForgePrActionResult>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            discover_forge_remote, forge_pr_action_argv, ForgeKind, ForgePrActionResult,
+            ForgeRegistry,
+        };
+        let target_repo = match repo {
+            Some(r) => r,
+            None => discover_forge_remote(&repo_path)?.ok_or_else(|| {
+                CommandError::plain(
+                    "No supported Git forge remote (GitHub, GitLab, or Bitbucket) configured",
+                )
+            })?,
+        };
+        let resolved_head = match &action {
+            crate::github::PrAction::Create { .. } => match head_branch {
+                Some(h) if !h.trim().is_empty() => Some(h),
+                _ => GitReader::current_branch(&repo_path)?,
+            },
+            _ => None,
+        };
+
+        match target_repo.kind {
+            ForgeKind::GitHub => {
+                let gh_remote = crate::github::GitHubRepoRef {
+                    host: target_repo.host.clone(),
+                    owner: target_repo.owner.clone(),
+                    name: target_repo.name.clone(),
+                };
+                let argv =
+                    crate::github::pr_action_argv(&gh_remote, &action, resolved_head.as_deref())?;
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = crate::github::run_pr_action(&repo_path, &argv)?;
+                let (parsed_number, parsed_url) = crate::github::parse_pr_url_and_number(&output);
+                let number = parsed_number.or(match &action {
+                    crate::github::PrAction::Edit { number, .. }
+                    | crate::github::PrAction::Review { number, .. }
+                    | crate::github::PrAction::Merge { number, .. } => Some(*number),
+                    crate::github::PrAction::Create { .. } => None,
+                });
+                let url = parsed_url
+                    .or_else(|| number.map(|n| format!("{}/pull/{n}", target_repo.html_url())));
+                Ok(Guarded {
+                    policy,
+                    output: ForgePrActionResult {
+                        number,
+                        url,
+                        output,
+                    },
+                })
+            }
+            ForgeKind::GitLab | ForgeKind::Bitbucket | ForgeKind::Gitea | ForgeKind::Forgejo => {
+                let argv = forge_pr_action_argv(&target_repo, &action, resolved_head.as_deref())?;
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let registry = ForgeRegistry::new();
+                let provider = registry.provider(target_repo.kind);
+                let output = match &action {
+                    crate::github::PrAction::Create {
+                        title,
+                        body,
+                        base,
+                        draft,
+                    } => {
+                        let head = resolved_head.as_deref().ok_or_else(|| {
+                            CommandError::plain(
+                                "A pull request is opened from a branch; HEAD is detached",
+                            )
+                        })?;
+                        provider.create_pull_request(
+                            &target_repo,
+                            head,
+                            base,
+                            title,
+                            body,
+                            *draft,
+                        )?
+                    }
+                    crate::github::PrAction::Edit { number, base, body } => provider
+                        .edit_pull_request(
+                            &target_repo,
+                            *number,
+                            base.as_deref(),
+                            body.as_deref(),
+                        )?,
+                    crate::github::PrAction::Review { .. }
+                    | crate::github::PrAction::Merge { .. } => {
+                        return Err(CommandError::plain(format!(
+                            "{} only supports create and edit through forge PR actions.",
+                            target_repo.kind.label()
+                        )));
+                    }
+                };
+                Ok(Guarded { policy, output })
+            }
+        }
+    })
+    .await
+}
+
+/// Reads the current description/body of a pull request or merge request across
+/// GitHub, GitLab, and Bitbucket so Pass 2 stack table updates preserve author text.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_body(
+    repo_path: String,
+    repo: Option<crate::github::forge::ForgeRepoRef>,
+    number: u64,
+) -> Result<String, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{discover_forge_remote, ForgeKind, ForgeRegistry};
+        if number == 0 {
+            return Err(CommandError::plain("Invalid pull request number"));
+        }
+        let target_repo = match repo {
+            Some(r) => r,
+            None => discover_forge_remote(&repo_path)?.ok_or_else(|| {
+                CommandError::plain(
+                    "No supported Git forge remote (GitHub, GitLab, or Bitbucket) configured",
+                )
+            })?,
+        };
+        match target_repo.kind {
+            ForgeKind::GitHub => {
+                crate::github::view_pull_request(&repo_path, number).map(|detail| detail.body)
+            }
+            ForgeKind::GitLab | ForgeKind::Bitbucket | ForgeKind::Gitea | ForgeKind::Forgejo => {
+                ForgeRegistry::new()
+                    .provider(target_repo.kind)
+                    .get_pull_request_body(&target_repo, number)
+            }
+        }
+    })
+    .await
+}
+
 /// The repository's Actions workflows (`gh workflow list`). A separate,
 /// lazily-loaded command rather than another section of
 /// [`cmd_github_context`]: that call already serializes four gh round trips,

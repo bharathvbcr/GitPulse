@@ -846,6 +846,8 @@ pub fn run() {
             cmd_github_pr_files,
             cmd_github_pr_file_patch,
             cmd_github_pr_action,
+            cmd_forge_pr_action,
+            cmd_forge_pr_body,
             cmd_github_workflows,
             cmd_firebase_status,
             cmd_firebase_backends,

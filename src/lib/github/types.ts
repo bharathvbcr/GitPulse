@@ -378,9 +378,10 @@ export interface PullRequestFilePatch {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
-/** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
+/** Mirrors the `PrAction` enum `cmd_github_pr_action` and `cmd_forge_pr_action` take. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
+  | { kind: "edit"; number: number; base?: string | null; body?: string | null }
   | {
       kind: "review";
       number: number;

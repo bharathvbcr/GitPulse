@@ -7,6 +7,9 @@ import {
   type TaskDraft,
   type TaskStatus,
 } from "../workbench/client";
+import type { PrAction, RemoteContext } from "../github/types";
+import { readRemoteContext } from "../ipc/githubContext";
+import type { Guarded } from "../stores/harnessStore";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
 export type ForgeKind = "git_hub" | "git_lab" | "bitbucket" | "gitea" | "forgejo";
@@ -85,6 +88,12 @@ export interface ForgeAuthTestResult {
   message: string;
 }
 
+export interface ForgePrActionResult {
+  number: number | null;
+  url: string | null;
+  output: string;
+}
+
 export type TrackerKind = "linear" | "jira";
 
 export interface WorkbenchOutboxSeed {
@@ -143,8 +152,46 @@ export function forgePrPrefix(kind: ForgeKind): string {
   return kind === "git_lab" ? "!" : "#";
 }
 
+export function forgePrShortNoun(kind: ForgeKind): "PR" | "MR" {
+  return kind === "git_lab" ? "MR" : "PR";
+}
+
+/**
+ * Resolves the repository's forge remote through the shared unified remote context
+ * (`cmd_remote_context`), which replaced the standalone `cmd_forge_discover` command.
+ */
+export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
+  return readRemoteContext<RemoteContext>(repoPath).then((ctx) => ctx.forge ?? null);
+}
+
 export function listForgeAccounts(): Promise<ForgeAccountView[]> {
   return invoke<ForgeAccountView[]>("cmd_forge_accounts_list");
+}
+
+export function runForgePrAction(
+  repoPath: string,
+  repo: ForgeRepoRef | null,
+  action: PrAction,
+  headBranch: string | null = null,
+): Promise<Guarded<ForgePrActionResult>> {
+  return invoke<Guarded<ForgePrActionResult>>("cmd_forge_pr_action", {
+    repoPath,
+    repo,
+    action,
+    headBranch,
+  });
+}
+
+export function readForgePrBody(
+  repoPath: string,
+  repo: ForgeRepoRef | null,
+  number: number,
+): Promise<string> {
+  return invoke<string>("cmd_forge_pr_body", {
+    repoPath,
+    repo,
+    number,
+  });
 }
 
 export function saveForgeAccount(params: {
