@@ -69,7 +69,7 @@ describe("CommitComposer", () => {
   // a conflict disables Commit and the chord sends nothing.
   it("passes the amend choice through the staged-only commit", () => {
     // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets)");
+    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets, commitOptions)");
   });
 
   it("allows submitting an amend with an empty message and labels it 'Amend (keep message)'", () => {
@@ -91,7 +91,7 @@ describe("CommitComposer", () => {
     expect(overriding).toEqual(["handleCommit(lastAttemptQuick, true)"]);
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
-    expect(source).toContain("repoStore.quickCommit(message, allowSecrets)");
+    expect(source).toContain("repoStore.quickCommit(message, allowSecrets, commitOptions)");
   });
   it("leaves an IME composition's Enter to the composition", () => {
     expect(source).toContain("isImeComposition");
@@ -257,7 +257,7 @@ describe("CommitComposer", () => {
    * effects read a derived repository path, which compares by value.
    */
   it("re-runs the preview and blast-radius effects on repo or staged-key change, not per keystroke", () => {
-    expect(source).toMatch(/import \{ currentRepoPath, repoStore \} from "\.\.\/stores\/repoStore";/);
+    expect(source).toMatch(/import \{[\s\S]*\bcurrentRepoPath\b[\s\S]*\brepoStore\b[\s\S]*\} from "\.\.\/stores\/repoStore";/);
     const region = source.slice(
       source.indexOf("// The effects below key on the shared repository path"),
       source.indexOf("$effect(() => () => blastGuard?.cancel());"),
@@ -291,5 +291,40 @@ describe("CommitComposer", () => {
     // Unlike commit secret_scan_blocked, AI prompt secret_scan_blocked has no override button.
     expect(aiBlock).not.toContain("Commit anyway");
     expect(aiBlock).not.toContain("Send anyway");
+  });
+
+  it("renders Sign, Signoff, active signing summary, and collapsible Signing key controls", () => {
+    const { body } = render(CommitComposer);
+    expect(body).toContain("Sign");
+    expect(body).toContain('aria-label="Sign this commit"');
+    expect(body).toContain("Signoff");
+    expect(body).toContain('aria-label="Add Signed-off-by trailer to this commit"');
+    expect(body).toContain('data-testid="commit-signing-summary"');
+    expect(body).toContain("Unsigned · PGP");
+    expect(body).toContain("Signing key");
+    expect(body).toContain('aria-expanded="false"');
+    // Collapsible override input starts hidden until toggled open.
+    expect(body).not.toContain('aria-label="Signing key override"');
+  });
+
+  it("loads signing config in a tabScope-guarded effect and resets per-commit overrides on repo switch", () => {
+    const scopeStart = source.indexOf("const tabScope = repoScope(");
+    const scopeEnd = source.indexOf("async function generateMessage()");
+    expect(scopeStart).toBeGreaterThan(-1);
+    expect(scopeEnd).toBeGreaterThan(scopeStart);
+    const scopeSection = source.slice(scopeStart, scopeEnd);
+
+    // Every per-commit signing/signoff override resets when switching tabs.
+    expect(scopeSection).toContain("signingConfig = null;");
+    expect(scopeSection).toContain("signingOverride = null;");
+    expect(scopeSection).toContain('signingKeyOverride = "";');
+    expect(scopeSection).toContain("showSigningKey = false;");
+    expect(scopeSection).toContain("signoff = false;");
+
+    // Config fetch is keyed on $currentRepoPath and guarded by tabScope.isCurrent(epoch).
+    expect(scopeSection).toContain("const repo = $currentRepoPath;");
+    expect(scopeSection).toContain("const epoch = tabScope.epoch;");
+    expect(scopeSection).toContain("repoStore.getCommitSigningConfig(repo)");
+    expect(scopeSection).toContain("if (!tabScope.isCurrent(epoch)) return;");
   });
 });

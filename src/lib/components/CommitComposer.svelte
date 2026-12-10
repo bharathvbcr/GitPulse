@@ -1,6 +1,12 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import {
+    currentRepoPath,
+    repoStore,
+    type CommitOptions,
+    type CommitSigningConfig,
+    type CommitSigningMode,
+  } from "../stores/repoStore";
   import {
     harnessStore,
     aiReadiness,
@@ -66,6 +72,11 @@
   let commitMessage = $derived($commitDraft);
   let isAmending = $derived($repoStore.isAmending);
   let includeUnstaged = $state(false);
+  let signingConfig = $state<CommitSigningConfig | null>(null);
+  let signingOverride = $state<CommitSigningMode | null>(null);
+  let signingKeyOverride = $state("");
+  let showSigningKey = $state(false);
+  let signoff = $state(false);
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
   let aiError = $state<string | null>(null);
@@ -74,6 +85,7 @@
   /** Per instance: a sidebar can keep more than one composer mounted, and ids must not collide. */
   const instanceId = $props.id();
   const keysId = `${instanceId}-commit-message-keys`;
+  const signingKeyInputId = `${instanceId}-signing-key-override`;
   let commitError = $state<{ message: string; kind: IpcErrorKind } | null>(null);
   /** Whether the last commit attempt was a commit-all, so "Commit anyway" repeats that one. */
   let lastAttemptQuick = false;
@@ -170,10 +182,89 @@
    * radius over its staged set: all of it described a commit that is not the
    * one on screen now. `apple` is a property of the host, not of a repository.
    */
+  let repoSignsByDefault = $derived(signingConfig?.gpg_sign ?? false);
+  let effectiveSign = $derived(
+    signingOverride === "sign"
+      ? true
+      : signingOverride === "no_sign"
+        ? false
+        : repoSignsByDefault,
+  );
+  let trimmedSigningKeyOverride = $derived(signingKeyOverride.trim());
+  let signingSummary = $derived.by(() => {
+    const format = signingFormatLabel(signingConfig?.format ?? "openpgp");
+    if (effectiveSign) {
+      if (trimmedSigningKeyOverride) {
+        return `Signed · ${format} · ${abbreviateKey(trimmedSigningKeyOverride)} (override)`;
+      }
+      const configuredKey = signingConfig?.signing_key?.trim();
+      return configuredKey
+        ? `Signed · ${format} · ${abbreviateKey(configuredKey)}`
+        : `Signed · ${format}`;
+    }
+    return repoSignsByDefault ? "Unsigned (override)" : `Unsigned · ${format}`;
+  });
+
+  /** Short human-readable label for Git's `gpg.format` value. */
+  function signingFormatLabel(format: string): string {
+    switch (format.trim().toLowerCase()) {
+      case "ssh":
+        return "SSH";
+      case "x509":
+        return "X.509";
+      case "openpgp":
+      case "":
+        return "PGP";
+      default:
+        return format.toUpperCase();
+    }
+  }
+
+  /** Keeps long SSH/PGP key strings compact inside the sidebar summary line. */
+  function abbreviateKey(key: string): string {
+    return key.length > 20 ? `${key.slice(0, 18)}…` : key;
+  }
+
+  function setSignToggle(next: boolean) {
+    if (next === repoSignsByDefault) {
+      signingOverride = null;
+    } else {
+      signingOverride = next ? "sign" : "no_sign";
+    }
+  }
+
+  function buildCommitOptions(): CommitOptions | undefined {
+    let signing_mode: CommitSigningMode = "default";
+    let signing_key: string | undefined;
+    if (effectiveSign) {
+      if (trimmedSigningKeyOverride) {
+        signing_mode = "sign";
+        signing_key = trimmedSigningKeyOverride;
+      } else if (signingOverride === "sign") {
+        signing_mode = "sign";
+      }
+    } else if (signingOverride === "no_sign") {
+      signing_mode = "no_sign";
+    }
+    if (signing_mode === "default" && !signoff) {
+      return undefined;
+    }
+    return {
+      signing_mode,
+      ...(signing_key ? { signing_key } : {}),
+      signoff,
+    };
+  }
+
   const tabScope = repoScope(
     () => $currentRepoPath,
     () => {
       includeUnstaged = false;
+      signingConfig = null;
+      signingOverride = null;
+      signingKeyOverride = "";
+      showSigningKey = false;
+      signoff = false;
       isGenerating = false;
       generation = null;
       aiError = null;
@@ -191,6 +282,20 @@
       blastLoading = false;
     },
   );
+
+  // Load the active repository's commit-signing config on mount and repo switch.
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const epoch = tabScope.epoch;
+    if (!repo) {
+      signingConfig = null;
+      return;
+    }
+    void repoStore.getCommitSigningConfig(repo).then((config) => {
+      if (!tabScope.isCurrent(epoch)) return;
+      signingConfig = config;
+    });
+  });
 
   async function generateMessage() {
     const path = $repoStore.currentPath;
@@ -257,11 +362,12 @@
     const epoch = tabScope.epoch;
     commitError = null;
     isCommitting = true;
+    const commitOptions = buildCommitOptions();
     try {
       await finishCommit(
         useQuick
-          ? await repoStore.quickCommit(message, allowSecrets)
-          : await repoStore.commit(message, isAmending, allowSecrets),
+          ? await repoStore.quickCommit(message, allowSecrets, commitOptions)
+          : await repoStore.commit(message, isAmending, allowSecrets, commitOptions),
         epoch,
       );
     } finally {
@@ -583,6 +689,65 @@
           onchange={(next) => (includeUnstaged = next)}
         />
       </span>
+      <span
+        class="shrink-0 whitespace-nowrap"
+        title="Toggle cryptographic signing for this commit"
+      >
+        <Checkbox
+          label="Sign"
+          ariaLabel="Sign this commit"
+          checked={effectiveSign}
+          onchange={(next) => setSignToggle(next)}
+        />
+      </span>
+      <span
+        class="shrink-0 whitespace-nowrap"
+        title="Append a Signed-off-by trailer (-s)"
+      >
+        <Checkbox
+          label="Signoff"
+          ariaLabel="Add Signed-off-by trailer to this commit"
+          checked={signoff}
+          onchange={(next) => (signoff = next)}
+        />
+      </span>
+    </div>
+    <div class="flex flex-col gap-1 min-w-0">
+      <div class="flex items-center justify-between gap-2 min-w-0">
+        <span
+          class="min-w-0 truncate text-micro text-textMuted font-mono"
+          data-testid="commit-signing-summary"
+          title={signingSummary}
+        >
+          {signingSummary}
+        </span>
+        <button
+          type="button"
+          class="shrink-0 text-micro text-textMuted hover:text-textPrimary cursor-pointer"
+          aria-expanded={showSigningKey}
+          aria-controls={signingKeyInputId}
+          onclick={() => (showSigningKey = !showSigningKey)}
+        >
+          Signing key
+        </button>
+      </div>
+      {#if showSigningKey}
+        <input
+          id={signingKeyInputId}
+          type="text"
+          value={signingKeyOverride}
+          oninput={(e) => {
+            const next = (e.currentTarget as HTMLInputElement).value;
+            signingKeyOverride = next;
+            if (next.trim() && !effectiveSign) {
+              signingOverride = "sign";
+            }
+          }}
+          aria-label="Signing key override"
+          placeholder={signingConfig?.signing_key ?? "Default configured signing key"}
+          class="gp-field w-full font-mono text-micro"
+        />
+      {/if}
     </div>
     <div
       role="group"

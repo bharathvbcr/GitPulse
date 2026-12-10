@@ -133,6 +133,9 @@ import type {
   MutationTarget,
   ResetMode,
   IndexAction,
+  CommitSigningConfig,
+  CommitSigningMode,
+  CommitOptions,
   SelectionKind,
   FileStatus,
   ResolvedRepo,
@@ -151,6 +154,9 @@ export type {
   MutationTarget,
   ResetMode,
   IndexAction,
+  CommitSigningConfig,
+  CommitSigningMode,
+  CommitOptions,
   SelectionKind,
   FileStatus,
   ResolvedRepo,
@@ -874,15 +880,51 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
         { target, ...WORKTREE_ONLY },
       ),
+    /**
+     * Reads the active repository's commit-signing configuration without
+     * invoking a signing program. Falls back to signing off on failure so the
+     * composer never surfaces a config-read error for unset settings.
+     */
+    getCommitSigningConfig: async (repoPath?: string): Promise<CommitSigningConfig | null> => {
+      const path = repoPath ?? projected.currentPath;
+      if (!path) return null;
+      try {
+        return await invokeFn<CommitSigningConfig>("cmd_get_commit_signing_config", {
+          repoPath: path,
+        });
+      } catch {
+        return { gpg_sign: false, format: "openpgp", signing_key: null };
+      }
+    },
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.
-    commit: async (message: string, amend: boolean = false, allowSecrets: boolean = false) =>
+    commit: async (
+      message: string,
+      amend: boolean = false,
+      allowSecrets: boolean = false,
+      commitOptions?: CommitOptions,
+    ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets }),
+        invokeFn("cmd_commit", {
+          repoPath: path,
+          message,
+          amend,
+          allowSecrets,
+          options: commitOptions,
+        }),
       ),
-    quickCommit: async (message: string, allowSecrets: boolean = false) =>
+    quickCommit: async (
+      message: string,
+      allowSecrets: boolean = false,
+      commitOptions?: CommitOptions,
+    ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets }),
+        invokeFn("cmd_quick_commit", {
+          repoPath: path,
+          message,
+          allowSecrets,
+          options: commitOptions,
+        }),
       ),
     checkoutBranch: async (branchName: string) =>
       runMutating("checkout", branchName, (path) =>
