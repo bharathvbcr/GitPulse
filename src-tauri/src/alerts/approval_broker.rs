@@ -244,6 +244,9 @@ struct TrustAnchorInner {
     certs: HashMap<String, DeviceCertificate>,
     revocation_list: Option<SignedRevocationList>,
     min_revocation_version: u64,
+    org_trust_anchor: Option<(String, [u8; 32])>,
+    org_revocation_list: Option<waylode_protocol::wire::OrgSignedRevocationList>,
+    min_org_revocation_version: u64,
 }
 
 impl TrustAnchorInner {
@@ -257,10 +260,31 @@ impl TrustAnchorInner {
         })?;
         verify_revocation_list(list, identity_pub, self.min_revocation_version, now_sec)
             .map_err(|e| map_protocol_error(e, "revocation-list"))?;
+        if let Some((org_id, org_pub)) = &self.org_trust_anchor {
+            let org_list = self.org_revocation_list.as_ref().ok_or_else(|| {
+                BrokerError::RevocationListMissingOrStale(
+                    "no enterprise org signed revocation list installed".into(),
+                )
+            })?;
+            waylode_protocol::crypto::verify_org_revocation_list(
+                org_list,
+                org_id,
+                org_pub,
+                self.min_org_revocation_version,
+                now_sec,
+            )
+            .map_err(|e| map_protocol_error(e, "org-revocation-list"))?;
+        }
         Ok(RevocationPolicy::Enforced {
             list,
             min_version: self.min_revocation_version,
         })
+    }
+
+    fn is_org_revoked(&self, device_id: &str) -> bool {
+        self.org_revocation_list
+            .as_ref()
+            .is_some_and(|l| l.revoked_device_ids.iter().any(|id| id == device_id))
     }
 }
 
@@ -322,6 +346,48 @@ impl TrustedApprovalKeyStore {
         Ok(())
     }
 
+    /// Configures a pinned enterprise organization trust anchor so the broker
+    /// enforces the union of Account-SRL and Org-SRL.
+    pub fn set_org_trust_anchor(&self, org_id: String, org_pub_ed25519: [u8; 32]) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.org_trust_anchor = Some((org_id, org_pub_ed25519));
+    }
+
+    /// Installs a verified enterprise [`OrgSignedRevocationList`], enforcing
+    /// strictly monotonic `version >= min_org_revocation_version` and
+    /// immediately evicting any org-revoked device certificates.
+    pub fn install_org_revocation_list(
+        &self,
+        list: waylode_protocol::wire::OrgSignedRevocationList,
+        now_sec: i64,
+    ) -> Result<(), BrokerError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (org_id, org_pub) = guard
+            .org_trust_anchor
+            .as_ref()
+            .ok_or(BrokerError::TrustAnchorUnconfigured)?;
+        waylode_protocol::crypto::verify_org_revocation_list(
+            &list,
+            org_id,
+            org_pub,
+            guard.min_org_revocation_version,
+            now_sec,
+        )
+        .map_err(|e| map_protocol_error(e, "org-revocation-list"))?;
+        guard.min_org_revocation_version = list.version;
+        for revoked_id in &list.revoked_device_ids {
+            guard.certs.remove(revoked_id);
+        }
+        guard.org_revocation_list = Some(list);
+        Ok(())
+    }
+
     /// Verifies and enrolls a mobile [`DeviceCertificate`] chained to the
     /// Keychain-pinned Account `IdentityKey` and an enforced, unexpired
     /// [`SignedRevocationList`]. Fails closed if no valid revocation list is
@@ -341,6 +407,9 @@ impl TrustedApprovalKeyStore {
         let policy = guard.enforced_policy(&identity_pub, now_sec)?;
         verify_device_certificate(&cert, &identity_pub, policy, now_sec)
             .map_err(|e| map_protocol_error(e, &cert.device_id))?;
+        if guard.is_org_revoked(&cert.device_id) {
+            return Err(BrokerError::DeviceRevoked(cert.device_id.clone()));
+        }
         guard.certs.insert(cert.device_id.clone(), cert);
         Ok(())
     }
@@ -374,6 +443,9 @@ impl TrustedApprovalKeyStore {
             {
                 return Err(BrokerError::DeviceRevoked(decision.device_id.clone()));
             }
+        }
+        if guard.is_org_revoked(&decision.device_id) {
+            return Err(BrokerError::DeviceRevoked(decision.device_id.clone()));
         }
         let cert = guard
             .certs

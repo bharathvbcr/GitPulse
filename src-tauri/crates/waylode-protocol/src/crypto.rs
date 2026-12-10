@@ -25,9 +25,9 @@ use crate::canonical::{
 };
 use crate::error::{ProtocolError, Result};
 use crate::wire::{
-    ApprovalDecisionKind, DeviceCertificate, DeviceKind, SignedApprovalDecision,
-    SignedRevocationList, SignedSteeringConfirm, CLOCK_SKEW_SECS, MAX_CERT_TTL_SECS,
-    MAX_PREVIEW_CT_BYTES,
+    ApprovalDecisionKind, DeviceCertificate, DeviceKind, OrgSignedRevocationList,
+    SignedApprovalDecision, SignedRevocationList, SignedSteeringConfirm, CLOCK_SKEW_SECS,
+    MAX_CERT_TTL_SECS, MAX_PREVIEW_CT_BYTES,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -55,6 +55,9 @@ const DOMAIN_DEVICE_CERT_V2: &[u8] = b"gitpulse-protocol/v2/device-cert\0";
 
 /// Domain prefix for `SignedRevocationList` IdentityKey signatures.
 pub const DOMAIN_REVOCATION_LIST: &[u8] = b"gitpulse-protocol/v1/revocation-list\0";
+
+/// Domain prefix for `OrgSignedRevocationList` enterprise org key signatures.
+pub const DOMAIN_ORG_REVOCATION_LIST: &[u8] = b"gitpulse-protocol/v1/org-revocation-list\0";
 
 /// Domain prefix + magic for `<= 2 KiB` NSE wake `preview_ct` blobs.
 const PREVIEW_MAGIC: &[u8; 4] = b"GPPV";
@@ -453,6 +456,117 @@ pub fn verify_revocation_list(
     }
     if list.issued_at > now_sec.saturating_add(CLOCK_SKEW_SECS) {
         return Err(ProtocolError::NotYetValid("revocation list".to_string()));
+    }
+    Ok(())
+}
+
+/// Computes the exact domain-separated byte preimage signed by the pinned
+/// enterprise organization Ed25519 key for an [`OrgSignedRevocationList`].
+pub fn org_revocation_signing_bytes(list: &OrgSignedRevocationList) -> Result<Vec<u8>> {
+    validate_non_empty_id(&list.org_id, "org_id", 128)?;
+    if list.key_id.len() > 128 || list.key_id.chars().any(char::is_control) {
+        return Err(ProtocolError::InvalidInput(
+            "org revocation list key_id must be <= 128 printable characters".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(160 + list.revoked_device_ids.len() * 32);
+    out.extend_from_slice(DOMAIN_ORG_REVOCATION_LIST);
+    put_u16_bytes(&mut out, list.org_id.as_bytes());
+    put_u16_bytes(&mut out, list.key_id.as_bytes());
+    out.extend_from_slice(&list.version.to_be_bytes());
+    out.extend_from_slice(&list.issued_at.to_be_bytes());
+    out.extend_from_slice(&list.expires_at.to_be_bytes());
+    let count = u32::try_from(list.revoked_device_ids.len())
+        .map_err(|_| ProtocolError::TooLarge("org revocation list count".to_string()))?;
+    out.extend_from_slice(&count.to_be_bytes());
+    for id in &list.revoked_device_ids {
+        validate_non_empty_id(id, "revoked_device_id", 64)?;
+        put_u16_bytes(&mut out, id.as_bytes());
+    }
+    Ok(out)
+}
+
+/// Issues a monotonic enterprise organization-signed [`OrgSignedRevocationList`].
+#[allow(clippy::too_many_arguments)]
+pub fn issue_org_revocation_list(
+    org_ed25519_seed: &[u8; 32],
+    org_id: &str,
+    key_id: &str,
+    version: u64,
+    issued_at: i64,
+    expires_at: i64,
+    mut revoked_device_ids: Vec<String>,
+) -> Result<OrgSignedRevocationList> {
+    validate_non_empty_id(org_id, "org_id", 128)?;
+    if key_id.len() > 128 || key_id.chars().any(char::is_control) {
+        return Err(ProtocolError::InvalidInput(
+            "org revocation list key_id must be <= 128 printable characters".to_string(),
+        ));
+    }
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "org revocation list expires_at must be > issued_at".to_string(),
+        ));
+    }
+    revoked_device_ids.sort();
+    revoked_device_ids.dedup();
+    for id in &revoked_device_ids {
+        validate_non_empty_id(id, "revoked_device_id", 64)?;
+    }
+
+    let mut list = OrgSignedRevocationList {
+        org_id: org_id.to_string(),
+        key_id: key_id.to_string(),
+        version,
+        issued_at,
+        expires_at,
+        revoked_device_ids,
+        org_sig_b64: String::new(),
+    };
+    let msg = org_revocation_signing_bytes(&list)?;
+    let signing = EdSigningKey::from_bytes(org_ed25519_seed);
+    list.org_sig_b64 = STANDARD.encode(signing.sign(&msg).to_bytes());
+    Ok(list)
+}
+
+/// Verifies an [`OrgSignedRevocationList`] against the pinned organization Ed25519
+/// verifying key and `expected_org_id`, enforcing monotonic `version >= min_version`
+/// and non-expiry at `now_sec`.
+pub fn verify_org_revocation_list(
+    list: &OrgSignedRevocationList,
+    expected_org_id: &str,
+    org_pub_ed25519: &[u8; 32],
+    min_version: u64,
+    now_sec: i64,
+) -> Result<()> {
+    validate_non_empty_id(expected_org_id, "expected_org_id", 128)?;
+    if list.org_id != expected_org_id {
+        return Err(ProtocolError::BindingMismatch(format!(
+            "org revocation list org_id '{}' does not match expected '{expected_org_id}'",
+            list.org_id
+        )));
+    }
+    let org_vk = EdVerifyingKey::from_bytes(org_pub_ed25519)
+        .map_err(|_| ProtocolError::InvalidInput("invalid org Ed25519 key".to_string()))?;
+    let sig_bytes = decode_fixed_b64::<64>(&list.org_sig_b64, "org_sig_b64")?;
+    let msg = org_revocation_signing_bytes(list)?;
+    org_vk
+        .verify_strict(&msg, &EdSignature::from_bytes(&sig_bytes))
+        .map_err(|_| ProtocolError::BadSignature("org revocation list".to_string()))?;
+
+    if list.version < min_version {
+        return Err(ProtocolError::RevocationRollback {
+            got: list.version,
+            min: min_version,
+        });
+    }
+    if list.expires_at <= list.issued_at || now_sec >= list.expires_at {
+        return Err(ProtocolError::Expired("org revocation list".to_string()));
+    }
+    if list.issued_at > now_sec.saturating_add(CLOCK_SKEW_SECS) {
+        return Err(ProtocolError::NotYetValid(
+            "org revocation list".to_string(),
+        ));
     }
     Ok(())
 }

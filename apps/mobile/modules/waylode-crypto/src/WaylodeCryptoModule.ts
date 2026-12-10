@@ -16,6 +16,8 @@ import {
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
   type VerifyApprovalDecisionParams,
+  type VerifyOrgRevocationListParams,
+  type VerifyRevocationListParams,
 } from "./WaylodeCrypto.types";
 
 let injectedBindingForTests: NativeWaylodeCryptoBinding | null = null;
@@ -247,6 +249,26 @@ export const WaylodeCrypto = {
     const parsed = JSON.parse(params.decision_json) as unknown;
     assertValidSignedApprovalDecision(parsed);
     return resolveNativeBinding().verifyApprovalDecision(params);
+  },
+
+  async verifyRevocationList(params: VerifyRevocationListParams): Promise<number> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.verifyRevocationList !== "function") {
+      throw new Error(
+        "Fail-closed: Native verifyRevocationList unavailable in this build.",
+      );
+    }
+    return binding.verifyRevocationList(params);
+  },
+
+  async verifyOrgRevocationList(params: VerifyOrgRevocationListParams): Promise<number> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.verifyOrgRevocationList !== "function") {
+      throw new Error(
+        "Fail-closed: Native verifyOrgRevocationList unavailable in this build.",
+      );
+    }
+    return binding.verifyOrgRevocationList(params);
   },
 
   /**

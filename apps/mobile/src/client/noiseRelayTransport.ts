@@ -2,11 +2,20 @@ import {
   WaylodeCrypto,
   assertNoRawKeyMaterial,
 } from "@waylode/crypto";
-import type { OuterFrame, SignedRevocationList } from "../protocol/types";
+import type {
+  OrgSignedRevocationList,
+  OuterFrame,
+  SignedRevocationList,
+} from "../protocol/types";
 import type {
   ControlPlaneTransport,
   EncryptedTunnelSocket,
 } from "./ControlPlaneClient";
+import {
+  InMemoryRevocationFloorStore,
+  type EnterpriseOrgRevocationPolicy,
+  type RevocationFloorStorage,
+} from "./revocationFloorStore";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -25,6 +34,8 @@ export interface PairedRelayHost {
   readonly relayUrl?: string;
   readonly remoteCertJson: string;
   readonly deviceCertJson?: string;
+  readonly accountId?: string;
+  readonly orgPolicy?: EnterpriseOrgRevocationPolicy | null;
 }
 
 export type NoiseRelayCryptoFacade = Pick<
@@ -35,7 +46,10 @@ export type NoiseRelayCryptoFacade = Pick<
   | "tunnelEncrypt"
   | "tunnelDecrypt"
   | "tunnelClose"
->;
+> &
+  Partial<
+    Pick<typeof WaylodeCrypto, "verifyRevocationList" | "verifyOrgRevocationList">
+  >;
 
 export type RelayFetchImpl = (
   url: string,
@@ -47,6 +61,9 @@ export interface NoiseRelayTransportOptions {
   readonly getDeviceId: () => string;
   readonly getPairedHost: () => PairedRelayHost | null;
   readonly getHostEpoch: () => number;
+  readonly getAccountId?: () => string;
+  readonly getOrgPolicy?: () => EnterpriseOrgRevocationPolicy | null;
+  readonly revocationFloorStore?: RevocationFloorStorage;
   readonly createRawSocket?: (
     url: string,
     headers: Record<string, string>,
@@ -215,11 +232,34 @@ function isValidSignedRevocationList(candidate: unknown): candidate is SignedRev
   const obj = candidate as Partial<SignedRevocationList>;
   return (
     typeof obj.version === "number" &&
+    Number.isSafeInteger(obj.version) &&
+    obj.version >= 0 &&
     typeof obj.issued_at === "number" &&
     typeof obj.expires_at === "number" &&
     Array.isArray(obj.revoked_device_ids) &&
     typeof obj.identity_sig_b64 === "string" &&
     obj.identity_sig_b64.trim().length > 0
+  );
+}
+
+function isValidOrgSignedRevocationList(
+  candidate: unknown,
+): candidate is OrgSignedRevocationList {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return false;
+  const obj = candidate as Partial<OrgSignedRevocationList>;
+  return (
+    typeof obj.org_id === "string" &&
+    obj.org_id.trim().length > 0 &&
+    typeof obj.key_id === "string" &&
+    obj.key_id.trim().length > 0 &&
+    typeof obj.version === "number" &&
+    Number.isSafeInteger(obj.version) &&
+    obj.version >= 0 &&
+    typeof obj.issued_at === "number" &&
+    typeof obj.expires_at === "number" &&
+    Array.isArray(obj.revoked_device_ids) &&
+    typeof obj.org_sig_b64 === "string" &&
+    obj.org_sig_b64.trim().length > 0
   );
 }
 
@@ -268,6 +308,8 @@ export function createNoiseRelayTransport(
   const crypto = (options.crypto ?? WaylodeCrypto) as NoiseRelayCryptoFacade;
   const createRawSocket = options.createRawSocket ?? defaultCreateRawSocket;
   const now = options.now ?? (() => Date.now());
+  const revocationFloorStore =
+    options.revocationFloorStore ?? new InMemoryRevocationFloorStore();
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
 
@@ -472,17 +514,101 @@ export function createNoiseRelayTransport(
               );
             }
 
+            const nowSec = Math.floor(now() / 1000);
+            if (revocations.expires_at <= nowSec) {
+              throw new Error(
+                `Fail-closed: SignedRevocationList expired at ${revocations.expires_at} (now=${nowSec}).`,
+              );
+            }
+
+            const accountId =
+              options.getAccountId?.() ?? activeHost.accountId ?? activeHost.hostId;
+            const persistedMinVersion =
+              await revocationFloorStore.getMinRevocationVersion(accountId);
+            if (revocations.version < persistedMinVersion) {
+              throw new Error(
+                `Fail-closed: SignedRevocationList rollback detected (received v${revocations.version}, persisted floor v${persistedMinVersion}).`,
+              );
+            }
+
+            const orgPolicy = options.getOrgPolicy?.() ?? activeHost.orgPolicy ?? null;
+            let verifiedOrgVersion: number | null = null;
+            if (orgPolicy) {
+              if (typeof crypto.verifyOrgRevocationList !== "function") {
+                throw new Error(
+                  "Fail-closed: Native verifyOrgRevocationList is unavailable for enterprise Org-SRL verification.",
+                );
+              }
+              const orgRevocations = await fetchJson<OrgSignedRevocationList>(
+                "GET",
+                `/v1/org/${encodeURIComponent(orgPolicy.orgId)}/revocations`,
+              );
+              if (!isValidOrgSignedRevocationList(orgRevocations)) {
+                throw new Error(
+                  "Fail-closed: Relay returned invalid or unsigned OrgSignedRevocationList.",
+                );
+              }
+              if (orgRevocations.org_id !== orgPolicy.orgId) {
+                throw new Error(
+                  `Fail-closed: OrgSignedRevocationList org_id mismatch (expected ${orgPolicy.orgId}, got ${orgRevocations.org_id}).`,
+                );
+              }
+              if (orgRevocations.expires_at <= nowSec) {
+                throw new Error(
+                  `Fail-closed: OrgSignedRevocationList expired at ${orgRevocations.expires_at} (now=${nowSec}).`,
+                );
+              }
+              const persistedOrgMinVersion =
+                await revocationFloorStore.getMinOrgRevocationVersion(orgPolicy.orgId);
+              if (orgRevocations.version < persistedOrgMinVersion) {
+                throw new Error(
+                  `Fail-closed: OrgSignedRevocationList rollback detected (received v${orgRevocations.version}, persisted floor v${persistedOrgMinVersion}).`,
+                );
+              }
+              verifiedOrgVersion = await crypto.verifyOrgRevocationList({
+                org_revocations_json: JSON.stringify(orgRevocations),
+                expected_org_id: orgPolicy.orgId,
+                org_pub_ed25519_b64: orgPolicy.orgPubEd25519B64,
+                min_org_revocation_version: persistedOrgMinVersion,
+                now_sec: nowSec,
+              });
+              if (verifiedOrgVersion < persistedOrgMinVersion) {
+                throw new Error(
+                  `Fail-closed: OrgSignedRevocationList rollback detected after native verification.`,
+                );
+              }
+              if (
+                orgRevocations.revoked_device_ids.includes(activeHost.hostId) ||
+                orgRevocations.revoked_device_ids.includes(deviceId)
+              ) {
+                throw new Error(
+                  `Fail-closed: Device revoked by organization revocation list (org=${orgPolicy.orgId}, v${verifiedOrgVersion}).`,
+                );
+              }
+            }
+
             const hostEpoch = options.getHostEpoch();
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
             const init = await crypto.tunnelInitiatorNew({
               remote_cert_json: activeHost.remoteCertJson,
               revocations_json: JSON.stringify(revocations),
-              min_revocation_version: revocations.version,
-              now_sec: Math.floor(now() / 1000),
+              min_revocation_version: persistedMinVersion,
+              now_sec: nowSec,
               stream_id: streamId,
               host_epoch: hostEpoch,
             });
             assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
+
+            await revocationFloorStore.setMinRevocationVersion(
+              accountId,
+              revocations.version,
+            );
+            if (orgPolicy && verifiedOrgVersion !== null) {
+              await revocationFloorStore.setMinOrgRevocationVersion(
+                orgPolicy.orgId,
+                verifiedOrgVersion,
+              );
+            }
 
             tunnelSessionId = init.session_id;
             activeStreamId = streamId;

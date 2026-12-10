@@ -21,12 +21,15 @@
 
 use crate::remote::config::{probe_keychain_status, KeychainStatus};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub use waylode_protocol::crypto::{
-    issue_device_certificate, issue_revocation_list, verify_device_certificate,
-    verify_revocation_list, RevocationPolicy,
+    issue_device_certificate, issue_org_revocation_list, issue_revocation_list, sign_relay_request,
+    verify_device_certificate, verify_org_revocation_list, verify_revocation_list,
+    RevocationPolicy,
 };
-pub use waylode_protocol::wire::{DeviceCertificate, DeviceKind, SignedRevocationList};
+pub use waylode_protocol::wire::{
+    DeviceCertificate, DeviceKind, OrgSignedRevocationList, SignedRevocationList,
+};
 use waylode_protocol::ProtocolError;
 use zeroize::Zeroizing;
 
@@ -436,6 +439,7 @@ impl TrustAnchorProvider for InMemoryTrustAnchor {
 }
 
 /// Host-side cache for the Account IdentityKey-signed [`SignedRevocationList`]
+/// and optional enterprise organization-signed [`OrgSignedRevocationList`]
 /// (Opus R3). Delegates all cryptographic verification to `waylode-protocol`.
 #[derive(Debug, Clone)]
 pub struct RevocationCache {
@@ -445,6 +449,13 @@ pub struct RevocationCache {
     current_version: u64,
     last_refreshed_at: Option<i64>,
     revoked_ids: HashSet<String>,
+    /// Optional pinned enterprise org trust anchor `(org_id, org_pub_ed25519)`.
+    /// When `None`, only the per-account SRL is required (non-enterprise backward compatibility).
+    org_anchor: Option<(String, [u8; 32])>,
+    org_list: Option<OrgSignedRevocationList>,
+    org_version: u64,
+    org_last_refreshed_at: Option<i64>,
+    org_revoked_ids: HashSet<String>,
 }
 
 impl RevocationCache {
@@ -467,7 +478,29 @@ impl RevocationCache {
             current_version: 0,
             last_refreshed_at: None,
             revoked_ids: HashSet::new(),
+            org_anchor: None,
+            org_list: None,
+            org_version: 0,
+            org_last_refreshed_at: None,
+            org_revoked_ids: HashSet::new(),
         }
+    }
+
+    /// Configures a pinned enterprise organization trust anchor so this cache
+    /// enforces the union of Account-SRL and Org-SRL and fails closed if either
+    /// list is missing, expired, or stale past TTL.
+    pub fn with_org_anchor(mut self, org_id: impl Into<String>, org_pub_ed25519: [u8; 32]) -> Self {
+        self.set_org_anchor(org_id, org_pub_ed25519);
+        self
+    }
+
+    /// Sets or updates the pinned enterprise organization trust anchor.
+    pub fn set_org_anchor(&mut self, org_id: impl Into<String>, org_pub_ed25519: [u8; 32]) {
+        self.org_anchor = Some((org_id.into(), org_pub_ed25519));
+    }
+
+    pub fn org_anchor(&self) -> Option<(&str, &[u8; 32])> {
+        self.org_anchor.as_ref().map(|(id, pk)| (id.as_str(), pk))
     }
 
     pub fn identity_pub_ed25519(&self) -> &[u8; 32] {
@@ -476,6 +509,18 @@ impl RevocationCache {
 
     pub fn current_version(&self) -> u64 {
         self.current_version
+    }
+
+    pub fn current_list(&self) -> Option<&SignedRevocationList> {
+        self.current_list.as_ref()
+    }
+
+    pub fn org_version(&self) -> u64 {
+        self.org_version
+    }
+
+    pub fn current_org_list(&self) -> Option<&OrgSignedRevocationList> {
+        self.org_list.as_ref()
     }
 
     /// Ingests a freshly fetched [`SignedRevocationList`] via
@@ -500,8 +545,36 @@ impl RevocationCache {
         Ok(())
     }
 
-    /// Returns `true` when no valid list has been loaded, the list is expired,
-    /// or `stale_ttl` has elapsed since the last verified refresh.
+    /// Ingests a freshly fetched enterprise [`OrgSignedRevocationList`] via
+    /// `waylode_protocol::crypto::verify_org_revocation_list`, enforcing strict
+    /// Ed25519 verification against the pinned org key, org_id binding,
+    /// monotonic version progression, and expiry bounds.
+    pub fn update_org(
+        &mut self,
+        list: OrgSignedRevocationList,
+        now_secs: i64,
+    ) -> Result<(), ProtocolError> {
+        let (expected_org_id, org_pub) = self.org_anchor.as_ref().ok_or_else(|| {
+            ProtocolError::InvalidInput("org revocation anchor is not configured".into())
+        })?;
+        let min_version = if self.org_last_refreshed_at.is_some() {
+            self.org_version
+        } else {
+            0
+        };
+        verify_org_revocation_list(&list, expected_org_id, org_pub, min_version, now_secs)?;
+
+        self.org_version = list.version;
+        self.org_revoked_ids = list.revoked_device_ids.iter().cloned().collect();
+        self.org_list = Some(list);
+        self.org_last_refreshed_at = Some(now_secs);
+        Ok(())
+    }
+
+    /// Returns `true` when no valid Account-SRL has been loaded, the list is
+    /// expired, or `stale_ttl` has elapsed since the last verified refresh.
+    /// When an enterprise org trust anchor is configured, also returns `true`
+    /// if the Org-SRL is missing, expired, or stale past `stale_ttl`.
     pub fn is_stale(&self, now_secs: i64) -> bool {
         let (Some(refreshed), Some(list)) = (self.last_refreshed_at, &self.current_list) else {
             return true;
@@ -509,23 +582,42 @@ impl RevocationCache {
         if now_secs >= list.expires_at {
             return true;
         }
-        let age = now_secs.saturating_sub(refreshed);
-        age > i64::try_from(self.stale_ttl.as_secs()).unwrap_or(i64::MAX)
+        let max_age = i64::try_from(self.stale_ttl.as_secs()).unwrap_or(i64::MAX);
+        if now_secs.saturating_sub(refreshed) > max_age {
+            return true;
+        }
+        if self.org_anchor.is_some() {
+            let (Some(org_refreshed), Some(org_list)) =
+                (self.org_last_refreshed_at, &self.org_list)
+            else {
+                return true;
+            };
+            if now_secs >= org_list.expires_at {
+                return true;
+            }
+            if now_secs.saturating_sub(org_refreshed) > max_age {
+                return true;
+            }
+        }
+        false
     }
 
     /// Opus R3: if the host cannot refresh its IdentityKey-signed revocation
-    /// list within TTL, it MUST fail closed and bypass remote approval holds.
+    /// list (or enterprise Org-SRL when configured) within TTL, it MUST fail
+    /// closed and bypass remote approval holds.
     pub fn should_bypass_remote_holds(&self, now_secs: i64) -> bool {
         self.is_stale(now_secs)
     }
 
+    /// Returns `true` if `device_id` is revoked by either the Account-SRL or
+    /// the enterprise Org-SRL (union semantics).
     pub fn is_revoked(&self, device_id: &str) -> bool {
-        self.revoked_ids.contains(device_id)
+        self.revoked_ids.contains(device_id) || self.org_revoked_ids.contains(device_id)
     }
 
     /// Produces a mandatory [`RevocationPolicy::Enforced`] for `waylode-protocol`
     /// verifiers. Fails closed with [`ProtocolError::Expired`] whenever the
-    /// cache is missing or stale past TTL.
+    /// Account-SRL (or Org-SRL when configured) is missing or stale past TTL.
     pub fn enforced_policy(&self, now_secs: i64) -> Result<RevocationPolicy<'_>, ProtocolError> {
         if self.is_stale(now_secs) {
             return Err(ProtocolError::Expired(
@@ -542,13 +634,149 @@ impl RevocationCache {
     }
 
     /// Verifies a `DeviceCertificate` v2 through `waylode_protocol::crypto::verify_device_certificate`
-    /// using our mandatory non-stale [`RevocationPolicy::Enforced`].
+    /// using our mandatory non-stale [`RevocationPolicy::Enforced`] AND enforces
+    /// the enterprise Org-SRL overlay when configured.
     pub fn verify_device_certificate(
         &self,
         cert: &DeviceCertificate,
         now_secs: i64,
     ) -> Result<(), ProtocolError> {
         let policy = self.enforced_policy(now_secs)?;
-        verify_device_certificate(cert, &self.identity_pub_ed25519, policy, now_secs)
+        verify_device_certificate(cert, &self.identity_pub_ed25519, policy, now_secs)?;
+        if self.org_revoked_ids.contains(&cert.device_id) {
+            return Err(ProtocolError::Revoked(cert.device_id.clone()));
+        }
+        Ok(())
     }
+}
+
+/// Converts a relay WebSocket URL to its corresponding HTTP(S) base URL for
+/// signed REST endpoints (`/v1/identity/revocations`, `/v1/org/{org_id}/revocations`).
+pub fn relay_http_base_url(relay_ws_url: &str) -> Result<String, String> {
+    let mut parsed = url::Url::parse(relay_ws_url)
+        .map_err(|e| format!("invalid relay url {relay_ws_url:?}: {e}"))?;
+    match parsed.scheme() {
+        "wss" => {
+            parsed
+                .set_scheme("https")
+                .map_err(|_| "failed to convert wss scheme to https".to_string())?;
+        }
+        "ws" => {
+            let is_loopback = parsed.host_str().is_some_and(|h| {
+                h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+            });
+            if !is_loopback {
+                return Err("refusing non-loopback cleartext relay url".into());
+            }
+            parsed
+                .set_scheme("http")
+                .map_err(|_| "failed to convert ws scheme to http".to_string())?;
+        }
+        "https" | "http" => {}
+        other => {
+            return Err(format!("unsupported relay scheme {other:?}"));
+        }
+    }
+    parsed.set_path("");
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn revocation_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("build http client: {e}"))
+}
+
+/// Fetches the Account `IdentityKey`-signed [`SignedRevocationList`] from
+/// `GET /v1/identity/revocations` using Ed25519 device request signing.
+pub async fn fetch_revocation_list_from_relay(
+    relay_ws_url: &str,
+    host_device_id: &str,
+    host_ed25519_seed: &[u8; 32],
+) -> Result<SignedRevocationList, String> {
+    let http_base = relay_http_base_url(relay_ws_url)?;
+    let path = "/v1/identity/revocations";
+    let full_url = format!("{http_base}{path}");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let headers = sign_relay_request(host_device_id, host_ed25519_seed, "GET", path, now_ms, &[])
+        .map_err(|e| format!("sign GET {path}: {e}"))?;
+
+    let client = revocation_http_client()?;
+    let mut req = client.get(&full_url);
+    for (name, value) in headers.pairs() {
+        req = req.header(name, value);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("GET {full_url} failed: {e}"))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("read GET {full_url} body: {e}"))?;
+    if !status.is_success() {
+        let preview = String::from_utf8_lossy(&bytes);
+        return Err(format!(
+            "GET {path} returned HTTP {}: {}",
+            status.as_u16(),
+            preview.trim()
+        ));
+    }
+    serde_json::from_slice::<SignedRevocationList>(&bytes)
+        .map_err(|e| format!("decode SignedRevocationList from {path}: {e}"))
+}
+
+/// Fetches the enterprise [`OrgSignedRevocationList`] from
+/// `GET /v1/org/{org_id}/revocations` using Ed25519 device request signing.
+pub async fn fetch_org_revocation_list_from_relay(
+    relay_ws_url: &str,
+    org_id: &str,
+    host_device_id: &str,
+    host_ed25519_seed: &[u8; 32],
+) -> Result<OrgSignedRevocationList, String> {
+    let http_base = relay_http_base_url(relay_ws_url)?;
+    let path = format!("/v1/org/{org_id}/revocations");
+    let full_url = format!("{http_base}{path}");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let headers = sign_relay_request(host_device_id, host_ed25519_seed, "GET", &path, now_ms, &[])
+        .map_err(|e| format!("sign GET {path}: {e}"))?;
+
+    let client = revocation_http_client()?;
+    let mut req = client.get(&full_url);
+    for (name, value) in headers.pairs() {
+        req = req.header(name, value);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("GET {full_url} failed: {e}"))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("read GET {full_url} body: {e}"))?;
+    if !status.is_success() {
+        let preview = String::from_utf8_lossy(&bytes);
+        return Err(format!(
+            "GET {path} returned HTTP {}: {}",
+            status.as_u16(),
+            preview.trim()
+        ));
+    }
+    serde_json::from_slice::<OrgSignedRevocationList>(&bytes)
+        .map_err(|e| format!("decode OrgSignedRevocationList from {path}: {e}"))
 }

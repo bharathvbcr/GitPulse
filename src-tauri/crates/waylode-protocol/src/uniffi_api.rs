@@ -22,8 +22,8 @@ use crate::canonical::{
 use crate::crypto::{self, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession};
 use crate::error::{ProtocolError, Result};
 use crate::wire::{
-    ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision, SignedRevocationList,
-    SignedSteeringConfirm,
+    ApprovalDecisionKind, DeviceCertificate, OrgSignedRevocationList, SignedApprovalDecision,
+    SignedRevocationList, SignedSteeringConfirm,
 };
 
 /// Computes lowercase hex `input_sha256` from `tool_name`, JSON-encoded `tool_input_json`,
@@ -324,6 +324,47 @@ pub fn tunnel_encrypt(session: &mut TunnelSession, plaintext: &[u8]) -> Result<V
 pub fn tunnel_decrypt(session: &mut TunnelSession, ciphertext: &[u8]) -> Result<Vec<u8>> {
     let plain = session.decrypt(ciphertext)?;
     Ok(plain.to_vec())
+}
+
+/// Verifies a JSON-encoded [`SignedRevocationList`] against the Keychain-pinned
+/// 32-byte Account `IdentityKey` Ed25519 public key, enforcing signature validity,
+/// expiry bounds, and monotonic `version >= min_revocation_version`.
+/// Returns the verified list version on success.
+pub fn verify_revocation_list(
+    revocations_json: &str,
+    identity_pub_ed25519: &[u8],
+    min_revocation_version: u64,
+    now_sec: i64,
+) -> Result<u64> {
+    let list: SignedRevocationList = serde_json::from_str(revocations_json)
+        .map_err(|e| ProtocolError::Json(format!("revocations_json: {e}")))?;
+    let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
+    crypto::verify_revocation_list(&list, &identity_pub, min_revocation_version, now_sec)?;
+    Ok(list.version)
+}
+
+/// Verifies a JSON-encoded [`OrgSignedRevocationList`] against the pinned
+/// enterprise organization Ed25519 public key and `expected_org_id`, enforcing
+/// signature validity, expiry bounds, and monotonic `version >= min_org_revocation_version`.
+/// Returns the verified Org-SRL version on success.
+pub fn verify_org_revocation_list(
+    org_revocations_json: &str,
+    expected_org_id: &str,
+    org_pub_ed25519: &[u8],
+    min_org_revocation_version: u64,
+    now_sec: i64,
+) -> Result<u64> {
+    let list: OrgSignedRevocationList = serde_json::from_str(org_revocations_json)
+        .map_err(|e| ProtocolError::Json(format!("org_revocations_json: {e}")))?;
+    let org_pub = slice_to_array32(org_pub_ed25519, "org_pub_ed25519")?;
+    crypto::verify_org_revocation_list(
+        &list,
+        expected_org_id,
+        &org_pub,
+        min_org_revocation_version,
+        now_sec,
+    )?;
+    Ok(list.version)
 }
 
 fn slice_to_array32(slice: &[u8], field: &str) -> Result<[u8; 32]> {

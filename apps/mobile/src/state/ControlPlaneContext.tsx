@@ -15,6 +15,10 @@ import {
   type PairedRelayHost,
 } from "../client/noiseRelayTransport";
 import {
+  createPlatformSecureRevocationFloorStore,
+  type EnterpriseOrgRevocationPolicy,
+} from "../client/revocationFloorStore";
+import {
   type ApprovalTicket,
   type SessionSnapshot,
   type SteeringConfirmReq,
@@ -62,10 +66,16 @@ const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null)
 export function ControlPlaneProvider({
   relayWsBaseUrl = "wss://relay.gitpulse.dev/v1/tunnel/ws",
   pairedHost = null,
+  accountId,
+  identityPubEd25519B64,
+  orgPolicy = null,
   children,
 }: {
   relayWsBaseUrl?: string;
   pairedHost?: PairedRelayHost | null;
+  accountId?: string;
+  identityPubEd25519B64?: string;
+  orgPolicy?: EnterpriseOrgRevocationPolicy | null;
   children: ReactNode;
 }) {
   assertSecureRelayUrl(relayWsBaseUrl);
@@ -73,9 +83,18 @@ export function ControlPlaneProvider({
   const [deviceKeys, setDeviceKeys] = useState<DevicePublicKeys | null>(null);
   const deviceIdRef = useRef("mobile-pending");
   const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
+  const accountIdRef = useRef<string | undefined>(accountId);
+  const orgPolicyRef = useRef<EnterpriseOrgRevocationPolicy | null>(orgPolicy);
   const hostEpochRef = useRef(0);
 
   pairedHostRef.current = pairedHost;
+  accountIdRef.current = accountId;
+  orgPolicyRef.current = orgPolicy;
+
+  const revocationFloorStore = useMemo(
+    () => createPlatformSecureRevocationFloorStore(),
+    [],
+  );
 
   const relayTransport = useMemo(
     () =>
@@ -84,8 +103,16 @@ export function ControlPlaneProvider({
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
+        getAccountId: () =>
+          accountIdRef.current ??
+          pairedHostRef.current?.accountId ??
+          pairedHostRef.current?.hostId ??
+          deviceIdRef.current,
+        getOrgPolicy: () =>
+          orgPolicyRef.current ?? pairedHostRef.current?.orgPolicy ?? null,
+        revocationFloorStore,
       }),
-    [relayWsBaseUrl],
+    [relayWsBaseUrl, revocationFloorStore],
   );
 
   const client = useMemo(
@@ -94,8 +121,23 @@ export function ControlPlaneProvider({
         relayWsBaseUrl,
         deviceId: deviceKeys?.device_id ?? "mobile-pending",
         transport: relayTransport,
+        accountId: accountId ?? pairedHost?.accountId ?? pairedHost?.hostId,
+        identityPubEd25519B64,
+        orgPolicy: orgPolicy ?? pairedHost?.orgPolicy ?? null,
+        revocationFloorStore,
       }),
-    [relayWsBaseUrl, deviceKeys?.device_id, relayTransport],
+    [
+      relayWsBaseUrl,
+      deviceKeys?.device_id,
+      relayTransport,
+      accountId,
+      pairedHost?.accountId,
+      pairedHost?.hostId,
+      pairedHost?.orgPolicy,
+      identityPubEd25519B64,
+      orgPolicy,
+      revocationFloorStore,
+    ],
   );
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
