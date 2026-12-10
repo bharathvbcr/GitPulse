@@ -169,6 +169,13 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let emitter = app.clone();
     options.on_tick = Some(Box::new(move |pulse| {
         harness::steward::notify_pulse(&pulse);
+        if let Some(tier_event) = native_rendering::notify_host_load_pulse(&pulse) {
+            if let Err(error) =
+                emitter.emit(native_rendering::RENDERING_TIER_CHANGED_EVENT, tier_event)
+            {
+                log::debug!(target: "desktop", "rendering-tier-changed not delivered: {error}");
+            }
+        }
         if let Err(error) = emitter.emit("host-load-pulse", pulse) {
             log::debug!(target: "host_load", "pulse not delivered: {error}");
         }

@@ -26,6 +26,276 @@
 //! Objective-C calls that feed them are macOS-only.
 
 use serde::Serialize;
+use std::sync::{Mutex, OnceLock};
+
+use crate::sysload::{HostLoadPulse, Power, PressureInput, Thermal};
+
+/// Event emitted to the frontend whenever the backend rendering tier changes.
+pub const RENDERING_TIER_CHANGED_EVENT: &str = "rendering-tier-changed";
+
+/// Load per logical core at or under which the host counts as quiet when
+/// recovering back to [`RenderingTier::Full`]. Matches `wallpaperMotion.ts`.
+pub const QUIET_LOAD: f64 = 0.5;
+
+/// Load per logical core above which the rendering tier steps down from
+/// [`RenderingTier::Full`]. Matches `wallpaperMotion.ts`.
+pub const BUSY_LOAD: f64 = 0.75;
+
+/// Consecutive quiet `sysload` pulses (~2 s apart) required before stepping
+/// back up to [`RenderingTier::Full`]. Matches `wallpaperMotion.ts`.
+pub const QUIET_PULSES: u32 = 3;
+
+/// Active host-load rendering tier enforced by the Rust rendering governor.
+///
+/// Coordinates 120 Hz gating (`PreferPageRenderingUpdatesNear60FPSEnabled`),
+/// CSS float blur (`data-rendering-tier`), and animated wallpapers from one
+/// backend policy without mutating saved user preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderingTier {
+    /// Full visual fidelity: 120 Hz allowed when requested, full float blur,
+    /// animated wallpapers allowed when the host has room.
+    Full,
+    /// Moderate load or battery power: 120 Hz held at 60 Hz, float blur capped
+    /// in CSS, animated wallpapers paused.
+    Balanced,
+    /// Severe thermal or memory pressure: 120 Hz held at 60 Hz, float
+    /// `backdrop-filter` disabled in CSS, animated wallpapers paused.
+    Conserve,
+}
+
+/// Current governor decision: active tier and why it is stepped down (`None` in `Full`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenderingTierDecision {
+    pub tier: RenderingTier,
+    pub reason: Option<String>,
+}
+
+impl RenderingTierDecision {
+    /// Default unconstrained tier.
+    pub fn full() -> Self {
+        Self {
+            tier: RenderingTier::Full,
+            reason: None,
+        }
+    }
+}
+
+/// Payload emitted with [`RENDERING_TIER_CHANGED_EVENT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenderingTierChanged {
+    pub tier: RenderingTier,
+    pub reason: Option<String>,
+}
+
+/// Classifies a single live `sysload` pulse into a target rendering tier and
+/// human-readable reason, or `None` when the reading is disabled/non-governing.
+pub fn classify_tier(pulse: &HostLoadPulse) -> Option<RenderingTierDecision> {
+    if !pulse.enabled || !pulse.state.governs() {
+        return None;
+    }
+    if pulse.thermal == Some(Thermal::Critical) {
+        return Some(RenderingTierDecision {
+            tier: RenderingTier::Conserve,
+            reason: Some("Thermal state is critical.".to_string()),
+        });
+    }
+    if pulse.pressure == PressureInput::Critical {
+        return Some(RenderingTierDecision {
+            tier: RenderingTier::Conserve,
+            reason: Some("Memory pressure is critical.".to_string()),
+        });
+    }
+    if pulse.compressor_thrash {
+        return Some(RenderingTierDecision {
+            tier: RenderingTier::Conserve,
+            reason: Some("Memory compressor is thrashing.".to_string()),
+        });
+    }
+    if pulse.power == Some(Power::Battery) {
+        return Some(RenderingTierDecision {
+            tier: RenderingTier::Balanced,
+            reason: Some("Running on battery power.".to_string()),
+        });
+    }
+    if pulse.thermal == Some(Thermal::Serious) {
+        return Some(RenderingTierDecision {
+            tier: RenderingTier::Balanced,
+            reason: Some("Thermal state is serious.".to_string()),
+        });
+    }
+    if pulse.pressure == PressureInput::Warn {
+        return Some(RenderingTierDecision {
+            tier: RenderingTier::Balanced,
+            reason: Some("Memory is under pressure.".to_string()),
+        });
+    }
+    if let Some(load) = pulse.load_per_core {
+        if load.is_finite() && load > BUSY_LOAD {
+            return Some(RenderingTierDecision {
+                tier: RenderingTier::Balanced,
+                reason: Some(format!("CPU load is high ({load:.2} per core).")),
+            });
+        }
+    }
+    Some(RenderingTierDecision::full())
+}
+
+/// Stateful hysteresis governor driven by `sysload` pulses.
+///
+/// Steps down immediately on battery, serious/critical thermal state, memory
+/// pressure, compressor thrash, or CPU load above [`BUSY_LOAD`]. Once stepped
+/// down, requires [`QUIET_PULSES`] consecutive quiet pulses (load at or below
+/// [`QUIET_LOAD`] with no pressure triggers) before returning to
+/// [`RenderingTier::Full`], preventing transient CPU spikes from flickering
+/// `backdrop-filter` on and off.
+#[derive(Debug, Clone)]
+pub struct RenderingGovernor {
+    tier: RenderingTier,
+    reason: Option<String>,
+    quiet_pulses: u32,
+    seeded: bool,
+}
+
+impl Default for RenderingGovernor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderingGovernor {
+    /// Creates a governor starting at [`RenderingTier::Full`].
+    pub fn new() -> Self {
+        Self {
+            tier: RenderingTier::Full,
+            reason: None,
+            quiet_pulses: 0,
+            seeded: false,
+        }
+    }
+
+    /// Returns the currently active tier and reason.
+    pub fn decision(&self) -> RenderingTierDecision {
+        RenderingTierDecision {
+            tier: self.tier,
+            reason: self.reason.clone(),
+        }
+    }
+
+    /// Evaluates one `sysload` pulse and returns a [`RenderingTierChanged`]
+    /// event whenever the active tier (or non-full reason) transitions.
+    pub fn evaluate(&mut self, pulse: &HostLoadPulse) -> Option<RenderingTierChanged> {
+        let prev_tier = self.tier;
+        let prev_reason = self.reason.clone();
+
+        let Some(target) = classify_tier(pulse) else {
+            // Sensor disabled or stale/dead: fail open to Full for CSS/tier
+            // so plain styling is never stuck degraded without a live sensor.
+            self.seeded = true;
+            self.quiet_pulses = 0;
+            self.tier = RenderingTier::Full;
+            self.reason = None;
+            return if self.tier != prev_tier || self.reason != prev_reason {
+                Some(RenderingTierChanged {
+                    tier: self.tier,
+                    reason: self.reason.clone(),
+                })
+            } else {
+                None
+            };
+        };
+
+        if !self.seeded {
+            self.seeded = true;
+            self.tier = target.tier;
+            self.reason = target.reason;
+            self.quiet_pulses = 0;
+            return if self.tier != prev_tier || self.reason != prev_reason {
+                Some(RenderingTierChanged {
+                    tier: self.tier,
+                    reason: self.reason.clone(),
+                })
+            } else {
+                None
+            };
+        }
+
+        match target.tier {
+            RenderingTier::Conserve | RenderingTier::Balanced => {
+                self.quiet_pulses = 0;
+                self.tier = target.tier;
+                self.reason = target.reason;
+            }
+            RenderingTier::Full => {
+                if self.tier == RenderingTier::Full {
+                    self.quiet_pulses = 0;
+                    self.reason = None;
+                } else {
+                    let is_quiet = pulse
+                        .load_per_core
+                        .is_none_or(|load| !load.is_finite() || load <= QUIET_LOAD);
+                    if is_quiet {
+                        self.quiet_pulses = self.quiet_pulses.saturating_add(1);
+                        if self.quiet_pulses >= QUIET_PULSES {
+                            self.tier = RenderingTier::Full;
+                            self.reason = None;
+                            self.quiet_pulses = 0;
+                        }
+                    } else {
+                        self.quiet_pulses = 0;
+                    }
+                }
+            }
+        }
+
+        if self.tier != prev_tier || self.reason != prev_reason {
+            Some(RenderingTierChanged {
+                tier: self.tier,
+                reason: self.reason.clone(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+static GOVERNOR: OnceLock<Mutex<RenderingGovernor>> = OnceLock::new();
+
+fn governor() -> &'static Mutex<RenderingGovernor> {
+    GOVERNOR.get_or_init(|| Mutex::new(RenderingGovernor::new()))
+}
+
+/// Feeds a `sysload` sampler pulse into the process-wide rendering governor.
+///
+/// Returns `Some(RenderingTierChanged)` when the tier or reason changed and
+/// should be emitted to the frontend. On non-macOS builds without native
+/// material/high-refresh, always keeps [`RenderingTier::Full`].
+pub fn notify_host_load_pulse(pulse: &HostLoadPulse) -> Option<RenderingTierChanged> {
+    if !LIQUID_GLASS && !HIGH_REFRESH {
+        return None;
+    }
+    let mut guard = governor()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.evaluate(pulse)
+}
+
+/// Returns the current rendering tier decision, seeding from `sysload::status()`
+/// on first read so launch-time 120 Hz gating sees battery/thermal state before
+/// the first WKWebView paint.
+pub fn current_tier_decision() -> RenderingTierDecision {
+    if !LIQUID_GLASS && !HIGH_REFRESH {
+        return RenderingTierDecision::full();
+    }
+    let mut guard = governor()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard.seeded {
+        let initial = crate::sysload::pulse_of(&crate::sysload::status());
+        let _ = guard.evaluate(&initial);
+    }
+    guard.decision()
+}
 
 /// Whether this binary can apply Liquid Glass at all. The *OS* version is a
 /// runtime fact and is reported by [`cmd_native_rendering_apply`]; see
@@ -82,6 +352,8 @@ impl FlagStatus {
 pub struct NativeRenderingStatus {
     pub liquid_glass: FlagStatus,
     pub high_refresh: FlagStatus,
+    pub rendering_tier: RenderingTier,
+    pub rendering_tier_reason: Option<String>,
 }
 
 // --- Liquid Glass decisions --------------------------------------------------
@@ -177,13 +449,15 @@ pub enum RefreshPlan {
 }
 
 /// `requested` means "let the page render above 60 Hz", which is the feature
-/// turned *off*; not requested means the feature at WebKit's own default.
+/// turned *off*; not requested — or gated by a non-`Full` [`RenderingTier`] —
+/// means the feature stays at WebKit's 60 Hz default (`default_prefer_60`).
 pub fn refresh_plan(
     requested: bool,
     compiled_in: bool,
     probe: Option<FeatureProbe>,
     current_prefer_60: Option<bool>,
     default_prefer_60: bool,
+    tier: RenderingTier,
 ) -> RefreshPlan {
     let unavailable = |why: String| RefreshPlan::Unavailable(requested.then_some(why));
     if !compiled_in {
@@ -203,7 +477,12 @@ pub fn refresh_plan(
                 .to_string(),
         );
     };
-    let target = if requested { false } else { default_prefer_60 };
+    let allow_high_refresh = requested && tier == RenderingTier::Full;
+    let target = if allow_high_refresh {
+        false
+    } else {
+        default_prefer_60
+    };
     if current == target {
         RefreshPlan::AlreadyThere
     } else {
@@ -216,6 +495,7 @@ pub fn refresh_outcome(
     requested: bool,
     plan: &RefreshPlan,
     readback_prefer_60: Option<bool>,
+    tier: &RenderingTierDecision,
 ) -> FlagStatus {
     match plan {
         RefreshPlan::Unavailable(Some(reason)) => FlagStatus::refused(reason.clone()),
@@ -243,6 +523,13 @@ pub fn refresh_outcome(
                         "Frame pacing may have changed but couldn't be confirmed.".to_string(),
                     ),
                 },
+                _ if requested && tier.tier != RenderingTier::Full => {
+                    let why = tier
+                        .reason
+                        .as_deref()
+                        .unwrap_or("Host load stepped down the rendering tier.");
+                    FlagStatus::refused(format!("Held at 60 Hz: {why}"))
+                }
                 _ if requested => FlagStatus::on(),
                 _ => FlagStatus::off(),
             }
@@ -251,7 +538,12 @@ pub fn refresh_outcome(
 }
 
 /// The status when the main-thread work could not be run or finished.
-pub fn failed(liquid_glass: bool, high_refresh: bool, error: &str) -> NativeRenderingStatus {
+pub fn failed(
+    liquid_glass: bool,
+    high_refresh: bool,
+    error: &str,
+    tier: &RenderingTierDecision,
+) -> NativeRenderingStatus {
     let reason = format!("Waylode couldn't reach the window to apply this: {error}");
     let one = |requested: bool| {
         if requested {
@@ -263,6 +555,8 @@ pub fn failed(liquid_glass: bool, high_refresh: bool, error: &str) -> NativeRend
     NativeRenderingStatus {
         liquid_glass: one(liquid_glass),
         high_refresh: one(high_refresh),
+        rendering_tier: tier.tier,
+        rendering_tier_reason: tier.reason.clone(),
     }
 }
 
@@ -444,10 +738,13 @@ fn apply_on_main(
     window: &tauri::WebviewWindow,
     liquid_glass: bool,
     high_refresh: bool,
+    tier: &RenderingTierDecision,
 ) -> NativeRenderingStatus {
     NativeRenderingStatus {
         liquid_glass: apply_glass(window, liquid_glass),
-        high_refresh: apply_refresh(window, high_refresh),
+        high_refresh: apply_refresh(window, high_refresh, tier),
+        rendering_tier: tier.tier,
+        rendering_tier_reason: tier.reason.clone(),
     }
 }
 
@@ -519,19 +816,31 @@ fn apply_glass(window: &tauri::WebviewWindow, requested: bool) -> FlagStatus {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_refresh(window: &tauri::WebviewWindow, requested: bool) -> FlagStatus {
+fn apply_refresh(
+    window: &tauri::WebviewWindow,
+    requested: bool,
+    tier: &RenderingTierDecision,
+) -> FlagStatus {
     use std::sync::{Arc, Mutex};
 
     let slot: Arc<Mutex<Option<FlagStatus>>> = Arc::new(Mutex::new(None));
     let write_slot = Arc::clone(&slot);
+    let tier_for_closure = tier.clone();
     let scheduled = window.with_webview(move |platform| {
         // SAFETY: `with_webview` runs this on the main thread with the live
         // WKWebView.
         let status = unsafe {
             match apple::resolve(platform.inner()) {
                 None => {
-                    let plan = refresh_plan(requested, HIGH_REFRESH, None, None, true);
-                    refresh_outcome(requested, &plan, None)
+                    let plan = refresh_plan(
+                        requested,
+                        HIGH_REFRESH,
+                        None,
+                        None,
+                        true,
+                        tier_for_closure.tier,
+                    );
+                    refresh_outcome(requested, &plan, None, &tier_for_closure)
                 }
                 Some(preferences) => {
                     let current = preferences.current();
@@ -542,6 +851,7 @@ fn apply_refresh(window: &tauri::WebviewWindow, requested: bool) -> FlagStatus {
                         Some(preferences.probe),
                         current,
                         default,
+                        tier_for_closure.tier,
                     );
                     if let RefreshPlan::Write(target) = plan {
                         preferences.write(target);
@@ -550,7 +860,7 @@ fn apply_refresh(window: &tauri::WebviewWindow, requested: bool) -> FlagStatus {
                         RefreshPlan::Write(_) => preferences.current(),
                         _ => None,
                     };
-                    refresh_outcome(requested, &plan, readback)
+                    refresh_outcome(requested, &plan, readback, &tier_for_closure)
                 }
             }
         };
@@ -559,17 +869,17 @@ fn apply_refresh(window: &tauri::WebviewWindow, requested: bool) -> FlagStatus {
         }
     });
     if let Err(error) = scheduled {
-        return refresh_failure(requested, &error.to_string());
+        return refresh_failure(requested, &error.to_string(), tier);
     }
     // `desktop::on_main_thread` already put this call on the main thread, where
     // `with_webview` runs the closure inline; an empty slot means it did not.
     let taken = slot.lock().ok().and_then(|mut guard| guard.take());
-    taken.unwrap_or_else(|| refresh_failure(requested, "the webview did not answer"))
+    taken.unwrap_or_else(|| refresh_failure(requested, "the webview did not answer", tier))
 }
 
 #[cfg(target_os = "macos")]
-fn refresh_failure(requested: bool, error: &str) -> FlagStatus {
-    failed(false, requested, error).high_refresh
+fn refresh_failure(requested: bool, error: &str, tier: &RenderingTierDecision) -> FlagStatus {
+    failed(false, requested, error, tier).high_refresh
 }
 
 /// Applies the two switches and reports what is actually in effect.
@@ -582,17 +892,24 @@ pub async fn cmd_native_rendering_apply(
     liquid_glass: bool,
     high_refresh: bool,
 ) -> NativeRenderingStatus {
+    let tier = current_tier_decision();
     #[cfg(target_os = "macos")]
     {
         use tauri::Manager;
         let app = window.app_handle().clone();
+        let tier_for_main = tier.clone();
         match crate::desktop::on_main_thread(app, move |_| {
-            Ok(apply_on_main(&window, liquid_glass, high_refresh))
+            Ok(apply_on_main(
+                &window,
+                liquid_glass,
+                high_refresh,
+                &tier_for_main,
+            ))
         })
         .await
         {
             Ok(status) => status,
-            Err(error) => failed(liquid_glass, high_refresh, &error),
+            Err(error) => failed(liquid_glass, high_refresh, &error, &tier),
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -602,9 +919,12 @@ pub async fn cmd_native_rendering_apply(
             liquid_glass: glass_outcome(&glass_plan(liquid_glass, LIQUID_GLASS, None), None),
             high_refresh: refresh_outcome(
                 high_refresh,
-                &refresh_plan(high_refresh, HIGH_REFRESH, None, None, true),
+                &refresh_plan(high_refresh, HIGH_REFRESH, None, None, true, tier.tier),
                 None,
+                &tier,
             ),
+            rendering_tier: tier.tier,
+            rendering_tier_reason: tier.reason,
         }
     }
 }
@@ -745,16 +1065,26 @@ mod tests {
             ),
         ];
         for (probe, needle) in cases {
-            let plan = refresh_plan(true, true, Some(probe), Some(true), true);
+            let plan = refresh_plan(
+                true,
+                true,
+                Some(probe),
+                Some(true),
+                true,
+                RenderingTier::Full,
+            );
             let RefreshPlan::Unavailable(Some(reason)) = plan else {
                 panic!("a missing piece must be unavailable: {probe:?}");
             };
             assert!(reason.contains(needle), "{reason}");
-            assert!(
-                refresh_outcome(true, &RefreshPlan::Unavailable(Some(reason)), None)
-                    .reason
-                    .is_some()
-            );
+            assert!(refresh_outcome(
+                true,
+                &RefreshPlan::Unavailable(Some(reason)),
+                None,
+                &RenderingTierDecision::full(),
+            )
+            .reason
+            .is_some());
         }
     }
 
@@ -764,23 +1094,47 @@ mod tests {
             feature_found: false,
             ..full_probe()
         };
-        let plan = refresh_plan(false, true, Some(probe), Some(true), true);
+        let plan = refresh_plan(
+            false,
+            true,
+            Some(probe),
+            Some(true),
+            true,
+            RenderingTier::Full,
+        );
         assert_eq!(plan, RefreshPlan::Unavailable(None));
-        assert_eq!(refresh_outcome(false, &plan, None), FlagStatus::off());
+        assert_eq!(
+            refresh_outcome(false, &plan, None, &RenderingTierDecision::full()),
+            FlagStatus::off()
+        );
     }
 
     #[test]
     fn no_webview_or_no_current_value_fails_closed() {
         assert!(matches!(
-            refresh_plan(true, true, None, None, true),
+            refresh_plan(true, true, None, None, true, RenderingTier::Full),
             RefreshPlan::Unavailable(Some(_))
         ));
         assert!(matches!(
-            refresh_plan(true, true, Some(full_probe()), None, true),
+            refresh_plan(
+                true,
+                true,
+                Some(full_probe()),
+                None,
+                true,
+                RenderingTier::Full,
+            ),
             RefreshPlan::Unavailable(Some(_))
         ));
         assert!(matches!(
-            refresh_plan(true, false, Some(full_probe()), Some(true), true),
+            refresh_plan(
+                true,
+                false,
+                Some(full_probe()),
+                Some(true),
+                true,
+                RenderingTier::Full,
+            ),
             RefreshPlan::Unavailable(Some(_))
         ));
     }
@@ -788,11 +1142,25 @@ mod tests {
     #[test]
     fn asking_for_high_refresh_turns_the_prefer_60_feature_off() {
         assert_eq!(
-            refresh_plan(true, true, Some(full_probe()), Some(true), true),
+            refresh_plan(
+                true,
+                true,
+                Some(full_probe()),
+                Some(true),
+                true,
+                RenderingTier::Full,
+            ),
             RefreshPlan::Write(false)
         );
         assert_eq!(
-            refresh_plan(true, true, Some(full_probe()), Some(false), true),
+            refresh_plan(
+                true,
+                true,
+                Some(full_probe()),
+                Some(false),
+                true,
+                RenderingTier::Full,
+            ),
             RefreshPlan::AlreadyThere
         );
     }
@@ -800,46 +1168,72 @@ mod tests {
     #[test]
     fn switching_it_off_restores_webkits_own_default() {
         assert_eq!(
-            refresh_plan(false, true, Some(full_probe()), Some(false), true),
+            refresh_plan(
+                false,
+                true,
+                Some(full_probe()),
+                Some(false),
+                true,
+                RenderingTier::Full,
+            ),
             RefreshPlan::Write(true)
         );
         assert_eq!(
-            refresh_plan(false, true, Some(full_probe()), Some(true), true),
+            refresh_plan(
+                false,
+                true,
+                Some(full_probe()),
+                Some(true),
+                true,
+                RenderingTier::Full,
+            ),
             RefreshPlan::AlreadyThere
         );
         // A WebKit whose default were off would already be at "not requested".
         assert_eq!(
-            refresh_plan(false, true, Some(full_probe()), Some(false), false),
+            refresh_plan(
+                false,
+                true,
+                Some(full_probe()),
+                Some(false),
+                false,
+                RenderingTier::Full,
+            ),
             RefreshPlan::AlreadyThere
         );
     }
 
     #[test]
     fn a_write_is_active_only_when_it_reads_back() {
+        let full = RenderingTierDecision::full();
         let write = RefreshPlan::Write(false);
-        assert_eq!(refresh_outcome(true, &write, Some(false)), FlagStatus::on());
+        assert_eq!(
+            refresh_outcome(true, &write, Some(false), &full),
+            FlagStatus::on()
+        );
         // The setter ran but WebKit kept the old value.
-        let kept = refresh_outcome(true, &write, Some(true));
+        let kept = refresh_outcome(true, &write, Some(true), &full);
         assert!(!kept.active && kept.reason.is_some());
         // The read-back itself could not run.
-        let unknown = refresh_outcome(true, &write, None);
+        let unknown = refresh_outcome(true, &write, None, &full);
         assert!(!unknown.active && unknown.reason.is_some());
     }
 
     #[test]
     fn restoring_the_default_reports_off_and_a_failed_restore_says_so() {
+        let full = RenderingTierDecision::full();
         let write = RefreshPlan::Write(true);
         assert_eq!(
-            refresh_outcome(false, &write, Some(true)),
+            refresh_outcome(false, &write, Some(true), &full),
             FlagStatus::off()
         );
-        let stuck = refresh_outcome(false, &write, Some(false));
+        let stuck = refresh_outcome(false, &write, Some(false), &full);
         assert!(!stuck.active && stuck.reason.is_some());
     }
 
     #[test]
     fn a_main_thread_failure_reports_each_requested_switch_and_nothing_else() {
-        let status = failed(true, false, "timed out");
+        let status = failed(true, false, "timed out", &RenderingTierDecision::full());
         assert!(status
             .liquid_glass
             .reason
@@ -847,6 +1241,7 @@ mod tests {
             .unwrap()
             .contains("timed out"));
         assert_eq!(status.high_refresh, FlagStatus::off());
+        assert_eq!(status.rendering_tier, RenderingTier::Full);
     }
 
     #[test]
@@ -854,12 +1249,181 @@ mod tests {
         let json = serde_json::to_value(NativeRenderingStatus {
             liquid_glass: FlagStatus::on(),
             high_refresh: FlagStatus::refused("why"),
+            rendering_tier: RenderingTier::Balanced,
+            rendering_tier_reason: Some("Running on battery power.".to_string()),
         })
         .unwrap();
         assert_eq!(json["liquid_glass"]["active"], true);
         assert_eq!(json["high_refresh"]["reason"], "why");
         assert_eq!(json["high_refresh"]["requested"], true);
-        assert_eq!(json.as_object().unwrap().len(), 2);
+        assert_eq!(json["rendering_tier"], "balanced");
+        assert_eq!(json["rendering_tier_reason"], "Running on battery power.");
+        assert_eq!(json.as_object().unwrap().len(), 4);
+    }
+
+    // --- Rendering governor & load-gated 120 Hz ---
+
+    fn quiet_pulse() -> HostLoadPulse {
+        use crate::sysload::{GovernorPulse, Level, Role, SensorState};
+        HostLoadPulse {
+            state: SensorState::Fresh,
+            pressure: PressureInput::Normal,
+            level: Some(Level::Normal),
+            age_ms: Some(100),
+            enabled: true,
+            compressor_thrash: false,
+            role: Role::Writer,
+            governor: GovernorPulse {
+                admit: true,
+                shed_background: false,
+                shed_reactive: false,
+                binding: None,
+                refusing_for_s: None,
+                notice: false,
+                overridden: false,
+                largest_foreign: None,
+            },
+            power: Some(Power::Ac),
+            thermal: Some(Thermal::Nominal),
+            load_per_core: Some(0.2),
+            cpu_pct: None,
+            gpu_pct: None,
+            mem_used_bytes: None,
+            mem_total_bytes: None,
+            swap_used_bytes: None,
+            thermal_temp_c: None,
+            disk_free_bytes: None,
+            disk_total_bytes: None,
+            disk_write_rate: None,
+            disk_fill_rate: None,
+            snapshot_seq: None,
+        }
+    }
+
+    #[test]
+    fn refresh_plan_prefers_60_fps_under_battery_thermal_memory_or_cpu_load() {
+        let cases: [(&str, HostLoadPulse, RenderingTier); 6] = [
+            (
+                "battery power",
+                HostLoadPulse {
+                    power: Some(Power::Battery),
+                    ..quiet_pulse()
+                },
+                RenderingTier::Balanced,
+            ),
+            (
+                "serious thermal",
+                HostLoadPulse {
+                    thermal: Some(Thermal::Serious),
+                    ..quiet_pulse()
+                },
+                RenderingTier::Balanced,
+            ),
+            (
+                "critical thermal",
+                HostLoadPulse {
+                    thermal: Some(Thermal::Critical),
+                    ..quiet_pulse()
+                },
+                RenderingTier::Conserve,
+            ),
+            (
+                "memory pressure warn",
+                HostLoadPulse {
+                    pressure: PressureInput::Warn,
+                    ..quiet_pulse()
+                },
+                RenderingTier::Balanced,
+            ),
+            (
+                "memory pressure critical",
+                HostLoadPulse {
+                    pressure: PressureInput::Critical,
+                    ..quiet_pulse()
+                },
+                RenderingTier::Conserve,
+            ),
+            (
+                "high cpu load",
+                HostLoadPulse {
+                    load_per_core: Some(BUSY_LOAD + 0.1),
+                    ..quiet_pulse()
+                },
+                RenderingTier::Balanced,
+            ),
+        ];
+
+        for (label, pulse, expected_tier) in cases {
+            let mut gov = RenderingGovernor::new();
+            let event = gov.evaluate(&pulse);
+            assert!(event.is_some(), "{label} must step down from Full");
+            let decision = gov.decision();
+            assert_eq!(decision.tier, expected_tier, "{label}");
+            assert!(decision.reason.is_some(), "{label} must include a reason");
+
+            // If WebKit currently had PreferPageRenderingUpdatesNear60FPSEnabled = false (120 Hz),
+            // refresh_plan must write `true` (60 Hz) even though the user requested 120 Hz.
+            let plan = refresh_plan(
+                true,
+                true,
+                Some(full_probe()),
+                Some(false),
+                true,
+                decision.tier,
+            );
+            assert_eq!(plan, RefreshPlan::Write(true), "{label}");
+
+            let outcome = refresh_outcome(true, &plan, Some(true), &decision);
+            assert!(outcome.requested, "{label}");
+            assert!(!outcome.active, "{label}");
+            assert!(
+                outcome
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("Held at 60 Hz")),
+                "{label}: {:?}",
+                outcome.reason
+            );
+        }
+    }
+
+    #[test]
+    fn governor_hysteresis_prevents_flicker_on_transient_cpu_load() {
+        let mut gov = RenderingGovernor::new();
+        // Start quiet on AC -> Full.
+        assert_eq!(gov.evaluate(&quiet_pulse()), None);
+        assert_eq!(gov.decision().tier, RenderingTier::Full);
+
+        // Deadband between QUIET_LOAD and BUSY_LOAD does not step down while Full.
+        let mid = HostLoadPulse {
+            load_per_core: Some((QUIET_LOAD + BUSY_LOAD) / 2.0),
+            ..quiet_pulse()
+        };
+        assert_eq!(gov.evaluate(&mid), None);
+        assert_eq!(gov.decision().tier, RenderingTier::Full);
+
+        // Spike above BUSY_LOAD steps down immediately to Balanced.
+        let busy = HostLoadPulse {
+            load_per_core: Some(BUSY_LOAD + 0.05),
+            ..quiet_pulse()
+        };
+        let stepped = gov.evaluate(&busy).expect("spike must emit tier change");
+        assert_eq!(stepped.tier, RenderingTier::Balanced);
+
+        // Dropping back to deadband (above QUIET_LOAD) does not recover.
+        assert_eq!(gov.evaluate(&mid), None);
+        assert_eq!(gov.decision().tier, RenderingTier::Balanced);
+
+        // Needs QUIET_PULSES consecutive quiet pulses to return to Full.
+        for _ in 1..QUIET_PULSES {
+            assert_eq!(gov.evaluate(&quiet_pulse()), None);
+            assert_eq!(gov.decision().tier, RenderingTier::Balanced);
+        }
+        let recovered = gov
+            .evaluate(&quiet_pulse())
+            .expect("QUIET_PULSES quiet ticks must recover to Full");
+        assert_eq!(recovered.tier, RenderingTier::Full);
+        assert_eq!(recovered.reason, None);
     }
 
     #[test]

@@ -34,6 +34,53 @@
     if (key === "PageDown") return -PAGE_STEPS;
     return 0;
   }
+
+  export interface FrameCoalescer<T> {
+    schedule(next: T): void;
+    cancel(): void;
+  }
+
+  /**
+   * Coalesces rapid `oninput` ticks so `callback` runs at most once per
+   * animation frame with the latest value. Falls back to synchronous delivery
+   * when `requestAnimationFrame` is unavailable (SSR / headless tests).
+   */
+  export function createFrameCoalescer<T>(
+    callback: (value: T) => void,
+    scheduleFrame: ((fn: FrameRequestCallback) => number) | null = typeof requestAnimationFrame === "function"
+      ? (fn) => requestAnimationFrame(fn)
+      : null,
+    cancelFrame: ((id: number) => void) | null = typeof cancelAnimationFrame === "function"
+      ? (id) => cancelAnimationFrame(id)
+      : null,
+  ): FrameCoalescer<T> {
+    let frameId: number | null = null;
+    let hasPending = false;
+    let pending!: T;
+    return {
+      schedule(next: T) {
+        if (!scheduleFrame) {
+          callback(next);
+          return;
+        }
+        pending = next;
+        hasPending = true;
+        if (frameId !== null) return;
+        frameId = scheduleFrame(() => {
+          frameId = null;
+          if (!hasPending) return;
+          const latest = pending;
+          hasPending = false;
+          callback(latest);
+        });
+      },
+      cancel() {
+        if (frameId !== null && cancelFrame) cancelFrame(frameId);
+        frameId = null;
+        hasPending = false;
+      },
+    };
+  }
 </script>
 
 <script lang="ts">
@@ -82,10 +129,16 @@
   const inputId = $derived(id ?? generatedId);
   const valueText = $derived(format(value));
 
+  const coalescer = createFrameCoalescer<number>((latest) => {
+    oninput?.(latest);
+  });
+
+  $effect(() => () => coalescer.cancel());
+
   function commit(next: number) {
     if (next === value) return;
     value = next;
-    oninput?.(next);
+    coalescer.schedule(next);
   }
 
   function onInput(event: Event & { currentTarget: HTMLInputElement }) {

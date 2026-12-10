@@ -1939,6 +1939,17 @@ html.macos :is(.gp-glass, .gp-menu, .gp-card.shadow-float) {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
+
+  /* Rendering governor tiers: `balanced` caps float blur without altering the
+     user's saved `--gp-float-blur`; `conserve` disables backdrop-filter. */
+  html.macos[data-rendering-tier="balanced"] {
+    --mac-glass-blur-float: min(var(--gp-float-blur, 34px), 12px);
+  }
+
+  html.macos[data-rendering-tier="conserve"] :is(.gp-menu, [class~="shadow-float"], [class~="shadow-pop"]) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
 }
 
 /* One blur per dialog, not two.

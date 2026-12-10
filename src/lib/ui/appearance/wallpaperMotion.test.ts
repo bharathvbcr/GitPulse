@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { get, writable } from "svelte/store";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION, BUILTIN_BACKDROP_IDS, builtinBackdropUrl } from "./backdrops";
 import {
@@ -8,11 +9,14 @@ import {
   QUIET_LOAD,
   QUIET_PULSES,
   decideMotion,
+  installWallpaperMotion,
   motionPlan,
   motionReasonText,
+  wallpaperMotionState,
   type MotionInputs,
   type MotionState,
 } from "./wallpaperMotion";
+import type { RenderingTierEvent } from "../../desktop/renderingTierStore";
 
 const quietPulse: HostLoadPulse = {
   state: "fresh",
@@ -185,9 +189,92 @@ describe("motionReasonText", () => {
   });
 
   it("has a line for every reason a reader can see", () => {
-    for (const reason of ["playing", "settling", "still", "reduce-transparency", "reduce-motion", "hidden", "refused", "unknown", "sensing-off", "battery", "thermal", "pressure", "busy"] as const) {
+    for (const reason of ["playing", "settling", "still", "reduce-transparency", "reduce-motion", "hidden", "refused", "unknown", "sensing-off", "rendering-tier", "battery", "thermal", "pressure", "busy"] as const) {
       expect(motionReasonText({ ...MOTION_IDLE, reason })?.length ?? 0, reason).toBeGreaterThan(0);
     }
+  });
+});
+
+describe("decideMotion: rendering tier governor", () => {
+  it("stops a playing wallpaper immediately when renderingTier steps down to balanced or conserve", () => {
+    const balanced = feed(playing(), 1, { renderingTier: "balanced" });
+    expect(balanced.play).toBe(false);
+    expect(balanced.reason).toBe("rendering-tier");
+
+    const conserve = feed(playing(), 1, { renderingTier: "conserve" });
+    expect(conserve.play).toBe(false);
+    expect(conserve.reason).toBe("rendering-tier");
+
+    const recovered = feed(conserve, 1, { renderingTier: "full" });
+    expect(recovered.play).toBe(true);
+    expect(recovered.reason).toBe("playing");
+  });
+
+  it("stops animated wallpapers through installWallpaperMotion when renderingTier store steps down", () => {
+    const prefs = writable({
+      wallpaperMotion: true,
+      backdrop: "neural" as const,
+      reduceMotion: false,
+    });
+    const custom = writable({ status: "none" as const });
+    const platform = writable({ native_material: true });
+    const pulse = writable<HostLoadPulse | null>(null);
+    const tier = writable<RenderingTierEvent>({ tier: "full", reason: null });
+
+    const attrs = new Map<string, string>();
+    const fakeDoc = {
+      visibilityState: "visible",
+      defaultView: null,
+      querySelector: () => null,
+      documentElement: {
+        classList: { contains: (cls: string) => cls === "macos" },
+        getAttribute: (name: string) => attrs.get(name) ?? null,
+        setAttribute: (name: string, value: string) => void attrs.set(name, value),
+        removeAttribute: (name: string) => void attrs.delete(name),
+      },
+      body: {
+        querySelector: () => null,
+        prepend: () => {},
+      },
+      createElement: () => ({
+        className: "",
+        dataset: {},
+        style: { backgroundImage: "", setProperty: () => {} },
+        setAttribute: () => {},
+        append: () => {},
+        querySelectorAll: () => [],
+        remove: () => {},
+      }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as Document;
+
+    const stop = installWallpaperMotion({
+      prefs,
+      custom,
+      platform,
+      pulse,
+      startPulse: () => {},
+      renderingTier: tier,
+      doc: fakeDoc,
+      now: () => 1000,
+    });
+
+    for (let i = 0; i < QUIET_PULSES; i += 1) {
+      pulse.set({ ...quietPulse });
+    }
+    expect(get(wallpaperMotionState).play).toBe(true);
+    expect(get(wallpaperMotionState).reason).toBe("playing");
+
+    tier.set({ tier: "balanced", reason: "on battery power" });
+    expect(get(wallpaperMotionState).play).toBe(false);
+    expect(get(wallpaperMotionState).reason).toBe("rendering-tier");
+
+    tier.set({ tier: "conserve", reason: "critical thermal state" });
+    expect(get(wallpaperMotionState).play).toBe(false);
+    expect(get(wallpaperMotionState).reason).toBe("rendering-tier");
+
+    stop();
   });
 });
 

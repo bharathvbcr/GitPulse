@@ -387,14 +387,28 @@ function ansiVarName(key: AnsiColorKey): string {
   return `--gp-ansi-${key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
 }
 
-/** Every inline property this module may set, so a plan can clear what it no longer sets. */
-export const MANAGED_VARS: readonly string[] = [
+/** Palette, syntax, ANSI and brand-gradient inline properties. */
+export const PALETTE_VARS: readonly string[] = [
   ...TOKEN_KEYS.filter((key) => key !== "--c-accent"),
   ...SYNTAX_KEYS,
   ...ANSI_COLOR_KEYS.map(ansiVarName),
+  "--brand-gradient",
+];
+export const PALETTE_ATTRIBUTES: readonly string[] = [];
+
+/** Typography and shape inline properties and attributes. */
+export const TYPOGRAPHY_VARS: readonly string[] = [
   "--gp-font-ui",
   "--gp-font-mono",
   "--gp-radius-scale",
+];
+export const TYPOGRAPHY_ATTRIBUTES: readonly string[] = [
+  "data-density",
+  "data-radius-scale",
+];
+
+/** Glass material, float blur and background field inline properties and attributes. */
+export const MATERIAL_VARS: readonly string[] = [
   "--gp-material",
   "--gp-float-blur",
   "--mac-hue-a",
@@ -402,18 +416,107 @@ export const MANAGED_VARS: readonly string[] = [
   "--mac-hue-c",
   "--mac-hue-d",
   "--mac-hue-gain",
-  "--gp-backdrop",
-  "--gp-backdrop-dim",
-  "--brand-gradient",
+];
+export const MATERIAL_ATTRIBUTES: readonly string[] = [
+  "data-float-blur",
 ];
 
-export const MANAGED_ATTRIBUTES: readonly string[] = [
-  "data-density",
-  "data-radius-scale",
-  "data-float-blur",
+/** Wallpaper backdrop inline properties and attributes. */
+export const BACKDROP_VARS: readonly string[] = [
+  "--gp-backdrop",
+  "--gp-backdrop-dim",
+];
+export const BACKDROP_ATTRIBUTES: readonly string[] = [
   "data-backdrop",
   "data-backdrop-dim",
 ];
+
+/** Every inline property this module may set, so a plan can clear what it no longer sets. */
+export const MANAGED_VARS: readonly string[] = [
+  ...PALETTE_VARS,
+  ...TYPOGRAPHY_VARS,
+  ...MATERIAL_VARS,
+  ...BACKDROP_VARS,
+];
+
+export const MANAGED_ATTRIBUTES: readonly string[] = [
+  ...PALETTE_ATTRIBUTES,
+  ...TYPOGRAPHY_ATTRIBUTES,
+  ...MATERIAL_ATTRIBUTES,
+  ...BACKDROP_ATTRIBUTES,
+];
+
+export type AppearanceDomain = "palette" | "typography" | "material" | "backdrop";
+
+export interface AppearanceMetrics {
+  readonly propertyWrites: number;
+  readonly propertyRemovals: number;
+  readonly attributeWrites: number;
+  readonly attributeRemovals: number;
+  readonly domainRuns: Readonly<Record<AppearanceDomain, number>>;
+  readonly measureFloorCalls: number;
+  readonly planCalls: number;
+  readonly lastPlanMs: number;
+  readonly maxPlanMs: number;
+  readonly totalPlanMs: number;
+}
+
+const metrics = {
+  propertyWrites: 0,
+  propertyRemovals: 0,
+  attributeWrites: 0,
+  attributeRemovals: 0,
+  domainRuns: {
+    palette: 0,
+    typography: 0,
+    material: 0,
+    backdrop: 0,
+  },
+  measureFloorCalls: 0,
+  planCalls: 0,
+  lastPlanMs: 0,
+  maxPlanMs: 0,
+  totalPlanMs: 0,
+};
+
+/** Returns a snapshot of root CSS write and planning counters for debug/test budgets. */
+export function getAppearanceMetrics(): AppearanceMetrics {
+  return {
+    propertyWrites: metrics.propertyWrites,
+    propertyRemovals: metrics.propertyRemovals,
+    attributeWrites: metrics.attributeWrites,
+    attributeRemovals: metrics.attributeRemovals,
+    domainRuns: { ...metrics.domainRuns },
+    measureFloorCalls: metrics.measureFloorCalls,
+    planCalls: metrics.planCalls,
+    lastPlanMs: metrics.lastPlanMs,
+    maxPlanMs: metrics.maxPlanMs,
+    totalPlanMs: metrics.totalPlanMs,
+  };
+}
+
+/** Resets debug-mode appearance DOM write and planning counters. */
+export function resetAppearanceMetrics(): void {
+  metrics.propertyWrites = 0;
+  metrics.propertyRemovals = 0;
+  metrics.attributeWrites = 0;
+  metrics.attributeRemovals = 0;
+  metrics.domainRuns.palette = 0;
+  metrics.domainRuns.typography = 0;
+  metrics.domainRuns.material = 0;
+  metrics.domainRuns.backdrop = 0;
+  metrics.measureFloorCalls = 0;
+  metrics.planCalls = 0;
+  metrics.lastPlanMs = 0;
+  metrics.maxPlanMs = 0;
+  metrics.totalPlanMs = 0;
+}
+
+function nowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
 
 function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
   const { colors } = theme;
@@ -435,9 +538,28 @@ function tripletChannels(triplet: string): Rgb {
   return [r, g, b];
 }
 
-export function planAppearance(prefs: AppearancePrefs, context: AppearanceContext): AppearancePlan {
+// --- domain planners --------------------------------------------------------
+
+export type PaletteSlice = Pick<
+  AppearancePrefs,
+  "accent" | "customAccent" | "customTheme" | "customThemeByAppearance" | "logoPalette"
+>;
+
+export interface PaletteContext {
+  readonly theme: Appearance;
+  readonly modThemes?: readonly GitPulseTheme[];
+}
+
+export interface PalettePlan {
+  readonly vars: Readonly<Record<string, string>>;
+  readonly accentOverride: string | null;
+  readonly appliedTokens: Readonly<Record<(typeof TOKEN_KEYS)[number], string>> | null;
+  readonly fieldTheme: NonNullable<GitPulseTheme["field"]> | null;
+  readonly notes: readonly AppearanceNote[];
+}
+
+export function planPalette(prefs: PaletteSlice, context: PaletteContext): PalettePlan {
   const vars: Record<string, string> = {};
-  const attributes: Record<string, string | null> = {};
   const notes: AppearanceNote[] = [];
   const { theme } = context;
   let accentOverride: string | null = null;
@@ -543,6 +665,26 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
     }
   }
 
+  return {
+    vars,
+    accentOverride,
+    appliedTokens,
+    fieldTheme: themeApplied && customTheme?.field ? customTheme.field : null,
+    notes,
+  };
+}
+
+export type TypographySlice = Pick<AppearancePrefs, "fontUi" | "fontMono" | "density" | "radiusScale">;
+
+export interface TypographyPlan {
+  readonly vars: Readonly<Record<string, string>>;
+  readonly attributes: Readonly<Record<string, string | null>>;
+}
+
+export function planTypography(prefs: TypographySlice): TypographyPlan {
+  const vars: Record<string, string> = {};
+  const attributes: Record<string, string | null> = {};
+
   // Type.
   const ui = normalizeFamily(prefs.fontUi);
   if (ui) vars["--gp-font-ui"] = fontStack(ui, DEFAULT_UI_STACK);
@@ -559,34 +701,95 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
     attributes["data-radius-scale"] = null;
   }
 
+  return { vars, attributes };
+}
+
+export type MaterialSlice = Pick<
+  AppearancePrefs,
+  "materialIntensity" | "floatBlur" | "fieldLevel" | "fieldHue" | "reduceTransparency"
+>;
+
+export interface MaterialContext {
+  readonly theme: Appearance;
+  readonly nativeMaterial: boolean;
+  readonly appliedTokens: Readonly<Record<(typeof TOKEN_KEYS)[number], string>> | null;
+  readonly fieldTheme: NonNullable<GitPulseTheme["field"]> | null;
+}
+
+export interface MaterialPlan {
+  readonly vars: Readonly<Record<string, string>>;
+  readonly attributes: Readonly<Record<string, string | null>>;
+  readonly transparencyReduced: boolean;
+  readonly materialFloor: number;
+  readonly resolvedIntensity: number;
+  readonly notes: readonly AppearanceNote[];
+}
+
+const floorCache = new Map<string, number>();
+const FLOOR_CACHE_MAX = 32;
+
+function cachedCustomFloor(
+  theme: Appearance,
+  appliedTokens: Readonly<Record<(typeof TOKEN_KEYS)[number], string>>,
+  hues: readonly Rgb[],
+  gain: number,
+  fieldHue: number,
+): number {
+  const key = [
+    theme,
+    appliedTokens["--c-bg"],
+    appliedTokens["--c-surface"],
+    appliedTokens["--c-surface-hover"],
+    appliedTokens["--c-text"],
+    appliedTokens["--c-text-muted"],
+    hues.map((rgb) => rgb.join(",")).join(";"),
+    gain.toFixed(4),
+    fieldHue,
+  ].join("|");
+  const hit = floorCache.get(key);
+  if (hit !== undefined) return hit;
+  metrics.measureFloorCalls += 1;
+  const floor = measureFloor(
+    theme,
+    derivedPalette(theme, appliedTokens, {
+      blobs: hues.map((hue) => rotateHue(hue, fieldHue)),
+      gain,
+    }),
+  ).floor;
+  if (floorCache.size >= FLOOR_CACHE_MAX) {
+    const oldest = floorCache.keys().next().value;
+    if (oldest !== undefined) floorCache.delete(oldest);
+  }
+  floorCache.set(key, floor);
+  return floor;
+}
+
+export function planMaterial(prefs: MaterialSlice, context: MaterialContext): MaterialPlan {
+  const vars: Record<string, string> = {};
+  const attributes: Record<string, string | null> = { "data-float-blur": null };
+  const notes: AppearanceNote[] = [];
+  const { theme, nativeMaterial, appliedTokens, fieldTheme } = context;
+
   // The background field in force, and the material floor measured over it.
   const shipped = SHIPPED_FIELD[theme];
-  const fieldTheme = themeApplied && customTheme?.field ? customTheme.field : null;
-  const hues = fieldTheme ? fieldTheme.hues.map((hex) => parseHex(hex) ?? shipped.hues[0]) : shipped.hues;
+  const hues: readonly Rgb[] = fieldTheme
+    ? fieldTheme.hues.map((hex) => parseHex(hex) ?? shipped.hues[0])
+    : shipped.hues;
   const share = fieldTheme ? fieldTheme.gain : FIELD_GAIN[prefs.fieldLevel];
   // The shipped palette's floor is measured once at load. An applied theme
   // changes the veil, the surfaces and the inks, so its floor is measured over
-  // its own derived ladder: a theme is never held to a floor computed for a
-  // palette it does not draw.
+  // its own derived ladder and memoized by palette + field inputs.
   const materialFloor =
     appliedTokens === null
       ? MATERIAL_FLOOR[theme]
-      : measureFloor(
-          theme,
-          derivedPalette(theme, appliedTokens, {
-            blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
-            gain: shipped.gain * share,
-          }),
-        ).floor;
+      : cachedCustomFloor(theme, appliedTokens, hues, shipped.gain * share, prefs.fieldHue);
 
-  // Material, float blur, background field: the `html.macos` tokens.
-  attributes["data-float-blur"] = null;
-  attributes["data-backdrop"] = null;
-  attributes["data-backdrop-dim"] = null;
-  if (context.nativeMaterial) {
+  let resolvedIntensity = 0;
+  if (nativeMaterial) {
     const floor = materialFloor;
     const wanted = prefs.materialIntensity[theme];
     const intensity = clamp(wanted, floor, 1);
+    resolvedIntensity = intensity;
     if (intensity > 0) vars["--gp-material"] = String(Number(intensity.toFixed(3)));
     if (wanted < floor) {
       notes.push({
@@ -604,10 +807,46 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
     if (fieldTheme || prefs.fieldHue !== 0) {
       const names = ["--mac-hue-a", "--mac-hue-b", "--mac-hue-c", "--mac-hue-d"];
       hues.forEach((hue, index) => {
-        vars[names[index]] = formatTriplet(rotateHue(hue as Rgb, prefs.fieldHue));
+        vars[names[index]] = formatTriplet(rotateHue(hue, prefs.fieldHue));
       });
     }
+  }
 
+  return {
+    vars,
+    attributes,
+    transparencyReduced: nativeMaterial && prefs.reduceTransparency,
+    materialFloor,
+    resolvedIntensity,
+    notes,
+  };
+}
+
+export type BackdropSlice = Pick<AppearancePrefs, "backdrop" | "wallpaperIntensity" | "reduceTransparency">;
+
+export interface BackdropContext {
+  readonly nativeMaterial: boolean;
+  readonly customBackdrop?: CustomBackdrop;
+  /** Whether the resolved material intensity is high enough (>= 0.95) to cover the wallpaper. */
+  readonly opaqueMaterial: boolean;
+  readonly resolvedIntensity: number;
+}
+
+export interface BackdropPlan {
+  readonly vars: Readonly<Record<string, string>>;
+  readonly attributes: Readonly<Record<string, string | null>>;
+  readonly notes: readonly AppearanceNote[];
+}
+
+export function planBackdrop(prefs: BackdropSlice, context: BackdropContext): BackdropPlan {
+  const vars: Record<string, string> = {};
+  const attributes: Record<string, string | null> = {
+    "data-backdrop": null,
+    "data-backdrop-dim": null,
+  };
+  const notes: AppearanceNote[] = [];
+
+  if (context.nativeMaterial) {
     // Wallpaper. Painted beneath the shell veil (app.css), where the material
     // model's white/black-desktop proof already covers any picture.
     const url = backdropUrl(prefs.backdrop, context.customBackdrop);
@@ -628,11 +867,11 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
           tone: "info",
           text: "Transparency is reduced, so surfaces are solid and the wallpaper is hidden.",
         });
-      } else if (intensity >= 0.95) {
+      } else if (context.opaqueMaterial) {
         notes.push({
           id: "backdrop-hidden",
           tone: "info",
-          text: `Material intensity is ${Math.round(intensity * 100)}%, which covers the wallpaper. Lower it to let the picture through.`,
+          text: `Material intensity is ${Math.round(context.resolvedIntensity * 100)}%, which covers the wallpaper. Lower it to let the picture through.`,
         });
       }
     } else if (prefs.backdrop === "custom") {
@@ -656,13 +895,39 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
     });
   }
 
+  return { vars, attributes, notes };
+}
+
+export function planAppearance(prefs: AppearancePrefs, context: AppearanceContext): AppearancePlan {
+  const start = nowMs();
+  const palette = planPalette(prefs, { theme: context.theme, modThemes: context.modThemes });
+  const typography = planTypography(prefs);
+  const material = planMaterial(prefs, {
+    theme: context.theme,
+    nativeMaterial: context.nativeMaterial,
+    appliedTokens: palette.appliedTokens,
+    fieldTheme: palette.fieldTheme,
+  });
+  const backdrop = planBackdrop(prefs, {
+    nativeMaterial: context.nativeMaterial,
+    customBackdrop: context.customBackdrop,
+    opaqueMaterial: material.resolvedIntensity >= 0.95,
+    resolvedIntensity: material.resolvedIntensity,
+  });
+
+  const elapsed = Math.max(0, nowMs() - start);
+  metrics.planCalls += 1;
+  metrics.lastPlanMs = elapsed;
+  metrics.maxPlanMs = Math.max(metrics.maxPlanMs, elapsed);
+  metrics.totalPlanMs += elapsed;
+
   return {
-    vars,
-    attributes,
-    accentOverride,
-    transparencyReduced: context.nativeMaterial && prefs.reduceTransparency,
-    materialFloor,
-    notes,
+    vars: { ...palette.vars, ...typography.vars, ...material.vars, ...backdrop.vars },
+    attributes: { ...typography.attributes, ...material.attributes, ...backdrop.attributes },
+    accentOverride: palette.accentOverride,
+    transparencyReduced: material.transparencyReduced,
+    materialFloor: material.materialFloor,
+    notes: [...palette.notes, ...material.notes, ...backdrop.notes],
   };
 }
 
@@ -690,17 +955,82 @@ export interface AppearanceTarget {
   removeAttribute(name: string): void;
 }
 
+export interface DiffedDomainWriter {
+  write(vars: Readonly<Record<string, string>>, attributes?: Readonly<Record<string, string | null>>): number;
+}
+
+/**
+ * Diffed writer for one CSS domain: tracks the last written values and calls
+ * `setProperty` / `removeProperty` / `setAttribute` / `removeAttribute` only
+ * for entries that actually changed.
+ */
+export function createDiffedWriter(
+  managedVars: readonly string[],
+  managedAttributes: readonly string[],
+  target: AppearanceTarget,
+): DiffedDomainWriter {
+  const prevVars = new Map<string, string>();
+  const prevAttrs = new Map<string, string>();
+  return {
+    write(vars, attributes = {}) {
+      let writes = 0;
+      for (const name of managedVars) {
+        const next = vars[name];
+        const prev = prevVars.get(name);
+        if (next === prev) continue;
+        if (next === undefined) {
+          target.style.removeProperty(name);
+          prevVars.delete(name);
+          metrics.propertyRemovals += 1;
+        } else {
+          target.style.setProperty(name, next);
+          prevVars.set(name, next);
+          metrics.propertyWrites += 1;
+        }
+        writes += 1;
+      }
+      for (const name of managedAttributes) {
+        const raw = attributes[name];
+        const next = raw === null || raw === undefined ? undefined : raw;
+        const prev = prevAttrs.get(name);
+        if (next === prev) continue;
+        if (next === undefined) {
+          target.removeAttribute(name);
+          prevAttrs.delete(name);
+          metrics.attributeRemovals += 1;
+        } else {
+          target.setAttribute(name, next);
+          prevAttrs.set(name, next);
+          metrics.attributeWrites += 1;
+        }
+        writes += 1;
+      }
+      return writes;
+    },
+  };
+}
+
 /** Writes `plan` and clears every managed property it no longer sets. */
 export function writeAppearance(plan: AppearancePlan, target: AppearanceTarget): void {
   for (const name of MANAGED_VARS) {
     const value = plan.vars[name];
-    if (value === undefined) target.style.removeProperty(name);
-    else target.style.setProperty(name, value);
+    if (value === undefined) {
+      target.style.removeProperty(name);
+      metrics.propertyRemovals += 1;
+    } else {
+      target.style.setProperty(name, value);
+      metrics.propertyWrites += 1;
+    }
   }
   for (const name of MANAGED_ATTRIBUTES) {
     const value = plan.attributes[name];
-    if (value === undefined || value === null) target.removeAttribute(name);
-    else target.setAttribute(name, value);
+    if (value === undefined || value === null) {
+      target.removeAttribute(name);
+      metrics.attributeRemovals += 1;
+    } else {
+      target.setAttribute(name, value);
+      metrics.attributeWrites += 1;
+    }
   }
 }
 
@@ -723,33 +1053,254 @@ export interface AppearanceSources {
   readonly target?: AppearanceTarget | null;
 }
 
+function shallowEqualRecord<T extends Record<string, unknown>>(a: T, b: T): boolean {
+  const keys = Object.keys(a) as (keyof T)[];
+  for (const key of keys) {
+    if (!Object.is(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+function derivedDistinct<S extends [Readable<unknown>, ...Readable<unknown>[]], T extends Record<string, unknown>>(
+  stores: S,
+  project: (values: { [K in keyof S]: S[K] extends Readable<infer V> ? V : never }) => T,
+): Readable<T> {
+  let hasPrev = false;
+  let prev!: T;
+  return derived(stores, (values, set) => {
+    const next = project(values as { [K in keyof S]: S[K] extends Readable<infer V> ? V : never });
+    if (!hasPrev || !shallowEqualRecord(prev, next)) {
+      hasPrev = true;
+      prev = next;
+      set(next);
+    }
+  });
+}
+
 /**
- * Keeps the document in step with the stores. Returns the unsubscribe. Outside a
- * document (SSR, a unit test with no DOM) it does nothing and says so by
- * returning a no-op.
+ * Keeps the document in step with the stores using four independent CSS domain
+ * subscriptions (palette, typography, material, backdrop), each backed by a
+ * structurally-equal derived slice and a diffed writer.
+ *
+ * Non-appearance preference updates in `interfaceStore` change none of the
+ * slices and trigger zero domain planners or DOM writes. Dragging a single
+ * slider (e.g. `floatBlur`) runs only its owning domain planner and writes
+ * only the single changed CSS custom property.
+ *
+ * Returns the unsubscribe. Outside a document (SSR, a unit test with no DOM)
+ * it does nothing and returns a no-op.
  */
 export function installAppearance(sources: AppearanceSources): () => void {
   const target = sources.target ?? (typeof document === "undefined" ? null : document.documentElement);
   if (!target) return () => {};
-  const combined = derived(
-    [sources.prefs, sources.theme, sources.platform, sources.customBackdrop ?? NO_CUSTOM_BACKDROP],
-    ([prefs, theme, platform, customBackdrop]) => ({
-      prefs,
+
+  const customBackdropStore = sources.customBackdrop ?? NO_CUSTOM_BACKDROP;
+
+  const paletteWriter = createDiffedWriter(PALETTE_VARS, PALETTE_ATTRIBUTES, target);
+  const typographyWriter = createDiffedWriter(TYPOGRAPHY_VARS, TYPOGRAPHY_ATTRIBUTES, target);
+  const materialWriter = createDiffedWriter(MATERIAL_VARS, MATERIAL_ATTRIBUTES, target);
+  const backdropWriter = createDiffedWriter(BACKDROP_VARS, BACKDROP_ATTRIBUTES, target);
+
+  let paletteNotes: readonly AppearanceNote[] = [];
+  let materialNotes: readonly AppearanceNote[] = [];
+  let backdropNotes: readonly AppearanceNote[] = [];
+  const syncNotes = () => {
+    noteStore.set([...paletteNotes, ...materialNotes, ...backdropNotes]);
+  };
+
+  // Shared derived state from palette -> material (tokens & custom field) and
+  // material -> backdrop (opaque material note threshold).
+  const paletteOutputs = writable<{
+    readonly appliedTokens: Readonly<Record<(typeof TOKEN_KEYS)[number], string>> | null;
+    readonly fieldTheme: NonNullable<GitPulseTheme["field"]> | null;
+  }>({ appliedTokens: null, fieldTheme: null });
+
+  const materialOutputs = writable<{
+    readonly opaqueMaterial: boolean;
+    readonly resolvedIntensity: number;
+  }>({ opaqueMaterial: false, resolvedIntensity: 0 });
+
+  const paletteSlice = derivedDistinct([sources.prefs, sources.theme], ([prefs, theme]) => ({
+    theme,
+    accent: prefs.accent,
+    customAccent: prefs.customAccent,
+    customTheme: prefs.customTheme,
+    customThemeForAppearance: prefs.customThemeByAppearance?.[theme] ?? null,
+    logoPalette: prefs.logoPalette,
+  }));
+
+  const typographySlice = derivedDistinct([sources.prefs], ([prefs]) => ({
+    fontUi: prefs.fontUi,
+    fontMono: prefs.fontMono,
+    density: prefs.density,
+    radiusScale: prefs.radiusScale,
+  }));
+
+  const materialSlice = derivedDistinct(
+    [sources.prefs, sources.theme, sources.platform, paletteOutputs],
+    ([prefs, theme, platform, pal]) => ({
       theme,
       nativeMaterial: platform.native_material,
-      customBackdrop,
+      intensityForTheme: prefs.materialIntensity[theme],
+      floatBlur: prefs.floatBlur,
+      fieldLevel: prefs.fieldLevel,
+      fieldHue: prefs.fieldHue,
+      reduceTransparency: prefs.reduceTransparency,
+      appliedTokens: pal.appliedTokens,
+      fieldTheme: pal.fieldTheme,
     }),
   );
-  return combined.subscribe(({ prefs, theme, nativeMaterial, customBackdrop }) => {
-    const plan = planAppearance(prefs, { theme, nativeMaterial, customBackdrop });
-    floorStore.set(plan.materialFloor);
+
+  const backdropSlice = derivedDistinct(
+    [sources.prefs, sources.platform, customBackdropStore, materialOutputs],
+    ([prefs, platform, customBackdrop, mat]) => ({
+      nativeMaterial: platform.native_material,
+      backdrop: prefs.backdrop,
+      wallpaperIntensity: prefs.wallpaperIntensity,
+      reduceTransparency: prefs.reduceTransparency,
+      customStatus: customBackdrop.status,
+      customUrl: customBackdrop.status === "ready" ? customBackdrop.url : null,
+      opaqueMaterial: mat.opaqueMaterial,
+      resolvedIntensity: mat.opaqueMaterial ? mat.resolvedIntensity : 0,
+    }),
+  );
+
+  let prevPaletteTokens: Readonly<Record<(typeof TOKEN_KEYS)[number], string>> | null = null;
+  let prevFieldTheme: NonNullable<GitPulseTheme["field"]> | null = null;
+  let prevOpaqueMaterial = false;
+  let prevOpaqueIntensity = 0;
+
+  const stopPalette = paletteSlice.subscribe((slice) => {
+    const start = nowMs();
+    metrics.domainRuns.palette += 1;
+    const plan = planPalette(
+      {
+        accent: slice.accent,
+        customAccent: slice.customAccent,
+        customTheme: slice.customTheme,
+        customThemeByAppearance:
+          slice.customThemeForAppearance !== null
+            ? {
+                dark: slice.theme === "dark" ? slice.customThemeForAppearance : null,
+                light: slice.theme === "light" ? slice.customThemeForAppearance : null,
+              }
+            : undefined,
+        logoPalette: slice.logoPalette,
+      },
+      { theme: slice.theme },
+    );
+    const elapsed = Math.max(0, nowMs() - start);
+    metrics.planCalls += 1;
+    metrics.lastPlanMs = elapsed;
+    metrics.maxPlanMs = Math.max(metrics.maxPlanMs, elapsed);
+    metrics.totalPlanMs += elapsed;
+
     // Order matters: the override first, so the `applyAccent` below (and the one
     // App.svelte runs on every accent change) writes the same value.
     setAccentOverride(plan.accentOverride);
-    writeAppearance(plan, target);
-    applyAccent(prefs.accent, theme, target);
-    setUserTransparencyReduced(plan.transparencyReduced);
-    noteStore.set(plan.notes);
+    paletteWriter.write(plan.vars);
+    applyAccent(slice.accent, slice.theme, target);
+    paletteNotes = plan.notes;
+    syncNotes();
+
+    if (plan.appliedTokens !== prevPaletteTokens || plan.fieldTheme !== prevFieldTheme) {
+      prevPaletteTokens = plan.appliedTokens;
+      prevFieldTheme = plan.fieldTheme;
+      paletteOutputs.set({ appliedTokens: plan.appliedTokens, fieldTheme: plan.fieldTheme });
+    }
   });
+
+  const stopTypography = typographySlice.subscribe((slice) => {
+    const start = nowMs();
+    metrics.domainRuns.typography += 1;
+    const plan = planTypography(slice);
+    const elapsed = Math.max(0, nowMs() - start);
+    metrics.planCalls += 1;
+    metrics.lastPlanMs = elapsed;
+    metrics.maxPlanMs = Math.max(metrics.maxPlanMs, elapsed);
+    metrics.totalPlanMs += elapsed;
+
+    typographyWriter.write(plan.vars, plan.attributes);
+  });
+
+  const stopMaterial = materialSlice.subscribe((slice) => {
+    const start = nowMs();
+    metrics.domainRuns.material += 1;
+    const plan = planMaterial(
+      {
+        materialIntensity: {
+          dark: slice.theme === "dark" ? slice.intensityForTheme : 0,
+          light: slice.theme === "light" ? slice.intensityForTheme : 0,
+        },
+        floatBlur: slice.floatBlur,
+        fieldLevel: slice.fieldLevel,
+        fieldHue: slice.fieldHue,
+        reduceTransparency: slice.reduceTransparency,
+      },
+      {
+        theme: slice.theme,
+        nativeMaterial: slice.nativeMaterial,
+        appliedTokens: slice.appliedTokens,
+        fieldTheme: slice.fieldTheme,
+      },
+    );
+    const elapsed = Math.max(0, nowMs() - start);
+    metrics.planCalls += 1;
+    metrics.lastPlanMs = elapsed;
+    metrics.maxPlanMs = Math.max(metrics.maxPlanMs, elapsed);
+    metrics.totalPlanMs += elapsed;
+
+    floorStore.set(plan.materialFloor);
+    materialWriter.write(plan.vars, plan.attributes);
+    setUserTransparencyReduced(plan.transparencyReduced);
+    materialNotes = plan.notes;
+    syncNotes();
+
+    const opaque = plan.resolvedIntensity >= 0.95;
+    const opaqueIntensity = opaque ? plan.resolvedIntensity : 0;
+    if (opaque !== prevOpaqueMaterial || opaqueIntensity !== prevOpaqueIntensity) {
+      prevOpaqueMaterial = opaque;
+      prevOpaqueIntensity = opaqueIntensity;
+      materialOutputs.set({ opaqueMaterial: opaque, resolvedIntensity: opaqueIntensity });
+    }
+  });
+
+  const stopBackdrop = backdropSlice.subscribe((slice) => {
+    const start = nowMs();
+    metrics.domainRuns.backdrop += 1;
+    const customBackdrop: CustomBackdrop =
+      slice.customStatus === "ready" && slice.customUrl !== null
+        ? { status: "ready", url: slice.customUrl }
+        : { status: slice.customStatus === "ready" ? "none" : slice.customStatus };
+    const plan = planBackdrop(
+      {
+        backdrop: slice.backdrop,
+        wallpaperIntensity: slice.wallpaperIntensity,
+        reduceTransparency: slice.reduceTransparency,
+      },
+      {
+        nativeMaterial: slice.nativeMaterial,
+        customBackdrop,
+        opaqueMaterial: slice.opaqueMaterial,
+        resolvedIntensity: slice.resolvedIntensity,
+      },
+    );
+    const elapsed = Math.max(0, nowMs() - start);
+    metrics.planCalls += 1;
+    metrics.lastPlanMs = elapsed;
+    metrics.maxPlanMs = Math.max(metrics.maxPlanMs, elapsed);
+    metrics.totalPlanMs += elapsed;
+
+    backdropWriter.write(plan.vars, plan.attributes);
+    backdropNotes = plan.notes;
+    syncNotes();
+  });
+
+  return () => {
+    stopBackdrop();
+    stopMaterial();
+    stopTypography();
+    stopPalette();
+  };
 }
 
