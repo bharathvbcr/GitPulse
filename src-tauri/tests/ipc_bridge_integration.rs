@@ -955,6 +955,29 @@ fn compare_and_notes_reads_keep_their_wire_names() {
         assert!(listed[0].get(field).is_some(), "missing {field} in {files}");
     }
 
+    let three_dot = invoke(
+        "cmd_get_compare_diff",
+        json!({ "repoPath": root, "from": first, "to": second, "filePath": null, "mode": "three_dot" }),
+    )
+    .expect("three_dot compare diff");
+    assert!(
+        three_dot["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("+changed"),
+        "{three_dot}"
+    );
+    let three_dot_files = invoke(
+        "cmd_get_compare_files",
+        json!({ "repoPath": root, "from": first, "to": second, "mode": "three_dot" }),
+    )
+    .expect("three_dot compare files");
+    assert_eq!(
+        three_dot_files["files"].as_array().map(Vec::len),
+        Some(1),
+        "{three_dot_files}"
+    );
+
     let notes = invoke(
         "cmd_get_commit_notes",
         json!({ "repoPath": root, "commitIds": [second, first] }),

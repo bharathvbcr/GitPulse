@@ -79,13 +79,6 @@ describe("buildFileRail", () => {
     expect(truncationNote(rail)).toBe("showing the first 1 files");
   });
 
-  it("renders nothing for a range diff rather than inventing a list", () => {
-    // The backend returns one combined patch for `from..to`; parsing file
-    // names out of the diff text would produce a list that silently disagrees
-    // with what is on screen.
-    expect(buildFileRail(input({ selectionKind: "range" }))).toEqual(EMPTY_RAIL);
-  });
-
   it("tells a commit whose details have not landed from one that changed nothing", () => {
     // Null is "not loaded"; an empty array is "loaded, and empty". Rendering
     // an empty rail for the first would claim the commit touched no files.

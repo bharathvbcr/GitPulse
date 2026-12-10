@@ -128,37 +128,25 @@ pub async fn cmd_get_commit_file_diff(
     .await
 }
 
-#[tauri::command(async)]
-pub async fn cmd_get_range_diff(
-    repo_path: String,
-    from: String,
-    to: String,
-    request_id: Option<String>,
-) -> Result<DiffPayload, IpcError> {
-    let read = ReadScope::open(request_id.as_deref());
-    off_thread(move || {
-        let _cancellable = read.enter();
-        GitReader::get_range_diff(&repo_path, &from, &to)
-    })
-    .await
-}
-
-/// The direct change between two commits, `from..to` (see
-/// [`GitReader::get_compare_diff`]); with `file_path`, that one file of it.
+/// The change between two revisions, `from..to` (default `two_dot`) or
+/// `from...to` (`three_dot`, see [`GitReader::get_compare_diff`]); with
+/// `file_path`, that one file of it.
 #[tauri::command(async)]
 pub async fn cmd_get_compare_diff(
     repo_path: String,
     from: String,
     to: String,
     file_path: Option<String>,
+    mode: Option<CompareMode>,
     request_id: Option<String>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
+    let mode = mode.unwrap_or_default();
     off_thread(move || {
         let _cancellable = read.enter();
         match file_path {
-            Some(path) => GitReader::get_compare_file_diff(&repo_path, &from, &to, &path),
-            None => GitReader::get_compare_diff(&repo_path, &from, &to),
+            Some(path) => GitReader::get_compare_file_diff(&repo_path, &from, &to, &path, mode),
+            None => GitReader::get_compare_diff(&repo_path, &from, &to, mode),
         }
     })
     .await
@@ -169,8 +157,10 @@ pub async fn cmd_get_compare_files(
     repo_path: String,
     from: String,
     to: String,
+    mode: Option<CompareMode>,
 ) -> Result<CompareFiles, IpcError> {
-    off_thread(move || GitReader::get_compare_files(&repo_path, &from, &to)).await
+    let mode = mode.unwrap_or_default();
+    off_thread(move || GitReader::get_compare_files(&repo_path, &from, &to, mode)).await
 }
 
 /// Message bodies for a batch of commits, in input order: the hover card's

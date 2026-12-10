@@ -113,6 +113,9 @@ describe("resolveRowAction", () => {
 describe("compareLabel", () => {
   it("spells the comparison the way git does", () => {
     expect(compareLabel("a1b2c3d4e5f6", "f6e5d4c3b2a1")).toBe("a1b2c3d..f6e5d4c");
+    expect(compareLabel("a1b2c3d4e5f6", "f6e5d4c3b2a1", "three_dot")).toBe("a1b2c3d...f6e5d4c");
+    expect(compareLabel("main", "feat/login", "three_dot")).toBe("main...feat/login");
+    expect(compareLabel("main", "feat/login", "two_dot")).toBe("main..feat/login");
   });
 });
 
