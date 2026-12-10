@@ -120,6 +120,66 @@ pub async fn cmd_scan_secrets(
     .await
 }
 
+/// Scans `.env*` files across the main checkout and linked worktrees for
+/// `.gitignore` coverage and key parity. Never returns plaintext values.
+#[tauri::command(async)]
+pub async fn cmd_scan_env_parity(
+    repo_path: String,
+) -> Result<crate::env_parity::EnvParityReport, IpcError> {
+    off_thread(move || crate::env_parity::scan_env_parity(&repo_path)).await
+}
+
+/// Reveals a single `.env*` key's value on demand for an authenticated worktree.
+#[tauri::command(async)]
+pub async fn cmd_reveal_env_value(
+    repo_path: String,
+    worktree_path: String,
+    relative_path: String,
+    key: String,
+) -> Result<crate::env_parity::EnvRevealedValue, IpcError> {
+    off_thread(move || {
+        crate::env_parity::reveal_env_value(&repo_path, &worktree_path, &relative_path, &key)
+    })
+    .await
+}
+
+/// Updates (or adds) one key in a `.env*` file atomically while preserving
+/// comments and formatting, refusing symlinks and out-of-worktree paths.
+#[tauri::command(async)]
+pub async fn cmd_update_env_entry(
+    repo_path: String,
+    worktree_path: String,
+    relative_path: String,
+    key: String,
+    value: String,
+) -> Result<crate::env_parity::EnvMutationResult, IpcError> {
+    off_thread(move || {
+        crate::env_parity::update_env_entry(
+            &repo_path,
+            &worktree_path,
+            &relative_path,
+            &key,
+            &value,
+        )
+    })
+    .await
+}
+
+/// Appends missing keys as empty `KEY=` placeholders atomically while
+/// preserving comments and formatting.
+#[tauri::command(async)]
+pub async fn cmd_sync_missing_env_keys(
+    repo_path: String,
+    worktree_path: String,
+    relative_path: String,
+    keys: Vec<String>,
+) -> Result<crate::env_parity::EnvMutationResult, IpcError> {
+    off_thread(move || {
+        crate::env_parity::sync_missing_env_keys(&repo_path, &worktree_path, &relative_path, &keys)
+    })
+    .await
+}
+
 /// Full disk-usage scan of the repository (git internals, build/cache
 /// artifacts, large files, worktrees, stale-branch weight). The walk is
 /// budgeted and never follows symlinks; see `crate::storage`.
