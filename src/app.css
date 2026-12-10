@@ -3308,7 +3308,7 @@ html.light .gp-markdown {
 }
 .gp-markdown .mermaid-diagram {
   margin: 1em 0;
-  border: 1px solid rgb(var(--c-border) / 0.75);
+  border: 1px solid var(--gp-edge);
   border-radius: var(--gp-r-md);
   background: rgb(var(--c-surface-hover) / 0.45);
   overflow: hidden;
@@ -3352,12 +3352,12 @@ html.light .gp-markdown {
 .gp-markdown .mermaid-svg .md-edge-label,
 .gp-markdown .mermaid-svg .md-er-type {
   fill: rgb(var(--c-text-muted));
-  font-size: 11.5px;
+  font-size: var(--text-meta);
   font-family: var(--gp-font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
 }
 .gp-markdown .mermaid-svg .md-label {
   fill: rgb(var(--c-text));
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: 500;
 }
 .gp-markdown .mermaid-svg .md-label-bold {
@@ -3365,7 +3365,7 @@ html.light .gp-markdown {
 }
 .gp-markdown .mermaid-svg .md-label-muted {
   fill: rgb(var(--c-text-muted));
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 .gp-markdown .mermaid-svg .md-edge {
   fill: none;
@@ -3412,7 +3412,7 @@ html.light .gp-markdown {
 }
 .gp-markdown .mermaid-svg .md-er-key {
   fill: rgb(var(--c-accent));
-  font-size: 11px;
+  font-size: var(--text-meta);
   font-weight: 600;
   font-family: var(--gp-font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
 }
@@ -3421,7 +3421,7 @@ html.light .gp-markdown {
 }
 .gp-markdown .mermaid-svg .md-er-name {
   fill: rgb(var(--c-text));
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-family: var(--gp-font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
 }
 .gp-markdown .mermaid-svg .md-er-circle {
@@ -3477,12 +3477,12 @@ html.light .gp-markdown {
 .gp-markdown .mermaid-source > pre {
   margin: 0;
   border: 0;
-  border-top: 1px solid rgb(var(--c-border) / 0.6);
+  border-top: 1px solid var(--gp-edge);
   border-radius: 0;
 }
 .gp-markdown .mermaid-fallback {
   margin: 1em 0;
-  border: 1px solid rgb(var(--md-caution, 248 81 73) / 0.5);
+  border: 1px solid rgb(var(--md-caution, 248 81 73) / 0.65);
   border-radius: var(--gp-r-md);
   overflow: hidden;
 }
@@ -3492,7 +3492,7 @@ html.light .gp-markdown {
   font-size: var(--text-meta);
   color: rgb(var(--md-caution, 248 81 73));
   background: rgb(var(--md-caution, 248 81 73) / 0.08);
-  border-bottom: 1px solid rgb(var(--md-caution, 248 81 73) / 0.3);
+  border-bottom: 1px solid rgb(var(--md-caution, 248 81 73) / 0.35);
 }
 .gp-markdown .mermaid-fallback > pre {
   margin: 0;
