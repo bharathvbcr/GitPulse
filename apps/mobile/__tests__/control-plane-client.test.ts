@@ -295,6 +295,360 @@ describe("ControlPlaneClient state machine", () => {
       }
     }
   });
+
+  it("updates lastSyncedAtMs on every authoritative host event", () => {
+    let clock = 1_700_000_000_000;
+    const sent: Array<Record<string, unknown>> = [];
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-device-1",
+      now: () => clock,
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted: () => ({
+          sendEncryptedEvent: (p) => sent.push(p),
+          close: () => {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        }),
+      },
+    });
+
+    expect(client.getState().lastSyncedAtMs).toBeNull();
+
+    clock = 1_700_000_001_000;
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [],
+      open_tickets: [],
+      probe_gaps: [],
+      paired_devices: [
+        {
+          device_id: "other-dev",
+          name: "iPad",
+          kind: "mobile",
+          hardware_backed: true,
+          expires_at: 1_800_000_000,
+          revoked: false,
+        },
+      ],
+    });
+    expect(client.getState().lastSyncedAtMs).toBe(1_700_000_001_000);
+
+    clock = 1_700_000_002_000;
+    client.applyEvent({
+      type: "session_delta",
+      host_epoch: 1,
+      seq: 2,
+      session: makeAntigravityIdleSession(),
+    });
+    expect(client.getState().lastSyncedAtMs).toBe(1_700_000_002_000);
+
+    clock = 1_700_000_003_000;
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 3,
+      ticket: makeTicket("tkt-sync-1"),
+    });
+    expect(client.getState().lastSyncedAtMs).toBe(1_700_000_003_000);
+
+    clock = 1_700_000_004_000;
+    client.applyEvent({
+      type: "approval_resolved",
+      host_epoch: 1,
+      seq: 4,
+      ticket_id: "tkt-sync-1",
+      host_id: "host-1",
+      outcome: "applied",
+      resolved_at: 1_700_000_004,
+    });
+    expect(client.getState().lastSyncedAtMs).toBe(1_700_000_004_000);
+
+    clock = 1_700_000_005_000;
+    client.applyEvent({
+      type: "pty_consent_granted",
+      host_epoch: 1,
+      seq: 5,
+      grant: {
+        session_key: "agy:repo:1",
+        host_id: "host-1",
+        device_id: "ios-device-1",
+        scope: "pty.input",
+        granted_at_ms: clock,
+        expires_at_ms: clock + 60_000,
+        audit_id: "aud-1",
+      },
+    });
+    expect(client.getState().lastSyncedAtMs).toBe(1_700_000_005_000);
+
+    clock = 1_700_000_006_000;
+    client.applyEvent({
+      type: "pty_consent_revoked",
+      host_epoch: 1,
+      seq: 6,
+      session_key: "agy:repo:1",
+      reason: "Desktop ended consent",
+    });
+    expect(client.getState().lastSyncedAtMs).toBe(1_700_000_006_000);
+
+    clock = 1_700_000_007_000;
+    client.applyEvent({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 2,
+        issued_at: 1_700_000_007,
+        expires_at: 1_800_000_000,
+        revoked_device_ids: ["other-dev"],
+        identity_sig_b64: "sig==",
+      },
+    });
+    expect(client.getState().lastSyncedAtMs).toBe(1_700_000_007_000);
+    expect(client.getState().pairedDevices[0]?.revoked).toBe(true);
+  });
+
+  it("ignores requestInboxSnapshot offline and clears resyncing when resync timeout expires", () => {
+    const { client, sent, getSocket, getTimers } = createHarness();
+
+    // Disconnected (tunnel is null) -> no-op, never stuck resyncing
+    client.requestInboxSnapshot();
+    expect(client.getState().resyncing).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    // Connecting (before onopen) -> no-op
+    client.connect();
+    expect(client.getState().connectionState).toBe("connecting");
+    client.requestInboxSnapshot();
+    expect(client.getState().resyncing).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    // Connected -> sends snapshot_resync_req and sets resyncing: true with timeout
+    getSocket().onopen?.();
+    expect(client.getState().resyncing).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(getTimers()).toHaveLength(1);
+
+    // Simulate resync timeout expiring without an inbox_snapshot
+    const timeoutCallback = getTimers()[0]!.fn;
+    timeoutCallback();
+    expect(client.getState().resyncing).toBe(false);
+  });
+
+  it("evicts all cached collections and resets lastSyncedAtMs on 4003 close and self-revocation", () => {
+    const { client, getSocket, getTimers } = createHarness();
+    client.connect();
+    getSocket().onopen?.();
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 2,
+      seq: 10,
+      sessions: [makeAntigravityIdleSession()],
+      open_tickets: [makeTicket("tkt-1")],
+      probe_gaps: [
+        {
+          id: "gap-1",
+          repo_path: "/repo",
+          label: "Git status",
+          kind: "stale",
+          reason: "Timed out",
+        },
+      ],
+      pty_grants: [
+        {
+          session_key: "agy:repo:1",
+          host_id: "host-1",
+          device_id: "ios-device-1",
+          scope: "pty.input",
+          granted_at_ms: 1_700_000_000_000,
+          expires_at_ms: 1_700_000_060_000,
+          audit_id: "aud-1",
+        },
+      ],
+      paired_devices: [
+        {
+          device_id: "ios-device-1",
+          name: "iPhone",
+          kind: "mobile",
+          hardware_backed: true,
+          expires_at: 1_800_000_000,
+          revoked: false,
+        },
+      ],
+    });
+
+    expect(client.getState().lastSyncedAtMs).toBe(1_700_000_000_000);
+    expect(client.getState().sessions).toHaveLength(1);
+    expect(client.getState().probeGaps).toHaveLength(1);
+    expect(client.getState().pairedDevices).toHaveLength(1);
+    expect(Object.keys(client.getState().ptyGrants)).toHaveLength(1);
+
+    // Close 4003 evicts everything
+    getSocket().onclose?.({ code: RELAY_CLOSE_REVOKED_OR_DOWNGRADED, reason: "device_revoked" });
+    const after4003 = client.getState();
+    expect(after4003.connectionState).toBe("revoked");
+    expect(after4003.lastSyncedAtMs).toBeNull();
+    expect(after4003.sessions).toEqual([]);
+    expect(after4003.openTickets).toEqual([]);
+    expect(after4003.probeGaps).toEqual([]);
+    expect(after4003.ptyGrants).toEqual({});
+    expect(after4003.pairedDevices).toEqual([]);
+    expect(getTimers()).toHaveLength(0);
+
+    // Self-revocation via revocation_list_update also evicts everything
+    const harness2 = createHarness();
+    harness2.client.connect();
+    harness2.getSocket().onopen?.();
+    harness2.client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [makeAntigravityIdleSession()],
+      open_tickets: [makeTicket("tkt-2")],
+      probe_gaps: [
+        { id: "gap-2", repo_path: "/r", label: "L", kind: "failed", reason: "err" },
+      ],
+      paired_devices: [
+        {
+          device_id: "ios-device-1",
+          name: "iPhone",
+          kind: "mobile",
+          hardware_backed: true,
+          expires_at: 1_800_000_000,
+          revoked: false,
+        },
+      ],
+    });
+    harness2.client.applyEvent({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 3,
+        issued_at: 1_700_000_000,
+        expires_at: 1_800_000_000,
+        revoked_device_ids: ["ios-device-1"],
+        identity_sig_b64: "sig==",
+      },
+    });
+    const afterSelfRevoke = harness2.client.getState();
+    expect(afterSelfRevoke.connectionState).toBe("revoked");
+    expect(afterSelfRevoke.lastSyncedAtMs).toBeNull();
+    expect(afterSelfRevoke.sessions).toEqual([]);
+    expect(afterSelfRevoke.openTickets).toEqual([]);
+    expect(afterSelfRevoke.probeGaps).toEqual([]);
+    expect(afterSelfRevoke.ptyGrants).toEqual({});
+    expect(afterSelfRevoke.pairedDevices).toEqual([]);
+  });
+
+  it("replaces ptyGrants and pairedDevices with empty defaults when omitted from inbox_snapshot", () => {
+    const { client } = createHarness();
+
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [makeAntigravityIdleSession()],
+      open_tickets: [],
+      probe_gaps: [],
+      pty_grants: [
+        {
+          session_key: "agy:repo:1",
+          host_id: "host-1",
+          device_id: "ios-device-1",
+          scope: "pty.input",
+          granted_at_ms: 1_700_000_000_000,
+          expires_at_ms: 1_700_000_060_000,
+          audit_id: "aud-stale",
+        },
+      ],
+      paired_devices: [
+        {
+          device_id: "stale-dev",
+          name: "Old Phone",
+          kind: "mobile",
+          hardware_backed: true,
+          expires_at: 1_800_000_000,
+          revoked: false,
+        },
+      ],
+    });
+    expect(Object.keys(client.getState().ptyGrants)).toEqual(["agy:repo:1"]);
+    expect(client.getState().pairedDevices).toHaveLength(1);
+
+    // Partial snapshot omits pty_grants and paired_devices -> must clear stale records
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 2,
+      sessions: [],
+      open_tickets: [],
+      probe_gaps: [],
+    });
+    expect(client.getState().ptyGrants).toEqual({});
+    expect(client.getState().pairedDevices).toEqual([]);
+  });
+
+  it("blocks sendPtyInput when disconnected or when session is not in state.sessions", () => {
+    const { client, sent, getSocket } = createHarness();
+    const now = 1_700_000_000_000;
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [makeAntigravityIdleSession()],
+      open_tickets: [],
+      probe_gaps: [],
+      pty_grants: [
+        {
+          session_key: "agy:repo:1",
+          host_id: "host-1",
+          device_id: "ios-device-1",
+          scope: "pty.input",
+          granted_at_ms: now - 1000,
+          expires_at_ms: now + 60_000,
+          audit_id: "aud-live",
+        },
+      ],
+    });
+
+    // Connected + active session -> allowed
+    expect(() => client.sendPtyInput("agy:repo:1", "YQ==", now)).not.toThrow();
+    expect(sent.some((m) => m.type === "pty_input")).toBe(true);
+
+    // Disconnected -> blocked even with valid grant & biometric
+    client.disconnect();
+    expect(() => client.sendPtyInput("agy:repo:1", "Yg==", now)).toThrow(/Opus P0-7/i);
+
+    // Reconnected, but session removed from snapshot -> blocked
+    client.connect();
+    getSocket().onopen?.();
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 2,
+      sessions: [],
+      open_tickets: [],
+      probe_gaps: [],
+      pty_grants: [
+        {
+          session_key: "agy:repo:1",
+          host_id: "host-1",
+          device_id: "ios-device-1",
+          scope: "pty.input",
+          granted_at_ms: now - 1000,
+          expires_at_ms: now + 60_000,
+          audit_id: "aud-live",
+        },
+      ],
+    });
+    expect(() => client.sendPtyInput("agy:repo:1", "Yw==", now)).toThrow(/Opus P0-7/i);
+  });
 });
 
 describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcement", () => {

@@ -24,6 +24,7 @@ import { assertSecureRelayUrl } from "./noiseRelayTransport";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
+export const RESYNC_TIMEOUT_MS = 10_000;
 
 export type ConnectionState =
   | "disconnected"
@@ -37,6 +38,7 @@ export interface ControlPlaneState {
   readonly hostEpoch: number;
   readonly lastSeq: number;
   readonly resyncing: boolean;
+  readonly lastSyncedAtMs: number | null;
   readonly sessions: readonly SessionSnapshot[];
   readonly openTickets: readonly ApprovalTicket[];
   readonly probeGaps: readonly ProbeGap[];
@@ -74,6 +76,7 @@ export interface ControlPlaneClientOptions {
   readonly transport: ControlPlaneTransport;
   readonly now?: () => number;
   readonly random?: () => number;
+  readonly resyncTimeoutMs?: number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
 }
@@ -132,6 +135,7 @@ export class ControlPlaneClient {
     hostEpoch: 0,
     lastSeq: 0,
     resyncing: false,
+    lastSyncedAtMs: null,
     sessions: [],
     openTickets: [],
     probeGaps: [],
@@ -145,11 +149,13 @@ export class ControlPlaneClient {
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private resyncTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
 
   private readonly now: () => number;
   private readonly random: () => number;
+  private readonly resyncTimeoutMs: number;
   private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
 
@@ -166,6 +172,7 @@ export class ControlPlaneClient {
     }
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? (() => Math.random());
+    this.resyncTimeoutMs = options.resyncTimeoutMs ?? RESYNC_TIMEOUT_MS;
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
   }
@@ -195,6 +202,7 @@ export class ControlPlaneClient {
     assertSecureRelayUrl(this.options.relayWsBaseUrl);
     this.closedByUser = false;
     this.clearReconnectTimer();
+    this.clearResyncTimer();
 
     const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
     const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
@@ -219,6 +227,7 @@ export class ControlPlaneClient {
 
     socket.onclose = (event) => {
       this.tunnel = null;
+      this.clearResyncTimer();
       if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
         this.handleRevocationOrDowngrade(
           event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
@@ -239,6 +248,7 @@ export class ControlPlaneClient {
   disconnect(): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.clearResyncTimer();
     this.tunnel?.close(1000, "client_disconnect");
     this.tunnel = null;
     if (this.state.connectionState !== "revoked") {
@@ -247,7 +257,17 @@ export class ControlPlaneClient {
   }
 
   requestInboxSnapshot(): void {
+    if (this.state.connectionState !== "connected" || !this.tunnel) {
+      return;
+    }
+    this.clearResyncTimer();
     this.setState({ resyncing: true });
+    this.resyncTimer = this.scheduleTimer(() => {
+      this.resyncTimer = null;
+      if (this.state.resyncing) {
+        this.setState({ resyncing: false });
+      }
+    }, this.resyncTimeoutMs);
     this.sendControlFrame({
       type: "snapshot_resync_req",
       after_epoch: this.state.hostEpoch,
@@ -364,13 +384,17 @@ export class ControlPlaneClient {
     biometricAttestedAtMs: number | null,
   ): void {
     const grant = this.state.ptyGrants[sessionKey];
-    const unlocked = isPtyInputUnlocked({
-      grant,
-      sessionKey,
-      deviceId: this.options.deviceId,
-      biometricAttestedAtMs,
-      nowMs: this.now(),
-    });
+    const sessionActive = this.state.sessions.some((s) => s.session_key === sessionKey);
+    const unlocked =
+      this.state.connectionState === "connected" &&
+      sessionActive &&
+      isPtyInputUnlocked({
+        grant,
+        sessionKey,
+        deviceId: this.options.deviceId,
+        biometricAttestedAtMs,
+        nowMs: this.now(),
+      });
     if (!unlocked || !grant) {
       this.pushBanner({
         severity: "warning",
@@ -418,19 +442,19 @@ export class ControlPlaneClient {
   applyEvent(event: ControlPlaneEvent): void {
     switch (event.type) {
       case "inbox_snapshot": {
+        this.clearResyncTimer();
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: event.seq,
           resyncing: false,
+          lastSyncedAtMs: this.now(),
           sessions: [...event.sessions],
           openTickets: [...event.open_tickets],
           probeGaps: [...event.probe_gaps],
           ptyGrants: event.pty_grants
             ? Object.fromEntries(event.pty_grants.map((g) => [g.session_key, g]))
-            : this.state.ptyGrants,
-          pairedDevices: event.paired_devices
-            ? [...event.paired_devices]
-            : this.state.pairedDevices,
+            : {},
+          pairedDevices: event.paired_devices ? [...event.paired_devices] : [],
         });
         break;
       }
@@ -448,6 +472,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSyncedAtMs: this.now(),
           sessions: nextSessions,
         });
         break;
@@ -460,6 +485,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSyncedAtMs: this.now(),
           openTickets: [event.ticket, ...filtered],
         });
         break;
@@ -470,6 +496,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch ?? this.state.hostEpoch,
           lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
+          lastSyncedAtMs: this.now(),
           openTickets: remaining,
         });
         if (event.outcome === "not_applied") {
@@ -505,6 +532,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSyncedAtMs: this.now(),
           ptyGrants: {
             ...this.state.ptyGrants,
             [event.grant.session_key]: event.grant,
@@ -519,6 +547,7 @@ export class ControlPlaneClient {
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
+          lastSyncedAtMs: this.now(),
           ptyGrants: nextGrants,
         });
         this.pushBanner({
@@ -542,7 +571,6 @@ export class ControlPlaneClient {
         // Opus R6: Relay ring dropped frames; immediately request authoritative inbox_snapshot from host.
         this.setState({
           hostEpoch: event.current_epoch,
-          resyncing: true,
         });
         this.pushBanner({
           severity: "info",
@@ -562,6 +590,7 @@ export class ControlPlaneClient {
           );
         } else {
           this.setState({
+            lastSyncedAtMs: this.now(),
             pairedDevices: this.state.pairedDevices.map((d) =>
               revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
             ),
@@ -595,13 +624,18 @@ export class ControlPlaneClient {
   private handleRevocationOrDowngrade(reason: string): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.clearResyncTimer();
     this.tunnel?.close(1000, "revoked");
     this.tunnel = null;
     this.setState({
       connectionState: "revoked",
       resyncing: false,
+      lastSyncedAtMs: null,
+      sessions: [],
       openTickets: [],
+      probeGaps: [],
       ptyGrants: {},
+      pairedDevices: [],
     });
     this.pushBanner({
       severity: "error",
@@ -631,6 +665,13 @@ export class ControlPlaneClient {
     if (this.reconnectTimer !== null) {
       this.clearTimer(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+  }
+
+  private clearResyncTimer(): void {
+    if (this.resyncTimer !== null) {
+      this.clearTimer(this.resyncTimer);
+      this.resyncTimer = null;
     }
   }
 

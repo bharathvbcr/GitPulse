@@ -3,6 +3,11 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { BlastRadiusCard } from "@/components/BlastRadiusCard";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { DiffHunkList } from "@/components/DiffHunkList";
+import {
+  FreshnessBanner,
+  RelativeUpdateStamp,
+  TicketExpiryBadge,
+} from "@/components/FreshnessBanner";
 import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
 import { deriveCapabilityBadges } from "@/protocol/types";
@@ -16,12 +21,16 @@ export default function SessionDetailScreen() {
 
   const decodedKey = key ? decodeURIComponent(key) : "";
   const session = state.sessions.find((s) => s.session_key === decodedKey);
+  const isReadOnly = state.connectionState !== "connected";
 
   if (!session) {
     return (
-      <View style={styles.emptyWrap}>
-        <Text style={styles.emptyTitle}>Session Not Found</Text>
-        <Text style={styles.emptyBody}>Session `{decodedKey}` is no longer active.</Text>
+      <View style={styles.screen}>
+        <FreshnessBanner padded />
+        <View style={styles.emptyWrap}>
+          <Text style={styles.emptyTitle}>Session Not Found</Text>
+          <Text style={styles.emptyBody}>Session `{decodedKey}` is no longer active.</Text>
+        </View>
       </View>
     );
   }
@@ -33,7 +42,9 @@ export default function SessionDetailScreen() {
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      <View style={styles.headerCard}>
+      <FreshnessBanner />
+
+      <View style={[styles.headerCard, isReadOnly && styles.cachedCard]}>
         <View style={styles.rowBetween}>
           <Text style={styles.repoLabel}>{session.repo_label}</Text>
           <Text style={styles.harness}>{session.harness.toUpperCase()}</Text>
@@ -50,6 +61,8 @@ export default function SessionDetailScreen() {
         </View>
 
         <SubagentTree subagents={session.active_subagents} />
+
+        <RelativeUpdateStamp timestampMs={session.updated_at_ms} cached={isReadOnly} />
 
         <Pressable
           style={styles.ptyBtn}
@@ -72,7 +85,7 @@ export default function SessionDetailScreen() {
           {sessionTickets.map((ticket) => (
             <Pressable
               key={ticket.ticket_id}
-              style={styles.approvalPill}
+              style={[styles.approvalPill, isReadOnly && styles.cachedCard]}
               onPress={() =>
                 router.push({
                   pathname: "/approvals/[ticketId]",
@@ -80,18 +93,31 @@ export default function SessionDetailScreen() {
                 })
               }
             >
-              <Text style={styles.approvalTitle}>
-                {ticket.tool_name} • {ticket.input_sha256.slice(0, 12)}…
+              <View style={styles.rowBetween}>
+                <Text style={styles.approvalTitle}>
+                  {ticket.tool_name} • {ticket.input_sha256.slice(0, 12)}…
+                </Text>
+                <TicketExpiryBadge expiresAtSec={ticket.expires_at} />
+              </View>
+              <Text style={styles.approvalSub}>
+                {isReadOnly
+                  ? state.connectionState === "revoked"
+                    ? "Revoked · Signing disabled"
+                    : "Offline · Signing disabled"
+                  : "Tap to open native approval sheet"}
               </Text>
-              <Text style={styles.approvalSub}>Tap to open native approval sheet</Text>
             </Pressable>
           ))}
         </View>
       )}
 
-      {session.blast_radius && <BlastRadiusCard summary={session.blast_radius} />}
+      {session.blast_radius && (
+        <View style={isReadOnly ? styles.cachedCard : undefined}>
+          <BlastRadiusCard summary={session.blast_radius} />
+        </View>
+      )}
 
-      <View style={styles.section}>
+      <View style={[styles.section, isReadOnly && styles.cachedCard]}>
         <Text style={styles.sectionTitle}>Uncommitted Diff Hunks (FlashList)</Text>
         <DiffHunkList files={session.diff_files ?? []} />
       </View>
@@ -104,6 +130,7 @@ export default function SessionDetailScreen() {
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.bg },
   content: { padding: spacing.lg, paddingBottom: 48 },
+  cachedCard: { opacity: 0.72 },
   emptyWrap: { flex: 1, backgroundColor: colors.bg, justifyContent: "center", padding: spacing.xl },
   emptyTitle: { color: colors.text, fontSize: 18, fontWeight: "800" },
   emptyBody: { color: colors.textMuted, fontSize: 13, marginTop: 6 },

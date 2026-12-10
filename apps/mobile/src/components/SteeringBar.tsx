@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import type {
   SessionSnapshot,
@@ -6,6 +6,10 @@ import type {
   SteeringPreviewResp,
 } from "../protocol/types";
 import { useControlPlane } from "../state/ControlPlaneContext";
+import {
+  getSteeringActionGate,
+  getSteeringSessionFingerprint,
+} from "../state/freshness";
 import { colors, radii, spacing } from "../theme/tokens";
 
 function makeRequestId(): string {
@@ -14,22 +18,60 @@ function makeRequestId(): string {
 
 /**
  * Two-step `preview` -> `confirm` steering bar (Opus Section 4).
- * Carries `expect_route` and idempotent `request_id`, and displays honest
- * `Queued (next turn)` + 2h TTL alerts for idle Antigravity sessions.
+ * Carries `expect_route` and idempotent `request_id`, displays honest
+ * `Queued (next turn)` + 2h TTL alerts for idle Antigravity sessions,
+ * disables actions when offline/resyncing, and invalidates cached previews
+ * whenever the underlying session state updates.
  */
 export function SteeringBar({ session }: { session: SessionSnapshot }) {
-  const { previewSteering, launchNativeSteeringConfirmSheet } = useControlPlane();
+  const { state, previewSteering, launchNativeSteeringConfirmSheet } = useControlPlane();
   const [draft, setDraft] = useState("");
   const [preview, setPreview] = useState<SteeringPreviewResp | null>(null);
   const [receipt, setReceipt] = useState<SteeringConfirmResp | null>(null);
+  const [staleNotice, setStaleNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const sessionFingerprint = getSteeringSessionFingerprint(session);
+  const prevFingerprintRef = useRef(sessionFingerprint);
+  const prevSessionKeyRef = useRef(session.session_key);
+
+  useEffect(() => {
+    if (prevSessionKeyRef.current !== session.session_key) {
+      prevSessionKeyRef.current = session.session_key;
+      prevFingerprintRef.current = sessionFingerprint;
+      setPreview(null);
+      setReceipt(null);
+      setError(null);
+      setStaleNotice(null);
+      return;
+    }
+    if (prevFingerprintRef.current !== sessionFingerprint) {
+      prevFingerprintRef.current = sessionFingerprint;
+      setPreview((current) => {
+        if (current) {
+          setStaleNotice(
+            "Session state updated — cached route preview cleared. Run route preview again before sending.",
+          );
+        }
+        return null;
+      });
+    }
+  }, [session.session_key, sessionFingerprint]);
+
+  const gate = getSteeringActionGate({
+    connectionState: state.connectionState,
+    resyncing: state.resyncing,
+    busy,
+    hasDraft: Boolean(draft.trim()),
+  });
+
   const handlePreview = async () => {
     const trimmed = draft.trim();
-    if (!trimmed) return;
+    if (!trimmed || !gate.canPreview) return;
     setBusy(true);
     setError(null);
+    setStaleNotice(null);
     setReceipt(null);
     try {
       const resp = await previewSteering({
@@ -46,7 +88,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
   };
 
   const handleConfirm = async () => {
-    if (!preview) return;
+    if (!preview || !gate.canConfirm) return;
     setBusy(true);
     setError(null);
     try {
@@ -76,28 +118,33 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
   };
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, gate.reason && styles.containerMuted]}>
       <Text style={styles.label}>2-Step Confirmed Steering</Text>
+      {gate.reason && <Text style={styles.offlineNotice}>{gate.reason}</Text>}
       <TextInput
         style={styles.input}
         value={draft}
         onChangeText={(next: string) => {
           setDraft(next);
           if (preview) setPreview(null);
+          if (staleNotice) setStaleNotice(null);
         }}
         placeholder={`Steer ${session.harness} session...`}
         placeholderTextColor={colors.textDim}
+        editable={!gate.reason}
         multiline
       />
 
       {!preview ? (
         <Pressable
-          style={[styles.primaryBtn, (!draft.trim() || busy) && styles.disabled]}
+          style={[styles.primaryBtn, !gate.canPreview && styles.disabled]}
           onPress={handlePreview}
-          disabled={!draft.trim() || busy}
+          disabled={!gate.canPreview}
         >
           <Text style={styles.btnText}>
-            {busy ? "Checking route..." : "Step 1: Preview Delivery Route"}
+            {busy
+              ? "Checking route..."
+              : gate.reason ?? "Step 1: Preview Delivery Route"}
           </Text>
         </Pressable>
       ) : (
@@ -119,14 +166,22 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
             <Pressable style={styles.cancelBtn} onPress={() => setPreview(null)} disabled={busy}>
               <Text style={styles.btnText}>Edit</Text>
             </Pressable>
-            <Pressable style={styles.confirmBtn} onPress={handleConfirm} disabled={busy}>
+            <Pressable
+              style={[styles.confirmBtn, !gate.canConfirm && styles.disabled]}
+              onPress={handleConfirm}
+              disabled={!gate.canConfirm}
+            >
               <Text style={styles.btnText}>
-                {busy ? "Signing..." : "Step 2: Biometric Sign & Send"}
+                {busy
+                  ? "Signing..."
+                  : gate.reason ?? "Step 2: Biometric Sign & Send"}
               </Text>
             </Pressable>
           </View>
         </View>
       )}
+
+      {staleNotice && <Text style={styles.warning}>{staleNotice}</Text>}
 
       {receipt && (
         <View style={styles.receipt}>
@@ -149,12 +204,21 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginTop: spacing.md,
   },
+  containerMuted: {
+    opacity: 0.78,
+  },
   label: {
     fontSize: 12,
     fontWeight: "800",
     color: colors.textMuted,
     textTransform: "uppercase",
     marginBottom: spacing.sm,
+  },
+  offlineNotice: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.warning,
+    marginBottom: spacing.xs,
   },
   input: {
     backgroundColor: colors.bg,

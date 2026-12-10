@@ -2,6 +2,11 @@ import { useMemo, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
+import {
+  FreshnessBanner,
+  RelativeUpdateStamp,
+  TicketExpiryBadge,
+} from "@/components/FreshnessBanner";
 import { ProbeGapCard } from "@/components/ProbeGapCard";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
@@ -27,8 +32,9 @@ const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
 
 export default function UnifiedInboxScreen() {
   const router = useRouter();
-  const { state, dismissBanner, resyncNow } = useControlPlane();
+  const { state, dismissBanner } = useControlPlane();
   const [filter, setFilter] = useState<InboxFilter>("all");
+  const isReadOnly = state.connectionState !== "connected";
 
   const filteredSessions = useMemo<readonly SessionSnapshot[]>(() => {
     if (filter === "all" || filter === "gaps") return state.sessions;
@@ -45,29 +51,17 @@ export default function UnifiedInboxScreen() {
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      {/* Connection & Header Bar */}
-      <View style={styles.topBar}>
-        <View>
-          <Text style={styles.connStatus}>
-            Relay: {state.connectionState.toUpperCase()}
-            {state.resyncing ? " • RESYNCING" : ""}
-          </Text>
-          <Text style={styles.epochMeta}>
-            epoch {state.hostEpoch} • seq {state.lastSeq}
-          </Text>
-        </View>
-        <View style={styles.topActions}>
-          <Pressable style={styles.smallBtn} onPress={resyncNow}>
-            <Text style={styles.smallBtnText}>Resync</Text>
-          </Pressable>
+      {/* Shared Connection & Snapshot Freshness Banner */}
+      <FreshnessBanner
+        rightAction={
           <Pressable
             style={[styles.smallBtn, styles.accentBtn]}
             onPress={() => router.push("/pair")}
           >
             <Text style={styles.smallBtnText}>Pair / Devices</Text>
           </Pressable>
-        </View>
-      </View>
+        }
+      />
 
       {/* Banners (not_applied late decisions, steering_expired, cursor_gap, revoked) */}
       {state.banners.map((banner) => (
@@ -101,7 +95,7 @@ export default function UnifiedInboxScreen() {
           {state.openTickets.map((ticket) => (
             <Pressable
               key={ticket.ticket_id}
-              style={styles.ticketCard}
+              style={[styles.ticketCard, isReadOnly && styles.cachedCard]}
               onPress={() =>
                 router.push({
                   pathname: "/approvals/[ticketId]",
@@ -111,14 +105,26 @@ export default function UnifiedInboxScreen() {
             >
               <View style={styles.rowBetween}>
                 <Text style={styles.ticketTool}>{ticket.tool_name}</Text>
-                <Text style={styles.ticketHarness}>{ticket.harness.toUpperCase()}</Text>
+                <View style={styles.ticketBadges}>
+                  <Text style={styles.ticketHarness}>{ticket.harness.toUpperCase()}</Text>
+                  <TicketExpiryBadge expiresAtSec={ticket.expires_at} />
+                </View>
               </View>
               <Text style={styles.ticketSummary} numberOfLines={2}>
                 {ticket.summary ?? ticket.cwd}
               </Text>
               <Text style={styles.ticketHash}>
-                sha256: {ticket.input_sha256.slice(0, 16)}… • Tap to inspect full bytes
+                sha256: {ticket.input_sha256.slice(0, 16)}…
               </Text>
+              <View style={styles.ticketFooter}>
+                <Text style={styles.ticketFooterText}>
+                  {isReadOnly
+                    ? state.connectionState === "revoked"
+                      ? "Revoked · Signing disabled"
+                      : "Offline · Signing disabled"
+                    : "Tap to inspect full bytes"}
+                </Text>
+              </View>
             </Pressable>
           ))}
         </View>
@@ -126,7 +132,7 @@ export default function UnifiedInboxScreen() {
 
       {/* ProbeGap Warning Cards — always visible when gaps exist */}
       {state.probeGaps.length > 0 && (
-        <View style={styles.section}>
+        <View style={[styles.section, isReadOnly && styles.cachedSection]}>
           <Text style={styles.sectionTitle}>Probe Gaps ({state.probeGaps.length})</Text>
           {state.probeGaps.map((gap) => (
             <ProbeGapCard key={gap.id} gap={gap} />
@@ -173,7 +179,7 @@ export default function UnifiedInboxScreen() {
             return (
               <Pressable
                 key={session.session_key}
-                style={styles.sessionCard}
+                style={[styles.sessionCard, isReadOnly && styles.cachedCard]}
                 onPress={() =>
                   router.push({
                     pathname: "/sessions/[key]",
@@ -207,6 +213,8 @@ export default function UnifiedInboxScreen() {
                 )}
 
                 <SubagentTree subagents={session.active_subagents} />
+
+                <RelativeUpdateStamp timestampMs={session.updated_at_ms} cached={isReadOnly} />
               </Pressable>
             );
           })
@@ -219,15 +227,6 @@ export default function UnifiedInboxScreen() {
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.bg },
   content: { padding: spacing.lg, paddingBottom: 48 },
-  topBar: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: spacing.md,
-  },
-  connStatus: { fontSize: 12, fontWeight: "800", color: colors.accent },
-  epochMeta: { fontSize: 11, fontFamily: "Courier", color: colors.textDim },
-  topActions: { flexDirection: "row", gap: spacing.sm },
   smallBtn: {
     backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
@@ -238,6 +237,20 @@ const styles = StyleSheet.create({
   },
   accentBtn: { borderColor: colors.accent },
   smallBtnText: { color: colors.text, fontSize: 12, fontWeight: "700" },
+  cachedCard: { opacity: 0.72 },
+  cachedSection: { opacity: 0.72 },
+  ticketBadges: { flexDirection: "row", alignItems: "center", gap: spacing.xs },
+  ticketFooter: {
+    marginTop: spacing.sm,
+    paddingTop: spacing.xs,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+  },
+  ticketFooterText: {
+    color: colors.textMuted,
+    fontFamily: "Courier",
+    fontSize: 11,
+  },
   banner: {
     borderRadius: radii.md,
     borderWidth: 1,
