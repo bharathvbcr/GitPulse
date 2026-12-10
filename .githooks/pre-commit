@@ -1,16 +1,27 @@
 #!/usr/bin/env bash
 #
-# Refuse a commit whose author or committer is a test fixture.
+# Guard local commits before they reach remote CI:
+#   1. Refuse a commit whose author or committer is a test fixture.
+#   2. In a Waylode worktree (skipped for merge commits and disposable test
+#      repos), inspect staged files and run only the matching fast checks:
+#        - cargo fmt --manifest-path <manifest> --all -- --check (staged .rs)
+#        - bun run design:gate (staged src/**/*.{svelte,ts,css})
+#        - bun run check:ipc & bun run check:types (staged src/ or src-tauri/src/)
+#        - bun run check:workflows (staged .github/workflows/)
+#        - bun run check:release (staged version manifests)
 #
 # A fixture identity written into this checkout's local user.name or
 # user.email makes every later commit look like the fixture. `git var` is the
 # identity this commit would record, including an amend that keeps the previous
 # author. Which addresses are fixtures is decided in lib/fixture-identity.sh;
-# pre-merge-commit runs this file for merges, and pre-push refuses a fixture
-# commit that reached the branch by any other route.
+# pre-merge-commit runs only the identity check for merges, and pre-push
+# refuses a fixture commit that reached the branch by any other route.
 #
-# Installed with:  git config core.hooksPath .githooks
-# Bypassed with:   git commit --no-verify
+# Installed automatically by:  bun install --frozen-lockfile (prepare script)
+#                              or .devcontainer/setup.sh
+# Installed manually with:     node scripts/setup-githooks.mjs
+#                              (or: git config core.hooksPath .githooks)
+# Bypassed with:               git commit --no-verify
 
 set -euo pipefail
 
@@ -38,3 +49,125 @@ author=$(git var GIT_AUTHOR_IDENT)
 committer=$(git var GIT_COMMITTER_IDENT)
 refuse_if_fixture author "$author"
 refuse_if_fixture committer "$committer"
+
+# Merge commits invoke pre-merge-commit, which delegates here with
+# GITPULSE_PRE_COMMIT_IDENTITY_ONLY=1 so merges enforce fixture-identity
+# validation without running unrelated staged-file lint suites.
+if [ "${GITPULSE_PRE_COMMIT_IDENTITY_ONLY:-0}" = "1" ]; then
+  exit 0
+fi
+
+# Run repository checks only when this checkout is the Waylode repository,
+# keeping disposable test repositories fast and self-contained.
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+if [ -z "$repo_root" ] || [ ! -f "$repo_root/package.json" ] || [ ! -d "$repo_root/scripts" ]; then
+  exit 0
+fi
+if ! grep -Eq '"name"[[:space:]]*:[[:space:]]*"waylode"' "$repo_root/package.json"; then
+  exit 0
+fi
+
+staged_files=$(git -c core.quotepath=false diff --cached --name-only)
+if [ -z "$staged_files" ]; then
+  exit 0
+fi
+
+run_fmt_root=0
+run_fmt_worktree=0
+run_fmt_gate_proxy=0
+run_fmt_vt=0
+run_design_gate=0
+run_ipc_types=0
+run_workflows=0
+run_release=0
+
+while IFS= read -r file; do
+  [ -z "$file" ] && continue
+
+  case "$file" in
+    src-tauri/crates/waylode-vt/*.rs)
+      run_fmt_vt=1
+      ;;
+    src-tauri/*.rs)
+      run_fmt_root=1
+      ;;
+    crates/waylode-worktree/*.rs)
+      run_fmt_worktree=1
+      ;;
+    crates/waylode-gate-proxy/*.rs)
+      run_fmt_gate_proxy=1
+      ;;
+  esac
+
+  case "$file" in
+    src/*.svelte | src/*.ts | src/*.css)
+      run_design_gate=1
+      ;;
+  esac
+
+  case "$file" in
+    src/* | src-tauri/src/*)
+      run_ipc_types=1
+      ;;
+  esac
+
+  case "$file" in
+    .github/workflows/*)
+      run_workflows=1
+      ;;
+  esac
+
+  case "$file" in
+    package.json | src-tauri/tauri.conf.json | src-tauri/Cargo.toml | src-tauri/Cargo.lock | \
+    crates/*/Cargo.toml | crates/*/Cargo.lock | \
+    src-tauri/crates/*/Cargo.toml | src-tauri/crates/*/Cargo.lock | \
+    plugins/*/plugin.json | plugins/*/*/plugin.json | \
+    .claude-plugin/marketplace.json | .agents/plugins/marketplace.json)
+      run_release=1
+      ;;
+  esac
+done <<EOF
+$staged_files
+EOF
+
+status=0
+
+run_check() {
+  local label=$1
+  shift
+  if ! (cd "$repo_root" && "$@"); then
+    echo "pre-commit: $label failed." >&2
+    status=1
+  fi
+}
+
+if [ "$run_fmt_root" -eq 1 ]; then
+  run_check "Rust format (src-tauri/Cargo.toml)" cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+fi
+if [ "$run_fmt_worktree" -eq 1 ]; then
+  run_check "Rust format (crates/waylode-worktree/Cargo.toml)" cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml --all -- --check
+fi
+if [ "$run_fmt_gate_proxy" -eq 1 ]; then
+  run_check "Rust format (crates/waylode-gate-proxy/Cargo.toml)" cargo fmt --manifest-path crates/waylode-gate-proxy/Cargo.toml --all -- --check
+fi
+if [ "$run_fmt_vt" -eq 1 ]; then
+  run_check "Rust format (src-tauri/crates/waylode-vt/Cargo.toml)" cargo fmt --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --all -- --check
+fi
+if [ "$run_design_gate" -eq 1 ]; then
+  run_check "Design lint (bun run design:gate)" bun run design:gate
+fi
+if [ "$run_ipc_types" -eq 1 ]; then
+  run_check "IPC contract (bun run check:ipc)" bun run check:ipc
+  run_check "Type contract (bun run check:types)" bun run check:types
+fi
+if [ "$run_workflows" -eq 1 ]; then
+  run_check "Workflow lint (bun run check:workflows)" bun run check:workflows
+fi
+if [ "$run_release" -eq 1 ]; then
+  run_check "Release version gate (bun run check:release)" bun run check:release
+fi
+
+if [ "$status" -ne 0 ]; then
+  echo "pre-commit: one or more staged-file checks failed. Fix the errors above, or bypass deliberately with: git commit --no-verify" >&2
+  exit 1
+fi

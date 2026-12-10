@@ -29,8 +29,11 @@
 # branch, wait for green, then push the tag. Getting that wrong costs three
 # platform builds before the gate says no.
 #
-# Installed with:  git config core.hooksPath .githooks
-# Bypassed with:   git push --no-verify   (re-releasing an older commit)
+# Installed automatically by:  bun install --frozen-lockfile (prepare script)
+#                              or .devcontainer/setup.sh
+# Installed manually with:     node scripts/setup-githooks.mjs
+#                              (or: git config core.hooksPath .githooks)
+# Bypassed with:               git push --no-verify   (re-releasing an older commit)
 
 set -euo pipefail
 

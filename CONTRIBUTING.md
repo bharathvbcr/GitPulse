@@ -43,24 +43,35 @@ Clone the repository and launch the development environment:
 git clone https://github.com/bharathvbcr/GitPulse.git
 cd GitPulse
 
-# 2. Install frontend dependencies
+# 2. Install frontend dependencies (automatically activates .githooks/ via `prepare`)
 bun install --frozen-lockfile
 
-# 3. Point git at the repository's hooks (one-time, per clone)
-git config core.hooksPath .githooks
-
-# 4. Start Tauri in development mode (hot-reloads Rust & Svelte)
+# 3. Start Tauri in development mode (hot-reloads Rust & Svelte)
 bun run tauri dev
 ```
 
 > [!IMPORTANT]
-> Step 3 installs `.githooks/pre-push`, which refuses a release tag that would
-> publish the wrong tree. The release workflow triggers on `v*`, checks the tag
-> out and builds *that* tree, so a tag left behind on an older commit passes
-> every gate in CI and ships a self-consistent build of code you did not mean to
-> release — the one release failure a workflow cannot see, because it cannot
-> know which commit you meant. Deliberately re-releasing an older commit is
-> `git push --no-verify`.
+> `bun install --frozen-lockfile` runs `scripts/setup-githooks.mjs` via the
+> `prepare` script (and `.devcontainer/setup.sh` runs the same step when
+> building a dev container) to configure `core.hooksPath` to `.githooks`
+> automatically. It is idempotent, skips in `CI`, and preserves any custom
+> `core.hooksPath` with a warning (run `git config core.hooksPath .githooks`
+> manually if you want to switch from a custom hook directory).
+>
+> - **`.githooks/pre-commit`** validates author/committer identities against
+>   test fixtures and then runs only the fast checks matching your staged
+>   files (`cargo fmt --check` per touched Rust workspace, `bun run design:gate`
+>   for `src/**/*.{svelte,ts,css}`, `bun run check:ipc` and `bun run check:types`
+>   for `src/` or `src-tauri/src/`, `bun run check:workflows` for
+>   `.github/workflows/`, and `bun run check:release` for version manifests).
+>   Bypass deliberately with `git commit --no-verify`.
+> - **`.githooks/pre-push`** refuses fixture-authored commits and release tags
+>   that would publish the wrong tree. The release workflow triggers on `v*`,
+>   checks the tag out and builds *that* tree, so a tag left behind on an older
+>   commit passes every gate in CI and ships a self-consistent build of code you
+>   did not mean to release — the one release failure a workflow cannot see,
+>   because it cannot know which commit you meant. Deliberately re-releasing an
+>   older commit is `git push --no-verify`.
 
 > [!NOTE]
 > The dev launcher automatically finds a free Vite port (5173, falling back through 5174–5193). Set `GITPULSE_DEV_PORT=<port>` to pin a custom port.
