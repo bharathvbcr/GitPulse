@@ -40,6 +40,8 @@ describe("gitpulseManualChunk", () => {
       "vendor-xterm",
     );
     expect(gitpulseManualChunk("/repo/src/lib/components/CoverageViewer.svelte")).toBeUndefined();
+    expect(gitpulseManualChunk("/repo/node_modules/@waylode/core/src/diff/wordDiff.ts")).toBeUndefined();
+    expect(gitpulseManualChunk("C:\\repo\\node_modules\\@waylode\\core\\src\\agents\\plane.ts")).toBeUndefined();
     expect(gitpulseManualChunk("/repo/node_modules/tiny-package/index.js")).toBe("vendor");
   });
 });
