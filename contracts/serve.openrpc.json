@@ -1,0 +1,6413 @@
+{
+  "$schema": "https://meta.open-rpc.org/",
+  "openrpc": "1.3.2",
+  "info": {
+    "title": "Manvi Serve Wire Protocol",
+    "version": "1.0.0",
+    "description": "Canonical schema-first IDL for the Manvi NDJSON host-plane protocol (`manvi serve`). Covers all 91 operations (8 always + 83 optional including 58 DevCouncil workbench passthrough ops), wire envelopes, 21 E_* error codes, enum domains, and tri-state optionality semantics.",
+    "x-manvi-protocol": 1
+  },
+  "x-envelopes": {
+    "request": {
+      "$ref": "#/components/schemas/Request"
+    },
+    "response": {
+      "$ref": "#/components/schemas/Response"
+    },
+    "error": {
+      "$ref": "#/components/schemas/Error"
+    },
+    "version_capabilities": {
+      "$ref": "#/components/schemas/VersionCapabilities"
+    }
+  },
+  "x-error-codes": [
+    {
+      "code": "E_BAD_REQUEST",
+      "go_name": "ErrBadRequest",
+      "rust_name": "ERR_BAD_REQUEST",
+      "retryable": false,
+      "description": "Malformed line, unknown op, or params that do not decode."
+    },
+    {
+      "code": "E_UNREACHABLE",
+      "go_name": "ErrUnreachable",
+      "rust_name": "ERR_UNREACHABLE",
+      "retryable": true,
+      "description": "A configured model server could not be reached."
+    },
+    {
+      "code": "E_NOT_SERVED",
+      "go_name": "ErrNotServed",
+      "rust_name": "ERR_NOT_SERVED",
+      "retryable": false,
+      "description": "The server answered and does not serve the requested model."
+    },
+    {
+      "code": "E_TOO_LARGE",
+      "go_name": "ErrTooLarge",
+      "rust_name": "ERR_TOO_LARGE",
+      "retryable": false,
+      "description": "Request line exceeded the wire cap."
+    },
+    {
+      "code": "E_INTERNAL",
+      "go_name": "ErrInternal",
+      "rust_name": "ERR_INTERNAL",
+      "retryable": false,
+      "description": "Internal defect or recovered panic in the harness."
+    },
+    {
+      "code": "E_DEPENDENCY",
+      "go_name": "ErrDependency",
+      "rust_name": "ERR_DEPENDENCY",
+      "retryable": true,
+      "description": "Configured local service unavailable or incompatible."
+    },
+    {
+      "code": "E_BUSY",
+      "go_name": "ErrBusy",
+      "rust_name": "ERR_BUSY",
+      "retryable": true,
+      "description": "Operation lane queue is full."
+    },
+    {
+      "code": "E_CONTROLLER_BUSY",
+      "go_name": "ErrControllerBusy",
+      "rust_name": "ERR_CONTROLLER_BUSY",
+      "retryable": true,
+      "description": "Socket server already has a controlling client."
+    },
+    {
+      "code": "E_BAD_ROOT",
+      "go_name": "ErrBadRoot",
+      "rust_name": "ERR_BAD_ROOT",
+      "retryable": false,
+      "description": "Repository root is missing, relative, symlinked, or not a git work tree."
+    },
+    {
+      "code": "E_PROVIDER_AUTH",
+      "go_name": "ErrProviderAuth",
+      "rust_name": "ERR_PROVIDER_AUTH",
+      "retryable": false,
+      "description": "Model provider rejected the credential."
+    },
+    {
+      "code": "E_HARNESS_REFUSED",
+      "go_name": "ErrHarnessRefused",
+      "rust_name": "ERR_HARNESS_REFUSED",
+      "retryable": false,
+      "description": "Harness spec failed validation or carried a disallowed field."
+    },
+    {
+      "code": "E_HARNESS_NOT_FOUND",
+      "go_name": "ErrHarnessNotFound",
+      "rust_name": "ERR_HARNESS_NOT_FOUND",
+      "retryable": false,
+      "description": "Named or repository harness spec was not found."
+    },
+    {
+      "code": "E_HARNESS_MATERIALISE",
+      "go_name": "ErrHarnessMaterialise",
+      "rust_name": "ERR_HARNESS_MATERIALISE",
+      "retryable": false,
+      "description": "Harness block could not be safely materialised into the checkout."
+    },
+    {
+      "code": "E_HARNESS_BUSY",
+      "go_name": "ErrHarnessBusy",
+      "rust_name": "ERR_HARNESS_BUSY",
+      "retryable": true,
+      "description": "Checkout is held by another managed run with a harness."
+    },
+    {
+      "code": "E_CONTINUE_UNSUPPORTED",
+      "go_name": "ErrContinueUnsupported",
+      "rust_name": "ERR_CONTINUE_UNSUPPORTED",
+      "retryable": false,
+      "description": "Provider or run preparation does not support follow-up turns."
+    },
+    {
+      "code": "E_TURN_IN_FLIGHT",
+      "go_name": "ErrTurnInFlight",
+      "rust_name": "ERR_TURN_IN_FLIGHT",
+      "retryable": true,
+      "description": "A turn is currently in flight and queue_if_busy was not set."
+    },
+    {
+      "code": "E_CONTINUE_LIMIT",
+      "go_name": "ErrContinueLimit",
+      "rust_name": "ERR_CONTINUE_LIMIT",
+      "retryable": false,
+      "description": "Run reached its continuation turn or output limit."
+    },
+    {
+      "code": "E_CONTINUE_RATE",
+      "go_name": "ErrContinueRate",
+      "rust_name": "ERR_CONTINUE_RATE",
+      "retryable": true,
+      "description": "Follow-up requests arrived faster than the minimum interval."
+    },
+    {
+      "code": "E_CONTINUE_UNRESOLVED",
+      "go_name": "ErrContinueUnresolved",
+      "rust_name": "ERR_CONTINUE_UNRESOLVED",
+      "retryable": false,
+      "description": "Delivery outcome of an earlier follow-up was ambiguous."
+    },
+    {
+      "code": "E_CONTINUE_PENDING",
+      "go_name": "ErrContinuePending",
+      "rust_name": "ERR_CONTINUE_PENDING",
+      "retryable": true,
+      "description": "Delivery outcome wait timed out; retry with the same request_id."
+    },
+    {
+      "code": "E_RUN_ENDED",
+      "go_name": "ErrRunEnded",
+      "rust_name": "ERR_RUN_ENDED",
+      "retryable": false,
+      "description": "Managed run has ended, been stopped, or is not owned by this host."
+    }
+  ],
+  "x-enums": [
+    "FileOp",
+    "HarnessKind",
+    "ManagedContinueState",
+    "PolicyAction",
+    "PolicySeverity",
+    "Posture",
+    "ServeJobPhase",
+    "TaskStatus",
+    "WireMessageRole"
+  ],
+  "methods": [
+    {
+      "name": "capability.probe",
+      "summary": "Probe a local model server for model dimensions and provenance.",
+      "x-availability": "always",
+      "x-passthrough": false,
+      "x-go-const": "OpCapabilityProbe",
+      "x-rust-const": "OP_CAPABILITY_PROBE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ProbeParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProbeResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_UNREACHABLE"
+        },
+        {
+          "$ref": "#/components/errors/E_NOT_SERVED"
+        },
+        {
+          "$ref": "#/components/errors/E_BUSY"
+        }
+      ]
+    },
+    {
+      "name": "chat.forget",
+      "summary": "Drop per-session chat compaction and calibration state.",
+      "x-availability": "always",
+      "x-passthrough": false,
+      "x-go-const": "OpChatForget",
+      "x-rust-const": "OP_CHAT_FORGET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ForgetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OKResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "chat.prepare",
+      "summary": "Plan prefix-preserving context compaction before a model call.",
+      "x-availability": "always",
+      "x-passthrough": false,
+      "x-go-const": "OpChatPrepare",
+      "x-rust-const": "OP_CHAT_PREPARE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/PrepareParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PrepareResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "chat.settle",
+      "summary": "Parse reasoning, recovered tool calls, and truncation from a finished reply.",
+      "x-availability": "always",
+      "x-passthrough": false,
+      "x-go-const": "OpChatSettle",
+      "x-rust-const": "OP_CHAT_SETTLE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/SettleParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SettleResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "devmap.query",
+      "summary": "Execute a code-graph query against a validated repository root.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpDevmapQuery",
+      "x-rust-const": "OP_DEVMAP_QUERY",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/DevmapQueryParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/DevmapQueryResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_BAD_ROOT"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "devmap.status",
+      "summary": "Query code-index status for a validated repository root.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpDevmapStatus",
+      "x-rust-const": "OP_DEVMAP_STATUS",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/DevmapStatusParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/DevmapStatusResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_BAD_ROOT"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "harness.resolve",
+      "summary": "Resolve and validate a harness specification for a session.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpHarnessResolve",
+      "x-rust-const": "OP_HARNESS_RESOLVE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/HarnessResolveParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HarnessResolveResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_BAD_ROOT"
+        },
+        {
+          "$ref": "#/components/errors/E_HARNESS_REFUSED"
+        },
+        {
+          "$ref": "#/components/errors/E_HARNESS_NOT_FOUND"
+        }
+      ]
+    },
+    {
+      "name": "hello",
+      "summary": "Negotiate protocol version and discover server capabilities.",
+      "x-availability": "always",
+      "x-passthrough": false,
+      "x-go-const": "OpHello",
+      "x-rust-const": "OP_HELLO",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/HelloParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HelloResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "local.scan",
+      "summary": "Discover local model servers and served models.",
+      "x-availability": "always",
+      "x-passthrough": false,
+      "x-go-const": "OpLocalScan",
+      "x-rust-const": "OP_LOCAL_SCAN",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ScanParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ScanResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_BUSY"
+        }
+      ]
+    },
+    {
+      "name": "policy.check.command",
+      "summary": "Evaluate one shell command against the policy gate.",
+      "x-availability": "always",
+      "x-passthrough": false,
+      "x-go-const": "OpPolicyCheckCommand",
+      "x-rust-const": "OP_POLICY_CHECK_COMMAND",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/CommandCheckParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RawDecision"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_BAD_ROOT"
+        }
+      ]
+    },
+    {
+      "name": "policy.check.file",
+      "summary": "Evaluate one file write against the policy gate.",
+      "x-availability": "always",
+      "x-passthrough": false,
+      "x-go-const": "OpPolicyCheckFile",
+      "x-rust-const": "OP_POLICY_CHECK_FILE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/FileCheckParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RawDecision"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_BAD_ROOT"
+        }
+      ]
+    },
+    {
+      "name": "serve.status",
+      "summary": "Report hosted socket server identity, controller state, and live jobs.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpServeStatus",
+      "x-rust-const": "OP_SERVE_STATUS",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/EmptyObject"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ServeStatusResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_INTERNAL"
+        }
+      ]
+    },
+    {
+      "name": "serve.stop_all",
+      "summary": "Cancel all live managed jobs on a hosted socket server.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpServeStopAll",
+      "x-rust-const": "OP_SERVE_STOP_ALL",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ServeStopAllParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ServeStopAllResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_CONTROLLER_BUSY"
+        }
+      ]
+    },
+    {
+      "name": "serve.takeover",
+      "summary": "Replace the controlling client of a hosted socket server.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpServeTakeover",
+      "x-rust-const": "OP_SERVE_TAKEOVER",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/EmptyObject"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ServeTakeoverResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_INTERNAL"
+        }
+      ]
+    },
+    {
+      "name": "work.assist.complete",
+      "summary": "Run one tool-free host-side model completion.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkAssistComplete",
+      "x-rust-const": "OP_WORK_ASSIST_COMPLETE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AssistCompleteParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AssistCompleteResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_PROVIDER_AUTH"
+        },
+        {
+          "$ref": "#/components/errors/E_BUSY"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.attention.get",
+      "summary": "Workbench store passthrough read operation `attention.get`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkAttentionGet",
+      "x-rust-const": "OP_WORK_ATTENTION_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkItemResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.attention.list",
+      "summary": "Workbench store passthrough listing operation `attention.list`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkAttentionList",
+      "x-rust-const": "OP_WORK_ATTENTION_LIST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.attention.update",
+      "summary": "Workbench store passthrough transactional mutation `attention.update`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkAttentionUpdate",
+      "x-rust-const": "OP_WORK_ATTENTION_UPDATE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.automation.get",
+      "summary": "Workbench store passthrough read operation `automation.get`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkAutomationGet",
+      "x-rust-const": "OP_WORK_AUTOMATION_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkItemResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.automation.list",
+      "summary": "Workbench store passthrough listing operation `automation.list`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkAutomationList",
+      "x-rust-const": "OP_WORK_AUTOMATION_LIST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.automation.prepare",
+      "summary": "Workbench store passthrough transactional mutation `automation.prepare`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkAutomationPrepare",
+      "x-rust-const": "OP_WORK_AUTOMATION_PREPARE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.automation.put",
+      "summary": "Workbench store passthrough transactional mutation `automation.put`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkAutomationPut",
+      "x-rust-const": "OP_WORK_AUTOMATION_PUT",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.decisions.claim",
+      "summary": "Workbench store passthrough transactional mutation `decisions.claim`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkDecisionsClaim",
+      "x-rust-const": "OP_WORK_DECISIONS_CLAIM",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.decisions.create",
+      "summary": "Workbench store passthrough transactional mutation `decisions.create`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkDecisionsCreate",
+      "x-rust-const": "OP_WORK_DECISIONS_CREATE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.decisions.decide",
+      "summary": "Workbench store passthrough transactional mutation `decisions.decide`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkDecisionsDecide",
+      "x-rust-const": "OP_WORK_DECISIONS_DECIDE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.decisions.get",
+      "summary": "Workbench store passthrough read operation `decisions.get`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkDecisionsGet",
+      "x-rust-const": "OP_WORK_DECISIONS_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkItemResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.decisions.list",
+      "summary": "Workbench store passthrough listing operation `decisions.list`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkDecisionsList",
+      "x-rust-const": "OP_WORK_DECISIONS_LIST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.decisions.resolve",
+      "summary": "Workbench store passthrough transactional mutation `decisions.resolve`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkDecisionsResolve",
+      "x-rust-const": "OP_WORK_DECISIONS_RESOLVE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.accept",
+      "summary": "Workbench store passthrough transactional mutation `enhancements.accept`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkEnhancementsAccept",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_ACCEPT",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.claim",
+      "summary": "Workbench store passthrough transactional mutation `enhancements.claim`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkEnhancementsClaim",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_CLAIM",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.complete",
+      "summary": "Workbench store passthrough transactional mutation `enhancements.complete`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkEnhancementsComplete",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_COMPLETE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.configuration",
+      "summary": "Report host enhancement provider/model selection.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkEnhancementsConfiguration",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_CONFIGURATION",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/EmptyObject"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/EnhancementConfiguration"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.create",
+      "summary": "Workbench store passthrough transactional mutation `enhancements.create`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkEnhancementsCreate",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_CREATE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.dismiss",
+      "summary": "Workbench store passthrough transactional mutation `enhancements.dismiss`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkEnhancementsDismiss",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_DISMISS",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.generate",
+      "summary": "Generate an enhancement proposal for a workbench item.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkEnhancementsGenerate",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_GENERATE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/EnhancementGenerateParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/EnhancementGenerateResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        },
+        {
+          "$ref": "#/components/errors/E_BUSY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.get",
+      "summary": "Workbench store passthrough read operation `enhancements.get`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkEnhancementsGet",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkItemResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.list",
+      "summary": "Workbench store passthrough listing operation `enhancements.list`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkEnhancementsList",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_LIST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.recover",
+      "summary": "Workbench store passthrough transactional mutation `enhancements.recover`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkEnhancementsRecover",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_RECOVER",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.refine",
+      "summary": "Refine a workbench task with optional repository grounding.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkRefine",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_REFINE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/RefineParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RefineResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_BAD_ROOT"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        },
+        {
+          "$ref": "#/components/errors/E_BUSY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.revise",
+      "summary": "Workbench store passthrough transactional mutation `enhancements.revise`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkEnhancementsRevise",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_REVISE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.undo",
+      "summary": "Workbench store passthrough transactional mutation `enhancements.undo`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkEnhancementsUndo",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_UNDO",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.wake",
+      "summary": "Wake the automatic enhancement worker.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkEnhancementsWake",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_WAKE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/EmptyObject"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AutomaticStatus"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.enhancements.worker",
+      "summary": "Read automatic enhancement worker status.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkEnhancementsWorker",
+      "x-rust-const": "OP_WORK_ENHANCEMENTS_WORKER",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/EmptyObject"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AutomaticStatus"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "work.events.list",
+      "summary": "Workbench store passthrough listing operation `events.list`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkEventsList",
+      "x-rust-const": "OP_WORK_EVENTS_LIST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.items.brief.get",
+      "summary": "Workbench store passthrough read operation `items.brief.get`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkItemsBriefGet",
+      "x-rust-const": "OP_WORK_ITEMS_BRIEF_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkItemResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.items.delete",
+      "summary": "Workbench store passthrough transactional mutation `items.delete`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkItemsDelete",
+      "x-rust-const": "OP_WORK_ITEMS_DELETE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.items.get",
+      "summary": "Workbench store passthrough read operation `items.get`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkItemsGet",
+      "x-rust-const": "OP_WORK_ITEMS_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkItemResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.items.history",
+      "summary": "Workbench store passthrough listing operation `items.history`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkItemsHistory",
+      "x-rust-const": "OP_WORK_ITEMS_HISTORY",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.items.list",
+      "summary": "Workbench store passthrough listing operation `items.list`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkItemsList",
+      "x-rust-const": "OP_WORK_ITEMS_LIST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.items.put",
+      "summary": "Workbench store passthrough transactional mutation `items.put`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkItemsPut",
+      "x-rust-const": "OP_WORK_ITEMS_PUT",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.items.restore",
+      "summary": "Workbench store passthrough transactional mutation `items.restore`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkItemsRestore",
+      "x-rust-const": "OP_WORK_ITEMS_RESTORE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.notifications.ack",
+      "summary": "Workbench store passthrough transactional mutation `notifications.ack`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkNotificationsAck",
+      "x-rust-const": "OP_WORK_NOTIFICATIONS_ACK",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.notifications.activate",
+      "summary": "Workbench store passthrough transactional mutation `notifications.activate`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkNotificationsActivate",
+      "x-rust-const": "OP_WORK_NOTIFICATIONS_ACTIVATE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.notifications.activations.list",
+      "summary": "Workbench store passthrough listing operation `notifications.activations.list`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkNotificationsActivationsList",
+      "x-rust-const": "OP_WORK_NOTIFICATIONS_ACTIVATIONS_LIST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.notifications.claim",
+      "summary": "Workbench store passthrough transactional mutation `notifications.claim`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkNotificationsClaim",
+      "x-rust-const": "OP_WORK_NOTIFICATIONS_CLAIM",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.notifications.delivery.get",
+      "summary": "Workbench store passthrough read operation `notifications.delivery.get`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkNotificationsDeliveryGet",
+      "x-rust-const": "OP_WORK_NOTIFICATIONS_DELIVERY_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkItemResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.notifications.finish",
+      "summary": "Workbench store passthrough transactional mutation `notifications.finish`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkNotificationsFinish",
+      "x-rust-const": "OP_WORK_NOTIFICATIONS_FINISH",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.notifications.pending.list",
+      "summary": "Workbench store passthrough listing operation `notifications.pending.list`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkNotificationsPendingList",
+      "x-rust-const": "OP_WORK_NOTIFICATIONS_PENDING_LIST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.notifications.settings.get",
+      "summary": "Workbench store passthrough read operation `notifications.settings.get`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkNotificationsSettingsGet",
+      "x-rust-const": "OP_WORK_NOTIFICATIONS_SETTINGS_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkItemResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.notifications.settings.put",
+      "summary": "Workbench store passthrough transactional mutation `notifications.settings.put`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkNotificationsSettingsPut",
+      "x-rust-const": "OP_WORK_NOTIFICATIONS_SETTINGS_PUT",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.repositories.get",
+      "summary": "Workbench store passthrough read operation `repositories.get`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRepositoriesGet",
+      "x-rust-const": "OP_WORK_REPOSITORIES_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkItemResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.repositories.list",
+      "summary": "Workbench store passthrough listing operation `repositories.list`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRepositoriesList",
+      "x-rust-const": "OP_WORK_REPOSITORIES_LIST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.repositories.put",
+      "summary": "Workbench store passthrough transactional mutation `repositories.put`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRepositoriesPut",
+      "x-rust-const": "OP_WORK_REPOSITORIES_PUT",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.repositories.relink",
+      "summary": "Workbench store passthrough transactional mutation `repositories.relink`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRepositoriesRelink",
+      "x-rust-const": "OP_WORK_REPOSITORIES_RELINK",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.cancel",
+      "summary": "Workbench store passthrough transactional mutation `runs.cancel`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRunsCancel",
+      "x-rust-const": "OP_WORK_RUNS_CANCEL",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.claim",
+      "summary": "Workbench store passthrough transactional mutation `runs.claim`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRunsClaim",
+      "x-rust-const": "OP_WORK_RUNS_CLAIM",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.finish",
+      "summary": "Workbench store passthrough transactional mutation `runs.finish`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRunsFinish",
+      "x-rust-const": "OP_WORK_RUNS_FINISH",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.get",
+      "summary": "Workbench store passthrough read operation `runs.get`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRunsGet",
+      "x-rust-const": "OP_WORK_RUNS_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkItemResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.list",
+      "summary": "Workbench store passthrough listing operation `runs.list`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRunsList",
+      "x-rust-const": "OP_WORK_RUNS_LIST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.managed.activate",
+      "summary": "Activate a prepared managed coding-agent run.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkRunsManagedActivate",
+      "x-rust-const": "OP_WORK_RUNS_MANAGED_ACTIVATE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ManagedActivateParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.managed.continue",
+      "summary": "Deliver or query a continuation turn on a live managed run.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkRunsManagedContinue",
+      "x-rust-const": "OP_WORK_RUNS_MANAGED_CONTINUE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ManagedContinueParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ManagedContinueResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_CONTINUE_UNSUPPORTED"
+        },
+        {
+          "$ref": "#/components/errors/E_TURN_IN_FLIGHT"
+        },
+        {
+          "$ref": "#/components/errors/E_CONTINUE_LIMIT"
+        },
+        {
+          "$ref": "#/components/errors/E_CONTINUE_RATE"
+        },
+        {
+          "$ref": "#/components/errors/E_CONTINUE_UNRESOLVED"
+        },
+        {
+          "$ref": "#/components/errors/E_CONTINUE_PENDING"
+        },
+        {
+          "$ref": "#/components/errors/E_RUN_ENDED"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.managed.follow",
+      "summary": "Arm a follow-up message on a managed run.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkRunsManagedFollow",
+      "x-rust-const": "OP_WORK_RUNS_MANAGED_FOLLOW",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ManagedFollowParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ManagedFollowResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.managed.prepare",
+      "summary": "Prepare a managed coding-agent run and optional checkout harness.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkRunsManagedPrepare",
+      "x-rust-const": "OP_WORK_RUNS_MANAGED_PREPARE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ManagedPrepareParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ManagedPrepared"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        },
+        {
+          "$ref": "#/components/errors/E_HARNESS_REFUSED"
+        },
+        {
+          "$ref": "#/components/errors/E_HARNESS_NOT_FOUND"
+        },
+        {
+          "$ref": "#/components/errors/E_HARNESS_MATERIALISE"
+        },
+        {
+          "$ref": "#/components/errors/E_HARNESS_BUSY"
+        },
+        {
+          "$ref": "#/components/errors/E_BUSY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.managed.stop",
+      "summary": "Stop a live managed coding-agent run.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkRunsManagedStop",
+      "x-rust-const": "OP_WORK_RUNS_MANAGED_STOP",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ManagedStopParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OKResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.managed.wake",
+      "summary": "Wake a managed run to re-read pending human decisions.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpWorkRunsManagedWake",
+      "x-rust-const": "OP_WORK_RUNS_MANAGED_WAKE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ManagedWakeParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OKResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.prepare",
+      "summary": "Workbench store passthrough transactional mutation `runs.prepare`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRunsPrepare",
+      "x-rust-const": "OP_WORK_RUNS_PREPARE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.protocol",
+      "summary": "Workbench store passthrough transactional mutation `runs.protocol`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRunsProtocol",
+      "x-rust-const": "OP_WORK_RUNS_PROTOCOL",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.runs.started",
+      "summary": "Workbench store passthrough transactional mutation `runs.started`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkRunsStarted",
+      "x-rust-const": "OP_WORK_RUNS_STARTED",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.scan.cancel",
+      "summary": "Cancel an in-progress repository gap scan.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpScanCancel",
+      "x-rust-const": "OP_WORK_SCAN_CANCEL",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/GapScanReadParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ScanView"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "work.scan.gaps",
+      "summary": "Claim and start a repository gap scan.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpScanGaps",
+      "x-rust-const": "OP_WORK_SCAN_GAPS",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/GapScanParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ScanView"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_BAD_ROOT"
+        },
+        {
+          "$ref": "#/components/errors/E_BUSY"
+        }
+      ]
+    },
+    {
+      "name": "work.scan.get",
+      "summary": "Read proposals and coverage of a repository gap scan.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpScanGet",
+      "x-rust-const": "OP_WORK_SCAN_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/GapScanReadParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ScanView"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "work.store.compact",
+      "summary": "Workbench store passthrough maintenance operation `store.compact`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkStoreCompact",
+      "x-rust-const": "OP_WORK_STORE_COMPACT",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/EmptyObject"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMaintenanceResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.store.upgrade",
+      "summary": "Workbench store passthrough maintenance operation `store.upgrade`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkStoreUpgrade",
+      "x-rust-const": "OP_WORK_STORE_UPGRADE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/EmptyObject"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMaintenanceResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.tasks.organize",
+      "summary": "Organize backlog tasks across groups and ordering.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpTasksOrganize",
+      "x-rust-const": "OP_WORK_TASKS_ORGANIZE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/OrganizeParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OrganizeResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.tasks.suggest",
+      "summary": "Suggest next workbench tasks based on board state and signals.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpTasksSuggest",
+      "x-rust-const": "OP_WORK_TASKS_SUGGEST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/SuggestParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SuggestResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.verify.get",
+      "summary": "Read status or verdict of a task verification.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpVerifyGet",
+      "x-rust-const": "OP_WORK_VERIFY_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/VerifyGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/VerifyResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.verify.task",
+      "summary": "Start verification of a workbench task.",
+      "x-availability": "optional",
+      "x-passthrough": false,
+      "x-go-const": "OpVerifyTask",
+      "x-rust-const": "OP_WORK_VERIFY_TASK",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/VerifyTaskParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/VerifyResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_BAD_ROOT"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        },
+        {
+          "$ref": "#/components/errors/E_BUSY"
+        }
+      ]
+    },
+    {
+      "name": "work.workspaces.delete",
+      "summary": "Workbench store passthrough transactional mutation `workspaces.delete`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkWorkspacesDelete",
+      "x-rust-const": "OP_WORK_WORKSPACES_DELETE",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.workspaces.get",
+      "summary": "Workbench store passthrough read operation `workspaces.get`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkWorkspacesGet",
+      "x-rust-const": "OP_WORK_WORKSPACES_GET",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkItemResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.workspaces.list",
+      "summary": "Workbench store passthrough listing operation `workspaces.list`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkWorkspacesList",
+      "x-rust-const": "OP_WORK_WORKSPACES_LIST",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkListResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    },
+    {
+      "name": "work.workspaces.put",
+      "summary": "Workbench store passthrough transactional mutation `workspaces.put`.",
+      "x-availability": "optional",
+      "x-passthrough": true,
+      "x-go-const": "OpWorkWorkspacesPut",
+      "x-rust-const": "OP_WORK_WORKSPACES_PUT",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/WorkMutationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkMutationResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/E_BAD_REQUEST"
+        },
+        {
+          "$ref": "#/components/errors/E_DEPENDENCY"
+        }
+      ]
+    }
+  ],
+  "components": {
+    "schemas": {
+      "AssistCompleteParams": {
+        "type": "object",
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "max_output_tokens": {
+            "type": "integer"
+          },
+          "system": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "max_output_tokens"
+        ]
+      },
+      "AssistCompleteResult": {
+        "type": "object",
+        "properties": {
+          "context_window": {
+            "type": "integer"
+          },
+          "input_tokens": {
+            "type": "integer"
+          },
+          "max_output_tokens": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "output_tokens": {
+            "type": "integer"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "reasoning": {
+            "type": "string"
+          },
+          "redactions": {
+            "type": "integer"
+          },
+          "stop_reason": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "context_window",
+          "input_tokens",
+          "max_output_tokens",
+          "model",
+          "ok",
+          "output_tokens",
+          "provider",
+          "reasoning",
+          "redactions",
+          "stop_reason",
+          "text",
+          "truncated"
+        ]
+      },
+      "AutomaticStatus": {
+        "type": "object",
+        "required": [
+          "ok",
+          "running"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "active_task_id": {
+            "type": "string"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "processed": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      },
+      "CommandCheckParams": {
+        "type": "object",
+        "properties": {
+          "allowed_commands": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "command": {
+            "type": "string"
+          },
+          "enforce_allowlist": {
+            "type": "boolean"
+          },
+          "root": {
+            "type": "string"
+          },
+          "scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HostScope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "command"
+        ]
+      },
+      "DevmapQueryParams": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "budget": {
+            "type": "integer"
+          },
+          "content": {
+            "type": "string"
+          },
+          "depth": {
+            "type": "integer"
+          },
+          "exact": {
+            "type": "boolean"
+          },
+          "file": {
+            "type": "string"
+          },
+          "filter": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "min_confidence": {
+            "type": "number"
+          },
+          "min_rung": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          },
+          "route": {
+            "type": "string"
+          },
+          "since": {
+            "type": "string"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "depth",
+          "kind",
+          "root"
+        ]
+      },
+      "DevmapQueryResult": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {}
+          }
+        },
+        "additionalProperties": true
+      },
+      "DevmapStatusParams": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "root"
+        ]
+      },
+      "DevmapStatusResult": {
+        "type": "object",
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "indexed": {
+            "type": "boolean"
+          },
+          "files": {
+            "type": "integer"
+          },
+          "symbols": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      },
+      "EmptyObject": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true
+      },
+      "EnhancementConfiguration": {
+        "type": "object",
+        "required": [
+          "ok",
+          "provider",
+          "model",
+          "model_source",
+          "providers"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "model_source": {
+            "type": "string"
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "EnhancementGenerateParams": {
+        "type": "object",
+        "required": [
+          "id",
+          "request_id",
+          "expected_revision"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      },
+      "EnhancementGenerateResult": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "item": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "sequence": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Error": {
+        "type": "object",
+        "description": "Structured wire error returned when ok is false.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Machine-readable error code (e.g. E_BAD_REQUEST)."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable failure explanation."
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "Whether reissuing the identical request may succeed."
+          }
+        },
+        "additionalProperties": true
+      },
+      "FileCheckParams": {
+        "type": "object",
+        "properties": {
+          "internal": {
+            "type": "boolean"
+          },
+          "op": {
+            "$ref": "#/components/schemas/FileOp"
+          },
+          "path": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          },
+          "scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HostScope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "path",
+          "root"
+        ]
+      },
+      "FileOp": {
+        "type": "string",
+        "enum": [
+          "",
+          "create",
+          "modify",
+          "delete",
+          "write"
+        ],
+        "description": "File write operation kind for policy.check.file."
+      },
+      "ForgetParams": {
+        "type": "object",
+        "required": [
+          "session_id"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "GapScanParams": {
+        "type": "object",
+        "properties": {
+          "max_proposals": {
+            "type": "integer"
+          },
+          "repo_root": {
+            "type": "string"
+          },
+          "since": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "repo_root"
+        ]
+      },
+      "GapScanReadParams": {
+        "type": "object",
+        "properties": {
+          "scan_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "scan_id"
+        ]
+      },
+      "HarnessKind": {
+        "type": "string",
+        "enum": [
+          "repo",
+          "named",
+          "inline"
+        ],
+        "description": "Source kind of a harness specification."
+      },
+      "HarnessResolveParams": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "spec": {
+            "type": "object",
+            "properties": {
+              "inline": {},
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "provider",
+          "session_id",
+          "spec"
+        ]
+      },
+      "HarnessResolveResult": {
+        "type": "object",
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rejected": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "name",
+                "reason"
+              ]
+            }
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "allowed_tools": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "description": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "read_only": {
+                  "type": "boolean"
+                },
+                "system_prompt": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "description",
+                "name"
+              ]
+            }
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "order": {
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "name",
+                "order",
+                "text"
+              ]
+            }
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "description": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "description",
+                "name"
+              ]
+            }
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "digest",
+          "rejected",
+          "roles",
+          "sections",
+          "skills"
+        ]
+      },
+      "HelloParams": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "protocol"
+        ]
+      },
+      "HelloResult": {
+        "type": "object",
+        "properties": {
+          "managed_providers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "x-tristate": true,
+            "description": "Coding agents with a managed adapter. Absent or null means unreported (unknown), never empty."
+          },
+          "op_limits": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "$ref": "#/components/schemas/OpLimit"
+            },
+            "x-tristate": true,
+            "description": "Per-op lane and server-side deadline. Absent or null means unreported (unknown)."
+          },
+          "ops": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "posture": {
+            "$ref": "#/components/schemas/Posture"
+          },
+          "protocol": {
+            "type": "integer"
+          },
+          "withheld_provider_env": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "x-tristate": true,
+            "description": "Environment variable names withheld from children. Absent means unreported."
+          },
+          "withholds_provider_credentials": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "x-tristate": true,
+            "description": "Whether this process withholds provider credentials from children. Absent means unreported."
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "ops",
+          "posture",
+          "protocol",
+          "withheld_provider_env",
+          "withholds_provider_credentials"
+        ]
+      },
+      "HostScope": {
+        "type": "object",
+        "properties": {
+          "allowed_commands": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "forbidden_changes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "planned_files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "worktree": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "task_id"
+        ]
+      },
+      "ManagedActivateParams": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "owner_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ManagedContinueParams": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queue_if_busy": {
+            "type": "boolean"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "id"
+        ]
+      },
+      "ManagedContinueResult": {
+        "type": "object",
+        "properties": {
+          "idle_deadline": {
+            "type": "integer"
+          },
+          "max_turns": {
+            "type": "integer"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ManagedContinueState"
+          },
+          "turn": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "max_turns",
+          "state",
+          "turn"
+        ]
+      },
+      "ManagedContinueState": {
+        "type": "string",
+        "enum": [
+          "delivered",
+          "queued",
+          "parked",
+          "running",
+          "unresolved",
+          "ended"
+        ],
+        "description": "Follow-up turn state of a managed run."
+      },
+      "ManagedFollowParams": {
+        "type": "object",
+        "required": [
+          "id",
+          "message"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ManagedFollowResult": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "armed": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ManagedPrepareParams": {
+        "type": "object",
+        "properties": {
+          "expected_revision": {
+            "type": "integer"
+          },
+          "harness": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "kind",
+              "name"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "max_continuations": {
+            "type": "integer"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "expected_revision",
+          "id",
+          "request_id"
+        ]
+      },
+      "ManagedPrepared": {
+        "type": "object",
+        "properties": {
+          "harness_digest": {
+            "type": "string"
+          },
+          "harness_recovery": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "owner_id": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "process_id": {
+            "type": "integer"
+          },
+          "protocol_version": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "id",
+          "owner_id",
+          "phase",
+          "process_id",
+          "protocol_version",
+          "session_id"
+        ]
+      },
+      "ManagedRun": {
+        "type": "object",
+        "properties": {
+          "brief": {
+            "type": "object",
+            "properties": {
+              "markdown": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "markdown"
+            ]
+          },
+          "bypass_acknowledged": {
+            "type": "boolean"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "effective_configuration": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "owner_id": {
+            "type": "string"
+          },
+          "permission_mode": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "provider_state": {
+            "type": "string"
+          },
+          "provider_thread_id": {
+            "type": "string"
+          },
+          "provider_turn_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "source_revision": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "brief",
+          "bypass_acknowledged",
+          "cwd",
+          "effective_configuration",
+          "id",
+          "kind",
+          "owner_id",
+          "permission_mode",
+          "provider",
+          "provider_state",
+          "provider_thread_id",
+          "provider_turn_id",
+          "revision",
+          "session_id",
+          "source_revision",
+          "state"
+        ]
+      },
+      "ManagedStopParams": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ManagedWakeParams": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "OKResult": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "OpLimit": {
+        "type": "object",
+        "properties": {
+          "deadline_ms": {
+            "type": "integer"
+          },
+          "lane": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "deadline_ms",
+          "lane"
+        ]
+      },
+      "OrganizeParams": {
+        "type": "object",
+        "properties": {
+          "repository_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "OrganizeResult": {
+        "type": "object",
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "type": "integer"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "revision": {
+                  "type": "integer"
+                },
+                "rule": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "integer"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "from",
+                "id",
+                "reason",
+                "revision",
+                "rule",
+                "status",
+                "title",
+                "to"
+              ]
+            }
+          },
+          "coverage": {
+            "type": "object",
+            "properties": {
+              "complete": {
+                "type": "boolean"
+              },
+              "note": {
+                "type": "string"
+              },
+              "read": {
+                "type": "integer"
+              },
+              "unhydrated": {
+                "type": "integer"
+              },
+              "unread": {
+                "type": "integer"
+              },
+              "unrevisioned": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "complete",
+              "read",
+              "unhydrated",
+              "unread",
+              "unrevisioned"
+            ]
+          },
+          "differs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "generated_at": {
+            "type": "integer"
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "keep": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "members": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "keep",
+                "kind",
+                "members"
+              ]
+            }
+          },
+          "method": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "order": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "status": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "ids",
+                "status"
+              ]
+            }
+          },
+          "order_note": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "changes",
+          "coverage",
+          "differs",
+          "generated_at",
+          "groups",
+          "method",
+          "ok",
+          "order",
+          "order_note"
+        ]
+      },
+      "PolicyAction": {
+        "type": "string",
+        "enum": [
+          "allow",
+          "warn",
+          "deny"
+        ],
+        "description": "Policy gate verdict action."
+      },
+      "PolicySeverity": {
+        "type": "string",
+        "enum": [
+          "",
+          "soft",
+          "hard"
+        ],
+        "description": "Policy rule severity."
+      },
+      "Posture": {
+        "type": "string",
+        "enum": [
+          "devcouncil",
+          "host"
+        ],
+        "description": "How taskless policy decisions are resolved."
+      },
+      "PrepareParams": {
+        "type": "object",
+        "properties": {
+          "context_window": {
+            "type": "integer"
+          },
+          "harness_digest": {
+            "type": "string"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "role": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "tool_call_id": {
+                  "type": "string"
+                },
+                "tool_calls": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "arguments": {
+                        "type": "string"
+                      },
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": true,
+                    "required": [
+                      "name"
+                    ]
+                  }
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "role"
+              ]
+            }
+          },
+          "observed_prompt_tokens": {
+            "type": "integer"
+          },
+          "overhead": {
+            "type": "integer"
+          },
+          "reserved_output": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "system": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "description": {
+                  "type": "string"
+                },
+                "input_schema": {},
+                "name": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "name"
+              ]
+            }
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "context_window",
+          "messages",
+          "session_id"
+        ]
+      },
+      "PrepareResult": {
+        "type": "object",
+        "properties": {
+          "after_tokens": {
+            "type": "integer"
+          },
+          "before_tokens": {
+            "type": "integer"
+          },
+          "calibration_ratio": {
+            "type": "number"
+          },
+          "calibration_samples": {
+            "type": "integer"
+          },
+          "insufficient": {
+            "type": "boolean"
+          },
+          "prefix_moved": {
+            "type": "boolean"
+          },
+          "prefix_note": {
+            "type": "string"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "from_bytes": {
+                  "type": "integer"
+                },
+                "occurrence": {
+                  "type": "integer"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "to_bytes": {
+                  "type": "integer"
+                },
+                "tool_call_id": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "from_bytes",
+                "text",
+                "to_bytes",
+                "tool_call_id"
+              ]
+            }
+          },
+          "target_tokens": {
+            "type": "integer"
+          },
+          "threshold_tokens": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "after_tokens",
+          "before_tokens",
+          "calibration_ratio",
+          "calibration_samples",
+          "insufficient",
+          "steps",
+          "target_tokens",
+          "threshold_tokens"
+        ]
+      },
+      "PrepareStep": {
+        "type": "object",
+        "required": [
+          "tool_call_id",
+          "text",
+          "from_bytes",
+          "to_bytes"
+        ],
+        "properties": {
+          "tool_call_id": {
+            "type": "string"
+          },
+          "occurrence": {
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          },
+          "from_bytes": {
+            "type": "integer"
+          },
+          "to_bytes": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ProbeParams": {
+        "type": "object",
+        "required": [
+          "model"
+        ],
+        "properties": {
+          "base_url": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "declared_context_window": {
+            "type": "integer"
+          },
+          "max_output_tokens": {
+            "type": "integer"
+          },
+          "trust_declared": {
+            "type": "boolean"
+          },
+          "assume_model_served": {
+            "type": "boolean"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ProbeResult": {
+        "type": "object",
+        "required": [
+          "model",
+          "context_window",
+          "source",
+          "discovered",
+          "describe",
+          "max_output_tokens",
+          "capabilities_known",
+          "supports_tools",
+          "supports_vision",
+          "supports_reasoning",
+          "embedding"
+        ],
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "context_window": {
+            "type": "integer"
+          },
+          "source": {
+            "type": "string"
+          },
+          "discovered": {
+            "type": "boolean"
+          },
+          "describe": {
+            "type": "string"
+          },
+          "max_output_tokens": {
+            "type": "integer"
+          },
+          "capabilities_known": {
+            "type": "boolean"
+          },
+          "supports_tools": {
+            "type": "boolean"
+          },
+          "supports_vision": {
+            "type": "boolean"
+          },
+          "supports_reasoning": {
+            "type": "boolean"
+          },
+          "embedding": {
+            "type": "boolean"
+          },
+          "served": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "RawDecision": {
+        "type": "object",
+        "required": [
+          "action",
+          "rule",
+          "severity",
+          "reason",
+          "target",
+          "task_id"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PolicyAction"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/PolicySeverity"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "demoted": {
+            "type": "string"
+          },
+          "grant_id": {
+            "type": "string"
+          },
+          "granted_by": {
+            "type": "string"
+          },
+          "widened": {
+            "type": "string"
+          },
+          "degraded": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "RecoveredCall": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "arguments": {}
+        },
+        "additionalProperties": true
+      },
+      "RefineParams": {
+        "type": "object",
+        "properties": {
+          "expected_revision": {
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "repo_root": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "expected_revision",
+          "id",
+          "repo_root",
+          "request_id"
+        ]
+      },
+      "RefineResult": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "item": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "proposal": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "grounding": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "sequence": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Request": {
+        "type": "object",
+        "description": "NDJSON request envelope sent from host to harness.",
+        "required": [
+          "id",
+          "op"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Correlation id echoed in the response."
+          },
+          "op": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Operation name."
+          },
+          "params": {
+            "description": "Operation-specific JSON parameters object."
+          }
+        },
+        "additionalProperties": true
+      },
+      "Response": {
+        "type": "object",
+        "description": "NDJSON terminal response envelope sent from harness to host.",
+        "required": [
+          "id",
+          "ok"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Correlation id from the request."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "True on success, false on structured error."
+          },
+          "result": {
+            "description": "Operation-specific JSON result when ok is true."
+          },
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Error"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "ScanModel": {
+        "type": "object",
+        "required": [
+          "id",
+          "capabilities_known"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "context_window": {
+            "type": "integer"
+          },
+          "context_window_source": {
+            "type": "string"
+          },
+          "implausible_window": {
+            "type": "integer"
+          },
+          "capabilities_known": {
+            "type": "boolean"
+          },
+          "supports_tools": {
+            "type": "boolean"
+          },
+          "supports_reasoning": {
+            "type": "boolean"
+          },
+          "supports_vision": {
+            "type": "boolean"
+          },
+          "supports_completion": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ScanParams": {
+        "type": "object",
+        "properties": {
+          "timeout_ms": {
+            "type": "integer"
+          },
+          "capabilities": {
+            "type": "boolean"
+          },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "ScanResult": {
+        "type": "object",
+        "required": [
+          "servers",
+          "scanned",
+          "capabilities"
+        ],
+        "properties": {
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScanServer"
+            }
+          },
+          "scanned": {
+            "type": "integer"
+          },
+          "capabilities": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ScanServer": {
+        "type": "object",
+        "required": [
+          "base_url",
+          "runtime",
+          "models"
+        ],
+        "properties": {
+          "base_url": {
+            "type": "string"
+          },
+          "runtime": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScanModel"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "ScanView": {
+        "type": "object",
+        "properties": {
+          "attached_count": {
+            "type": "integer"
+          },
+          "board_complete": {
+            "type": "boolean"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "coverage": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "category": {
+                  "type": "string"
+                },
+                "detail": {
+                  "type": "string"
+                },
+                "hidden": {
+                  "type": "integer"
+                },
+                "status": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "category",
+                "status"
+              ]
+            }
+          },
+          "error": {
+            "type": "string"
+          },
+          "finished_at": {
+            "type": "integer"
+          },
+          "index_generation": {
+            "type": "integer"
+          },
+          "joined": {
+            "type": "boolean"
+          },
+          "max_proposals": {
+            "type": "integer"
+          },
+          "new_count": {
+            "type": "integer"
+          },
+          "over_cap": {
+            "type": "integer"
+          },
+          "proposals": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "attached_item_id": {
+                  "type": "string"
+                },
+                "attached_item_title": {
+                  "type": "string"
+                },
+                "category": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "fingerprint": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "labels": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "priority": {
+                  "type": "integer"
+                },
+                "signals": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "result": {
+                        "type": "string"
+                      },
+                      "source": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": true,
+                    "required": [
+                      "result",
+                      "source"
+                    ]
+                  }
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "category",
+                "description",
+                "fingerprint",
+                "kind",
+                "labels",
+                "priority",
+                "status",
+                "title"
+              ]
+            }
+          },
+          "repo_root": {
+            "type": "string"
+          },
+          "scan_id": {
+            "type": "string"
+          },
+          "since": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "attached_count",
+          "board_complete",
+          "complete",
+          "coverage",
+          "max_proposals",
+          "new_count",
+          "over_cap",
+          "proposals",
+          "repo_root",
+          "scan_id",
+          "started_at",
+          "state"
+        ]
+      },
+      "ServeJob": {
+        "type": "object",
+        "properties": {
+          "activated": {
+            "type": "boolean"
+          },
+          "continue": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "idle_deadline": {
+                "type": "integer"
+              },
+              "max_turns": {
+                "type": "integer"
+              },
+              "request_id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              },
+              "turn": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "max_turns",
+              "state",
+              "turn"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "owner_id": {
+            "type": "string"
+          },
+          "phase": {
+            "$ref": "#/components/schemas/ServeJobPhase"
+          },
+          "process_id": {
+            "type": "integer"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "activated",
+          "id",
+          "owner_id",
+          "phase",
+          "process_id",
+          "session_id"
+        ]
+      },
+      "ServeJobPhase": {
+        "type": "string",
+        "enum": [
+          "preparing",
+          "awaiting_activation",
+          "running",
+          "completed",
+          "failed",
+          "cancelled",
+          "stopped",
+          "unresolved"
+        ],
+        "description": "Lifecycle phase of a managed job reported by serve.status."
+      },
+      "ServeStatusResult": {
+        "type": "object",
+        "properties": {
+          "controller": {
+            "type": "boolean"
+          },
+          "idle_exit_ms": {
+            "type": "integer"
+          },
+          "jobs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "activated": {
+                  "type": "boolean"
+                },
+                "continue": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "idle_deadline": {
+                      "type": "integer"
+                    },
+                    "max_turns": {
+                      "type": "integer"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string"
+                    },
+                    "turn": {
+                      "type": "integer"
+                    }
+                  },
+                  "additionalProperties": true,
+                  "required": [
+                    "max_turns",
+                    "state",
+                    "turn"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "owner_id": {
+                  "type": "string"
+                },
+                "phase": {
+                  "type": "string"
+                },
+                "process_id": {
+                  "type": "integer"
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "session_id": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "activated",
+                "id",
+                "owner_id",
+                "phase",
+                "process_id",
+                "session_id"
+              ]
+            }
+          },
+          "owner_id": {
+            "type": "string"
+          },
+          "process_id": {
+            "type": "integer"
+          },
+          "protocol": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "controller",
+          "idle_exit_ms",
+          "jobs",
+          "owner_id",
+          "process_id",
+          "protocol"
+        ]
+      },
+      "ServeStopAllParams": {
+        "type": "object",
+        "properties": {
+          "wait_ms": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      },
+      "ServeStopAllResult": {
+        "type": "object",
+        "properties": {
+          "pending": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "stopped": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "pending",
+          "stopped"
+        ]
+      },
+      "ServeTakeoverResult": {
+        "type": "object",
+        "properties": {
+          "controller": {
+            "type": "boolean"
+          },
+          "took_over": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "controller",
+          "took_over"
+        ]
+      },
+      "SettleParams": {
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WireTool"
+            }
+          },
+          "server_parsed_calls": {
+            "type": "boolean"
+          },
+          "assume_prefill": {
+            "type": "boolean"
+          },
+          "reasoning_out_of_band": {
+            "type": "boolean"
+          },
+          "output_tokens": {
+            "type": "integer"
+          },
+          "max_tokens_applied": {
+            "type": "integer"
+          },
+          "finish_reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "SettleResult": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "reasoning": {
+            "type": "string"
+          },
+          "prefill_disproved": {
+            "type": "boolean"
+          },
+          "calls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecoveredCall"
+            }
+          },
+          "format": {
+            "type": "string"
+          },
+          "reclassified": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "truncated_mid_call": {
+            "type": "boolean"
+          },
+          "retry_message": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "SuggestParams": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer"
+          },
+          "max_priority": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "SuggestResult": {
+        "type": "object",
+        "properties": {
+          "blocked": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "blocked_by": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "blocked_by",
+                "id",
+                "title"
+              ]
+            }
+          },
+          "board": {
+            "type": "object",
+            "properties": {
+              "complete": {
+                "type": "boolean"
+              },
+              "scanned": {
+                "type": "integer"
+              },
+              "unhydrated": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "complete",
+              "scanned",
+              "unhydrated"
+            ]
+          },
+          "candidates": {
+            "type": "integer"
+          },
+          "excluded": {
+            "type": "object",
+            "properties": {
+              "blocked": {
+                "type": "integer"
+              },
+              "duplicate": {
+                "type": "integer"
+              },
+              "filtered": {
+                "type": "integer"
+              },
+              "in_progress": {
+                "type": "integer"
+              },
+              "review": {
+                "type": "integer"
+              },
+              "unread": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "blocked",
+              "duplicate",
+              "filtered",
+              "in_progress",
+              "review",
+              "unread"
+            ]
+          },
+          "generated_at": {
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "priority": {
+                  "type": "integer"
+                },
+                "rank": {
+                  "type": "integer"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "score": {
+                  "type": "integer"
+                },
+                "signals": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "detail": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "points": {
+                        "type": "integer"
+                      }
+                    },
+                    "additionalProperties": true,
+                    "required": [
+                      "detail",
+                      "name",
+                      "points"
+                    ]
+                  }
+                },
+                "status": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true,
+              "required": [
+                "id",
+                "priority",
+                "rank",
+                "reason",
+                "score",
+                "signals",
+                "status",
+                "title"
+              ]
+            }
+          },
+          "verification": {
+            "type": "object",
+            "properties": {
+              "checked": {
+                "type": "integer"
+              },
+              "failed": {
+                "type": "integer"
+              },
+              "unchecked": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "checked",
+              "failed",
+              "unchecked"
+            ]
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "blocked",
+          "board",
+          "candidates",
+          "excluded",
+          "generated_at",
+          "ok",
+          "suggestions",
+          "verification"
+        ]
+      },
+      "TaskStatus": {
+        "type": "string",
+        "enum": [
+          "backlog",
+          "ready",
+          "in_progress",
+          "review",
+          "done"
+        ],
+        "description": "Canonical workbench task status vocabulary."
+      },
+      "VerifyGetParams": {
+        "type": "object",
+        "properties": {
+          "item_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "item_id"
+        ]
+      },
+      "VerifyResult": {
+        "type": "object",
+        "properties": {
+          "record": {
+            "type": "object",
+            "properties": {
+              "base": {
+                "type": "string"
+              },
+              "changes": {
+                "type": "object",
+                "properties": {
+                  "capped": {
+                    "type": "boolean"
+                  },
+                  "paths": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "total": {
+                    "type": "integer"
+                  },
+                  "untracked": {
+                    "type": "integer"
+                  }
+                },
+                "additionalProperties": true,
+                "required": [
+                  "capped",
+                  "paths",
+                  "total",
+                  "untracked"
+                ]
+              },
+              "criteria": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "findings": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "index": {
+                      "type": "integer"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true,
+                  "required": [
+                    "findings",
+                    "index",
+                    "status",
+                    "text"
+                  ]
+                }
+              },
+              "critic_read_only": {
+                "type": "boolean"
+              },
+              "critic_summary": {
+                "type": "string"
+              },
+              "degraded": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "finished_at": {
+                "type": "string"
+              },
+              "head": {
+                "type": "string"
+              },
+              "item_id": {
+                "type": "string"
+              },
+              "outcome": {
+                "type": "string"
+              },
+              "request_id": {
+                "type": "string"
+              },
+              "rigor": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "degraded": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "examined": {
+                    "type": "integer"
+                  },
+                  "findings": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "omitted": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "omitted_total": {
+                    "type": "integer"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "verdict": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": true,
+                "required": [
+                  "degraded",
+                  "examined",
+                  "findings",
+                  "omitted",
+                  "omitted_total",
+                  "source",
+                  "verdict"
+                ]
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "started_at": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              },
+              "tests": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "candidates": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "generation": {
+                    "type": "integer"
+                  },
+                  "index_fresh": {
+                    "type": "boolean"
+                  },
+                  "queried": {
+                    "type": "boolean"
+                  },
+                  "total": {
+                    "type": "integer"
+                  },
+                  "truncated": {
+                    "type": "boolean"
+                  },
+                  "walk_incomplete": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": true,
+                "required": [
+                  "candidates",
+                  "generation",
+                  "index_fresh",
+                  "queried",
+                  "total",
+                  "truncated",
+                  "walk_incomplete"
+                ]
+              },
+              "worktree": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "base",
+              "changes",
+              "criteria",
+              "critic_read_only",
+              "critic_summary",
+              "degraded",
+              "finished_at",
+              "head",
+              "item_id",
+              "outcome",
+              "request_id",
+              "rigor",
+              "run_id",
+              "started_at",
+              "state",
+              "tests",
+              "worktree"
+            ]
+          },
+          "replayed": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "record",
+          "replayed"
+        ]
+      },
+      "VerifyTaskParams": {
+        "type": "object",
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "head": {
+            "type": "string"
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "worktree": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "base",
+          "head",
+          "item_id",
+          "request_id",
+          "worktree"
+        ]
+      },
+      "VersionCapabilities": {
+        "type": "object",
+        "description": "Machine-readable capabilities emitted by `manvi version --json`.",
+        "required": [
+          "name",
+          "go",
+          "platform"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "version_from": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "tree_state": {
+            "type": "string"
+          },
+          "committed": {
+            "type": "string"
+          },
+          "module": {
+            "type": "string"
+          },
+          "go": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "accepts_credential_fd": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-tristate": true
+          },
+          "withholds_provider_credentials": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "x-tristate": true
+          },
+          "withheld_provider_env": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "x-tristate": true
+          },
+          "serve_protocol": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-tristate": true
+          },
+          "serve_socket": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "x-tristate": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "WireMessage": {
+        "type": "object",
+        "required": [
+          "role"
+        ],
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/WireMessageRole"
+          },
+          "text": {
+            "type": "string"
+          },
+          "tool_call_id": {
+            "type": "string"
+          },
+          "tool_calls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WireToolCall"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "WireMessageRole": {
+        "type": "string",
+        "enum": [
+          "user",
+          "assistant",
+          "tool"
+        ],
+        "description": "Conversation role in chat.prepare."
+      },
+      "WireTool": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "input_schema": {}
+        },
+        "additionalProperties": true
+      },
+      "WireToolCall": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "arguments": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "WorkGetParams": {
+        "type": "object",
+        "description": "Lookup parameters for a workbench record read (max 256 KiB).",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "WorkItemResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "item"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "item": {
+            "$ref": "#/components/schemas/WorkRecord"
+          }
+        },
+        "additionalProperties": true
+      },
+      "WorkListParams": {
+        "type": "object",
+        "description": "Pagination and filter parameters for a workbench listing method (max 256 KiB).",
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "workspace_id": {
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/TaskStatus"
+          }
+        },
+        "additionalProperties": true
+      },
+      "WorkListResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "items",
+          "total",
+          "shown",
+          "has_more",
+          "next_cursor"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "shown": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "WorkMaintenanceResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "item"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "item": {
+            "$ref": "#/components/schemas/WorkRecord"
+          }
+        },
+        "additionalProperties": true
+      },
+      "WorkMutationParams": {
+        "type": "object",
+        "description": "Transactional mutation parameters for a workbench write method (max 256 KiB).",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      },
+      "WorkMutationResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "item",
+          "sequence"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "item": {
+            "$ref": "#/components/schemas/WorkRecord"
+          },
+          "sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "automatic_enhancement_queued": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "WorkRecord": {
+        "type": "object",
+        "required": [
+          "id",
+          "revision"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "errors": {
+      "E_BAD_REQUEST": {
+        "code": -32001,
+        "message": "Malformed line, unknown op, or params that do not decode.",
+        "data": {
+          "wire_code": "E_BAD_REQUEST",
+          "go_name": "ErrBadRequest",
+          "rust_name": "ERR_BAD_REQUEST",
+          "retryable": false
+        }
+      },
+      "E_BAD_ROOT": {
+        "code": -32009,
+        "message": "Repository root is missing, relative, symlinked, or not a git work tree.",
+        "data": {
+          "wire_code": "E_BAD_ROOT",
+          "go_name": "ErrBadRoot",
+          "rust_name": "ERR_BAD_ROOT",
+          "retryable": false
+        }
+      },
+      "E_BUSY": {
+        "code": -32007,
+        "message": "Operation lane queue is full.",
+        "data": {
+          "wire_code": "E_BUSY",
+          "go_name": "ErrBusy",
+          "rust_name": "ERR_BUSY",
+          "retryable": true
+        }
+      },
+      "E_CONTINUE_LIMIT": {
+        "code": -32017,
+        "message": "Run reached its continuation turn or output limit.",
+        "data": {
+          "wire_code": "E_CONTINUE_LIMIT",
+          "go_name": "ErrContinueLimit",
+          "rust_name": "ERR_CONTINUE_LIMIT",
+          "retryable": false
+        }
+      },
+      "E_CONTINUE_PENDING": {
+        "code": -32020,
+        "message": "Delivery outcome wait timed out; retry with the same request_id.",
+        "data": {
+          "wire_code": "E_CONTINUE_PENDING",
+          "go_name": "ErrContinuePending",
+          "rust_name": "ERR_CONTINUE_PENDING",
+          "retryable": true
+        }
+      },
+      "E_CONTINUE_RATE": {
+        "code": -32018,
+        "message": "Follow-up requests arrived faster than the minimum interval.",
+        "data": {
+          "wire_code": "E_CONTINUE_RATE",
+          "go_name": "ErrContinueRate",
+          "rust_name": "ERR_CONTINUE_RATE",
+          "retryable": true
+        }
+      },
+      "E_CONTINUE_UNRESOLVED": {
+        "code": -32019,
+        "message": "Delivery outcome of an earlier follow-up was ambiguous.",
+        "data": {
+          "wire_code": "E_CONTINUE_UNRESOLVED",
+          "go_name": "ErrContinueUnresolved",
+          "rust_name": "ERR_CONTINUE_UNRESOLVED",
+          "retryable": false
+        }
+      },
+      "E_CONTINUE_UNSUPPORTED": {
+        "code": -32015,
+        "message": "Provider or run preparation does not support follow-up turns.",
+        "data": {
+          "wire_code": "E_CONTINUE_UNSUPPORTED",
+          "go_name": "ErrContinueUnsupported",
+          "rust_name": "ERR_CONTINUE_UNSUPPORTED",
+          "retryable": false
+        }
+      },
+      "E_CONTROLLER_BUSY": {
+        "code": -32008,
+        "message": "Socket server already has a controlling client.",
+        "data": {
+          "wire_code": "E_CONTROLLER_BUSY",
+          "go_name": "ErrControllerBusy",
+          "rust_name": "ERR_CONTROLLER_BUSY",
+          "retryable": true
+        }
+      },
+      "E_DEPENDENCY": {
+        "code": -32006,
+        "message": "Configured local service unavailable or incompatible.",
+        "data": {
+          "wire_code": "E_DEPENDENCY",
+          "go_name": "ErrDependency",
+          "rust_name": "ERR_DEPENDENCY",
+          "retryable": true
+        }
+      },
+      "E_HARNESS_BUSY": {
+        "code": -32014,
+        "message": "Checkout is held by another managed run with a harness.",
+        "data": {
+          "wire_code": "E_HARNESS_BUSY",
+          "go_name": "ErrHarnessBusy",
+          "rust_name": "ERR_HARNESS_BUSY",
+          "retryable": true
+        }
+      },
+      "E_HARNESS_MATERIALISE": {
+        "code": -32013,
+        "message": "Harness block could not be safely materialised into the checkout.",
+        "data": {
+          "wire_code": "E_HARNESS_MATERIALISE",
+          "go_name": "ErrHarnessMaterialise",
+          "rust_name": "ERR_HARNESS_MATERIALISE",
+          "retryable": false
+        }
+      },
+      "E_HARNESS_NOT_FOUND": {
+        "code": -32012,
+        "message": "Named or repository harness spec was not found.",
+        "data": {
+          "wire_code": "E_HARNESS_NOT_FOUND",
+          "go_name": "ErrHarnessNotFound",
+          "rust_name": "ERR_HARNESS_NOT_FOUND",
+          "retryable": false
+        }
+      },
+      "E_HARNESS_REFUSED": {
+        "code": -32011,
+        "message": "Harness spec failed validation or carried a disallowed field.",
+        "data": {
+          "wire_code": "E_HARNESS_REFUSED",
+          "go_name": "ErrHarnessRefused",
+          "rust_name": "ERR_HARNESS_REFUSED",
+          "retryable": false
+        }
+      },
+      "E_INTERNAL": {
+        "code": -32005,
+        "message": "Internal defect or recovered panic in the harness.",
+        "data": {
+          "wire_code": "E_INTERNAL",
+          "go_name": "ErrInternal",
+          "rust_name": "ERR_INTERNAL",
+          "retryable": false
+        }
+      },
+      "E_NOT_SERVED": {
+        "code": -32003,
+        "message": "The server answered and does not serve the requested model.",
+        "data": {
+          "wire_code": "E_NOT_SERVED",
+          "go_name": "ErrNotServed",
+          "rust_name": "ERR_NOT_SERVED",
+          "retryable": false
+        }
+      },
+      "E_PROVIDER_AUTH": {
+        "code": -32010,
+        "message": "Model provider rejected the credential.",
+        "data": {
+          "wire_code": "E_PROVIDER_AUTH",
+          "go_name": "ErrProviderAuth",
+          "rust_name": "ERR_PROVIDER_AUTH",
+          "retryable": false
+        }
+      },
+      "E_RUN_ENDED": {
+        "code": -32021,
+        "message": "Managed run has ended, been stopped, or is not owned by this host.",
+        "data": {
+          "wire_code": "E_RUN_ENDED",
+          "go_name": "ErrRunEnded",
+          "rust_name": "ERR_RUN_ENDED",
+          "retryable": false
+        }
+      },
+      "E_TOO_LARGE": {
+        "code": -32004,
+        "message": "Request line exceeded the wire cap.",
+        "data": {
+          "wire_code": "E_TOO_LARGE",
+          "go_name": "ErrTooLarge",
+          "rust_name": "ERR_TOO_LARGE",
+          "retryable": false
+        }
+      },
+      "E_TURN_IN_FLIGHT": {
+        "code": -32016,
+        "message": "A turn is currently in flight and queue_if_busy was not set.",
+        "data": {
+          "wire_code": "E_TURN_IN_FLIGHT",
+          "go_name": "ErrTurnInFlight",
+          "rust_name": "ERR_TURN_IN_FLIGHT",
+          "retryable": true
+        }
+      },
+      "E_UNREACHABLE": {
+        "code": -32002,
+        "message": "A configured model server could not be reached.",
+        "data": {
+          "wire_code": "E_UNREACHABLE",
+          "go_name": "ErrUnreachable",
+          "rust_name": "ERR_UNREACHABLE",
+          "retryable": true
+        }
+      }
+    }
+  }
+}

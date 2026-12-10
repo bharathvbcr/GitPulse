@@ -1,5 +1,5 @@
 {
-  "$comment": "Generated from the Go types in manvi/serve by TestServeContractMatchesGoTypes; regenerate with MANVI_UPDATE_CONTRACT=1. Hosts mirror it and fail when they send a field or name an op this file does not declare. Additive-only within a protocol version.",
+  "$comment": "Generated deterministically from contracts/serve.openrpc.json by cmd/servegen. Do not edit by hand; edit contracts/serve.openrpc.json instead.",
   "protocol": 1,
   "ops": {
     "always": [
@@ -175,6 +175,32 @@
         }
       }
     },
+    "AutomaticStatus": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "active_task_id": {
+          "type": "string",
+          "required": false
+        },
+        "last_error": {
+          "type": "string",
+          "required": false
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "processed": {
+          "type": "integer",
+          "required": false
+        },
+        "running": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
     "CommandCheckParams": {
       "type": "object",
       "required": false,
@@ -318,6 +344,24 @@
         }
       }
     },
+    "DevmapQueryResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "items": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "any",
+            "required": false
+          }
+        },
+        "kind": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
     "DevmapStatusParams": {
       "type": "object",
       "required": false,
@@ -325,6 +369,116 @@
         "root": {
           "type": "string",
           "required": true
+        }
+      }
+    },
+    "DevmapStatusResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "available": {
+          "type": "boolean",
+          "required": false
+        },
+        "files": {
+          "type": "integer",
+          "required": false
+        },
+        "indexed": {
+          "type": "boolean",
+          "required": false
+        },
+        "symbols": {
+          "type": "integer",
+          "required": false
+        }
+      }
+    },
+    "EmptyObject": {
+      "type": "object",
+      "required": false
+    },
+    "EnhancementConfiguration": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "model_source": {
+          "type": "string",
+          "required": true
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "provider": {
+          "type": "string",
+          "required": true
+        },
+        "providers": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        }
+      }
+    },
+    "EnhancementGenerateParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "expected_revision": {
+          "type": "integer",
+          "required": true
+        },
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "request_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "EnhancementGenerateResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "item": {
+          "type": "object",
+          "required": false
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "sequence": {
+          "type": "integer",
+          "required": false
+        }
+      }
+    },
+    "Error": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "code": {
+          "type": "string",
+          "required": true
+        },
+        "message": {
+          "type": "string",
+          "required": true
+        },
+        "retryable": {
+          "type": "boolean",
+          "required": false
         }
       }
     },
@@ -386,6 +540,16 @@
               "required": false
             }
           }
+        }
+      }
+    },
+    "ForgetParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "session_id": {
+          "type": "string",
+          "required": true
         }
       }
     },
@@ -584,6 +748,7 @@
         "managed_providers": {
           "type": "array",
           "required": false,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -592,6 +757,7 @@
         "op_limits": {
           "type": "map",
           "required": false,
+          "nullable": true,
           "items": {
             "type": "object",
             "required": false,
@@ -626,6 +792,7 @@
         "withheld_provider_env": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -633,7 +800,8 @@
         },
         "withholds_provider_credentials": {
           "type": "boolean",
-          "required": true
+          "required": true,
+          "nullable": true
         }
       }
     },
@@ -670,6 +838,24 @@
           "required": true
         },
         "worktree": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "ManagedActivateParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "owner_id": {
+          "type": "string",
+          "required": false
+        },
+        "session_id": {
           "type": "string",
           "required": false
         }
@@ -720,6 +906,38 @@
         },
         "turn": {
           "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "ManagedFollowParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "message": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "ManagedFollowResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "armed": {
+          "type": "boolean",
+          "required": false
+        },
+        "id": {
+          "type": "string",
+          "required": false
+        },
+        "ok": {
+          "type": "boolean",
           "required": true
         }
       }
@@ -872,6 +1090,36 @@
         },
         "state": {
           "type": "string",
+          "required": true
+        }
+      }
+    },
+    "ManagedStopParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "ManagedWakeParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "OKResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "ok": {
+          "type": "boolean",
           "required": true
         }
       }
@@ -1230,6 +1478,196 @@
         }
       }
     },
+    "PrepareStep": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "from_bytes": {
+          "type": "integer",
+          "required": true
+        },
+        "occurrence": {
+          "type": "integer",
+          "required": false
+        },
+        "text": {
+          "type": "string",
+          "required": true
+        },
+        "to_bytes": {
+          "type": "integer",
+          "required": true
+        },
+        "tool_call_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "ProbeParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "assume_model_served": {
+          "type": "boolean",
+          "required": false
+        },
+        "base_url": {
+          "type": "string",
+          "required": false
+        },
+        "declared_context_window": {
+          "type": "integer",
+          "required": false
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "required": false
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "required": false
+        },
+        "trust_declared": {
+          "type": "boolean",
+          "required": false
+        }
+      }
+    },
+    "ProbeResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "capabilities_known": {
+          "type": "boolean",
+          "required": true
+        },
+        "context_window": {
+          "type": "integer",
+          "required": true
+        },
+        "describe": {
+          "type": "string",
+          "required": true
+        },
+        "discovered": {
+          "type": "boolean",
+          "required": true
+        },
+        "embedding": {
+          "type": "boolean",
+          "required": true
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "required": true
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "served": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "source": {
+          "type": "string",
+          "required": true
+        },
+        "supports_reasoning": {
+          "type": "boolean",
+          "required": true
+        },
+        "supports_tools": {
+          "type": "boolean",
+          "required": true
+        },
+        "supports_vision": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    "RawDecision": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "action": {
+          "type": "string",
+          "required": true
+        },
+        "degraded": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "demoted": {
+          "type": "string",
+          "required": false
+        },
+        "grant_id": {
+          "type": "string",
+          "required": false
+        },
+        "granted_by": {
+          "type": "string",
+          "required": false
+        },
+        "reason": {
+          "type": "string",
+          "required": true
+        },
+        "rule": {
+          "type": "string",
+          "required": true
+        },
+        "severity": {
+          "type": "string",
+          "required": true
+        },
+        "target": {
+          "type": "string",
+          "required": true
+        },
+        "task_id": {
+          "type": "string",
+          "required": true
+        },
+        "widened": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "RecoveredCall": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "arguments": {
+          "type": "any",
+          "required": false
+        },
+        "id": {
+          "type": "string",
+          "required": false
+        },
+        "name": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
     "RefineParams": {
       "type": "object",
       "required": false,
@@ -1249,6 +1687,297 @@
         "request_id": {
           "type": "string",
           "required": true
+        }
+      }
+    },
+    "RefineResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "grounding": {
+          "type": "object",
+          "required": false
+        },
+        "item": {
+          "type": "object",
+          "required": false
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "proposal": {
+          "type": "object",
+          "required": false
+        },
+        "sequence": {
+          "type": "integer",
+          "required": false
+        }
+      }
+    },
+    "Request": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "op": {
+          "type": "string",
+          "required": true
+        },
+        "params": {
+          "type": "any",
+          "required": false
+        }
+      }
+    },
+    "Response": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "error": {
+          "type": "object",
+          "required": false,
+          "nullable": true,
+          "fields": {
+            "code": {
+              "type": "string",
+              "required": true
+            },
+            "message": {
+              "type": "string",
+              "required": true
+            },
+            "retryable": {
+              "type": "boolean",
+              "required": false
+            }
+          }
+        },
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "result": {
+          "type": "any",
+          "required": false
+        }
+      }
+    },
+    "ScanModel": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "capabilities_known": {
+          "type": "boolean",
+          "required": true
+        },
+        "context_window": {
+          "type": "integer",
+          "required": false
+        },
+        "context_window_source": {
+          "type": "string",
+          "required": false
+        },
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "implausible_window": {
+          "type": "integer",
+          "required": false
+        },
+        "supports_completion": {
+          "type": "boolean",
+          "required": false
+        },
+        "supports_reasoning": {
+          "type": "boolean",
+          "required": false
+        },
+        "supports_tools": {
+          "type": "boolean",
+          "required": false
+        },
+        "supports_vision": {
+          "type": "boolean",
+          "required": false
+        }
+      }
+    },
+    "ScanParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "capabilities": {
+          "type": "boolean",
+          "required": false
+        },
+        "endpoints": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "required": false
+        }
+      }
+    },
+    "ScanResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "capabilities": {
+          "type": "boolean",
+          "required": true
+        },
+        "scanned": {
+          "type": "integer",
+          "required": true
+        },
+        "servers": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "base_url": {
+                "type": "string",
+                "required": true
+              },
+              "models": {
+                "type": "array",
+                "required": true,
+                "items": {
+                  "type": "object",
+                  "required": false,
+                  "fields": {
+                    "capabilities_known": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "context_window": {
+                      "type": "integer",
+                      "required": false
+                    },
+                    "context_window_source": {
+                      "type": "string",
+                      "required": false
+                    },
+                    "id": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "implausible_window": {
+                      "type": "integer",
+                      "required": false
+                    },
+                    "supports_completion": {
+                      "type": "boolean",
+                      "required": false
+                    },
+                    "supports_reasoning": {
+                      "type": "boolean",
+                      "required": false
+                    },
+                    "supports_tools": {
+                      "type": "boolean",
+                      "required": false
+                    },
+                    "supports_vision": {
+                      "type": "boolean",
+                      "required": false
+                    }
+                  }
+                }
+              },
+              "runtime": {
+                "type": "string",
+                "required": true
+              },
+              "version": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "ScanServer": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "base_url": {
+          "type": "string",
+          "required": true
+        },
+        "models": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "capabilities_known": {
+                "type": "boolean",
+                "required": true
+              },
+              "context_window": {
+                "type": "integer",
+                "required": false
+              },
+              "context_window_source": {
+                "type": "string",
+                "required": false
+              },
+              "id": {
+                "type": "string",
+                "required": true
+              },
+              "implausible_window": {
+                "type": "integer",
+                "required": false
+              },
+              "supports_completion": {
+                "type": "boolean",
+                "required": false
+              },
+              "supports_reasoning": {
+                "type": "boolean",
+                "required": false
+              },
+              "supports_tools": {
+                "type": "boolean",
+                "required": false
+              },
+              "supports_vision": {
+                "type": "boolean",
+                "required": false
+              }
+            }
+          }
+        },
+        "runtime": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "string",
+          "required": false
         }
       }
     },
@@ -1611,6 +2340,122 @@
         "took_over": {
           "type": "boolean",
           "required": true
+        }
+      }
+    },
+    "SettleParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "assume_prefill": {
+          "type": "boolean",
+          "required": false
+        },
+        "content": {
+          "type": "string",
+          "required": true
+        },
+        "finish_reason": {
+          "type": "string",
+          "required": false
+        },
+        "max_tokens_applied": {
+          "type": "integer",
+          "required": false
+        },
+        "output_tokens": {
+          "type": "integer",
+          "required": false
+        },
+        "reasoning_out_of_band": {
+          "type": "boolean",
+          "required": false
+        },
+        "server_parsed_calls": {
+          "type": "boolean",
+          "required": false
+        },
+        "tools": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "description": {
+                "type": "string",
+                "required": false
+              },
+              "input_schema": {
+                "type": "any",
+                "required": false
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "SettleResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "calls": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "arguments": {
+                "type": "any",
+                "required": false
+              },
+              "id": {
+                "type": "string",
+                "required": false
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              }
+            }
+          }
+        },
+        "format": {
+          "type": "string",
+          "required": false
+        },
+        "prefill_disproved": {
+          "type": "boolean",
+          "required": false
+        },
+        "reasoning": {
+          "type": "string",
+          "required": false
+        },
+        "reclassified": {
+          "type": "boolean",
+          "required": false
+        },
+        "retry_message": {
+          "type": "string",
+          "required": false
+        },
+        "text": {
+          "type": "string",
+          "required": true
+        },
+        "truncated": {
+          "type": "boolean",
+          "required": false
+        },
+        "truncated_mid_call": {
+          "type": "boolean",
+          "required": false
         }
       }
     },
@@ -2061,6 +2906,349 @@
         },
         "worktree": {
           "type": "string",
+          "required": true
+        }
+      }
+    },
+    "VersionCapabilities": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "accepts_credential_fd": {
+          "type": "integer",
+          "required": false,
+          "nullable": true
+        },
+        "committed": {
+          "type": "string",
+          "required": false
+        },
+        "go": {
+          "type": "string",
+          "required": true
+        },
+        "module": {
+          "type": "string",
+          "required": false
+        },
+        "name": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true
+        },
+        "revision": {
+          "type": "string",
+          "required": false
+        },
+        "serve_protocol": {
+          "type": "integer",
+          "required": false,
+          "nullable": true
+        },
+        "serve_socket": {
+          "type": "boolean",
+          "required": false,
+          "nullable": true
+        },
+        "tree_state": {
+          "type": "string",
+          "required": false
+        },
+        "version": {
+          "type": "string",
+          "required": false
+        },
+        "version_from": {
+          "type": "string",
+          "required": false
+        },
+        "withheld_provider_env": {
+          "type": "array",
+          "required": false,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "withholds_provider_credentials": {
+          "type": "boolean",
+          "required": false,
+          "nullable": true
+        }
+      }
+    },
+    "WireMessage": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "role": {
+          "type": "string",
+          "required": true
+        },
+        "text": {
+          "type": "string",
+          "required": false
+        },
+        "tool_call_id": {
+          "type": "string",
+          "required": false
+        },
+        "tool_calls": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "arguments": {
+                "type": "string",
+                "required": false
+              },
+              "id": {
+                "type": "string",
+                "required": false
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "WireTool": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "description": {
+          "type": "string",
+          "required": false
+        },
+        "input_schema": {
+          "type": "any",
+          "required": false
+        },
+        "name": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "WireToolCall": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "arguments": {
+          "type": "string",
+          "required": false
+        },
+        "id": {
+          "type": "string",
+          "required": false
+        },
+        "name": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "WorkGetParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": false
+        },
+        "repository_id": {
+          "type": "string",
+          "required": false
+        },
+        "workspace_id": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "WorkItemResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "item": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "id": {
+              "type": "string",
+              "required": true
+            },
+            "revision": {
+              "type": "integer",
+              "required": true
+            }
+          }
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    "WorkListParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "cursor": {
+          "type": "string",
+          "required": false,
+          "nullable": true
+        },
+        "item_id": {
+          "type": "string",
+          "required": false
+        },
+        "limit": {
+          "type": "integer",
+          "required": false
+        },
+        "repository_id": {
+          "type": "string",
+          "required": false
+        },
+        "status": {
+          "type": "string",
+          "required": false
+        },
+        "workspace_id": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "WorkListResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "has_more": {
+          "type": "boolean",
+          "required": true
+        },
+        "items": {
+          "type": "array",
+          "required": true,
+          "items": {
+            "type": "object",
+            "required": false
+          }
+        },
+        "next_cursor": {
+          "type": "string",
+          "required": true,
+          "nullable": true
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "shown": {
+          "type": "integer",
+          "required": true
+        },
+        "total": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "WorkMaintenanceResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "item": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "id": {
+              "type": "string",
+              "required": true
+            },
+            "revision": {
+              "type": "integer",
+              "required": true
+            }
+          }
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    "WorkMutationParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "expected_revision": {
+          "type": "integer",
+          "required": false
+        },
+        "id": {
+          "type": "string",
+          "required": false
+        },
+        "request_id": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "WorkMutationResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "automatic_enhancement_queued": {
+          "type": "boolean",
+          "required": false
+        },
+        "item": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "id": {
+              "type": "string",
+              "required": true
+            },
+            "revision": {
+              "type": "integer",
+              "required": true
+            }
+          }
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "sequence": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "WorkRecord": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "revision": {
+          "type": "integer",
           "required": true
         }
       }

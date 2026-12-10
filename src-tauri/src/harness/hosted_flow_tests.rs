@@ -555,8 +555,10 @@ fn a_server_cannot_be_ended_when_it_holds_runs_or_is_not_the_recorded_process() 
             .map(|id| hosted::ServeJob {
                 id: id.to_string(),
                 phase: "running".into(),
+                ..Default::default()
             })
             .collect(),
+        ..Default::default()
     };
     let recorded = |pid: u32| hosted::Record {
         version: 1,
@@ -619,6 +621,7 @@ fn a_live_process_that_is_not_the_one_recorded_is_not_signalled() {
         process_id: pid,
         controller: true,
         jobs: Vec::new(),
+        ..Default::default()
     };
     let error = hosted::end_idle_server(&paths, &record, &status).unwrap_err();
     assert!(error.contains("different process"), "{error}");

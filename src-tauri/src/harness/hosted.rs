@@ -68,7 +68,7 @@ const START_DEADLINE: Duration = Duration::from_secs(10);
 const CONNECT_POLL: Duration = Duration::from_millis(50);
 /// The most a record file is read from: it is a handful of short fields.
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
-/// How long a probe of `manvi serve --help` may take. `cmd_terminal_backend`
+/// How long a probe of `manvi version --json` may take. `cmd_terminal_backend`
 /// asks it on a first read, so the quit question and Settings wait at most this
 /// long; a probe that runs out is `Unknown` and asked again, never remembered.
 const PROBE_DEADLINE: Duration = Duration::from_secs(3);
@@ -165,10 +165,10 @@ pub(crate) enum Support {
     Unknown(String),
 }
 
-/// Asks `binary` whether it serves on a socket: its own usage text for
-/// `serve` names `--listen` when it does, and a Manvi that predates the mode
-/// refuses the flag and says so. Reading usage starts nothing and creates
-/// nothing, which is why this is the probe and not a trial `--listen`.
+/// Asks `binary` whether it serves on a socket via its structured capability
+/// output (`manvi version --json`), decoded through the generated SDK's
+/// `VersionCapabilities`. Reading version capabilities starts nothing and
+/// creates nothing, which is why this is the probe and not a trial `--listen`.
 ///
 /// The verdict is remembered per binary file (path, size, modification time),
 /// so Settings and the quit question do not run it again, and an upgrade is
@@ -186,7 +186,7 @@ pub(crate) fn probe_support(binary: &str) -> Support {
             return known.clone();
         }
     }
-    let verdict = ask_usage(binary);
+    let verdict = ask_version_capabilities(binary);
     // An unanswered question is asked again next time, not remembered.
     if let (Some(key), false) = (key, matches!(verdict, Support::Unknown(_))) {
         crate::supervisor::lock_or_recover(cache).insert(key, verdict.clone());
@@ -195,12 +195,12 @@ pub(crate) fn probe_support(binary: &str) -> Support {
 }
 
 #[cfg(unix)]
-fn ask_usage(binary: &str) -> Support {
-    let usage = match super::sidecar::serve_usage(binary, PROBE_DEADLINE) {
-        Ok(usage) => usage,
+fn ask_version_capabilities(binary: &str) -> Support {
+    let caps = match super::sidecar::version_capabilities(binary, PROBE_DEADLINE) {
+        Ok(caps) => caps,
         Err(why) => return Support::Unknown(why),
     };
-    if usage.contains("--listen") {
+    if caps.supports_socket_serve() {
         Support::Supported
     } else {
         Support::Unsupported(format!(
@@ -356,41 +356,31 @@ pub(crate) fn manvi_owner(owner: &str) -> Option<(u32, u128)> {
     (opaque && parts.next().is_none()).then_some((pid, stamp))
 }
 
-/// What the server says about itself and its jobs (`serve.status`).
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ServeStatus {
-    #[serde(default)]
-    pub protocol: i64,
-    pub owner_id: String,
-    #[serde(default)]
-    pub process_id: u32,
-    #[serde(default)]
-    pub controller: bool,
-    #[serde(default)]
-    pub jobs: Vec<ServeJob>,
-}
+/// What the server says about itself and its jobs (`serve.status`),
+/// generated from Manvi's OpenRPC IDL.
+pub(crate) type ServeStatus = super::protocol::ServeStatusResult;
+pub(crate) use super::protocol::ServeJob;
 
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ServeJob {
-    pub id: String,
-    #[serde(default)]
-    pub phase: String,
-}
-
-impl ServeStatus {
+pub(crate) trait ServeStatusExt {
     /// Whether the job list may be taken as the whole list. Manvi lists every
     /// live job and bounds the count only by its session ceiling
     /// ([`MAX_LISTED_JOBS`]); a listing at that length is treated as possibly
     /// incomplete because the ceiling is Manvi's to change, not as a cut Manvi
     /// is known to make.
-    pub(crate) fn jobs_complete(&self) -> bool {
-        self.jobs.len() < MAX_LISTED_JOBS
-    }
+    fn jobs_complete(&self) -> bool;
 
     /// Whether the checks that do not depend on who we are pass: the protocol
     /// this build speaks, and an owner that has the shape of a Manvi's whose
     /// process is the one answering.
-    pub(crate) fn verify_identity(&self) -> Result<(u32, u128), String> {
+    fn verify_identity(&self) -> Result<(u32, u128), String>;
+}
+
+impl ServeStatusExt for ServeStatus {
+    fn jobs_complete(&self) -> bool {
+        self.jobs.len() < MAX_LISTED_JOBS
+    }
+
+    fn verify_identity(&self) -> Result<(u32, u128), String> {
         if self.protocol != PROTOCOL_VERSION {
             return Err(format!(
                 "the hosted Manvi speaks protocol {} and this build speaks {PROTOCOL_VERSION}",
