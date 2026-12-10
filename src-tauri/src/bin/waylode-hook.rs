@@ -53,6 +53,14 @@ fn main() {
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }
+    // Cross-vendor PATH command shim (`guard-bin/<program>` or
+    // `waylode-hook command-gate --argv [--] <program> [args...]`) evaluates
+    // Signal Guard + Manvi command policy and `exec`s the real binary when
+    // permitted, so it runs before the hook deadline or signal handlers.
+    #[cfg(unix)]
+    if let Some(code) = hooks::guard_wrapper::maybe_run() {
+        std::process::exit(code);
+    }
     // The one deadline for the whole process starts here, before anything that
     // can block, so every later wait is cut to what the host's timeout leaves.
     hooks::start_deadline();

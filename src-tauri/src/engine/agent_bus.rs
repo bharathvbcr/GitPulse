@@ -4190,14 +4190,30 @@ fn peer_provably_dead(p: &PeerRecord) -> bool {
         })
 }
 
+/// Capability gating label for Waylode-launched non-hook-gated agent PTYs
+/// protected by the `guard-bin` PATH command shim.
+pub const GATING_LABEL_SHIM_GATED: &str = "shim_gated";
+
 /// Computes default runtime capabilities for a peer when none were explicitly published.
 pub fn default_capabilities_for_peer(peer: &PeerRecord) -> PeerCapabilities {
     let provider = canonical_provider(&peer.provider);
+    let waylode_pty = peer.terminal_session_id.is_some()
+        || matches!(
+            peer.surface.as_str(),
+            "terminal" | "hosted_terminal" | "managed"
+        );
+    let shim_gated =
+        cfg!(unix) && waylode_pty && matches!(provider.as_str(), "codex" | "agy" | "grok");
+
     if provider == "agy" {
         PeerCapabilities {
             supports_idle_wake: false,
-            ungated: true,
-            gating_label: Some(crate::workbench::agy_plugin::AGY_GATING_LABEL_UNGATED.to_string()),
+            ungated: !shim_gated,
+            gating_label: Some(if shim_gated {
+                GATING_LABEL_SHIM_GATED.to_string()
+            } else {
+                crate::workbench::agy_plugin::AGY_GATING_LABEL_UNGATED.to_string()
+            }),
             idle_wake_label: Some(
                 crate::workbench::agy_plugin::AGY_IDLE_WAKE_LABEL_QUEUED.to_string(),
             ),
@@ -4220,8 +4236,12 @@ pub fn default_capabilities_for_peer(peer: &PeerRecord) -> PeerCapabilities {
         let idle_wake = peer.auto_wake || peer.surface == "managed";
         PeerCapabilities {
             supports_idle_wake: idle_wake,
-            ungated: true,
-            gating_label: Some("ungated".to_string()),
+            ungated: !shim_gated,
+            gating_label: Some(if shim_gated {
+                GATING_LABEL_SHIM_GATED.to_string()
+            } else {
+                "ungated".to_string()
+            }),
             idle_wake_label: Some(if idle_wake {
                 "Managed wake".to_string()
             } else {
@@ -12518,5 +12538,68 @@ mod tests {
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
         );
+    }
+
+    #[test]
+    fn default_capabilities_for_peer_distinguishes_shim_gated_hook_gated_and_ungated() {
+        let make_peer = |provider: &str, surface: &str, term_id: Option<&str>| PeerRecord {
+            peer_id: format!("{provider}:test"),
+            provider: provider.to_string(),
+            surface: surface.to_string(),
+            provider_session_id: None,
+            terminal_session_id: term_id.map(str::to_string),
+            run_id: None,
+            worktree_path: "/tmp/repo".to_string(),
+            branch: None,
+            role: None,
+            turn_state: "idle".to_string(),
+            auto_wake: false,
+            pid: None,
+            proc_start_ns: None,
+            proc_identity: None,
+            transcript_path: None,
+            skills: Vec::new(),
+            status_note: None,
+            model: None,
+            availability: None,
+            current_task_id: None,
+            current_task_summary: None,
+            workspace_paths: Vec::new(),
+            artifact_dir: None,
+            updated_at_ms: 0,
+            capabilities: None,
+        };
+
+        let claude = default_capabilities_for_peer(&make_peer("claude", "terminal", Some("t-1")));
+        assert_eq!(claude.gating_label.as_deref(), Some("hook_gated"));
+        assert!(!claude.ungated);
+
+        for provider in ["codex", "agy", "grok"] {
+            let pty = default_capabilities_for_peer(&make_peer(provider, "terminal", Some("t-2")));
+            if cfg!(unix) {
+                assert_eq!(
+                    pty.gating_label.as_deref(),
+                    Some(GATING_LABEL_SHIM_GATED),
+                    "{provider} PTY should be shim_gated on Unix"
+                );
+                assert!(!pty.ungated, "{provider} PTY should not be ungated on Unix");
+            }
+            let external =
+                default_capabilities_for_peer(&make_peer(provider, "external_cli", None));
+            assert_eq!(
+                external.gating_label.as_deref(),
+                Some("ungated"),
+                "external {provider} must remain ungated"
+            );
+            assert!(external.ungated);
+        }
+
+        let agy_ide = default_capabilities_for_peer(&make_peer("agy", "ide", None));
+        assert_eq!(agy_ide.gating_label.as_deref(), Some("ungated"));
+        assert!(agy_ide.ungated);
+
+        let cursor = default_capabilities_for_peer(&make_peer("cursor", "terminal", Some("t-3")));
+        assert_eq!(cursor.gating_label.as_deref(), Some("ungated"));
+        assert!(cursor.ungated);
     }
 }

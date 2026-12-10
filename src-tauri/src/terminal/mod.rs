@@ -5458,7 +5458,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // An agent CLI's builds go through the build-lease wrapper: its PATH
     // starts with the app's `lease-bin` links. A plain shell tab is a person's
     // own and is not gated.
-    if launcher_kind(&resolved).is_some() {
+    if let Some(kind) = launcher_kind(&resolved) {
         let existing = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
         // The lease-bin links are shell wrappers (`hooks::lease_wrapper`,
         // Unix only), so elsewhere nothing is injected.
@@ -5490,6 +5490,40 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 None => cmd.env_remove(name),
             }
         }
+        // Non-hook-gated agent PTYs (`codex`, `agy`, `grok`, and fallback
+        // `claude` when `for_launch` reports `BinaryMissing`) get `guard-bin`
+        // prepended to PATH so high-risk shell binaries pass through Signal
+        // Guard and Manvi's command gate. Kept isolated from `lease-bin`.
+        #[cfg(unix)]
+        {
+            let hook_injection = crate::workbench::claude_hook::for_launch(kind);
+            let guard_enabled =
+                crate::hooks::guard_wrapper::should_inject_guard_bin(kind, &hook_injection);
+            let current_path = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
+            for (name, value) in crate::hooks::guard_wrapper::guard_launch_env(
+                config.as_deref(),
+                current_path.as_deref(),
+                guard_enabled,
+            ) {
+                match value {
+                    Some(value) => cmd.env(name, value),
+                    None => cmd.env_remove(name),
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            cmd.env_remove(crate::hooks::lease_env::GUARD_BIN_ENV);
+            cmd.env_remove(crate::hooks::lease_env::LEGACY_GUARD_BIN_ENV);
+            cmd.env_remove(crate::hooks::lease_env::GUARD_HELD_ENV);
+            cmd.env_remove(crate::hooks::lease_env::LEGACY_GUARD_HELD_ENV);
+        }
+    } else {
+        // Plain user shells must never inherit guard-bin env markers.
+        cmd.env_remove(crate::hooks::lease_env::GUARD_BIN_ENV);
+        cmd.env_remove(crate::hooks::lease_env::LEGACY_GUARD_BIN_ENV);
+        cmd.env_remove(crate::hooks::lease_env::GUARD_HELD_ENV);
+        cmd.env_remove(crate::hooks::lease_env::LEGACY_GUARD_HELD_ENV);
     }
     if let Some(observer) = &observer {
         observer.before_spawn(&session_id)?;
